@@ -1163,7 +1163,11 @@ impl State {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as f64,
-                    window: target_window.or(projection.context_window),
+                    window: [projection.context_window, target_window]
+                        .into_iter()
+                        .flatten()
+                        .filter(|window| *window > 0)
+                        .min(),
                     estimated_ttl_sec: estimated_cache_ttl(connection, &destination),
                 }),
             lazy_compaction: matches!(compaction, Some(ClaudeGatewayCompaction::OnFirstRequest(_))),

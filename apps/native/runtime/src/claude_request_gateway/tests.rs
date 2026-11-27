@@ -554,6 +554,59 @@ fn hud_usage_is_scoped_to_the_authenticated_session_without_changing_forwarding(
     Ok(())
 }
 
+#[test]
+fn hud_usage_reports_the_smallest_positive_session_or_target_window() -> Result<()> {
+    const USAGE: &[u8] = br#"{"usage":{"input_tokens":133000,"output_tokens":0}}"#;
+    let upstream = listener()?;
+    let address = upstream.local_addr()?;
+    let plan = projection(address, address)?;
+    let cases = [
+        (Some(872_000), Some(1_048_576), Some(872_000)),
+        (Some(872_000), Some(200_000), Some(200_000)),
+        (None, Some(200_000), Some(200_000)),
+        (Some(872_000), None, Some(872_000)),
+        (Some(0), Some(200_000), Some(200_000)),
+        (Some(872_000), Some(0), Some(872_000)),
+        (None, Some(0), None),
+        (Some(0), None, None),
+        (None, None, None),
+    ];
+    let session_id = Uuid::new_v4().to_string();
+    let request = serde_json::to_vec(&json!({
+        "model": "matou-role/opus",
+        "messages": [{"role": "user", "content": "synthetic prompt"}],
+        "metadata": {"user_id": json!({"session_id": session_id}).to_string()}
+    }))?;
+    let (recorded, workers) = record(
+        upstream,
+        cases.len(),
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        USAGE,
+    );
+
+    for (session_window, target_window, expected) in cases {
+        let mut plan = plan.clone();
+        plan.context_window = session_window;
+        let target = plan.roles[0].as_mut().context("missing opus target")?;
+        target.context_window = target_window;
+        let gateway = Gateway::start(Arc::new(plan))?;
+        gateway.bind_usage_identity(&session_id);
+
+        assert_eq!(exchange(&gateway, MESSAGES, &request, "")?.0, 200);
+        recorded.recv_timeout(TIMEOUT)?;
+        let sample = gateway.context_usage().context("missing request usage")?;
+        assert_eq!(
+            sample.window, expected,
+            "session window {session_window:?}, target window {target_window:?}"
+        );
+    }
+    for worker in workers {
+        worker.join().unwrap()?;
+    }
+    Ok(())
+}
+
 fn search_payload(model: Value) -> Value {
     json!({
         "model": model,
