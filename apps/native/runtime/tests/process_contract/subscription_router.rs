@@ -1372,6 +1372,24 @@ fn mixed_targets_route_exact_models_and_revoke_only_the_replaced_subscription() 
             },
             5
         )?,
+        ProviderSettingsResult::Error(_)
+    ));
+    preferences(
+        &mut host,
+        json!({}),
+        None,
+        Some(json!({"mode":"follow","effort":"follow"})),
+    )?;
+    assert!(matches!(
+        settings(
+            &mut host,
+            Command::DeleteProvider {
+                request_id: 105,
+                cli: "claude-code".into(),
+                id: ANTIGRAVITY_ID.into()
+            },
+            105
+        )?,
         ProviderSettingsResult::Snapshot(_)
     ));
     held.get_ref()
@@ -1645,6 +1663,24 @@ fn lazy_compaction_binds_only_on_request_and_watchdog_reaps_after_host_kill() ->
                 id: CODEX_ID.into(),
             },
             95
+        )?,
+        ProviderSettingsResult::Error(_)
+    ));
+    preferences(
+        &mut host,
+        json!({}),
+        None,
+        Some(json!({"mode":"follow","effort":"follow"})),
+    )?;
+    assert!(matches!(
+        settings(
+            &mut host,
+            Command::DeleteProvider {
+                request_id: 195,
+                cli: "claude-code".into(),
+                id: CODEX_ID.into(),
+            },
+            195
         )?,
         ProviderSettingsResult::Snapshot(_)
     ));

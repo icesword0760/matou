@@ -34,9 +34,9 @@ use matou_native_desktop::context_optimizer_settings::ContextOptimizerSettingsPa
 use matou_native_desktop::dispatch_roles_panel::DispatchRolesPanel;
 use matou_native_desktop::provider_brand::{PROVIDER_LOGO_SIZE, ProviderBrand, ProviderLogoSize};
 use matou_native_desktop::provider_context_editor::{
-    ACTIVE_PROVIDER_BOTTOM_EDGE_RGB, context_mode_subtitle, context_mode_title,
-    context_mode_tokens, context_multi_model_hint, context_unknown_hint, context_window_badge_view,
-    format_tokens, provider_switch_impact_row, provider_window_badge_label, resolve_context_tokens,
+    context_mode_subtitle, context_mode_title, context_mode_tokens, context_multi_model_hint,
+    context_unknown_hint, context_window_badge_view, format_tokens, provider_window_badge_label,
+    resolve_context_tokens,
 };
 use matou_native_desktop::system_notifications::{self, Authorization};
 use matou_native_desktop::theme_tokens::{
@@ -125,26 +125,13 @@ const SETTINGS_NAV_WIDTH_NARROW: f32 = 146.;
 const WORKSPACE_SIDEBAR_WIDTH: f32 = 260.;
 const SETTINGS_ANIMATION_MS: u64 = 180;
 const DIALOG_ANIMATION_MS: u64 = 160;
-const CLI_DEFAULT_MODEL: &str = "CLI 默认";
 
-// Shared provider-row track. API and subscription cards must use the same
-// logo/name/model/actions geometry so the model column lines up across both
-// kinds. The actions minimum is language-specific because the widest English
-// labels (`Refresh models` / `Edit` / `Sign in again`) need more room than the
-// Chinese pair, while both card kinds still share one track per language.
+// Keep channel identities aligned while letting subscription actions wrap
+// below the details when the settings column is narrow.
 const PROVIDER_ROW_GAP: f32 = 11.;
-const PROVIDER_NAME_MIN_W: f32 = 150.;
 const PROVIDER_NAME_READABLE_W: f32 = 128.;
-const PROVIDER_MODEL_MIN_W: f32 = 130.;
-const PROVIDER_NAME_GROW: f32 = 1.2;
-const PROVIDER_MODEL_GROW: f32 = 1.;
 const PROVIDER_ROW_PAD_X: f32 = 12.;
-const PROVIDER_ROW_BORDER_W: f32 = 1.;
 const PROVIDER_ACTIONS_GAP: f32 = 5.;
-const PROVIDER_ACTIONS_MIN_W_ZH: f32 = 200.;
-const PROVIDER_ACTIONS_MIN_W_EN: f32 = 290.;
-const PROVIDER_STACK_MAX_W: f32 = 640.;
-const PROVIDER_COMPACT_VIEWPORT_MAX_W: f32 = 940.;
 
 /// Resolved colors for the frozen provider setup dialog and its status cards.
 ///
@@ -394,32 +381,6 @@ fn light_success_notice_colors() -> (Rgba, Rgba) {
     (rgb(NOTICE_BG), rgb(NOTICE_LINE))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ProviderModelSlot {
-    Hidden,
-    Inline,
-    Column,
-}
-
-/// Pure column decision shared by the API and subscription provider rows.
-///
-/// `container_width` is the settings content width; `viewport_width` drives the
-/// 940px compact rule. A stacked row (<=640px container) embeds the model under
-/// the name, the compact viewport hides it, and the wide layout gives it its own
-/// column. The current-row border is offset by reducing horizontal padding, so
-/// its content box starts and ends at the same x as every other row.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ProviderRowLayout {
-    model: ProviderModelSlot,
-    name_min_w: f32,
-    model_min_w: f32,
-    name_grow: f32,
-    model_grow: f32,
-    actions_min_w: f32,
-    actions_below: bool,
-    horizontal_padding: f32,
-}
-
 fn settings_columns(viewport_width: f32) -> (f32, f32, f32) {
     if viewport_width <= 680. {
         (0., 18., 14.)
@@ -435,46 +396,12 @@ fn provider_container_width(viewport_width: f32) -> f32 {
     (viewport_width - WORKSPACE_SIDEBAR_WIDTH - nav_width - 2. * pad_x).max(0.)
 }
 
-fn provider_actions_min_width(locale: InterfaceLocale) -> f32 {
-    match locale {
-        InterfaceLocale::Chinese => PROVIDER_ACTIONS_MIN_W_ZH,
-        InterfaceLocale::English => PROVIDER_ACTIONS_MIN_W_EN,
-    }
-}
-
-fn provider_row_layout(
-    container_width: f32,
-    viewport_width: f32,
-    locale: InterfaceLocale,
-    current: bool,
-) -> ProviderRowLayout {
-    let stacked = container_width <= PROVIDER_STACK_MAX_W;
-    let model = if stacked {
-        ProviderModelSlot::Inline
-    } else if viewport_width <= PROVIDER_COMPACT_VIEWPORT_MAX_W {
-        ProviderModelSlot::Hidden
-    } else {
-        ProviderModelSlot::Column
-    };
-    let actions_min_w = provider_actions_min_width(locale);
-    let readable_row_width = PROVIDER_LOGO_SIZE
-        + PROVIDER_NAME_READABLE_W
-        + actions_min_w
-        + 2. * (PROVIDER_ROW_GAP + PROVIDER_ROW_PAD_X + PROVIDER_ROW_BORDER_W);
-    ProviderRowLayout {
-        model,
-        // Inline details can shrink below the wider column minimum once actions move below.
-        name_min_w: if stacked { 0. } else { PROVIDER_NAME_MIN_W },
-        model_min_w: match model {
-            ProviderModelSlot::Inline => 0.,
-            ProviderModelSlot::Hidden | ProviderModelSlot::Column => PROVIDER_MODEL_MIN_W,
-        },
-        name_grow: PROVIDER_NAME_GROW,
-        model_grow: PROVIDER_MODEL_GROW,
-        actions_min_w,
-        actions_below: container_width < readable_row_width,
-        horizontal_padding: PROVIDER_ROW_PAD_X - if current { PROVIDER_ROW_BORDER_W } else { 0. },
-    }
+fn provider_actions_below(container_width: f32, action_width: f32) -> bool {
+    container_width
+        < PROVIDER_LOGO_SIZE
+            + PROVIDER_NAME_READABLE_W
+            + action_width
+            + 2. * (PROVIDER_ROW_GAP + PROVIDER_ROW_PAD_X)
 }
 
 #[derive(Clone, Copy)]
@@ -1163,7 +1090,7 @@ impl SettingsPage {
 
     fn subtitle(self, locale: InterfaceLocale) -> &'static str {
         match self {
-            Self::ClaudeCode => locale.text("配置 Claude Code 的服务供应商、各通道上下文窗口与对话压缩模型。", "Configure Claude Code providers, context windows and compaction model."),
+            Self::ClaudeCode => locale.text("管理已接入通道、模型分配和对话压缩。", "Manage connected providers, model allocation, and conversation compaction."),
             Self::Language => locale.text("选择界面语言，并设置码头启动 CLI 进程的运行环境时区。", "Choose the interface language and the time zone for CLI processes launched by Matou."),
             // The dispatch panel already renders its own heading and copy; this
             // subtitle is only a fallback for non-rendered metadata.
@@ -1367,7 +1294,8 @@ struct EditorFocus {
     context_modes: [FocusHandle; 3],
     delete: FocusHandle,
     save: FocusHandle,
-    save_switch: FocusHandle,
+    add_all: FocusHandle,
+    recommendations: FocusHandle,
     keep_editing: FocusHandle,
     confirm_action: FocusHandle,
     error: FocusHandle,
@@ -1399,6 +1327,7 @@ struct Editor {
     manual_mappings: [bool; ROLES.len()],
     model_query: Entity<RenameInput>,
     model_chooser: bool,
+    recommendations_open: bool,
     fetch_error: Option<String>,
     fetch_snapshot: Option<(String, String)>,
     revealed_key: bool,
@@ -1827,7 +1756,8 @@ impl Editor {
             context_modes: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             delete: cx.focus_handle().tab_stop(true),
             save: cx.focus_handle().tab_stop(true),
-            save_switch: cx.focus_handle().tab_stop(true),
+            add_all: cx.focus_handle().tab_stop(true),
+            recommendations: cx.focus_handle().tab_stop(true),
             keep_editing: cx.focus_handle().tab_stop(true),
             confirm_action: cx.focus_handle().tab_stop(true),
             error: cx.focus_handle().tab_stop(false),
@@ -1856,6 +1786,7 @@ impl Editor {
             manual_mappings: [false; ROLES.len()],
             model_query,
             model_chooser: false,
+            recommendations_open: false,
             fetch_error: None,
             fetch_snapshot: None,
             revealed_key: false,
@@ -2063,44 +1994,73 @@ fn short_endpoint(value: &str) -> String {
 }
 
 fn provider_row_logo(provider: &Value, dark: bool) -> Div {
-    let built_in_id = provider["id"]
-        .as_str()
-        .filter(|_| provider["builtIn"] == true);
-    let brand = ProviderBrand::identify(
-        subscription_kind(provider),
-        built_in_id,
-        provider["endpoint"].as_str().unwrap_or_default(),
-    );
-    let name = provider["name"].as_str().unwrap_or_default();
-    if let Some(brand) = brand {
-        return brand.tile(ProviderLogoSize::Row, dark);
+    ProviderLogo::new(provider).render(PROVIDER_LOGO_SIZE, dark)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderLogo {
+    brand: Option<ProviderBrand>,
+    name: String,
+}
+
+impl ProviderLogo {
+    fn new(provider: &Value) -> Self {
+        let built_in_id = provider["id"]
+            .as_str()
+            .filter(|_| provider["builtIn"] == true);
+        let brand = ProviderBrand::identify(
+            subscription_kind(provider),
+            built_in_id,
+            provider["endpoint"].as_str().unwrap_or_default(),
+        );
+        let name = provider["name"].as_str().unwrap_or_default().to_owned();
+        Self { brand, name }
     }
 
-    let lower = name.to_ascii_lowercase();
-    let (start, end) = if lower.contains("openai") {
-        (0x198875, 0x087363)
-    } else if lower.contains("anthropic") {
-        (0xc98559, 0xae6740)
-    } else {
-        (0x4a96e5, 0x7169df)
-    };
-    let initial = name.trim().chars().next().unwrap_or('P');
-    div()
-        .size(px(PROVIDER_LOGO_SIZE))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.))
-        .text_size(px(12.))
-        .font_weight(FontWeight(750.))
-        .text_color(rgb(0xffffff))
-        .bg(linear_gradient(
-            145.,
-            linear_color_stop(rgb(start), 0.),
-            linear_color_stop(rgb(end), 1.),
-        ))
-        .child(initial.to_uppercase().collect::<String>())
+    fn render(&self, size: f32, dark: bool) -> Div {
+        if let Some(brand) = self.brand {
+            if size == PROVIDER_LOGO_SIZE {
+                return brand.tile(ProviderLogoSize::Row, dark);
+            }
+            return div()
+                .size(px(size))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgba(if dark { 0xffffff1a } else { 0x0f172a18 }))
+                .bg(rgba(if dark { 0x262a31ff } else { 0xffffffff }))
+                .child(brand.mark(size * 0.64, dark));
+        }
+
+        let lower = self.name.to_ascii_lowercase();
+        let (start, end) = if lower.contains("openai") {
+            (0x198875, 0x087363)
+        } else if lower.contains("anthropic") {
+            (0xc98559, 0xae6740)
+        } else {
+            (0x4a96e5, 0x7169df)
+        };
+        let initial = self.name.trim().chars().next().unwrap_or('P');
+        div()
+            .size(px(size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(if size < 24. { 5. } else { 8. }))
+            .text_size(px(if size < 24. { 9. } else { 12. }))
+            .font_weight(FontWeight(750.))
+            .text_color(rgb(0xffffff))
+            .bg(linear_gradient(
+                145.,
+                linear_color_stop(rgb(start), 0.),
+                linear_color_stop(rgb(end), 1.),
+            ))
+            .child(initial.to_uppercase().collect::<String>())
+    }
 }
 
 fn provider_editor_logo(work: &ProviderDraft, dark: bool) -> Div {
@@ -2126,21 +2086,12 @@ fn provider_editor_logo(work: &ProviderDraft, dark: bool) -> Div {
         .child(initial.to_string())
 }
 
-fn model_label(model: &str) -> &str {
-    if model == CLI_DEFAULT_MODEL {
-        "CLI 默认"
-    } else {
-        model
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Settings shell
 // ---------------------------------------------------------------------------
 
 pub enum SettingsShellEvent {
     Close,
-    ProviderActivated,
     SaveLocale(LocalePreference),
     SaveTheme(ThemePreference),
     SetSystemNotifications(bool),
@@ -2203,7 +2154,6 @@ pub struct SettingsShell {
     runtime_diagnostics: HashMap<&'static str, RuntimeDiagnostic>,
     close_focus: FocusHandle,
     notice_close_focus: FocusHandle,
-    notice_retry_focus: FocusHandle,
     load_retry_focus: FocusHandle,
     dispatch_retry_focus: FocusHandle,
     new_provider_focus: FocusHandle,
@@ -2270,7 +2220,6 @@ impl SettingsShell {
             runtime_diagnostics: HashMap::new(),
             close_focus: cx.focus_handle().tab_stop(true),
             notice_close_focus: cx.focus_handle().tab_stop(true),
-            notice_retry_focus: cx.focus_handle().tab_stop(true),
             load_retry_focus: cx.focus_handle().tab_stop(true),
             dispatch_retry_focus: cx.focus_handle().tab_stop(true),
             new_provider_focus: cx.focus_handle().tab_stop(true),
@@ -2282,11 +2231,11 @@ impl SettingsShell {
     }
 
     pub fn can_close(&self) -> bool {
-        self.editor.is_none() && !self.is_switching()
+        self.editor.is_none() && !self.allocation_saving()
     }
 
-    pub(crate) fn is_switching(&self) -> bool {
-        self.providers.switching().is_some()
+    pub(crate) fn allocation_saving(&self) -> bool {
+        self.assignments.saving()
     }
 
     fn subscription_connected(&self) -> bool {
@@ -2331,7 +2280,7 @@ impl SettingsShell {
     }
 
     /// One chain per subscription dialog. The timer only reads status while
-    /// the flow is waiting; closing, cancelling or switching phase invalidates
+    /// the flow is waiting; closing, cancelling or saving_allocation phase invalidates
     /// the generation so a late tick cannot touch the next dialog.
     fn schedule_subscription_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.providers.subscription_login().phase != "waiting" {
@@ -4186,7 +4135,7 @@ impl SettingsShell {
             self.close_editor(window, cx);
             return;
         }
-        if self.providers.switching().is_some() {
+        if self.assignments.saving() {
             return;
         }
         if self
@@ -4286,6 +4235,10 @@ impl SettingsShell {
                 self.providers.load();
                 self.load_assignments(cx);
             }
+            AssignmentAction::ApplyAll(id) => {
+                let request = self.assignments.apply_all(id, &self.providers);
+                self.watch_assignment_reply(request, cx);
+            }
             AssignmentAction::Save => {
                 let request = self.assignments.save(&self.providers);
                 self.watch_assignment_reply(request, cx);
@@ -4317,7 +4270,15 @@ impl SettingsShell {
         reply: ClaudeRoleAssignmentsReply,
         cx: &mut Context<Self>,
     ) {
-        self.assignments.receive(reply);
+        if let Some((active, collapse)) = self.assignments.receive(reply) {
+            if let Some(id) = active {
+                self.providers.project_active(id);
+            }
+            if collapse {
+                self.assignment_view
+                    .update(cx, |view, _| view.collapse_tiers());
+            }
+        }
         self.load_assignment_catalog(false, cx);
         cx.notify();
     }
@@ -4345,17 +4306,7 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let switching = self.providers.switching().map(str::to_owned);
-        let active_before = switching
-            .as_ref()
-            .and_then(|_| self.providers.active_id().map(str::to_owned));
         let update = self.providers.receive(reply);
-        if let Some(target) = switching.as_deref()
-            && self.providers.active_id() == Some(target)
-            && active_before.as_deref() != Some(target)
-        {
-            cx.emit(SettingsShellEvent::ProviderActivated);
-        }
         self.apply_update(update, window, cx);
         if let Some(editor) = &mut self.editor {
             editor.sync_provider_metadata(self.providers.providers());
@@ -4435,13 +4386,20 @@ impl SettingsShell {
             ProviderUpdate::Models(result) => {
                 self.apply_model_fetch(result, window, cx);
             }
-            ProviderUpdate::Saved => {
+            ProviderUpdate::Saved(use_for_all) => {
                 // The commit already adopted and cleaned its draft; clear the
                 // flow first so closing never cancels the saved attempt.
                 if let Some(editor) = &mut self.editor {
                     editor.subscription = None;
                 }
                 self.close_editor(window, cx);
+                if let Some(id) = use_for_all {
+                    let request = self.assignments.apply_all(&id, &self.providers);
+                    self.watch_assignment_reply(request, cx);
+                    if request.is_none() {
+                        self.providers.report_allocation_failure(self.locale);
+                    }
+                }
             }
             ProviderUpdate::Deleted => {
                 if let Some(editor) = &mut self.editor {
@@ -4451,27 +4409,22 @@ impl SettingsShell {
                 self.keyboard_focus = false;
                 window.focus(&self.new_provider_focus);
             }
-            ProviderUpdate::DeleteFailed => {
+            ProviderUpdate::DeleteFailed(message) => {
                 if let Some(editor) = &mut self.editor {
-                    editor.error = Some(DELETE_FAILED.into());
+                    editor.error = Some(message.unwrap_or_else(|| {
+                        self.locale
+                            .text(
+                                DELETE_FAILED,
+                                "Provider could not be deleted. Please retry.",
+                            )
+                            .into()
+                    }));
                     editor.body_scroll.scroll_to_bottom();
                     window.focus(&editor.focus.error);
                 }
             }
             ProviderUpdate::SaveFailed(message) => {
-                let committed = self.providers.take_committed_provider();
                 if let Some(editor) = &mut self.editor {
-                    if let Some(provider) = committed {
-                        // The save completed but the follow-up switch failed.
-                        // Adopt the committed identity so a retry updates the
-                        // same row instead of creating a duplicate.
-                        editor.draft.id = provider["id"].as_str().map(str::to_owned);
-                        editor.draft.has_api_key = provider["hasApiKey"] == true;
-                        editor.draft.original_endpoint = provider["endpoint"]
-                            .as_str()
-                            .unwrap_or(&editor.draft.original_endpoint)
-                            .to_owned();
-                    }
                     editor.error = Some(message);
                     editor.confirm = None;
                     editor.body_scroll.scroll_to_bottom();
@@ -4693,7 +4646,7 @@ impl SettingsShell {
         cx.notify();
     }
 
-    fn editor_save(&mut self, activate: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn editor_save(&mut self, use_for_all: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_busy() {
             return;
         }
@@ -4747,7 +4700,7 @@ impl SettingsShell {
                 cx.notify();
                 return;
             }
-            let _ = self.providers.commit_subscription(&draft, activate);
+            let _ = self.providers.commit_subscription(&draft, use_for_all);
             let validation_error = self.providers.subscription_login().error.clone();
             if let Some(editor) = &mut self.editor {
                 editor.error = validation_error;
@@ -4758,7 +4711,7 @@ impl SettingsShell {
             cx.notify();
             return;
         }
-        match self.providers.save(&draft, activate) {
+        match self.providers.save(&draft, use_for_all) {
             Ok(()) => {
                 if let Some(editor) = &mut self.editor {
                     editor.error = None;
@@ -4837,8 +4790,13 @@ impl SettingsShell {
         cx.notify();
     }
 
-    pub(crate) fn select_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
-        if self.providers.switching().is_some() || self.editor.is_some() {
+    pub(crate) fn select_page(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.assignments.saving() || self.editor.is_some() {
             return;
         }
         if self.page == page {
@@ -4856,8 +4814,10 @@ impl SettingsShell {
             self.keyboard_focus = false;
             self.providers.reset_for_page();
             self.assignments.reset();
-            self.assignment_view
-                .update(cx, |view, cx| view.close_menu(window, cx));
+            self.assignment_view.update(cx, |view, cx| {
+                view.close_menu(window, cx);
+                view.collapse_tiers();
+            });
         }
         if self.page == SettingsPage::Dispatch {
             self.dispatch_panel = None;
@@ -4905,7 +4865,7 @@ impl SettingsShell {
     }
 
     fn busy(&self) -> bool {
-        self.editor_busy() || self.providers.switching().is_some()
+        self.editor_busy() || self.assignments.saving()
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -4945,6 +4905,30 @@ impl SettingsShell {
     #[allow(dead_code)]
     pub(crate) fn diagnostics_focus_assignment_provider(&self, window: &mut Window, cx: &App) {
         self.assignment_view.read(cx).focus_first_provider(window);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn probe_allocation_focus(&self, control: &str, window: &mut Window, cx: &App) {
+        self.assignment_view
+            .read(cx)
+            .probe_control_focus(control, window);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn probe_scroll_settings(&self, offset: f32, window: &mut Window) {
+        self.scroll.set_offset(point(px(0.), px(-offset)));
+        window.refresh();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn probe_scroll_provider_body(&self, window: &mut Window) {
+        self.editor.as_ref().expect("provider editor open").body_scroll.scroll_to_bottom();
+        window.refresh();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn probe_uniform_provider(&self) -> Option<String> {
+        self.assignments.probe_uniform_provider(&self.providers)
     }
 
     #[cfg(debug_assertions)]
@@ -5434,7 +5418,7 @@ fn nav_section_label(text: &'static str, color: u32) -> Div {
 impl SettingsShell {
     fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let _ = window;
-        let switching = self.providers.switching().is_some();
+        let saving_allocation = self.assignments.saving();
         let palette = *self.theme.effective().palette();
         let dark = self.theme.effective() == AppTheme::Dark;
         let mut nav = div()
@@ -5485,7 +5469,7 @@ impl SettingsShell {
                 };
                 row = row.hover(move |style| style.bg(rgba(hover)));
             }
-            if !switching {
+            if !saving_allocation {
                 row = wire_button(
                     row,
                     &focus,
@@ -5534,28 +5518,13 @@ impl SettingsShell {
                 ));
             }
         }
-        // Frozen DOM places the Claude note after the navigation entries.
-        if self.page == SettingsPage::ClaudeCode {
-            nav = nav.child(
-                div()
-                    .mt(px(9.))
-                    .mx(px(9.))
-                    .text_size(px(9.))
-                    .line_height(px(14.))
-                    .text_color(rgba(palette.workspace.muted))
-                    .child(self.locale.text(
-                        "供应商与上下文配置将同步影响所有 码头 窗口。",
-                        "Provider and context settings apply to every Matou window.",
-                    )),
-            );
-        }
         nav
     }
 
     fn page_header(&self, page: SettingsPage, cx: &mut Context<Self>) -> Div {
         let palette = *self.theme.effective().palette();
         let dark = self.theme.effective() == AppTheme::Dark;
-        let switching = self.providers.switching().is_some();
+        let saving_allocation = self.assignments.saving();
         let mut close = div()
             .id("settings-close")
             .flex()
@@ -5573,7 +5542,7 @@ impl SettingsShell {
                 0x5a67780e
             }))
             .child("×");
-        if switching {
+        if saving_allocation {
             close = close.opacity(0.55);
         } else {
             let hover_text = palette.workspace.text;
@@ -6528,20 +6497,6 @@ impl SettingsShell {
         }
 
         content = content.child(self.provider_cards(window, cx));
-        // Reuse the verified provider-switch note once, below the card list;
-        // repeating it in every card would duplicate the same global warning.
-        let app_name = self.locale.text("码头", "Matou");
-        #[cfg(debug_assertions)]
-        LANGUAGE_ZONE_PROBE.with_borrow_mut(|probe| {
-            if let Some(probe) = probe {
-                let impact = matou_native_desktop::provider_context_editor::provider_switch_impact(
-                    self.locale,
-                    app_name,
-                );
-                probe.labels.extend([impact.title, impact.body.to_owned()]);
-            }
-        });
-        content = content.child(provider_switch_impact_row(self.locale, app_name, dark));
         content = content.child(assignments);
         self.sync_compaction(cx);
         content.child(self.render_compaction(window, cx))
@@ -6596,7 +6551,6 @@ impl SettingsShell {
             },
             cx,
         );
-        let retry_id = self.providers.retry_switch_id().map(str::to_owned);
         let mut text = div().flex_1().min_w_0().child(
             div()
                 .text_size(px(NOTICE_TITLE_SIZE))
@@ -6622,21 +6576,6 @@ impl SettingsShell {
                     .whitespace_normal()
                     .child(body.to_owned()),
             );
-        }
-        if error && let Some(id) = retry_id {
-            text = text.child(link_button(
-                "settings-notice-retry",
-                self.locale.text("重试", "Retry"),
-                &self.notice_retry_focus,
-                true,
-                FocusRingStyle::Shell,
-                &colors,
-                cx,
-                move |this, _, cx| {
-                    this.providers.switch(&id);
-                    cx.notify();
-                },
-            ));
         }
         let (background, border) = match (dark, error) {
             (false, false) => light_success_notice_colors(),
@@ -6725,37 +6664,55 @@ impl SettingsShell {
                 cx,
             );
         }
+        let title = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(7.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight(650.))
+                    .text_color(rgba(palette.workspace.text))
+                    .child(self.locale.text("已接入通道", "Connected providers")),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(match self.locale {
+                        InterfaceLocale::Chinese => format!("{count} 个配置"),
+                        InterfaceLocale::English if count == 1 => "1 configuration".into(),
+                        InterfaceLocale::English => format!("{count} configurations"),
+                    }),
+            );
         div()
             .flex()
             .items_center()
             .justify_between()
+            .flex_wrap()
+            .gap(px(8.))
             .mt(px(19.))
-            .mb(px(8.))
+            .mb(px(10.))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(4.))
+                    .flex_col()
+                    .gap(px(3.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(title)
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(650.))
-                            .text_color(rgba(palette.workspace.text))
-                            .child(self.locale.text("服务供应商", "Providers")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.))
-                            .font_weight(FontWeight(500.))
+                            .text_size(px(11.))
                             .text_color(rgba(palette.workspace.muted))
-                            .child(match self.locale {
-                                InterfaceLocale::Chinese => format!("{count} 个配置"),
-                                InterfaceLocale::English if count == 1 => "1 configuration".into(),
-                                InterfaceLocale::English => format!("{count} configurations"),
-                            }),
+                            .child(self.locale.text(
+                                "管理账号登录、API Key 与上下文窗口",
+                                "Manage account sign-in, API keys, and context windows",
+                            )),
                     ),
             )
-            .child(add)
+            .child(add.flex_none())
     }
 
     fn load_error_block(&self, error: &str, cx: &mut Context<Self>) -> Div {
@@ -6817,12 +6774,8 @@ impl SettingsShell {
 
     fn provider_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let providers = self.providers.providers().to_vec();
-        let active = self.providers.active_id().map(str::to_owned);
-        let switching = self.providers.switching().map(str::to_owned);
-        let busy = self.busy();
-        let viewport_width = f32::from(window.viewport_size().width);
-        let container_width = provider_container_width(viewport_width);
-        let palette = self.theme.effective().palette();
+        let container_width = provider_container_width(f32::from(window.viewport_size().width));
+        let palette = *self.theme.effective().palette();
         let mut list = div()
             .id("provider-list")
             .flex()
@@ -6833,89 +6786,227 @@ impl SettingsShell {
             .border_1()
             .border_color(rgba(palette.workspace.line))
             .bg(rgba(palette.workspace.panel));
-        let card_count = providers.len();
-        for (index, provider) in providers.into_iter().enumerate() {
-            let id = provider["id"].as_str().unwrap_or_default().to_owned();
+        for (index, provider) in providers.iter().enumerate() {
+            let id = provider["id"].as_str().unwrap_or_default();
             let controls = self
                 .card_controls
-                .entry(id.clone())
+                .entry(id.to_owned())
                 .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)))
                 .clone();
-            let current = active.as_deref() == Some(id.as_str());
-            let is_last = index + 1 == card_count;
-            let card = if provider["kind"] == "subscription" && provider["subscription"].is_object()
-            {
-                let details = self.providers.subscription_details(&id).cloned();
-                let refreshing = self.providers.refreshing_subscription(&id);
-                self.subscription_card(
-                    &provider,
-                    details.as_ref(),
-                    current,
-                    is_last,
-                    container_width,
-                    viewport_width,
-                    switching.as_deref(),
-                    busy,
-                    refreshing,
-                    &controls,
-                    cx,
-                )
-            } else {
-                self.api_card(
-                    &provider,
-                    current,
-                    is_last,
-                    switching.as_deref(),
-                    busy,
-                    &controls,
-                    container_width,
-                    viewport_width,
-                    cx,
-                )
-            };
-            list = list.child(card);
+            list = list.child(self.provider_card(
+                provider,
+                index + 1 == providers.len(),
+                container_width,
+                &controls,
+                cx,
+            ));
         }
         list
+    }
+
+    fn provider_card(
+        &self,
+        provider: &Value,
+        is_last: bool,
+        container_width: f32,
+        controls: &[FocusHandle; 3],
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = self.theme.effective().palette();
+        let dark = self.is_dark();
+        let id = provider["id"].as_str().unwrap_or_default();
+        let subscription = &provider["subscription"];
+        let is_subscription = provider["kind"] == "subscription" && subscription.is_object();
+        let details = self.providers.subscription_details(id);
+        let account = if subscription["account"].is_object() {
+            &subscription["account"]
+        } else {
+            details
+                .and_then(|details| details.get("account"))
+                .unwrap_or(&Value::Null)
+        };
+        let status = account["status"].as_str().unwrap_or("ready");
+        let status_label = match status {
+            "needs-sign-in" => self.locale.text("需要重新登录", "Sign-in required"),
+            "account-unavailable" => self.locale.text("账号不可用", "Account unavailable"),
+            "router-not-running" => self
+                .locale
+                .text("模型路由未运行", "Model router is not running"),
+            _ => "",
+        };
+        let used = self.assignments.used_tiers(id, &self.providers);
+        let mut identity = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(650.))
+            .text_color(rgba(palette.settings.provider_text))
+            .child(provider["name"].as_str().unwrap_or(id).to_owned())
+            .child(self.render_provider_window_badge(provider));
+        if used > 0 {
+            let label = match self.locale {
+                InterfaceLocale::Chinese => format!("已用于 {used} 档"),
+                InterfaceLocale::English if used == 1 => "Used by 1 tier".to_owned(),
+                InterfaceLocale::English => format!("Used by {used} tiers"),
+            };
+            identity = identity.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .text_size(px(10.))
+                    .line_height(px(12.))
+                    .whitespace_nowrap()
+                    .bg(rgba(if dark { 0x35b87925 } else { 0x22965a1f }))
+                    .text_color(rgb(if dark { 0x8ce3b3 } else { 0x16794b }))
+                    .child(label),
+            );
+        }
+        if !status_label.is_empty() {
+            let colors = EditorColors::new(palette, dark);
+            identity = identity.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .text_size(px(10.))
+                    .line_height(px(12.))
+                    .whitespace_nowrap()
+                    .bg(rgba(colors.error_bg))
+                    .text_color(rgba(colors.error_text))
+                    .child(status_label),
+            );
+        }
+        let metadata = if is_subscription {
+            [account["email"].as_str(), account["plan"].as_str()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            let endpoint = short_endpoint(provider["endpoint"].as_str().unwrap_or_default());
+            if provider["hasApiKey"] == true {
+                format!(
+                    "{endpoint} · {}",
+                    self.locale.text("Key 已配置", "Key configured")
+                )
+            } else {
+                endpoint
+            }
+        };
+        let meta_line = |text: String| {
+            div()
+                .text_size(px(11.))
+                .line_height(px(15.4))
+                .text_color(rgba(palette.workspace.muted))
+                .whitespace_normal()
+                .child(text)
+        };
+        let mut description = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .flex_1()
+            .min_w_0()
+            .child(identity)
+            .when(!metadata.is_empty(), |description| {
+                description.child(meta_line(metadata))
+            });
+        if is_subscription {
+            let quota = quota_text(
+                subscription["provider"].as_str().unwrap_or("codex"),
+                details,
+                self.locale,
+            );
+            if !quota.is_empty() {
+                description = description.child(mark_provider(
+                    meta_line(quota.clone()),
+                    "quota",
+                    quota,
+                    true,
+                ));
+            }
+            if status == "account-unavailable"
+                && let Some(reason) = account["reason"].as_str()
+            {
+                description = description.child(meta_line(reason.to_owned()));
+            }
+        }
+        let content = div()
+            .flex()
+            .items_center()
+            .gap(px(PROVIDER_ROW_GAP))
+            .flex_1()
+            .min_w_0()
+            .child(provider_row_logo(provider, dark))
+            .child(description);
+        let actions = self.provider_actions(provider, is_subscription, status, controls, cx);
+        let action_width = if !is_subscription {
+            56.
+        } else if status == "needs-sign-in" {
+            253.
+        } else {
+            157.
+        };
+        let stacked = provider_actions_below(container_width, action_width);
+        div()
+            .id(SharedString::from(format!("provider-card-{id}")))
+            .flex()
+            .w_full()
+            .min_h(px(62.))
+            .gap(px(PROVIDER_ROW_GAP))
+            .px(px(PROVIDER_ROW_PAD_X))
+            .py(px(10.))
+            .when(!is_last, |row| {
+                row.border_b_1().border_color(rgba(palette.workspace.line))
+            })
+            .when(stacked, |row| row.flex_col())
+            .when(!stacked, |row| row.items_center())
+            .child(content)
+            .child(actions.when(stacked, |actions| actions.w_full().flex_wrap()))
     }
 
     fn provider_actions(
         &self,
         provider: &Value,
-        current: bool,
-        switching: Option<&str>,
-        busy: bool,
+        is_subscription: bool,
+        status: &str,
         controls: &[FocusHandle; 3],
-        relogin: bool,
         cx: &mut Context<Self>,
-    ) -> (Stateful<Div>, Stateful<Div>) {
+    ) -> Div {
         let palette = self.theme.effective().palette();
+        let id = provider["id"].as_str().unwrap_or_default();
+        let busy = self.busy();
+        let button = |action: &str, label: &'static str| {
+            div()
+                .id(SharedString::from(format!("provider-{action}-{id}")))
+                .h(px(32.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .px(px(9.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba(palette.workspace.line_strong))
+                .text_size(px(11.))
+                .font_weight(FontWeight(600.))
+                .text_color(rgba(palette.settings.provider_action_text))
+                .bg(rgba(palette.settings.provider_action_background))
+                .whitespace_nowrap()
+                .child(label)
+        };
+        let edit = button("edit", self.locale.text("编辑", "Edit"));
         let edit_provider = provider.clone();
         let edit_opener = controls[0].clone();
-        let mut edit = div()
-            .id(SharedString::from(format!(
-                "provider-edit-{}",
-                provider["id"].as_str().unwrap_or_default()
-            )))
-            .h(px(34.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(10.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgba(palette.workspace.line_strong))
-            .text_size(px(12.))
-            .font_weight(FontWeight(650.))
-            .text_color(rgba(palette.settings.provider_action_text))
-            .bg(rgba(palette.settings.provider_action_background))
-            .whitespace_nowrap()
-            .child(self.locale.text("编辑", "Edit"));
-        if busy {
-            edit = edit.opacity(0.55).cursor(CursorStyle::OperationNotAllowed);
+        let edit = if busy {
+            edit.opacity(0.55).cursor(CursorStyle::OperationNotAllowed)
         } else {
-            edit = edit.hover(|style| style.bg(rgba(palette.workspace.panel)));
-            edit = wire_button(
-                edit,
+            wire_button(
+                edit.hover(|style| style.bg(rgba(palette.workspace.panel))),
                 &controls[0],
                 6.,
                 true,
@@ -6923,507 +7014,66 @@ impl SettingsShell {
                     this.open_edit_editor(edit_provider.clone(), edit_opener.clone(), window, cx)
                 },
                 cx,
-            );
-        }
-
-        let switch_id = provider["id"].as_str().unwrap_or_default().to_owned();
-        let relogin_provider = provider.clone();
-        let relogin_opener = controls[1].clone();
-        let switching_this = switching == Some(switch_id.as_str());
-        let mut switch = div()
-            .id(SharedString::from(format!(
-                "provider-switch-{}",
-                provider["id"].as_str().unwrap_or_default()
-            )))
-            .h(px(34.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(10.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if (current && !relogin) || busy {
-                rgba(0x00000000)
-            } else {
-                rgba(palette.workspace.accent_line)
-            })
-            .text_size(px(12.))
-            .font_weight(FontWeight(650.))
-            .whitespace_nowrap()
-            .child(if switching_this {
-                self.locale.text("切换中…", "Switching…")
-            } else if relogin {
-                self.locale.text("重新登录", "Sign in again")
-            } else if current {
-                self.locale.text("默认使用", "Default")
-            } else {
-                self.locale.text("切换", "Switch")
-            });
-        if (current && !relogin) || busy {
-            switch = switch
-                .text_color(rgb(FAINT))
-                .bg(rgba(palette.settings.provider_disabled_background))
-                .cursor(CursorStyle::OperationNotAllowed);
-        } else {
-            switch = switch
-                .text_color(rgba(palette.workspace.accent))
-                .bg(rgba(palette.workspace.accent_soft))
-                .hover(|style| style.bg(rgba(0x347fd622)));
-            switch = wire_button(
-                switch,
-                &controls[1],
-                6.,
-                true,
-                move |this, window, cx| {
-                    if relogin {
-                        this.open_subscription_relogin(
-                            relogin_provider.clone(),
-                            relogin_opener.clone(),
-                            window,
-                            cx,
-                        );
-                    } else {
-                        this.providers.switch(&switch_id);
-                        cx.notify();
-                    }
-                },
-                cx,
-            );
-        }
-
-        (edit, switch)
-    }
-
-    fn api_card(
-        &mut self,
-        provider: &Value,
-        current: bool,
-        is_last: bool,
-        switching: Option<&str>,
-        busy: bool,
-        controls: &[FocusHandle; 3],
-        container_width: f32,
-        viewport_width: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = *self.theme.effective().palette();
-        let name = provider["name"].as_str().unwrap_or_default();
-        let endpoint = short_endpoint(provider["endpoint"].as_str().unwrap_or_default());
-        let model = provider["model"].as_str().unwrap_or(CLI_DEFAULT_MODEL);
-        let metadata = provider["modelMetadata"]
-            .as_array()
-            .and_then(|models| models.iter().find(|row| row["id"] == model));
-        let model_name = metadata
-            .and_then(|row| row["displayName"].as_str())
-            .unwrap_or_else(|| model_label(model));
-        let model_sub = format!(
-            "{}{}{}",
-            metadata
-                .and_then(|row| row["displayName"].as_str())
-                .map(|_display| format!("{model} · "))
-                .unwrap_or_default(),
-            self.locale.text("默认模型", "Default model"),
-            if provider["hasApiKey"] == true {
-                self.locale.text(" · Key 已配置", " · Key configured")
-            } else {
-                ""
-            }
-        );
-        let (edit, switch) =
-            self.provider_actions(provider, current, switching, busy, controls, false, cx);
-        let layout = provider_row_layout(container_width, viewport_width, self.locale, current);
-        let logo = provider_row_logo(provider, self.is_dark());
-        let name_body = div()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(px(13.))
-                    .line_height(px(17.55))
-                    .font_weight(FontWeight(650.))
-                    .text_color(rgba(palette.settings.provider_text))
-                    .whitespace_normal()
-                    .child(name.to_owned())
-                    .when(current, |row| {
-                        row.child(
-                            div()
-                                .px(px(5.))
-                                .py(px(2.))
-                                .rounded_full()
-                                .text_size(px(8.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(rgba(palette.workspace.accent))
-                                .bg(rgba(palette.workspace.accent_soft))
-                                .child(self.locale.text("使用中", "In use")),
-                        )
-                    })
-                    .child(self.render_provider_window_badge(provider)),
             )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(15.4))
-                    .text_color(rgba(palette.workspace.muted))
-                    .whitespace_normal()
-                    .child(endpoint),
-            );
-        let model_body = div()
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.8))
-                    .font_weight(FontWeight(650.))
-                    .text_color(rgba(palette.settings.provider_text))
-                    .whitespace_normal()
-                    .child(model_name.to_owned()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(15.4))
-                    .text_color(rgba(palette.workspace.muted))
-                    .whitespace_normal()
-                    .child(model_sub),
-            );
-        let actions = div().child(edit).child(switch);
-        self.provider_row(
-            provider, current, is_last, layout, logo, name_body, model_body, actions,
-        )
-        .into_any_element()
-    }
-
-    fn provider_list_row(&self, provider: &Value, current: bool, is_last: bool) -> Stateful<Div> {
-        let palette = self.theme.effective().palette();
-        div()
-            .id(SharedString::from(format!(
-                "provider-card-{}",
-                provider["id"].as_str().unwrap_or_default()
-            )))
-            .flex()
-            .w_full()
-            .when(current, |row| {
-                row.rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(ACTIVE_PROVIDER_BOTTOM_EDGE_RGB))
-                    .bg(rgba(palette.settings.provider_selected))
-            })
-            .when(!current && !is_last, |row| {
-                row.border_b_1().border_color(rgba(palette.workspace.line))
-            })
-    }
-
-    /// Builds the one full-row track shared by API and subscription cards.
-    ///
-    /// The caller supplies only the cell *contents*; every width, gap, padding
-    /// and alignment decision comes from `layout`, so the name/model/actions
-    /// columns cannot drift between the two card kinds. `provider_list_row`
-    /// supplies the current-row 1px border; `layout.horizontal_padding` already
-    /// compensates for it, keeping the content box identical for every row.
-    fn provider_row(
-        &self,
-        provider: &Value,
-        current: bool,
-        is_last: bool,
-        layout: ProviderRowLayout,
-        logo: Div,
-        name: Div,
-        model: Div,
-        actions: Div,
-    ) -> Stateful<Div> {
-        let mut name_column = name
-            .flex()
-            .flex_col()
-            .gap(px(3.))
-            .min_w(px(layout.name_min_w))
-            .flex_basis(px(0.))
-            .flex_shrink();
-        name_column.style().flex_grow = Some(layout.name_grow);
-        let model_column = match layout.model {
-            ProviderModelSlot::Inline => {
-                let model_column = model
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .w_full()
-                    .min_w(px(layout.model_min_w));
-                name_column = name_column.child(model_column);
-                None
-            }
-            ProviderModelSlot::Column => {
-                let mut model_column = model
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .min_w(px(layout.model_min_w))
-                    .flex_basis(px(0.))
-                    .flex_shrink();
-                model_column.style().flex_grow = Some(layout.model_grow);
-                Some(model_column)
-            }
-            ProviderModelSlot::Hidden => None,
         };
-        let row = self
-            .provider_list_row(provider, current, is_last)
-            .flex()
-            .items_center()
-            .min_h(px(62.))
-            .gap(px(PROVIDER_ROW_GAP))
-            .px(px(layout.horizontal_padding))
-            .py(px(10.));
-        let actions = actions
+        let mut actions = div()
             .flex()
             .flex_none()
             .gap(px(PROVIDER_ACTIONS_GAP))
             .justify_end();
-        if layout.actions_below {
-            return row
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .items_start()
-                        .gap(px(PROVIDER_ROW_GAP))
-                        .child(logo)
-                        .child(name_column)
-                        .children(model_column),
+        if status == "needs-sign-in" {
+            let row = provider.clone();
+            let opener = controls[1].clone();
+            let sign_in = button("sign-in", self.locale.text("重新登录", "Sign in again"))
+                .text_color(rgba(palette.workspace.accent));
+            actions = actions.child(if busy {
+                sign_in
+                    .opacity(0.55)
+                    .cursor(CursorStyle::OperationNotAllowed)
+            } else {
+                wire_button(
+                    sign_in,
+                    &controls[1],
+                    6.,
+                    true,
+                    move |this, window, cx| {
+                        this.open_subscription_relogin(row.clone(), opener.clone(), window, cx)
+                    },
+                    cx,
                 )
-                .child(actions.w_full().flex_wrap());
-        }
-        row.child(logo)
-            .child(name_column)
-            .children(model_column)
-            .child(actions.w(px(layout.actions_min_w)))
-    }
-
-    fn subscription_card(
-        &self,
-        provider: &Value,
-        details: Option<&Value>,
-        current: bool,
-        is_last: bool,
-        container_width: f32,
-        viewport_width: f32,
-        switching: Option<&str>,
-        busy: bool,
-        refreshing: bool,
-        controls: &[FocusHandle; 3],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = *self.theme.effective().palette();
-        let subscription = &provider["subscription"];
-        let account = if subscription["account"].is_object() {
-            &subscription["account"]
-        } else {
-            details
-                .and_then(|details| details.get("account"))
-                .unwrap_or(&subscription["account"])
-        };
-        let status = account["status"].as_str().unwrap_or("ready");
-        let kind = subscription["provider"].as_str().unwrap_or("codex");
-        let quota = quota_text(kind, details, self.locale);
-        let status_label = match status {
-            "needs-sign-in" => self.locale.text("需要重新登录", "Sign in again"),
-            "account-unavailable" => self.locale.text("账号不可用", "Account unavailable"),
-            "router-not-running" => self
-                .locale
-                .text("模型路由未运行", "Model router is not running"),
-            _ => "",
-        };
-        let account_line = [account["email"].as_str(), account["plan"].as_str()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let opus_id = provider["modelMapping"]["opus"].as_str();
-        let models = subscription["modelMetadata"].as_array();
-        let opus = opus_id
-            .and_then(|id| models.and_then(|models| models.iter().find(|row| row["id"] == id)));
-        let model_name = opus
-            .and_then(|row| row["displayName"].as_str())
-            .or(opus_id)
-            .unwrap_or_else(|| {
-                model_label(provider["model"].as_str().unwrap_or(CLI_DEFAULT_MODEL))
             });
-        let missing_opus =
-            opus_id.is_some() && models.is_some_and(|models| !models.is_empty()) && opus.is_none();
-        let mut name_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.))
-            .text_size(px(13.))
-            .line_height(px(17.55))
-            .font_weight(FontWeight(650.))
-            .text_color(rgba(palette.settings.provider_text))
-            .whitespace_normal()
-            .child(provider["name"].as_str().unwrap_or_default().to_owned());
-        if current {
-            name_row = name_row.child(
-                div()
-                    .px(px(5.))
-                    .py(px(2.))
-                    .rounded_full()
-                    .text_size(px(8.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(rgba(palette.workspace.accent))
-                    .bg(rgba(palette.workspace.accent_soft))
-                    .child(self.locale.text("使用中", "In use")),
-            );
         }
-        if !status_label.is_empty() {
-            name_row = name_row.child(
-                div()
-                    .px(px(5.))
-                    .py(px(2.))
-                    .rounded_full()
-                    .text_size(px(8.))
-                    .line_height(px(10.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(rgb(DANGER_TEXT))
-                    .bg(rgb(DANGER_BG))
-                    .whitespace_nowrap()
-                    .child(status_label),
-            );
+        if is_subscription {
+            let refreshing = self.providers.refreshing_subscription(id);
+            let enabled = !busy && !refreshing && status == "ready";
+            let label = if refreshing {
+                self.locale.text("刷新中…", "Refreshing…")
+            } else {
+                self.locale.text("刷新模型", "Refresh models")
+            };
+            let refresh = button("refresh", label);
+            let id = id.to_owned();
+            let refresh = if enabled {
+                wire_button(
+                    refresh.hover(|style| style.bg(rgba(palette.workspace.panel))),
+                    &controls[2],
+                    6.,
+                    true,
+                    move |this, _, cx| {
+                        this.providers.dismiss_notice();
+                        this.providers.refresh_subscription_models(&id, this.locale);
+                        cx.notify();
+                    },
+                    cx,
+                )
+            } else {
+                refresh
+                    .opacity(0.55)
+                    .cursor(CursorStyle::OperationNotAllowed)
+            };
+            actions = actions.child(mark_provider(refresh, "refresh-models", label, enabled));
         }
-        name_row = name_row.child(self.render_provider_window_badge(provider));
-        let mut details = div().child(name_row);
-        if !account_line.is_empty() {
-            details = details.child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(15.4))
-                    .text_color(rgba(palette.workspace.muted))
-                    .whitespace_normal()
-                    .child(account_line),
-            );
-        }
-        if !quota.is_empty() {
-            details = details.child(mark_provider(
-                div()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .text_color(rgba(palette.workspace.muted))
-                    .whitespace_normal()
-                    .child(quota.clone()),
-                "quota",
-                quota,
-                true,
-            ));
-        }
-        if status == "account-unavailable"
-            && let Some(reason) = account["reason"].as_str()
-        {
-            details = details.child(
-                div()
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .text_color(rgba(palette.workspace.muted))
-                    .whitespace_normal()
-                    .child(reason.to_owned()),
-            );
-        }
-        let logo = provider_row_logo(provider, self.is_dark()).mt(px(1.));
-        let model_body = div()
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.8))
-                    .font_weight(FontWeight(650.))
-                    .text_color(rgba(palette.settings.provider_text))
-                    .whitespace_normal()
-                    .child(model_name.to_owned()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(15.4))
-                    .text_color(rgba(palette.workspace.muted))
-                    .whitespace_normal()
-                    .child(format!(
-                        "默认模型{}",
-                        if missing_opus { " · 不可用" } else { "" }
-                    )),
-            );
-        let (edit, switch) = self.provider_actions(
-            provider,
-            current,
-            switching,
-            busy,
-            controls,
-            status == "needs-sign-in",
-            cx,
-        );
-        let refresh_disabled = busy
-            || refreshing
-            || switching.is_some()
-            || matches!(
-                status,
-                "needs-sign-in" | "account-unavailable" | "router-not-running"
-            );
-        let refresh_label = if refreshing {
-            self.locale.text("刷新中…", "Refreshing…")
-        } else {
-            self.locale.text("刷新模型", "Refresh models")
-        };
-        let mut refresh = div()
-            .id("subscription-refresh-models")
-            .h(px(34.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(8.))
-            .rounded(px(6.))
-            .text_size(px(12.))
-            .font_weight(FontWeight(600.))
-            .text_color(rgba(palette.workspace.muted))
-            .whitespace_nowrap()
-            .child(refresh_label);
-        if refresh_disabled {
-            refresh = refresh
-                .opacity(0.55)
-                .cursor(CursorStyle::OperationNotAllowed);
-        } else {
-            let provider_id = provider["id"].as_str().unwrap_or_default().to_owned();
-            refresh = refresh
-                .cursor_pointer()
-                .hover(|style| style.bg(rgba(palette.workspace.panel)));
-            refresh = wire_button(
-                refresh,
-                &controls[2],
-                6.,
-                true,
-                move |this, _, cx| {
-                    this.providers.dismiss_notice();
-                    this.providers
-                        .refresh_subscription_models(&provider_id, this.locale);
-                    cx.notify();
-                },
-                cx,
-            );
-        }
-        let layout = provider_row_layout(container_width, viewport_width, self.locale, current);
-        let actions = div()
-            .child(mark_provider(
-                refresh,
-                "refresh-models",
-                refresh_label,
-                !refresh_disabled,
-            ))
-            .child(edit)
-            .child(switch);
-        self.provider_row(
-            provider, current, is_last, layout, logo, details, model_body, actions,
-        )
-        .items_start()
-        .min_h(px(if status == "account-unavailable" {
-            120.
-        } else {
-            80.
-        }))
-        .into_any_element()
+        actions.child(edit)
     }
 
     fn shell_width(&self, window: &Window) -> f32 {
@@ -7480,15 +7130,19 @@ fn globe_icon(size: f32, color: u32) -> AnyElement {
 }
 
 impl SettingsShell {
+    fn can_delete_provider(&self, id: Option<&str>) -> bool {
+        self.providers.custom_provider(id).is_some()
+            && id.is_some_and(|id| !self.assignments.provider_in_use(id, &self.providers))
+    }
+
     fn editor_request_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_busy() {
-            return;
-        }
-        if let Some(editor) = &mut self.editor
-            && self
-                .providers
-                .deletable_provider(editor.draft.id.as_deref())
-                .is_some()
+        let id = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.draft.id.as_deref());
+        if !self.editor_busy()
+            && self.can_delete_provider(id)
+            && let Some(editor) = &mut self.editor
         {
             editor.ask_confirmation(ConfirmKind::Delete, window, cx);
         }
@@ -7498,21 +7152,18 @@ impl SettingsShell {
         if self.editor_busy() {
             return;
         }
-        let Some(editor) = &mut self.editor else {
+        let Some(editor) = &self.editor else {
             return;
         };
         match editor.confirm {
             Some(ConfirmKind::Close) => self.close_editor(window, cx),
             Some(ConfirmKind::Back) => self.editor_back_to_pick(window, cx),
             Some(ConfirmKind::Delete) => {
-                editor.error = None;
-                if !editor
-                    .draft
-                    .id
-                    .as_deref()
-                    .is_some_and(|id| self.providers.delete(id))
+                let id = editor.draft.id.clone();
+                if !self.can_delete_provider(id.as_deref())
+                    || !id.as_deref().is_some_and(|id| self.providers.delete(id))
                 {
-                    self.apply_update(ProviderUpdate::DeleteFailed, window, cx);
+                    self.apply_update(ProviderUpdate::DeleteFailed(None), window, cx);
                 }
                 cx.notify();
             }
@@ -7653,14 +7304,17 @@ impl SettingsShell {
                 }
                 order.push(editor.focus.name.clone());
                 if !work.is_codex() && (!subscription || !work.available_models().is_empty()) {
-                    for index in 0..ROLES.len() {
-                        if editor.manual_mappings[index] {
-                            order.push(editor.focus.mappings[index].clone());
-                            order.push(editor.focus.manual_links[index].clone());
-                        } else {
-                            order.push(editor.focus.mapping_choices[index].clone());
+                    order.push(editor.focus.recommendations.clone());
+                    if editor.recommendations_open {
+                        for index in 0..ROLES.len() {
+                            if editor.manual_mappings[index] {
+                                order.push(editor.focus.mappings[index].clone());
+                                order.push(editor.focus.manual_links[index].clone());
+                            } else {
+                                order.push(editor.focus.mapping_choices[index].clone());
+                            }
+                            order.push(editor.focus.efforts[index].clone());
                         }
-                        order.push(editor.focus.efforts[index].clone());
                     }
                     order.extend(editor.focus.context_modes.iter().cloned());
                 }
@@ -7668,16 +7322,14 @@ impl SettingsShell {
                     order.push(editor.focus.keep_editing.clone());
                     order.push(editor.focus.confirm_action.clone());
                 }
-                if self
-                    .providers
-                    .deletable_provider(editor.draft.id.as_deref())
-                    .is_some()
-                {
+                if self.can_delete_provider(editor.draft.id.as_deref()) {
                     order.push(editor.focus.delete.clone());
                 }
                 if provider_editor_can_save(&work) {
                     order.push(editor.focus.save.clone());
-                    order.push(editor.focus.save_switch.clone());
+                    if work.id.is_none() && self.assignments.ready(&self.providers) {
+                        order.push(editor.focus.add_all.clone());
+                    }
                 }
             }
         }
@@ -7926,137 +7578,8 @@ impl SettingsShell {
                 .child(div().flex_1())
                 .child(cancel)
                 .child(next)
-        } else if editor.subscription.is_some() {
-            self.subscription_models_footer(editor, &work, save_enabled, &colors, cx)
-        } else if editing {
-            let delete = self
-                .providers
-                .deletable_provider(editor.draft.id.as_deref())
-                .map(|_| {
-                    let button = div()
-                        .id("provider-setup-delete")
-                        .min_h(px(42.))
-                        .flex()
-                        .items_center()
-                        .pr(px(12.))
-                        .text_size(px(13.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(rgba(colors.error_text))
-                        .child(self.locale.text("删除", "Delete"));
-                    let button = if busy {
-                        button
-                            .opacity(0.55)
-                            .cursor(CursorStyle::OperationNotAllowed)
-                    } else {
-                        wire_dialog_button(
-                            button.cursor_pointer().hover(|style| style.underline()),
-                            &editor.focus.delete,
-                            7.,
-                            self.keyboard_focus,
-                            |this, window, cx| this.editor_request_delete(window, cx),
-                            cx,
-                        )
-                    };
-                    mark_provider(button, "delete", self.locale.text("删除", "Delete"), !busy)
-                });
-            let save = dialog_button(
-                "provider-setup-save",
-                if self.providers.saving() {
-                    self.locale.text("保存中…", "Saving…")
-                } else {
-                    self.locale.text("保存", "Save")
-                },
-                true,
-                save_enabled,
-                &editor.focus.save,
-                self.keyboard_focus,
-                &colors,
-                cx,
-                |this, window, cx| this.editor_save(false, window, cx),
-            );
-            let save_switch = dialog_button(
-                "provider-setup-save-switch",
-                if self.providers.saving() {
-                    self.locale.text("保存中…", "Saving…")
-                } else {
-                    self.locale.text("保存并切换", "Save and switch")
-                },
-                false,
-                save_enabled,
-                &editor.focus.save_switch,
-                self.keyboard_focus,
-                &colors,
-                cx,
-                |this, window, cx| this.editor_save(true, window, cx),
-            );
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(26.))
-                .py(px(16.))
-                .border_t_1()
-                .border_color(rgba(colors.footer_line))
-                .bg(rgba(colors.dialog))
-                .children(delete)
-                .child(div().flex_1())
-                .child(mark_provider(
-                    div().child(save),
-                    "save",
-                    self.locale.text("保存", "Save"),
-                    save_enabled,
-                ))
-                .child(mark_provider(
-                    div().child(save_switch),
-                    "save-switch",
-                    self.locale.text("保存并切换", "Save and switch"),
-                    save_enabled,
-                ))
         } else {
-            let save_only = dialog_button(
-                "provider-setup-save-only",
-                if busy {
-                    self.locale.text("保存中…", "Saving…")
-                } else {
-                    self.locale.text("仅保存", "Save only")
-                },
-                false,
-                save_enabled,
-                &editor.focus.save,
-                self.keyboard_focus,
-                &colors,
-                cx,
-                |this, window, cx| this.editor_save(false, window, cx),
-            );
-            let add_use = dialog_button(
-                "provider-setup-add-use",
-                if busy {
-                    self.locale.text("处理中…", "Working…")
-                } else {
-                    self.locale.text("添加并使用", "Add and use")
-                },
-                true,
-                save_enabled,
-                &editor.focus.save_switch,
-                self.keyboard_focus,
-                &colors,
-                cx,
-                |this, window, cx| this.editor_save(true, window, cx),
-            );
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(26.))
-                .py(px(16.))
-                .border_t_1()
-                .border_color(rgba(colors.footer_line))
-                .bg(rgba(colors.dialog))
-                .child(div().flex_1())
-                .child(save_only)
-                .child(add_use)
+            self.editor_form_footer(editor, &work, save_enabled, &colors, cx)
         };
 
         let mut panel = div()
@@ -8627,7 +8150,7 @@ impl SettingsShell {
         footer
     }
 
-    fn subscription_models_footer(
+    fn editor_form_footer(
         &self,
         editor: &Editor,
         work: &ProviderDraft,
@@ -8635,27 +8158,24 @@ impl SettingsShell {
         colors: &EditorColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let busy = self.providers.saving();
+        let busy = self.editor_busy();
         let editing = work.id.is_some();
+        let can_delete = !busy && self.can_delete_provider(work.id.as_deref());
+        let label = self.locale.text("删除", "Delete");
         let delete = self
             .providers
-            .deletable_provider(editor.draft.id.as_deref())
+            .custom_provider(work.id.as_deref())
             .map(|_| {
                 let button = div()
-                    .id("subscription-delete")
-                    .min_h(px(42.))
+                    .id("provider-setup-delete")
+                    .min_h(px(38.))
                     .flex()
                     .items_center()
-                    .pr(px(12.))
                     .text_size(px(13.))
                     .font_weight(FontWeight(600.))
                     .text_color(rgba(colors.error_text))
-                    .child(self.locale.text("删除", "Delete"));
-                let button = if busy {
-                    button
-                        .opacity(0.55)
-                        .cursor(CursorStyle::OperationNotAllowed)
-                } else {
+                    .child(label);
+                let button = if can_delete {
                     wire_dialog_button(
                         button.cursor_pointer().hover(|style| style.underline()),
                         &editor.focus.delete,
@@ -8664,16 +8184,23 @@ impl SettingsShell {
                         |this, window, cx| this.editor_request_delete(window, cx),
                         cx,
                     )
+                } else {
+                    button
+                        .opacity(0.55)
+                        .cursor(CursorStyle::OperationNotAllowed)
                 };
-                mark_provider(button, "delete", self.locale.text("删除", "Delete"), !busy)
+                mark_provider(button, "delete", label, can_delete)
             });
+        let blocked = delete.is_some() && !can_delete && !busy;
         let save_label = if busy {
             self.locale.text("保存中…", "Saving…")
-        } else {
+        } else if editing {
             self.locale.text("保存", "Save")
+        } else {
+            self.locale.text("仅保存", "Save only")
         };
         let save = dialog_button(
-            "subscription-save",
+            "provider-setup-save",
             save_label,
             editing,
             save_enabled,
@@ -8683,41 +8210,59 @@ impl SettingsShell {
             cx,
             |this, window, cx| this.editor_save(false, window, cx),
         );
-        let save_switch = dialog_button(
-            "subscription-save-switch",
-            save_label,
-            !editing,
-            save_enabled,
-            &editor.focus.save_switch,
-            self.keyboard_focus,
-            colors,
-            cx,
-            |this, window, cx| this.editor_save(true, window, cx),
-        );
+        let add_all = (!editing).then(|| {
+            let label = self
+                .locale
+                .text("添加并全部使用", "Add and use for all tiers");
+            mark_provider(
+                div().child(dialog_button(
+                    "provider-setup-add-all",
+                    label,
+                    true,
+                    save_enabled && self.assignments.ready(&self.providers),
+                    &editor.focus.add_all,
+                    self.keyboard_focus,
+                    colors,
+                    cx,
+                    |this, window, cx| this.editor_save(true, window, cx),
+                )),
+                "add-all",
+                label,
+                save_enabled,
+            )
+        });
         div()
             .flex_none()
             .flex()
-            .items_center()
-            .gap(px(10.))
+            .flex_col()
+            .gap(px(4.))
             .px(px(26.))
-            .py(px(16.))
+            .py(px(14.))
             .border_t_1()
             .border_color(rgba(colors.footer_line))
             .bg(rgba(colors.dialog))
-            .children(delete)
-            .child(div().flex_1())
-            .child(mark_provider(
-                div().child(save),
-                "save",
-                save_label,
-                save_enabled,
-            ))
-            .child(mark_provider(
-                div().child(save_switch),
-                "save-switch",
-                self.locale.text("保存并切换", "Save and switch"),
-                save_enabled,
-            ))
+            .when(blocked, |footer| {
+                footer.child(help_text(self.locale.text(
+                "当前有模型分配正在使用此通道，请先在模型分配中更换后再删除。",
+                "This provider is assigned to a model. Change the assignment before deleting it.",
+            ), colors))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .children(delete)
+                    .child(div().flex_1())
+                    .child(mark_provider(
+                        div().child(save),
+                        "save",
+                        save_label,
+                        save_enabled,
+                    ))
+                    .children(add_all),
+            )
     }
 
     fn render_pick_body(
@@ -9131,117 +8676,152 @@ impl SettingsShell {
                 &colors,
             ));
         } else if !work.is_codex() {
-            let mut roles = div().flex().flex_col().gap(px(10.)).mt(px(4.));
-            for index in 0..ROLES.len() {
-                let current = work.model_mapping[index].trim();
-                let known = models.iter().any(|row| row["id"] == current);
-                let model = if editor.manual_mappings[index] {
-                    let label = self.locale.text("从列表选择", "Choose from list");
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(rename_field(
-                            editor.mappings[index].clone(),
-                            38.,
-                            10.,
-                            window,
-                            &colors,
-                            cx,
-                        ))
-                        .child(mark_provider(
-                            div().child(link_button(
-                                SharedString::from(format!("provider-mapping-list-{index}")),
-                                label,
-                                &editor.focus.manual_links[index],
-                                self.keyboard_focus,
-                                FocusRingStyle::Dialog,
+            let caption = self.locale.text(
+                "默认推荐模型（一键全切时使用）",
+                "Recommended models for Apply to all",
+            );
+            let disclosure = wire_dialog_button(
+                div().id("provider-recommendations").flex().items_center().gap(px(6.)).mt(px(12.))
+                    .text_size(px(12.)).font_weight(FontWeight(600.)).text_color(rgba(colors.link))
+                    .hover(|style| style.underline())
+                    .child(caption)
+                    .child(icon(
+                        if editor.recommendations_open { "chevron-up" } else { "chevron-down" },
+                        12., colors.muted >> 8,
+                    )),
+                &editor.focus.recommendations, 5., self.keyboard_focus,
+                |this, _, cx| {
+                    if let Some(editor) = &mut this.editor {
+                        editor.recommendations_open = !editor.recommendations_open;
+                        editor.select_open = None;
+                    }
+                    cx.notify();
+                },
+                cx,
+            );
+            body = body.child(mark_provider(disclosure, "recommendations", caption, true));
+            if !editor.recommendations_open && !provider_editor_can_save(work) {
+                body = body.child(provider_inline_error(
+                    self.locale.text(
+                        "请展开检查推荐模型和推理强度。",
+                        "Expand to review the recommended models and reasoning effort.",
+                    ),
+                    &colors,
+                ));
+            }
+            if editor.recommendations_open {
+                let mut roles = div().flex().flex_col().gap(px(10.)).mt(px(4.));
+                for index in 0..ROLES.len() {
+                    let current = work.model_mapping[index].trim();
+                    let known = models.iter().any(|row| row["id"] == current);
+                    let model = if editor.manual_mappings[index] {
+                        let label = self.locale.text("从列表选择", "Choose from list");
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(rename_field(
+                                editor.mappings[index].clone(),
+                                38.,
+                                10.,
+                                window,
                                 &colors,
                                 cx,
-                                move |this, window, cx| {
-                                    this.set_manual_mapping(index, false, window, cx)
-                                },
-                            )),
-                            format!("mapping-list-{index}"),
-                            label,
-                            !busy,
-                        ))
-                } else {
-                    self.provider_select_trigger(
-                        editor,
-                        work,
-                        ProviderSelect::Mapping(index),
-                        &colors,
-                        cx,
-                    )
-                };
-                let row = div()
-                    .flex()
-                    .items_start()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .flex_none()
-                            .pt(px(11.))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(rgba(colors.role_text))
-                            .child(ROLE_LABELS[index]),
-                    )
-                    .child(div().flex_1().min_w_0().child(model))
-                    .child(self.provider_select_trigger(
-                        editor,
-                        work,
-                        ProviderSelect::Effort(index),
-                        &colors,
-                        cx,
-                    ));
-                let mut column = div().flex().flex_col().gap(px(5.)).child(row);
-                if subscription && !known && !current.is_empty() {
-                    column = column.child(self.provider_effort_error(
-                        self.locale.text(
-                            "模型已不可用；原选择已保留，请重新选择。",
-                            "Model is unavailable. Your selection was kept; choose another model.",
-                        ),
-                        index,
-                        &colors,
-                    ));
-                } else if !work.effort_supported(index, &work.effort_mapping[index]) {
-                    column = column.child(self.provider_effort_error(
-                        self.locale.text(
-                            "该模型不支持当前推理强度。",
-                            "This model does not support the selected reasoning effort.",
-                        ),
-                        index,
-                        &colors,
-                    ));
+                            ))
+                            .child(mark_provider(
+                                div().child(link_button(
+                                    SharedString::from(format!("provider-mapping-list-{index}")),
+                                    label,
+                                    &editor.focus.manual_links[index],
+                                    self.keyboard_focus,
+                                    FocusRingStyle::Dialog,
+                                    &colors,
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.set_manual_mapping(index, false, window, cx)
+                                    },
+                                )),
+                                format!("mapping-list-{index}"),
+                                label,
+                                !busy,
+                            ))
+                    } else {
+                        self.provider_select_trigger(
+                            editor,
+                            work,
+                            ProviderSelect::Mapping(index),
+                            &colors,
+                            cx,
+                        )
+                    };
+                    let row = div()
+                        .flex()
+                        .items_start()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .w(px(58.))
+                                .flex_none()
+                                .pt(px(11.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(rgba(colors.role_text))
+                                .child(ROLE_LABELS[index]),
+                        )
+                        .child(div().flex_1().min_w_0().child(model))
+                        .child(self.provider_select_trigger(
+                            editor,
+                            work,
+                            ProviderSelect::Effort(index),
+                            &colors,
+                            cx,
+                        ));
+                    let mut column = div().flex().flex_col().gap(px(5.)).child(row);
+                    if subscription && !known && !current.is_empty() {
+                        column = column.child(self.provider_effort_error(
+                            self.locale.text(
+                                "模型已不可用；原选择已保留，请重新选择。",
+                                "Model is unavailable. Your selection was kept; choose another model.",
+                            ),
+                            index,
+                            &colors,
+                        ));
+                    } else if !work.effort_supported(index, &work.effort_mapping[index]) {
+                        column = column.child(self.provider_effort_error(
+                            self.locale.text(
+                                "该模型不支持当前推理强度。",
+                                "This model does not support the selected reasoning effort.",
+                            ),
+                            index,
+                            &colors,
+                        ));
+                    }
+                    roles = roles.child(column);
                 }
-                roles = roles.child(column);
+                let effort_models = work.available_models();
+                let known_efforts = work
+                    .model_mapping
+                    .iter()
+                    .filter(|id| {
+                        !work.ignore_model_efforts
+                            && effort_models
+                                .iter()
+                                .any(|row| row["id"] == id.trim() && row["supportedEfforts"].is_array())
+                    })
+                    .count();
+                if known_efforts < ROLES.len() {
+                    let hint = if known_efforts > 0 && !subscription {
+                        self.locale.text(
+                            "已获取模型的推理强度来自接口返回范围；其余模型仍为候选，待服务确认。",
+                            "Fetched models use their returned effort ranges; other models remain candidates pending service confirmation.",
+                        )
+                    } else {
+                        self.effort_fallback()
+                    };
+                    roles = roles.child(help_text(hint, &colors));
+                }
+                body = body.child(roles);
             }
-            let effort_models = work.available_models();
-            let known_efforts = work
-                .model_mapping
-                .iter()
-                .filter(|id| {
-                    !work.ignore_model_efforts
-                        && effort_models
-                            .iter()
-                            .any(|row| row["id"] == id.trim() && row["supportedEfforts"].is_array())
-                })
-                .count();
-            if known_efforts < ROLES.len() {
-                let hint = if known_efforts > 0 && !subscription {
-                    self.locale.text(
-                        "已获取模型的推理强度来自接口返回范围；其余模型仍为候选，待服务确认。",
-                        "Fetched models use their returned effort ranges; other models remain candidates pending service confirmation.",
-                    )
-                } else {
-                    self.effort_fallback()
-                };
-                roles = roles.child(help_text(hint, &colors));
-            }
-            body = body.child(roles);
             body = body.child(self.render_context_picker(editor, work, &models, &colors, cx));
         }
         if !subscription {
@@ -9291,7 +8871,7 @@ impl SettingsShell {
             let (title, description, action_id, action) = if deleting {
                 let name = self
                     .providers
-                    .deletable_provider(editor.draft.id.as_deref())
+                    .custom_provider(editor.draft.id.as_deref())
                     .and_then(|provider| provider["name"].as_str())
                     .unwrap_or(&editor.draft.name);
                 (
@@ -10009,7 +9589,11 @@ impl SettingsShell {
             self.locale,
         );
         mark_provider(
-            context_window_badge_view(label.clone()),
+            context_window_badge_view(label.clone()).when(self.is_dark(), |badge| {
+                let workspace = self.theme.effective().palette().workspace;
+                badge.text_color(rgba(workspace.accent)).border_color(rgba(workspace.accent_line))
+                    .bg(rgba(workspace.accent_soft))
+            }),
             format!(
                 "provider-window-badge-{}",
                 provider["id"].as_str().unwrap_or_default()
@@ -10780,18 +10364,6 @@ mod provider_row_layout_tests {
             | channel(color.a)
     }
 
-    fn minimum_row_width(layout: ProviderRowLayout) -> f32 {
-        let (model, gaps) = match layout.model {
-            ProviderModelSlot::Column => (layout.model_min_w, 3.),
-            ProviderModelSlot::Inline | ProviderModelSlot::Hidden => (0., 2.),
-        };
-        PROVIDER_LOGO_SIZE
-            + layout.name_min_w
-            + model
-            + layout.actions_min_w
-            + PROVIDER_ROW_GAP * gaps
-    }
-
     #[::core::prelude::v1::test]
     fn notice_card_uses_rgb_surfaces_and_provider_setup_geometry() {
         // `rgba` reads 0x00eaf4ff from the 24-bit constant, i.e. zero red and
@@ -10862,91 +10434,10 @@ mod provider_row_layout_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn provider_row_layout_uses_the_same_940_and_640_rules() {
-        let column = provider_row_layout(1000., 1200., InterfaceLocale::Chinese, false);
-        assert_eq!(column.model, ProviderModelSlot::Column);
-        assert_eq!(column.name_min_w, 150.);
-        assert_eq!(column.model_min_w, 130.);
-        assert_eq!(column.name_grow, 1.2);
-        assert_eq!(column.model_grow, 1.);
-
-        let hidden = provider_row_layout(1000., 940., InterfaceLocale::Chinese, false);
-        assert_eq!(hidden.model, ProviderModelSlot::Hidden);
-        let visible_again = provider_row_layout(1000., 941., InterfaceLocale::Chinese, false);
-        assert_eq!(visible_again.model, ProviderModelSlot::Column);
-
-        let stacked = provider_row_layout(640., 1200., InterfaceLocale::Chinese, false);
-        assert_eq!(stacked.model, ProviderModelSlot::Inline);
-        assert_eq!(stacked.name_min_w, 0.);
-        assert_eq!(stacked.model_min_w, 0.);
-        // The container rule wins over the viewport rule.
-        let stacked_narrow = provider_row_layout(640., 940., InterfaceLocale::Chinese, false);
-        assert_eq!(stacked_narrow.model, ProviderModelSlot::Inline);
-
-        let just_above = provider_row_layout(641., 1200., InterfaceLocale::Chinese, false);
-        assert_eq!(just_above.model, ProviderModelSlot::Column);
-    }
-
-    #[::core::prelude::v1::test]
-    fn provider_row_layout_offsets_current_border_with_padding() {
-        let normal = provider_row_layout(1000., 1200., InterfaceLocale::Chinese, false);
-        let current = provider_row_layout(1000., 1200., InterfaceLocale::Chinese, true);
-        assert_eq!(normal.horizontal_padding, 12.);
-        assert_eq!(current.horizontal_padding, 11.);
-        assert_eq!(
-            normal.horizontal_padding,
-            current.horizontal_padding + PROVIDER_ROW_BORDER_W
-        );
-
-        // Both rows expose the same content width even though the current row
-        // adds one border pixel on each side.
-        let outer = 500.;
-        let normal_content = outer - 2. * normal.horizontal_padding;
-        let current_content = outer - 2. * current.horizontal_padding - 2. * PROVIDER_ROW_BORDER_W;
-        assert_eq!(normal_content, current_content);
-        assert_eq!(normal.actions_min_w, current.actions_min_w);
-    }
-
-    #[::core::prelude::v1::test]
-    fn provider_row_actions_min_width_covers_the_widest_labels() {
-        assert_eq!(provider_actions_min_width(InterfaceLocale::Chinese), 200.);
-        assert_eq!(provider_actions_min_width(InterfaceLocale::English), 290.);
-        let container_width = 641.;
-        let zh = provider_row_layout(container_width, 1200., InterfaceLocale::Chinese, false);
-        let en = provider_row_layout(container_width, 1200., InterfaceLocale::English, false);
-        assert_eq!(zh.actions_min_w, 200.);
-        assert_eq!(en.actions_min_w, 290.);
-        let available = container_width - 2. - 2. * PROVIDER_ROW_PAD_X;
-        assert!(minimum_row_width(zh) <= available);
-
-        let overflow = minimum_row_width(en) - available;
-        assert!(overflow > 0. && overflow <= 20.);
-        // Electron's four-column grid also exceeds its width budget at 641px
-        // with the estimated single-line English labels. Allow the small
-        // overflow so buttons stay readable and the model columns stay aligned.
-        let electron_actions = 94. + 24. + 87. + 3. * (2. * 9. + 2.) + 2. * 5.;
-        let electron_tracks = 34. + 150. + 130. + 3. * 11. + electron_actions;
-        let electron_available = container_width - 2. - 2. * 14.;
-        assert_eq!(overflow > 0., electron_tracks > electron_available);
-    }
-
-    #[::core::prelude::v1::test]
-    fn provider_actions_move_below_details_when_the_settings_columns_leave_too_little_room() {
-        // The same 1024px screen gives the app about 1008 or 804 logical pixels.
-        for (viewport, width, actions_below) in [
-            (1008., 516., false),
-            (804., 362., true),
-            (720., 278., true),
-        ] {
-            assert_eq!(provider_container_width(viewport), width);
-            for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
-                for current in [false, true] {
-                    let layout = provider_row_layout(width, viewport, locale, current);
-                    assert_eq!(layout.model, ProviderModelSlot::Inline);
-                    assert_eq!(layout.actions_below, actions_below, "{viewport} {locale:?}");
-                }
-            }
-        }
+    fn provider_actions_wrap_when_the_content_column_is_too_narrow() {
+        assert!(provider_actions_below(360., 253.));
+        assert!(!provider_actions_below(360., 56.));
+        assert!(!provider_actions_below(560., 253.));
     }
 }
 
@@ -11226,6 +10717,7 @@ impl SettingsShell {
             "custom" => &focus.custom,
             "next" => &focus.next,
             "fetch" => &focus.fetch,
+            "recommendations" => &focus.recommendations,
             "search" => &focus.model_search,
             "reveal" => &focus.reveal,
             "name" => &focus.name,
@@ -11249,7 +10741,7 @@ impl SettingsShell {
             "context-maximum" => &focus.context_modes[2],
             "delete" => &focus.delete,
             "save" => &focus.save,
-            "save-switch" => &focus.save_switch,
+            "add-all" => &focus.add_all,
             "keep-editing" => &focus.keep_editing,
             "discard" => &focus.confirm_action,
             _ => panic!("Unknown provider editor control: {control}"),

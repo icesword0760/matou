@@ -4347,7 +4347,6 @@ impl Workspace {
                     SettingsShellEvent::SaveLocale(preference) => {
                         this.save_interface_locale(*preference, window, cx);
                     }
-                    SettingsShellEvent::ProviderActivated => {}
                     SettingsShellEvent::SaveTheme(preference) => this.save_theme(*preference, cx),
                     SettingsShellEvent::SetSystemNotifications(enabled) => {
                         if this.read_only.is_none() {
@@ -4598,7 +4597,7 @@ impl Workspace {
         if self
             .settings
             .as_ref()
-            .is_some_and(|(settings, _)| settings.read(cx).is_switching())
+            .is_some_and(|(settings, _)| settings.read(cx).allocation_saving())
         {
             return false;
         }

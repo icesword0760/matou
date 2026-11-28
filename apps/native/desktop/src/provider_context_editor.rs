@@ -370,45 +370,12 @@ pub fn context_multi_model_hint(locale: InterfaceLocale) -> &'static str {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderSwitchImpact {
-    pub title: String,
-    pub body: &'static str,
-}
-
-/// Frozen `i18n/messages/hierarchyShell.ts:189–191,462–464`.
-pub fn provider_switch_impact(locale: InterfaceLocale, app_name: &str) -> ProviderSwitchImpact {
-    ProviderSwitchImpact {
-        title: match locale {
-            InterfaceLocale::Chinese => format!("切换会影响所有 {app_name} 窗口。"),
-            InterfaceLocale::English => format!("Switching affects every {app_name} window."),
-        },
-        body: locale.text(
-            "所有 Claude Code 会话跟随全局供应商；暂缓会话就绪后自动切换，旧会话再次打开时也会应用，历史保留。上下文窗口可在「编辑」中设置。",
-            "All Claude Code sessions follow the global provider. Deferred sessions switch when ready, and reopened sessions apply it while preserving history. Configure context windows in Edit.",
-        ),
-    }
-}
-
-/// Frozen `hierarchy.css:1135–1136` and `provider-setup.css:118`.
-/// The last card has no row border. Active cards in other positions
-/// override the color of the existing 1 px bottom divider.
-pub const ACTIVE_PROVIDER_BOTTOM_EDGE_RGB: u32 = 0x6aa1ee;
-pub const PROVIDER_BOTTOM_EDGE_WIDTH: f32 = 1.;
-
-pub fn active_provider_bottom_edge(active: bool, is_last: bool) -> Option<u32> {
-    (active && !is_last).then_some(ACTIVE_PROVIDER_BOTTOM_EDGE_RGB)
-}
-
 /// One reusable editor row for a provider's custom context window.
 ///
 /// `saved` is the currently persisted override; `on_save` receives `None` when
 /// the field is empty and `Some(tokens)` for a valid custom value. The callback
 /// is invoked only for a changed value, and only its `Ok` result updates the
 /// badge. A rejected save keeps the draft and shows the form's message.
-///
-/// Place [`provider_switch_impact_row`] below this row to show the frozen
-/// provider-switch impact copy.
 pub struct ProviderContextEditorRow {
     form: ContextWindowForm,
     input: Entity<RenameInput>,
@@ -699,33 +666,6 @@ pub fn context_window_badge_view(label: String) -> Div {
         .child(crate::ui_text::ui_text(label))
 }
 
-/// Provider-switch note with inline emphasis, as in `hierarchy.css:1162–1163,
-/// 1207` and the provider settings size override in `provider-setup.css:131`.
-pub fn provider_switch_impact_row(locale: InterfaceLocale, app_name: &str, dark: bool) -> Div {
-    let impact = provider_switch_impact(locale, app_name);
-    let colors = ContextRowColors::new(dark);
-    let title_length = impact.title.len();
-    let message = StyledText::new(format!("{} {}", impact.title, impact.body)).with_highlights([(
-        0..title_length,
-        HighlightStyle {
-            color: Some(rgb(colors.impact_title).into()),
-            font_weight: Some(FontWeight::BOLD),
-            ..Default::default()
-        },
-    )]);
-    div()
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .mt(px(11.))
-        .mx(px(2.))
-        .text_size(px(11.))
-        .line_height(gpui::relative(1.7))
-        .text_color(rgb(colors.muted))
-        .child(div().flex_none().child(crate::ui_text::ui_text("ⓘ")))
-        .child(div().min_w_0().flex_1().whitespace_normal().child(message))
-}
-
 fn focus_ring(color: u32, spread: f32) -> BoxShadow {
     BoxShadow {
         color: rgba(color).into(),
@@ -739,7 +679,6 @@ fn focus_ring(color: u32, spread: f32) -> BoxShadow {
 struct ContextRowColors {
     title: u32,
     muted: u32,
-    impact_title: u32,
     input_border: u32,
     input_background: u32,
     input_focus_line: u32,
@@ -755,7 +694,6 @@ impl ContextRowColors {
             Self {
                 title: 0xdde2e8,
                 muted: 0x8d96a2,
-                impact_title: 0xa3abb5,
                 input_border: 0xffffff26,
                 input_background: 0xffffff0b,
                 input_focus_line: 0x5b9eeb47,
@@ -770,7 +708,6 @@ impl ContextRowColors {
             Self {
                 title: 0x344257,
                 muted: 0x7e8794,
-                impact_title: 0x6a7481,
                 input_border: 0x424b5829,
                 input_background: 0xffffffe0,
                 input_focus_line: 0x347fd647,
@@ -982,32 +919,5 @@ mod tests {
             provider_context_model_ids(&api),
             ["default-model", "role-model"]
         );
-    }
-
-    // Copy and divider expectations extracted from archive/electron-0.2-final (1c2cfd73).
-    #[test]
-    fn impact_copy_and_active_card_edge_match_frozen_values() {
-        for (locale, title, body) in [
-            (
-                Chinese,
-                "切换会影响所有 Matou Test 窗口。",
-                "所有 Claude Code 会话跟随全局供应商；暂缓会话就绪后自动切换，旧会话再次打开时也会应用，历史保留。上下文窗口可在「编辑」中设置。",
-            ),
-            (
-                English,
-                "Switching affects every Matou Test window.",
-                "All Claude Code sessions follow the global provider. Deferred sessions switch when ready, and reopened sessions apply it while preserving history. Configure context windows in Edit.",
-            ),
-        ] {
-            let impact = provider_switch_impact(locale, "Matou Test");
-            assert_eq!(impact.title, title);
-            assert_eq!(impact.body, body);
-        }
-
-        assert_eq!(PROVIDER_BOTTOM_EDGE_WIDTH, 1.0);
-        assert_eq!(active_provider_bottom_edge(true, false), Some(0x6aa1ee));
-        assert_eq!(active_provider_bottom_edge(false, false), None);
-        assert_eq!(active_provider_bottom_edge(false, true), None);
-        assert_eq!(active_provider_bottom_edge(true, true), None);
     }
 }

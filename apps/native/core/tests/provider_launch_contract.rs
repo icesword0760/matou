@@ -9,10 +9,11 @@ use anyhow::{Context, Result};
 use matou_native_core::{
     provider_config::{ProviderConfigLocale, ProviderConfigStore},
     provider_launch::{
-        attach_claude_settings, parse_claude_role_assignments, prepare_claude_fork,
+        ClaudeTarget, attach_claude_settings, parse_claude_role_assignments, prepare_claude_fork,
         prepare_claude_fork_rebuild, prepare_claude_launch, prepare_claude_permission_restart,
-        prepare_new_claude_launch, prepare_new_claude_launch_with_budget,
-        validate_claude_role_assignments, validate_claude_web_search,
+        prepare_managed_claude_launch, prepare_new_claude_launch,
+        prepare_new_claude_launch_with_budget, validate_claude_role_assignments,
+        validate_claude_web_search,
     },
     pty::ShellLaunch,
     sessions::{
@@ -1431,6 +1432,105 @@ fn projects_model_effort_and_permissions_in_order() -> Result<()> {
     assert_eq!(launch.argv, ["--model", "custom-small[1M]"]);
     let launch = prepare(temp.path(), json!({"model": ""}), &[])?;
     assert_eq!(launch.argv, ["--effort", "medium"]);
+    Ok(())
+}
+
+#[test]
+fn allocation_without_tier_models_still_routes_independent_search() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let store = ProviderConfigStore::new(path, ProviderConfigLocale::En);
+    let api = |name, model, endpoint| {
+        store.upsert(&json!({
+            "cli": "claude-code", "name": name, "model": model, "endpoint": endpoint, "apiKey": "fixture-key",
+        }))
+    };
+    let source = api(
+        "Current",
+        "current-model",
+        "https://current.example.invalid",
+    )?;
+    let search = api("Search", "search-model", "https://search.example.invalid")?;
+    let source_id = source["id"].as_str().unwrap();
+    let search_id = search["id"].as_str().unwrap();
+    let mut db = Connection::open(path.join("matou.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE preferences (key TEXT PRIMARY KEY, value_json TEXT, updated_at INTEGER)",
+    )?;
+    let target = serde_json::from_value(json!({"providerId":search_id,"model":"search-model"}))?;
+    store.save_claude_allocation(source_id, true, || {
+        save_claude_model_assignments(&mut db, &Default::default(), Some(Some(&target)), 1)?;
+        Ok(())
+    })?;
+    let preferences = read_claude_role_launch_preferences(&db);
+    let plan = prepare_new_claude_launch_with_budget(
+        path,
+        path,
+        &Value::Null,
+        (&preferences, &Vec::new),
+        BTreeMap::from([(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        )]),
+        80,
+        24,
+    )?;
+    assert_eq!(plan.provider_config_id, source_id);
+    assert_eq!(
+        plan.gateway
+            .unwrap()
+            .web_search
+            .unwrap()
+            .connection
+            .endpoint
+            .host_str(),
+        Some("search.example.invalid")
+    );
+    Ok(())
+}
+
+#[test]
+fn managed_resume_uses_current_provider_after_its_previous_channel_is_removed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    fs::write(
+        temp.path().join("provider-config.json"),
+        config(
+            json!([{"id":"current","model":"current-model","apiKey":"fixture-key","endpoint":"https://example.invalid"}]),
+            "current",
+        ).to_string(),
+    )?;
+    let conversation = "905be35a-526c-4398-b982-54e93a6bfd50";
+    let plan = prepare_managed_claude_launch(
+        temp.path(),
+        temp.path(),
+        &json!({"providerConfigId":"removed","model":"removed-model","permissionMode":"plan"}),
+        Some(ClaudeTarget::Resume(conversation)),
+        BTreeMap::from([(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        )]),
+        80,
+        24,
+    )?;
+    assert_eq!(plan.provider_config_id, "current");
+    assert!(
+        plan.launch
+            .argv
+            .windows(2)
+            .any(|args| args == ["--model", "current-model"])
+    );
+    assert!(
+        plan.launch
+            .argv
+            .windows(2)
+            .any(|args| args == ["--resume", conversation])
+    );
+    assert!(
+        plan.launch
+            .argv
+            .windows(2)
+            .any(|args| args == ["--permission-mode", "plan"])
+    );
     Ok(())
 }
 

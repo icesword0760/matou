@@ -80,9 +80,18 @@ mod workspace {
         }
 
         pub(super) fn load_capture_fixture(&mut self, root: PathBuf, window: &Window) {
+            self.load_capture_fixture_for_locale(root, window, LocalePreference::Chinese);
+        }
+
+        pub(super) fn load_capture_fixture_for_locale(
+            &mut self,
+            root: PathBuf,
+            window: &Window,
+            preference: LocalePreference,
+        ) {
             self.load_theme_fixture(root, window);
-            self.locale = InterfaceLocale::Chinese;
-            self.locale_preference = LocalePreference::Chinese;
+            self.locale = current_interface_locale(preference);
+            self.locale_preference = preference;
         }
 
         pub(super) fn preview_card_header(
@@ -413,39 +422,10 @@ mod probe {
             load_id,
             snapshot(vec![a.clone(), b.clone(), c.clone()], "b"),
         ));
-        assert_eq!(settings.providers(), &[b.clone(), a.clone(), c.clone()]);
+        assert_eq!(settings.providers(), &[a.clone(), b, c]);
         assert!(settings.load_error().is_none());
 
-        settings.switch("a");
-        assert_eq!(settings.switching(), Some("a"));
-        let Command::SetActiveProvider {
-            request_id: switch_id,
-            cli,
-            id,
-        } = business(&sink).expect("switch should send an activation")
-        else {
-            panic!("unexpected command while checking activation");
-        };
-        assert_eq!(cli, "claude-code");
-        assert_eq!(id, "a");
-        settings.receive(result(
-            switch_id,
-            ProviderSettingsResult::Error("隔离切换失败".into()),
-        ));
         assert_eq!(settings.active_id(), Some("b"));
-        assert_eq!(settings.notice(), Some(("需要检查", "隔离切换失败", true)));
-        assert_eq!(settings.retry_switch_id(), Some("a"));
-        settings.switch("a");
-        let Command::SetActiveProvider {
-            request_id: switch_id,
-            ..
-        } = business(&sink).unwrap()
-        else {
-            panic!("retry did not send an activation");
-        };
-        settings.receive(result(switch_id, snapshot(vec![a.clone(), b, c], "a")));
-        assert_eq!(settings.active_id(), Some("a"));
-        assert_eq!(settings.providers()[0], a);
 
         let mut draft = ProviderDraft::from_provider(&a);
         assert!(draft.api_key.is_empty());
@@ -490,7 +470,7 @@ mod probe {
                 save_id,
                 ProviderSettingsResult::Provider(row("a", &draft.name))
             )),
-            ProviderUpdate::Saved
+            ProviderUpdate::Saved(None)
         ));
         assert_eq!(settings.providers()[0]["name"], draft.name);
 
@@ -512,26 +492,10 @@ mod probe {
                 add_id,
                 ProviderSettingsResult::Provider(row("new", &draft.name))
             )),
-            ProviderUpdate::None
+            ProviderUpdate::Saved(Some(id)) if id == "new"
         ));
-        let Command::SetActiveProvider {
-            request_id: switch_id,
-            id,
-            ..
-        } = business(&sink).unwrap()
-        else {
-            panic!("add-and-use should send activation after save");
-        };
-        assert_eq!(id, "new");
-        let failure = settings.receive(result(
-            switch_id,
-            ProviderSettingsResult::Error("切换失败原文".into()),
-        ));
-        assert!(
-            matches!(failure, ProviderUpdate::SaveFailed(message) if message == "切换失败原文")
-        );
-        assert_eq!(settings.take_committed_provider().unwrap()["id"], "new");
-        assert_eq!(settings.active_id(), Some("a"));
+        assert!(business(&sink).is_err());
+        assert_eq!(settings.active_id(), Some("b"));
 
         // A read after reopening or retrying may return an empty snapshot.
         settings.load();
@@ -539,7 +503,7 @@ mod probe {
         settings.receive(result(load_id, snapshot(vec![], "")));
         assert!(settings.providers().is_empty());
         println!(
-            "Provider commands: loading, outdated reply, read error, stable order, switch and retry, save and retry, empty snapshot"
+            "Provider commands: loading, outdated reply, read error, stable order, add for allocation, save and retry, empty snapshot"
         );
     }
 
@@ -1075,7 +1039,9 @@ mod probe {
             .update(cx, |view, window, cx| view.open_settings(window, cx))
             .unwrap();
         let request = request_id(&sink);
-        assignment_request_id(&sink);
+        let allocation = assignment_request_id(&sink);
+        allocation_reply(window, cx, allocation, Some(json!({})));
+
         reply(
             cx,
             request,
@@ -1143,6 +1109,10 @@ mod probe {
         assert!(view.bounds["key-link"].left() > view.bounds["key-label"].left());
         text(&view, "model-detail", "Saved name");
         text(&view, "model-detail", "200,000 tokens");
+        assert!(!view.bounds.contains_key("mapping-0"));
+        assert!(!view.bounds.contains_key("save-switch"));
+        text(&view, "recommendations", "默认推荐模型");
+        let view = activate(cx, "recommendations");
         assert!(view.bounds["context"].top() > view.bounds["mapping-3"].bottom());
         text(&view, "context-unknown", "沿用 CLI 默认设置");
 
@@ -1243,6 +1213,8 @@ mod probe {
         text(&view, "title", "编辑供应商");
         text(&view, "subtitle", "用于 Claude Code");
         text(&view, "provider-name", "供应商名称");
+        assert!(!view.bounds.contains_key("mapping-0"));
+        let view = activate(cx, "recommendations");
         assert_eq!(view.labels["mapping-1"], "请选择模型");
         for role in 0..4 {
             assert!(view.bounds.contains_key(format!("mapping-{role}").as_str()));
@@ -1256,7 +1228,7 @@ mod probe {
                 .any(|label| label.contains("暂不支持修改订阅"))
         );
         text(&view, "effort-invalid-0", "该模型不支持当前推理强度");
-        assert!(!view.enabled["save"] && !view.enabled["save-switch"]);
+        assert!(!view.enabled["save"] && !view.enabled.contains_key("save-switch"));
         assert_eq!(view.context_mode.as_deref(), Some("512k"));
         assert!(view.bounds.contains_key("delete"));
         let view = activate(cx, "delete");
@@ -1272,7 +1244,7 @@ mod probe {
         click(cx, &view, "mapping-option-chat-b");
         let view = activate(cx, "effort-0");
         let view = click(cx, &view, "effort-option-high");
-        assert!(view.enabled["save"] && view.enabled["save-switch"]);
+        assert!(view.enabled["save"] && !view.enabled.contains_key("save-switch"));
         let view = activate(cx, "mapping-2");
         mapping_options(&view, &["chat-a", "chat-b"]);
         press(window, "escape", cx);
@@ -1286,11 +1258,11 @@ mod probe {
         press(window, "end", cx);
         press(window, "x", cx);
         let view = activate(cx, "context-maximum");
-        assert!(view.enabled["save"] && view.enabled["save-switch"]);
+        assert!(view.enabled["save"] && !view.enabled.contains_key("save-switch"));
         let view = activate(cx, "close");
         text(&view, "confirmation", "有尚未保存的修改");
         activate(cx, "keep-editing");
-        activate(cx, "save-switch");
+        activate(cx, "save");
         let (request, input) = save_command();
         assert_eq!(input["name"], "隔离 ChatGPTx");
         assert_eq!(input["kind"], "subscription");
@@ -1309,26 +1281,19 @@ mod probe {
             request,
             ProviderSettingsResult::Provider(saved_subscription.clone()),
         );
-        let Command::SetActiveProvider {
-            request_id,
-            cli,
-            id,
-        } = business(&sink).unwrap()
-        else {
-            panic!("expected subscription switch after saving");
-        };
-        assert_eq!((cli.as_str(), id.as_str()), ("claude-code", "subscription"));
-        reply(
-            cx,
-            request_id,
-            snapshot(vec![saved_api, saved_subscription], "subscription"),
+        assert!(
+            business(&sink).is_err(),
+            "editing should only save the provider"
         );
-        assert!(!open(cx, "subscription").bounds.contains_key("delete"));
+        assert!(open(cx, "subscription").enabled["delete"]);
         activate(cx, "close");
 
         activate(cx, "new");
         activate(cx, "custom");
         let view = activate(cx, "next");
+        assert!(!view.bounds.contains_key("mapping-0"));
+        assert_eq!(view.labels["add-all"], "添加并全部使用");
+        let view = activate(cx, "recommendations");
         assert!(view.bounds["context"].top() > view.bounds["mapping-3"].bottom());
         assert_eq!(view.context_mode.as_deref(), Some("default"));
         for role in 0..4 {
@@ -1385,7 +1350,7 @@ mod probe {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         println!(
-            "Hidden GPUI provider editors: API headings, discovery, search, model details, manual mapping, dirty window choice, subscription validation and save/switch, Codex fields"
+            "Hidden GPUI provider editors: API headings, discovery, search, model details, manual mapping, dirty window choice, subscription validation and save, Codex fields"
         );
     }
 
@@ -1724,12 +1689,15 @@ mod probe {
             ),
         );
         let view = frame(cx);
+        assert!(!view.bounds.contains_key("mapping-0"));
+        assert_eq!(view.labels["add-all"], "添加并全部使用");
+        let view = activate(cx, "recommendations");
         for role in 0..4 {
             assert!(view.bounds.contains_key(format!("mapping-{role}").as_str()));
             assert!(view.bounds.contains_key(format!("effort-{role}").as_str()));
         }
         activate(cx, "context-maximum");
-        activate(cx, "save");
+        activate(cx, "add-all");
         let Command::CommitSubscriptionDraft {
             request_id,
             settings_id,
@@ -1755,6 +1723,15 @@ mod probe {
             request_id,
             ProviderSettingsResult::Provider(codex.clone()),
         );
+
+        let Command::SaveClaudeAllocation { request_id, assignments, web_search: None, all_provider_id: Some(provider_id) } =
+            business(&sink).unwrap() else {
+                panic!("adding a subscription for all tiers should save the allocation after the account");
+            };
+        assert_eq!(provider_id, "codex");
+        assert_eq!(assignments.as_object().unwrap().len(), 4);
+        assert!(assignments.as_object().unwrap().values().all(|target| target["providerId"] == "codex"));
+        allocation_reply(window, cx, request_id, Some(assignments));
 
         draw(window, cx);
         let card_action = |cx: &mut AsyncApp, action| {
@@ -1812,10 +1789,11 @@ mod probe {
                 shell.diagnostics_assignment_action(&action, cx);
             }
         });
-        let Command::SetClaudeRoleAssignments {
+        let Command::SaveClaudeAllocation {
             request_id,
             assignments,
             web_search: Some(search),
+            all_provider_id: None,
         } = business(&sink).unwrap()
         else {
             panic!("expected subscription role and independent search save");
@@ -1849,7 +1827,7 @@ mod probe {
         };
         assert_eq!(provider_id, "codex");
         let ProviderSettingsResult::Snapshot(mut refreshed) =
-            snapshot(vec![api, codex.clone()], "api")
+            snapshot(vec![api, codex.clone()], "codex")
         else {
             unreachable!()
         };
@@ -1918,7 +1896,7 @@ mod probe {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         println!(
-            "Hidden GPUI subscription: provider chooser, risk gate, system browser failure with retry and cancel, Fable draft commit, quota, catalog refresh, re-login, and close"
+            "Hidden GPUI subscription: provider chooser, risk gate, system browser failure with retry and cancel, Fable draft commit and Apply to all, quota, catalog refresh, re-login, and close"
         );
         None
     }
@@ -2043,9 +2021,8 @@ mod probe {
             assert!(shell.diagnostics_key_empty(cx));
         });
 
-        // The Key field has initial focus. Reverse tab walks Close,
-        // Save and Switch, then Save when there are no validation errors.
-        for _ in 0..3 {
+        // The Key field has initial focus. Reverse tab walks Close and Save.
+        for _ in 0..2 {
             press(window, "shift-tab", cx);
         }
         press(window, "enter", cx);
@@ -2136,7 +2113,9 @@ mod probe {
                 .update(cx, |view, window, cx| view.open_settings(window, cx))
                 .unwrap();
             let request = request_id(&sink);
-            assignment_request_id(&sink);
+            let allocation = assignment_request_id(&sink);
+            allocation_reply(window, cx, allocation, Some(json!({})));
+
             reply(cx, request, ProviderSettingsResult::Snapshot(snapshot));
             let Command::GetClaudeModelCatalog { request_id } = business(&sink).unwrap() else {
                 panic!("the built-in provider should request its model catalog");
@@ -2176,8 +2155,8 @@ mod probe {
             if has_delete {
                 press(window, "x", cx);
             }
-            // Reverse from the Key field through Close and the two save controls.
-            for _ in 0..4 {
+            // Reverse from the Key field through Close and Save.
+            for _ in 0..3 {
                 press(window, "shift-tab", cx);
             }
             assert_eq!(editor_state(cx).0, has_delete, "delete control for {id}");
@@ -2253,7 +2232,10 @@ mod probe {
         );
         check_shell(window, cx, |shell, _| {
             assert!(shell.diagnostics_dialog() == Some(EditorStep::Form));
-            assert_eq!(shell.diagnostics_dialog_error(), Some("删除失败"));
+            assert_eq!(
+                shell.diagnostics_dialog_error(),
+                Some(error.to_string().as_str())
+            );
             assert_eq!(shell.diagnostics_providers().0.len(), 3);
         });
         assert_eq!(editor_state(cx), (false, true, "x".to_owned()));
@@ -2270,8 +2252,8 @@ mod probe {
             assert!(shell.diagnostics_dialog().is_none());
             let (rows, actual_notice) = shell.diagnostics_providers();
             assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0]["id"], active_id);
-            assert_eq!(rows[1]["id"], BUILT_IN);
+            assert_eq!(rows[0]["id"], BUILT_IN);
+            assert_eq!(rows[1]["id"], active_id);
             assert_eq!(actual_notice, notice);
         };
         check_shell(window, cx, |shell, _| {
@@ -2290,8 +2272,30 @@ mod probe {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         println!(
-            "Hidden GPUI delete: built-in/active hidden, ordinary shown, cancel preserves draft, pending blocks duplicate input, store rejection says 删除失败 and preserves draft, success says 供应商已删除 and count 3 → 2, remount reads persisted deletion"
+            "Hidden GPUI delete: built-in hidden, assigned disabled, unused enabled, cancel preserves draft, pending blocks duplicate input, store rejection is shown and preserves draft, success says 供应商已删除 and count 3 → 2, remount reads persisted deletion"
         );
+    }
+
+    fn allocation_reply(
+        window: WindowHandle<Workspace>,
+        cx: &mut AsyncApp,
+        request_id: u64,
+        assignments: Option<Value>,
+    ) {
+        window
+            .update(cx, |view, window, cx| {
+                view.assignment_reply(
+                    ClaudeRoleAssignmentsReply {
+                        request_id,
+                        web_search: None,
+                        error: assignments.is_none().then(|| "isolated failure".into()),
+                        assignments: assignments.map(|rows| serde_json::from_value(rows).unwrap()),
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
     }
 
     fn verify_assignments_window(cx: &mut AsyncApp) {
@@ -2299,60 +2303,41 @@ mod probe {
         window
             .update(cx, |view, window, cx| view.open_settings(window, cx))
             .unwrap();
-        let provider_request = request_id(&sink);
-        let request = assignment_request_id(&sink);
-        let mut base = row("base", "隔离默认");
+        let provider_read = request_id(&sink);
+        let allocation_read = assignment_request_id(&sink);
+        let mut base = row("base", "隔离首选");
         base["modelMapping"] =
-            json!({"opus": "base-opus", "sonnet": "base-sonnet", "haiku": "base-haiku"});
+            json!({"opus":"base-opus","sonnet":"base-sonnet","haiku":"base-haiku"});
         let mut target = row("target", "隔离备用");
+        target["modelMapping"] =
+            json!({"opus":"target-opus","sonnet":"target-sonnet","haiku":"target-sonnet"});
         target["modelMetadata"] = json!([
-            {"id": "target-opus", "displayName": "备用 Opus", "supportedEfforts": ["high"]},
-            {"id": "target-sonnet", "displayName": "备用 Sonnet"},
+            {"id":"target-opus","displayName":"备用 Opus","supportedEfforts":["high"]},
+            {"id":"target-sonnet","displayName":"备用 Sonnet"}
         ]);
         let mut no_key = row("no-key", "未配置 Key");
         no_key["hasApiKey"] = json!(false);
-        let mut subscription = row("subscription", "隔离订阅");
-        subscription["kind"] = json!("subscription");
-        subscription["subscription"] = json!({
-            "provider": "codex", "account": {"status": "ready"}, "modelMetadata": [{"id": "subscriber-model"}],
-        });
+        let mut signed_out = row("signed-out", "隔离订阅");
+        signed_out["kind"] = json!("subscription");
+        signed_out["subscription"] =
+            json!({"provider":"codex", "account":{"status":"needs-sign-in"}});
+        let bare = row("bare", "无目录的 API");
         window
             .update(cx, |view, window, cx| {
                 view.provider_reply(
                     result(
-                        provider_request,
-                        snapshot(vec![base, target, no_key, subscription], "base"),
+                        provider_read,
+                        snapshot(vec![base, target, no_key, signed_out, bare], "base"),
                     ),
                     window,
                     cx,
                 );
             })
             .unwrap();
-        let reply = |cx: &mut AsyncApp, request_id, assignments: Option<Value>| {
-            window
-                .update(cx, |view, window, cx| {
-                    view.assignment_reply(
-                        ClaudeRoleAssignmentsReply {
-                            request_id,
-                            web_search: None,
-                            error: assignments.is_none().then(|| "isolated failure".into()),
-                            assignments: assignments
-                                .map(|value| serde_json::from_value(value).unwrap()),
-                        },
-                        window,
-                        cx,
-                    );
-                })
-                .unwrap();
-        };
         let action = |cx: &mut AsyncApp, action| {
-            window
-                .update(cx, |view, _, cx| {
-                    view.settings_entity().unwrap().update(cx, |shell, cx| {
-                        shell.diagnostics_assignment_action(&action, cx)
-                    });
-                })
-                .unwrap();
+            update_shell(window, cx, |shell, _, cx| {
+                shell.diagnostics_assignment_action(&action, cx)
+            })
         };
         let data = |cx: &mut AsyncApp| {
             window
@@ -2364,132 +2349,150 @@ mod probe {
                 })
                 .unwrap()
         };
+        let focus = |cx: &mut AsyncApp, control| {
+            window
+                .update(cx, |view, window, cx| {
+                    view.settings_entity()
+                        .unwrap()
+                        .read(cx)
+                        .probe_allocation_focus(control, window, cx)
+                })
+                .unwrap();
+        };
+        let read_save = || {
+            let Command::SaveClaudeAllocation {
+                request_id,
+                assignments,
+                web_search,
+                all_provider_id,
+            } = business(&sink).unwrap()
+            else {
+                panic!("Expected allocation save")
+            };
+            assert!(web_search.is_none(), "tier edits should preserve search");
+            (request_id, assignments, all_provider_id)
+        };
 
-        let saved = json!({
-            "sonnet": {"providerId": "target", "model": "target-sonnet"},
-            "haiku": {"providerId": "subscription", "model": "subscriber-model"},
-        });
-        reply(cx, request + 1000, Some(saved.clone()));
-        assert!(matches!(data(cx).0.status, AssignmentStatus::Loading));
-        reply(cx, request, Some(saved));
+        let saved = json!({"sonnet":{"providerId":"target","model":"target-sonnet"}});
+        allocation_reply(window, cx, allocation_read + 1000, Some(saved.clone()));
+        assert_eq!(data(cx).0.status, AssignmentStatus::Loading);
+        allocation_reply(window, cx, allocation_read, Some(saved));
         draw(window, cx);
         let (panel, flags) = data(cx);
         assert!(!flags.0);
-        assert_eq!(panel.rows[0].target, "最终：隔离默认 · base-opus");
-        assert_eq!(panel.rows[1].tier, "Fable");
-        assert_eq!(panel.rows[1].target, "最终：隔离默认 · base-opus");
+        assert_eq!(panel.rows[0].provider.label, "隔离首选");
+        assert_eq!(panel.rows[1].model.label, "base-opus");
+        assert_eq!(panel.rows[2].provider.label, "隔离备用");
         assert!(
-            panel.rows[0]
+            panel.rows[..4].iter().all(|row| row
                 .provider
                 .items
                 .iter()
-                .any(|item| item.value == "subscription")
+                .all(|item| !item.value.is_empty()))
         );
-        assert_eq!(panel.rows[3].provider.label, "隔离订阅");
-        assert!(panel.rows[3].problem.is_none());
-        assert!(
-            panel.rows[4]
-                .provider
-                .items
-                .iter()
-                .any(|item| item.value == "subscription")
-        );
+        assert_eq!(panel.rows[4].provider.selected, "");
 
-        action(cx, AssignmentAction::Provider(3, "".into()));
-        action(cx, AssignmentAction::Provider(2, "".into()));
-        draw(window, cx);
-        window
-            .update(cx, |view, window, cx| {
-                view.settings_entity()
-                    .unwrap()
-                    .read(cx)
-                    .diagnostics_focus_assignment_provider(window, cx);
-            })
-            .unwrap();
-        press(window, "enter", cx);
-        draw(window, cx);
-        press(window, "down", cx);
-        press(window, "down", cx);
-        press(window, "enter", cx);
-        assert_eq!(data(cx).0.rows[0].provider.label, "隔离备用");
-        assert!(!data(cx).0.can_save);
-        action(cx, AssignmentAction::Model(0, "target-opus".into()));
-        action(cx, AssignmentAction::Effort(0, "high".into()));
-        assert_eq!(data(cx).0.rows[1].target, "最终：隔离备用 · 备用 Opus · 高");
-        action(cx, AssignmentAction::Provider(1, "target".into()));
-        action(cx, AssignmentAction::Model(1, "target-opus".into()));
-        action(cx, AssignmentAction::Effort(1, "low".into()));
-        assert!(!data(cx).0.can_save);
-        assert!(data(cx).0.rows[1].problem.is_some());
-        action(cx, AssignmentAction::Model(1, "target-sonnet".into()));
-        action(cx, AssignmentAction::Effort(1, "low".into()));
-        let (panel, flags) = data(cx);
-        assert_eq!(
-            panel.rows[1].target,
-            "当前目标：隔离备用 · 备用 Sonnet · 低"
-        );
-        assert_eq!(flags, (true, false, false, false));
-        assert_eq!(panel.rows[0].target, "当前目标：隔离备用 · 备用 Opus · 高");
-        assert!(panel.can_save);
-        let expected = json!({
-            "opus": {"providerId": "target", "model": "target-opus", "effort": "high"},
-            "fable": {"providerId": "target", "model": "target-sonnet", "effort": "low"}
+        update_shell(window, cx, |shell, window, cx| {
+            shell.diagnostics_focus_assignment_provider(window, cx)
         });
-        let save = |cx: &mut AsyncApp, expected| {
-            action(cx, AssignmentAction::Save);
-            let Command::SetClaudeRoleAssignments {
-                request_id,
-                assignments,
-                ..
-            } = business(&sink).unwrap()
-            else {
-                panic!("allocation did not issue a save");
-            };
-            assert_eq!(assignments, expected);
-            assert_eq!(data(cx).1, (true, true, false, false));
-            request_id
-        };
-        let failed = save(cx, expected.clone());
-        reply(cx, failed, None);
-        let (panel, flags) = data(cx);
-        assert_eq!(flags, (true, false, false, true));
-        assert_eq!(panel.rows[0].target, "当前目标：隔离备用 · 备用 Opus · 高");
-        assert!(panel.can_save);
-        let succeeded = save(cx, expected.clone());
-        // A normalized reply owns the new baseline, even when it differs from the request.
-        let mut canonical = expected;
-        canonical["opus"]["effort"] = json!("follow");
-        reply(cx, succeeded, Some(canonical));
-        let (panel, flags) = data(cx);
-        assert_eq!(flags, (false, false, true, false));
-        assert_eq!(panel.rows[0].target, "当前目标：隔离备用 · 备用 Opus");
-        assert!(!panel.can_save);
-
-        action(cx, AssignmentAction::Provider(0, "no-key".into()));
-        let (panel, _) = data(cx);
-        assert_eq!(
-            panel.rows[0].problem.as_deref(),
-            Some("API Key 未配置，请先编辑供应商。")
-        );
-        assert!(!panel.can_save);
+        press(window, "enter", cx);
+        draw(window, cx);
+        press(window, "down", cx);
+        press(window, "enter", cx);
+        assert_eq!(data(cx).0.rows[0].model.label, "备用 Opus");
+        assert_eq!(data(cx).0.rows[1].provider.selected, "base");
+        action(cx, AssignmentAction::Effort(0, "low".into()));
+        assert!(!data(cx).0.can_save);
+        action(cx, AssignmentAction::Effort(0, "high".into()));
+        assert!(data(cx).0.can_save);
         action(cx, AssignmentAction::Save);
-        assert!(business(&sink).is_err());
-        action(cx, AssignmentAction::Restore);
-        let (panel, _) = data(cx);
-        assert!(
-            panel.rows[..4]
-                .iter()
-                .all(|row| row.target.starts_with("最终："))
-        );
-        assert_eq!(panel.rows[4].target, "未指定：搜索请求使用当前档位供应商");
-        let restored = save(cx, json!({}));
-        reply(cx, restored, Some(json!({})));
+        let (failed, expected, all) = read_save();
+        assert!(all.is_none());
+        assert_eq!(expected.as_object().unwrap().len(), 4);
+        assert_eq!(expected["opus"]["model"], "target-opus");
+        assert_eq!(expected["fable"]["providerId"], "base");
+        allocation_reply(window, cx, failed, None);
+        assert_eq!(data(cx).1, (true, false, false, true));
+        action(cx, AssignmentAction::Save);
+        let (succeeded, retry, _) = read_save();
+        assert_eq!(retry, expected);
+        allocation_reply(window, cx, succeeded, Some(retry));
         assert_eq!(data(cx).1, (false, false, true, false));
+        action(cx, AssignmentAction::Provider(0, "no-key".into()));
+        assert!(!data(cx).0.can_save);
+        action(cx, AssignmentAction::Restore);
+        assert_eq!(data(cx).0.rows[0].provider.selected, "target");
+        assert!(!data(cx).1.0);
+
+        action(cx, AssignmentAction::ApplyAll("signed-out".into()));
+        assert!(business(&sink).is_err());
+        draw(window, cx);
+        focus(cx, "all");
+        press(window, "enter", cx);
+        draw(window, cx);
+        click_hidden_view(window, point(px(90.), px(40.)), cx);
+        assert!(!probe_provider_editor(|| draw(window, cx)).bounds.contains_key("allocation-menu"));
+        assert!(business(&sink).is_err());
+        press(window, "enter", cx);
+        press(window, "escape", cx);
+        assert!(!probe_provider_editor(|| draw(window, cx)).bounds.contains_key("allocation-menu"));
+        assert!(business(&sink).is_err());
+        press(window, "enter", cx);
+        draw(window, cx);
+        press(window, "down", cx);
+        press(window, "enter", cx);
+        let (quick, all, target) = read_save();
+        assert_eq!(target.as_deref(), Some("target"));
+        assert!(
+            all.as_object()
+                .unwrap()
+                .values()
+                .all(|row| row["providerId"] == "target")
+        );
+        allocation_reply(window, cx, quick, Some(all));
+        check_shell(window, cx, |shell, _| {
+            assert_eq!(shell.probe_uniform_provider().as_deref(), Some("target"))
+        });
+        draw(window, cx);
+        let collapsed = probe_provider_editor(|| draw(window, cx));
+        assert!(collapsed.bounds.contains_key("allocation-collapsed"));
+        assert!(!collapsed.bounds.contains_key("allocation-tier-0"));
+        assert!(collapsed.bounds.contains_key("allocation-tier-4"));
+        focus(cx, "expand");
+        press(window, "enter", cx);
+        let expanded = probe_provider_editor(|| draw(window, cx));
+        assert!(!expanded.bounds.contains_key("allocation-collapsed"));
+        assert!(expanded.bounds.contains_key("allocation-tier-0"));
+        assert!(expanded.bounds.contains_key("allocation-tier-4"));
+
+        // Keep using Enter without setting focus again. Each action must
+        // transfer keyboard focus to the button that replaced it.
+        press(window, "enter", cx);
+        let collapsed = probe_provider_editor(|| draw(window, cx));
+        assert!(collapsed.bounds.contains_key("allocation-collapsed"));
+        assert!(!collapsed.bounds.contains_key("allocation-tier-0"));
+        press(window, "enter", cx);
+        let expanded = probe_provider_editor(|| draw(window, cx));
+        assert!(expanded.bounds.contains_key("allocation-tier-0"));
+        focus(cx, "search");
+        press(window, "enter", cx);
+        press(window, "escape", cx);
+
+        action(cx, AssignmentAction::ApplyAll("bare".into()));
+        let (quick, empty, target) = read_save();
+        assert_eq!(target.as_deref(), Some("bare"));
+        assert_eq!(empty, json!({}));
+        allocation_reply(window, cx, quick, Some(empty));
+        assert!(
+            data(cx).0.rows[..4]
+                .iter()
+                .all(|row| row.provider.selected == "bare" && row.problem.is_none())
+        );
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         println!(
-            "Hidden GPUI: assignment Graph routing, stale reply, subscription retention, exact save payload, failure retention, canonical baseline, no-Key guard and restore deletion"
+            "Hidden GPUI: effective tier selections, keyboard menu, implicit tier materialization, failed-save retry, discard, full and no-catalog allocation"
         );
     }
 
@@ -2649,6 +2652,11 @@ mod probe {
         });
         draw(window, cx);
         update_shell(window, cx, |shell, window, _| {
+            shell.probe_provider_editor_focus("recommendations", window);
+        });
+        press(window, "enter", cx);
+        draw(window, cx);
+        update_shell(window, cx, |shell, window, _| {
             shell.probe_provider_editor_focus("mapping-0", window);
         });
         press(window, "enter", cx);
@@ -2680,57 +2688,26 @@ mod probe {
         );
         let current = panel(cx);
         assert!(current.can_save);
-        assert_eq!(current.rows[2].target, "最终：隔离官方 · Sonnet alias");
-        assert_eq!(current.rows[3].target, "最终：隔离官方 · Haiku concrete");
-
-        for (index, name) in ["Opus alias", "Opus alias", "Sonnet alias", "Haiku concrete"]
-            .into_iter()
-            .enumerate()
-        {
-            action(cx, AssignmentAction::Provider(index, "".into()));
-            assert_eq!(panel(cx).rows[index].model.label, name);
-            action(
-                cx,
-                AssignmentAction::Provider(index, "anthropic-official".into()),
-            );
-            let current = panel(cx);
-            let options = &current.rows[index].model.items;
-            assert_eq!(
-                options
-                    .iter()
-                    .map(|option| option.value.as_str())
-                    .collect::<Vec<_>>(),
-                [
-                    "",
-                    "claude-opus-fixture",
-                    "default",
-                    "opus",
-                    "sonnet",
-                    "claude-haiku-fixture",
-                    "fable"
-                ]
-            );
-            assert_eq!(options[2].label, "Default (recommended)");
-            assert_eq!(options[6].label, "fable");
-            action(cx, AssignmentAction::Provider(index, "".into()));
-        }
+        assert_eq!(current.rows[2].model.label, "Sonnet alias");
+        assert_eq!(current.rows[3].model.label, "Haiku concrete");
+        let choices = &current.rows[0].model.items;
+        assert!(
+            choices
+                .iter()
+                .any(|option| option.label == "Default (recommended)")
+        );
+        assert!(choices.iter().any(|option| option.value == "fable"));
         action(cx, AssignmentAction::Provider(2, "deepseek".into()));
-        let current = panel(cx);
-        assert_eq!(
-            current.rows[2]
+        assert!(
+            panel(cx).rows[2]
                 .model
                 .items
                 .iter()
-                .map(|option| option.value.as_str())
-                .collect::<Vec<_>>(),
-            ["", "custom-only"]
+                .any(|option| option.value == "custom-only")
         );
-        action(cx, AssignmentAction::Provider(2, "".into()));
-        action(
-            cx,
-            AssignmentAction::Provider(0, "anthropic-official".into()),
-        );
+        action(cx, AssignmentAction::Restore);
         action(cx, AssignmentAction::Model(0, "opus".into()));
+        action(cx, AssignmentAction::Effort(0, "high".into()));
         assert_eq!(
             panel(cx).rows[0]
                 .effort
@@ -2741,17 +2718,17 @@ mod probe {
             ["follow", "high"]
         );
         action(cx, AssignmentAction::Save);
-        let Command::SetClaudeRoleAssignments {
-            assignments: saved, ..
+        let Command::SaveClaudeAllocation {
+            request_id: save_id,
+            assignments: saved,
+            ..
         } = business(&sink).unwrap()
         else {
             panic!("catalog alias should be savable");
         };
-        assert_eq!(
-            saved,
-            json!({"opus": {"providerId": "anthropic-official", "model": "opus"}})
-        );
-        assert!(business(&sink).is_err());
+        assert_eq!(saved["opus"]["model"], "opus");
+        assert_eq!(saved.as_object().unwrap().len(), 4);
+        allocation_reply(window, cx, save_id, Some(saved.clone()));
 
         toggle(cx);
         reply(cx, successful, rows.clone());
@@ -3194,6 +3171,11 @@ mod probe {
                 antigravity_risk_accepted: false,
             }),
         );
+        draw(window, cx);
+        update_shell(window, cx, |shell, window, _| {
+            shell.probe_provider_editor_focus("recommendations", window);
+        });
+        press(window, "enter", cx);
         let received = probe_provider_editor(|| draw(window, cx));
         assert_eq!(received.labels["mapping-0"], "Late model");
         press(window, "escape", cx);
@@ -3346,6 +3328,11 @@ mod probe {
             .unwrap();
         let frame = probe_provider_editor(|| draw(window, cx));
         assert!(frame.labels["model-source"].contains("官方模型目录"));
+        update_shell(window, cx, |shell, window, _| {
+            shell.probe_provider_editor_focus("recommendations", window);
+        });
+        press(window, "enter", cx);
+        draw(window, cx);
         update_shell(window, cx, |shell, window, _| {
             shell.probe_provider_editor_focus("mapping-0", window);
         });
@@ -3509,6 +3496,134 @@ mod probe {
         }).detach();
     }
 
+    fn scheme2_capture(state: &str, cx: &mut App) {
+        let root = probe_root(state);
+        let dark = state.ends_with("-dark");
+        write_theme_preference(
+            &root,
+            if dark {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            },
+        )
+        .unwrap();
+        let english = state.ends_with("-en");
+        let narrow = state.contains("-narrow-");
+        let width = if narrow { 640. } else { 1260. };
+        let (window, sink) = open_window_sized(Some(state), size(px(width), px(1120.)), cx);
+        window
+            .update(cx, |view, window, cx| {
+                let preference = if english {
+                    LocalePreference::English
+                } else {
+                    LocalePreference::Chinese
+                };
+                view.load_capture_fixture_for_locale(root, window, preference);
+                view.open_settings(window, cx);
+            })
+            .unwrap();
+        cx.activate(true);
+        let state = state.to_owned();
+        cx.spawn(async move |cx| {
+            let (mut read, mut allocation, mut compaction) = (None, None, None);
+            for command in std::iter::from_fn(|| sink.try_recv().ok()) {
+                match command {
+                    Command::GetProviderSettings { request_id } => read = Some(request_id),
+                    Command::GetClaudeRoleAssignments { request_id } => allocation = Some(request_id),
+                    Command::GetClaudeModelPreferences { request_id } => compaction = Some(request_id),
+                    _ => {}
+                }
+            }
+            let read = read.expect("provider snapshot request");
+            let allocation = allocation.expect("model allocation request");
+            window.update(cx, |view, window, cx| {
+                view.compaction_reply(ClaudeModelPreferencesReply {
+                    roles: ClaudeRoleAssignmentsReply {
+                        request_id: compaction.expect("compaction preferences request"),
+                        assignments: Some(Default::default()),
+                        web_search: None,
+                        error: None,
+                    },
+                    compaction: Some(json!({"mode":"follow","effort":"follow"})),
+                }, window, cx);
+            }).unwrap();
+            let official = json!({"id":"anthropic-official","name":if english {"Anthropic (official)"} else {"Anthropic 官方"},
+                "builtIn":true,"cli":"claude-code","endpoint":"https://api.anthropic.com"});
+            let deepseek = json!({"id":"deepseek","name":"DeepSeek","cli":"claude-code",
+                "endpoint":"https://api.deepseek.com/anthropic","hasApiKey":true,"model":"deepseek-v4-pro","contextWindowMode":"maximum",
+                "modelMapping":{"opus":"deepseek-v4-pro","sonnet":"deepseek-v4-pro","haiku":"deepseek-v4-flash"},
+                "modelMetadata":[{"id":"deepseek-v4-pro","maxContextWindow":872000,"contextWindow":512000},
+                                 {"id":"deepseek-v4-flash","maxContextWindow":872000,"contextWindow":512000}]});
+            let antigravity = json!({"id":"antigravity","name":"Antigravity","cli":"claude-code","kind":"subscription",
+                "model":"claude-opus","modelMapping":{"opus":"claude-opus","fable":"claude-fable","sonnet":"gemini-pro","haiku":"gemini-flash"},
+                "subscription":{"provider":"antigravity","account":{"status":"ready","email":"studio@example.invalid","plan":"Google AI Pro"},
+                "modelMetadata":[{"id":"claude-opus","displayName":"Claude Opus","maxContextWindow":1000000,"contextWindow":512000,"supportedEfforts":["high"]},
+                                 {"id":"claude-fable","displayName":"Claude Fable","maxContextWindow":1000000,"contextWindow":512000},
+                                 {"id":"gemini-pro","displayName":"Gemini Pro","contextWindow":512000},
+                                 {"id":"gemini-flash","displayName":"Gemini Flash","contextWindow":512000}]}});
+            let chatgpt = json!({"id":"chatgpt","name":"ChatGPT","cli":"claude-code","kind":"subscription",
+                "model":"gpt-5.5","modelMapping":{"opus":"gpt-5.5","sonnet":"gpt-5.5","haiku":"gpt-5.4-mini"},
+                "subscription":{"provider":"codex","account":{"status":"ready","email":"creator@example.invalid","plan":"Plus"},
+                "modelMetadata":[{"id":"gpt-5.5","displayName":"GPT‑5.5","contextWindow":272000,"maxContextWindow":512000,"supportedEfforts":["medium","high"]},
+                                 {"id":"gpt-5.4-mini","displayName":"GPT‑5.4 Mini","contextWindow":272000}]}});
+            let fresh = state.contains("-first-");
+            let uniform = state.contains("-single-") || state.contains("-expanded-");
+            let saved = if fresh { json!({}) } else if uniform {
+                json!({
+                    "opus":{"providerId":"deepseek","model":"deepseek-v4-pro","effort":"high"},
+                    "fable":{"providerId":"deepseek","model":"deepseek-v4-pro","effort":"high"},
+                    "sonnet":{"providerId":"deepseek","model":"deepseek-v4-pro"},
+                    "haiku":{"providerId":"deepseek","model":"deepseek-v4-flash"}
+                })
+            } else {
+                json!({
+                    "opus":{"providerId":"antigravity","model":"claude-opus","effort":"high"},
+                    "fable":{"providerId":"antigravity","model":"claude-fable"},
+                    "sonnet":{"providerId":"chatgpt","model":"gpt-5.5","effort":"medium"},
+                    "haiku":{"providerId":"deepseek","model":"deepseek-v4-flash"}
+                })
+            };
+            let rows = if fresh { vec![official] } else { vec![official, antigravity, chatgpt, deepseek] };
+            window.update(cx, |view, window, cx| {
+                view.provider_reply(result(read, snapshot(rows, if fresh {"anthropic-official"} else {"deepseek"})), window, cx);
+            }).unwrap();
+            allocation_reply(window, cx, allocation, Some(saved));
+            let Command::GetClaudeModelCatalog { request_id } = business(&sink).unwrap() else {
+                panic!("expected a native catalog request");
+            };
+            window.update(cx, |view, window, cx| {
+                view.model_catalog_reply(json!({"requestId": request_id, "models": []}), window, cx);
+            }).unwrap();
+            draw(window, cx);
+            if state.contains("-expanded-") || state.contains("-menu-") {
+                let control = if state.contains("-expanded-") {"expand"} else {"all"};
+                check_shell(window, cx, |shell, _| {
+                    assert_eq!(shell.probe_uniform_provider().as_deref(), if uniform { Some("deepseek") } else { None });
+                });
+                window.update(cx, |view, window, cx| view.settings_entity().unwrap().read(cx)
+                    .probe_allocation_focus(control, window, cx)).unwrap();
+                press(window, "enter", cx);
+            } else if state.contains("-edit-") {
+                update_shell(window, cx, |shell, window, _| shell.diagnostics_focus_provider_edit("deepseek", window));
+                press(window, "enter", cx);
+                let editor = probe_provider_editor(|| draw(window, cx));
+                assert!(!editor.labels.contains_key("save-switch"));
+                assert!(editor.labels.contains_key("recommendations"));
+                assert!(!editor.labels.contains_key("mapping-0"));
+                if !state.contains("-overview-") {
+                    update_shell(window, cx, |shell, window, _| shell.probe_scroll_provider_body(window));
+                    draw(window, cx);
+                }
+            } else if state.contains("-tiers-") {
+                let offset = if narrow { if english { 600. } else { 550. } } else { 420. };
+                update_shell(window, cx, |shell, window, _| shell.probe_scroll_settings(offset, window));
+                draw(window, cx);
+            }
+            capture_visible_window(window.into(), &state, cx).await;
+        }).detach();
+    }
+
     pub(super) fn run() {
         let args = std::env::args().skip(1).collect::<Vec<_>>();
         let subscription_only = std::env::var("MATOU_SETTINGS_SUBSCRIPTION_ONLY").as_deref()
@@ -3517,30 +3632,31 @@ mod probe {
             [] => None,
             [flag, state]
                 if flag == "--visible-state"
-                    && matches!(
-                        state.as_str(),
-                        "loading"
-                            | "empty"
-                            | "dispatch-light"
-                            | "dispatch-dark"
-                            | "dispatch-narrow"
-                            | "context-optimizer"
-                            | "ctx-opt-focused-light"
-                            | "ctx-opt-focused-dark"
-                            | "provider-editor-official-light"
-                            | "claude-icon-preview"
-                            | "subscription-browser-failure"
-                            | "provider-list-light"
-                            | "provider-list-dark"
-                            | "provider-picker-light"
-                            | "provider-picker-dark"
-                            | "provider-edit-light"
-                            | "provider-edit-dark"
-                            | "provider-login-light"
-                            | "provider-login-dark"
-                            | "provider-cards-light"
-                            | "provider-cards-dark"
-                    ) =>
+                    && (state.starts_with("scheme2-")
+                        || matches!(
+                            state.as_str(),
+                            "loading"
+                                | "empty"
+                                | "dispatch-light"
+                                | "dispatch-dark"
+                                | "dispatch-narrow"
+                                | "context-optimizer"
+                                | "ctx-opt-focused-light"
+                                | "ctx-opt-focused-dark"
+                                | "provider-editor-official-light"
+                                | "claude-icon-preview"
+                                | "subscription-browser-failure"
+                                | "provider-list-light"
+                                | "provider-list-dark"
+                                | "provider-picker-light"
+                                | "provider-picker-dark"
+                                | "provider-edit-light"
+                                | "provider-edit-dark"
+                                | "provider-login-light"
+                                | "provider-login-dark"
+                                | "provider-cards-light"
+                                | "provider-cards-dark"
+                        )) =>
             {
                 Some(state.clone())
             }
@@ -3549,7 +3665,9 @@ mod probe {
             ),
         };
         Application::new().with_assets(NativeAssets).run(move |cx| {
-            if let Some(state) = state.as_deref().filter(|state| {
+            if let Some(state) = state.as_deref().filter(|state| state.starts_with("scheme2-")) {
+                scheme2_capture(state, cx);
+            } else if let Some(state) = state.as_deref().filter(|state| {
                 state.starts_with("provider-") && *state != "provider-editor-official-light"
             }) {
                 provider_logo_capture(state, cx);

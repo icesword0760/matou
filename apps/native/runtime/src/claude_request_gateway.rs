@@ -271,15 +271,11 @@ impl Gateway {
             return current;
         }
         let preferences = load_role_preferences(data_root);
-        let updated = if !preferences.assignments.is_empty()
-            && current.role_assignments() != &preferences.assignments
-        {
-            context
-                .refresh_roles(&current, &preferences, &native_role_catalog)
-                .map(Arc::new)
-        } else {
-            None
-        };
+        let updated = context
+            .refresh_allocation(data_root, &current, &preferences, &native_role_catalog)
+            .ok()
+            .flatten()
+            .map(Arc::new);
         let mut guard = self.hud_projection.lock().unwrap();
         let next = updated.unwrap_or_else(|| Arc::clone(&guard.1));
         guard.0 = revision;
@@ -307,13 +303,15 @@ struct GatewayRoutes {
 impl GatewayRoutes {
     fn refresh(&self, context: &ClaudeGatewayRefresh, data_root: &Path) -> Result<Option<Self>> {
         let preferences = load_role_preferences(data_root);
-        anyhow::ensure!(!preferences.assignments.is_empty());
-        if self.projection.role_assignments() == &preferences.assignments {
+        let Some(projection) = context.refresh_allocation(
+            data_root,
+            &self.projection,
+            &preferences,
+            &native_role_catalog,
+        )?
+        else {
             return Ok(None);
-        }
-        let projection = context
-            .refresh_roles(&self.projection, &preferences, &native_role_catalog)
-            .context("Claude role projection could not be rebuilt")?;
+        };
         let subscriptions = if let Some(previous) = &self.subscriptions {
             let mut targets = HashMap::new();
             for target in projection

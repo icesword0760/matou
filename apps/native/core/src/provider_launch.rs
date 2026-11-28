@@ -518,6 +518,98 @@ impl ClaudeGatewayRefresh {
         )
     }
 
+    /// Rebuild tier routes using the saved provider pool. Keep independent
+    /// search/compaction routes and the launch's incoming model aliases.
+    pub fn refresh_allocation(
+        &self,
+        data_root: &Path,
+        current: &ClaudeGatewayProjection,
+        preferences: &ClaudeRoleLaunchPreferences,
+        load_native_catalog: &dyn Fn() -> Vec<Value>,
+    ) -> Result<Option<ClaudeGatewayProjection>> {
+        let config = read_provider_config(data_root)?;
+        let source = read_provider(data_root, &config, &Value::Null)?;
+        if preferences.assignments.is_empty() {
+            let fallback = &config[crate::provider_config::CLAUDE_ALLOCATION_FALLBACK];
+            if fallback.as_str() != Some(source.id.as_str())
+                || current.allocation_fallback.as_deref() == Some(&source.id)
+            {
+                return Ok(None);
+            }
+            let entry =
+                routing_provider_entry(&config, &source.id).context("Missing fallback provider")?;
+            let name = provider_name(Some(entry), &source.id);
+            let official = OfficialCapture::new(&config, self.official_environment.clone());
+            let connection = official
+                .connection(&source, name)
+                .context("Fallback connection unavailable")?;
+            let native = uses_native_catalog(entry)
+                .then(load_native_catalog)
+                .unwrap_or_default();
+            let catalog = || native.as_slice();
+            let mut projection = current.clone();
+            for (index, role) in ROLES.into_iter().enumerate() {
+                let model = effective_role_model(&source, role)
+                    .or_else(|| {
+                        let prefix = format!("claude-{role}-");
+                        native
+                            .iter()
+                            .find(|model| model["id"] == role)
+                            .or_else(|| {
+                                native.iter().find(|model| {
+                                    model["id"]
+                                        .as_str()
+                                        .is_some_and(|id| id.starts_with(&prefix))
+                                })
+                            })
+                            .and_then(|model| model["id"].as_str())
+                    })
+                    .or_else(|| (!source.model.trim().is_empty()).then_some(source.model.as_str()))
+                    .or_else(|| {
+                        uses_native_catalog(entry).then_some(match role {
+                            "sonnet" => "claude-sonnet-5-5",
+                            "haiku" => "claude-haiku-5-5",
+                            _ => "claude-opus-5-5",
+                        })
+                    })
+                    .context("Fallback provider model unavailable")?;
+                let metadata = exact_model_metadata(entry, model, &catalog).ok().flatten();
+                projection.roles[index] = gateway_target(
+                    connection.clone(),
+                    &source,
+                    name,
+                    model,
+                    metadata,
+                    Some(provider_mapping_role(&source, role)),
+                    None,
+                );
+            }
+            projection.has_role_assignments = true;
+            projection.role_assignments.clear();
+            projection.allocation_fallback = Some(source.id.clone());
+            projection.tiers_refreshed = true;
+            projection.apply_context_preferences(&config, preferences);
+            return Ok(Some(projection));
+        }
+
+        if current.role_assignments() == &preferences.assignments {
+            return Ok(None);
+        }
+        // Use the current pool and fallback for tiers which were not assigned.
+        let refresh = Self {
+            config,
+            source,
+            startup_role: self.startup_role,
+            exact_roles: self.exact_roles,
+            official_environment: self.official_environment.clone(),
+        };
+        let mut projection = refresh
+            .refresh_roles(current, preferences, load_native_catalog)
+            .context("Claude role projection could not be rebuilt")?;
+        projection.tiers_refreshed = true;
+        Ok(Some(projection))
+    }
+
     pub fn refresh_roles(
         &self,
         current: &ClaudeGatewayProjection,
@@ -535,7 +627,8 @@ impl ClaudeGatewayRefresh {
         let roles = match ordinary {
             Some(projection) => projection.roles,
             None => {
-                let official = OfficialCapture::new(&self.config, self.official_environment.clone());
+                let official =
+                    OfficialCapture::new(&self.config, self.official_environment.clone());
                 let native_catalog = std::cell::OnceCell::new();
                 let catalog = || native_catalog.get_or_init(load_native_catalog).as_slice();
                 snapshot_api_roles(
@@ -552,6 +645,7 @@ impl ClaudeGatewayRefresh {
         projection.roles = roles;
         projection.has_role_assignments = true;
         projection.role_assignments = assignments.clone();
+        projection.allocation_fallback = None;
         if (0..ROLES.len()).any(|index| {
             current.role_target(index).is_some() && projection.role_target(index).is_none()
         }) {
@@ -588,6 +682,8 @@ pub struct ClaudeGatewayProjection {
     source_effort: Option<String>,
     has_role_assignments: bool,
     role_assignments: ClaudeRoleAssignments,
+    allocation_fallback: Option<String>,
+    tiers_refreshed: bool,
     startup_role: Option<&'static str>,
 }
 
@@ -816,10 +912,11 @@ impl ClaudeGatewayProjection {
             return None;
         }
         let model = without_context_suffix(model);
-        if let Some(source) = self
-            .source
-            .as_ref()
-            .and_then(|source| source.subscription.as_ref())
+        if !self.tiers_refreshed
+            && let Some(source) = self
+                .source
+                .as_ref()
+                .and_then(|source| source.subscription.as_ref())
             && source.model.is_none()
             && model
                 .strip_prefix(source.prefix())
@@ -1522,6 +1619,26 @@ fn prepare_claude(
         target,
         Some(ClaudeTarget::PermissionRestart { remembered: true })
     );
+    // A saved conversation can outlive a channel that was removed from the
+    // pool. Keep the conversation and permission mode, and start on the
+    // current channel rather than reusing a model ID from the removed one.
+    let active_id = config["activeProviderIds"]["claude-code"].as_str();
+    let redirected = if subscriptions
+        && target.is_some()
+        && let Some(id) = provider_binding["providerConfigId"].as_str()
+        && provider_entries(&config).is_some()
+        && (routing_provider_entry(&config, id).is_none()
+            || (config[crate::provider_config::CLAUDE_ALLOCATION_FALLBACK].as_str() == active_id
+                && active_id.is_some_and(|active| active != id)))
+    {
+        Some(json!({
+            "permissionMode": binding["permissionMode"],
+            "assignedRole": provider_binding["assignedRole"],
+        }))
+    } else {
+        None
+    };
+    let provider_binding = redirected.as_ref().unwrap_or(provider_binding);
     let mut provider = read_provider(data_root, &config, provider_binding)?;
     let locale = || current_interface_locale(read_locale_preference(data_root));
     let service_unavailable = || {
@@ -1887,6 +2004,8 @@ fn api_projection(config: &Value, source: &Provider) -> ClaudeGatewayProjection 
         source_effort: source.reasoning_effort.clone(),
         has_role_assignments: false,
         role_assignments: ClaudeRoleAssignments::new(),
+        allocation_fallback: None,
+        tiers_refreshed: false,
         startup_role: None,
     }
 }
@@ -2118,6 +2237,23 @@ fn independent_gateway_projection(
             inherit_role_effort: preferences.compaction["effort"] == "follow",
         });
     }
+    if preferences.assignments.is_empty()
+        && config[crate::provider_config::CLAUDE_ALLOCATION_FALLBACK].as_str() == Some(&source.id)
+    {
+        // An independent target still needs a gateway, even when there is
+        // deliberately no tier directory. Let the CLI use the legacy source
+        // model configuration, and intercept just the independent requests.
+        if projection.source.is_none() {
+            let name = provider_name(routing_provider_entry(config, &source.id), &source.id);
+            projection.source = official.connection(source, name);
+        }
+        ensure!(
+            projection.source.is_some(),
+            "Fallback connection unavailable"
+        );
+        return Ok((projection, None));
+    }
+
     projection.roles = snapshot_api_roles(
         config,
         source,
@@ -3289,7 +3425,8 @@ fn search_command_with_file_filter(
             if path.extension().is_some() {
                 return None;
             }
-            let extensions = get_var(environment, "PATHEXT").unwrap_or(OsStr::new(".EXE;.CMD;.BAT"));
+            let extensions =
+                get_var(environment, "PATHEXT").unwrap_or(OsStr::new(".EXE;.CMD;.BAT"));
             std::env::split_paths(extensions)
                 .filter_map(|ext| {
                     ext.to_str()

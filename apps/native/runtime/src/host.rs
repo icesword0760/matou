@@ -614,6 +614,12 @@ pub enum Command {
         #[serde(default)]
         time_zone: Value,
     },
+    SaveClaudeAllocation {
+        request_id: u64,
+        assignments: Value,
+        web_search: Option<Value>,
+        all_provider_id: Option<String>,
+    },
     SetClaudeRoleAssignments {
         request_id: u64,
         assignments: Value,
@@ -3400,6 +3406,7 @@ enum RoleAssignmentsRequest {
         assignments: Value,
         web_search: Option<Value>,
         compaction: Option<Value>,
+        allocation: Option<Option<String>>,
         include_compaction: bool,
     },
     ForLaunch(Sender<ClaudeRoleLaunchPreferences>),
@@ -3490,14 +3497,36 @@ impl ProviderSettingsWorker {
                             Ok(Models(provider_model_discovery::fetch(&store, &input))),
                         ),
                         ProviderSettingsRequest::Delete(id, cli, provider_id) => {
-                            let result = if let Some(service) = &subscriptions {
-                                service.delete(&cli, &provider_id)
-                            } else {
-                                store.delete(&cli, &provider_id)
-                            };
+                            let result = (|| {
+                                let _guard = CLAUDE_ALLOCATION_WRITES.lock().unwrap();
+                                let replacement = (cli == "claude-code")
+                                    .then(|| {
+                                        claude_provider_replacement(
+                                            &data_root,
+                                            &store,
+                                            &provider_id,
+                                        )
+                                    })
+                                    .transpose()?
+                                    .flatten();
+                                if let Some(service) = &subscriptions {
+                                    service.delete_with_replacement(
+                                        &cli,
+                                        &provider_id,
+                                        replacement.as_deref(),
+                                    )
+                                } else {
+                                    store.delete_with_replacement(
+                                        &cli,
+                                        &provider_id,
+                                        replacement.as_deref(),
+                                    )
+                                }
+                            })();
                             (id, result.map(&project_windows))
                         }
                         ProviderSettingsRequest::SetActive(id, cli, provider_id) => {
+                            let _guard = CLAUDE_ALLOCATION_WRITES.lock().unwrap();
                             let result = match &subscriptions {
                                 Some(service) if cli == "claude-code" => {
                                     service.activate(&provider_id)
@@ -3852,6 +3881,7 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         | Command::GetContextOptimizerStats { request_id }
         | Command::SetTimeZoneSettings { request_id, .. }
         | Command::SetClaudeRoleAssignments { request_id, .. }
+        | Command::SaveClaudeAllocation { request_id, .. }
         | Command::SetClaudeModelPreferences { request_id, .. }
         | Command::GetProviderSettings { request_id }
         | Command::SaveProvider { request_id, .. }
@@ -4603,8 +4633,11 @@ fn run_writable(
     };
     wiring.subscriptions = subscriptions.clone();
     owner.subscriptions = subscriptions.clone();
-    let mut provider_settings =
-        ProviderSettingsWorker::new(data_root.clone(), provider_store, subscriptions.clone())?;
+    let mut provider_settings = ProviderSettingsWorker::new(
+        data_root.clone(),
+        Arc::clone(&provider_store),
+        subscriptions.clone(),
+    )?;
     let mut sessions = HashSet::new();
     let mut active_workspace = hierarchy
         .workspace
@@ -4765,12 +4798,16 @@ fn run_writable(
                         web_search,
                         compaction,
                         include_compaction,
-                    } => save_role_assignments(
+                        allocation,
+                    } => save_role_assignments_inner(
                         &role_data_root,
                         request_id,
                         &assignments,
                         web_search.as_ref(),
                         compaction.as_ref(),
+                        allocation
+                            .as_ref()
+                            .map(|all| (provider_store.as_ref(), all.as_deref())),
                     )
                     .map(|mut reply| {
                         if !include_compaction {
@@ -6126,6 +6163,22 @@ fn run_writable(
                     })?;
                     continue;
                 }
+                Command::SaveClaudeAllocation {
+                    request_id,
+                    assignments,
+                    web_search,
+                    all_provider_id,
+                } => {
+                    role_requests.send(RoleAssignmentsRequest::Set {
+                        request_id,
+                        assignments,
+                        web_search,
+                        compaction: None,
+                        allocation: Some(all_provider_id),
+                        include_compaction: false,
+                    })?;
+                    continue;
+                }
                 Command::SetClaudeRoleAssignments {
                     request_id,
                     assignments,
@@ -6136,6 +6189,7 @@ fn run_writable(
                         assignments,
                         web_search,
                         compaction: None,
+                        allocation: None,
                         include_compaction: false,
                     })?;
                     continue;
@@ -6151,6 +6205,7 @@ fn run_writable(
                         assignments,
                         web_search,
                         compaction,
+                        allocation: None,
                         include_compaction: true,
                     })?;
                     continue;
@@ -10097,6 +10152,65 @@ enum LaunchIntent<'a> {
     },
 }
 
+// Keep deletion checks and preference writes in one mutation order across
+// the existing provider and preference workers.
+static CLAUDE_ALLOCATION_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn claude_provider_replacement(
+    data_root: &Path,
+    store: &ProviderConfigStore,
+    id: &str,
+) -> Result<Option<String>> {
+    use matou_native_core::{
+        claude_role_budget::CLAUDE_ROLES, provider_config::claude_effective_role,
+    };
+
+    let snapshot = store.snapshot()?;
+    let database = startup::open_read_only(&data_root.join("matou.sqlite"))?;
+    let preferences = read_claude_role_launch_preferences(&database);
+    let active = snapshot["activeProviderIds"]["claude-code"]
+        .as_str()
+        .unwrap_or("anthropic-official");
+    let rows = snapshot["providers"]["claude-code"]
+        .as_array()
+        .context("Missing Claude provider list")?;
+    let active_row = rows.iter().find(|row| row["id"] == active);
+    let effective = |role| {
+        preferences
+            .assignments
+            .get(claude_effective_role(
+                role,
+                &preferences.assignments,
+                active_row,
+            ))
+            .map_or(active, |target| &target.provider_id)
+    };
+    ensure!(
+        !CLAUDE_ROLES.iter().any(|role| effective(role) == id)
+            && preferences
+                .web_search
+                .as_ref()
+                .is_none_or(|target| target.provider_id != id)
+            && !(preferences.compaction["mode"] == "custom"
+                && preferences.compaction["providerId"] == id),
+        "{}",
+        current_interface_locale(read_locale_preference(data_root)).text(
+            "当前有模型分配正在使用此通道，请先在模型分配中更换后再删除。",
+            "This provider is assigned to a model. Change the assignment before deleting it.",
+        )
+    );
+    Ok((active == id).then(|| {
+        let opus = effective("opus");
+        rows.iter()
+            .find(|row| row["id"] == opus)
+            .or_else(|| rows.iter().find(|row| row["builtIn"] == true))
+            .or_else(|| rows.iter().find(|row| row["id"] != id))
+            .and_then(|row| row["id"].as_str())
+            .unwrap_or("anthropic-official")
+            .to_owned()
+    }))
+}
+
 static ROLE_ASSIGNMENTS_REVISION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn role_assignments_revision() -> u64 {
@@ -10175,6 +10289,7 @@ pub(crate) fn native_role_catalog() -> Vec<Value> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn save_role_assignments(
     data_root: &Path,
     request_id: u64,
@@ -10182,6 +10297,18 @@ pub(crate) fn save_role_assignments(
     web_search: Option<&Value>,
     compaction: Option<&Value>,
 ) -> Result<ClaudeModelPreferencesReply> {
+    save_role_assignments_inner(data_root, request_id, value, web_search, compaction, None)
+}
+
+pub(crate) fn save_role_assignments_inner(
+    data_root: &Path,
+    request_id: u64,
+    value: &Value,
+    web_search: Option<&Value>,
+    compaction: Option<&Value>,
+    allocation: Option<(&ProviderConfigStore, Option<&str>)>,
+) -> Result<ClaudeModelPreferencesReply> {
+    let _guard = CLAUDE_ALLOCATION_WRITES.lock().unwrap();
     let assignments = if value.is_null() && compaction.is_some() && web_search.is_none() {
         load_role_preferences(data_root).assignments
     } else {
@@ -10206,7 +10333,7 @@ pub(crate) fn save_role_assignments(
             }
         })
         .transpose()?;
-    let (saved_search, saved_compaction) = (|| {
+    let save_preferences = || {
         let mut connection = open_role_assignments_writer(data_root)?;
         save_claude_model_preferences(
             &mut connection,
@@ -10215,6 +10342,27 @@ pub(crate) fn save_role_assignments(
             compaction_patch.as_ref().map(Option::as_ref),
             now(),
         )
+    };
+    let (saved_search, saved_compaction) = (|| {
+        if let Some((store, all)) = allocation {
+            use matou_native_core::claude_role_budget::CLAUDE_ROLES;
+            let complete = assignments.len() == CLAUDE_ROLES.len();
+            if let Some(id) = all {
+                ensure!(
+                    assignments.is_empty()
+                        || (complete
+                            && assignments.values().all(|target| target.provider_id == id)),
+                    "Apply to all requires one provider for every tier"
+                );
+                return store.save_claude_allocation(id, assignments.is_empty(), save_preferences);
+            }
+            // Keep the prior fallback if a legacy tier still lacks a concrete
+            // model. Moving it to Opus here would silently reassign that tier.
+            if complete && let Some(opus) = assignments.get("opus") {
+                return store.save_claude_allocation(&opus.provider_id, false, save_preferences);
+            }
+        }
+        save_preferences()
     })()
     .context("保存未确认，请重试。原选择已保留。")?;
     ROLE_ASSIGNMENTS_REVISION.fetch_add(1, Ordering::Release);
@@ -11573,6 +11721,119 @@ mod git_command_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_allocation_synchronizes_opus_and_preserves_independent_routes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let store = ProviderConfigStore::new(path, ProviderConfigLocale::En);
+        let db = Connection::open(path.join("matou.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE preferences (key TEXT PRIMARY KEY, value_json TEXT, updated_at INTEGER)",
+        )?;
+        let add = |name| -> Result<String> {
+            Ok(store.upsert(&json!({
+                "cli":"claude-code","name":name,"endpoint":"https://api.example.invalid",
+                "model":"test-model","apiKey":"test-key"
+            }))?["id"]
+                .as_str()
+                .unwrap()
+                .into())
+        };
+        let alpha = add("Alpha")?;
+        let beta = add("Beta")?;
+        let independent = add("Independent")?;
+        let patch = json!({"providerId":independent,"model":"test-model"});
+        let compaction = json!({"mode":"custom","providerId":independent,"model":"test-model"});
+        save_role_assignments(path, 1, &json!({}), Some(&patch), Some(&compaction))?;
+
+        let all = |provider: &str| -> Value {
+            use matou_native_core::claude_role_budget::CLAUDE_ROLES;
+            json!(
+                CLAUDE_ROLES
+                    .into_iter()
+                    .map(|role| (
+                        role,
+                        json!({
+                            "providerId":provider,"model":"test-model"
+                        })
+                    ))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            )
+        };
+        let mut mixed = all(&alpha);
+        mixed["opus"]["providerId"] = json!(beta);
+        save_role_assignments_inner(path, 2, &mixed, None, None, Some((&store, None)))?;
+        assert_eq!(store.snapshot()?["activeProviderIds"]["claude-code"], beta);
+        save_role_assignments_inner(
+            path,
+            3,
+            &all(&alpha),
+            None,
+            None,
+            Some((&store, Some(&alpha))),
+        )?;
+        assert_eq!(load_role_preferences(path).assignments.len(), 4);
+        assert_eq!(store.snapshot()?["activeProviderIds"]["claude-code"], alpha);
+        save_role_assignments_inner(path, 4, &json!({}), None, None, Some((&store, Some(&beta))))?;
+        let saved = load_role_preferences(path);
+        assert!(saved.assignments.is_empty());
+        assert_eq!(saved.web_search.unwrap().provider_id, independent);
+        assert_eq!(saved.compaction["providerId"], independent);
+        assert_eq!(store.snapshot()?["activeProviderIds"]["claude-code"], beta);
+        assert!(claude_provider_replacement(path, &store, &beta).is_err());
+        assert!(claude_provider_replacement(path, &store, &independent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_deletion_checks_saved_roles_and_repairs_a_stale_active_id() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let store = ProviderConfigStore::new(path, ProviderConfigLocale::En);
+        let db = Connection::open(path.join("matou.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE preferences (key TEXT PRIMARY KEY, value_json TEXT, updated_at INTEGER)",
+        )?;
+        let add = |name| -> Result<String> {
+            Ok(store.upsert(&json!({
+                "cli":"claude-code","name":name,"endpoint":"https://api.example.invalid",
+                "model":"test-model","apiKey":"test-key"
+            }))?["id"]
+                .as_str()
+                .unwrap()
+                .into())
+        };
+        let stale = add("Stale active")?;
+        let used = add("Assigned")?;
+        store.set_active("claude-code", &stale)?;
+        let mut assignments = json!({
+            "opus":{"providerId":used,"model":"test-model"},
+            "sonnet":{"providerId":used,"model":"test-model"},
+        });
+        save_role_assignments(path, 1, &assignments, None, None)?;
+        assert!(
+            claude_provider_replacement(path, &store, &stale).is_err(),
+            "implicit Haiku still uses the active provider"
+        );
+        assignments["haiku"] = assignments["opus"].clone();
+        save_role_assignments(path, 2, &assignments, None, None)?;
+        assert!(claude_provider_replacement(path, &store, &used).is_err());
+        let replacement = claude_provider_replacement(path, &store, &stale)?;
+        assert_eq!(replacement.as_deref(), Some(used.as_str()));
+        let snapshot =
+            store.delete_with_replacement("claude-code", &stale, replacement.as_deref())?;
+        assert_eq!(snapshot["activeProviderIds"]["claude-code"], used);
+        assert!(
+            !snapshot["providers"]["claude-code"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == stale)
+        );
+        assert_eq!(load_role_preferences(path).assignments.len(), 3);
+        Ok(())
+    }
 
     #[test]
     fn role_assignment_writer_uses_runtime_pragmas() -> Result<()> {

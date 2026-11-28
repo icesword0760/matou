@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::{claude_role_budget::CLAUDE_ROLES as ROLES, provider_launch::EFFORTS};
 use models::{normalize_metadata, subscription_model};
 
+pub(crate) const CLAUDE_ALLOCATION_FALLBACK: &str = "claudeAllocationFallback";
 const CONFIG_FILE: &str = "provider-config.json";
 const TEMP_FILE: &str = "provider-config.json.tmp";
 const CLIS: [&str; 2] = ["claude-code", "codex"];
@@ -78,6 +79,28 @@ impl ProviderConfigLocale {
             }
         })
     }
+}
+
+/// Historical Fable uses the Opus route when the active provider has no
+/// usable Fable mapping and Fable does not have an explicit assignment.
+pub fn claude_effective_role<'a>(
+    role: &'a str,
+    assignments: &crate::provider_launch::ClaudeRoleAssignments,
+    active: Option<&Value>,
+) -> &'a str {
+    if role != "fable" || assignments.contains_key(role) {
+        return role;
+    }
+    let has_mapping = active.is_some_and(|provider| {
+        provider["modelMapping"][role].as_str().is_some_and(|id| {
+            !id.trim().is_empty()
+                && (provider["kind"] != "subscription"
+                    || provider["subscription"]["modelMetadata"]
+                        .as_array()
+                        .is_some_and(|models| models.iter().any(|model| model["id"] == id)))
+        })
+    });
+    if has_mapping { role } else { "opus" }
 }
 
 /// Private account authority used by the runtime, never a settings view.
@@ -569,6 +592,16 @@ impl ProviderConfigStore {
     }
 
     pub fn delete(&self, cli: &str, id: &str) -> Result<Value> {
+        self.delete_with_replacement(cli, id, None)
+    }
+
+    /// Called after checking the saved Claude allocation and independent targets.
+    pub fn delete_with_replacement(
+        &self,
+        cli: &str,
+        id: &str,
+        replacement: Option<&str>,
+    ) -> Result<Value> {
         self.mutate(|state| {
             let cli = self.cli(cli)?;
             let provider = state["providers"][cli]
@@ -578,7 +611,7 @@ impl ProviderConfigStore {
                 .find(|provider| provider["id"] == id)
                 .context(self.locale.text(NOT_FOUND))?;
             ensure!(
-                state["activeProviderIds"][cli] != id,
+                state["activeProviderIds"][cli] != id || (cli == CLIS[0] && replacement.is_some()),
                 self.locale.text([
                     "使用中的供应商需要先切换后再删除",
                     "Switch away from the provider in use before deleting it",
@@ -591,10 +624,67 @@ impl ProviderConfigStore {
                     "The official provider configuration stays as the default entry",
                 ])
             );
+            if state["activeProviderIds"][cli] == id {
+                let replacement = replacement
+                    .filter(|replacement| {
+                        *replacement != id
+                            && state["providers"][cli].as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| row["id"] == *replacement)
+                            })
+                    })
+                    .context(self.locale.text(NOT_FOUND))?;
+                state["activeProviderIds"][cli] = json!(replacement);
+            }
             list_mut(state, cli).retain(|provider| provider["id"] != id);
             bump_revision(state);
             snapshot(state)
         })
+    }
+
+    /// Publish the compatibility ID and the preference write together. Restore
+    /// the previous file if the preferences write fails.
+    pub fn save_claude_allocation<T>(
+        &self,
+        id: &str,
+        use_legacy_models: bool,
+        save_preferences: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.writes.lock().unwrap();
+        let previous = self.read_bytes()?;
+        let mut state = self.decode(previous.as_deref())?;
+        let provider = list_mut(&mut state, CLIS[0])
+            .iter()
+            .find(|provider| provider["id"] == id)
+            .context(self.locale.text(NOT_FOUND))?;
+        if let Some(identity) = subscription_identity(provider) {
+            ensure!(
+                provider["subscription"]["account"]["status"] == "ready"
+                    && self.subscription_status.lock().unwrap().get(id) != Some(&identity),
+                "Subscription sign-in is required"
+            );
+        }
+        state["activeProviderIds"][CLIS[0]] = json!(id);
+        if use_legacy_models {
+            state[CLAUDE_ALLOCATION_FALLBACK] = json!(id);
+        } else {
+            state
+                .as_object_mut()
+                .unwrap()
+                .shift_remove(CLAUDE_ALLOCATION_FALLBACK);
+        }
+        bump_revision(&mut state);
+        self.write(&state)?;
+        match save_preferences() {
+            Ok(saved) => Ok(saved),
+            Err(error) => {
+                match previous {
+                    Some(bytes) => write_atomic(&self.root, &bytes),
+                    None => fs::remove_file(self.root.join(CONFIG_FILE)),
+                }
+                .context("Could not restore provider configuration after allocation save failed")?;
+                Err(error)
+            }
+        }
     }
 
     pub fn set_active(&self, cli: &str, id: &str) -> Result<Value> {

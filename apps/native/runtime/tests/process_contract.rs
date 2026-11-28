@@ -3346,21 +3346,24 @@ fn web_search_settings_preserve_replace_clear_and_validate_atomically() -> Resul
         target
     );
 
-    child.send(Command::DeleteProvider {
-        request_id: 99,
-        cli: "claude-code".into(),
-        id: "search".into(),
-    })?;
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if let Event::Graph(graph) = child.event(deadline, true)?
-            && let Some(result) = graph.get("providerSettingsResult")
-        {
-            assert_eq!(result["requestId"], 99);
-            assert!(result.get("error").is_none(), "{result}");
-            break;
+    let delete_search_provider = |child: &mut RuntimeChild, request_id| -> Result<Value> {
+        child.send(Command::DeleteProvider {
+            request_id,
+            cli: "claude-code".into(),
+            id: "search".into(),
+        })?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Event::Graph(graph) = child.event(deadline, true)?
+                && let Some(result) = graph.get("providerSettingsResult")
+            {
+                assert_eq!(result["requestId"], request_id);
+                return Ok(result.clone());
+            }
         }
-    }
+    };
+    let rejected = delete_search_provider(&mut child, 99)?;
+    assert!(rejected["error"].is_string(), "{rejected}");
     assert_eq!(get(&mut child, 7)?["webSearch"], target);
     let cleared = set(&mut child, 8, role.clone(), Some(Value::Null))?;
     assert_eq!(cleared.get("webSearch"), Some(&Value::Null));
@@ -3370,6 +3373,8 @@ fn web_search_settings_preserve_replace_clear_and_validate_atomically() -> Resul
     );
     assert_eq!(get(&mut child, 9)?["assignments"], role);
     assert!(get(&mut child, 10)?.get("webSearch").is_none());
+    let deleted = delete_search_provider(&mut child, 100)?;
+    assert!(deleted.get("error").is_none(), "{deleted}");
     assert!(read_row()?.get("claudeWebSearch").is_none());
 
     db.execute(

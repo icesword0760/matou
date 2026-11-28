@@ -248,7 +248,17 @@ impl SubscriptionService {
             .set_active_checked("claude-code", id, Some(&request.row.identity))
     }
 
+    #[cfg(test)]
     pub fn delete(&self, cli: &str, id: &str) -> Result<Value> {
+        self.delete_with_replacement(cli, id, None)
+    }
+
+    pub fn delete_with_replacement(
+        &self,
+        cli: &str,
+        id: &str,
+        replacement: Option<&str>,
+    ) -> Result<Value> {
         let _serial = self.serial.lock().unwrap();
         let account = if cli == "claude-code" {
             self.store.subscription(id)?
@@ -256,10 +266,10 @@ impl SubscriptionService {
             None
         };
         let Some(account) = account else {
-            return self.store.delete(cli, id);
+            return self.store.delete_with_replacement(cli, id, replacement);
         };
-        if self.store.snapshot()?["activeProviderIds"][cli] == id {
-            return self.store.delete(cli, id);
+        if replacement.is_none() && self.store.snapshot()?["activeProviderIds"][cli] == id {
+            return self.store.delete_with_replacement(cli, id, replacement);
         }
         // Disable before dropping the saved reference. An absent credential
         // can already be deleted, even when the router is unavailable.
@@ -284,7 +294,7 @@ impl SubscriptionService {
                 restore = true;
             }
         }
-        match self.store.delete(cli, id) {
+        match self.store.delete_with_replacement(cli, id, replacement) {
             Ok(result) => {
                 self.revoke_provider_targets(id);
                 self.account_details.lock().unwrap().remove(name);

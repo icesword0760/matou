@@ -21,12 +21,13 @@ use matou_native_core::{
         CLAUDE_ROLE_LABELS, CLAUDE_ROLES as ROLES, ClaudeBudgetTarget, MAXIMUM_CONTEXT,
         resolve_target_window,
     },
+    provider_config::claude_effective_role,
     sessions::InterfaceLocale,
 };
 
 use super::{
     ACCENT, DANGER_BG, DANGER_TEXT, FocusRingStyle, LINE, LINE_STRONG, MUTED, PANEL, PANEL_MUTED,
-    TEXT, focus_ring_with, icon, shadow,
+    ProviderLogo, TEXT, focus_ring_with, icon, shadow,
 };
 use crate::rename_input::{RenameInput, RenameInputEvent};
 use matou_native_desktop::provider_context_editor::{compact_tokens, provider_context_mode};
@@ -38,7 +39,8 @@ pub(crate) const MANUAL_MODEL_SENTINEL: &str = "__manual__";
 // Frozen copy. These values are shared with the renderer source and must not be
 // paraphrased.
 const VIEW_TITLE: &str = "模型分配";
-const VIEW_SUBTITLE: &str = "为不同档位指定供应商和模型，未指定时沿用默认供应商。";
+const VIEW_SUBTITLE: &str =
+    "所有 Claude Code 会话直接按此处配置生效；整套换通道可使用「一键全切」。";
 const VIEW_HEAD_TIER: &str = "档位";
 const VIEW_HEAD_PROVIDER: &str = "供应商 / 账号";
 const VIEW_HEAD_MODEL: &str = "模型";
@@ -47,13 +49,14 @@ const VIEW_LOADING: &str = "正在读取模型分配…";
 const VIEW_DISCONNECTED: &str = "设置服务未连接。";
 const VIEW_EMPTY: &str = "没有可用供应商，请先添加供应商。";
 const VIEW_RETRY: &str = "重试";
-const VIEW_RESTORE: &str = "恢复默认";
+const VIEW_RESTORE: &str = "放弃修改";
 const VIEW_SAVE: &str = "保存分配";
 const VIEW_SAVING: &str = "保存中…";
-const VIEW_SAVED: &str = "模型分配已保存，新会话将使用此配置";
+const VIEW_SAVED: &str = "模型分配已保存";
 const VIEW_SAVE_ERROR: &str = "保存未确认，请重试。原选择已保留。";
 const VIEW_PRIVACY: &str = "使用指定供应商时，请求所需的对话内容会发送给该供应商。";
-const VIEW_SCOPE: &str = "新会话使用此分配，正在运行的会话不受影响";
+const VIEW_SCOPE: &str =
+    "保存后，新会话立即生效；已通过码头网关的会话从下一轮请求起使用新档位分配。";
 const VIEW_SEARCH_TIER: &str = "网页搜索";
 const VIEW_SEARCH_UNASSIGNED: &str = "未指定";
 const VIEW_SEARCH_FOLLOW_TIER: &str = "未指定：搜索请求使用当前档位供应商";
@@ -76,7 +79,12 @@ const VIEW_ROW_PADDING_Y: f32 = 12.;
 const VIEW_FIELD_GAP: f32 = 5.;
 const VIEW_GRID_GAP: f32 = 14.;
 const VIEW_ROLE_WIDTH: f32 = 76.;
-const VIEW_EFFORT_WIDTH: f32 = 108.;
+fn effort_width(locale: InterfaceLocale) -> f32 {
+    match locale {
+        InterfaceLocale::Chinese => 108.,
+        InterfaceLocale::English => 136.,
+    }
+}
 const VIEW_NARROW_BREAKPOINT: f32 = 640.;
 
 /// Resolved colors for one assignment panel frame.
@@ -190,6 +198,8 @@ pub(crate) struct AssignmentPanel {
     pub(crate) saving: bool,
     pub(crate) saved: bool,
     pub(crate) save_error: bool,
+    single_provider: Option<Value>,
+    all_providers: AssignmentSelect,
     pub(crate) session_window_note: Option<SessionWindowNote>,
 }
 
@@ -204,6 +214,8 @@ pub(crate) enum AssignmentStatus {
 /// One tier row. The web search row follows the model tiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssignmentRow {
+    provider_logo: Option<ProviderLogo>,
+    model_summary: String,
     pub(crate) tier: &'static str,
     pub(crate) provider: AssignmentSelect,
     pub(crate) account: String,
@@ -239,6 +251,7 @@ pub(crate) struct AssignmentSelect {
 pub(crate) struct AssignmentOption {
     pub(crate) value: String,
     pub(crate) label: String,
+    provider_logo: Option<ProviderLogo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,6 +266,7 @@ pub(crate) enum AssignmentAction {
     Relogin(String),
     Restore,
     Save,
+    ApplyAll(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,25 +314,29 @@ pub(crate) struct AssignmentView {
     /// Colors resolved from the palette passed to the current frame.
     colors: AssignmentColors,
     /// [row][provider / model / effort] trigger focus handles. The final row is web search.
-    controls: [[FocusHandle; 3]; ASSIGNMENT_ROWS],
+    controls: [[FocusHandle; 3]; ASSIGNMENT_ROWS + 1],
     /// Slot 0 is the disconnect retry; the remaining slots are per-row catalog retries.
     retry_focus: [FocusHandle; ASSIGNMENT_ROWS + 1],
     relogin_focus: [FocusHandle; ASSIGNMENT_ROWS],
     restore_focus: FocusHandle,
+    collapse_focus: FocusHandle,
+    expand_focus: FocusHandle,
+    expanded: bool,
+    dark: bool,
     save_focus: FocusHandle,
     manual_inputs: [Entity<RenameInput>; ASSIGNMENT_ROWS],
     _manual_subscriptions: Vec<Subscription>,
     manual_edit: [bool; ASSIGNMENT_ROWS],
     manual_sync_suppress: [bool; ASSIGNMENT_ROWS],
     open_menu: Option<OpenAssignmentMenu>,
-    trigger_bounds: Rc<RefCell<[[Option<Bounds<Pixels>>; 3]; ASSIGNMENT_ROWS]>>,
+    trigger_bounds: Rc<RefCell<[[Option<Bounds<Pixels>>; 3]; ASSIGNMENT_ROWS + 1]>>,
     menu_scroll: ScrollHandle,
     pending_focus: Option<FocusHandle>,
 }
 
 impl AssignmentView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let controls: [[FocusHandle; 3]; ASSIGNMENT_ROWS] =
+        let controls: [[FocusHandle; 3]; ASSIGNMENT_ROWS + 1] =
             std::array::from_fn(|_| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
         let retry_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let relogin_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
@@ -364,13 +382,17 @@ impl AssignmentView {
             retry_focus,
             relogin_focus,
             restore_focus,
+            collapse_focus: cx.focus_handle().tab_stop(true),
+            expand_focus: cx.focus_handle().tab_stop(true),
+            expanded: false,
+            dark: false,
             save_focus,
             manual_inputs,
             _manual_subscriptions: subscriptions,
             manual_edit: [false; ASSIGNMENT_ROWS],
             manual_sync_suppress: [false; ASSIGNMENT_ROWS],
             open_menu: None,
-            trigger_bounds: Rc::new(RefCell::new([[None; 3]; ASSIGNMENT_ROWS])),
+            trigger_bounds: Rc::new(RefCell::new([[None; 3]; ASSIGNMENT_ROWS + 1])),
             menu_scroll: ScrollHandle::new(),
             pending_focus: None,
         }
@@ -397,6 +419,23 @@ impl AssignmentView {
         window.focus(&self.controls[0][AssignmentColumn::Provider.index()]);
     }
 
+    pub(super) fn collapse_tiers(&mut self) {
+        self.expanded = false;
+        self.manual_edit = [false; ASSIGNMENT_ROWS];
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn probe_control_focus(&self, control: &str, window: &mut Window) {
+        let focus = match control {
+            "all" => &self.controls[APPLY_ALL_INDEX][0],
+            "expand" => &self.expand_focus,
+            "collapse" => &self.collapse_focus,
+            "search" => &self.controls[SEARCH_INDEX][0],
+            _ => panic!("Unknown allocation control"),
+        };
+        window.focus(focus);
+    }
+
     /// Render one full assignment panel. The panel is supplied by the shell on
     /// every frame; menu, manual-field, and focus state live in this entity.
     pub(crate) fn render_panel(
@@ -409,6 +448,7 @@ impl AssignmentView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.colors = AssignmentColors::new(palette, dark);
+        self.dark = dark;
         let colors = self.colors;
         let manual_text = dark.then(|| rgba(palette.settings.input_text));
         let manual_placeholder = dark.then(|| rgba(palette.workspace.muted));
@@ -432,6 +472,8 @@ impl AssignmentView {
             saved,
             save_error,
             session_window_note,
+            single_provider,
+            all_providers,
         } = panel;
         self.locale = locale;
 
@@ -444,7 +486,17 @@ impl AssignmentView {
         self.open_menu
             .take_if(|menu| !menu.trigger_focus.is_focused(window));
 
-        let narrow = f32::from(window.viewport_size().width) <= VIEW_NARROW_BREAKPOINT;
+        let width = f32::from(window.viewport_size().width);
+        let narrow =
+            width <= VIEW_NARROW_BREAKPOINT || super::provider_container_width(width) < 540.;
+        let may_collapse = single_provider.is_some()
+            && !can_restore
+            && !save_error
+            && rows.iter().all(|row| row.problem.is_none())
+            && session_window_note
+                .as_ref()
+                .is_none_or(|note| !note.is_error);
+        let collapsed = may_collapse && !self.expanded;
 
         let header = div()
             .flex()
@@ -455,7 +507,7 @@ impl AssignmentView {
                     .text_size(px(13.))
                     .font_weight(FontWeight(680.))
                     .text_color(rgba(colors.text))
-                    .child(self.locale.text(VIEW_TITLE, "Model assignments")),
+                    .child(self.locale.text(VIEW_TITLE, "Model allocation")),
             )
             .child(
                 div()
@@ -463,7 +515,7 @@ impl AssignmentView {
                     .line_height(relative(1.65))
                     .text_color(rgba(colors.muted))
                     .whitespace_normal()
-                    .child(self.locale.text(VIEW_SUBTITLE, "Assign a provider and model to each tier. Unassigned tiers follow the default provider.")),
+                    .child(self.locale.text(VIEW_SUBTITLE, "All Claude Code sessions follow these assignments directly. Use Apply to all to switch every tier at once.")),
             );
 
         let mut section = div().flex().flex_col().gap(px(10.)).child(header);
@@ -482,7 +534,26 @@ impl AssignmentView {
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel_muted));
 
-        if !narrow {
+        if status == AssignmentStatus::Ready {
+            card = card.child(self.summary_bar(
+                single_provider.as_ref(),
+                &all_providers,
+                may_collapse && !collapsed,
+                saving,
+                keyboard_focus,
+                window,
+                cx,
+            ));
+        }
+        if collapsed && let Some(provider) = single_provider.as_ref() {
+            card = card.child(super::mark_provider(
+                self.collapsed_summary(provider, &rows, keyboard_focus, cx),
+                "allocation-collapsed",
+                "",
+                true,
+            ));
+        }
+        if !narrow && !collapsed {
             card = card.child(
                 div()
                     .flex()
@@ -515,7 +586,7 @@ impl AssignmentView {
                     )
                     .child(
                         div()
-                            .w(px(VIEW_EFFORT_WIDTH))
+                            .w(px(effort_width(self.locale)))
                             .flex_none()
                             .child(self.locale.text(VIEW_HEAD_EFFORT, "Reasoning effort")),
                     ),
@@ -523,17 +594,19 @@ impl AssignmentView {
         }
 
         for (index, row) in rows.iter().enumerate() {
+            if collapsed && index != SEARCH_INDEX {
+                continue;
+            }
             if let Some(desired) = row.manual_model.as_deref() {
                 self.sync_manual_input(index, desired, window, cx);
             }
-            card = card.child(self.row_element(
-                index,
-                row,
-                narrow,
-                saving,
-                keyboard_focus,
-                window,
-                cx,
+            let row_element =
+                self.row_element(index, row, narrow, saving, keyboard_focus, window, cx);
+            card = card.child(super::mark_provider(
+                div().child(row_element),
+                format!("allocation-tier-{index}"),
+                row.tier,
+                true,
             ));
         }
 
@@ -557,41 +630,44 @@ impl AssignmentView {
             .flex_wrap()
             .gap(px(10.))
             .pt(px(2.))
-            .pb(px(14.))
-            .child(assignment_action_button(
-                "claude-assignment-restore",
-                self.locale.text(VIEW_RESTORE, "Restore defaults"),
-                false,
-                can_restore && !saving,
-                self.restore_focus.clone(),
-                keyboard_focus,
-                &colors,
-                cx,
-                |this, _, cx| {
-                    this.manual_edit = [false; ASSIGNMENT_ROWS];
-                    this.manual_sync_suppress = [false; ASSIGNMENT_ROWS];
-                    cx.emit(AssignmentAction::Restore);
-                    cx.notify();
-                },
-            ))
-            .child(assignment_action_button(
-                "claude-assignment-save",
-                if saving {
-                    self.locale.text(VIEW_SAVING, "Saving…")
-                } else {
-                    self.locale.text(VIEW_SAVE, "Save assignments")
-                },
-                true,
-                can_save && !saving,
-                self.save_focus.clone(),
-                keyboard_focus,
-                &colors,
-                cx,
-                |_, _, cx| {
-                    cx.emit(AssignmentAction::Save);
-                    cx.notify();
-                },
-            ));
+            .pb(px(14.));
+        if !collapsed {
+            actions = actions
+                .child(assignment_action_button(
+                    "claude-assignment-restore",
+                    self.locale.text(VIEW_RESTORE, "Discard changes"),
+                    false,
+                    can_restore && !saving,
+                    self.restore_focus.clone(),
+                    keyboard_focus,
+                    &colors,
+                    cx,
+                    |this, _, cx| {
+                        this.manual_edit = [false; ASSIGNMENT_ROWS];
+                        this.manual_sync_suppress = [false; ASSIGNMENT_ROWS];
+                        cx.emit(AssignmentAction::Restore);
+                        cx.notify();
+                    },
+                ))
+                .child(assignment_action_button(
+                    "claude-assignment-save",
+                    if saving {
+                        self.locale.text(VIEW_SAVING, "Saving…")
+                    } else {
+                        self.locale.text(VIEW_SAVE, "Save assignments")
+                    },
+                    true,
+                    can_save && !saving,
+                    self.save_focus.clone(),
+                    keyboard_focus,
+                    &colors,
+                    cx,
+                    |_, _, cx| {
+                        cx.emit(AssignmentAction::Save);
+                        cx.notify();
+                    },
+                ));
+        }
         if saved {
             actions = actions.child(
                 div()
@@ -605,10 +681,7 @@ impl AssignmentView {
                     .font_weight(FontWeight(600.))
                     .line_height(relative(1.5))
                     .text_color(rgba(colors.success_text))
-                    .child(self.locale.text(
-                        VIEW_SAVED,
-                        "Model assignments saved. New sessions will use this configuration.",
-                    )),
+                    .child(self.locale.text(VIEW_SAVED, "Model assignments saved.")),
             );
         }
 
@@ -622,7 +695,7 @@ impl AssignmentView {
                     .text_color(rgba(colors.muted))
                     .child(self.locale.text(
                         VIEW_SCOPE,
-                        "New sessions use these assignments. Running sessions are unaffected.",
+                        "New sessions use saved assignments immediately. Gateway-managed sessions use the new tiers on the next request.",
                     )),
             );
         if let Some(note) = session_window_note {
@@ -639,7 +712,9 @@ impl AssignmentView {
                     .child(note.text),
             );
         }
-        footer = footer.child(actions);
+        if !collapsed || saved {
+            footer = footer.child(actions);
+        }
         if save_error {
             footer = footer.child(
                 div()
@@ -675,6 +750,197 @@ impl AssignmentView {
         }
 
         outer.into_any_element()
+    }
+
+    fn summary_bar(
+        &mut self,
+        provider: Option<&Value>,
+        all: &AssignmentSelect,
+        show_collapse: bool,
+        saving: bool,
+        keyboard_focus: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = self.colors;
+        let name = provider
+            .and_then(|row| row["name"].as_str())
+            .unwrap_or_default();
+        let (title, badge, foreground, background) = if provider.is_some() {
+            (
+                match self.locale {
+                    InterfaceLocale::Chinese => format!("当前全部使用 {name}"),
+                    InterfaceLocale::English => format!("All tiers use {name}"),
+                },
+                self.locale.text("单一通道", "Single provider"),
+                colors.muted,
+                colors.line,
+            )
+        } else {
+            (
+                self.locale
+                    .text("当前为多通道混搭", "Mixed across providers")
+                    .to_owned(),
+                self.locale.text("4 档独立生效", "4 tiers assigned"),
+                colors.menu_selected_text,
+                colors.menu_selected_bg,
+            )
+        };
+        let controls = div()
+            .flex()
+            .ml_auto()
+            .justify_end()
+            .items_center()
+            .flex_wrap()
+            .gap(px(7.))
+            .child(
+                div()
+                    .w(px(if self.locale == InterfaceLocale::English {
+                        112.
+                    } else {
+                        94.
+                    }))
+                    .child(self.select_control(
+                        APPLY_ALL_INDEX,
+                        AssignmentColumn::Provider,
+                        all,
+                        false,
+                        saving,
+                        keyboard_focus,
+                        window,
+                        cx,
+                    )),
+            )
+            .when(show_collapse, |controls| {
+                controls.child(assignment_action_button(
+                    "claude-assignment-collapse",
+                    self.locale.text("收起 4 档", "Collapse tiers"),
+                    false,
+                    !saving,
+                    self.collapse_focus.clone(),
+                    keyboard_focus,
+                    &colors,
+                    cx,
+                    |this, window, cx| {
+                        this.collapse_tiers();
+                        window.focus(&this.expand_focus);
+                        window.refresh();
+                        cx.notify();
+                    },
+                ))
+            });
+        div()
+            .flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(rgba(colors.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(7.))
+                    .min_w_0()
+                    .children(provider.map(|row| ProviderLogo::new(row).render(22., self.dark)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(rgba(colors.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(rgba(background))
+                            .text_color(rgba(foreground))
+                            .text_size(px(10.))
+                            .whitespace_nowrap()
+                            .child(badge),
+                    ),
+            )
+            .child(controls)
+    }
+
+    fn collapsed_summary(
+        &self,
+        provider: &Value,
+        rows: &[AssignmentRow],
+        keyboard_focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = self.colors;
+        let name = provider["name"].as_str().unwrap_or_default();
+        let tiers = "Opus / Fable / Sonnet / Haiku";
+        let title = match self.locale {
+            InterfaceLocale::Chinese => format!("{tiers} 均由 {name} 提供"),
+            InterfaceLocale::English => format!("{tiers} are provided by {name}"),
+        };
+        let models = rows[..SEARCH_INDEX]
+            .iter()
+            .map(|row| format!("{}: {}", row.tier, row.model_summary))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(rgba(colors.line))
+            .py(px(13.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .min_w_0()
+                    .child(super::provider_row_logo(provider, self.dark))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight(650.))
+                                    .text_color(rgba(colors.text))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgba(colors.muted))
+                                    .whitespace_normal()
+                                    .child(models),
+                            ),
+                    ),
+            )
+            .child(assignment_action_button(
+                "claude-assignment-expand",
+                self.locale.text("展开逐档分配", "Show tier assignments"),
+                false,
+                true,
+                self.expand_focus.clone(),
+                keyboard_focus,
+                &colors,
+                cx,
+                |this, window, cx| {
+                    this.expanded = true;
+                    window.focus(&this.collapse_focus);
+                    window.refresh();
+                    cx.notify();
+                },
+            ))
     }
 
     fn status_block(
@@ -823,55 +1089,65 @@ impl AssignmentView {
             colors.text
         };
 
+        let tier = div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(12.))
+            .font_weight(FontWeight(650.))
+            .line_height(relative(1.4))
+            .text_color(rgba(role_color))
+            .children(
+                row.provider_logo
+                    .as_ref()
+                    .map(|provider| provider.render(18., self.dark)),
+            )
+            .child(row.tier);
         let top = if narrow {
+            let wide_enough =
+                super::provider_container_width(f32::from(window.viewport_size().width))
+                    >= effort_width(self.locale) + 192.;
+            let model = assignment_labeled_field(
+                self.locale.text(VIEW_HEAD_MODEL, "Model"),
+                model_field.into_any_element(),
+                &colors,
+            );
+            let effort = assignment_labeled_field(
+                self.locale.text(VIEW_HEAD_EFFORT, "Reasoning effort"),
+                effort_field.into_any_element(),
+                &colors,
+            );
             div()
                 .flex()
                 .flex_col()
                 .gap(px(9.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight(650.))
-                        .line_height(relative(1.4))
-                        .text_color(rgba(role_color))
-                        .child(row.tier),
-                )
+                .child(tier)
                 .child(assignment_labeled_field(
                     self.locale.text(VIEW_HEAD_PROVIDER, "Provider / account"),
                     provider_field.into_any_element(),
                     &colors,
                 ))
-                .child(assignment_labeled_field(
-                    self.locale.text(VIEW_HEAD_MODEL, "Model"),
-                    model_field.into_any_element(),
-                    &colors,
-                ))
-                .child(assignment_labeled_field(
-                    self.locale.text(VIEW_HEAD_EFFORT, "Reasoning effort"),
-                    effort_field.into_any_element(),
-                    &colors,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(9.))
+                        .when(!wide_enough, |fields| fields.flex_col())
+                        .child(model.flex_1().min_w_0())
+                        .child(effort.when(wide_enough, |field| {
+                            field.w(px(effort_width(self.locale))).flex_none()
+                        })),
+                )
         } else {
             div()
                 .flex()
                 .items_start()
                 .gap(px(VIEW_GRID_GAP))
-                .child(
-                    div()
-                        .w(px(VIEW_ROLE_WIDTH))
-                        .flex_none()
-                        .pt(px(9.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight(650.))
-                        .line_height(relative(1.4))
-                        .text_color(rgba(role_color))
-                        .child(row.tier),
-                )
+                .child(tier.w(px(VIEW_ROLE_WIDTH)).flex_none().pt(px(8.)))
                 .child(provider_field.flex_1().min_w_0())
                 .child(model_field.flex_1().min_w_0())
                 .child(
                     div()
-                        .w(px(VIEW_EFFORT_WIDTH))
+                        .w(px(effort_width(self.locale)))
                         .flex_none()
                         .child(effort_field),
                 )
@@ -1331,6 +1607,16 @@ impl AssignmentView {
             .map(|menu| menu.selected.clone())
             .unwrap_or_default();
 
+        if row == APPLY_ALL_INDEX {
+            if let Some(menu) = &menu {
+                window.focus(&menu.trigger_focus);
+            }
+            cx.emit(AssignmentAction::ApplyAll(value));
+            window.refresh();
+            cx.notify();
+            return;
+        }
+
         match column {
             AssignmentColumn::Provider => {
                 self.manual_edit[row] = false;
@@ -1484,6 +1770,7 @@ impl AssignmentView {
                 .flex()
                 .items_center()
                 .px(px(9.))
+                .gap(px(7.))
                 .rounded(px(5.))
                 .text_size(px(12.))
                 .text_color(rgba(if selected {
@@ -1504,16 +1791,34 @@ impl AssignmentView {
                     cx.stop_propagation();
                     this.select_option(row, column, value.clone(), window, cx);
                 }))
-                .child(label);
+                .children(
+                    option
+                        .provider_logo
+                        .as_ref()
+                        .map(|row| row.render(18., self.dark)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(label),
+                );
             menu = menu.child(item);
         }
 
+        let left = if open.row == APPLY_ALL_INDEX && bounds.left() + px(width + 8.) > viewport.width
+        {
+            bounds.right() - px(width)
+        } else {
+            bounds.left()
+        };
         Some(
             deferred(
                 anchored()
-                    .position(point(bounds.left(), bounds.bottom() + px(4.)))
+                    .position(point(left, bounds.bottom() + px(4.)))
                     .snap_to_window_with_margin(px(8.))
-                    .child(menu),
+                    .child(super::mark_provider(menu, "allocation-menu", "", true)),
             )
             .with_priority(101)
             .into_any_element(),
@@ -1745,7 +2050,7 @@ use crate::{
 
 const SEARCH_INDEX: usize = ROLES.len();
 const ASSIGNMENT_ROWS: usize = SEARCH_INDEX + 1;
-const FOLLOW_PROVIDER: &str = "沿用默认供应商";
+const APPLY_ALL_INDEX: usize = ASSIGNMENT_ROWS;
 const CHOOSE_MODEL: &str = "请选择模型";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2015,13 +2320,7 @@ fn assignment_effort_name(effort: &str, locale: InterfaceLocale) -> &'static str
     )
 }
 
-fn account_caption(provider: Option<&Value>, assigned: bool, locale: InterfaceLocale) -> String {
-    if !assigned {
-        let name = provider
-            .and_then(|provider| provider["name"].as_str())
-            .unwrap_or(locale.text("默认供应商不可用", "Default provider unavailable"));
-        return format!("{name} · {}", locale.text("默认供应商", "Default provider"));
-    }
+fn account_caption(provider: Option<&Value>, locale: InterfaceLocale) -> String {
     let Some(provider) = provider else {
         return String::new();
     };
@@ -2040,7 +2339,17 @@ fn option(value: impl Into<String>, label: impl Into<String>) -> AssignmentOptio
     AssignmentOption {
         value: value.into(),
         label: label.into(),
+        provider_logo: None,
     }
+}
+
+fn provider_option(provider: &Value) -> Option<AssignmentOption> {
+    let id = provider["id"].as_str()?;
+    Some(AssignmentOption {
+        value: id.into(),
+        label: provider["name"].as_str().unwrap_or(id).into(),
+        provider_logo: Some(ProviderLogo::new(provider)),
+    })
 }
 
 fn available_models(provider: &Value, native: &[Value]) -> Vec<AssignmentOption> {
@@ -2083,6 +2392,12 @@ fn allows_manual_search(provider: &Value) -> bool {
     !subscription(provider) && !official(provider) && provider.get("modelMetadata").is_none()
 }
 
+fn configured_model(provider: &Value) -> Option<&str> {
+    provider["model"]
+        .as_str()
+        .filter(|id| !matches!(id.trim(), "" | "CLI 默认" | "__cli_default__"))
+}
+
 fn default_model<'a>(provider: &'a Value, role: &str, native: &'a [Value]) -> Option<&'a str> {
     if let Some(mapped) = provider["modelMapping"][role]
         .as_str()
@@ -2090,12 +2405,14 @@ fn default_model<'a>(provider: &'a Value, role: &str, native: &'a [Value]) -> Op
     {
         return Some(mapped);
     }
-    // Historical three-tier subscriptions launch Fable with Opus.
-    if subscription(provider) && role == "fable" {
-        return default_model(provider, "opus", native);
-    }
     if !official(provider) {
-        return None;
+        return if role == "fable" {
+            default_model(provider, "opus", native)
+        } else if !subscription(provider) && catalog(provider, native).is_some() {
+            configured_model(provider)
+        } else {
+            None
+        };
     }
     let prefix = format!("claude-{role}-");
     model_metadata(native, role)
@@ -2105,6 +2422,11 @@ fn default_model<'a>(provider: &'a Value, role: &str, native: &'a [Value]) -> Op
                 .find(|row| row["id"].as_str().is_some_and(|id| id.starts_with(&prefix)))
         })
         .and_then(|row| row["id"].as_str())
+        .or_else(|| {
+            (role == "fable")
+                .then(|| default_model(provider, "opus", native))
+                .flatten()
+        })
 }
 
 fn select(items: Vec<AssignmentOption>, selected: &str, enabled: bool) -> AssignmentSelect {
@@ -2131,6 +2453,7 @@ struct PendingAssignment {
     id: u64,
     generation: u64,
     operation: AssignmentRequest,
+    all_provider_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -2205,6 +2528,7 @@ impl ClaudeAssignments {
             id,
             generation,
             operation,
+            all_provider_id: None,
         });
         Some(id)
     }
@@ -2294,22 +2618,28 @@ impl ClaudeAssignments {
         })
     }
 
-    pub(crate) fn receive(&mut self, reply: ClaudeRoleAssignmentsReply) {
-        let Some(pending) = self.pending.as_ref() else {
-            return;
-        };
+    /// A successful save can update the local compatibility selection and collapse the tiers.
+    pub(crate) fn receive(
+        &mut self,
+        reply: ClaudeRoleAssignmentsReply,
+    ) -> Option<(Option<String>, bool)> {
+        let pending = self.pending.as_ref()?;
         if pending.id != reply.request_id
             || self.commands.connection() != (pending.generation, ConnectionPhase::Ready)
         {
-            return;
+            return None;
         }
         let pending = self.pending.take().expect("matching assignment request");
         let saved = pending.operation == AssignmentRequest::Save;
-        if saved && reply.web_search.is_none() && self.search_baseline != self.search_draft {
+        let all = pending.all_provider_id;
+        if saved
+            && all.is_none()
+            && reply.web_search.is_none()
+            && self.search_baseline != self.search_draft
+        {
             self.fail(pending.operation);
-            return;
+            return None;
         }
-        // An older runtime can acknowledge a tiers-only save without this field.
         let search = match reply.web_search {
             Some(search) => Some(search),
             None if saved => None,
@@ -2317,24 +2647,31 @@ impl ClaudeAssignments {
         };
         let Some(assignments) = reply.assignments.filter(|_| reply.error.is_none()) else {
             self.fail(pending.operation);
-            return;
+            return None;
         };
         if saved || !self.dirty() {
             self.draft = assignments.clone();
-            self.manual = [false; ASSIGNMENT_ROWS];
-            if let Some(search) = &search {
+            self.manual[..SEARCH_INDEX].fill(false);
+            if all.is_none()
+                && let Some(search) = &search
+            {
                 self.search_draft = search.clone();
+                self.manual[SEARCH_INDEX] = false;
             }
         }
         if let Some(search) = search {
             self.search_baseline = search;
         }
+        let active = all.clone().or_else(|| {
+            (assignments.len() == ROLES.len()).then(|| assignments["opus"].provider_id.clone())
+        });
         self.baseline = Some(assignments);
         self.load_error = false;
         if saved {
             self.saved = true;
             self.save_error = false;
         }
+        saved.then_some((active, all.is_some()))
     }
 
     pub(crate) fn connection_changed(&mut self, visible: bool) -> Option<u64> {
@@ -2390,6 +2727,17 @@ impl ClaudeAssignments {
         }
     }
 
+    pub(crate) fn ready(&self, providers: &ProviderSettings) -> bool {
+        self.status(providers) == AssignmentStatus::Ready && !self.saving()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn probe_uniform_provider(&self, providers: &ProviderSettings) -> Option<String> {
+        self.panel(providers)
+            .single_provider
+            .and_then(|row| row["id"].as_str().map(str::to_owned))
+    }
+
     pub(crate) fn panel(&self, providers: &ProviderSettings) -> AssignmentPanel {
         self.panel_localized(providers, InterfaceLocale::default())
     }
@@ -2404,6 +2752,32 @@ impl ClaudeAssignments {
         let enabled = matches!(status, AssignmentStatus::Ready) && !saving;
         let rows = std::array::from_fn(|index| self.row(index, providers, enabled, locale));
         let can_save = enabled && self.dirty() && rows.iter().all(|row| row.problem.is_none());
+        let single_provider = uniform_provider(&rows).and_then(|id| {
+            providers
+                .providers()
+                .iter()
+                .find(|provider| provider["id"] == id)
+                .cloned()
+        });
+        let all_items: Vec<_> = providers
+            .providers()
+            .iter()
+            .filter(|provider| {
+                if subscription(provider) {
+                    subscription_ready(provider)
+                } else {
+                    official(provider) || provider["hasApiKey"] == true
+                }
+            })
+            .filter_map(provider_option)
+            .collect();
+        let all_enabled = enabled && !all_items.is_empty();
+        let selected = single_provider
+            .as_ref()
+            .and_then(|provider| provider["id"].as_str())
+            .unwrap_or_default();
+        let mut all_providers = select(all_items, selected, all_enabled);
+        all_providers.label = locale.text("一键全切", "Apply to all").into();
         let session_window_note = matches!(status, AssignmentStatus::Ready)
             .then(|| {
                 effective_session_window_note(
@@ -2421,7 +2795,9 @@ impl ClaudeAssignments {
             rows,
             status,
             can_save,
-            can_restore: self.baseline.is_some() && !saving,
+            can_restore: self.dirty(),
+            single_provider,
+            all_providers,
             saving,
             saved: self.saved,
             save_error: self.save_error,
@@ -2429,43 +2805,116 @@ impl ClaudeAssignments {
         }
     }
 
-    fn follows_opus(&self, role: &str, providers: &ProviderSettings) -> bool {
-        role == "fable"
-            && !self.draft.contains_key(role)
-            && providers
-                .providers()
-                .iter()
-                .find(|provider| provider["id"].as_str() == providers.active_id())
-                .and_then(|provider| provider["modelMapping"][role].as_str())
-                .is_none_or(|model| model.trim().is_empty())
+    fn active_provider<'a>(&self, providers: &'a ProviderSettings) -> Option<&'a Value> {
+        providers
+            .providers()
+            .iter()
+            .find(|row| row["id"].as_str() == providers.active_id())
+    }
+
+    fn effective_id<'a>(
+        &self,
+        role: &str,
+        assignments: &'a ClaudeRoleAssignments,
+        providers: &'a ProviderSettings,
+    ) -> Option<&'a str> {
+        let role = claude_effective_role(role, assignments, self.active_provider(providers));
+        assignments
+            .get(role)
+            .map(|row| row.provider_id.as_str())
+            .or(providers.active_id())
+    }
+
+    pub(crate) fn used_tiers(&self, id: &str, providers: &ProviderSettings) -> usize {
+        self.baseline.as_ref().map_or(0, |saved| {
+            count_provider_tiers(
+                saved,
+                self.active_provider(providers),
+                providers.active_id(),
+                id,
+            )
+        })
+    }
+
+    pub(crate) fn provider_in_use(&self, id: &str, providers: &ProviderSettings) -> bool {
+        self.baseline.is_none()
+            || self.used_tiers(id, providers) > 0
+            || self
+                .search_baseline
+                .as_ref()
+                .is_some_and(|target| target.provider_id == id)
+            || providers
+                .compaction()
+                .is_some_and(|row| row["mode"] == "custom" && row["providerId"] == id)
     }
 
     fn row_provider<'a>(&self, index: usize, providers: &'a ProviderSettings) -> Option<&'a Value> {
-        let (provider_id, fallback) = if index == SEARCH_INDEX {
-            (
-                self.search_draft
-                    .as_ref()
-                    .map(|row| row.provider_id.as_str()),
-                None,
-            )
+        let id = if index == SEARCH_INDEX {
+            self.search_draft.as_ref()?.provider_id.as_str()
         } else {
-            let role = *ROLES.get(index)?;
-            let role = if self.follows_opus(role, providers) {
-                "opus"
-            } else {
-                role
-            };
-            (
-                self.draft.get(role).map(|row| row.provider_id.as_str()),
-                providers.active_id(),
-            )
+            self.effective_id(ROLES[index], &self.draft, providers)?
         };
-        let effective_id = provider_id.or(fallback);
-        providers.providers().iter().find(|provider| {
-            provider["id"]
+        providers
+            .providers()
+            .iter()
+            .find(|provider| provider["id"] == id)
+    }
+
+    fn recommended_target(
+        &self,
+        provider: &Value,
+        role: &str,
+        allow_global_model: bool,
+    ) -> ClaudeRoleAssignment {
+        let native = self.native_catalog.models();
+        let model = default_model(provider, role, native)
+            .or_else(|| {
+                (allow_global_model && !official(provider) && !subscription(provider))
+                    .then(|| configured_model(provider))
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let effort_role = if role == "fable"
+            && provider["modelMapping"]["fable"]
                 .as_str()
-                .is_some_and(|id| Some(id) == effective_id)
-        })
+                .is_none_or(str::is_empty)
+        {
+            "opus"
+        } else {
+            role
+        };
+        let effort = inherited_effort(provider, effort_role);
+        ClaudeRoleAssignment {
+            provider_id: provider["id"].as_str().unwrap_or_default().into(),
+            model: model.into(),
+            effort: Some(
+                if effort_choices(provider, model, native).contains(&effort) {
+                    effort
+                } else {
+                    "follow"
+                }
+                .into(),
+            ),
+        }
+    }
+
+    fn tier_target(
+        &self,
+        index: usize,
+        providers: &ProviderSettings,
+    ) -> Option<ClaudeRoleAssignment> {
+        let role =
+            claude_effective_role(ROLES[index], &self.draft, self.active_provider(providers));
+        if let Some(target) = self.draft.get(role) {
+            let mut target = target.clone();
+            if role != ROLES[index] && target.effort.is_none() {
+                let provider = self.row_provider(index, providers)?;
+                target.effort = Some(inherited_effort(provider, role).into());
+            }
+            return Some(target);
+        }
+        let provider = self.row_provider(index, providers)?;
+        Some(self.recommended_target(provider, role, true))
     }
 
     pub(crate) fn uses_native_catalog(&self, index: usize, providers: &ProviderSettings) -> bool {
@@ -2484,102 +2933,47 @@ impl ClaudeAssignments {
         }
         let role = ROLES[index];
         let tier = CLAUDE_ROLE_LABELS[index];
-        let assigned = self.draft.get(role);
-        let provider_id = assigned.map(|row| row.provider_id.as_str());
         let provider = self.row_provider(index, providers);
         let provider_value = provider.unwrap_or(&Value::Null);
-        let provider_name = provider_value["name"]
-            .as_str()
-            .or(provider_id)
-            .unwrap_or("—");
         let native = self.native_catalog.models();
-        let models = catalog(provider_value, native).unwrap_or_default();
-        let follows_opus = self.follows_opus(role, providers);
-        let effective_role = if follows_opus { "opus" } else { role };
-        let inherited = follows_opus.then(|| self.draft.get("opus")).flatten();
-        let default = inherited
-            .map(|row| row.model.as_str())
-            .or_else(|| default_model(provider_value, effective_role, native));
-        let selected = assigned.map(|row| row.model.as_str()).unwrap_or_default();
-        let effective_model = assigned.map(|_| selected).or(default).unwrap_or_default();
-        let effort = assigned
-            .or(inherited)
-            .and_then(|row| row.effort.as_deref())
-            .unwrap_or_else(|| inherited_effort(provider_value, effective_role));
-        let manual_allowed = provider.is_some_and(allows_manual);
-        let choices = available_models(provider_value, native);
-        let unavailable_model =
-            !selected.is_empty() && !choices.iter().any(|model| model.value == selected);
-        let manual = manual_allowed && (self.manual[index] || unavailable_model);
-        let problem = if self.draft.is_empty() || follows_opus {
-            None
-        } else {
-            row_problem(
-                provider,
-                effective_model,
-                effort,
-                assigned.is_some(),
-                native,
-            )
-        };
-        let selectable = enabled
-            && assigned.is_some()
+        let resolved = self.tier_target(index, providers);
+        let provider_id = self
+            .effective_id(role, &self.draft, providers)
+            .unwrap_or_default();
+        let model = resolved.as_ref().map_or("", |target| target.model.as_str());
+        let effort = resolved
+            .as_ref()
+            .and_then(|target| target.effort.as_deref())
+            .unwrap_or_else(|| inherited_effort(provider_value, role));
+        let assigned = self.draft.contains_key(role);
+        let problem = row_problem(provider, model, effort, assigned, native)
+            .filter(|problem| assigned || *problem != Problem::Catalog);
+        let can_edit = enabled
             && provider
                 .is_some_and(|provider| !subscription(provider) || subscription_ready(provider));
-
-        let mut provider_items = vec![option(
-            "",
-            if follows_opus {
-                locale.text("沿用 Opus", "Follow Opus")
+        let manual_allowed = provider.is_some_and(allows_manual);
+        let mut models = available_models(provider_value, native);
+        let unavailable_model = !model.is_empty() && !models.iter().any(|item| item.value == model);
+        let manual = manual_allowed && (self.manual[index] || unavailable_model);
+        let model_summary = if model.is_empty() {
+            if assigned {
+                locale.text(CHOOSE_MODEL, "Choose a model").to_owned()
             } else {
-                locale.text(FOLLOW_PROVIDER, "Follow default provider")
-            },
-        )];
-        if let Some(id) = provider_id.filter(|_| provider.is_none()) {
-            provider_items.push(option(
-                id,
-                format!("{id} · {}", locale.text("不可用", "Unavailable")),
+                locale.text("CLI 默认", "CLI default").to_owned()
+            }
+        } else {
+            model_name(catalog(provider_value, native).unwrap_or_default(), model).to_owned()
+        };
+        if model.is_empty() || unavailable_model && !manual {
+            models.insert(0, option(model, &model_summary));
+        }
+        if manual_allowed {
+            models.push(option(
+                MANUAL_MODEL_SENTINEL,
+                locale.text("手动填写模型 ID…", "Enter a model ID…"),
             ));
         }
-        provider_items.extend(providers.providers().iter().filter_map(|provider| {
-            let id = provider["id"].as_str()?;
-            Some(option(id, provider["name"].as_str().unwrap_or(id)))
-        }));
-        let mut model_items = vec![option("", locale.text(CHOOSE_MODEL, "Choose a model"))];
-        let model_selection = if assigned.is_none() {
-            model_items[0].label = default
-                .map(|id| model_name(models, id).to_owned())
-                .unwrap_or_else(|| {
-                    format!(
-                        "{tier} {}",
-                        locale.text(
-                            "原生默认档位（目录暂不可用）",
-                            "native default (directory unavailable)"
-                        )
-                    )
-                });
-            ""
-        } else {
-            if unavailable_model && !manual {
-                model_items.push(option(
-                    selected,
-                    format!("{selected} · {}", locale.text("不可用", "Unavailable")),
-                ));
-            }
-            model_items.extend(choices);
-            if manual_allowed {
-                model_items.push(option(
-                    MANUAL_MODEL_SENTINEL,
-                    locale.text("手动填写模型 ID…", "Enter a model ID…"),
-                ));
-            }
-            if manual {
-                MANUAL_MODEL_SENTINEL
-            } else {
-                selected
-            }
-        };
-        let mut efforts: Vec<_> = effort_choices(provider_value, effective_model, native)
+        let mut efforts: Vec<_> = effort_choices(provider_value, model, native)
             .into_iter()
             .map(|level| option(level, assignment_effort_name(level, locale)))
             .collect();
@@ -2593,45 +2987,37 @@ impl ClaudeAssignments {
                 ),
             ));
         }
-        if assigned.is_none() {
-            efforts = vec![option(effort, assignment_effort_name(effort, locale))];
+        let mut options: Vec<_> = providers
+            .providers()
+            .iter()
+            .filter_map(provider_option)
+            .collect();
+        if provider.is_none() && !provider_id.is_empty() {
+            options.push(option(
+                provider_id,
+                format!("{provider_id} · {}", locale.text("不可用", "Unavailable")),
+            ));
         }
-        let target_model = if assigned.is_some() || default.is_some() {
-            model_name(models, effective_model)
-        } else {
-            locale.text("原生默认档位待确认", "Native default tier pending")
-        };
-        let prefix = if assigned.is_some() {
-            locale.text("当前目标：", "Current target: ")
-        } else {
-            locale.text("最终：", "Effective target: ")
-        };
-        let mut target = format!("{prefix}{provider_name} · {target_model}");
-        if effort != "follow" {
-            target.push_str(" · ");
-            target.push_str(assignment_effort_name(effort, locale));
-        }
-        let problem_text = problem.map(|problem| {
-            if assigned.is_some() {
-                problem.localized(locale).to_owned()
-            } else {
-                let id = default.unwrap_or(tier);
-                match locale {
-                    InterfaceLocale::Chinese => format!("沿用默认：{provider_name} · {id}。{}请为此档位重新选择供应商和模型。", problem.text()),
-                    InterfaceLocale::English => format!("Default target: {provider_name} · {id}. {} Choose another provider and model for this tier.", problem.localized(locale)),
-                }
-            }
-        });
         AssignmentRow {
             tier,
-            provider: select(provider_items, provider_id.unwrap_or_default(), enabled),
-            account: account_caption(provider, assigned.is_some(), locale),
-            model: select(model_items, model_selection, selectable),
-            effort: select(efforts, effort, selectable),
-            manual_model: manual.then(|| selected.to_owned()),
-            target,
+            provider: select(options, provider_id, enabled),
+            provider_logo: provider.map(ProviderLogo::new),
+            model_summary,
+            account: account_caption(provider, locale),
+            model: select(
+                models,
+                if manual { MANUAL_MODEL_SENTINEL } else { model },
+                can_edit
+                    && (manual_allowed
+                        || !model.is_empty()
+                        || catalog(provider_value, native)
+                            .is_some_and(|models| !models.is_empty())),
+            ),
+            effort: select(efforts, effort, can_edit && !model.is_empty()),
+            manual_model: manual.then(|| model.to_owned()),
+            target: String::new(),
             note: None,
-            problem: problem_text,
+            problem: problem.map(|problem| problem.localized(locale).to_owned()),
             retry_catalog: problem == Some(Problem::Catalog),
             relogin: provider
                 .filter(|provider| {
@@ -2769,9 +3155,11 @@ impl ClaudeAssignments {
 
         AssignmentRow {
             tier: locale.text(VIEW_SEARCH_TIER, "Web search"),
+            provider_logo: None,
+            model_summary: String::new(),
             provider: select(provider_items, provider_id.unwrap_or_default(), enabled),
             account: if assigned.is_some() {
-                account_caption(provider, true, locale)
+                account_caption(provider, locale)
             } else {
                 String::new()
             },
@@ -2795,9 +3183,24 @@ impl ClaudeAssignments {
         if self.saving() {
             return;
         }
+        // Fable was implicit for older configurations. Pin its saved target
+        // when changing Opus so a single-tier edit stays on that tier.
+        let legacy_fable = if !self.draft.contains_key("fable")
+            && matches!(
+                action,
+                AssignmentAction::Provider(0, _)
+                    | AssignmentAction::Model(0, _)
+                    | AssignmentAction::Manual(0, _)
+                    | AssignmentAction::Effort(0, _)
+            ) {
+            self.tier_target(1, providers)
+                .filter(|target| self.valid_target(target, providers))
+        } else {
+            None
+        };
         if matches!(action, AssignmentAction::Restore) && self.baseline.is_some() {
-            self.draft.clear();
-            self.search_draft = None;
+            self.draft = self.baseline.clone().unwrap_or_default();
+            self.search_draft = self.search_baseline.clone();
             self.manual = [false; ASSIGNMENT_ROWS];
         } else if !matches!(self.status(providers), AssignmentStatus::Ready) {
             return;
@@ -2828,27 +3231,19 @@ impl ClaudeAssignments {
                         let Some(role) = ROLES.get(index).copied() else {
                             return;
                         };
-                        if self
-                            .draft
-                            .get(role)
-                            .map_or("", |row| row.provider_id.as_str())
-                            == id
-                        {
+                        if self.effective_id(role, &self.draft, providers) == Some(id.as_str()) {
                             return;
                         }
+                        let Some(provider) = providers
+                            .providers()
+                            .iter()
+                            .find(|row| row["id"] == id.as_str())
+                        else {
+                            return;
+                        };
                         self.manual[index] = false;
-                        if id.is_empty() {
-                            self.draft.remove(role);
-                        } else {
-                            self.draft.insert(
-                                role.into(),
-                                ClaudeRoleAssignment {
-                                    provider_id: id.clone(),
-                                    model: String::new(),
-                                    effort: None,
-                                },
-                            );
-                        }
+                        let target = self.recommended_target(provider, role, true);
+                        self.draft.insert(role.into(), target);
                     }
                 }
                 AssignmentAction::Model(index, model) => {
@@ -2874,6 +3269,11 @@ impl ClaudeAssignments {
                         let Some(role) = ROLES.get(index).copied() else {
                             return;
                         };
+                        if !self.draft.contains_key(role)
+                            && let Some(target) = self.tier_target(index, providers)
+                        {
+                            self.draft.insert(role.into(), target);
+                        }
                         if let Some(row) = self.draft.get_mut(role) {
                             self.manual[index] = model == MANUAL_MODEL_SENTINEL
                                 && providers
@@ -2903,6 +3303,11 @@ impl ClaudeAssignments {
                         let Some(role) = ROLES.get(index).copied() else {
                             return;
                         };
+                        if !self.draft.contains_key(role)
+                            && let Some(target) = self.tier_target(index, providers)
+                        {
+                            self.draft.insert(role.into(), target);
+                        }
                         if let Some(row) = self.draft.get_mut(role) {
                             if row.model == *model {
                                 return;
@@ -2926,6 +3331,11 @@ impl ClaudeAssignments {
                         let Some(role) = ROLES.get(index).copied() else {
                             return;
                         };
+                        if !self.draft.contains_key(role)
+                            && let Some(target) = self.tier_target(index, providers)
+                        {
+                            self.draft.insert(role.into(), target);
+                        }
                         if let Some(row) = self.draft.get_mut(role) {
                             let inherited = providers
                                 .providers()
@@ -2943,6 +3353,9 @@ impl ClaudeAssignments {
                 _ => return,
             }
         }
+        if let Some(fable) = legacy_fable {
+            self.draft.insert("fable".into(), fable);
+        }
         self.saved = false;
         self.save_error = false;
     }
@@ -2951,19 +3364,94 @@ impl ClaudeAssignments {
         if !self.panel(providers).can_save {
             return None;
         }
+        let mut assignments = self.draft.clone();
+        for (index, role) in ROLES.into_iter().enumerate() {
+            if !assignments.contains_key(role)
+                && let Some(target) = self.tier_target(index, providers)
+                && self.valid_target(&target, providers)
+            {
+                assignments.insert(role.into(), target);
+            }
+        }
+        let search = (self.search_draft != self.search_baseline)
+            .then(|| search_patch(self.search_draft.as_ref()))
+            .flatten();
+        self.save_allocation(assignments, search, None)
+    }
+
+    pub(crate) fn apply_all(&mut self, id: &str, providers: &ProviderSettings) -> Option<u64> {
+        if self.status(providers) != AssignmentStatus::Ready || self.saving() {
+            return None;
+        }
+        let provider = providers.providers().iter().find(|row| row["id"] == id)?;
+        if (subscription(provider) && !subscription_ready(provider))
+            || (!subscription(provider) && !official(provider) && provider["hasApiKey"] != true)
+        {
+            return None;
+        }
+        let assignments = self.recommended_all(provider);
+        self.save_allocation(assignments, None, Some(id.to_owned()))
+    }
+
+    fn recommended_all(&self, provider: &Value) -> ClaudeRoleAssignments {
+        ROLES
+            .into_iter()
+            .map(|role| {
+                let target = self.recommended_target(provider, role, false);
+                row_problem(
+                    Some(provider),
+                    &target.model,
+                    target.effort.as_deref().unwrap_or("follow"),
+                    true,
+                    self.native_catalog.models(),
+                )
+                .is_none()
+                .then_some((role.to_owned(), target))
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
+
+    fn valid_target(&self, target: &ClaudeRoleAssignment, providers: &ProviderSettings) -> bool {
+        let provider = providers
+            .providers()
+            .iter()
+            .find(|row| row["id"] == target.provider_id);
+        row_problem(
+            provider,
+            &target.model,
+            target.effort.as_deref().unwrap_or("follow"),
+            true,
+            self.native_catalog.models(),
+        )
+        .is_none()
+    }
+
+    fn save_allocation(
+        &mut self,
+        assignments: ClaudeRoleAssignments,
+        web_search: Option<Value>,
+        all_provider_id: Option<String>,
+    ) -> Option<u64> {
         self.saved = false;
-        let request = serde_json::to_value(&self.draft)
+        self.save_error = false;
+        let request = serde_json::to_value(assignments)
             .ok()
-            .zip(search_patch(self.search_draft.as_ref()))
-            .and_then(|(assignments, web_search)| {
+            .and_then(|assignments| {
                 self.send(AssignmentRequest::Save, |request_id| {
-                    Command::SetClaudeRoleAssignments {
+                    Command::SaveClaudeAllocation {
                         request_id,
                         assignments,
-                        web_search: Some(web_search),
+                        web_search,
+                        all_provider_id: all_provider_id.clone(),
                     }
                 })
             });
+        if let Some(pending) = &mut self.pending
+            && request.is_some()
+        {
+            pending.all_provider_id = all_provider_id;
+        }
         self.save_error = request.is_none();
         request
     }
@@ -2972,6 +3460,34 @@ impl ClaudeAssignments {
     pub(crate) fn diagnostics(&self) -> (bool, bool, bool, bool) {
         (self.dirty(), self.saving(), self.saved, self.save_error)
     }
+}
+
+fn count_provider_tiers(
+    assignments: &ClaudeRoleAssignments,
+    active: Option<&Value>,
+    active_id: Option<&str>,
+    id: &str,
+) -> usize {
+    ROLES
+        .into_iter()
+        .filter(|role| {
+            let role = claude_effective_role(role, assignments, active);
+            assignments
+                .get(role)
+                .map(|row| row.provider_id.as_str())
+                .or(active_id)
+                == Some(id)
+        })
+        .count()
+}
+
+fn uniform_provider(rows: &[AssignmentRow; ASSIGNMENT_ROWS]) -> Option<&str> {
+    let id = rows[0].provider.selected.as_str();
+    (!id.is_empty()
+        && rows[..SEARCH_INDEX]
+            .iter()
+            .all(|row| row.provider.selected == id))
+    .then_some(id)
 }
 
 struct ResolvedWindowTarget {
@@ -3001,16 +3517,15 @@ fn effective_session_window_note(
     native: &[Value],
     locale: InterfaceLocale,
 ) -> Option<SessionWindowNote> {
-    if draft.is_empty() {
-        return None;
-    }
-
     let mut context_windows = serde_json::Map::new();
     for provider in providers {
         let Some(id) = provider["id"].as_str() else {
             continue;
         };
-        if let Some(tokens) = provider["contextWindow"].as_u64().filter(|tokens| *tokens > 0) {
+        if let Some(tokens) = provider["contextWindow"]
+            .as_u64()
+            .filter(|tokens| *tokens > 0)
+        {
             context_windows.insert(id.to_owned(), serde_json::json!(tokens));
         } else {
             context_windows.insert(
@@ -3027,15 +3542,11 @@ fn effective_session_window_note(
             .find(|provider| provider["id"].as_str() == Some(id))
     };
     let active_provider = find_provider(active_id);
-    let fable_follows_opus = !draft.contains_key("fable")
-        && active_provider
-            .and_then(|provider| provider["modelMapping"]["fable"].as_str())
-            .is_none_or(|model| model.trim().is_empty());
 
     let mut resolved = Vec::new();
     for (index, role) in ROLES.into_iter().enumerate() {
-        let follows_opus = role == "fable" && fable_follows_opus;
-        let effective_role = if follows_opus { "opus" } else { role };
+        let effective_role = claude_effective_role(role, draft, active_provider);
+        let follows_opus = role != effective_role;
         let assigned = draft.get(effective_role);
         let provider = find_provider(assigned.map(|row| row.provider_id.as_str()).or(active_id));
         let Some(provider) = provider else {
@@ -3210,11 +3721,11 @@ fn effective_session_window_note(
 #[cfg(test)]
 mod assignment_validation_tests {
     use super::{
-        Problem, SessionWindowNote, VIEW_PRIVACY, VIEW_SAVE_ERROR, VIEW_SEARCH_FOLLOW_TIER,
-        VIEW_SEARCH_NOTE, VIEW_SEARCH_TIER, VIEW_SEARCH_UNASSIGNED, allows_manual,
-        allows_manual_search, available_models, effective_session_window_note, effort_choices,
-        global_effort, row_problem, search_models, search_patch, search_problem,
-        store_search_effort,
+        ClaudeAssignments, Problem, RuntimeCommands, SessionWindowNote, VIEW_PRIVACY,
+        VIEW_SAVE_ERROR, VIEW_SEARCH_FOLLOW_TIER, VIEW_SEARCH_NOTE, VIEW_SEARCH_TIER,
+        VIEW_SEARCH_UNASSIGNED, allows_manual, allows_manual_search, available_models,
+        count_provider_tiers, effective_session_window_note, effort_choices, global_effort,
+        row_problem, search_models, search_patch, search_problem, store_search_effort,
     };
     use matou_native_core::{
         provider_launch::{ClaudeRoleAssignment, ClaudeRoleAssignments},
@@ -3290,6 +3801,57 @@ mod assignment_validation_tests {
             row_problem(None, "known", "medium", true, &[]),
             Some(Problem::Provider)
         );
+    }
+
+    #[test]
+    fn use_counts_resolve_implicit_tiers_and_exclude_search() {
+        let active = json!({"id":"legacy"});
+        let assignments = serde_json::from_value(json!({
+            "opus":{"providerId":"antigravity","model":"opus"},
+            "sonnet":{"providerId":"chat","model":"chat-model"},
+        }))
+        .unwrap();
+        assert_eq!(
+            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "antigravity"),
+            2
+        );
+        assert_eq!(
+            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "chat"),
+            1
+        );
+        assert_eq!(
+            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "legacy"),
+            1
+        );
+        assert_eq!(
+            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "search-only"),
+            0
+        );
+        assert_eq!(
+            count_provider_tiers(
+                &ClaudeRoleAssignments::new(),
+                Some(&active),
+                Some("legacy"),
+                "legacy"
+            ),
+            4
+        );
+    }
+
+    #[test]
+    fn apply_all_uses_four_recommendations_or_the_legacy_fallback() {
+        let model = ClaudeAssignments::new(RuntimeCommands::for_test());
+        let mut provider = json!({"id":"api","hasApiKey":true,"model":"base"});
+        assert!(model.recommended_all(&provider).is_empty());
+        provider["modelMapping"] =
+            json!({"opus":"opus-model","sonnet":"sonnet-model","haiku":"haiku-model"});
+        provider["effortMapping"] = json!({"opus":"high"});
+        let all = model.recommended_all(&provider);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all["fable"], all["opus"]);
+        assert_eq!(all["opus"].effort.as_deref(), Some("high"));
+        let official = json!({"id":"anthropic-official","builtIn":true,"endpoint":"https://api.anthropic.com"});
+        assert!(model.recommended_all(&official).is_empty());
     }
 
     #[test]
@@ -3631,7 +4193,10 @@ mod assignment_validation_tests {
                 &[],
                 InterfaceLocale::Chinese,
             ),
-            None
+            Some(SessionWindowNote {
+                text: "当前会话生效窗口：1M".into(),
+                is_error: false,
+            })
         );
 
         let mut draft = ClaudeRoleAssignments::new();

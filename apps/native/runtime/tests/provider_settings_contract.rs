@@ -332,7 +332,7 @@ fn saves_edits_and_applies_provider_guards_through_the_child() -> Result<()> {
     runtime.send([delete(7, id), delete(8, OFFICIAL)])?;
     assert_eq!(
         runtime.reply(7)?,
-        json!({"requestId": 7, "error": "使用中的供应商需要先切换后再删除"})
+        json!({"requestId": 7, "error": "当前有模型分配正在使用此通道，请先在模型分配中更换后再删除。"})
     );
     assert_eq!(
         runtime.reply(8)?,

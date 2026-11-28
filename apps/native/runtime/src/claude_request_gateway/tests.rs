@@ -62,7 +62,8 @@ pub(crate) fn projection(source: SocketAddr, other: SocketAddr) -> Result<Claude
 
 #[test]
 fn saved_roles_switch_the_next_request_without_interrupting_the_current_stream() -> Result<()> {
-    use crate::host::save_role_assignments;
+    use crate::host::{save_role_assignments, save_role_assignments_inner};
+    use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
 
     const FIRST: &[u8] = b"event: message_start\ndata: first\n\n";
     const TAIL: &[u8] = b"event: message_stop\ndata: done\n\n";
@@ -175,6 +176,38 @@ fn saved_roles_switch_the_next_request_without_interrupting_the_current_stream()
     assert_new_request()?;
     save_role_assignments(root.path(), 4, &json!({}), None, None)?;
     assert_new_request()?;
+    let fallback_upstream = listener()?;
+    let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::En);
+    let late = store.upsert(&json!({
+        "cli":"claude-code","name":"Added after launch","apiKey":"fallback-key",
+        "endpoint":format!("http://{}/fallback", fallback_upstream.local_addr()?),
+        "model":"fallback-model"
+    }))?;
+    let late_id = late["id"].as_str().unwrap();
+    save_role_assignments_inner(
+        root.path(),
+        5,
+        &json!({}),
+        None,
+        None,
+        Some((&store, Some(late_id))),
+    )?;
+    let (fallback_requests, fallback_workers) = record(fallback_upstream, 2, "200 OK", "", b"ok");
+    for role in ["opus", "haiku"] {
+        let payload = serde_json::to_vec(&json!({"model":format!("matou-role/{role}")}))?;
+        let (status, _, body) = exchange(&gateway, MESSAGES, &payload, "")?;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let (start, headers, body) = fallback_requests.recv_timeout(TIMEOUT)?;
+        assert!(start.starts_with("POST /fallback/v1/messages "));
+        assert_eq!(headers["x-api-key"], "fallback-key");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?["model"],
+            "fallback-model"
+        );
+    }
+    for worker in fallback_workers {
+        worker.join().unwrap()?;
+    }
     for worker in workers {
         worker.join().unwrap()?;
     }

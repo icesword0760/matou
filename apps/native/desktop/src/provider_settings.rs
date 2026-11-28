@@ -23,7 +23,6 @@ const CONNECTING: &str = "供应商配置服务正在连接，请稍后重试";
 const LOAD_FAILED: &str = "供应商配置载入失败";
 const SAVE_FAILED: &str = "供应商配置保存失败";
 pub(crate) const DELETE_FAILED: &str = "删除失败";
-const SWITCH_FAILED: &str = "切换失败";
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 fn subscription_models_refreshed_title(locale: InterfaceLocale, count: usize) -> String {
@@ -385,25 +384,18 @@ fn key_valid(key: &str) -> bool {
 
 pub(crate) enum ProviderUpdate {
     None,
-    Saved,
+    Saved(Option<String>),
     SaveFailed(String),
     Models(Value),
     SubscriptionDraft(ProviderDraft),
     Deleted,
-    DeleteFailed,
+    DeleteFailed(Option<String>),
 }
 
 enum Operation {
     Load,
-    Save {
-        activate: bool,
-        editing: bool,
-    },
+    Save { use_for_all: bool },
     Delete,
-    Switch {
-        id: String,
-        committed: Option<Value>,
-    },
 }
 
 #[derive(Default)]
@@ -425,7 +417,7 @@ enum SubscriptionOperation {
     Start,
     Status,
     Reopen,
-    Commit { activate: bool },
+    Commit { use_for_all: bool },
 }
 
 struct Pending {
@@ -443,8 +435,6 @@ pub(crate) struct ProviderSettings {
     load_error: Option<String>,
     loaded: bool,
     notice: Option<(String, String, bool)>,
-    retry_switch_id: Option<String>,
-    committed_provider: Option<Value>,
     revision: u64,
     subscription_round: Option<(u64, u64)>,
     subscription_open_request: Option<u64>,
@@ -469,8 +459,6 @@ impl ProviderSettings {
             load_error: None,
             loaded: false,
             notice: None,
-            retry_switch_id: None,
-            committed_provider: None,
             revision: 0,
             subscription_round: None,
             subscription_open_request: None,
@@ -654,7 +642,7 @@ impl ProviderSettings {
         self.subscription_login.details = None;
     }
 
-    pub(crate) fn commit_subscription(&mut self, draft: &ProviderDraft, activate: bool) {
+    pub(crate) fn commit_subscription(&mut self, draft: &ProviderDraft, use_for_all: bool) {
         let Some(attempt_id) = self.subscription_login.attempt_id.clone() else {
             return;
         };
@@ -673,12 +661,12 @@ impl ProviderSettings {
             input["modelMapping"]["fable"] = input["modelMapping"]["opus"].clone();
         }
         self.send_subscription(
-            SubscriptionOperation::Commit { activate },
+            SubscriptionOperation::Commit { use_for_all },
             |request_id, settings_id| Command::CommitSubscriptionDraft {
                 request_id,
                 settings_id,
                 attempt_id,
-                activate,
+                activate: false,
                 input,
             },
         );
@@ -783,7 +771,7 @@ impl ProviderSettings {
                 ProviderUpdate::None
             }
             (
-                SubscriptionOperation::Commit { activate },
+                SubscriptionOperation::Commit { use_for_all },
                 ProviderSettingsResult::Provider(provider),
             ) if provider["id"].is_string() => {
                 let id = field(&provider, "id");
@@ -791,13 +779,11 @@ impl ProviderSettings {
                     self.subscription_accounts.insert(id.clone(), details);
                 }
                 self.project_save(&provider);
-                if activate {
-                    self.active_id = Some(id);
-                    self.sort_providers();
-                }
                 self.subscription_login = SubscriptionLogin::default();
-                self.notice = Some(("配置已保存".into(), "供应商配置已保存".into(), false));
-                ProviderUpdate::Saved
+                if !use_for_all {
+                    self.notice = Some(("配置已保存".into(), "供应商配置已保存".into(), false));
+                }
+                ProviderUpdate::Saved(use_for_all.then_some(id))
             }
             (_, ProviderSettingsResult::SubscriptionLogin(view)) => self.apply_login_view(view),
             (operation, result) => {
@@ -903,34 +889,25 @@ impl ProviderSettings {
         &self.providers
     }
 
-    pub(crate) fn deletable_provider(&self, id: Option<&str>) -> Option<&Value> {
+    pub(crate) fn custom_provider(&self, id: Option<&str>) -> Option<&Value> {
         let id = id?;
-        if self.active_id() == Some(id) {
-            return None;
-        }
         self.providers
             .iter()
             .find(|row| row["id"] == id && row["builtIn"] != true)
     }
 
-    pub(crate) fn switching(&self) -> Option<&str> {
-        match &self.pending.as_ref()?.operation {
-            Operation::Switch { id, .. } => Some(id),
-            _ => None,
-        }
+    pub(crate) fn project_active(&mut self, id: String) {
+        self.active_id = Some(id);
+        self.revision = self.revision.saturating_add(1);
     }
 
     pub(crate) fn saving(&self) -> bool {
-        self.pending.as_ref().is_some_and(|pending| {
-            matches!(
-                &pending.operation,
-                Operation::Save { .. }
-                    | Operation::Switch {
-                        committed: Some(_),
-                        ..
-                    }
-            )
-        })
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.operation, Operation::Save { .. }))
+            || self.subscription_request.is_some_and(|(_, operation)| {
+                matches!(operation, SubscriptionOperation::Commit { .. })
+            })
     }
 
     pub(crate) fn deleting(&self) -> bool {
@@ -946,31 +923,24 @@ impl ProviderSettings {
             .map(|(title, text, error)| (title.as_str(), text.as_str(), *error))
     }
 
+    pub(crate) fn report_allocation_failure(&mut self, locale: InterfaceLocale) {
+        self.notice = Some((
+            locale.text("通道已保存", "Provider saved").into(),
+            locale
+                .text(
+                    "模型分配未保存，请在模型分配中重试。",
+                    "Retry applying this provider in Model allocation.",
+                )
+                .into(),
+            true,
+        ));
+    }
+
     pub(crate) fn dismiss_notice(&mut self) {
         self.notice = None;
-        self.retry_switch_id = None;
     }
 
-    pub(crate) fn retry_switch_id(&self) -> Option<&str> {
-        self.retry_switch_id.as_deref()
-    }
-
-    pub(crate) fn take_committed_provider(&mut self) -> Option<Value> {
-        self.committed_provider.take()
-    }
-
-    pub(crate) fn switch(&mut self, id: &str) {
-        if self.pending.is_some() || self.active_id() == Some(id) {
-            return;
-        }
-        if !self.providers.iter().any(|row| row["id"] == id) {
-            return;
-        }
-        self.dismiss_notice();
-        self.request_switch(id.to_owned(), None);
-    }
-
-    pub(crate) fn save(&mut self, draft: &ProviderDraft, activate: bool) -> Result<(), String> {
+    pub(crate) fn save(&mut self, draft: &ProviderDraft, use_for_all: bool) -> Result<(), String> {
         if self.pending.is_some() {
             return Err(CONNECTING.into());
         }
@@ -978,11 +948,7 @@ impl ProviderSettings {
             return Err(error);
         }
         self.dismiss_notice();
-        self.committed_provider = None;
-        let operation = Operation::Save {
-            activate,
-            editing: draft.id.is_some(),
-        };
+        let operation = Operation::Save { use_for_all };
         if self.send(operation, |request_id| Command::SaveProvider {
             request_id,
             input: draft.input(),
@@ -1015,7 +981,7 @@ impl ProviderSettings {
     }
 
     pub(crate) fn delete(&mut self, id: &str) -> bool {
-        if self.pending.is_some() || self.deletable_provider(Some(id)).is_none() {
+        if self.pending.is_some() || self.custom_provider(Some(id)).is_none() {
             return false;
         }
         self.dismiss_notice();
@@ -1024,28 +990,6 @@ impl ProviderSettings {
             cli: CLI.to_owned(),
             id: id.to_owned(),
         })
-    }
-
-    fn request_switch(&mut self, id: String, committed: Option<Value>) -> ProviderUpdate {
-        let cli = committed
-            .as_ref()
-            .and_then(|row| row["cli"].as_str())
-            .unwrap_or(CLI);
-        if self.send(
-            Operation::Switch {
-                id: id.clone(),
-                committed: committed.clone(),
-            },
-            |request_id| Command::SetActiveProvider {
-                request_id,
-                cli: cli.to_owned(),
-                id: id.clone(),
-            },
-        ) {
-            ProviderUpdate::None
-        } else {
-            self.switch_failed(id, committed, CONNECTING.to_owned())
-        }
     }
 
     fn send(&mut self, operation: Operation, command: impl FnOnce(u64) -> Command) -> bool {
@@ -1144,59 +1088,21 @@ impl ProviderSettings {
                 }
                 ProviderUpdate::None
             }
-            (Operation::Save { activate, editing }, ProviderSettingsResult::Provider(provider))
+            (Operation::Save { use_for_all }, ProviderSettingsResult::Provider(provider))
                 if provider["id"].as_str().is_some() =>
             {
                 self.project_save(&provider);
-                let id = field(&provider, "id");
-                if activate && self.active_id() != Some(&id) {
-                    return self.request_switch(id, Some(provider));
+                if !use_for_all {
+                    self.notice = Some(("配置已保存".into(), "供应商配置已保存".into(), false));
                 }
-                self.notice = Some(if editing {
-                    ("配置已保存".into(), "供应商配置已保存".into(), false)
-                } else {
-                    (
-                        "配置已保存".into(),
-                        "供应商已保存，尚未切换。".into(),
-                        false,
-                    )
-                });
-                ProviderUpdate::Saved
+                ProviderUpdate::Saved(use_for_all.then(|| field(&provider, "id")))
             }
             (Operation::Delete, ProviderSettingsResult::Snapshot(snapshot)) => {
                 if !self.accept_snapshot(snapshot) {
-                    return ProviderUpdate::DeleteFailed;
+                    return ProviderUpdate::DeleteFailed(None);
                 }
                 self.notice = Some(("供应商已删除".into(), String::new(), false));
                 ProviderUpdate::Deleted
-            }
-            (Operation::Switch { id, committed }, ProviderSettingsResult::Snapshot(snapshot)) => {
-                let cli = committed
-                    .as_ref()
-                    .and_then(|row| row["cli"].as_str())
-                    .unwrap_or(CLI);
-                let name = snapshot["providers"][cli]
-                    .as_array()
-                    .and_then(|rows| rows.iter().find(|row| row["id"] == id))
-                    .map_or_else(String::new, |row| field(row, "name"));
-                if !self.accept_snapshot(snapshot) {
-                    return self.switch_failed(id, committed, SWITCH_FAILED.into());
-                }
-                let app = if cli == "codex" {
-                    "Codex"
-                } else {
-                    "Claude Code"
-                };
-                self.notice = Some((
-                    "默认供应商已切换".into(),
-                    format!("已切换为 {name}；{app} 新会话直接生效"),
-                    false,
-                ));
-                if committed.is_some() {
-                    ProviderUpdate::Saved
-                } else {
-                    ProviderUpdate::None
-                }
             }
             (operation, ProviderSettingsResult::Error(message)) => {
                 self.fail(operation, Some(message))
@@ -1258,38 +1164,7 @@ impl ProviderSettings {
             Operation::Save { .. } => {
                 ProviderUpdate::SaveFailed(message.unwrap_or_else(|| SAVE_FAILED.into()))
             }
-            Operation::Delete => ProviderUpdate::DeleteFailed,
-            Operation::Switch { id, committed } => self.switch_failed(
-                id,
-                committed,
-                message.unwrap_or_else(|| SWITCH_FAILED.into()),
-            ),
-        }
-    }
-
-    fn switch_failed(
-        &mut self,
-        id: String,
-        committed: Option<Value>,
-        message: String,
-    ) -> ProviderUpdate {
-        if (message.contains("Subscription sign-in is required")
-            || message.contains("Subscription credential is missing or no longer valid"))
-            && let Some(provider) = self
-                .providers
-                .iter_mut()
-                .find(|row| row["id"] == id && row["kind"] == "subscription")
-        {
-            provider["subscription"]["account"]["status"] = json!("needs-sign-in");
-            self.subscription_accounts.remove(&id);
-        }
-        if committed.is_some() {
-            self.committed_provider = committed;
-            ProviderUpdate::SaveFailed(message)
-        } else {
-            self.notice = Some(("需要检查".into(), message, true));
-            self.retry_switch_id = Some(id);
-            ProviderUpdate::None
+            Operation::Delete => ProviderUpdate::DeleteFailed(message),
         }
     }
 
@@ -1334,20 +1209,9 @@ impl ProviderSettings {
         self.active_id = snapshot["activeProviderIds"][CLI]
             .as_str()
             .map(str::to_owned);
-        self.sort_providers();
         self.loaded = true;
         self.load_error = None;
         true
-    }
-
-    fn sort_providers(&mut self) {
-        if let Some(index) = self
-            .active_id
-            .as_deref()
-            .and_then(|id| self.providers.iter().position(|row| row["id"] == id))
-        {
-            self.providers[..=index].rotate_right(1);
-        }
     }
 
     fn project_save(&mut self, provider: &Value) {
