@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build pinned libghostty-vt with Matou's width, history and VT behavior patches.
+"""Build pinned libghostty-vt with Matou's history and VT behavior patches.
 
 Requires Zig 0.17.x (pass --zig). Release sources/dependencies are downloaded
 and verified; original source is left intact in the ignored build cache.
@@ -168,11 +168,10 @@ def main():
     source = cache / f'libghostty-vt-{VERSION}-matou'
     if not source.exists():
         shutil.copytree(original, source)
-    width = ROOT / 'native' / 'reference_width.zig'
-    shutil.copy2(width, source / 'src/unicode/reference_width.zig')
-    patch_source(original, source, 'src/unicode/props_uucode.zig', [
-        ('.width = uucode.get(.width, cp),', '.width = @import("reference_width.zig").get(cp),'),
-    ])
+    # Restore upstream width data when reusing a cache from the old build.
+    unicode_props = 'src/unicode/props_uucode.zig'
+    shutil.copy2(original / unicode_props, source / unicode_props)
+    (source / 'src/unicode/reference_width.zig').unlink(missing_ok=True)
     history_trim_patch = patch_history_trim(original, source)
     terminal_paint_patch = patch_terminal_paint(original, source)
     target, package_name = TARGETS[args.target]
@@ -186,11 +185,10 @@ def main():
         # upstream sibling dylib when linking this crate's own test executable.
         (package / 'lib/libghostty-vt.a').replace(package / 'lib/libmatou-ghostty-vt.a')
     shutil.copy2(original / 'LICENSE', package / 'LICENSE')
-    shutil.copy2(ROOT / 'native/xterm-LICENSE', package / 'xterm-LICENSE')
+    (package / 'xterm-LICENSE').unlink(missing_ok=True)
     (package / 'matou-build.json').write_text(json.dumps({
         'version': VERSION, 'target': args.target, 'zig': zig_version,
-        'sources': ARCHIVES, 'widthPolicy': 'xterm.js 6.0.0 / Unicode 6',
-        'widthSha256': digest(width),
+        'sources': ARCHIVES, 'widthPolicy': 'libghostty-vt native uucode',
         'historyTrimPatch': history_trim_patch,
         'terminalPaintPatch': terminal_paint_patch,
     }, indent=2) + '\n', encoding='utf-8', newline='\n')

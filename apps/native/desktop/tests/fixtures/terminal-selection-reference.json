@@ -2480,8 +2480,13 @@
             },
             {
               "text": "🙂",
-              "width": 1,
+              "width": 2,
               "hasContent": true
+            },
+            {
+              "text": "",
+              "width": 0,
+              "hasContent": false
             },
             {
               "text": " ",
@@ -2517,11 +2522,6 @@
               "text": " ",
               "width": 1,
               "hasContent": false
-            },
-            {
-              "text": " ",
-              "width": 1,
-              "hasContent": false
             }
           ]
         },
@@ -2535,28 +2535,28 @@
             },
             {
               "text": "👩‍",
-              "width": 1,
+              "width": 2,
               "hasContent": true
             },
             {
+              "text": "",
+              "width": 0,
+              "hasContent": false
+            },
+            {
               "text": "💻",
-              "width": 1,
+              "width": 2,
               "hasContent": true
+            },
+            {
+              "text": "",
+              "width": 0,
+              "hasContent": false
             },
             {
               "text": "Y",
               "width": 1,
               "hasContent": true
-            },
-            {
-              "text": " ",
-              "width": 1,
-              "hasContent": false
-            },
-            {
-              "text": " ",
-              "width": 1,
-              "hasContent": false
             },
             {
               "text": " ",
@@ -2794,7 +2794,7 @@
               0
             ],
             "end": [
-              8,
+              9,
               0
             ],
             "text": "中文é🙂"
@@ -2830,7 +2830,7 @@
               0
             ],
             "end": [
-              8,
+              9,
               0
             ],
             "text": "中文é🙂"
@@ -2857,16 +2857,16 @@
         {
           "mode": "word",
           "point": [
-            9,
+            10,
             0
           ],
           "expected": {
             "start": [
-              9,
+              10,
               0
             ],
             "end": [
-              13,
+              14,
               0
             ],
             "text": "tail"
@@ -2875,7 +2875,7 @@
         {
           "mode": "line",
           "point": [
-            9,
+            10,
             0
           ],
           "expected": {
@@ -2893,7 +2893,7 @@
         {
           "mode": "word",
           "point": [
-            2,
+            3,
             1
           ],
           "expected": {
@@ -2902,7 +2902,7 @@
               1
             ],
             "end": [
-              4,
+              6,
               1
             ],
             "text": "X👩‍💻Y"
@@ -2911,7 +2911,7 @@
         {
           "mode": "line",
           "point": [
-            2,
+            3,
             1
           ],
           "expected": {

@@ -144,11 +144,38 @@ pub fn prepare(input: DshLaunchInput<'_>) -> Result<DshLaunchPlan> {
             "CLAUDE_CODE_RESUME_PROMPT",
             "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
             "TERM",
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "TERMINAL_EMULATOR",
+            "KITTY_WINDOW_ID",
+            "TMUX",
+            "TMUX_PANE",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+            "WT_SESSION",
+            "ZED_TERM",
+            "VTE_VERSION",
+            "LC_TERMINAL",
+            "LC_TERMINAL_VERSION",
+            "ConEmuANSI",
+            "ConEmuPID",
+            "ConEmuTask",
+            "MSYSTEM",
+            "DSH_TUI_FORCE_EXTENDED_KEYS",
+            "DSH_TUI_DISABLE_EXTENDED_KEYS",
+            "DSH_TUI_DISABLE_WIN32_INPUT_MODE",
         ]
         .iter()
         .any(|name| env_key_eq(key, name))
     });
     environment.insert("TERM".into(), "xterm-256color".into());
+    // DSH uses this identity for synchronized output and scroll regions.
+    // Leave the version unset so DSH skips version-gated progress reporting.
+    environment.insert("TERM_PROGRAM".into(), "ghostty".into());
+    // Matou encodes input using standard VT sequences.
+    environment.insert("DSH_TUI_DISABLE_EXTENDED_KEYS".into(), "1".into());
+    #[cfg(windows)]
+    environment.insert("DSH_TUI_DISABLE_WIN32_INPUT_MODE".into(), "1".into());
     // DSH has no Claude timezone preference. Inherited user TZ is left intact.
     #[cfg(unix)]
     environment.insert("PWD".into(), cwd.clone().into_os_string());

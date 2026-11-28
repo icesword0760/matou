@@ -1,5 +1,5 @@
 {
-  "source": "Frozen SearchEngine, SearchLineCache and SearchAddon",
+  "source": "Frozen SearchEngine, SearchLineCache and SearchAddon. The wide-padding-and-unicode-offsets case uses modern Unicode widths.",
   "cases": [
     {
       "name": "cycles-and-incremental-query",
@@ -498,7 +498,7 @@
             ],
             "row": 1,
             "col": 4,
-            "size": 2
+            "size": 3
           }
         },
         {
@@ -525,7 +525,7 @@
               56898
             ],
             "row": 1,
-            "col": 4,
+            "col": 5,
             "size": 1
           }
         },
@@ -547,7 +547,7 @@
             ],
             "row": 1,
             "col": 4,
-            "size": 1
+            "size": 2
           }
         },
         {
@@ -564,7 +564,7 @@
               110
             ],
             "row": 1,
-            "col": 6,
+            "col": 7,
             "size": 3
           }
         },

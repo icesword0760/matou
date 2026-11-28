@@ -58,6 +58,77 @@ fn launch_input(cwd: &Path) -> DshLaunchInput<'_> {
 }
 
 #[test]
+fn dsh_terminal_environment_uses_matou_capabilities() {
+    let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut input = launch_input(cwd);
+    input.inherited_environment.insert(
+        "MATOU_DSH_COMMAND".into(),
+        std::env::current_exe().unwrap().into_os_string(),
+    );
+    let removed = [
+        ("TERM_PROGRAM_VERSION", "455"),
+        ("TERMINAL_EMULATOR", "JetBrains-JediTerm"),
+        ("KITTY_WINDOW_ID", "2"),
+        ("TMUX", "/tmp/tmux,42,0"),
+        ("TMUX_PANE", "%1"),
+        ("ZELLIJ", "0"),
+        ("ZELLIJ_SESSION_NAME", "outer"),
+        ("WT_SESSION", "outer"),
+        ("ZED_TERM", "1"),
+        ("VTE_VERSION", "7800"),
+        ("LC_TERMINAL", "iTerm2"),
+        ("LC_TERMINAL_VERSION", "3.5"),
+        ("ConEmuANSI", "ON"),
+        ("ConEmuPID", "42"),
+        ("ConEmuTask", "outer"),
+        ("MSYSTEM", "MINGW64"),
+        ("DSH_TUI_FORCE_EXTENDED_KEYS", "1"),
+    ];
+    input.inherited_environment.extend(
+        removed
+            .into_iter()
+            .chain([
+                ("TERM", "dumb"),
+                ("TERM_PROGRAM", "Apple_Terminal"),
+                ("DSH_TUI_DISABLE_EXTENDED_KEYS", "0"),
+                ("DSH_TUI_DISABLE_WIN32_INPUT_MODE", "0"),
+            ])
+            .map(|(key, value)| (key.into(), value.into())),
+    );
+    #[cfg(windows)]
+    input.inherited_environment.extend([
+        ("Term_Program".into(), "Apple_Terminal".into()),
+        ("Term_Program_Version".into(), "455".into()),
+        ("dsh_tui_disable_win32_input_mode".into(), "0".into()),
+    ]);
+
+    let plan = dsh_launch::prepare(input).unwrap();
+    let environment = &plan.environment;
+    assert_eq!(environment[OsStr::new("TERM")], "xterm-256color");
+    assert_eq!(environment[OsStr::new("TERM_PROGRAM")], "ghostty");
+    assert_eq!(environment[OsStr::new("DSH_TUI_DISABLE_EXTENDED_KEYS")], "1");
+    for (key, _) in removed {
+        assert!(!environment.contains_key(OsStr::new(key)), "{key}");
+    }
+    #[cfg(not(windows))]
+    assert!(!environment.contains_key(OsStr::new("DSH_TUI_DISABLE_WIN32_INPUT_MODE")));
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            environment[OsStr::new("DSH_TUI_DISABLE_WIN32_INPUT_MODE")],
+            "1"
+        );
+        for key in [
+            "Term_Program",
+            "Term_Program_Version",
+            "dsh_tui_disable_win32_input_mode",
+        ] {
+            assert!(!environment.contains_key(OsStr::new(key)), "{key}");
+        }
+    }
+}
+
+#[test]
 fn dsh_missing_cli_uses_frozen_localized_messages() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path();

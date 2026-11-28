@@ -1,5 +1,5 @@
 {
-  "source": "Captured source xterm headless 6.0.0; raw cell styles before DOM renderer bold/inverse resolution. No UI rendering claim.",
+  "source": "Captured source xterm headless 6.0.0; raw cell styles before DOM renderer bold/inverse resolution. No UI rendering claim. The unicode-wrap case uses modern Unicode widths.",
   "themes": {
     "dark": {
       "background": "#1B1B1B",
@@ -208,7 +208,7 @@
                   },
                   {
                     "text": "🙂",
-                    "width": 1,
+                    "width": 2,
                     "fg": {
                       "kind": "default"
                     },
@@ -225,8 +225,8 @@
                     "overline": false
                   },
                   {
-                    "text": " ",
-                    "width": 1,
+                    "text": "",
+                    "width": 0,
                     "fg": {
                       "kind": "default"
                     },
@@ -1165,7 +1165,7 @@
                 ]
               }
             ],
-            "cursorCol": 9,
+            "cursorCol": 10,
             "cursorRow": 0,
             "cursorStyle": "bar",
             "cursorBlink": true,
@@ -1331,7 +1331,7 @@
                   },
                   {
                     "text": "🙂",
-                    "width": 1,
+                    "width": 2,
                     "fg": {
                       "kind": "default"
                     },
@@ -1348,8 +1348,8 @@
                     "overline": false
                   },
                   {
-                    "text": " ",
-                    "width": 1,
+                    "text": "",
+                    "width": 0,
                     "fg": {
                       "kind": "default"
                     },
@@ -2306,227 +2306,6 @@
             "cols": 12,
             "rows": [
               {
-                "continuation": false,
-                "cells": [
-                  {
-                    "text": "1",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "2",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "3",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "4",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "5",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "6",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "7",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "8",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "9",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "0",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "1",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "2",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  }
-                ]
-              },
-              {
                 "continuation": true,
                 "cells": [
                   {
@@ -2973,7 +2752,25 @@
                 "cells": [
                   {
                     "text": "👩‍",
-                    "width": 1,
+                    "width": 2,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": "",
+                    "width": 0,
                     "fg": {
                       "kind": "default"
                     },
@@ -2991,7 +2788,25 @@
                   },
                   {
                     "text": "💻",
-                    "width": 1,
+                    "width": 2,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": "",
+                    "width": 0,
                     "fg": {
                       "kind": "default"
                     },
@@ -3027,7 +2842,25 @@
                   },
                   {
                     "text": "🇨",
-                    "width": 1,
+                    "width": 2,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": "",
+                    "width": 0,
                     "fg": {
                       "kind": "default"
                     },
@@ -3045,7 +2878,25 @@
                   },
                   {
                     "text": "🇳",
-                    "width": 1,
+                    "width": 2,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": "",
+                    "width": 0,
                     "fg": {
                       "kind": "default"
                     },
@@ -3081,6 +2932,83 @@
                   },
                   {
                     "text": "👍",
+                    "width": 2,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": "",
+                    "width": 0,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  }
+                ]
+              },
+              {
+                "continuation": true,
+                "cells": [
+                  {
+                    "text": "🏽",
+                    "width": 2,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": "",
+                    "width": 0,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": " ",
                     "width": 1,
                     "fg": {
                       "kind": "default"
@@ -3098,7 +3026,79 @@
                     "overline": false
                   },
                   {
-                    "text": "🏽",
+                    "text": " ",
+                    "width": 1,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": " ",
+                    "width": 1,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": " ",
+                    "width": 1,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": " ",
+                    "width": 1,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
+                  },
+                  {
+                    "text": " ",
                     "width": 1,
                     "fg": {
                       "kind": "default"
@@ -3193,25 +3193,7 @@
                 "continuation": false,
                 "cells": [
                   {
-                    "text": "A",
-                    "width": 1,
-                    "fg": {
-                      "kind": "default"
-                    },
-                    "bg": {
-                      "kind": "default"
-                    },
-                    "bold": false,
-                    "italic": false,
-                    "dim": false,
-                    "underline": false,
-                    "inverse": false,
-                    "invisible": false,
-                    "strikethrough": false,
-                    "overline": false
-                  },
-                  {
-                    "text": "᪰",
+                    "text": "A᪰",
                     "width": 1,
                     "fg": {
                       "kind": "default"
@@ -3407,16 +3389,34 @@
                     "invisible": false,
                     "strikethrough": false,
                     "overline": false
+                  },
+                  {
+                    "text": " ",
+                    "width": 1,
+                    "fg": {
+                      "kind": "default"
+                    },
+                    "bg": {
+                      "kind": "default"
+                    },
+                    "bold": false,
+                    "italic": false,
+                    "dim": false,
+                    "underline": false,
+                    "inverse": false,
+                    "invisible": false,
+                    "strikethrough": false,
+                    "overline": false
                   }
                 ]
               }
             ],
-            "cursorCol": 4,
+            "cursorCol": 3,
             "cursorRow": 4,
             "cursorStyle": "bar",
             "cursorBlink": true,
             "cursorVisible": true,
-            "historyLines": 1,
+            "historyLines": 2,
             "alternate": false,
             "applicationCursorKeys": false,
             "bracketedPaste": false,

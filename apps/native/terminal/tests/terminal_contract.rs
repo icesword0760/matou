@@ -243,6 +243,38 @@ fn compare_fixture(name: &str) -> Result<()> {
 fn unicode_wrap() -> Result<()> {
     compare_fixture("unicode-wrap")
 }
+
+#[test]
+fn modern_emoji_and_text_symbols_use_expected_cell_widths() -> Result<()> {
+    let symbols = [
+        ("🐋🌗🙂⚡✨🏠📁🔧", 2),
+        ("⚠✳✦⌸⛶❯✓", 1),
+        ("中方品", 2),
+    ];
+    let mut terminal = Terminal::new(TerminalOptions::new(40, 2, 10, 19))?;
+    for (text, _) in symbols {
+        terminal.feed(text.as_bytes());
+    }
+
+    let screen = terminal.screen()?;
+    let mut col = 0;
+    for (text, width) in symbols {
+        for symbol in text.chars() {
+            let cell = &screen.cells[col];
+            assert_eq!(cell.text, symbol.to_string(), "column {col}");
+            assert_eq!(cell.width, width, "{symbol} at column {col}");
+            if width == 2 {
+                let tail = &screen.cells[col + 1];
+                assert!(tail.text.is_empty(), "spacer after {symbol}");
+                assert_eq!(tail.width, 0, "spacer after {symbol}");
+            }
+            col += usize::from(width);
+        }
+    }
+    assert_eq!(screen.cursor_col, col);
+    Ok(())
+}
+
 #[test]
 fn style_colors() -> Result<()> {
     compare_fixture("style-colors")
@@ -416,7 +448,7 @@ fn invalid_raw_utf8_is_dropped_at_every_split_without_losing_valid_utf8_or_contr
             "A(中🙂�",
             "split at byte {split}"
         );
-        assert_eq!(terminal.drain_responses(), b"\x1b[1;7R", "split {split}");
+        assert_eq!(terminal.drain_responses(), b"\x1b[1;8R", "split {split}");
     }
     Ok(())
 }

@@ -33,8 +33,8 @@ cargo fetch --manifest-path apps/native/Cargo.toml --locked
 On Windows ARM64 use `aarch64-pc-windows-msvc` and `windows-aarch64/bin` with
 the matching toolchain. The preparation scripts verify GPUI 0.2.2 and
 libghostty-vt 1.0.1 before applying the checked-in adaptations. The terminal
-build records its inputs in `matou-build.json` and uses Matou's Unicode 6 width
-policy. macOS links a static archive. Windows loads the matching DLL.
+build records its inputs in `matou-build.json` and uses libghostty-vt's native
+Unicode widths. macOS links a static archive. Windows loads the matching DLL.
 
 ## Build and test
 
