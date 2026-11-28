@@ -32,6 +32,7 @@ use matou_native_core::dispatch_roles::DispatchRolesStore;
 use matou_native_core::sessions::{InterfaceLocale, LocalePreference};
 use matou_native_desktop::context_optimizer_settings::ContextOptimizerSettingsPanel;
 use matou_native_desktop::dispatch_roles_panel::DispatchRolesPanel;
+use matou_native_desktop::provider_brand::{PROVIDER_LOGO_SIZE, ProviderBrand, ProviderLogoSize};
 use matou_native_desktop::provider_context_editor::{
     ACTIVE_PROVIDER_BOTTOM_EDGE_RGB, context_mode_subtitle, context_mode_title,
     context_mode_tokens, context_multi_model_hint, context_unknown_hint, context_window_badge_view,
@@ -131,7 +132,6 @@ const CLI_DEFAULT_MODEL: &str = "CLI 默认";
 // kinds. The actions minimum is language-specific because the widest English
 // labels (`Refresh models` / `Edit` / `Sign in again`) need more room than the
 // Chinese pair, while both card kinds still share one track per language.
-const PROVIDER_LOGO_SIZE: f32 = 32.;
 const PROVIDER_ROW_GAP: f32 = 11.;
 const PROVIDER_NAME_MIN_W: f32 = 150.;
 const PROVIDER_NAME_READABLE_W: f32 = 128.;
@@ -1051,6 +1051,7 @@ impl Render for SecretInput {
 #[derive(Clone, Copy)]
 struct ProviderPreset {
     id: &'static str,
+    brand: ProviderBrand,
     name: &'static str,
     endpoint: &'static str,
     key_url: &'static str,
@@ -1062,6 +1063,7 @@ struct ProviderPreset {
 const PRESETS: [ProviderPreset; 4] = [
     ProviderPreset {
         id: "deepseek",
+        brand: ProviderBrand::DeepSeek,
         name: "DeepSeek",
         endpoint: "https://api.deepseek.com/anthropic",
         key_url: "https://platform.deepseek.com/api_keys",
@@ -1070,6 +1072,7 @@ const PRESETS: [ProviderPreset; 4] = [
     },
     ProviderPreset {
         id: "glm",
+        brand: ProviderBrand::Glm,
         name: "智谱 GLM",
         endpoint: "https://open.bigmodel.cn/api/anthropic",
         key_url: "https://open.bigmodel.cn",
@@ -1078,6 +1081,7 @@ const PRESETS: [ProviderPreset; 4] = [
     },
     ProviderPreset {
         id: "kimi",
+        brand: ProviderBrand::Kimi,
         name: "Kimi",
         endpoint: "https://api.moonshot.cn/anthropic",
         key_url: "https://platform.kimi.com/console/api-keys",
@@ -1086,6 +1090,7 @@ const PRESETS: [ProviderPreset; 4] = [
     },
     ProviderPreset {
         id: "minimax",
+        brand: ProviderBrand::MiniMax,
         name: "MiniMax",
         endpoint: "https://api.minimax.cn/anthropic",
         key_url: "https://platform.minimax.cn/subscribe/token-plan",
@@ -1120,34 +1125,6 @@ fn provider_preset_for_endpoint(codex: bool, endpoint: &str) -> Option<&'static 
     let presets = if codex { &CODEX_PRESETS } else { &PRESETS };
     let endpoint = endpoint.trim().strip_suffix('/').unwrap_or(endpoint.trim());
     presets.iter().find(|preset| preset.endpoint == endpoint)
-}
-
-fn provider_preset_badge(preset: Option<&ProviderPreset>, name: &str) -> Div {
-    let (background, text) = match preset.map(|preset| preset.id) {
-        Some("deepseek") => (0x4a85ee, 0xffffff),
-        Some("glm") => (0xeeeaff, 0x6756de),
-        Some("kimi") => (0x26303a, 0xffffff),
-        Some("minimax") => (0xed386e, 0xffffff),
-        _ => (PRESET_ICON_BG, PRESET_ICON_FG),
-    };
-    let glyph = preset
-        .map_or(name, |preset| preset.name)
-        .trim()
-        .chars()
-        .next()
-        .unwrap_or('＋');
-    div()
-        .size(px(38.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(9.))
-        .bg(rgb(background))
-        .text_size(px(24.))
-        .font_weight(FontWeight(650.))
-        .text_color(rgb(text))
-        .child(glyph.to_string())
 }
 
 fn preset_by_id(id: &str) -> Option<&'static ProviderPreset> {
@@ -2085,23 +2062,68 @@ fn short_endpoint(value: &str) -> String {
     value.strip_suffix('/').unwrap_or(value).to_owned()
 }
 
-fn provider_tone(name: &str) -> u8 {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("openai") {
-        1
-    } else if lower.contains("anthropic") {
-        2
-    } else {
-        0
+fn provider_row_logo(provider: &Value, dark: bool) -> Div {
+    let built_in_id = provider["id"]
+        .as_str()
+        .filter(|_| provider["builtIn"] == true);
+    let brand = ProviderBrand::identify(
+        subscription_kind(provider),
+        built_in_id,
+        provider["endpoint"].as_str().unwrap_or_default(),
+    );
+    let name = provider["name"].as_str().unwrap_or_default();
+    if let Some(brand) = brand {
+        return brand.tile(ProviderLogoSize::Row, dark);
     }
+
+    let lower = name.to_ascii_lowercase();
+    let (start, end) = if lower.contains("openai") {
+        (0x198875, 0x087363)
+    } else if lower.contains("anthropic") {
+        (0xc98559, 0xae6740)
+    } else {
+        (0x4a96e5, 0x7169df)
+    };
+    let initial = name.trim().chars().next().unwrap_or('P');
+    div()
+        .size(px(PROVIDER_LOGO_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .text_size(px(12.))
+        .font_weight(FontWeight(750.))
+        .text_color(rgb(0xffffff))
+        .bg(linear_gradient(
+            145.,
+            linear_color_stop(rgb(start), 0.),
+            linear_color_stop(rgb(end), 1.),
+        ))
+        .child(initial.to_uppercase().collect::<String>())
 }
 
-fn provider_initial(name: &str) -> String {
-    name.trim()
-        .chars()
-        .next()
-        .map(|ch| ch.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| "P".into())
+fn provider_editor_logo(work: &ProviderDraft, dark: bool) -> Div {
+    let built_in_id = work.id.as_deref().filter(|_| work.built_in);
+    if let Some(brand) =
+        ProviderBrand::identify(work.subscription_kind.as_deref(), built_in_id, &work.endpoint)
+    {
+        return brand.tile(ProviderLogoSize::Dialog, dark);
+    }
+
+    let initial = work.name.trim().chars().next().unwrap_or('＋');
+    div()
+        .size(px(38.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(9.))
+        .bg(rgb(PRESET_ICON_BG))
+        .text_size(px(24.))
+        .font_weight(FontWeight(650.))
+        .text_color(rgb(PRESET_ICON_FG))
+        .child(initial.to_string())
 }
 
 fn model_label(model: &str) -> &str {
@@ -7007,40 +7029,10 @@ impl SettingsShell {
                 ""
             }
         );
-        let tone = provider_tone(name);
-        let logo_bg = match tone {
-            1 => linear_gradient(
-                145.,
-                linear_color_stop(rgb(0x198875), 0.),
-                linear_color_stop(rgb(0x087363), 1.),
-            ),
-            2 => linear_gradient(
-                145.,
-                linear_color_stop(rgb(0xc98559), 0.),
-                linear_color_stop(rgb(0xae6740), 1.),
-            ),
-            _ => linear_gradient(
-                145.,
-                linear_color_stop(rgb(0x4a96e5), 0.),
-                linear_color_stop(rgb(0x7169df), 1.),
-            ),
-        };
-
         let (edit, switch) =
             self.provider_actions(provider, current, switching, busy, controls, false, cx);
         let layout = provider_row_layout(container_width, viewport_width, self.locale, current);
-        let logo = div()
-            .size(px(PROVIDER_LOGO_SIZE))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.))
-            .text_size(px(12.))
-            .font_weight(FontWeight(750.))
-            .text_color(rgb(0xffffff))
-            .bg(logo_bg)
-            .child(provider_initial(name));
+        let logo = provider_row_logo(provider, self.is_dark());
         let name_body = div()
             .child(
                 div()
@@ -7257,24 +7249,6 @@ impl SettingsShell {
             });
         let missing_opus =
             opus_id.is_some() && models.is_some_and(|models| !models.is_empty()) && opus.is_none();
-        let initial = if subscription["provider"] == "antigravity" {
-            "A"
-        } else {
-            "C"
-        };
-        let tone = if subscription["provider"] == "antigravity" {
-            linear_gradient(
-                145.,
-                linear_color_stop(rgb(0x4a96e5), 0.),
-                linear_color_stop(rgb(0x7169df), 1.),
-            )
-        } else {
-            linear_gradient(
-                145.,
-                linear_color_stop(rgb(0x198875), 0.),
-                linear_color_stop(rgb(0x087363), 1.),
-            )
-        };
         let mut name_row = div()
             .flex()
             .flex_wrap()
@@ -7351,19 +7325,7 @@ impl SettingsShell {
                     .child(reason.to_owned()),
             );
         }
-        let logo = div()
-            .mt(px(1.))
-            .size(px(PROVIDER_LOGO_SIZE))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.))
-            .text_size(px(12.))
-            .font_weight(FontWeight(750.))
-            .text_color(rgb(0xffffff))
-            .bg(tone)
-            .child(initial);
+        let logo = provider_row_logo(provider, self.is_dark()).mt(px(1.));
         let model_body = div()
             .child(
                 div()
@@ -8312,19 +8274,7 @@ impl SettingsShell {
                 )
             };
             let account_label = format!("{app} {}", self.locale.text("账号", "account"));
-            let tone = if kind == "antigravity" {
-                linear_gradient(
-                    145.,
-                    linear_color_stop(rgb(0x4a96e5), 0.),
-                    linear_color_stop(rgb(0x7169df), 1.),
-                )
-            } else {
-                linear_gradient(
-                    145.,
-                    linear_color_stop(rgb(0x198875), 0.),
-                    linear_color_stop(rgb(0x0d7a69), 1.),
-                )
-            };
+            let brand = ProviderBrand::for_subscription(kind).unwrap_or(ProviderBrand::OpenAi);
             body = body.child(
                 div()
                     .flex()
@@ -8335,20 +8285,7 @@ impl SettingsShell {
                     .border_1()
                     .border_color(rgba(colors.line))
                     .bg(rgba(colors.panel_muted))
-                    .child(
-                        div()
-                            .size(px(38.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(9.))
-                            .text_size(px(20.))
-                            .font_weight(FontWeight(650.))
-                            .text_color(rgb(0xffffff))
-                            .bg(tone)
-                            .child(if kind == "antigravity" { "A" } else { "C" }),
-                    )
+                    .child(brand.tile(ProviderLogoSize::Dialog, self.is_dark()))
                     .child(
                         div()
                             .flex()
@@ -8813,7 +8750,7 @@ impl SettingsShell {
         };
         let mut any_subscription = false;
         let mut subscription_grid = div().flex().flex_wrap().w_full().gap(px(12.));
-        for (kind, title, description, icon, tone) in [
+        for (kind, title, description, brand) in [
             (
                 "codex",
                 self.locale.text("ChatGPT 账号", "ChatGPT account"),
@@ -8821,12 +8758,7 @@ impl SettingsShell {
                     "使用你的 ChatGPT 订阅额度，不需要 API Key",
                     "Use your ChatGPT subscription. No API key needed.",
                 ),
-                "C",
-                linear_gradient(
-                    145.,
-                    linear_color_stop(rgb(0x198875), 0.),
-                    linear_color_stop(rgb(0x0d7a69), 1.),
-                ),
+                ProviderBrand::OpenAi,
             ),
             (
                 "antigravity",
@@ -8835,12 +8767,7 @@ impl SettingsShell {
                     "使用 Google AI 订阅中的 Claude 与 Gemini 模型",
                     "Use Claude and Gemini models from your Google AI subscription.",
                 ),
-                "A",
-                linear_gradient(
-                    145.,
-                    linear_color_stop(rgb(0x4a96e5), 0.),
-                    linear_color_stop(rgb(0x7169df), 1.),
-                ),
+                ProviderBrand::Antigravity,
             ),
         ] {
             if !matches(title, description, kind) {
@@ -8873,20 +8800,7 @@ impl SettingsShell {
                         .border_color(rgba(colors.card_hover_line))
                         .bg(rgba(colors.card_hover_bg))
                 })
-                .child(
-                    div()
-                        .size(px(38.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(9.))
-                        .text_size(px(20.))
-                        .font_weight(FontWeight(650.))
-                        .text_color(rgb(0xffffff))
-                        .bg(tone)
-                        .child(icon),
-                )
+                .child(brand.tile(ProviderLogoSize::Dialog, self.is_dark()))
                 .child(
                     div()
                         .flex_1()
@@ -8978,12 +8892,6 @@ impl SettingsShell {
             }
             any = true;
             let selected = editor.selection == Some(PickChoice::Preset(preset.id));
-            let (icon_bg, icon_fg) = match preset.id {
-                "deepseek" => (0x4a85ee, 0xffffff),
-                "glm" => (0xeeeaff, 0x6756de),
-                "kimi" => (0x26303a, 0xffffff),
-                _ => (0xed386e, 0xffffff),
-            };
             let mut card = div()
                 .id(SharedString::from(format!("provider-preset-{}", preset.id)))
                 .w(px(card_width))
@@ -9009,20 +8917,7 @@ impl SettingsShell {
                         .border_color(rgba(colors.card_hover_line))
                         .bg(rgba(colors.card_hover_bg))
                 })
-                .child(
-                    div()
-                        .size(px(38.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(9.))
-                        .text_size(px(24.))
-                        .font_weight(FontWeight(650.))
-                        .text_color(rgb(icon_fg))
-                        .bg(rgb(icon_bg))
-                        .child(preset.name.chars().next().unwrap_or('P').to_string()),
-                )
+                .child(preset.brand.tile(ProviderLogoSize::Dialog, self.is_dark()))
                 .child(
                     div()
                         .flex_1()
@@ -9515,7 +9410,7 @@ impl SettingsShell {
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel_muted))
-            .child(provider_preset_badge(preset, &work.name))
+            .child(provider_editor_logo(work, self.is_dark()))
             .child(
                 div()
                     .flex_1()
@@ -10921,6 +10816,49 @@ mod provider_row_layout_tests {
         assert_eq!(NOTICE_TITLE_WEIGHT, 700.);
         assert_eq!(NOTICE_BODY_SIZE, 12.);
         assert_eq!(NOTICE_BODY_LINE_HEIGHT, 19.2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn logo_follows_the_endpoint_through_rename_and_private_relay_edits() {
+        let mut row = json!({
+            "id": "custom-1",
+            "name": "主力 DeepSeek",
+            "endpoint": "https://api.deepseek.com/anthropic/",
+        });
+        let mut draft = ProviderDraft::from_provider(&row);
+        for dark in [false, true] {
+            let tile = Some(Fill::from(rgba(if dark { 0x262a31ff } else { 0xffffffff })));
+            assert_eq!(
+                provider_row_logo(&row, dark).style().background,
+                tile
+            );
+            assert_eq!(
+                provider_editor_logo(&draft, dark).style().background,
+                tile
+            );
+        }
+        row["endpoint"] = json!("https://relay.example.org/anthropic/");
+        draft.endpoint = row["endpoint"].as_str().unwrap().to_owned();
+        assert_eq!(
+            provider_row_logo(&row, false).style().border_widths.left,
+            None
+        );
+        assert_eq!(
+            provider_editor_logo(&draft, false).style().background,
+            Some(rgb(PRESET_ICON_BG).into())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn preset_tiles_match_saved_provider_tiles_for_both_protocols() {
+        for preset in PRESETS.into_iter().chain(CODEX_PRESETS) {
+            assert_eq!(
+                ProviderBrand::identify(None, None, preset.endpoint),
+                Some(preset.brand),
+                "{}",
+                preset.endpoint
+            );
+        }
     }
 
     #[::core::prelude::v1::test]

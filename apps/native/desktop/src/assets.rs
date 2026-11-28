@@ -13,6 +13,8 @@ impl AssetSource for NativeAssets {
             "icons/keyboard.svg" => include_bytes!("../assets/icons/keyboard.svg"),
             "icons/provider-claude.svg" => include_bytes!("../assets/icons/provider-claude.svg"),
             "icons/provider-codex.svg" => include_bytes!("../assets/icons/provider-codex.svg"),
+            "icons/provider-deepseek.svg" => include_bytes!("../assets/icons/provider-deepseek.svg"),
+            "icons/provider-glm.svg" => include_bytes!("../assets/icons/provider-glm.svg"),
             "icons/provider-shell.svg" => include_bytes!("../assets/icons/provider-shell.svg"),
             "icons/panel-right-open.svg" => include_bytes!("../assets/icons/panel-right-open.svg"),
             "icons/folder-input.svg" => include_bytes!("../assets/icons/folder-input.svg"),

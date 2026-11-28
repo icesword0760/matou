@@ -27,6 +27,7 @@ use matou_native_core::sessions::{
     InterfaceLocale, LocalePreference, current_interface_locale, read_locale_preference,
 };
 use matou_native_core::workspace_paths::WorkspacePathState;
+use matou_native_desktop::provider_brand::ProviderBrand;
 use matou_native_desktop::split_tree::{SplitDirection, SplitRect};
 use matou_native_desktop::system_notifications::{self, Authorization, SystemRequest};
 use matou_native_desktop::theme_tokens::{
@@ -14575,35 +14576,14 @@ impl Workspace {
                 )),
                 locale.text("Codex 会话", "Codex session"),
             ),
-            "antigravity" => {
-                static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
-                let image = Arc::clone(ICON.get_or_init(|| {
-                    Arc::new(Image::from_bytes(
-                        ImageFormat::Png,
-                        include_bytes!("../assets/icons/provider-antigravity.png").to_vec(),
-                    ))
-                }));
-                (
-                    mark.child(img(image).size(px(16.)).flex_none()),
-                    locale.text("Antigravity 会话", "Antigravity session"),
-                )
-            }
-            "dsh" => {
-                let color = rgb(if dark { 0x97b9e0 } else { 0x5f7898 });
-                (
-                    mark.flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .bg(Rgba { a: 0.12, ..color })
-                        .text_color(color)
-                        .text_size(px(9.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(ui_text("D")),
-                    locale.text("DSH 会话", "DSH session"),
-                )
-            }
+            "antigravity" => (
+                mark.child(ProviderBrand::Antigravity.mark(16., dark)),
+                locale.text("Antigravity 会话", "Antigravity session"),
+            ),
+            "dsh" => (
+                mark.child(ProviderBrand::DeepSeek.mark(16., dark)),
+                locale.text("DSH 会话", "DSH session"),
+            ),
             "shell" => (
                 mark.child(icon(
                     "provider-shell",

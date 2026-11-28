@@ -85,16 +85,20 @@ mod workspace {
             self.locale_preference = LocalePreference::Chinese;
         }
 
-        pub(super) fn claude_preview_card_header() -> Div {
+        pub(super) fn preview_card_header(
+            provider: &str,
+            title: &'static str,
+            theme: AppTheme,
+        ) -> Div {
             Self::session_card_header_themed(
-                ui_text("Claude Code"),
+                ui_text(title),
                 div(),
-                &matou_native_desktop::theme_tokens::LIGHT,
+                theme.palette(),
                 Self::session_provider_mark(
-                    "preview",
-                    Some("claude-code"),
+                    provider,
+                    Some(provider),
                     InterfaceLocale::Chinese,
-                    false,
+                    theme == AppTheme::Dark,
                 ),
                 None,
                 None,
@@ -3374,12 +3378,135 @@ mod probe {
                         .size(px(88.))
                         .text_color(rgb(0xd97757)),
                 )
-                .child(
-                    div()
-                        .w(px(208.))
-                        .child(Workspace::claude_preview_card_header()),
+                .child(div().w(px(208.)).child(Workspace::preview_card_header(
+                    "claude-code",
+                    "Claude Code",
+                    AppTheme::Light,
+                )))
+        }
+    }
+
+    struct ProviderCardPreview(AppTheme);
+
+    impl Render for ProviderCardPreview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .p(px(18.))
+                .bg(rgba(self.0.palette().workspace.canvas))
+                .children(
+                    [
+                        ("claude-code", "Claude Code"),
+                        ("codex", "Codex"),
+                        ("antigravity", "Antigravity"),
+                        ("dsh", "DSH"),
+                    ]
+                    .map(|(provider, title)| {
+                        div()
+                            .w(px(230.))
+                            .child(Workspace::preview_card_header(provider, title, self.0))
+                    }),
                 )
         }
+    }
+
+    fn provider_logo_capture(state: &str, cx: &mut App) {
+        let (scene, mode) = state.rsplit_once('-').unwrap();
+        let dark = mode == "dark";
+        let (preference, theme) = if dark {
+            (ThemePreference::Dark, AppTheme::Dark)
+        } else {
+            (ThemePreference::Light, AppTheme::Light)
+        };
+        let capture_name = state.to_owned();
+        if scene == "provider-cards" {
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                            None,
+                            size(px(530.), px(156.)),
+                            cx,
+                        ))),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| ProviderCardPreview(theme)),
+                )
+                .unwrap();
+            cx.activate(true);
+            cx.spawn(async move |cx| {
+                capture_visible_window(window.into(), &capture_name, cx).await;
+            })
+            .detach();
+            return;
+        }
+
+        let root = probe_root(state);
+        write_theme_preference(&root, preference).unwrap();
+        let (window, sink) = open_window_sized(Some(state), size(px(1180.), px(980.)), cx);
+        window
+            .update(cx, |view, window, cx| {
+                view.load_capture_fixture(root, window);
+                view.open_settings(window, cx);
+            })
+            .unwrap();
+        cx.activate(true);
+        let scene = scene.to_owned();
+        cx.spawn(async move |cx| {
+            let read = request_id(&sink);
+            let assignments = assignment_request_id(&sink);
+            let mut rows = [
+                ("deepseek", "主力 DeepSeek", "https://api.deepseek.com/anthropic/", "deepseek-v4-pro"),
+                ("anthropic-official", "Anthropic 官方", "https://api.anthropic.com", "Claude Opus"),
+                ("glm", "智谱 GLM", "https://open.bigmodel.cn/api/anthropic", "glm-5.3"),
+                ("kimi", "Kimi", "https://api.moonshot.cn/anthropic", "kimi-k2.7-code"),
+                ("minimax", "MiniMax", "https://api.minimax.cn/anthropic", "MiniMax-M3"),
+                ("custom", "Relay · 私有中转", "https://relay.example.org/v1", "custom-model"),
+            ].map(|(id, name, endpoint, model)| json!({
+                "id": id, "cli": "claude-code", "name": name, "endpoint": endpoint, "model": model,
+                "builtIn": id == "anthropic-official", "hasApiKey": id != "anthropic-official",
+            })).to_vec();
+            rows.splice(2..2, [("codex", "ChatGPT"), ("antigravity", "Antigravity")].map(|(kind, name)| json!({
+                "id": kind, "cli": "claude-code", "name": name, "kind": "subscription",
+                "subscription": {"provider": kind, "account": {"status": "ready"}},
+            })));
+            window.update(cx, |view, window, cx| {
+                view.provider_reply(result(read, snapshot(rows, "deepseek")), window, cx);
+                view.assignment_reply(ClaudeRoleAssignmentsReply {
+                    request_id: assignments,
+                    assignments: Some(Default::default()),
+                    web_search: None,
+                    error: None,
+                }, window, cx);
+            }).unwrap();
+            draw(window, cx);
+            match scene.as_str() {
+                "provider-picker" => {
+                    update_shell(window, cx, |shell, window, _| {
+                        shell.probe_provider_editor_focus("new", window);
+                    });
+                    press(window, "enter", cx);
+                }
+                "provider-edit" => {
+                    update_shell(window, cx, |shell, window, _| {
+                        shell.diagnostics_focus_provider_edit("deepseek", window);
+                    });
+                    press(window, "enter", cx);
+                }
+                "provider-login" => update_shell(window, cx, |shell, window, cx| {
+                    shell.probe_open_subscription_flow("codex", window, cx);
+                }),
+                "provider-list" => {}
+                _ => unreachable!(),
+            }
+            capture_visible_window(window.into(), &capture_name, cx).await;
+        }).detach();
     }
 
     pub(super) fn run() {
@@ -3403,16 +3530,30 @@ mod probe {
                             | "provider-editor-official-light"
                             | "claude-icon-preview"
                             | "subscription-browser-failure"
+                            | "provider-list-light"
+                            | "provider-list-dark"
+                            | "provider-picker-light"
+                            | "provider-picker-dark"
+                            | "provider-edit-light"
+                            | "provider-edit-dark"
+                            | "provider-login-light"
+                            | "provider-login-dark"
+                            | "provider-cards-light"
+                            | "provider-cards-dark"
                     ) =>
             {
                 Some(state.clone())
             }
             _ => panic!(
-                "usage: settings_shell_probe [--visible-state loading|empty|dispatch-light|dispatch-dark|dispatch-narrow|context-optimizer|ctx-opt-focused-light|ctx-opt-focused-dark|provider-editor-official-light|claude-icon-preview|subscription-browser-failure]"
+                "usage: settings_shell_probe [--visible-state loading|empty|dispatch-light|dispatch-dark|dispatch-narrow|context-optimizer|ctx-opt-focused-light|ctx-opt-focused-dark|provider-editor-official-light|claude-icon-preview|subscription-browser-failure|provider-{{list,picker,edit,login,cards}}-{{light,dark}}]"
             ),
         };
         Application::new().with_assets(NativeAssets).run(move |cx| {
-            if let Some(state @ ("context-optimizer" | "ctx-opt-focused-light" | "ctx-opt-focused-dark")) = state.as_deref() {
+            if let Some(state) = state.as_deref().filter(|state| {
+                state.starts_with("provider-") && *state != "provider-editor-official-light"
+            }) {
+                provider_logo_capture(state, cx);
+            } else if let Some(state @ ("context-optimizer" | "ctx-opt-focused-light" | "ctx-opt-focused-dark")) = state.as_deref() {
                 let focused = state != "context-optimizer";
                 let root = probe_root(state);
                 if focused {
