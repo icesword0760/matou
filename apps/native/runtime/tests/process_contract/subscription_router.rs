@@ -755,6 +755,110 @@ fn subscription_start_resume_and_handoff_reply_on_the_bound_account_after_switch
 }
 
 #[test]
+fn subscription_resume_keeps_exact_model_and_hud_through_allocation_refresh() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    let mut agy = antigravity();
+    for metadata in agy["subscription"]["modelMetadata"].as_array_mut().unwrap() {
+        if metadata["id"] == "agy-sonnet" {
+            metadata["displayName"] = json!("Antigravity Sonnet Slot Model");
+        }
+    }
+    let chatgpt = codex(false);
+    write_config(&host, ANTIGRAVITY_ID, &[agy.clone(), chatgpt.clone()])?;
+    credential(&host, &agy, &["agy-opus", "agy-sonnet", "agy-haiku"])?;
+    credential(
+        &host,
+        &chatgpt,
+        &["codex-opus", "codex-sonnet", "codex-haiku"],
+    )?;
+    let mut assignments = json!({
+        "opus": target(ANTIGRAVITY_ID, "agy-sonnet"),
+        "sonnet": target(CODEX_ID, "codex-sonnet"),
+        "haiku": target(ANTIGRAVITY_ID, "agy-haiku"),
+    });
+    preferences(&mut host, assignments.clone(), None, None)?;
+    host.input("claude")?;
+    let initial = fixture.launch(&mut host, "initial")?;
+    confirm(&mut host, &initial, PARENT, "default", "agy-sonnet")?;
+    let db = Connection::open(host.data.join("matou.sqlite"))?;
+    let binding = claude_binding(&db, &initial.session)?.context("assigned binding")?;
+    assert_eq!(binding.metadata["model"], "agy-sonnet");
+    assert_eq!(binding.metadata["assignedRole"], "opus");
+    stop(&mut host)?;
+
+    let mut host = fixture.spawn(None)?;
+    host.connect()?;
+    let resumed = fixture.launch(&mut host, "resume")?;
+    let exact = "matou-antigravity/agy-sonnet";
+    let alias = "matou-antigravity/matou-sonnet";
+    assert_eq!(resumed.session, initial.session);
+    assert_eq!(
+        resumed.args,
+        ["--model", exact, "--effort", "high", "--resume", PARENT]
+    );
+    confirm(&mut host, &resumed, PARENT, "default", exact)?;
+
+    for (request_id, refreshed) in [(31, false), (32, true)] {
+        if refreshed {
+            assignments["haiku"] = target(CODEX_ID, "codex-haiku");
+            preferences(&mut host, assignments.clone(), None, None)?;
+        }
+        let (status, body) = request(&resumed, exact, "restored-exact")?;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(exact), "{body}");
+        let (status, body) = request(&resumed, alias, "source-sonnet-alias")?;
+        assert_eq!(status, 200, "{body}");
+        let routed_alias = if refreshed {
+            "matou-chatgpt/codex-sonnet"
+        } else {
+            alias
+        };
+        assert!(body.contains(routed_alias), "{body}");
+
+        for (hud_request_id, model, label) in [
+            (request_id * 2, exact, "Antigravity Sonnet Slot Model"),
+            (
+                request_id * 2 + 1,
+                alias,
+                if refreshed {
+                    "Mt-Sonnet/codex-sonnet"
+                } else {
+                    "Antigravity Sonnet Slot Model"
+                },
+            ),
+        ] {
+            assert_eq!(
+                post_claude_hook(
+                    &resumed.settings,
+                    json!({
+                        "hook_event_name": "UserPromptSubmit", "session_id": PARENT,
+                        "model": {"id": model, "display_name": "Sonnet"},
+                    })
+                )?,
+                200
+            );
+            host.send(Command::GetAgentHud {
+                request_id: hud_request_id,
+                session_id: resumed.session.clone(),
+            })?;
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                if let Event::Graph(graph) = host.event(deadline, true)?
+                    && graph["type"] == "agentHudResult"
+                    && graph["requestId"] == hud_request_id
+                {
+                    assert_eq!(graph["result"]["hud"]["model"], label);
+                    break;
+                }
+            }
+        }
+    }
+    stop(&mut host)
+}
+
+#[test]
 fn codex_subscription_preflight_promotion_resume_permission_restart_and_fork() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut parent = fixture.spawn(None)?;

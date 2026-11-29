@@ -912,16 +912,7 @@ impl ClaudeGatewayProjection {
             return None;
         }
         let model = without_context_suffix(model);
-        if !self.tiers_refreshed
-            && let Some(source) = self
-                .source
-                .as_ref()
-                .and_then(|source| source.subscription.as_ref())
-            && source.model.is_none()
-            && model
-                .strip_prefix(source.prefix())
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
+        if self.is_preserved_source_subscription_model(model) {
             return None;
         }
         if let Some(alias) = startup_role_alias(model) {
@@ -932,6 +923,20 @@ impl ClaudeGatewayProjection {
                 .as_deref()
                 .is_some_and(|id| without_context_suffix(id) == model)
         })
+    }
+
+    fn is_preserved_source_subscription_model(&self, plain: &str) -> bool {
+        !self.tiers_refreshed
+            && self
+                .source
+                .as_ref()
+                .and_then(|source| source.subscription.as_ref())
+                .is_some_and(|source| {
+                    source.model.is_none()
+                        && plain
+                            .strip_prefix(source.prefix())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
     }
 
     pub fn role_target(&self, index: usize) -> Option<&ClaudeGatewayRole> {
@@ -1140,6 +1145,22 @@ impl ClaudeGatewayProjection {
     ) -> Option<String> {
         let id = model_id.map(str::trim).filter(|value| !value.is_empty());
         let label = model_label.map(str::trim).filter(|value| !value.is_empty());
+        if self.has_role_assignments
+            && let Some(plain) = id.map(without_context_suffix)
+        {
+            let alias = startup_role_alias(plain);
+            if self.is_preserved_source_subscription_model(plain) {
+                return alias
+                    .and_then(|role| ROLES.iter().position(|candidate| *candidate == role))
+                    .and_then(|index| self.source_models[index].as_deref())
+                    .and_then(|raw| self.source_hud_model_name(raw))
+                    .map(str::to_owned)
+                    .or_else(|| self.clean_internal_model(plain));
+            }
+            if alias.is_none() && strip_internal_model_prefix(plain).is_some() {
+                return self.clean_internal_model(plain);
+            }
+        }
         let role_index = id
             .and_then(|value| self.hud_role_index(value))
             .or_else(|| label.and_then(|value| self.hud_role_index(value)));
@@ -1197,9 +1218,12 @@ impl ClaudeGatewayProjection {
                     })
                     .flatten()
             })?;
+        self.source_hud_model_name(raw).map(str::to_owned)
+    }
+
+    fn source_hud_model_name<'a>(&'a self, raw: &'a str) -> Option<&'a str> {
         self.source_display_name(raw)
             .or_else(|| clean_hud_model_name(raw))
-            .map(str::to_owned)
     }
 
     fn source_display_name(&self, raw: &str) -> Option<&str> {
@@ -1757,7 +1781,10 @@ fn prepare_claude(
     };
     // Translate a model selected through the request gateway for direct launches.
     let selected_role = if provider.is_subscription() {
-        model_role(&provider, selected_model)
+        model_role(&provider, selected_model).filter(|role| {
+            bound_role.is_none_or(|bound| *role == bound)
+                || startup_role_alias(selected_model).is_some()
+        })
     } else {
         literal_role_index(selected_model).map(|index| ROLES[index])
     };
@@ -1806,10 +1833,13 @@ fn prepare_claude(
         "{}",
         service_unavailable()
     );
-    let subscription_role = if provider.is_subscription() {
-        selected_role.or_else(|| model_role(provider, model))
-    } else {
+    let subscription_role = if !provider.is_subscription() {
         None
+    } else if bound_role.is_some() {
+        // An assigned conversation with no matching slot resumes its exact model.
+        selected_role
+    } else {
+        selected_role.or_else(|| model_role(provider, model))
     };
     let clear_assignment_environment = gateway
         .as_ref()
@@ -3836,6 +3866,155 @@ mod tests {
             launch.launch.argv,
             ["--model", "matou-role/opus", "--effort", "xhigh"]
         );
+        Ok(())
+    }
+
+    fn subscription_allocation_config() -> Value {
+        json!({
+            "version": 1,
+            "activeProviderIds": {"claude-code": "antigravity"},
+            "providers": {"claude-code": [
+                {
+                    "id": "antigravity", "name": "Antigravity", "kind": "subscription",
+                    "endpoint": "", "model": "opus",
+                    "modelMapping": {
+                        "opus": "gemini-4-carbon-high",
+                        "sonnet": "gemini-4-neon-high"
+                    },
+                    "subscription": {
+                        "provider": "antigravity",
+                        "modelMetadata": [
+                            {"id": "gemini-4-carbon-high"},
+                            {"id": "gemini-4-neon-high", "displayName": "Gemini 4 Neon (High)"}
+                        ]
+                    }
+                },
+                {
+                    "id": "chatgpt", "name": "ChatGPT", "kind": "subscription",
+                    "endpoint": "", "model": "opus",
+                    "subscription": {
+                        "provider": "codex",
+                        "modelMetadata": [{"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol"}]
+                    }
+                }
+            ]}
+        })
+    }
+
+    #[test]
+    fn restored_subscription_preserves_the_exact_model_bound_to_another_role() -> Result<()> {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        fs::write(
+            root.path().join("provider-config.json"),
+            subscription_allocation_config().to_string(),
+        )?;
+        let environment = BTreeMap::from([(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        )]);
+        for (stored_model, bound_role, expected_subscription_role) in [
+            ("gemini-4-neon-high", Some("opus"), None),
+            ("gemini-4-neon-high", Some("sonnet"), Some("sonnet")),
+            ("gemini-4-neon-high", None, Some("sonnet")),
+            (
+                "matou-antigravity/matou-sonnet",
+                Some("opus"),
+                Some("sonnet"),
+            ),
+        ] {
+            let binding = json!({
+                "providerConfigId": "antigravity",
+                "model": stored_model,
+                "assignedRole": bound_role,
+            });
+            let launch = prepare_managed_claude_launch(
+                root.path(),
+                root.path(),
+                &binding,
+                Some(ClaudeTarget::Resume("original")),
+                environment.clone(),
+                80,
+                24,
+            )?;
+            assert_eq!(launch.provider_config_id, "antigravity");
+            assert_eq!(launch.model, "gemini-4-neon-high");
+            assert_eq!(launch.assigned_role, bound_role);
+            assert_eq!(
+                launch.subscription_role, expected_subscription_role,
+                "{binding}"
+            );
+            assert_eq!(
+                launch.launch.argv,
+                ["--model", "gemini-4-neon-high", "--resume", "original"]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_hud_model_follows_subscription_routing_before_and_after_allocation_refresh()
+    -> Result<()> {
+        let config = subscription_allocation_config();
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        fs::write(root.path().join("provider-config.json"), config.to_string())?;
+        let source = read_provider(root.path(), &config, &Value::Null)?;
+        let mut preferences = ClaudeRoleLaunchPreferences {
+            assignments: serde_json::from_value(json!({
+                "opus": {"providerId": "antigravity", "model": "gemini-4-neon-high"},
+                "sonnet": {"providerId": "chatgpt", "model": "gpt-6.2-sol"}
+            }))?,
+            ..Default::default()
+        };
+        let projection = gateway_projection(&config, &source, Some(&preferences.assignments), None)
+            .context("missing subscription gateway")?;
+        let refresh = ClaudeGatewayRefresh {
+            config,
+            source,
+            startup_role: None,
+            exact_roles: false,
+            official_environment: OfficialClaudeEnvironment::new(&BTreeMap::new()),
+        };
+        // Change a different role to exercise the save path while keeping the Sonnet target.
+        let haiku = preferences.assignments["sonnet"].clone();
+        preferences.assignments.insert("haiku".into(), haiku);
+        let refreshed = refresh
+            .refresh_allocation(root.path(), &projection, &preferences, &Vec::new)?
+            .context("missing refreshed subscription gateway")?;
+
+        for (gateway, alias_role, alias_label) in [
+            (&projection, None, "Gemini 4 Neon (High)"),
+            (&refreshed, Some("sonnet"), "Mt-Sonnet/GPT-6.2-Sol"),
+        ] {
+            for suffix in ["", "[1m]", "[1M]"] {
+                let alias = format!("matou-antigravity/matou-sonnet{suffix}");
+                assert_eq!(
+                    gateway.request_role(&alias).map(|index| ROLES[index]),
+                    alias_role
+                );
+                assert_eq!(
+                    gateway
+                        .resolve_hud_model(Some(&alias), Some("Sonnet"))
+                        .as_deref(),
+                    Some(alias_label)
+                );
+                let exact = format!("matou-antigravity/gemini-4-neon-high{suffix}");
+                assert_eq!(gateway.request_role(&exact), None);
+                assert_eq!(
+                    gateway
+                        .resolve_hud_model(Some(&exact), Some("Sonnet"))
+                        .as_deref(),
+                    Some("Gemini 4 Neon (High)")
+                );
+            }
+            assert_eq!(
+                gateway.resolve_hud_model(Some("matou-chatgpt/gpt-6.2-sol"), Some("Sonnet")),
+                Some("gpt-6.2-sol".into())
+            );
+            assert_eq!(
+                gateway.resolve_hud_model(Some("matou-role/opus"), Some("Opus")),
+                Some("Mt-Opus/Gemini 4 Neon (High)".into())
+            );
+        }
         Ok(())
     }
 
