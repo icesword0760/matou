@@ -82,6 +82,12 @@ fn parse_json_columns(rows: &mut [Value]) -> Result<()> {
 fn matching_rows(db: &Connection, sql: &str, expected: &[Value], step: &str) -> Result<()> {
     let mut actual = read_rows(db, sql)?;
     let mut expected = expected.to_vec();
+    if sql == "SELECT * FROM session_canvas_memberships ORDER BY rowid" {
+        for membership in &mut expected {
+            membership["fixed_order_seq"] = Value::Null;
+            membership["custom_width"] = Value::Null;
+        }
+    }
     parse_json_columns(&mut actual)?;
     parse_json_columns(&mut expected)?;
     assert_eq!(actual, expected, "{step}: {sql}");

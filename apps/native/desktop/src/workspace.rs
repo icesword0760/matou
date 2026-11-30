@@ -360,6 +360,75 @@ impl Render for WorkspaceDrag {
     }
 }
 
+struct CardResizeDrag {
+    session_id: String,
+    start_x: f64,
+    start_width: f64,
+    current_width: f64,
+    moved: bool,
+}
+
+impl CardResizeDrag {
+    fn new(session_id: String, start_x: f64, rendered_width: f64, min_width: f64) -> Self {
+        let start_width = rendered_width.max(min_width);
+        Self {
+            session_id,
+            start_x,
+            start_width,
+            current_width: start_width,
+            moved: false,
+        }
+    }
+
+    fn update(&mut self, x: f64, (min, max): (f64, f64)) {
+        let delta = x - self.start_x;
+        self.moved |= delta.abs() >= 2.;
+        self.current_width = (self.start_width + delta).clamp(min, max);
+    }
+}
+
+enum CardReorderDrag {
+    Pending {
+        session_id: String,
+        start_position: Point<Pixels>,
+        focus_on_click: bool,
+    },
+    Active {
+        session_id: String,
+        pointer: Point<Pixels>,
+        target_index: usize,
+    },
+}
+
+impl CardReorderDrag {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Pending { session_id, .. } | Self::Active { session_id, .. } => session_id,
+        }
+    }
+}
+
+fn card_reorder_target(geometry: &[(String, f64, f64)], card_count: usize, x: f64) -> usize {
+    geometry
+        .iter()
+        .take(card_count)
+        .take_while(|(_, left, width)| x > left + width / 2.)
+        .count()
+}
+
+fn reordered_cards(order: &[String], source: &str, target: usize) -> Option<Vec<String>> {
+    let source = order.iter().position(|id| id == source)?;
+    let target = target.min(order.len());
+    let destination = target - usize::from(target > source);
+    if destination == source {
+        return None;
+    }
+    let mut order = order.to_vec();
+    let card = order.remove(source);
+    order.insert(destination, card);
+    Some(order)
+}
+
 struct CardMotion {
     width: Option<CardWidth>,
     lift: Transition,
@@ -2995,6 +3064,17 @@ pub struct Workspace {
     pending_close: Option<String>,
     carousel_scroll: ScrollHandle,
     carousel_drag: Option<(Point<Pixels>, Pixels)>,
+    dynamic_card_sort: bool,
+    card_sort_request_id: u64,
+    pending_card_sort: Option<(u64, bool)>,
+    // Keep the optimistic order through focus-only refreshes until Runtime publishes a graph.
+    pending_card_order: bool,
+    custom_card_widths: HashMap<String, f64>,
+    card_resize_drag: Option<CardResizeDrag>,
+    card_reorder_drag: Option<CardReorderDrag>,
+    card_drag_started_at: f64,
+    card_drag_cancelled: bool,
+    hovered_resize_card: Option<String>,
     pointer_card: Option<String>,
     pointer_in_carousel: bool,
     motion_clock: Instant,
@@ -3989,6 +4069,12 @@ impl Workspace {
                 let _ = view.update(cx, |this, cx| this.tab_key(&event.keystroke, window, cx));
             }
         });
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_card_drag(cx);
+            }
+        })
+        .detach();
         let data_root = launch_options
             .as_ref()
             .map(|options| options.data_root.clone());
@@ -4188,6 +4274,16 @@ impl Workspace {
             pending_close: None,
             carousel_scroll: ScrollHandle::new(),
             carousel_drag: None,
+            dynamic_card_sort: true,
+            card_sort_request_id: 0,
+            pending_card_sort: None,
+            pending_card_order: false,
+            custom_card_widths: HashMap::new(),
+            card_resize_drag: None,
+            card_reorder_drag: None,
+            card_drag_started_at: 0.,
+            card_drag_cancelled: false,
+            hovered_resize_card: None,
             pointer_card: None,
             pointer_in_carousel: false,
             motion_clock: Instant::now(),
@@ -4341,6 +4437,7 @@ impl Workspace {
             );
             settings.configure_theme(self.theme, cx);
             settings.configure_system_notifications(self.notifications.system_enabled);
+            settings.configure_card_dynamic_sort(self.dynamic_card_sort);
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
@@ -4368,6 +4465,9 @@ impl Workspace {
                             });
                             cx.notify();
                         }
+                    }
+                    SettingsShellEvent::SetCardDynamicSort(enabled) => {
+                        this.set_card_dynamic_sort(*enabled, cx);
                     }
                     SettingsShellEvent::OpenProviderKeyPage(url) => {
                         this.open_external_link(
@@ -5321,6 +5421,11 @@ impl Workspace {
         self.permission_identities.clear();
         self.runtime_generation = generation;
         self.retire_wiring_commands(cx);
+        self.cancel_card_drag(cx);
+        self.pending_card_order = false;
+        if let Some((_, previous)) = self.pending_card_sort.take() {
+            self.configure_card_dynamic_sort(previous, cx);
+        }
         self.environment_actions.clear();
         self.transport_connected = false;
         self.domain_ready = false;
@@ -5857,6 +5962,25 @@ impl Workspace {
             Event::TimeZoneSettings(reply) => {
                 if let Some((settings, _)) = &self.settings {
                     settings.update(cx, |settings, cx| settings.receive_time_zone(reply, cx));
+                }
+                return;
+            }
+            Event::CardDynamicSortResult {
+                request_id,
+                enabled,
+                error,
+            } => {
+                if let Some((pending, previous)) = self.pending_card_sort
+                    && request_id == pending
+                {
+                    self.pending_card_sort = None;
+                    if let Some(error) = error {
+                        eprintln!("Save session card sorting: {error}");
+                        self.configure_card_dynamic_sort(previous, cx);
+                        self.show_card_sort_save_error(cx);
+                    } else {
+                        self.configure_card_dynamic_sort(enabled, cx);
+                    }
                 }
                 return;
             }
@@ -6871,6 +6995,9 @@ impl Workspace {
                 }
             }
             Event::Diagnostic(message) => {
+                if std::mem::take(&mut self.pending_card_order) {
+                    self.refresh_level(cx);
+                }
                 self.clear_pending_split();
                 self.clear_pending_shell_focus();
                 if !self.domain_ready && message == INVALID_RECOVERY_MARKER_DIAGNOSTIC {
@@ -7451,6 +7578,473 @@ impl Workspace {
         // Use the current window width even when the scroll handle has stale bounds.
         let width = window.viewport_size().width - px(NOTIFICATION_UI_SIDEBAR_WIDTH);
         f64::from(f32::from(width.max(px(0.))))
+    }
+
+    fn configure_card_dynamic_sort(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.dynamic_card_sort == enabled {
+            return;
+        }
+        self.dynamic_card_sort = enabled;
+        if enabled && self.card_reorder_drag.is_some() {
+            self.cancel_card_drag(cx);
+        }
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                settings.configure_card_dynamic_sort(enabled);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn set_card_dynamic_sort(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.read_only.is_some()
+            || self.pending_card_sort.is_some()
+            || self.dynamic_card_sort == enabled
+        {
+            return;
+        }
+        self.card_sort_request_id += 1;
+        let request_id = self.card_sort_request_id;
+        let command = Command::SetCardDynamicSort {
+            request_id,
+            enabled,
+        };
+        if self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_ok()
+        {
+            self.pending_card_sort = Some((request_id, self.dynamic_card_sort));
+            self.configure_card_dynamic_sort(enabled, cx);
+        } else {
+            self.show_card_sort_save_error(cx);
+        }
+    }
+
+    fn show_card_sort_save_error(&mut self, cx: &mut Context<Self>) {
+        self.show_error_toast(
+            self.locale.text(
+                "无法保存会话卡片排序设置，请重试。",
+                "Could not save session card sorting. Try again.",
+            ),
+            cx,
+        );
+    }
+
+    fn set_session_card_width(
+        &mut self,
+        id: &str,
+        custom_width: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only.is_some()
+            || self.active_split_tree().is_some()
+            || !self.order.iter().any(|card| card == id)
+        {
+            return;
+        }
+        let Some(scene_id) = self.active_scene_id() else {
+            return;
+        };
+        let command = Command::SetSessionCardWidth {
+            scene_id: scene_id.to_owned(),
+            session_id: id.to_owned(),
+            custom_width,
+        };
+        if self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_err()
+        {
+            self.show_error_toast(
+                self.locale.text(
+                    "无法保存卡片宽度，请重试。",
+                    "Could not save card width. Try again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if let Some(width) = custom_width {
+            self.custom_card_widths.insert(id.to_owned(), width);
+        } else {
+            self.custom_card_widths.remove(id);
+        }
+        cx.notify();
+    }
+
+    fn has_card_drag(&self) -> bool {
+        self.card_resize_drag.is_some() || self.card_reorder_drag.is_some()
+    }
+
+    fn cancel_card_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let dragging = self.has_card_drag();
+        self.card_resize_drag = None;
+        self.card_reorder_drag = None;
+        let highlighted = self.hovered_resize_card.take().is_some();
+        self.card_drag_cancelled |= dragging;
+        if dragging || highlighted {
+            cx.notify();
+        }
+        dragging
+    }
+
+    fn begin_card_drag(&mut self) {
+        // Keep the other cards' automatic widths steady while the pointer owns the canvas.
+        self.card_drag_started_at = self.motion_clock.elapsed().as_secs_f64() * 1000.;
+        self.card_drag_cancelled = false;
+        self.carousel_drag = None;
+        self.hover_follow_until = None;
+        self.hover_restore_at = None;
+        self.hover_baseline = None;
+        self.focus_follow_until = None;
+        self.restore_geometry = false;
+        self.stop_edge_browse(true);
+    }
+
+    fn can_drag_card_layout(&self, id: &str, window: &Window) -> bool {
+        !self.carousel_has_overlay(window)
+            && self.read_only.is_none()
+            && self.active_split_tree().is_none()
+            && self.order.iter().any(|card| card == id)
+            && (self.carousel_viewport_width(window) >= 720. || self.level_focus() == Some(id))
+    }
+
+    fn begin_card_resize(
+        &mut self,
+        id: &str,
+        rendered_width: f64,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left || !self.can_drag_card_layout(id, window) {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        self.begin_card_drag();
+        if event.click_count >= 2 && self.custom_card_widths.contains_key(id) {
+            self.set_session_card_width(id, None, cx);
+            return;
+        }
+        let viewport = self.carousel_viewport_width(window);
+        self.card_resize_drag = Some(CardResizeDrag::new(
+            id.to_owned(),
+            f64::from(f32::from(event.position.x)),
+            rendered_width,
+            CarouselLayout::for_viewport(viewport).expanded_width(viewport),
+        ));
+        cx.notify();
+    }
+
+    fn begin_card_reorder(
+        &mut self,
+        id: &str,
+        event: &MouseDownEvent,
+        focus_on_click: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.dynamic_card_sort || self.has_card_drag() || !self.can_drag_card_layout(id, window)
+        {
+            return false;
+        }
+        if event.click_count >= 2 && focus_on_click && self.renameable_card(id).is_some() {
+            self.open_session_rename(id.to_owned(), window, cx);
+            return true;
+        }
+        if self.order.len() <= 1 {
+            return false;
+        }
+        self.begin_card_drag();
+        self.card_reorder_drag = Some(CardReorderDrag::Pending {
+            session_id: id.to_owned(),
+            start_position: event.position,
+            focus_on_click,
+        });
+        cx.notify();
+        true
+    }
+
+    fn card_reorder_index(&self, pointer: Point<Pixels>) -> usize {
+        let x = pointer.x - self.carousel_scroll.bounds().left() - self.carousel_scroll.offset().x;
+        card_reorder_target(
+            &self.card_geometry,
+            self.order.len(),
+            f64::from(f32::from(x)),
+        )
+    }
+
+    fn move_card_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.has_card_drag() {
+            return false;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.cancel_card_drag(cx);
+            return false;
+        }
+        let viewport = self.carousel_viewport_width(window);
+        if let Some(drag) = &mut self.card_resize_drag {
+            drag.update(
+                f64::from(f32::from(event.position.x)),
+                CarouselLayout::for_viewport(viewport).manual_width_bounds(viewport),
+            );
+            cx.notify();
+        } else if let Some(drag) = self.card_reorder_drag.as_ref() {
+            let crossed_threshold = match drag {
+                CardReorderDrag::Pending { start_position, .. } => {
+                    (event.position - *start_position).magnitude() >= 6.
+                }
+                CardReorderDrag::Active { .. } => true,
+            };
+            if crossed_threshold {
+                self.card_reorder_drag = Some(CardReorderDrag::Active {
+                    session_id: drag.session_id().to_owned(),
+                    pointer: event.position,
+                    target_index: self.card_reorder_index(event.position),
+                });
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    fn finish_card_drag(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if std::mem::take(&mut self.card_drag_cancelled) {
+            return true;
+        }
+        if let Some(mut drag) = self.card_resize_drag.take() {
+            let viewport = self.carousel_viewport_width(window);
+            drag.update(
+                f64::from(f32::from(event.position.x)),
+                CarouselLayout::for_viewport(viewport).manual_width_bounds(viewport),
+            );
+            if drag.moved && self.can_drag_card_layout(&drag.session_id, window) {
+                self.set_session_card_width(&drag.session_id, Some(drag.current_width), cx);
+            }
+            cx.notify();
+            return true;
+        }
+        match self.card_reorder_drag.take() {
+            Some(CardReorderDrag::Pending {
+                session_id,
+                focus_on_click: true,
+                ..
+            }) => {
+                if !self.can_drag_card_layout(&session_id, window) {
+                    cx.notify();
+                    return true;
+                }
+                self.activate_session_card(&session_id, window, cx);
+                if self.active_path_valid()
+                    && !self.recovery_blocked(&session_id)
+                    && !self.provider_restore_hides_terminal(&session_id)
+                    && let Some(terminal) = self.terminals.get(&session_id)
+                    && self.carousel_mounted_terminals.contains(&session_id)
+                {
+                    window.focus(&terminal.read(cx).focus);
+                }
+                cx.notify();
+                true
+            }
+            Some(CardReorderDrag::Active { session_id, .. }) => {
+                let target = self.card_reorder_index(event.position);
+                if !self.dynamic_card_sort
+                    && self.can_drag_card_layout(&session_id, window)
+                    && let Some(order) = reordered_cards(&self.order, &session_id, target)
+                    && let Some(scene_id) = self.active_scene_id()
+                {
+                    let command = Command::ReorderSessionCards {
+                        scene_id: scene_id.to_owned(),
+                        parent_session_id: self.level_parent().map(str::to_owned),
+                        ordered_session_ids: order.clone(),
+                    };
+                    if self
+                        .commands
+                        .send_at(self.runtime_generation, command)
+                        .is_ok()
+                    {
+                        self.order = order;
+                        self.pending_card_order = true;
+                    } else {
+                        self.show_error_toast(
+                            self.locale.text(
+                                "无法保存卡片顺序，请重试。",
+                                "Could not save card order. Try again.",
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+                true
+            }
+            Some(CardReorderDrag::Pending { .. }) => {
+                // The detached placeholder still owns its ordinary click.
+                cx.notify();
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn resize_card_at(&self, position: Point<Pixels>, window: &Window) -> Option<String> {
+        self.order.iter().enumerate().find_map(|(index, id)| {
+            let card = self.carousel_slot_bounds(index, id)?;
+            let edge = Bounds::new(
+                point(card.right() - px(4.), card.top()),
+                size(px(8.), card.size.height),
+            );
+            (edge.contains(&position) && self.can_drag_card_layout(id, window)).then(|| id.clone())
+        })
+    }
+
+    fn advance_card_reorder(&mut self, max_scroll: f64, window: &mut Window) {
+        let Some(CardReorderDrag::Active { pointer, .. }) = self.card_reorder_drag else {
+            return;
+        };
+        let bounds = self.carousel_scroll.bounds();
+        let left = (bounds.left() + px(56.) - pointer.x).max(px(0.));
+        let right = (pointer.x - (bounds.right() - px(56.))).max(px(0.));
+        let pressure = f64::from(f32::from(right - left));
+        if pressure != 0. {
+            let step = pressure.signum() * (2. + pressure.abs() / 56. * 12.).min(14.);
+            let current = f64::from(-f32::from(self.carousel_scroll.offset().x));
+            let next = (current + step).clamp(0., max_scroll);
+            if current != next {
+                self.carousel_scroll
+                    .set_offset(point(px(-next as f32), px(0.)));
+                window.request_animation_frame();
+            }
+        }
+        let index = self.card_reorder_index(pointer);
+        if let Some(CardReorderDrag::Active { target_index, .. }) = &mut self.card_reorder_drag {
+            *target_index = index;
+        }
+    }
+
+    fn card_drag_feedback(&self, viewport: f64, palette: &ThemePalette) -> Option<Div> {
+        let bounds = self.carousel_scroll.bounds();
+        let offset = self.carousel_scroll.offset().x;
+        let accent = rgba(palette.workspace.accent);
+        let width = px(220.).min((px(viewport as f32) - px(16.)).max(px(0.)));
+        let pill = || {
+            div()
+                .absolute()
+                .max_w(width)
+                .px(px(10.))
+                .py(px(5.))
+                .flex()
+                .items_center()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(rgba(palette.workspace.line))
+                .bg(rgba(palette.cards.header))
+                .text_color(rgba(palette.cards.title))
+                .text_size(px(12.))
+                .font_weight(FontWeight(650.))
+                .shadow(vec![shadow(0x000000, 0.18, 4., 12.)])
+        };
+        let clamp_pill_x =
+            |x: Pixels| x.clamp(px(8.), (px(viewport as f32) - width - px(8.)).max(px(8.)));
+        let overlay = div().absolute().inset_0();
+        if let Some(drag) = self.card_resize_drag.as_ref().filter(|drag| drag.moved) {
+            let (_, left, current) = self
+                .card_geometry
+                .iter()
+                .find(|(id, _, _)| id == &drag.session_id)?;
+            let minimum = CarouselLayout::for_viewport(viewport).expanded_width(viewport);
+            let label = if *current <= minimum + 0.01 {
+                format!(
+                    "{}{current:.0} px",
+                    self.locale.text("最小（展开宽度）", "Minimum (expanded) ")
+                )
+            } else {
+                format!("{current:.0} px")
+            };
+            return Some(
+                overlay.child(
+                    pill()
+                        .right((px((viewport - left - current) as f32) - offset + px(8.))
+                            .clamp(px(8.), (px(viewport as f32) - width - px(8.)).max(px(8.))))
+                        .top(px(58.))
+                        .child(ui_text(label)),
+                ),
+            );
+        }
+        let CardReorderDrag::Active {
+            session_id,
+            pointer,
+            target_index,
+        } = self.card_reorder_drag.as_ref()?
+        else {
+            return None;
+        };
+        let slot = self
+            .card_geometry
+            .iter()
+            .take(self.order.len())
+            .nth(*target_index);
+        let line_x = if let Some((_, left, _)) = slot {
+            left - 6.
+        } else {
+            let (_, left, width) = self.card_geometry.get(self.order.len().checked_sub(1)?)?;
+            left + width + 6.
+        };
+        let line_x =
+            (px(line_x as f32) + offset).clamp(px(6.), px(viewport as f32 - 6.).max(px(6.)));
+        let dot = || div().size(px(6.)).rounded_full().bg(accent);
+        let node = self.graph_node(session_id)?;
+        Some(
+            overlay
+                .child(
+                    div()
+                        .absolute()
+                        .left(line_x - px(1.))
+                        .top(px(10.))
+                        .bottom(px(10.))
+                        .w(px(2.))
+                        .bg(accent)
+                        .child(dot().absolute().top_0().left(px(-2.)))
+                        .child(dot().absolute().bottom_0().left(px(-2.))),
+                )
+                .child(
+                    pill()
+                        .left(clamp_pill_x(pointer.x - bounds.left() + px(16.)))
+                        .top(
+                            (pointer.y - bounds.top() + px(18.))
+                                .clamp(px(8.), (bounds.size.height - px(36.)).max(px(8.))),
+                        )
+                        .children(Self::session_provider_mark(
+                            session_id,
+                            node["currentMode"].as_str(),
+                            self.locale,
+                            self.wiring_dark(),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .overflow_hidden()
+                                .child(ui_text(
+                                    node["title"].as_str().unwrap_or("Shell").to_owned(),
+                                )),
+                        ),
+                ),
+        )
     }
 
     fn carousel_has_overlay(&self, window: &Window) -> bool {
@@ -11142,6 +11736,21 @@ impl Workspace {
             &self.graph,
             &graph,
         );
+        if self.pending_card_sort.is_none()
+            && let Some(enabled) = graph["dynamicCardSort"].as_bool()
+        {
+            self.configure_card_dynamic_sort(enabled, cx);
+        }
+        self.custom_card_widths = session_levels::nodes(&graph)
+            .iter()
+            .filter_map(|node| {
+                Some((
+                    node["sessionId"].as_str()?.to_owned(),
+                    node["customWidth"].as_f64()?,
+                ))
+            })
+            .collect();
+        self.pending_card_order = false;
         self.graph = graph;
         if let Some(child) = self.dag_window
             && child
@@ -13137,11 +13746,13 @@ impl Workspace {
         let owner = self
             .active_scene_id()
             .map(|scene| session_levels::owner_key(scene, parent));
-        self.order = session_levels::children_of(session_levels::nodes(&self.graph), parent)
-            .filter_map(|node| node["sessionId"].as_str().map(str::to_owned))
-            .collect();
         let now = self.motion_clock.elapsed().as_secs_f64() * 1000.;
         let owner_changed = self.carousel_owner != owner;
+        if owner_changed || !self.pending_card_order {
+            self.order = session_levels::children_of(session_levels::nodes(&self.graph), parent)
+                .filter_map(|node| node["sessionId"].as_str().map(str::to_owned))
+                .collect();
+        }
         if owner_changed {
             self.flush_geometry(cx);
             self.carousel_owner = owner;
@@ -13150,6 +13761,8 @@ impl Workspace {
             self.stop_edge_browse(false);
             self.pointer_position = None;
             self.carousel_drag = None;
+            self.cancel_card_drag(cx);
+            self.pending_card_order = false;
             self.card_motion.clear();
             self.card_geometry.clear();
             self.hovered = None;
@@ -13158,6 +13771,16 @@ impl Workspace {
             self.hover_baseline = None;
             self.hover_restore_at = None;
             self.carousel_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        let resize_source_left = self
+            .card_resize_drag
+            .as_ref()
+            .is_some_and(|drag| !self.order.contains(&drag.session_id));
+        let reorder_source_left = self.card_reorder_drag.as_ref().is_some_and(|drag| {
+            self.order.len() <= 1 || !self.order.iter().any(|id| id == drag.session_id())
+        });
+        if resize_source_left || reorder_source_left {
+            self.cancel_card_drag(cx);
         }
         if self.sync_split_layout() && !owner_changed && self.pending_focus.is_none() {
             self.restore_split_focus(cx);
@@ -13436,6 +14059,10 @@ impl Workspace {
         } else {
             stroke
         };
+        if stroke.key == "escape" && self.cancel_card_drag(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.shortcut_alt_down {
             self.last_shortcut_alt = None;
         }
@@ -14867,6 +15494,7 @@ impl Workspace {
         &self,
         id: &str,
         node: &Value,
+        allow_reorder: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme_palette();
@@ -14949,6 +15577,15 @@ impl Workspace {
                     .justify_between()
                     .px(px(14.))
                     .bg(rgba(palette.stopped_header))
+                    .when(allow_reorder, |header| {
+                        let id = id.to_owned();
+                        header.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event, window, cx| {
+                                this.begin_card_reorder(&id, event, false, window, cx);
+                            }),
+                        )
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -18824,6 +19461,7 @@ impl Render for Workspace {
         self.finish_terminal_return(window, cx);
         if self.carousel_has_overlay(window) {
             self.carousel_drag = None;
+            self.cancel_card_drag(cx);
             self.leave_carousel(cx);
         }
         self.carousel_mounted_terminals.clear();
@@ -18847,8 +19485,20 @@ impl Render for Workspace {
         let narrow = layout.narrow;
         let in_split = split_tree.is_some();
         if in_split {
+            self.cancel_card_drag(cx);
             self.pointer_card = None;
             self.pointer_in_carousel = false;
+        }
+        if self
+            .card_resize_drag
+            .as_ref()
+            .is_some_and(|drag| !self.can_drag_card_layout(&drag.session_id, window))
+            || self
+                .card_reorder_drag
+                .as_ref()
+                .is_some_and(|drag| !self.can_drag_card_layout(drag.session_id(), window))
+        {
+            self.cancel_card_drag(cx);
         }
         if narrow || in_split {
             self.hovered = None;
@@ -18938,10 +19588,24 @@ impl Render for Workspace {
         let mut preview_geometry = None;
         let mut moving = false;
         let width_duration = if reduced_motion() { 1. } else { 380. };
-        for id in &display_order {
+        let card_dragging = self.has_card_drag();
+        let width_time = if card_dragging {
+            self.card_drag_started_at
+        } else {
+            now
+        };
+        for (index, id) in display_order.iter().enumerate() {
             let selected = level_focus.as_ref() == Some(id);
             let hovered = self.hovered.as_ref() == Some(id);
             let rule = layout.width_rule(selected, hovered);
+            let custom_width = (!in_split && (!narrow || selected) && index < self.order.len())
+                .then(|| self.custom_card_widths.get(id).copied())
+                .flatten();
+            let dragging_width = self
+                .card_resize_drag
+                .as_ref()
+                .filter(|drag| drag.moved && &drag.session_id == id)
+                .map(|drag| layout.resolved_custom_width(drag.current_width, viewport_width));
             let motion = self
                 .card_motion
                 .entry(id.clone())
@@ -18949,8 +19613,18 @@ impl Render for Workspace {
             motion.drawn_lift = motion.lift_for_frame(now, in_split);
             motion.retarget_elevation(CardElevation::for_card(selected, hovered), now);
             let motion_width = motion.width.get_or_insert_with(|| CardWidth::new(rule));
-            motion_width.retarget(rule, now, width_duration);
-            let width = motion_width.value(viewport_width, now);
+            let width = if let Some(width) = dragging_width {
+                width
+            } else if let Some(saved) = custom_width {
+                let width = layout.resolved_custom_width(saved, viewport_width);
+                motion_width.snap_width(width);
+                width
+            } else {
+                if !card_dragging {
+                    motion_width.retarget(rule, now, width_duration);
+                }
+                motion_width.value(viewport_width, width_time)
+            };
             widths.insert(id.clone(), width);
             positions.insert(id.clone(), left);
             self.card_geometry.push((id.clone(), left, width));
@@ -18961,7 +19635,7 @@ impl Render for Workspace {
                 preview_geometry = Some((left, width));
             }
             left += width + 12.;
-            moving |= motion_width.is_running(now)
+            moving |= !card_dragging && motion_width.is_running(now)
                 || motion.lift.is_running(now)
                 || motion.hover_elevation.is_running(now);
         }
@@ -18970,6 +19644,20 @@ impl Render for Workspace {
             .last()
             .map_or(20., |(_, left, width)| left + width + 10.);
         let max_scroll = (total - viewport_width).max(0.);
+        let resize_trailing_space = self
+            .card_resize_drag
+            .as_ref()
+            .filter(|drag| drag.moved)
+            .map_or(0., |_| {
+                let scroll = f64::from(-f32::from(self.carousel_scroll.offset().x));
+                if scroll > max_scroll {
+                    // Preserve the card's left edge if shrinking reduces the scroll limit.
+                    viewport_width + scroll - total
+                } else {
+                    0.
+                }
+            });
+        self.advance_card_reorder(max_scroll, window);
         if was_cruising {
             // The next cruise target depends on this frame's hidden cards.
             self.advance_edge_browse(now, viewport_width, cx);
@@ -19051,6 +19739,7 @@ impl Render for Workspace {
             && self.hover_follow_until.is_none()
             && self.focus_follow_until.is_none()
             && !self.restore_geometry
+            && !card_dragging
             && self.pending_focus.is_none()
             && active_level_focus.is_some()
         {
@@ -19081,6 +19770,7 @@ impl Render for Workspace {
             .flex()
             .gap(px(12.))
             .p(px(10.))
+            .pr(px(10. + resize_trailing_space as f32))
             .overflow_x_scroll()
             .track_scroll(&self.carousel_scroll)
             .bg(rgba(palette.cards.canvas))
@@ -19146,6 +19836,22 @@ impl Render for Workspace {
             let unread = self.notifications.session_has_unread(id);
             let notification_badge =
                 || unread.then(|| notification_card_badge(self.locale, animate_notifications));
+            let allow_resize = !in_split
+                && self.read_only.is_none()
+                && (!narrow || selected)
+                && index < self.order.len();
+            let fixed_order_header = allow_resize && !self.dynamic_card_sort;
+            let allow_reorder = fixed_order_header && self.order.len() > 1;
+            let reorder_source = matches!(
+                &self.card_reorder_drag,
+                Some(CardReorderDrag::Active { session_id, .. }) if session_id == id
+            );
+            let highlighted = self.hovered_resize_card.as_ref() == Some(id)
+                || self
+                    .card_resize_drag
+                    .as_ref()
+                    .is_some_and(|drag| &drag.session_id == id);
+            let resize_owner = cx.weak_entity();
             let place_card = |card: Stateful<Div>| {
                 let glass = dark && selected;
                 let card = card.children(
@@ -19169,8 +19875,43 @@ impl Render for Workspace {
                         .top(lift)
                         .w(px(width))
                         .h_full()
+                        .when(reorder_source, |card| card.opacity(0.55))
                         .child(carousel_card_shadow(shadows))
                         .child(card)
+                        .children(allow_resize.then(|| {
+                            let target = id.clone();
+                            let owner = resize_owner.clone();
+                            div()
+                                .id(SharedString::from(format!("card-resize-handle-{id}")))
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(-4.))
+                                .w(px(8.))
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .occlude()
+                                .capture_any_mouse_down(move |event, window, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.begin_card_resize(
+                                            &target,
+                                            f64::from(width),
+                                            event,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .children(highlighted.then(|| {
+                                    div()
+                                        .absolute()
+                                        .left(px(3.))
+                                        .top(px(6.))
+                                        .bottom(px(6.))
+                                        .w(px(2.))
+                                        .rounded_full()
+                                        .bg(Hsla::from(rgba(palette.workspace.accent)).alpha(0.55))
+                                }))
+                        }))
                         .into_any_element()
                 }
             };
@@ -19206,7 +19947,7 @@ impl Render for Workspace {
             if self.wiring.is_detached(id) {
                 let card =
                     place_card(
-                        card.child(self.render_detached_placeholder(id, title, cx))
+                        card.child(self.render_detached_placeholder(id, title, allow_reorder, cx))
                             .children(notification_badge().map(|badge| {
                                 div().absolute().top(px(10.)).left(px(12.)).child(badge)
                             })),
@@ -19229,7 +19970,7 @@ impl Render for Workspace {
                         None,
                     ))
                 } else {
-                    card.child(self.stopped_session_card(id, node, cx))
+                    card.child(self.stopped_session_card(id, node, allow_reorder, cx))
                 };
                 stacked_cards.push((elevation, place_card(card)));
                 continue;
@@ -19400,6 +20141,16 @@ impl Render for Workspace {
                                 surface.read(cx).scrollbar_hit(event.position)
                             })
                         {
+                            return;
+                        }
+                        if fixed_order_header
+                            && capture_bounds
+                                .get()
+                                .is_some_and(|bounds| event.position.y < bounds.top() + px(42.))
+                            && this.begin_card_reorder(&capture_session, event, true, window, cx)
+                        {
+                            window.prevent_default();
+                            cx.stop_propagation();
                             return;
                         }
                         if !in_split
@@ -19898,7 +20649,9 @@ impl Render for Workspace {
                         return;
                     }
                     let _ = pointer_view.update(cx, |this, cx| {
-                        if event.pressed_button == Some(MouseButton::Left)
+                        if this.move_card_drag(event, window, cx) {
+                            cx.stop_propagation();
+                        } else if event.pressed_button == Some(MouseButton::Left)
                             && let Some((start, offset)) = this.carousel_drag
                         {
                             let dx = event.position.x - start.x;
@@ -19910,12 +20663,26 @@ impl Render for Workspace {
                         } else if event.pressed_button.is_none() && bounds.contains(&event.position)
                             && !this.carousel_has_overlay(window)
                         {
+                            let resize_card = this.resize_card_at(event.position, window);
+                            if this.hovered_resize_card != resize_card {
+                                this.hovered_resize_card = resize_card;
+                                cx.notify();
+                            }
+                            if this.hovered_resize_card.is_some() {
+                                this.stop_edge_browse(false);
+                                this.hover_follow_until = None;
+                                this.cancel_hover_restore();
+                                return;
+                            }
                             this.record_carousel_pointer(event.position);
                             if this.carousel_viewport_width(window) >= 720. {
                                 this.edge_intent(event.position, window, cx);
                             }
                             this.hover_card(this.carousel_hit(event.position, true), cx);
                         } else if !bounds.contains(&event.position) {
+                            if this.hovered_resize_card.take().is_some() {
+                                cx.notify();
+                            }
                             this.leave_carousel(cx);
                         }
                     });
@@ -19923,13 +20690,25 @@ impl Render for Workspace {
                 let exit_view = view.clone();
                 window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
-                        let _ = exit_view.update(cx, |this, cx| this.leave_carousel(cx));
+                        let _ = exit_view.update(cx, |this, cx| {
+                            if !this.has_card_drag() {
+                                if this.hovered_resize_card.take().is_some() {
+                                    cx.notify();
+                                }
+                                this.leave_carousel(cx);
+                            }
+                        });
                     }
                 });
                 let drag_view = view.clone();
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                        let _ = drag_view.update(cx, |this, _| this.carousel_drag = None);
+                        let _ = drag_view.update(cx, |this, cx| {
+                            this.carousel_drag = None;
+                            if this.finish_card_drag(event, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        });
                     }
                 });
                 let view = view.clone();
@@ -19948,7 +20727,9 @@ impl Render for Workspace {
                         return;
                     }
                     let _ = view.update(cx, |this, cx| {
-                        if !this.carousel_has_overlay(window) {
+                        if this.has_card_drag() {
+                            cx.stop_propagation();
+                        } else if !this.carousel_has_overlay(window) {
                             this.scroll_carousel(event, window, cx);
                         }
                     });
@@ -20020,6 +20801,7 @@ impl Render for Workspace {
                                 .then(|| carousel_shadow_fade(rgba(palette.cards.canvas))),
                         )
                         .child(indicator)
+                        .children(self.card_drag_feedback(viewport_width, &palette))
                 }
             })
             .children(board)
@@ -20095,6 +20877,7 @@ impl Render for Workspace {
                 if event.button == MouseButton::Left {
                     this.workspace_drag_gesture = false;
                     this.carousel_drag = None;
+                    this.card_drag_cancelled = false;
                 }
                 if this.keyboard_focus {
                     this.keyboard_focus = false;
@@ -23522,4 +24305,48 @@ fn fork_readiness_toast(message: &str, dark: bool) -> Div {
                 .line_height(relative(1.45))
                 .child(ui_text(message.to_owned())),
         )
+}
+
+#[cfg(test)]
+mod card_layout_tests {
+    use super::{CardResizeDrag, card_reorder_target, reordered_cards};
+
+    #[test]
+    fn reorder_targets_card_midpoints_and_keeps_the_original_slot_between_neighbors() {
+        let geometry = [
+            ("a".into(), 10., 100.),
+            ("b".into(), 122., 100.),
+            ("c".into(), 234., 100.),
+        ];
+        assert_eq!(card_reorder_target(&geometry, 3, 59.), 0);
+        assert_eq!(card_reorder_target(&geometry, 3, 171.), 1);
+        assert_eq!(card_reorder_target(&geometry, 3, 173.), 2);
+        assert_eq!(card_reorder_target(&geometry, 3, 285.), 3);
+        let order = geometry.map(|(id, _, _)| id);
+        assert_eq!(reordered_cards(&order, "b", 0).unwrap(), ["b", "a", "c"]);
+        assert_eq!(reordered_cards(&order, "b", 3).unwrap(), ["a", "c", "b"]);
+        assert_eq!(reordered_cards(&order, "b", 1), None);
+        assert_eq!(reordered_cards(&order, "b", 2), None);
+        assert_eq!(reordered_cards(&order[..1], "a", 1), None);
+    }
+
+    #[test]
+    fn resize_starts_at_expanded_width_when_the_card_is_resting() {
+        let drag = CardResizeDrag::new("card".into(), 300., 285., 620.);
+        assert_eq!(drag.start_width, 620.);
+        assert_eq!(drag.current_width, 620.);
+        assert!(!drag.moved);
+    }
+
+    #[test]
+    fn resize_passes_the_drag_threshold_even_when_width_stays_at_the_floor() {
+        let mut drag = CardResizeDrag::new("card".into(), 300., 285., 620.);
+        drag.update(299., (620., 980.));
+        assert!(!drag.moved);
+        drag.update(298., (620., 980.));
+        assert!(drag.moved);
+        assert_eq!(drag.current_width, 620.);
+        drag.update(800., (620., 980.));
+        assert_eq!(drag.current_width, 980.);
+    }
 }

@@ -2,6 +2,8 @@
 
 #[path = "process_contract/cache_hud.rs"]
 mod cache_hud;
+#[path = "process_contract/card_layout.rs"]
+mod card_layout;
 #[path = "process_contract/claude_fork_rebuild.rs"]
 mod claude_fork_rebuild;
 #[path = "process_contract/claude_gateway_restart.rs"]
@@ -175,6 +177,10 @@ impl RuntimeChild {
     }
 
     fn connect(&mut self) -> Result<()> {
+        self.connect_graph().map(|_| ())
+    }
+
+    fn connect_graph(&mut self) -> Result<serde_json::Value> {
         write_message(
             self.input.as_mut().context("stdin")?,
             &ClientMessage::Hello { version: VERSION },
@@ -190,7 +196,7 @@ impl RuntimeChild {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             match self.event(deadline, true)? {
-                Event::Ready { hierarchy, .. } => {
+                Event::Ready { hierarchy, graph, .. } => {
                     self.task = hierarchy.task.context("Ready task")?.id;
                     self.scene = hierarchy.scene.context("Ready scene")?.id;
                     self.session = hierarchy.session.context("Ready Shell")?.id;
@@ -198,14 +204,13 @@ impl RuntimeChild {
                         self.data.join("matou.sqlite").is_file(),
                         "Ready without real DB"
                     );
-                    break;
+                    return Ok(graph);
                 }
                 Event::Diagnostic(error) => bail!("host initialization: {error}"),
                 Event::Closed => bail!("host closed before Ready"),
                 _ => {}
             }
         }
-        Ok(())
     }
 
     fn event(&mut self, deadline: Instant, acknowledge: bool) -> Result<Event> {

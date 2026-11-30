@@ -19,7 +19,7 @@ use super::{
     },
 };
 use crate::{
-    session_graph::project_scene_graph,
+    session_graph::{has_card_layout, project_scene_graph},
     sessions::{get_run, interrupt_run_in_transaction, require_no_active_run},
     storage::{CommandMetadata, DomainEventInput, execute},
 };
@@ -396,6 +396,16 @@ pub fn remove_branch(
             "DELETE FROM session_mounts WHERE session_id IN (SELECT value FROM json_each(?))",
             [&removed_json],
         )?;
+        if *scope == RemoveScope::NodeOnly && has_card_layout(tx)? {
+            tx.execute(
+                "UPDATE session_canvas_memberships SET fixed_order_seq = NULL
+                 WHERE scene_id = ? AND session_id IN (
+                   SELECT from_session_id FROM session_relations_current
+                   WHERE to_session_id = ? AND relation_kind IN ('derived-from', 'forked-from')
+                 )",
+                params![scene_id, session_id],
+            )?;
+        }
         let revoked = tx.prepare(
             "SELECT relation_id, task_id, from_session_id, to_session_id, relation_kind, metadata_json
              FROM session_relations_current WHERE from_session_id IN (SELECT value FROM json_each(?1))

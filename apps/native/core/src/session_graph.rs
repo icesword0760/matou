@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -6,6 +6,197 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::storage::{CommandMetadata, DomainCommit, DomainEventInput, execute};
+
+pub const DYNAMIC_CARD_SORT_PREFERENCE_KEY: &str = "canvas.dynamicCardSort";
+pub const DB_CUSTOM_WIDTH_MIN: f64 = 260.0;
+
+const STRUCTURAL_PARENT_JOIN: &str = "LEFT JOIN session_relations_current AS structural
+         ON structural.from_session_id = membership.session_id
+        AND structural.relation_kind IN ('derived-from', 'forked-from')";
+
+/// Ordering within a sibling group. Queries must alias the card rows as `membership`.
+pub fn card_order_sql(dynamic: bool) -> &'static str {
+    if dynamic {
+        "membership.last_user_interaction_seq DESC,
+         membership.sibling_created_seq ASC, membership.session_id ASC"
+    } else {
+        "CASE WHEN membership.fixed_order_seq IS NULL THEN 1 ELSE 0 END ASC,
+         membership.fixed_order_seq ASC,
+         membership.sibling_created_seq ASC, membership.session_id ASC"
+    }
+}
+
+pub fn read_dynamic_card_sort(connection: &Connection) -> Result<bool> {
+    Ok(read_card_sort_preference(connection)? || !has_card_layout(connection)?)
+}
+
+fn read_card_sort_preference(connection: &Connection) -> Result<bool> {
+    if !has_table(connection, "preferences")? {
+        return Ok(true);
+    }
+    let preference: Option<String> = connection
+        .query_row(
+            "SELECT value_json FROM preferences WHERE key = ?",
+            [DYNAMIC_CARD_SORT_PREFERENCE_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(preference
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok())
+        .and_then(|value| value["enabled"].as_bool())
+        .unwrap_or(true))
+}
+
+pub fn set_dynamic_card_sort(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    enabled: bool,
+    now: i64,
+    committed_at: i64,
+) -> Result<bool> {
+    let result = execute(connection, command, committed_at, |tx, _| {
+        if !enabled && read_dynamic_card_sort(tx)? {
+            let order = card_order_sql(true);
+            // Snapshot the displayed interaction order, leaving pending input alone.
+            tx.execute(
+                &format!(
+                    "WITH ranked AS (
+                       SELECT membership.session_id, ROW_NUMBER() OVER (
+                         PARTITION BY membership.scene_id, COALESCE(structural.to_session_id, '')
+                         ORDER BY {order}
+                       ) AS position
+                       FROM session_canvas_memberships AS membership
+                       {STRUCTURAL_PARENT_JOIN}
+                     )
+                     UPDATE session_canvas_memberships
+                     SET fixed_order_seq = ranked.position
+                     FROM ranked WHERE ranked.session_id = session_canvas_memberships.session_id"
+                ),
+                [],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO preferences (key, value_json, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json,
+               updated_at = excluded.updated_at",
+            params![
+                DYNAMIC_CARD_SORT_PREFERENCE_KEY,
+                json!({"enabled": enabled}).to_string(),
+                now
+            ],
+        )?;
+        Ok(json!(enabled))
+    })?;
+    Ok(serde_json::from_value(result.result)?)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderSessionCardsInput {
+    pub scene_id: String,
+    pub parent_session_id: Option<String>,
+    pub ordered_session_ids: Vec<String>,
+    pub now: i64,
+}
+
+pub fn reorder_session_cards(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    input: &ReorderSessionCardsInput,
+    window_id: Option<&str>,
+    committed_at: i64,
+) -> Result<Value> {
+    let commit = execute(connection, command, committed_at, |tx, _| {
+        ensure!(
+            !read_dynamic_card_sort(tx)?,
+            "Disable dynamic card sorting before reordering"
+        );
+        let order = card_order_sql(false);
+        let siblings = tx
+            .prepare(&format!(
+                "SELECT membership.session_id FROM session_canvas_memberships AS membership
+                 {STRUCTURAL_PARENT_JOIN}
+                 WHERE membership.scene_id = ? AND structural.to_session_id IS ?
+                 ORDER BY {order}"
+            ))?
+            .query_map(params![input.scene_id, input.parent_session_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut remaining: HashSet<&str> = siblings.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        for id in &input.ordered_session_ids {
+            ensure!(seen.insert(id), "Duplicate session card {id}");
+            ensure!(
+                remaining.remove(id.as_str()),
+                "Session card {id} is not in this canvas level"
+            );
+        }
+        let omitted = siblings.iter().filter(|id| remaining.contains(id.as_str()));
+        let mut update = tx.prepare(
+            "UPDATE session_canvas_memberships SET fixed_order_seq = ?, updated_at = ?
+             WHERE session_id = ?",
+        )?;
+        for (index, id) in input.ordered_session_ids.iter().chain(omitted).enumerate() {
+            update.execute(params![index as i64 + 1, input.now, id])?;
+        }
+        project_scene_graph(tx, &input.scene_id, window_id)
+    })?;
+    Ok(commit.result)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionCardWidthInput {
+    pub scene_id: String,
+    pub session_id: String,
+    pub custom_width: Option<f64>,
+    pub now: i64,
+}
+
+pub fn set_session_card_width(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    input: &SetSessionCardWidthInput,
+    window_id: Option<&str>,
+    committed_at: i64,
+) -> Result<Value> {
+    if let Some(width) = input.custom_width {
+        ensure!(
+            width.is_finite() && width >= DB_CUSTOM_WIDTH_MIN,
+            "Custom card width must be finite and at least {DB_CUSTOM_WIDTH_MIN}"
+        );
+    }
+    let commit = execute(connection, command, committed_at, |tx, _| {
+        let updated = tx.execute(
+            "UPDATE session_canvas_memberships SET custom_width = ?, updated_at = ?
+             WHERE scene_id = ? AND session_id = ?",
+            params![
+                input.custom_width,
+                input.now,
+                input.scene_id,
+                input.session_id
+            ],
+        )?;
+        ensure!(
+            updated == 1,
+            "Session card {} is not in canvas {}",
+            input.session_id,
+            input.scene_id
+        );
+        project_scene_graph(tx, &input.scene_id, window_id)
+    })?;
+    Ok(commit.result)
+}
+
+pub(crate) fn has_card_layout(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT COUNT(*) = 2 FROM pragma_table_info('session_canvas_memberships')
+         WHERE name IN ('fixed_order_seq', 'custom_width')",
+        [],
+        |row| row.get(0),
+    )
+}
 
 const ENVIRONMENT_PROJECTION: &str = r#"environment.active_target AS environment_active_target,
          environment.state AS environment_state,
@@ -102,7 +293,13 @@ const EDGES_SQL: &str = r#"SELECT
          AND relation.relation_kind IN ('derived-from', 'forked-from')
        ORDER BY relation.created_at, relation.relation_id"#;
 
-fn node_query(environment: bool, git: bool, fork: bool) -> String {
+fn node_query(
+    environment: bool,
+    git: bool,
+    fork: bool,
+    card_layout: bool,
+    dynamic_sort: bool,
+) -> String {
     let environment_projection = if environment {
         ENVIRONMENT_PROJECTION
     } else {
@@ -120,9 +317,19 @@ fn node_query(environment: bool, git: bool, fork: bool) -> String {
     } else {
         NO_FORK_PROGRESS_PROJECTION
     };
+    let card_layout_projection = if card_layout {
+        "membership.fixed_order_seq, membership.custom_width"
+    } else {
+        "NULL AS fixed_order_seq, NULL AS custom_width"
+    };
+    let order = card_order_sql(dynamic_sort);
     format!(
         r#"SELECT
-         membership.*,
+         membership.session_id,
+         membership.scene_id,
+         membership.sibling_created_seq,
+         membership.last_user_interaction_seq,
+         {card_layout_projection},
          sessions.task_id,
          sessions.execution_context_id,
          sessions.kind,
@@ -162,9 +369,7 @@ fn node_query(environment: bool, git: bool, fork: bool) -> String {
          , summary.latest_lines_json
        FROM session_canvas_memberships AS membership
        JOIN sessions ON sessions.id = membership.session_id
-       LEFT JOIN session_relations_current AS structural
-         ON structural.from_session_id = sessions.id
-        AND structural.relation_kind IN ('derived-from', 'forked-from')
+       {STRUCTURAL_PARENT_JOIN}
        LEFT JOIN provider_bindings AS provider
          ON provider.id = (
            SELECT binding.id FROM provider_bindings AS binding
@@ -196,9 +401,7 @@ fn node_query(environment: bool, git: bool, fork: bool) -> String {
        WHERE membership.scene_id = ?
        ORDER BY
          COALESCE(structural.to_session_id, ''),
-         membership.last_user_interaction_seq DESC,
-         membership.sibling_created_seq ASC,
-         sessions.id"#
+         {order}"#
     )
 }
 
@@ -218,6 +421,8 @@ pub fn project_scene_graph(
         .with_context(|| format!("Scene {scene_id} does not exist"))?;
     let has_environment = has_table(connection, "session_environment_bindings")?;
     let has_git = has_table(connection, "execution_context_git_states")?;
+    let has_card_layout = has_card_layout(connection)?;
+    let dynamic_sort = !has_card_layout || read_card_sort_preference(connection)?;
     let has_fork_progress: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('session_fork_intents') WHERE name = 'operation_id')",
         [],
@@ -244,7 +449,13 @@ pub fn project_scene_graph(
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    let sql = node_query(has_environment, has_git, has_fork_progress);
+    let sql = node_query(
+        has_environment,
+        has_git,
+        has_fork_progress,
+        has_card_layout,
+        dynamic_sort,
+    );
     let mut statement = connection.prepare(&sql)?;
     let nodes = statement
         .query_map([scene_id], |row| {
@@ -265,6 +476,7 @@ pub fn project_scene_graph(
 
     let mut graph = json!({
         "sceneId": scene_id,
+        "dynamicCardSort": dynamic_sort,
         "layoutRevision": layout_revision,
         "nodes": nodes,
         "edges": edges,
@@ -415,6 +627,16 @@ fn map_node(
     ));
     node["siblingCreatedSeq"] = json!(row.get::<_, i64>("sibling_created_seq")?);
     node["lastUserInteractionSeq"] = json!(row.get::<_, i64>("last_user_interaction_seq")?);
+    insert_optional(
+        &mut node,
+        "customWidth",
+        row.get::<_, Option<f64>>("custom_width")?,
+    );
+    insert_optional(
+        &mut node,
+        "fixedOrderSeq",
+        row.get::<_, Option<i64>>("fixed_order_seq")?,
+    );
     node["lastActivityAt"] = json!(row.get::<_, i64>("last_activity_at")?);
     insert_optional(
         &mut node,

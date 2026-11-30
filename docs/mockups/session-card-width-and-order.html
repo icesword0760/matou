@@ -1,0 +1,4007 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会话卡片 · 自定义宽度与固定排序</title>
+<style>
+  /* Direction: Matou product-spec page, not a landing page. The app window is the artifact. */
+  /* Palette: Matou native light/dark tokens; blue-grey neutrals with a blue accent. */
+  /* Type: SF Pro / PingFang for UI, SF Mono for terminal text; no external faces. */
+
+  :root {
+    --bg: #eceff4;
+    --fg: #17202b;
+    --muted: #5c6a7d;
+    --line: #d5dce6;
+    --panel: #ffffff;
+    --accent: #2f6fd0;
+    --accent-soft: #e7effa;
+    --hover: rgba(66, 75, 88, .06);
+    --knob: #ffffff;
+    --knob-shadow: 0 1px 2px rgba(0, 0, 0, .2);
+    --small-shadow: 0 1px 2px rgba(16, 24, 40, .05);
+
+    --app-shell: #f4f5f5;
+    --app-sidebar: #f2f2f5;
+    --app-tabbar: #ffffff;
+    --app-canvas: #e9edf2;
+    --app-card: #fcfcfd;
+    --app-card-head: #ffffff;
+    --app-footer: #ffffff;
+    --app-text: #303744;
+    --app-muted: #8a919b;
+    --app-faint: #a3aab4;
+    --app-line: rgba(66, 75, 88, .10);
+    --app-line-strong: rgba(66, 75, 88, .18);
+    --app-hover: rgba(0, 0, 0, .05);
+    --app-accent: #347fd6;
+    --app-accent-soft: #e8f2ff;
+    --app-accent-line: rgba(52, 127, 214, .52);
+    --app-term-bg: #fcfcfd;
+    --app-term-text: #303744;
+    --app-term-dim: #8a919b;
+    --app-term-blue: #2666b1;
+    --app-ok: #2f9e5f;
+    --app-warn: #b7791f;
+    --app-err: #c0443c;
+    --app-idle: #9298a2;
+    --app-chip: #f2f4f7;
+    --app-chip-text: #5d6c80;
+    --app-shadow: 0 1px 2px rgba(16, 24, 40, .05), 0 8px 24px rgba(16, 24, 40, .05);
+    --app-active-shadow: 0 0 0 2px var(--app-accent), 0 12px 30px rgba(16, 24, 40, .10);
+    --window-shadow: 0 40px 90px rgba(16, 24, 40, .20), 0 4px 14px rgba(16, 24, 40, .08);
+    --window-line: rgba(16, 24, 40, .12);
+    --app-overlay: rgba(20, 28, 40, .30);
+    --app-menu-shadow: 0 18px 50px rgba(16, 24, 40, .18), 0 2px 8px rgba(16, 24, 40, .10);
+    --app-ghost-bg: rgba(252, 252, 253, .94);
+    --app-spinner-track: rgba(66, 75, 88, .12);
+    --mode-claude: #c96442;
+    --mode-codex: #2f8f83;
+    --mode-shell: #6b7280;
+
+    --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Noto Sans SC", sans-serif;
+    --mono: "SF Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    color-scheme: light;
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0d1014;
+    --fg: #e6ebf3;
+    --muted: #93a1b5;
+    --line: #262d38;
+    --panel: #171b21;
+    --accent: #7fb0ef;
+    --accent-soft: #16283e;
+    --hover: rgba(255, 255, 255, .07);
+    --knob: #ffffff;
+    --knob-shadow: 0 1px 2px rgba(0, 0, 0, .5);
+    --small-shadow: 0 1px 2px rgba(0, 0, 0, .35);
+
+    --app-shell: #151515;
+    --app-sidebar: #1b1f26;
+    --app-tabbar: #151515;
+    --app-canvas: #111317;
+    --app-card: #191c21;
+    --app-card-head: #1d2025;
+    --app-footer: #151515;
+    --app-text: #e1e5eb;
+    --app-muted: rgba(255, 255, 255, .38);
+    --app-faint: rgba(255, 255, 255, .27);
+    --app-line: rgba(255, 255, 255, .08);
+    --app-line-strong: rgba(255, 255, 255, .16);
+    --app-hover: rgba(255, 255, 255, .07);
+    --app-accent: #67a6ef;
+    --app-accent-soft: rgba(103, 166, 239, .15);
+    --app-accent-line: rgba(103, 166, 239, .62);
+    --app-term-bg: #191c21;
+    --app-term-text: #e1e5eb;
+    --app-term-dim: #8b93a1;
+    --app-term-blue: #78b3f4;
+    --app-ok: #4ecb7e;
+    --app-warn: #e7a535;
+    --app-err: #ff7b72;
+    --app-idle: #9aa3ae;
+    --app-chip: #15181d;
+    --app-chip-text: rgba(255, 255, 255, .56);
+    --app-shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 8px 24px rgba(0, 0, 0, .3);
+    --app-active-shadow: 0 0 0 2px var(--app-accent), 0 12px 34px rgba(0, 0, 0, .5);
+    --window-shadow: 0 40px 100px rgba(0, 0, 0, .65), 0 4px 18px rgba(0, 0, 0, .5);
+    --window-line: rgba(255, 255, 255, .08);
+    --app-overlay: rgba(0, 0, 0, .48);
+    --app-menu-shadow: 0 18px 54px rgba(0, 0, 0, .55), 0 2px 8px rgba(0, 0, 0, .4);
+    --app-ghost-bg: rgba(29, 32, 37, .94);
+    --app-spinner-track: rgba(255, 255, 255, .12);
+    --mode-claude: #e08a6b;
+    --mode-codex: #5ec8b8;
+    --mode-shell: #9aa3ae;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { min-width: 320px; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--ui);
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    transition: background .22s, color .22s;
+  }
+
+  button { font: inherit; }
+
+  .page {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 38px 24px 60px;
+  }
+
+  .page-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 24px;
+    flex-wrap: wrap;
+  }
+
+  .head-copy { min-width: 0; flex: 1 1 620px; }
+
+  .eyebrow {
+    margin: 0 0 9px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+  }
+
+  h1 {
+    margin: 0 0 9px;
+    font-size: clamp(24px, 2.7vw, 31px);
+    line-height: 1.2;
+    font-weight: 650;
+    letter-spacing: -.018em;
+    text-wrap: balance;
+  }
+
+  .lede {
+    margin: 0;
+    max-width: 82ch;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .lede strong { color: var(--fg); font-weight: 600; }
+
+  /* Demo toolbar (outside the app window) */
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px 14px;
+    flex-wrap: wrap;
+    margin-top: 20px;
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    background: var(--panel);
+    box-shadow: var(--small-shadow);
+  }
+
+  .tool-group { display: flex; align-items: center; gap: 8px; }
+
+  .tool-label {
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .segmented {
+    display: inline-flex;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--bg);
+  }
+
+  .segmented button {
+    appearance: none;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 9px;
+    font-size: 11.5px;
+    line-height: 1.3;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+
+  .segmented button .seg-sub {
+    margin-left: 3px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    opacity: .8;
+  }
+
+  .segmented button:hover { color: var(--fg); background: var(--hover); }
+
+  .segmented button[aria-pressed="true"] {
+    background: var(--panel);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(16, 24, 40, .08);
+  }
+
+  .segmented button[aria-pressed="true"] .seg-sub { color: var(--accent); opacity: .9; }
+
+  .tool-divider {
+    width: 1px;
+    height: 22px;
+    flex: none;
+    background: var(--line);
+  }
+
+  .tool-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 31px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11.5px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s, transform .1s;
+  }
+
+  .tool-btn:hover {
+    color: var(--fg);
+    border-color: var(--line);
+    background: var(--hover);
+  }
+
+  .tool-btn:active { transform: translateY(1px); }
+
+  .tool-btn.primary {
+    border-color: transparent;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .tool-btn.primary:hover { background: var(--accent-soft); color: var(--accent); filter: brightness(.97); }
+
+  .tool-btn svg { flex: none; }
+
+  .tool-btn.quiet { border-color: transparent; color: var(--muted); }
+  .tool-btn.quiet:hover { color: var(--fg); }
+
+  :is(.tool-btn, .segmented button, .ghost-btn):focus-visible,
+  .switch input:focus-visible + .track {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* App window */
+
+  .window-wrap { margin-top: 18px; }
+
+  .app {
+    --app-w: 1240px;
+    --sidebar-w: 216px;
+    position: relative;
+    display: grid;
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+    width: var(--app-w);
+    max-width: 100%;
+    height: clamp(580px, 70vh, 742px);
+    margin: 0 auto;
+    overflow: hidden;
+    border: 1px solid var(--window-line);
+    border-radius: 16px;
+    background: var(--app-shell);
+    box-shadow: var(--window-shadow);
+    color: var(--app-text);
+    font-family: var(--ui);
+    font-size: 12px;
+    transition: width .36s cubic-bezier(.2, .8, .2, 1), grid-template-columns .36s cubic-bezier(.2, .8, .2, 1), background .22s;
+  }
+
+  .app[data-viewport="narrow"] {
+    --app-w: 680px;
+    --sidebar-w: 184px;
+  }
+
+  .app[data-viewport="narrow"] .tab.inactive { display: none; }
+  .app[data-viewport="narrow"] .new-session .label { display: none; }
+  .app[data-viewport="narrow"] .new-session { padding: 0 7px; }
+  .app[data-viewport="narrow"] .recent-label { display: none; }
+  .app[data-viewport="narrow"] .crumb .crumb-count { display: none; }
+  .app[data-viewport="narrow"] .app-stats { display: none; }
+  .app[data-viewport="narrow"] .app-footer { gap: 8px; padding: 0 9px; }
+
+  /* Sidebar */
+
+  .app-sidebar {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow: hidden;
+    border-right: 1px solid var(--app-line);
+    background: var(--app-sidebar);
+  }
+
+  .sb-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 44px;
+    flex: none;
+    padding: 0 11px;
+    border-bottom: 1px solid var(--app-line);
+    color: var(--app-text);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .sb-head .folder { color: var(--app-muted); display: flex; }
+  .sb-head .chev { color: var(--app-faint); display: flex; }
+  .sb-head .grow { flex: 1; }
+
+  .sb-icon {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    color: var(--app-faint);
+  }
+
+  .sb-add {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 30px;
+    margin: 8px 8px 2px;
+    padding: 0 8px;
+    border-radius: 7px;
+    color: var(--app-muted);
+    font-size: 11.5px;
+  }
+
+  .sb-add .plus { color: var(--app-accent); font-size: 14px; line-height: 1; }
+
+  .sb-list { display: flex; flex-direction: column; gap: 1px; padding: 2px 8px; }
+
+  .sb-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 29px;
+    height: 29px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--app-muted);
+    font-size: 11.5px;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: default;
+  }
+
+  .sb-row .row-icon { flex: none; color: var(--app-faint); display: flex; }
+  .sb-row .row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .sb-row.active { background: var(--app-chip); color: var(--app-text); font-weight: 600; }
+  .sb-row.active .row-icon { color: var(--app-accent); }
+
+  button.sb-row { cursor: pointer; transition: background .15s, color .15s; }
+  button.sb-row:hover { background: var(--app-hover); color: var(--app-text); }
+  button.sb-row:focus-visible { outline: 2px solid var(--app-accent); outline-offset: -2px; }
+
+  .sb-spacer { flex: 1; }
+
+  .sb-foot { padding: 6px 8px 8px; border-top: 1px solid var(--app-line); }
+
+  /* Tab bar */
+
+  .app-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--app-canvas);
+  }
+
+  .app-tabbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 44px;
+    flex: none;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--app-line);
+    background: var(--app-tabbar);
+    min-width: 0;
+  }
+
+  .tabs { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+
+  .tab {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    color: var(--app-muted);
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .tab.active { background: var(--app-chip); color: var(--app-text); }
+  .tab .close { color: var(--app-faint); font-size: 12px; }
+
+  .tab-add {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    flex: none;
+    color: var(--app-faint);
+    font-size: 15px;
+  }
+
+  .tabbar-right { display: flex; align-items: center; gap: 5px; margin-left: auto; flex: none; }
+
+  .new-session {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--app-line);
+    border-radius: 7px;
+    background: var(--app-card);
+    color: var(--app-text);
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+
+  .new-session:hover { border-color: var(--app-line-strong); background: var(--app-hover); color: var(--app-accent); }
+  .new-session:focus-visible { outline: 2px solid var(--app-accent); outline-offset: 1px; }
+
+  .sort-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--app-line);
+    border-radius: 999px;
+    background: var(--app-chip);
+    color: var(--app-muted);
+    font-size: 10px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color .15s, border-color .15s, background .15s;
+  }
+
+  .sort-chip:hover { color: var(--app-text); border-color: var(--app-line-strong); }
+  .sort-chip:focus-visible { outline: 2px solid var(--app-accent); outline-offset: 1px; }
+  .sort-chip .sort-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--app-ok); flex: none; }
+  .sort-chip[data-mode="frozen"] { color: var(--app-accent); background: var(--app-accent-soft); border-color: transparent; }
+  .sort-chip[data-mode="frozen"] .sort-dot { background: var(--app-accent); border-radius: 1px; }
+
+  .tb-divider { width: 1px; height: 16px; margin: 0 3px; background: var(--app-line); flex: none; }
+
+  .icon-btn {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    color: var(--app-muted);
+  }
+
+  .icon-btn .badge-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--app-err);
+  }
+
+  /* Stage */
+
+  .stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--app-canvas);
+  }
+
+  .stage::before,
+  .stage::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 4;
+    width: 30px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .15s;
+  }
+
+  .stage::before { left: 0; background: linear-gradient(to right, var(--app-canvas), transparent); }
+  .stage::after { right: 0; background: linear-gradient(to left, var(--app-canvas), transparent); }
+  .stage[data-fade-left="true"]::before { opacity: 1; }
+  .stage[data-fade-right="true"]::after { opacity: 1; }
+
+  .strip {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    height: 100%;
+    padding: 12px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    scroll-behavior: auto;
+  }
+
+  .strip::-webkit-scrollbar { display: none; }
+
+  /* Cards */
+
+  .card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 auto;
+    width: 250px;
+    height: 100%;
+    overflow: hidden;
+    border: 1px solid var(--app-line);
+    border-radius: 14px;
+    background: var(--app-card);
+    box-shadow: var(--app-shadow);
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: pointer;
+    transition: width .38s cubic-bezier(.2, .8, .2, 1), border-color .2s, box-shadow .2s, transform .2s, opacity .16s;
+  }
+
+  .card:hover {
+    border-color: var(--app-line-strong);
+    box-shadow: 0 4px 14px rgba(16, 24, 40, .09), var(--app-shadow);
+    transform: translateY(-1px);
+  }
+
+  .card.active {
+    border-color: transparent;
+    box-shadow: var(--app-active-shadow);
+  }
+
+  .card:focus-visible { outline: 2px solid var(--app-accent); outline-offset: 2px; }
+
+  .card.is-locked {
+    border-color: color-mix(in srgb, var(--app-accent) 20%, var(--app-line));
+    transition: border-color .2s, box-shadow .2s, transform .2s, opacity .16s;
+  }
+
+  .card.is-locked.active { border-color: transparent; }
+
+  .card.is-resizing,
+  .card.is-reordering {
+    transition: border-color .18s, box-shadow .18s, opacity .16s;
+  }
+
+  .card.is-renaming .card-head { cursor: text; }
+
+  body.is-resizing-card,
+  body.is-resizing-card * { cursor: col-resize !important; }
+
+  body.is-reordering-card,
+  body.is-reordering-card *,
+  body.is-panning-card,
+  body.is-panning-card * { cursor: grabbing !important; }
+
+  body.is-reordering-card { user-select: none; -webkit-user-select: none; }
+
+  .card.is-resizing:hover,
+  .card.is-reordering:hover { transform: none; }
+
+  .card.is-reordering { opacity: .55; }
+
+  .card.is-press { transform: translateY(-1px) scale(.997); }
+
+  .card.restoring {
+    transition: width .38s cubic-bezier(.2, .8, .2, 1), border-color .2s, box-shadow .2s, transform .2s, opacity .16s !important;
+  }
+
+  .card.enter { animation: cardEnter .3s cubic-bezier(.2, .8, .2, 1); }
+
+  @keyframes cardEnter {
+    from { opacity: 0; transform: translateY(7px) scale(.985); }
+    to { opacity: 1; transform: none; }
+  }
+
+  .card.activity-flash { animation: activityFlash 1.15s ease-out; }
+
+  @keyframes activityFlash {
+    0% { box-shadow: 0 0 0 1px var(--app-accent), var(--app-active-shadow); }
+    55% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--app-accent) 12%, transparent), var(--app-active-shadow); }
+    100% { box-shadow: var(--app-active-shadow); }
+  }
+
+  .card.just-locked { animation: lockGlow .7s ease-out; }
+
+  @keyframes lockGlow {
+    0% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--app-accent) 14%, transparent), var(--app-shadow); }
+    100% { box-shadow: var(--app-shadow); }
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 44px;
+    flex: none;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--app-line);
+    background: var(--app-card-head);
+    min-width: 0;
+    user-select: none;
+    touch-action: none;
+  }
+
+  .card-head.can-drag { cursor: grab; }
+  .card-head.is-panning { cursor: grabbing; }
+  .card.is-reordering .card-head { cursor: grabbing; }
+
+  .mode-badge {
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    flex: none;
+    border-radius: 5px;
+    background: var(--app-chip);
+    background: color-mix(in srgb, var(--mc) 14%, transparent);
+    color: var(--mc);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .mode-claude { --mc: var(--mode-claude); }
+  .mode-codex { --mc: var(--mode-codex); }
+  .mode-shell { --mc: var(--mode-shell); }
+
+  .card-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--app-text);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: -.005em;
+  }
+
+  .card.active .card-title { font-weight: 650; }
+
+  .card-title-input {
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid var(--app-accent);
+    border-radius: 5px;
+    background: var(--app-card);
+    color: var(--app-text);
+    font-family: var(--ui);
+    font-size: 12px;
+    font-weight: 600;
+    outline: none;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-accent) 12%, transparent);
+  }
+
+  .card-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: 0 1 auto;
+    max-width: 92px;
+    padding: 1px 6px;
+    border: 1px solid var(--app-line);
+    border-radius: 999px;
+    background: var(--app-chip);
+    color: var(--app-chip-text);
+    font-size: 9px;
+    line-height: 1.45;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    white-space: nowrap;
+    font-size: 9.5px;
+    color: var(--app-muted);
+  }
+
+  .dot {
+    display: inline-block;
+    width: 5px;
+    height: 5px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--app-idle);
+  }
+
+  .card[data-status="running"] .dot { background: var(--app-ok); animation: softPulse 2.4s ease-in-out infinite; }
+  .card[data-status="needs-input"] .dot { background: var(--app-warn); }
+  .card[data-status="error"] .dot { background: var(--app-err); }
+  .card[data-status="stopped"] .dot { background: var(--app-idle); }
+  .card[data-status="needs-input"] .status-label { color: var(--app-warn); }
+  .card[data-status="error"] .status-label { color: var(--app-err); }
+
+  @keyframes softPulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .45; }
+  }
+
+  .width-pin {
+    display: none;
+    align-items: center;
+    gap: 3px;
+    flex: none;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 5px;
+    background: var(--app-accent-soft);
+    color: var(--app-accent);
+    font-family: var(--mono);
+    font-size: 9px;
+    letter-spacing: -.02em;
+    white-space: nowrap;
+  }
+
+  .card.is-locked .width-pin { display: inline-flex; }
+  .card.is-mid .width-pin { display: none; }
+  .card.is-tight .width-pin { display: none; }
+
+  .drag-grip {
+    display: grid;
+    place-items: center;
+    width: 15px;
+    height: 20px;
+    flex: none;
+    border-radius: 4px;
+    color: var(--app-faint);
+    opacity: 0;
+    transition: opacity .15s, background .15s;
+  }
+
+  .card:hover .drag-grip,
+  .card:focus-within .drag-grip { opacity: .9; }
+  .card.is-tight .drag-grip { display: none; }
+
+  .card.compact .drag-grip { display: none; }
+
+  /* Terminal body */
+
+  .term {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    padding: 11px 12px 14px;
+    background: var(--app-term-bg);
+    color: var(--app-term-text);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1.68;
+    letter-spacing: -.005em;
+  }
+
+  .ln { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ln.interact { margin-top: 5px; padding-top: 5px; border-top: 1px dashed var(--app-line); color: var(--app-term-blue); }
+  .ln.interact .who { color: var(--app-term-dim); }
+
+  .indent { padding-left: 15px; }
+  .dim { color: var(--app-term-dim); }
+  .blue { color: var(--app-term-blue); }
+  .ok { color: var(--app-ok); }
+  .warn { color: var(--app-warn); }
+  .err { color: var(--app-err); }
+
+  .b {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-right: 6px;
+    border-radius: 50%;
+    background: var(--app-term-dim);
+    vertical-align: 1px;
+  }
+
+  .cursor {
+    display: inline-block;
+    width: 5px;
+    height: 11px;
+    margin-left: 2px;
+    vertical-align: -1px;
+    background: var(--app-term-text);
+    animation: blink 1.15s steps(1) infinite;
+  }
+
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* Stopped summary */
+
+  .stopped-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1;
+    min-height: 0;
+    padding: 16px 14px 14px;
+    background:
+      radial-gradient(circle at 88% 8%, color-mix(in srgb, var(--app-accent) 5%, transparent), transparent 34%),
+      var(--app-term-bg);
+    color: var(--app-muted);
+  }
+
+  .stopped-top { display: flex; align-items: center; gap: 10px; }
+
+  .stopped-icon {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    flex: none;
+    border: 1px solid var(--app-line);
+    border-radius: 50%;
+    background: var(--app-chip);
+    color: var(--app-faint);
+  }
+
+  .stopped-heading { min-width: 0; }
+  .stopped-name { color: var(--app-text); font-size: 12px; font-weight: 600; }
+  .stopped-meta { color: var(--app-faint); font-size: 9.5px; line-height: 1.5; }
+
+  .stopped-rule { height: 1px; background: var(--app-line); }
+
+  .stopped-copy {
+    margin: 0;
+    color: var(--app-muted);
+    font-size: 10.5px;
+    line-height: 1.7;
+  }
+
+  .stopped-lines {
+    margin: 0;
+    padding: 9px 10px;
+    border: 1px solid var(--app-line);
+    border-radius: 8px;
+    background: var(--app-chip);
+    color: var(--app-term-dim);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    line-height: 1.8;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .stopped-foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: auto;
+    color: var(--app-faint);
+    font-size: 9.5px;
+  }
+
+  .stopped-foot .mini-pin { color: var(--app-accent); display: none; }
+  .card.is-locked .stopped-foot .mini-pin { display: inline-flex; }
+
+  /* Compact narrow cards */
+
+  .card.compact {
+    width: 132px;
+    cursor: pointer;
+  }
+
+  .card.compact .card-head {
+    height: 100%;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 12px;
+    padding: 16px 9px 14px;
+    border-bottom: 0;
+    background:
+      linear-gradient(to bottom, color-mix(in srgb, var(--app-accent) 4%, transparent), transparent 38%),
+      var(--app-card-head);
+  }
+
+  .card.compact .card-title {
+    flex: 0 1 auto;
+    width: auto;
+    max-height: calc(100% - 128px);
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    white-space: nowrap;
+    overflow: hidden;
+    font-size: 12.5px;
+    letter-spacing: .06em;
+    text-overflow: clip;
+    -webkit-mask-image: linear-gradient(to bottom, #000 82%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 82%, transparent 100%);
+  }
+
+  .card.compact .card-tag,
+  .card.compact .width-pin,
+  .card.compact .drag-grip,
+  .card.compact .status-label,
+  .card.compact .term,
+  .card.compact .stopped-body { display: none; }
+
+  .card.compact .status {
+    margin-top: auto;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 9px;
+  }
+
+  .card.compact .status::after {
+    content: "展开";
+    color: var(--app-faint);
+    font-size: 8.5px;
+    letter-spacing: .08em;
+  }
+
+  .card.compact .resize-zone { display: none; }
+
+  /* Resize affordance */
+
+  .resize-zone {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 8px;
+    z-index: 8;
+    cursor: col-resize;
+    touch-action: none;
+  }
+
+  .resize-line {
+    position: absolute;
+    top: 8px;
+    right: 0;
+    bottom: 8px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--app-accent);
+    opacity: 0;
+    transition: opacity .12s, box-shadow .12s, width .12s;
+  }
+
+  .resize-zone:hover .resize-line,
+  .card.is-resizing .resize-line { opacity: .62; }
+  .card.is-locked .resize-line { opacity: .24; }
+  .card.is-locked .resize-zone:hover .resize-line { opacity: .95; }
+  .card.is-resizing .resize-line {
+    width: 3px;
+    opacity: 1;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--app-accent) 14%, transparent), 0 0 14px color-mix(in srgb, var(--app-accent) 45%, transparent);
+  }
+
+  .card.is-at-min .resize-line {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--app-warn) 18%, transparent), 0 0 12px color-mix(in srgb, var(--app-warn) 38%, transparent);
+  }
+
+  .resize-grip {
+    position: absolute;
+    top: 50%;
+    right: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 5px;
+    transform: translateY(-50%);
+    opacity: 0;
+    transition: opacity .12s;
+  }
+
+  .resize-grip i { display: block; height: 1px; border-radius: 1px; background: var(--app-accent); }
+  .resize-zone:hover .resize-grip,
+  .card.is-resizing .resize-grip { opacity: .8; }
+
+  /* Overlays inside the stage */
+
+  .resize-badge {
+    position: absolute;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 72px;
+    padding: 5px 8px 6px;
+    border: 1px solid var(--app-line-strong);
+    border-radius: 7px;
+    background: var(--app-ghost-bg);
+    box-shadow: 0 8px 22px rgba(16, 24, 40, .12), 0 1px 2px rgba(16, 24, 40, .08);
+    color: var(--app-text);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(-100%, 0) scale(.96);
+    transform-origin: right top;
+    transition: opacity .1s, transform .1s;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+
+  .resize-badge.show { opacity: 1; transform: translate(-100%, 0) scale(1); }
+  .resize-badge .rb-main { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .resize-badge .rb-sub { color: var(--app-muted); font-family: var(--ui); font-size: 9px; letter-spacing: .01em; }
+  .resize-badge.at-limit { border-color: color-mix(in srgb, var(--app-warn) 45%, var(--app-line)); }
+  .resize-badge.at-limit .rb-main { color: var(--app-warn); }
+
+  .drop-line {
+    position: absolute;
+    top: 18px;
+    bottom: 18px;
+    z-index: 24;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--app-accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--app-accent) 12%, transparent);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateX(-1px);
+    transition: opacity .1s;
+  }
+
+  .drop-line.show { opacity: 1; }
+
+  .drop-line::before,
+  .drop-line::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--app-accent);
+    transform: translateX(-50%);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-accent) 16%, transparent);
+  }
+
+  .drop-line::before { top: -3px; }
+  .drop-line::after { bottom: -3px; }
+
+  /* Footer */
+
+  .app-footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 46px;
+    flex: none;
+    padding: 0 12px;
+    border-top: 1px solid var(--app-line);
+    background: var(--app-footer);
+    color: var(--app-muted);
+    font-size: 10.5px;
+    min-width: 0;
+  }
+
+  .crumb {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    flex: none;
+    white-space: nowrap;
+    color: var(--app-text);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+
+  .crumb .crumb-count { color: var(--app-faint); font-size: 10px; font-weight: 400; }
+
+  .footer-divider { width: 1px; height: 16px; flex: none; background: var(--app-line); }
+
+  .recent { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+
+  .recent-label { flex: none; color: var(--app-faint); font-size: 9.5px; letter-spacing: .08em; white-space: nowrap; }
+
+  .chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 2px 1px;
+    scrollbar-width: none;
+  }
+
+  .chips::-webkit-scrollbar { display: none; }
+
+  .chip-slot { flex: 0 0 96px; width: 96px; height: 26px; }
+
+  .chip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    height: 100%;
+    padding: 0 7px;
+    border: 1px solid var(--app-line);
+    border-radius: 8px;
+    background: var(--app-chip);
+    color: var(--app-chip-text);
+    font-size: 10px;
+    text-align: left;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+
+  .chip:hover { border-color: var(--app-line-strong); color: var(--app-text); }
+  .chip:focus-visible { outline: 2px solid var(--app-accent); outline-offset: 1px; }
+
+  .chip.active { border-color: var(--app-accent); background: var(--app-accent-soft); color: var(--app-accent); }
+
+  .chip .m {
+    display: grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+    flex: none;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--mc) 14%, transparent);
+    color: var(--mc);
+    font-family: var(--mono);
+    font-size: 8.5px;
+    font-weight: 700;
+  }
+
+  .chip .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .chip .d { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--app-idle); }
+  .chip .d[data-status="running"] { background: var(--app-ok); }
+  .chip .d[data-status="needs-input"] { background: var(--app-warn); }
+  .chip .d[data-status="error"] { background: var(--app-err); }
+
+  .app-stats {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: none;
+    margin-left: auto;
+    white-space: nowrap;
+    color: var(--app-muted);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .app-stats .model { color: var(--app-term-blue); display: inline-flex; align-items: center; gap: 5px; }
+  .app-stats .model-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--app-accent); }
+  .app-stats .git { color: var(--app-faint); }
+  .app-stats .width-stat { color: var(--app-accent); display: none; }
+  .app-stats .width-stat.has-width { display: inline-flex; align-items: center; gap: 4px; }
+
+  /* Settings overlay */
+
+  .settings-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 22px;
+    background: var(--app-overlay);
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity .18s, visibility .18s;
+  }
+
+  .settings-layer.open { opacity: 1; visibility: visible; }
+
+  .settings {
+    display: grid;
+    grid-template-columns: 198px minmax(0, 1fr);
+    width: min(790px, 100%);
+    height: min(556px, 100%);
+    overflow: hidden;
+    border: 1px solid var(--app-line-strong);
+    border-radius: 14px;
+    background: var(--app-shell);
+    box-shadow: 0 30px 80px rgba(0, 0, 0, .28), 0 6px 20px rgba(0, 0, 0, .14);
+    transform: translateY(7px) scale(.992);
+    transition: transform .2s cubic-bezier(.2, .8, .2, 1);
+  }
+
+  .settings-layer.open .settings { transform: none; }
+
+  .settings-side {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border-right: 1px solid var(--app-line);
+    background: var(--app-sidebar);
+  }
+
+  .settings-side-head {
+    display: flex;
+    align-items: center;
+    height: 46px;
+    flex: none;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--app-line);
+    color: var(--app-text);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .settings-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 8px;
+  }
+
+  .settings-nav-group { display: flex; flex-direction: column; gap: 1px; }
+  .settings-nav-group + .settings-nav-group { margin-top: 15px; padding-top: 13px; border-top: 1px solid var(--app-line); }
+
+  .settings-group-label {
+    padding: 0 8px 5px;
+    color: var(--app-faint);
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+  }
+
+  .set-nav-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 31px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--app-muted);
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+
+  .set-nav-item .nav-ico { display: flex; flex: none; color: var(--app-faint); }
+  .set-nav-item:hover { background: var(--app-hover); color: var(--app-text); }
+  .set-nav-item.active { background: var(--app-accent-soft); color: var(--app-accent); font-weight: 600; }
+  .set-nav-item.active .nav-ico { color: var(--app-accent); }
+  .set-nav-item:focus-visible { outline: 2px solid var(--app-accent); outline-offset: -2px; }
+
+  .settings-side-foot {
+    margin-top: auto;
+    padding: 10px 14px 12px;
+    border-top: 1px solid var(--app-line);
+    color: var(--app-faint);
+    font-size: 9.5px;
+  }
+
+  .settings-main {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow-y: auto;
+    background: var(--app-card);
+  }
+
+  .settings-close {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--app-muted);
+    cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+
+  .settings-close:hover { background: var(--app-hover); color: var(--app-text); }
+  .settings-close:focus-visible { outline: 2px solid var(--app-accent); outline-offset: 1px; }
+
+  .settings-content { padding: 30px 34px 30px; }
+
+  .settings-kicker {
+    margin: 0 0 8px;
+    color: var(--app-faint);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: .11em;
+    text-transform: uppercase;
+  }
+
+  .settings-title {
+    margin: 0 0 5px;
+    color: var(--app-text);
+    font-size: 21px;
+    line-height: 1.25;
+    font-weight: 650;
+    letter-spacing: -.015em;
+  }
+
+  .settings-subtitle { margin: 0; color: var(--app-muted); font-size: 11.5px; }
+
+  .setting-card {
+    margin-top: 24px;
+    padding: 16px 17px;
+    border: 1px solid var(--app-line);
+    border-radius: 11px;
+    background: var(--app-card);
+    box-shadow: 0 1px 2px rgba(16, 24, 40, .03);
+  }
+
+  .setting-row { display: flex; align-items: flex-start; gap: 18px; }
+
+  .setting-copy { flex: 1; min-width: 0; }
+
+  .setting-name {
+    color: var(--app-text);
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.5;
+  }
+
+  .setting-desc {
+    min-height: 42px;
+    margin: 5px 0 0;
+    color: var(--app-muted);
+    font-size: 10.5px;
+    line-height: 1.75;
+    transition: opacity .12s;
+  }
+
+  .setting-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 9px;
+    color: var(--app-faint);
+    font-size: 9.5px;
+  }
+
+  .setting-state .state-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--app-ok); }
+  .setting-state[data-on="false"] .state-dot { background: var(--app-accent); border-radius: 1px; }
+
+  .set-switch { position: relative; display: inline-flex; flex: none; margin-top: 1px; cursor: pointer; }
+  .set-switch input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+
+  .set-switch .track {
+    position: relative;
+    width: 44px;
+    height: 26px;
+    border-radius: 999px;
+    background: var(--app-line-strong);
+    transition: background .18s;
+  }
+
+  .set-switch .track::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 2px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .24);
+    transition: transform .18s cubic-bezier(.2, .8, .2, 1);
+  }
+
+  .set-switch input:checked + .track { background: var(--app-accent); }
+  .set-switch input:checked + .track::after { transform: translateX(18px); }
+  .set-switch input:focus-visible + .track { outline: 2px solid var(--app-accent); outline-offset: 3px; }
+
+  .settings-note {
+    display: flex;
+    gap: 8px;
+    margin-top: 16px;
+    padding: 10px 12px;
+    border: 1px dashed var(--app-line-strong);
+    border-radius: 9px;
+    color: var(--app-faint);
+    font-size: 9.5px;
+    line-height: 1.7;
+  }
+
+  .settings-note svg { flex: none; margin-top: 1px; color: var(--app-accent); }
+
+  /* Restart veil */
+
+  .restart-veil {
+    position: absolute;
+    inset: 0;
+    z-index: 70;
+    display: grid;
+    place-items: center;
+    background: color-mix(in srgb, var(--app-canvas) 72%, transparent);
+    backdrop-filter: blur(7px);
+    -webkit-backdrop-filter: blur(7px);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity .2s, visibility .2s;
+  }
+
+  .restart-veil.show { opacity: 1; visibility: visible; }
+
+  .restart-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 11px;
+    padding: 22px 28px;
+    border: 1px solid var(--app-line);
+    border-radius: 13px;
+    background: var(--app-card);
+    box-shadow: var(--app-menu-shadow);
+    text-align: center;
+  }
+
+  .restart-mark {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border: 1px solid var(--app-line);
+    border-radius: 9px;
+    background: var(--app-chip);
+    color: var(--app-accent);
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .restart-spinner {
+    width: 24px;
+    height: 24px;
+    border: 2px solid var(--app-spinner-track);
+    border-top-color: var(--app-accent);
+    border-radius: 50%;
+    animation: spin .7s linear infinite;
+  }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .restart-title { color: var(--app-text); font-size: 12px; font-weight: 600; }
+  .restart-sub { max-width: 220px; color: var(--app-muted); font-size: 10px; line-height: 1.65; }
+
+  /* Context menu / drag ghost live at body level */
+
+  .context-menu {
+    position: fixed;
+    z-index: 250;
+    min-width: 194px;
+    padding: 5px;
+    border: 1px solid var(--app-line-strong);
+    border-radius: 10px;
+    background: var(--app-card);
+    box-shadow: var(--app-menu-shadow);
+    color: var(--app-text);
+    opacity: 0;
+    visibility: hidden;
+    transform: scale(.975);
+    transform-origin: top left;
+    transition: opacity .12s, transform .12s, visibility .12s;
+  }
+
+  .context-menu.open { opacity: 1; visibility: visible; transform: none; }
+
+  .menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 29px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--app-text);
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .menu-item .mi-ico { display: flex; flex: none; color: var(--app-muted); }
+  .menu-item .mi-label { flex: 1; min-width: 0; white-space: nowrap; }
+  .menu-item .mi-hint { color: var(--app-faint); font-size: 9px; white-space: nowrap; }
+  .menu-item:hover,
+  .menu-item:focus-visible { outline: none; background: var(--app-accent-soft); color: var(--app-accent); }
+  .menu-item:hover .mi-ico,
+  .menu-item:focus-visible .mi-ico { color: var(--app-accent); }
+  .menu-separator { height: 1px; margin: 4px 6px; background: var(--app-line); }
+
+  .drag-ghost {
+    position: fixed;
+    left: 0;
+    top: 0;
+    z-index: 300;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 280px;
+    padding: 7px 10px 7px 8px;
+    border: 1px solid var(--app-line-strong);
+    border-radius: 9px;
+    background: var(--app-ghost-bg);
+    box-shadow: 0 12px 30px rgba(16, 24, 40, .18), 0 2px 6px rgba(16, 24, 40, .08);
+    color: var(--app-text);
+    font-family: var(--ui);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: -.005em;
+    pointer-events: none;
+    opacity: 0;
+    transform: translate3d(-999px, -999px, 0);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    transition: opacity .1s;
+  }
+
+  .drag-ghost.show { opacity: 1; }
+  .drag-ghost .ghost-title { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Page feedback + notes */
+
+  .feedback {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-height: 22px;
+    margin-top: 12px;
+    padding-left: 2px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  .fb-dot {
+    width: 6px;
+    height: 6px;
+    flex: none;
+    margin-top: 7px;
+    border-radius: 50%;
+    background: var(--app-ok);
+    transition: background .15s;
+  }
+
+  .feedback[data-tone="accent"] .fb-dot { background: var(--accent); }
+  .feedback[data-tone="warn"] .fb-dot { background: var(--app-warn); }
+  .feedback[data-tone="neutral"] .fb-dot { background: var(--muted); }
+  .feedback[data-tone="ok"] .fb-dot { background: var(--app-ok); }
+
+  .feedback.flash #feedback-text { animation: fbIn .24s ease-out; }
+
+  @keyframes fbIn {
+    from { opacity: .25; transform: translateY(2px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  .notes {
+    display: grid;
+    grid-template-columns: 1.12fr 1fr 1fr;
+    gap: 34px;
+    margin-top: 28px;
+    padding-top: 24px;
+    border-top: 1px solid var(--line);
+  }
+
+  .note { min-width: 0; }
+
+  .note h2 {
+    margin: 0 0 10px;
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+  }
+
+  .note ol,
+  .note ul {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    color: var(--fg);
+    font-size: 12.5px;
+    line-height: 1.65;
+  }
+
+  .note ol { counter-reset: step; }
+  .note ol li { position: relative; padding-left: 24px; counter-increment: step; }
+
+  .note ol li::before {
+    content: counter(step);
+    position: absolute;
+    left: 0;
+    top: 2px;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 9.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .note ul li { position: relative; padding-left: 13px; }
+
+  .note ul li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 8px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--muted);
+    opacity: .7;
+  }
+
+  .note strong { font-weight: 600; }
+  .note p { margin: 0 0 9px; color: var(--fg); font-size: 12.5px; line-height: 1.65; }
+  .note p:last-child { margin-bottom: 0; }
+  .note .muted { color: var(--muted); }
+
+  /* Responsive */
+
+  @media (max-width: 1390px) {
+    .app-stats .optional { display: none; }
+  }
+
+  @media (max-width: 1180px) {
+    .app-stats .secondary { display: none; }
+    .app-stats .git { display: none; }
+  }
+
+  @media (max-width: 1000px) {
+    .app { grid-template-columns: minmax(0, 1fr); }
+    .app-sidebar { display: none; }
+    .app-stats { display: none; }
+    .settings { grid-template-columns: 182px minmax(0, 1fr); }
+  }
+
+  @media (max-width: 980px) {
+    .notes { grid-template-columns: 1fr; gap: 22px; }
+  }
+
+  @media (max-width: 760px) {
+    .page { padding: 26px 14px 44px; }
+    .toolbar { gap: 8px 10px; }
+    .tool-divider { display: none; }
+    .tab.inactive { display: none; }
+    .new-session .label { display: none; }
+    .new-session { padding: 0 7px; }
+    .recent-label { display: none; }
+    .crumb .crumb-count { display: none; }
+    .footer-divider.stats-divider { display: none; }
+    .settings-content { padding: 28px 22px; }
+  }
+
+  @media (max-width: 720px) {
+    .app { --sidebar-w: 176px; height: 610px; }
+    .settings-layer { padding: 12px; }
+    .settings { grid-template-columns: 158px minmax(0, 1fr); }
+    .settings-content { padding: 26px 18px; }
+    .settings-subtitle { font-size: 10.5px; }
+    .set-nav-item { font-size: 10.5px; }
+  }
+
+  @media (max-width: 560px) {
+    .page { padding: 22px 10px 38px; }
+    .app { height: 560px; }
+    .app-footer { gap: 8px; padding: 0 9px; }
+    .app-tabbar { padding: 0 8px; }
+    .settings { grid-template-columns: minmax(0, 1fr); }
+    .settings-side { display: none; }
+    .chips { display: none; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation-duration: .001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: .001ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="page-head">
+    <div class="head-copy">
+      <p class="eyebrow">Matou · 原生桌面端 · 交互稿 2026-11-30</p>
+      <h1>单卡拖宽并锁定，关掉自动排序后顺序稳稳停住</h1>
+      <p class="lede">这是「会话卡片自定义宽度 + 固定排序」的高保真交互稿。拖任意一张卡的右边缘改宽，松手后只锁这一张；在设置 › 通用 › 会话卡片里关掉自动排序，画面上的顺序会当场冻结，再按住标题栏左右换位。<strong>所有状态都能用「模拟重启 App」验证保留。</strong></p>
+    </div>
+  </header>
+
+  <section class="toolbar" aria-label="演示工具栏">
+    <div class="tool-group">
+      <span class="tool-label">主题</span>
+      <div class="segmented" id="themeSeg" role="group" aria-label="主题切换">
+        <button type="button" data-theme-value="light" aria-pressed="true">浅色</button>
+        <button type="button" data-theme-value="dark" aria-pressed="false">深色</button>
+      </div>
+    </div>
+
+    <div class="tool-group">
+      <span class="tool-label">视口</span>
+      <div class="segmented" id="viewportSeg" role="group" aria-label="视口宽度切换">
+        <button type="button" data-viewport-value="wide" aria-pressed="true">宽屏 <span class="seg-sub">1240px</span></button>
+        <button type="button" data-viewport-value="narrow" aria-pressed="false">窄屏 <span class="seg-sub">680px</span></button>
+      </div>
+    </div>
+
+    <span class="tool-divider" aria-hidden="true"></span>
+
+    <button type="button" class="tool-btn primary" id="openSettingsTop">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2a3.4 3.4 0 0 0-3.4 3.4v2L3.3 10a.6.6 0 0 0 .5.9h8.4a.6.6 0 0 0 .5-.9l-1.3-2.4v-2A3.4 3.4 0 0 0 8 2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M6.4 12.4a1.7 1.7 0 0 0 3.2 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+      打开设置 › 会话卡片
+    </button>
+    <button type="button" class="tool-btn" id="simulateActivityTop">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 8h3l1.3-3.3L9.2 12l1.4-4H13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      模拟卡片活动
+    </button>
+    <button type="button" class="tool-btn" id="newCardTop">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5v11M2.5 8h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      新建卡片
+    </button>
+    <button type="button" class="tool-btn" id="restartTop">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.1 6.2A5.2 5.2 0 1 1 2.8 9.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M3 2.7v3.7h3.7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      模拟重启 App
+    </button>
+    <button type="button" class="tool-btn quiet" id="resetTop">重置演示</button>
+  </section>
+
+  <section class="window-wrap" aria-label="Matou 窗口演示">
+    <div class="app" id="app" data-viewport="wide" data-sort="auto">
+      <aside class="app-sidebar" aria-label="侧栏">
+        <div class="sb-head">
+          <span class="folder" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.2c0-.7.6-1.2 1.2-1.2h2.6l1.1 1.2h4.9c.7 0 1.2.6 1.2 1.2v5.4c0 .7-.6 1.2-1.2 1.2H3.7c-.7 0-1.2-.6-1.2-1.2V4.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+          </span>
+          <span>matou</span>
+          <span class="chev" aria-hidden="true">
+            <svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="grow"></span>
+          <span class="sb-icon" aria-hidden="true">+</span>
+        </div>
+
+        <div class="sb-add"><span class="plus">+</span>事项</div>
+
+        <div class="sb-list">
+          <div class="sb-row active">
+            <span class="row-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 14 14" fill="none"><rect x="2" y="2.5" width="4.2" height="9" rx="1.1" stroke="currentColor" stroke-width="1.2"/><rect x="7.8" y="2.5" width="4.2" height="5.6" rx="1.1" stroke="currentColor" stroke-width="1.2"/></svg></span>
+            <span class="row-label">卡片布局</span>
+          </div>
+          <div class="sb-row">
+            <span class="row-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 14 14" fill="none"><path d="M4.5 3.5h6M4.5 7h6M4.5 10.5h6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="2.2" cy="3.5" r=".8" fill="currentColor"/><circle cx="2.2" cy="7" r=".8" fill="currentColor"/><circle cx="2.2" cy="10.5" r=".8" fill="currentColor"/></svg></span>
+            <span class="row-label">发布准备</span>
+          </div>
+          <div class="sb-row">
+            <span class="row-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 14 14" fill="none"><path d="M2.5 4.5h9M2.5 9.5h9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="5" cy="4.5" r="1.1" fill="var(--app-sidebar)" stroke="currentColor" stroke-width="1.2"/><circle cx="9" cy="9.5" r="1.1" fill="var(--app-sidebar)" stroke="currentColor" stroke-width="1.2"/></svg></span>
+            <span class="row-label">回归测试</span>
+          </div>
+        </div>
+
+        <div class="sb-spacer"></div>
+
+        <div class="sb-foot">
+          <div class="sb-row">
+            <span class="row-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 14 14" fill="none"><rect x="2" y="2.5" width="10" height="9" rx="1.4" stroke="currentColor" stroke-width="1.2"/><path d="M5 2.5v9M2 5.5h3" stroke="currentColor" stroke-width="1.2"/></svg></span>
+            <span class="row-label">看板</span>
+          </div>
+          <button type="button" class="sb-row" id="openSettingsSidebar">
+            <span class="row-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.2"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg></span>
+            <span class="row-label">设置</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="app-main">
+        <div class="app-tabbar">
+          <div class="tabs" aria-hidden="true">
+            <div class="tab active">卡片布局 · matou <span class="close">×</span></div>
+            <div class="tab inactive">发布准备 · matou <span class="close">×</span></div>
+            <div class="tab-add">+</div>
+          </div>
+          <div class="tabbar-right">
+            <button type="button" class="sort-chip" id="sortChip" data-mode="auto" title="打开设置 › 会话卡片">
+              <span class="sort-dot" aria-hidden="true"></span>
+              <span id="sortChipText">自动排序</span>
+            </button>
+            <button type="button" class="new-session" id="newCardTab" aria-label="新建会话">
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1.5v9M1.5 6h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <span class="label">新会话</span>
+            </button>
+            <span class="tb-divider" aria-hidden="true"></span>
+            <span class="icon-btn" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 2a4 4 0 0 0-4 4v2.2L2.8 10.6a.6.6 0 0 0 .5.9h9.4a.6.6 0 0 0 .5-.9L12 8.2V6a4 4 0 0 0-4-4Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M6.4 13a1.7 1.7 0 0 0 3.2 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+              <span class="badge-dot"></span>
+            </span>
+            <span class="icon-btn" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="2.2" y="3" width="11.6" height="10" rx="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M8 3v10" stroke="currentColor" stroke-width="1.3"/></svg>
+            </span>
+            <span class="icon-btn" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 2.5v7M5 6.8 8 9.8l3-3M3 11.5v1.2c0 .7.6 1.3 1.3 1.3h7.4c.7 0 1.3-.6 1.3-1.3v-1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+          </div>
+        </div>
+
+        <div class="stage" id="stage" data-fade-left="false" data-fade-right="true">
+          <div class="strip" id="strip" role="group" aria-label="会话卡片"></div>
+          <div class="drop-line" id="dropLine" aria-hidden="true"></div>
+          <div class="resize-badge" id="resizeBadge" aria-hidden="true">
+            <span class="rb-main" id="resizeBadgeMain">宽度</span>
+            <span class="rb-sub" id="resizeBadgeSub">拖动调整 · Esc 取消</span>
+          </div>
+          <noscript><p style="padding:16px;color:var(--app-muted);font-size:12px">这个交互稿需要 JavaScript 才能演示。</p></noscript>
+        </div>
+
+        <footer class="app-footer">
+          <div class="crumb">根会话 <span class="crumb-count" id="crumbCount">· 4 个会话</span></div>
+          <div class="recent" id="recent">
+            <span class="footer-divider" aria-hidden="true"></span>
+            <span class="recent-label">最近</span>
+            <div class="chips" id="chips" role="group" aria-label="最近使用的会话"></div>
+          </div>
+          <div class="app-stats" aria-hidden="true">
+            <span class="width-stat" id="widthStat">
+              <svg width="9" height="9" viewBox="0 0 12 12" fill="none"><path d="M2.2 6h7.6M2.2 6l2-2M2.2 6l2 2M9.8 6l-2-2M9.8 6l-2 2" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span id="widthStatText">固定宽度 1</span>
+            </span>
+            <span class="footer-divider stats-divider" id="statsDivider"></span>
+            <span class="model"><span class="model-dot"></span>Claude Sonnet 5.5 · 1M</span>
+            <span class="secondary">2%</span>
+            <span class="optional">5h 29% · 42m</span>
+            <span class="git">~/matou  main</span>
+          </div>
+        </footer>
+      </div>
+
+      <div class="settings-layer" id="settingsLayer" aria-hidden="true">
+        <div class="settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+          <aside class="settings-side">
+            <div class="settings-side-head">设置</div>
+            <nav class="settings-nav" aria-label="设置导航">
+              <div class="settings-nav-group">
+                <button type="button" class="set-nav-item" data-settings-page="claude-code">
+                  <span class="nav-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.2v11.6M2.2 8h11.6M3.9 3.9l8.2 8.2M12.1 3.9l-8.2 8.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg></span>
+                  Claude Code
+                </button>
+                <button type="button" class="set-nav-item" data-settings-page="dispatch">
+                  <span class="nav-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.4 8h7.2M7 4.8 10.2 8 7 11.2M12.4 3.2v9.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                  派活
+                </button>
+                <button type="button" class="set-nav-item" data-settings-page="context">
+                  <span class="nav-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="m8 2.4 5 2.8-5 2.8-5-2.8 5-2.8Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/><path d="m3 8.2 5 2.8 5-2.8M3 11l5 2.8 5-2.8" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg></span>
+                  上下文优化
+                </button>
+              </div>
+
+              <div class="settings-nav-group">
+                <div class="settings-group-label">通用</div>
+                <button type="button" class="set-nav-item" data-settings-page="language">
+                  <span class="nav-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.15"/><path d="M2.4 8h11.2M8 2.4c1.6 1.6 2.4 3.5 2.4 5.6S9.6 12 8 13.6C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.4Z" stroke="currentColor" stroke-width="1.05"/></svg></span>
+                  语言与时区
+                </button>
+                <button type="button" class="set-nav-item active" data-settings-page="session-cards" aria-current="page">
+                  <span class="nav-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="2.3" y="2.5" width="4.4" height="4.4" rx="1.1" stroke="currentColor" stroke-width="1.15"/><rect x="9.3" y="2.5" width="4.4" height="4.4" rx="1.1" stroke="currentColor" stroke-width="1.15"/><rect x="2.3" y="9.1" width="4.4" height="4.4" rx="1.1" stroke="currentColor" stroke-width="1.15"/><rect x="9.3" y="9.1" width="4.4" height="4.4" rx="1.1" stroke="currentColor" stroke-width="1.15"/></svg></span>
+                  会话卡片
+                </button>
+                <button type="button" class="set-nav-item" data-settings-page="notifications">
+                  <span class="nav-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.2a3.6 3.6 0 0 0-3.6 3.6v2.1L3.1 10a.6.6 0 0 0 .5.9h8.8a.6.6 0 0 0 .5-.9l-1.3-2.1V5.8A3.6 3.6 0 0 0 8 2.2Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/><path d="M6.4 12.5a1.7 1.7 0 0 0 3.2 0" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg></span>
+                  通知
+                </button>
+                <button type="button" class="set-nav-item" data-settings-page="diagnostics">
+                  <span class="nav-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.4 8h2.8l1.4-3.6L9 12l1.4-4h3.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                  诊断
+                </button>
+              </div>
+            </nav>
+            <div class="settings-side-foot">Matou 0.9.4 · 本机</div>
+          </aside>
+
+          <section class="settings-main">
+            <button type="button" class="settings-close" id="settingsClose" aria-label="关闭设置">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+            <div class="settings-content">
+              <p class="settings-kicker">通用</p>
+              <h2 class="settings-title" id="settingsTitle">会话卡片</h2>
+              <p class="settings-subtitle">控制会话卡片在画布中的排列方式。</p>
+
+              <div class="setting-card">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-name">按最近活动自动排序</div>
+                    <p class="setting-desc" id="dynamicSortDesc">开启后，最近交互过的卡片会自动移到最左侧。关闭后将按当前顺序固定，新卡片排在末尾，并可拖动标题栏调整顺序。</p>
+                    <span class="setting-state" id="dynamicSortState"><span class="state-dot" aria-hidden="true"></span><span id="dynamicSortStateText">当前开启 · 最近活动优先</span></span>
+                  </div>
+                  <label class="set-switch">
+                    <input type="checkbox" id="dynamicSortToggle" role="switch" checked aria-label="按最近活动自动排序">
+                    <span class="track" aria-hidden="true"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="settings-note">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.2"/><path d="M8 5.2v3.4l2.1 1.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>修改即时生效，并随 App 重启保留。关闭开关的那一刻不会再重排卡片；之后新建的卡片按创建顺序追加到末尾。</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <div class="restart-veil" id="restartVeil" aria-hidden="true">
+        <div class="restart-card">
+          <div class="restart-mark" aria-hidden="true">M</div>
+          <div class="restart-spinner" aria-hidden="true"></div>
+          <div class="restart-title">正在重新加载会话卡片</div>
+          <div class="restart-sub">读取已保存的固定宽度、排序开关与卡片顺序…</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="feedback" id="feedback" data-tone="ok" role="status" aria-live="polite">
+    <span class="fb-dot" aria-hidden="true"></span>
+    <span id="feedback-text">准备就绪。拖一张卡的右边缘试试；松手后会锁定宽度，重启也保持。</span>
+  </div>
+
+  <section class="notes">
+    <div class="note">
+      <h2>怎么试</h2>
+      <ol>
+        <li>把「Shell」右边缘往右拉到 720px 以上，移开鼠标、再点别的卡，看它不再缩回；切到窄屏再切回来，宽度会临时夹紧后自动还原。</li>
+        <li>双击右边缘或右键标题栏选「恢复自动宽度」，它会重新跟随悬停与聚焦展开。</li>
+        <li>打开设置关掉「按最近活动自动排序」，观察卡片有没有跳动；再点「模拟卡片活动」和「新建卡片」。</li>
+        <li>固定顺序下按住标题栏左右拖，松手后顺序落地；开自动排序时拖标题栏只会横向滚动画布。</li>
+      </ol>
+    </div>
+    <div class="note">
+      <h2>手感细节</h2>
+      <ul>
+        <li><strong>8px 隐形热区</strong>：悬停变横向拉伸光标，右边缘浮出 2px 强调线；拖动时出现极轻的尺寸浮标。</li>
+        <li><strong>展开宽度为下限</strong>：手动拖宽不会低于当前展开宽度（宽屏按画布约 48%，窄屏约 68%）；顶到下限会提示实际值，松手不会弹回收起列宽。</li>
+        <li><strong>620px 以上</strong>：浮标会标记「已突破 620 上限」，宽卡和自动伸缩的邻居可以自然共存。</li>
+        <li><strong>换位反馈</strong>：源卡半透明、标题胶囊跟随指针、2px 插入线带上下圆点；拖到边缘会平滑自动滚动。</li>
+      </ul>
+    </div>
+    <div class="note">
+      <h2>边界与恢复</h2>
+      <p>拖宽中途按 <strong>Escape</strong> 或指针被系统取消，会恢复起始宽度；换位中途取消不会改顺序。窄屏折叠条只负责聚焦展开，不参与拖拽换位。</p>
+      <p class="muted">「模拟重启 App」会从持久化状态重新加载；刷新页面也会恢复本标签页上一次的演示状态。「重置演示」清掉它们。</p>
+    </div>
+  </section>
+</main>
+
+<div class="context-menu" id="contextMenu" role="menu" aria-hidden="true"></div>
+<div class="drag-ghost" id="dragGhost" aria-hidden="true">
+  <span class="mode-badge" id="dragGhostBadge">S</span>
+  <span class="ghost-title" id="dragGhostTitle">Shell</span>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const app = $('app');
+  const stage = $('stage');
+  const strip = $('strip');
+  const chips = $('chips');
+  const feedback = $('feedback');
+  const feedbackText = $('feedback-text');
+  const crumbCount = $('crumbCount');
+  const widthStat = $('widthStat');
+  const widthStatText = $('widthStatText');
+  const statsDivider = $('statsDivider');
+  const sortChip = $('sortChip');
+  const sortChipText = $('sortChipText');
+  const settingsLayer = $('settingsLayer');
+  const settingsClose = $('settingsClose');
+  const dynamicSortToggle = $('dynamicSortToggle');
+  const dynamicSortDesc = $('dynamicSortDesc');
+  const dynamicSortState = $('dynamicSortState');
+  const dynamicSortStateText = $('dynamicSortStateText');
+  const resizeBadge = $('resizeBadge');
+  const resizeBadgeMain = $('resizeBadgeMain');
+  const resizeBadgeSub = $('resizeBadgeSub');
+  const dropLine = $('dropLine');
+  const contextMenu = $('contextMenu');
+  const dragGhost = $('dragGhost');
+  const dragGhostBadge = $('dragGhostBadge');
+  const dragGhostTitle = $('dragGhostTitle');
+  const restartVeil = $('restartVeil');
+  const themeSeg = $('themeSeg');
+  const viewportSeg = $('viewportSeg');
+
+  /* Hard floor for the narrow formula and extremely small canvases.
+     The manual-resize floor is expandedWidthFor(viewport), not this value. */
+  const ABS_MIN_WIDTH = 260;
+  const AUTO_MAX_WIDTH = 620;
+  const GAP = 12;
+  const PAD = 12;
+  const STORAGE_KEY = 'matou.mockup.session-card-width-and-order.v1';
+  const ON_DESC = '开启后，最近交互过的卡片会自动移到最左侧。关闭后将按当前顺序固定，新卡片排在末尾，并可拖动标题栏调整顺序。';
+  const OFF_DESC = '已固定当前顺序。新创建的卡片会按创建顺序排在末尾，按住卡片标题栏可左右拖动调整位置。';
+
+  const GRIP = '<svg width="10" height="14" viewBox="0 0 10 14" fill="none" aria-hidden="true">' +
+    '<circle cx="3" cy="3" r="1.05" fill="currentColor"/><circle cx="7" cy="3" r="1.05" fill="currentColor"/>' +
+    '<circle cx="3" cy="7" r="1.05" fill="currentColor"/><circle cx="7" cy="7" r="1.05" fill="currentColor"/>' +
+    '<circle cx="3" cy="11" r="1.05" fill="currentColor"/><circle cx="7" cy="11" r="1.05" fill="currentColor"/></svg>';
+
+  const PIN_ICON = '<svg width="8" height="8" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 2v8M9 2v8M3 6h6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>';
+
+  const INITIAL_CARDS = [
+    {
+      id: 'shell',
+      title: 'Shell',
+      short: 'Shell',
+      mode: 'shell',
+      glyph: 'S',
+      status: 'running',
+      statusLabel: '运行中',
+      kind: 'active',
+      tag: '共享工作目录',
+      customWidth: null,
+      activitySeq: 50,
+      createdSeq: 3,
+      term: `
+        <div class="ln"><span class="dim">matou %</span> git status --short</div>
+        <div class="ln indent dim"> M apps/native/desktop/src/carousel_motion.rs</div>
+        <div class="ln indent dim"> M apps/native/desktop/src/workspace.rs</div>
+        <div class="ln"><span class="dim">matou %</span> cargo test -p matou-native-core</div>
+        <div class="ln dim">running 24 tests ...</div>
+        <div class="ln ok">✓ 24 passed</div>
+        <div class="ln dim">finished in 3.42s</div>
+        <div class="ln"><span class="dim">matou %</span> git diff --stat</div>
+        <div class="ln indent dim">3 files changed, 128 insertions(+), 22 deletions(-)</div>
+        <div class="ln"><span class="dim">matou %</span> pnpm check:identifiers</div>
+        <div class="ln ok">✓ 214 files scanned</div>
+        <div class="ln"><span class="dim">matou %</span> <span class="cursor"></span></div>
+      `
+    },
+    {
+      id: 'claude',
+      title: '重构支付回调链路',
+      short: '支付回调',
+      mode: 'claude',
+      glyph: 'C',
+      status: 'needs-input',
+      statusLabel: '待输入',
+      kind: 'active',
+      tag: '',
+      customWidth: null,
+      activitySeq: 40,
+      createdSeq: 1,
+      term: `
+        <div class="ln"><span class="b"></span>正在梳理支付回调的重试路径</div>
+        <div class="ln indent dim"><span class="blue">Read</span> src/payments/callback.ts</div>
+        <div class="ln indent dim"><span class="blue">Read</span> src/payments/retry.ts</div>
+        <div class="ln"><span class="b"></span>发现三处状态写入没有事务包裹</div>
+        <div class="ln indent">· 回调确认与订单状态分开提交</div>
+        <div class="ln indent">· 重试时会重复触发履约</div>
+        <div class="ln ok">✓ 已画出完整调用链</div>
+        <div class="ln"><span class="b"></span>把确认与履约拆进同一个事务</div>
+        <div class="ln indent dim"><span class="blue">Edit</span> src/payments/callback.ts</div>
+        <div class="ln indent dim"><span class="blue">Edit</span> src/payments/retry.ts</div>
+        <div class="ln ok">✓ 回调只会在事务提交后触发一次</div>
+        <div class="ln"><span class="b"></span>正在补幂等键与迁移脚本</div>
+        <div class="ln indent dim">migrations/0042_payment_idempotency.sql</div>
+        <div class="ln warn">? 要我先补迁移脚本吗 (y/n)</div>
+      `
+    },
+    {
+      id: 'codex',
+      title: '补齐单元测试',
+      short: '单元测试',
+      mode: 'codex',
+      glyph: 'X',
+      status: 'idle',
+      statusLabel: '空闲',
+      kind: 'active',
+      tag: '',
+      customWidth: null,
+      activitySeq: 30,
+      createdSeq: 2,
+      term: `
+        <div class="ln"><span class="dim">&gt;</span> 补齐 session_graph 的单元测试</div>
+        <div class="ln">• 覆盖冻结顺序、新建追加、重排</div>
+        <div class="ln">• 生成 6 个用例</div>
+        <div class="ln indent blue">freeze_order_keeps_visible_order</div>
+        <div class="ln indent blue">new_card_appends_after_freeze</div>
+        <div class="ln ok">✓ 6 passed</div>
+        <div class="ln">• 覆盖率 84% → 87%</div>
+        <div class="ln">• 还剩只读模式与父卡提升两组</div>
+        <div class="ln dim">等待下一步指令</div>
+      `
+    },
+    {
+      id: 'memory',
+      title: '排查内存泄漏',
+      short: '内存泄漏',
+      mode: 'claude',
+      glyph: 'C',
+      status: 'stopped',
+      statusLabel: '已停止',
+      kind: 'stopped',
+      tag: '',
+      customWidth: null,
+      activitySeq: 20,
+      createdSeq: 4,
+      stoppedMeta: '18:42 停止 · 保留最后 12 行输出',
+      stoppedLines: '堆快照已抓取 · 3 个可疑 retain\n最后活动：检查事件监听泄漏\nPTY 已释放 · 工作树保持\n工作目录：~/matou',
+      term: ''
+    }
+  ];
+
+  const INITIAL_ORDER = ['shell', 'claude', 'codex', 'memory'];
+
+  let state = freshState();
+  let headerDrag = null;
+  let resizeState = null;
+  let suppressClickUntil = 0;
+  let menuCard = null;
+  let menuOpen = false;
+  let settingsOpen = false;
+  let lastFocusBeforeSettings = null;
+  let editingTitle = null;
+  let scrollRaf = 0;
+  let resizeRaf = 0;
+  let hoverTimer = 0;
+  let hoverTimerCard = null;
+  let suppressHoverUntil = 0;
+  let resizeFrame = 0;
+  let viewportTimer = 0;
+  let restarting = false;
+  let restartTimer = 0;
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  /* `viewport` is the card canvas viewport (the strip's available width),
+     matching the width the focused card actually expands into. */
+  function maxWidthFor(viewport) {
+    return Math.max(ABS_MIN_WIDTH, viewport - 20);
+  }
+
+  function expandedWidthFor(viewport) {
+    const span = Math.max(0, viewport - 20);
+    if (viewport < 720) return Math.round(clamp(span * 0.68, 260, 560));
+    return Math.round(Math.min(span * 0.48, AUTO_MAX_WIDTH));
+  }
+
+  function nowMs() {
+    return window.performance && window.performance.now ? window.performance.now() : Date.now();
+  }
+
+  function prefersReducedMotion() {
+    return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+
+  function cloneCard(card) {
+    return Object.assign({}, card, {
+      customWidth: typeof card.customWidth === 'number' && Number.isFinite(card.customWidth) ? card.customWidth : null,
+      stoppedLines: Array.isArray(card.stoppedLines) ? card.stoppedLines.slice() : (typeof card.stoppedLines === 'string' ? card.stoppedLines : null),
+      el: null,
+      effectiveWidth: 0
+    });
+  }
+
+  function freshState() {
+    const cards = new Map();
+    for (const card of INITIAL_CARDS) cards.set(card.id, cloneCard(card));
+    return {
+      cards,
+      order: INITIAL_ORDER.slice(),
+      focusedId: 'shell',
+      hoveredId: null,
+      dynamicSort: true,
+      theme: 'light',
+      viewport: 'wide',
+      clock: 50,
+      counter: 4
+    };
+  }
+
+  function serialize() {
+    return {
+      v: 1,
+      cards: state.order.map((id) => {
+        const card = state.cards.get(id);
+        return {
+          id: card.id,
+          title: card.title,
+          short: card.short || card.title,
+          mode: card.mode,
+          glyph: card.glyph,
+          status: card.status,
+          statusLabel: card.statusLabel,
+          kind: card.kind,
+          tag: card.tag || '',
+          customWidth: card.customWidth == null ? null : Math.round(card.customWidth),
+          activitySeq: card.activitySeq,
+          createdSeq: card.createdSeq,
+          term: card.term || '',
+          stoppedLines: Array.isArray(card.stoppedLines) ? card.stoppedLines.slice() : (card.stoppedLines || null),
+          stoppedMeta: card.stoppedMeta || ''
+        };
+      }),
+      order: state.order.slice(),
+      focusedId: state.focusedId,
+      dynamicSort: state.dynamicSort,
+      theme: state.theme,
+      viewport: state.viewport,
+      clock: state.clock,
+      counter: state.counter
+    };
+  }
+
+  function writeSnapshot(snapshot) {
+    try {
+      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    } catch (error) {
+      /* sessionStorage can be unavailable for some file:// contexts; the demo still works in memory. */
+    }
+  }
+
+  function persist() {
+    writeSnapshot(serialize());
+  }
+
+  function readStored() {
+    try {
+      const raw = window.sessionStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || data.v !== 1 || !Array.isArray(data.cards) || data.cards.length === 0) return null;
+      return data;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function applySnapshot(data) {
+    if (!data || !Array.isArray(data.cards) || data.cards.length === 0) return false;
+    const cards = new Map();
+    for (const raw of data.cards) {
+      if (!raw || typeof raw.id !== 'string') continue;
+      const card = cloneCard(raw);
+      card.customWidth = card.customWidth == null ? null : Math.max(ABS_MIN_WIDTH, Math.round(card.customWidth));
+      cards.set(card.id, card);
+    }
+    if (cards.size === 0) return false;
+
+    const order = [];
+    for (const id of (Array.isArray(data.order) ? data.order : [])) {
+      if (cards.has(id) && !order.includes(id)) order.push(id);
+    }
+    for (const id of cards.keys()) {
+      if (!order.includes(id)) order.push(id);
+    }
+
+    let clock = Number(data.clock) || 0;
+    for (const card of cards.values()) clock = Math.max(clock, Number(card.activitySeq) || 0);
+    const counter = Math.max(Number(data.counter) || 0, cards.size);
+
+    state = {
+      cards,
+      order,
+      focusedId: cards.has(data.focusedId) ? data.focusedId : order[0],
+      hoveredId: null,
+      dynamicSort: data.dynamicSort !== false,
+      theme: data.theme === 'dark' ? 'dark' : 'light',
+      viewport: data.viewport === 'narrow' ? 'narrow' : 'wide',
+      clock,
+      counter
+    };
+    return true;
+  }
+
+  function say(text, tone) {
+    feedbackText.textContent = text;
+    feedback.dataset.tone = tone || 'ok';
+    feedback.classList.remove('flash');
+    void feedback.offsetWidth;
+    feedback.classList.add('flash');
+  }
+
+  function clearHoverTimer() {
+    if (hoverTimer) {
+      window.clearTimeout(hoverTimer);
+      hoverTimer = 0;
+    }
+    hoverTimerCard = null;
+  }
+
+  function scheduleHover(card) {
+    if (resizeState || headerDrag) return;
+    if (nowMs() < suppressHoverUntil) return;
+    if (state.hoveredId === card.id) return;
+    if (hoverTimerCard === card.id) return;
+    clearHoverTimer();
+    hoverTimerCard = card.id;
+    hoverTimer = window.setTimeout(() => {
+      hoverTimer = 0;
+      hoverTimerCard = null;
+      if (resizeState || headerDrag) return;
+      if (!state.cards.has(card.id)) return;
+      if (nowMs() < suppressHoverUntil) return;
+      state.hoveredId = card.id;
+      layoutCards();
+    }, 120);
+  }
+
+  function updateFades() {
+    const max = strip.scrollWidth - strip.clientWidth;
+    stage.dataset.fadeLeft = String(strip.scrollLeft > 4);
+    stage.dataset.fadeRight = String(strip.scrollLeft < max - 4);
+  }
+
+  function smoothTo(left) {
+    const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+    strip.scrollTo({
+      left: clamp(left, 0, max),
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+    });
+  }
+
+  function revealCard(id) {
+    const card = state.cards.get(id);
+    if (!card || !card.el) return;
+    const el = card.el;
+    const pad = 12;
+    const left = el.offsetLeft;
+    const right = left + el.offsetWidth;
+    const viewLeft = strip.scrollLeft;
+    const viewRight = viewLeft + strip.clientWidth;
+    let target = viewLeft;
+    if (left < viewLeft + pad) target = left - pad;
+    else if (right > viewRight - pad) target = right - strip.clientWidth + pad;
+    if (Math.abs(target - viewLeft) > 1) smoothTo(target);
+  }
+
+  function scheduleReveal(id) {
+    const delay = prefersReducedMotion() ? 0 : 420;
+    window.setTimeout(() => {
+      if (state.focusedId === id) revealCard(id);
+    }, delay);
+  }
+
+  function modeClass(mode) {
+    return mode === 'claude' ? 'mode-claude' : mode === 'codex' ? 'mode-codex' : 'mode-shell';
+  }
+
+  function stoppedMarkup(card) {
+    const lines = Array.isArray(card.stoppedLines) ? card.stoppedLines.join('\n') : String(card.stoppedLines || '');
+    return '<div class="stopped-body">' +
+      '<div class="stopped-top">' +
+        '<span class="stopped-icon" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="5" y="4.2" width="2" height="7.6" rx=".8" fill="currentColor"/><rect x="9" y="4.2" width="2" height="7.6" rx=".8" fill="currentColor"/></svg></span>' +
+        '<div class="stopped-heading">' +
+          '<div class="stopped-name">会话已停止</div>' +
+          '<div class="stopped-meta">' + escapeHtml(card.stoppedMeta || '保留最后一段输出') + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="stopped-rule"></div>' +
+      '<p class="stopped-copy">会话结束后保留最后一段输出与工作目录，仍可查看或调整卡片宽度。</p>' +
+      '<div class="stopped-lines">' + escapeHtml(lines) + '</div>' +
+      '<div class="stopped-foot"><span class="mini-pin" aria-hidden="true">' + PIN_ICON + '</span><span>' + (card.customWidth != null ? '宽度已固定 · 双击右边缘恢复' : '拖动右边缘可固定宽度') + '</span></div>' +
+    '</div>';
+  }
+
+  function createCardEl(card) {
+    const el = document.createElement('article');
+    el.className = 'card ' + modeClass(card.mode);
+    el.classList.toggle('is-locked', card.customWidth != null);
+    el.dataset.id = card.id;
+    el.dataset.mode = card.mode;
+    el.dataset.status = card.status;
+    el.dataset.kind = card.kind;
+    el.tabIndex = 0;
+    el.setAttribute('role', 'group');
+    el.setAttribute('aria-label', card.title + '，' + card.statusLabel);
+    el.innerHTML =
+      '<header class="card-head" data-drag-handle>' +
+        '<span class="mode-badge" aria-hidden="true">' + escapeHtml(card.glyph) + '</span>' +
+        '<span class="card-title">' + escapeHtml(card.title) + '</span>' +
+        (card.tag ? '<span class="card-tag">' + escapeHtml(card.tag) + '</span>' : '') +
+        '<span class="status"><span class="dot" aria-hidden="true"></span><span class="status-label">' + escapeHtml(card.statusLabel) + '</span></span>' +
+        '<span class="width-pin" title=""><span class="pin-text"></span></span>' +
+        '<span class="drag-grip" aria-hidden="true">' + GRIP + '</span>' +
+      '</header>' +
+      (card.kind === 'stopped' ? stoppedMarkup(card) : '<div class="term">' + (card.term || '') + '</div>') +
+      '<div class="resize-zone" role="separator" aria-orientation="vertical" aria-label="拖动调整卡片宽度" title="拖动调整宽度 · 双击恢复自动宽度">' +
+        '<span class="resize-line"></span>' +
+        '<span class="resize-grip" aria-hidden="true"><i></i><i></i><i></i></span>' +
+      '</div>';
+
+    const header = el.querySelector('.card-head');
+    const zone = el.querySelector('.resize-zone');
+
+    el.addEventListener('click', (event) => {
+      if (nowMs() < suppressClickUntil) return;
+      if (event.target.closest('input, button, .resize-zone, .width-pin')) return;
+      if (editingTitle && editingTitle.card === card) return;
+      focusCard(card.id, { source: 'card' });
+    });
+
+    el.addEventListener('keydown', (event) => {
+      if (editingTitle) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        focusCard(card.id, { source: 'keyboard' });
+        return;
+      }
+      if (!state.dynamicSort && event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.preventDefault();
+        moveCardBy(card.id, event.key === 'ArrowLeft' ? -1 : 1);
+      }
+    });
+
+    el.addEventListener('pointerenter', (event) => {
+      if (resizeState || headerDrag) return;
+      const rect = el.getBoundingClientRect();
+      /* Entering at the right edge means the pointer is aiming for the resize
+         handle; do not push the edge away with a hover expansion. */
+      if (event.clientX > rect.right - 14) return;
+      scheduleHover(card);
+    });
+
+    el.addEventListener('pointermove', (event) => {
+      if (resizeState || headerDrag) return;
+      const rect = el.getBoundingClientRect();
+      if (event.clientX > rect.right - 14) {
+        if (hoverTimerCard === card.id) clearHoverTimer();
+        return;
+      }
+      scheduleHover(card);
+    });
+
+    el.addEventListener('pointerleave', () => {
+      clearHoverTimer();
+      if (state.hoveredId === card.id) {
+        state.hoveredId = null;
+        layoutCards();
+      }
+    });
+
+    el.addEventListener('dragstart', (event) => event.preventDefault());
+    el.addEventListener('contextmenu', (event) => event.preventDefault());
+
+    header.addEventListener('pointerdown', (event) => onHeaderPointerDown(event, card, header));
+    header.addEventListener('contextmenu', (event) => onHeaderContextMenu(event, card));
+
+    zone.addEventListener('pointerdown', (event) => onResizePointerDown(event, card, zone));
+    zone.addEventListener('dblclick', (event) => onResizeDoubleClick(event, card));
+    zone.addEventListener('contextmenu', (event) => event.preventDefault());
+
+    return el;
+  }
+
+  function mountBoard(options) {
+    const opts = options || {};
+    if (headerDrag) cleanupHeaderDrag();
+    if (resizeState) cleanupResize();
+    state.hoveredId = null;
+    clearHoverTimer();
+    suppressHoverUntil = nowMs() + 240;
+    editingTitle = null;
+    strip.innerHTML = '';
+    for (const id of state.order) {
+      const card = state.cards.get(id);
+      if (!card) continue;
+      const el = createCardEl(card);
+      card.el = el;
+      card.effectiveWidth = 0;
+      strip.appendChild(el);
+    }
+    app.dataset.sort = state.dynamicSort ? 'auto' : 'frozen';
+    document.documentElement.dataset.theme = state.theme;
+    app.dataset.viewport = state.viewport;
+    syncAllChrome();
+    if (typeof opts.scrollLeft === 'number') strip.scrollLeft = opts.scrollLeft;
+    updateFades();
+    if (state.focusedId) {
+      if (opts.reveal === false) {
+        /* explicitly stay put */
+      } else if (typeof opts.scrollLeft === 'number') {
+        strip.scrollLeft = opts.scrollLeft;
+      } else {
+        window.requestAnimationFrame(() => revealCard(state.focusedId));
+      }
+    }
+  }
+
+  function updateCardChrome(card) {
+    if (!card.el) return;
+    card.el.dataset.status = card.status;
+    card.el.dataset.mode = card.mode;
+    card.el.classList.remove('mode-claude', 'mode-codex', 'mode-shell');
+    card.el.classList.add(modeClass(card.mode));
+
+    const title = card.el.querySelector('.card-title');
+    if (title && !(editingTitle && editingTitle.card === card)) title.textContent = card.title;
+
+    const statusLabel = card.el.querySelector('.status-label');
+    if (statusLabel) statusLabel.textContent = card.statusLabel;
+
+    const tag = card.el.querySelector('.card-tag');
+    if (tag) {
+      if (card.tag) {
+        tag.textContent = card.tag;
+        tag.style.display = '';
+      } else {
+        tag.style.display = 'none';
+      }
+    }
+
+    const pin = card.el.querySelector('.width-pin');
+    if (pin) {
+      const pinText = pin.querySelector('.pin-text');
+      if (card.customWidth != null) {
+        pinText.textContent = Math.round(card.customWidth) + ' px';
+        pin.title = '已固定 ' + Math.round(card.customWidth) + ' px；窄屏会临时按画布夹紧，切回宽屏自动还原';
+      } else {
+        pinText.textContent = '';
+        pin.title = '';
+      }
+    }
+
+    const foot = card.el.querySelector('.stopped-foot span:last-child');
+    if (foot) foot.textContent = card.customWidth != null ? '宽度已固定 · 双击右边缘恢复' : '拖动右边缘可固定宽度';
+
+    card.el.setAttribute('aria-label', card.title + '，' + card.statusLabel + (card.customWidth != null ? '，已固定宽度 ' + Math.round(card.customWidth) + ' 像素' : ''));
+  }
+
+  function syncCardState(card) {
+    if (!card.el) return;
+    const isActive = card.id === state.focusedId;
+    const isCompact = card.el.classList.contains('compact');
+    const wide = stage.clientWidth >= 720;
+    const canReorder = !state.dynamicSort && state.order.length > 1;
+    const canHeaderDrag = !isCompact && !settingsOpen && (state.dynamicSort || (canReorder && (wide || isActive)));
+
+    card.el.classList.toggle('active', isActive);
+    card.el.classList.toggle('is-locked', card.customWidth != null);
+    card.el.setAttribute('aria-current', isActive ? 'true' : 'false');
+
+    const header = card.el.querySelector('.card-head');
+    if (header) {
+      header.classList.toggle('can-drag', canHeaderDrag);
+      header.title = canHeaderDrag
+        ? (state.dynamicSort ? '按住标题栏左右拖动可横向滚动画布' : '按住标题栏左右拖动可调整顺序')
+        : (isCompact ? '点击展开' : '');
+    }
+  }
+
+  function layoutCards() {
+    if (!state.cards.size) return;
+    const stageW = stage.clientWidth;
+    if (!stageW) return;
+    const narrow = stageW < 720;
+    const count = state.order.length;
+    const maxWidth = maxWidthFor(stageW);
+    const expandedWidth = expandedWidthFor(stageW);
+    const usable = Math.max(0, stageW - PAD * 2 - GAP * Math.max(0, count - 1));
+    const baseWidth = clamp(Math.round(usable / Math.max(1, count)), 220, 360);
+    const compactWidth = clamp(Math.round(stageW * 0.30), 112, 176);
+
+    for (const id of state.order) {
+      const card = state.cards.get(id);
+      if (!card || !card.el) continue;
+
+      let width;
+      let compact = false;
+      if (narrow && id !== state.focusedId) {
+        compact = true;
+        width = compactWidth;
+      } else if (card.customWidth != null) {
+        width = clamp(card.customWidth, expandedWidth, maxWidth);
+      } else if (narrow) {
+        width = Math.min(expandedWidth, maxWidth);
+      } else if (id === state.focusedId || id === state.hoveredId) {
+        width = Math.min(expandedWidth, maxWidth);
+      } else {
+        width = Math.min(baseWidth, maxWidth);
+      }
+
+      card.el.classList.toggle('is-locked', card.customWidth != null);
+      if (!(resizeState && resizeState.card === card)) {
+        const rounded = Math.round(width);
+        if (card.el.style.width !== rounded + 'px') card.el.style.width = rounded + 'px';
+        card.effectiveWidth = rounded;
+      }
+
+      card.el.classList.toggle('compact', compact);
+      const effective = card.effectiveWidth || width;
+      card.el.classList.toggle('is-tight', !compact && effective < 320);
+      card.el.classList.toggle('is-mid', !compact && effective >= 320 && effective < 400);
+      card.el.classList.toggle('is-clamped', card.customWidth != null && Math.abs(effective - card.customWidth) > 1);
+      if (!compact) card.el.classList.remove('is-at-min');
+      syncCardState(card);
+    }
+    updateFades();
+  }
+
+  function syncAllChrome() {
+    for (const id of state.order) {
+      const card = state.cards.get(id);
+      if (card) updateCardChrome(card);
+    }
+    layoutCards();
+    updateFooter();
+    updateSortUI();
+    syncSettings();
+  }
+
+  function updateFooter() {
+    if (!chips) return;
+    crumbCount.textContent = '· ' + state.order.length + ' 个会话';
+    chips.innerHTML = '';
+    for (const id of state.order) {
+      const card = state.cards.get(id);
+      if (!card) continue;
+      const slot = document.createElement('div');
+      slot.className = 'chip-slot';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'chip' + (id === state.focusedId ? ' active' : '');
+      button.title = card.title + ' · ' + card.statusLabel;
+      button.setAttribute('aria-label', '最近会话：' + card.title + '，' + card.statusLabel);
+      button.innerHTML =
+        '<span class="m ' + modeClass(card.mode) + '" aria-hidden="true">' + escapeHtml(card.glyph) + '</span>' +
+        '<span class="t">' + escapeHtml(card.short || card.title) + '</span>' +
+        '<span class="d" data-status="' + card.status + '" aria-hidden="true"></span>';
+      button.addEventListener('click', () => {
+        if (nowMs() < suppressClickUntil) return;
+        focusCard(id, { source: 'chip' });
+      });
+      slot.appendChild(button);
+      chips.appendChild(slot);
+    }
+
+    const locked = state.order.filter((id) => {
+      const card = state.cards.get(id);
+      return card && card.customWidth != null;
+    });
+    widthStat.classList.toggle('has-width', locked.length > 0);
+    widthStatText.textContent = '固定宽度 ' + locked.length;
+    statsDivider.style.display = locked.length ? '' : 'none';
+  }
+
+  function updateSortUI() {
+    app.dataset.sort = state.dynamicSort ? 'auto' : 'frozen';
+    sortChip.dataset.mode = state.dynamicSort ? 'auto' : 'frozen';
+    sortChipText.textContent = state.dynamicSort ? '自动排序' : '固定顺序';
+    sortChip.title = state.dynamicSort
+      ? '最近活动优先 · 点击打开设置 › 会话卡片'
+      : '已按此刻顺序冻结 · 点击打开设置 › 会话卡片';
+  }
+
+  function syncSettings() {
+    dynamicSortToggle.checked = state.dynamicSort;
+    dynamicSortDesc.textContent = state.dynamicSort ? ON_DESC : OFF_DESC;
+    dynamicSortState.dataset.on = String(state.dynamicSort);
+    dynamicSortStateText.textContent = state.dynamicSort ? '当前开启 · 最近活动优先' : '当前关闭 · 当前顺序已冻结';
+  }
+
+  function syncToolbar() {
+    document.documentElement.dataset.theme = state.theme;
+    app.dataset.viewport = state.viewport;
+    for (const button of themeSeg.querySelectorAll('button[data-theme-value]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.themeValue === state.theme));
+    }
+    for (const button of viewportSeg.querySelectorAll('button[data-viewport-value]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.viewportValue === state.viewport));
+    }
+  }
+
+  function captureRects() {
+    const rects = new Map();
+    for (const id of state.order) {
+      const card = state.cards.get(id);
+      if (card && card.el) rects.set(id, card.el.getBoundingClientRect().left);
+    }
+    return rects;
+  }
+
+  function playFlip(before) {
+    if (prefersReducedMotion()) return;
+    for (const id of state.order) {
+      const card = state.cards.get(id);
+      if (!card || !card.el || !before.has(id)) continue;
+      const dx = before.get(id) - card.el.getBoundingClientRect().left;
+      if (Math.abs(dx) < 1) continue;
+      if (card.el.animate) {
+        card.el.animate(
+          [{ transform: 'translateX(' + dx + 'px)' }, { transform: 'translateX(0)' }],
+          { duration: 270, easing: 'cubic-bezier(.2, .8, .2, 1)' }
+        );
+      }
+    }
+  }
+
+  function setOrder(nextOrder, options) {
+    const opts = options || {};
+    if (!Array.isArray(nextOrder) || nextOrder.length !== state.order.length) return false;
+    const before = opts.animate === false ? null : captureRects();
+    state.hoveredId = null;
+    clearHoverTimer();
+    suppressHoverUntil = nowMs() + 260;
+    const keepScroll = typeof opts.scrollLeft === 'number' ? opts.scrollLeft : strip.scrollLeft;
+    state.order = nextOrder.slice();
+    for (const id of state.order) {
+      const card = state.cards.get(id);
+      if (card && card.el) strip.appendChild(card.el);
+    }
+    layoutCards();
+    strip.scrollLeft = keepScroll;
+    if (before) playFlip(before);
+    updateFooter();
+    updateSortUI();
+    return true;
+  }
+
+  function sameOrder(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  function focusCard(id, options) {
+    const opts = options || {};
+    const card = state.cards.get(id);
+    if (!card) return;
+    const recordActivity = opts.recordActivity !== false;
+    const shouldSort = opts.sort !== false;
+    const shouldReveal = opts.reveal !== false;
+    const previous = state.focusedId;
+    const wasAt = state.order.indexOf(id);
+
+    state.focusedId = id;
+    if (recordActivity) card.activitySeq = ++state.clock;
+
+    let moved = false;
+    if (shouldSort && state.dynamicSort && wasAt > 0) {
+      const next = [id].concat(state.order.filter((item) => item !== id));
+      moved = setOrder(next, { animate: true });
+    }
+
+    layoutCards();
+    updateFooter();
+    if (shouldReveal) scheduleReveal(id);
+    if (previous === id && !moved) {
+      if (opts.feedback !== false) {
+        say('当前已经是「' + card.title + '」；' + (state.dynamicSort ? '自动排序保持最近活动优先。' : '固定顺序在第 ' + (state.order.indexOf(id) + 1) + ' 位。'), 'neutral');
+      }
+    } else if (opts.feedback !== false) {
+      if (state.dynamicSort) {
+        say('「' + card.title + '」产生交互，' + (moved ? '自动排序把它移到最左（第 1 位）。' : '已在最左（第 1 位）。'), 'accent');
+      } else {
+        say('当前：「' + card.title + '」；固定顺序没有变化（第 ' + (state.order.indexOf(id) + 1) + ' 位）。', 'ok');
+      }
+    }
+    persist();
+  }
+
+  function moveCardBy(id, delta) {
+    if (state.dynamicSort) {
+      say('自动排序开启时，标题栏拖动只横向滚动画布；关闭开关后才能手动换位。', 'neutral');
+      return;
+    }
+    const from = state.order.indexOf(id);
+    if (from < 0) return;
+    const to = clamp(from + delta, 0, state.order.length - 1);
+    if (to === from) return;
+    const next = state.order.slice();
+    next.splice(from, 1);
+    next.splice(to, 0, id);
+    setOrder(next, { animate: true });
+    const card = state.cards.get(id);
+    say('已把「' + card.title + '」移到第 ' + (to + 1) + ' 位；固定顺序已保存（重启保持）。', 'ok');
+    persist();
+  }
+
+  function setTheme(theme, options) {
+    const opts = options || {};
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = state.theme;
+    syncToolbar();
+    if (opts.persist !== false) persist();
+    if (opts.feedback !== false) {
+      say('已切换到' + (state.theme === 'dark' ? '深色' : '浅色') + '主题：重点看右边缘高亮线、拖动浮标与换位插入线的对比度。', 'accent');
+    }
+  }
+
+  function setViewport(mode, options) {
+    const opts = options || {};
+    if (restarting) return;
+    if (resizeState) cleanupResize();
+    if (headerDrag) cleanupHeaderDrag();
+    closeMenu();
+    window.clearTimeout(viewportTimer);
+    state.hoveredId = null;
+    clearHoverTimer();
+    suppressHoverUntil = nowMs() + 240;
+    state.viewport = mode === 'narrow' ? 'narrow' : 'wide';
+    app.dataset.viewport = state.viewport;
+    syncToolbar();
+    if (opts.persist !== false) persist();
+
+    window.requestAnimationFrame(() => {
+      layoutCards();
+      updateFades();
+    });
+
+    viewportTimer = window.setTimeout(() => {
+      layoutCards();
+      updateFades();
+      if (state.focusedId) revealCard(state.focusedId);
+      if (opts.feedback !== false) {
+        if (state.viewport === 'narrow') {
+          const maxWidth = maxWidthFor(stage.clientWidth);
+          const minWidth = expandedWidthFor(stage.clientWidth);
+          const focused = state.cards.get(state.focusedId);
+          let text = '已切到 680px 窄屏：未聚焦卡折叠为摘要条，聚焦卡展开，折叠条点击即可聚焦。';
+          if (focused && focused.customWidth != null && focused.customWidth > maxWidth + 1) {
+            text += '「' + focused.title + '」保存的 ' + Math.round(focused.customWidth) + 'px 已临时夹紧到 ' + Math.round(maxWidth) + 'px，切回宽屏自动还原。';
+          } else if (focused && focused.customWidth != null && focused.customWidth < minWidth - 1) {
+            text += '「' + focused.title + '」保存的 ' + Math.round(focused.customWidth) + 'px 低于当前展开宽度，按 ' + Math.round(minWidth) + 'px 渲染，原始值保留。';
+          }
+          say(text, 'accent');
+        } else {
+          const locked = state.order
+            .map((id) => state.cards.get(id))
+            .filter((card) => card && card.customWidth != null);
+          let text = '已切回 1240px 宽屏：4 张卡恢复列宽，未锁定卡继续自动伸缩。';
+          if (locked.length) {
+            text += '锁定宽度：' + locked.map((card) => {
+              const saved = Math.round(card.customWidth);
+              const rendered = Math.round(card.effectiveWidth || saved);
+              return rendered !== saved ? saved + 'px（当前展开 ' + rendered + 'px）' : saved + 'px';
+            }).join('、') + '。';
+          }
+          say(text, 'accent');
+        }
+      }
+    }, prefersReducedMotion() ? 40 : 430);
+  }
+
+  function setDynamicSort(enabled, options) {
+    const opts = options || {};
+    if (enabled === state.dynamicSort) {
+      syncSettings();
+      return;
+    }
+    if (enabled) {
+      state.dynamicSort = true;
+      const next = state.order.slice().sort((a, b) => {
+        const ca = state.cards.get(a);
+        const cb = state.cards.get(b);
+        return ((cb.activitySeq || 0) - (ca.activitySeq || 0)) ||
+          ((ca.createdSeq || 0) - (cb.createdSeq || 0)) ||
+          a.localeCompare(b);
+      });
+      if (!sameOrder(next, state.order)) setOrder(next, { animate: true });
+      syncAllChrome();
+      if (state.focusedId) scheduleReveal(state.focusedId);
+      if (opts.persist !== false) persist();
+      if (opts.feedback !== false) {
+        say('已恢复按最近活动排序：按活动记录重新排列 ' + state.order.length + ' 张卡片。', 'accent');
+      }
+    } else {
+      state.dynamicSort = false;
+      /* Freeze exactly what is on screen. No setOrder, no scroll, no width reset. */
+      syncAllChrome();
+      if (opts.persist !== false) persist();
+      if (opts.feedback !== false) {
+        say('关闭动态排序：已按此刻顺序冻结 ' + state.order.length + ' 张卡片（无跳动）。', 'ok');
+      }
+    }
+  }
+
+  function onHeaderPointerDown(event, card, header) {
+    if (event.button !== 0) return;
+    if (restarting || settingsOpen || menuOpen || resizeState || headerDrag) return;
+    if (editingTitle && editingTitle.card === card) return;
+    if (card.el.classList.contains('compact')) return;
+    if (event.target.closest('input, button, .resize-zone, .width-pin')) return;
+
+    const wide = stage.clientWidth >= 720;
+    const reorderEnabled = !state.dynamicSort && state.order.length > 1;
+    const eligibleReorder = reorderEnabled && (wide || state.focusedId === card.id);
+    const allowPan = state.dynamicSort;
+    if (!eligibleReorder && !allowPan) return;
+
+    headerDrag = {
+      mode: eligibleReorder ? 'reorder' : 'pan',
+      card,
+      header,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      scrollStart: strip.scrollLeft,
+      pointerX: event.clientX,
+      pointerY: event.clientY,
+      active: false,
+      target: 0
+    };
+    card.el.classList.add('is-press');
+    try { header.setPointerCapture(event.pointerId); } catch (error) { /* no-op */ }
+  }
+
+  function onHeaderPointerMove(event) {
+    if (!headerDrag || event.pointerId !== headerDrag.pointerId) return;
+    const dx = event.clientX - headerDrag.startX;
+    const dy = event.clientY - headerDrag.startY;
+    headerDrag.pointerX = event.clientX;
+    headerDrag.pointerY = event.clientY;
+
+    if (!headerDrag.active) {
+      if (Math.abs(dx) <= 6) return;
+      headerDrag.active = true;
+      suppressClickUntil = nowMs() + 500;
+      headerDrag.header.classList.add('is-panning');
+      if (headerDrag.mode === 'reorder') {
+        beginReorder(headerDrag);
+      } else {
+        document.body.classList.add('is-panning-card');
+      }
+    }
+
+    if (event.cancelable) event.preventDefault();
+
+    if (headerDrag.mode === 'pan') {
+      const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+      strip.scrollLeft = clamp(headerDrag.scrollStart - dx, 0, max);
+      updateFades();
+    } else {
+      updateReorder(headerDrag.pointerX, headerDrag.pointerY);
+    }
+  }
+
+  function beginReorder(drag) {
+    drag.card.el.classList.add('is-reordering');
+    document.body.classList.add('is-reordering-card');
+    dragGhostBadge.className = 'mode-badge ' + modeClass(drag.card.mode);
+    dragGhostBadge.textContent = drag.card.glyph;
+    dragGhostTitle.textContent = drag.card.title;
+    dragGhost.classList.add('show');
+    const gx = clamp(drag.pointerX + 16, 8, window.innerWidth - 160);
+    const gy = clamp(drag.pointerY + 18, 8, window.innerHeight - 56);
+    dragGhost.style.transform = 'translate3d(' + gx + 'px, ' + gy + 'px, 0)';
+    updateReorder(drag.pointerX, drag.pointerY);
+    startReorderScroll();
+  }
+
+  function updateReorder(pointerX, pointerY) {
+    if (!headerDrag || headerDrag.mode !== 'reorder' || !headerDrag.active) return;
+    const gx = clamp(pointerX + 16, 8, window.innerWidth - 160);
+    const gy = clamp(pointerY + 18, 8, window.innerHeight - 56);
+    dragGhost.style.transform = 'translate3d(' + gx + 'px, ' + gy + 'px, 0)';
+
+    const source = headerDrag.card;
+    const others = state.order
+      .filter((id) => id !== source.id)
+      .map((id) => state.cards.get(id))
+      .filter((card) => card && card.el);
+
+    const rects = others.map((card) => card.el.getBoundingClientRect());
+    let target = 0;
+    for (let i = 0; i < rects.length; i += 1) {
+      const center = rects[i].left + rects[i].width / 2;
+      if (pointerX > center) target = i + 1;
+    }
+    headerDrag.target = target;
+
+    const stageRect = stage.getBoundingClientRect();
+    let lineX;
+    if (rects.length === 0) {
+      lineX = stageRect.width / 2;
+    } else if (target === 0) {
+      lineX = rects[0].left - stageRect.left - GAP / 2;
+    } else if (target >= rects.length) {
+      lineX = rects[rects.length - 1].right - stageRect.left + GAP / 2;
+    } else {
+      lineX = ((rects[target - 1].right + rects[target].left) / 2) - stageRect.left;
+    }
+    dropLine.style.left = clamp(lineX, 6, stageRect.width - 6) + 'px';
+    dropLine.classList.add('show');
+  }
+
+  function startReorderScroll() {
+    if (scrollRaf) return;
+    const tick = () => {
+      scrollRaf = 0;
+      if (!headerDrag || !headerDrag.active || headerDrag.mode !== 'reorder') return;
+      const rect = stage.getBoundingClientRect();
+      const edge = 56;
+      const x = headerDrag.pointerX;
+      let delta = 0;
+      if (x < rect.left + edge) {
+        delta = -Math.min(14, 2 + ((rect.left + edge - x) / edge) * 12);
+      } else if (x > rect.right - edge) {
+        delta = Math.min(14, 2 + ((x - (rect.right - edge)) / edge) * 12);
+      }
+      if (delta) {
+        const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+        const before = strip.scrollLeft;
+        strip.scrollLeft = clamp(strip.scrollLeft + delta, 0, max);
+        if (strip.scrollLeft !== before) {
+          updateFades();
+          updateReorder(headerDrag.pointerX, headerDrag.pointerY);
+        }
+      }
+      scrollRaf = window.requestAnimationFrame(tick);
+    };
+    scrollRaf = window.requestAnimationFrame(tick);
+  }
+
+  function finishHeaderDrag() {
+    if (!headerDrag) return;
+    const drag = headerDrag;
+    if (drag.active) {
+      if (drag.mode === 'reorder') {
+        finishReorder(drag);
+      } else {
+        say('已横向滚动画布。自动排序开启时，按住标题栏拖动保持原有滚动画布行为。', 'neutral');
+      }
+    }
+    cleanupHeaderDrag();
+  }
+
+  function finishReorder(drag) {
+    const sourceId = drag.card.id;
+    const others = state.order.filter((id) => id !== sourceId);
+    const target = clamp(drag.target, 0, others.length);
+    const next = others.slice();
+    next.splice(target, 0, sourceId);
+    if (sameOrder(next, state.order)) {
+      say('「' + drag.card.title + '」保持原位，固定顺序没有变化。', 'neutral');
+      return;
+    }
+    setOrder(next, { animate: true });
+    persist();
+    say('已把「' + drag.card.title + '」拖到第 ' + (state.order.indexOf(sourceId) + 1) + ' 位；固定顺序已保存（重启保持）。', 'ok');
+  }
+
+  function cleanupHeaderDrag() {
+    state.hoveredId = null;
+    clearHoverTimer();
+    suppressHoverUntil = nowMs() + 180;
+    if (scrollRaf) {
+      window.cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+    if (!headerDrag) {
+      dragGhost.classList.remove('show');
+      dropLine.classList.remove('show');
+      return;
+    }
+    const drag = headerDrag;
+    drag.header.classList.remove('is-panning');
+    drag.card.el.classList.remove('is-press', 'is-reordering');
+    document.body.classList.remove('is-reordering-card', 'is-panning-card');
+    dragGhost.classList.remove('show');
+    dropLine.classList.remove('show');
+    try { drag.header.releasePointerCapture(drag.pointerId); } catch (error) { /* no-op */ }
+    headerDrag = null;
+  }
+
+  function cancelHeaderDrag(options) {
+    const opts = options || {};
+    const hadActive = headerDrag && headerDrag.active;
+    const mode = headerDrag ? headerDrag.mode : null;
+    cleanupHeaderDrag();
+    if (hadActive && opts.announce !== false) {
+      say(mode === 'pan' ? '已取消拖动画布。' : '已取消换位，卡片顺序没有变化。', 'neutral');
+    }
+  }
+
+  function onResizePointerDown(event, card, zone) {
+    if (event.button !== 0) return;
+    if (restarting || settingsOpen || menuOpen || resizeState || headerDrag) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeMenu();
+
+    const viewport = stage.clientWidth;
+    const minWidth = expandedWidthFor(viewport);
+    const maxWidth = maxWidthFor(viewport);
+    const renderedWidth = Math.round(card.effectiveWidth || card.el.getBoundingClientRect().width);
+    const startWidth = clamp(Math.max(renderedWidth, minWidth), minWidth, maxWidth);
+    resizeState = {
+      card,
+      zone,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      lastClientX: event.clientX,
+      renderedStartWidth: renderedWidth,
+      startWidth,
+      startScrollLeft: strip.scrollLeft,
+      currentWidth: startWidth,
+      minWidth,
+      maxWidth,
+      moved: false,
+      atMin: false,
+      atMax: false
+    };
+    card.el.classList.add('is-resizing');
+    document.body.classList.add('is-resizing-card');
+    suppressClickUntil = nowMs() + 500;
+    updateResizeBadge(renderedWidth, { initial: true, minWidth, maxWidth });
+    try { zone.setPointerCapture(event.pointerId); } catch (error) { /* no-op */ }
+    startResizeScroll();
+  }
+
+  function applyResizeFromPointer(clientX) {
+    if (!resizeState) return;
+    const resize = resizeState;
+    const minWidth = expandedWidthFor(stage.clientWidth);
+    const maxWidth = maxWidthFor(stage.clientWidth);
+    resize.minWidth = minWidth;
+    resize.maxWidth = maxWidth;
+    const scrollDelta = strip.scrollLeft - resize.startScrollLeft;
+    const raw = resize.startWidth + (clientX - resize.startX) + scrollDelta;
+    const width = clamp(raw, minWidth, maxWidth);
+    const rounded = Math.round(width);
+    const atMin = rounded <= minWidth;
+    const atMax = rounded >= maxWidth;
+
+    resize.currentWidth = width;
+    resize.atMin = atMin;
+    resize.atMax = atMax;
+    if (Math.abs(clientX - resize.startX) > 1 || Math.abs(scrollDelta) > 1) resize.moved = true;
+
+    resize.card.el.style.width = rounded + 'px';
+    resize.card.effectiveWidth = rounded;
+    resize.card.el.classList.toggle('is-tight', rounded < 320);
+    resize.card.el.classList.toggle('is-mid', rounded >= 320 && rounded < 400);
+    resize.card.el.classList.toggle('is-at-min', atMin);
+    updateResizeBadge(width, { atMin, atMax, minWidth, maxWidth });
+    updateFades();
+  }
+
+  function startResizeScroll() {
+    if (resizeRaf) return;
+    const tick = () => {
+      resizeRaf = 0;
+      if (!resizeState) return;
+      if (!resizeState.moved) {
+        resizeRaf = window.requestAnimationFrame(tick);
+        return;
+      }
+      const rect = stage.getBoundingClientRect();
+      const edge = 44;
+      const x = resizeState.lastClientX;
+      let delta = 0;
+      if (x < rect.left + edge) {
+        delta = -Math.min(12, 2 + ((rect.left + edge - x) / edge) * 10);
+      } else if (x > rect.right - edge) {
+        delta = Math.min(12, 2 + ((x - (rect.right - edge)) / edge) * 10);
+      }
+      if (delta) {
+        if (delta > 0 && resizeState.currentWidth >= resizeState.maxWidth - 0.5) delta = 0;
+        if (delta < 0 && resizeState.currentWidth <= resizeState.minWidth + 0.5) delta = 0;
+      }
+      if (delta) {
+        const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+        const before = strip.scrollLeft;
+        strip.scrollLeft = clamp(strip.scrollLeft + delta, 0, max);
+        if (strip.scrollLeft !== before) {
+          updateFades();
+          applyResizeFromPointer(resizeState.lastClientX);
+        }
+      }
+      resizeRaf = window.requestAnimationFrame(tick);
+    };
+    resizeRaf = window.requestAnimationFrame(tick);
+  }
+
+  function updateResizeBadge(width, flags) {
+    if (!resizeState) return;
+    const f = flags || {};
+    const card = resizeState.card;
+    const cardRect = card.el.getBoundingClientRect();
+    const stageRect = stage.getBoundingClientRect();
+
+    const minWidth = f.minWidth != null ? f.minWidth : resizeState.minWidth;
+    const maxWidth = f.maxWidth != null ? f.maxWidth : resizeState.maxWidth;
+    resizeBadgeMain.textContent = Math.round(width) + ' px';
+    if (f.initial && Math.round(width) < minWidth) {
+      resizeBadgeSub.textContent = '拖动后不低于展开宽度 ' + minWidth + ' px';
+    } else if (f.atMin) {
+      resizeBadgeSub.textContent = '最小（展开宽度）' + minWidth + ' px · 松手固定';
+    } else if (f.atMax) {
+      resizeBadgeSub.textContent = '画布上限 ' + maxWidth + ' px · 松手固定';
+    } else if (width > AUTO_MAX_WIDTH) {
+      resizeBadgeSub.textContent = '已突破 620 px 自动上限';
+    } else {
+      resizeBadgeSub.textContent = '拖动调整 · Esc 取消';
+    }
+    resizeBadge.classList.toggle('at-limit', Boolean(f.atMin || f.atMax));
+    resizeBadge.classList.add('show');
+
+    const badgeWidth = resizeBadge.offsetWidth || 90;
+    const left = clamp(cardRect.right - stageRect.left - 10, badgeWidth + 8, stageRect.width - 8);
+    const top = clamp(cardRect.top - stageRect.top + 54, 8, stageRect.height - 56);
+    resizeBadge.style.left = left + 'px';
+    resizeBadge.style.top = top + 'px';
+  }
+
+  function finishResize() {
+    if (!resizeState) return;
+    const resize = resizeState;
+    const card = resize.card;
+    const minWidth = expandedWidthFor(stage.clientWidth);
+    const maxWidth = maxWidthFor(stage.clientWidth);
+    const finalWidth = Math.round(clamp(resize.currentWidth, minWidth, maxWidth));
+    const changed = Math.abs(finalWidth - resize.renderedStartWidth) >= 1;
+    const reachedLimit = finalWidth <= minWidth + 0.5 || finalWidth >= maxWidth - 0.5;
+    const moved = resize.moved;
+    /* A drag that ends on either stop locks even when the card was already at
+       that width; the badge promises “松手固定”. */
+    const commit = moved && (changed || reachedLimit);
+
+    /* Commit before cleanup so the card does not flash back to its automatic width. */
+    if (commit) card.customWidth = finalWidth;
+    cleanupResize();
+
+    if (commit) {
+      card.el.classList.add('is-locked', 'just-locked');
+      window.setTimeout(() => card.el.classList.remove('just-locked'), 760);
+      updateCardChrome(card);
+      syncCardStatesOnly();
+      updateFooter();
+      persist();
+      let suffix = '';
+      if (finalWidth <= minWidth) suffix = '，已到达最小（展开宽度）' + minWidth + 'px';
+      else if (finalWidth > AUTO_MAX_WIDTH) suffix = '，已突破 620px 自动上限';
+      say('已固定「' + card.title + '」宽度为 ' + finalWidth + 'px' + suffix + '（重启保持）。双击右边缘或右键标题栏可恢复自动宽度。', 'ok');
+    } else if (moved) {
+      say('「' + card.title + '」宽度没有变化，仍是 ' + Math.round(resize.currentWidth) + 'px。', 'neutral');
+    }
+  }
+
+  function cleanupResize() {
+    state.hoveredId = null;
+    clearHoverTimer();
+    suppressHoverUntil = nowMs() + 180;
+    if (resizeRaf) {
+      window.cancelAnimationFrame(resizeRaf);
+      resizeRaf = 0;
+    }
+    resizeBadge.classList.remove('show', 'at-limit');
+    if (!resizeState) return;
+    const resize = resizeState;
+    resize.card.el.classList.remove('is-resizing', 'is-at-min');
+    document.body.classList.remove('is-resizing-card');
+    try { resize.zone.releasePointerCapture(resize.pointerId); } catch (error) { /* no-op */ }
+    resizeState = null;
+    layoutCards();
+  }
+
+  function cancelResize(options) {
+    const opts = options || {};
+    if (!resizeState) return;
+    const card = resizeState.card;
+    const startWidth = resizeState.startWidth;
+    cleanupResize();
+    if (opts.announce !== false) {
+      const restored = card.customWidth != null
+        ? '保持原来的固定宽度 ' + Math.round(card.customWidth) + 'px'
+        : '恢复自动宽度 ' + Math.round(card.effectiveWidth || startWidth) + 'px';
+      say('已取消拖拽，' + restored + '。', 'neutral');
+    }
+  }
+
+  function onResizeDoubleClick(event, card) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (card.customWidth == null) {
+      say('「' + card.title + '」当前已经是自动宽度。', 'neutral');
+      return;
+    }
+    restoreAutomaticWidth(card);
+  }
+
+  function restoreAutomaticWidth(card) {
+    if (card.customWidth == null) return;
+    const oldWidth = Math.round(card.customWidth);
+    card.customWidth = null;
+    card.el.classList.remove('is-locked', 'just-locked');
+    card.el.classList.add('restoring');
+    updateCardChrome(card);
+    layoutCards();
+    syncCardStatesOnly();
+    updateFooter();
+    persist();
+    window.setTimeout(() => card.el.classList.remove('restoring'), 450);
+    say('已恢复「' + card.title + '」自动宽度（原 ' + oldWidth + 'px）：重新随悬停与聚焦伸缩。', 'ok');
+  }
+
+  function syncCardStatesOnly() {
+    for (const id of state.order) syncCardState(state.cards.get(id));
+  }
+
+  function onHeaderContextMenu(event, card) {
+    if (restarting || settingsOpen) return;
+    event.preventDefault();
+    if (card.el.classList.contains('compact')) {
+      say('窄屏折叠条点击即可聚焦展开；拖动换位请用展开卡片的标题栏。', 'neutral');
+      return;
+    }
+    if (card.kind === 'stopped') {
+      say('已停止会话不弹出标题栏菜单；双击右边缘即可恢复自动宽度。', 'neutral');
+      return;
+    }
+    openCardMenu(card, event.clientX, event.clientY);
+  }
+
+  function openCardMenu(card, x, y) {
+    closeMenu();
+    menuCard = card;
+    const canRestore = card.customWidth != null;
+    contextMenu.innerHTML =
+      '<button type="button" class="menu-item" role="menuitem" data-action="rename">' +
+        '<span class="mi-ico"><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="m3 11.6.6-2.8 6.3-6.3 2.2 2.2-6.3 6.3-2.8.6Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="m9.2 3.2 2.2 2.2" stroke="currentColor" stroke-width="1.2"/></svg></span>' +
+        '<span class="mi-label">重命名</span>' +
+      '</button>' +
+      (canRestore ? '<button type="button" class="menu-item" role="menuitem" data-action="restore">' +
+        '<span class="mi-ico"><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.2 6.5h8.2a2.2 2.2 0 0 1 0 4.4H9.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="m5.5 3.8-2.3 2.7 2.3 2.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>' +
+        '<span class="mi-label">恢复自动宽度</span>' +
+        '<span class="mi-hint">' + Math.round(card.customWidth) + ' px</span>' +
+      '</button>' : '') +
+      '<div class="menu-separator" role="separator"></div>' +
+      '<button type="button" class="menu-item" role="menuitem" data-action="settings">' +
+        '<span class="mi-ico"><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><rect x="2.2" y="2.6" width="4.2" height="4.2" rx="1" stroke="currentColor" stroke-width="1.15"/><rect x="9.6" y="2.6" width="4.2" height="4.2" rx="1" stroke="currentColor" stroke-width="1.15"/><rect x="2.2" y="9.2" width="4.2" height="4.2" rx="1" stroke="currentColor" stroke-width="1.15"/><rect x="9.6" y="9.2" width="4.2" height="4.2" rx="1" stroke="currentColor" stroke-width="1.15"/></svg></span>' +
+        '<span class="mi-label">会话卡片设置…</span>' +
+      '</button>';
+
+    contextMenu.classList.add('open');
+    contextMenu.setAttribute('aria-hidden', 'false');
+    menuOpen = true;
+    const width = contextMenu.offsetWidth || 194;
+    const height = contextMenu.offsetHeight || 120;
+    contextMenu.style.left = clamp(x, 8, window.innerWidth - width - 8) + 'px';
+    contextMenu.style.top = clamp(y, 8, window.innerHeight - height - 8) + 'px';
+    const first = contextMenu.querySelector('.menu-item');
+    if (first) first.focus();
+  }
+
+  function closeMenu() {
+    if (!menuOpen && !contextMenu.classList.contains('open')) return;
+    contextMenu.classList.remove('open');
+    contextMenu.setAttribute('aria-hidden', 'true');
+    menuOpen = false;
+    menuCard = null;
+  }
+
+  contextMenu.addEventListener('click', (event) => {
+    const item = event.target.closest('.menu-item');
+    if (!item) return;
+    const card = menuCard;
+    const action = item.dataset.action;
+    closeMenu();
+    if (!card) return;
+    if (action === 'rename') beginRename(card);
+    else if (action === 'restore') restoreAutomaticWidth(card);
+    else if (action === 'settings') openSettings();
+  });
+
+  function beginRename(card) {
+    if (!card || card.kind === 'stopped') return;
+    closeMenu();
+    const title = card.el.querySelector('.card-title');
+    if (!title || (editingTitle && editingTitle.card === card)) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'card-title-input';
+    input.value = card.title;
+    input.maxLength = 40;
+    input.setAttribute('aria-label', '重命名会话卡片');
+    title.replaceWith(input);
+    editingTitle = { card, input, original: card.title, done: false };
+    card.el.classList.add('is-renaming');
+
+    input.addEventListener('pointerdown', (event) => event.stopPropagation());
+    input.addEventListener('click', (event) => event.stopPropagation());
+    input.addEventListener('dblclick', (event) => event.stopPropagation());
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        commitRename();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelRename();
+      }
+    });
+    input.addEventListener('blur', () => {
+      if (editingTitle && editingTitle.input === input && !editingTitle.done) commitRename();
+    });
+    window.requestAnimationFrame(() => {
+      input.focus();
+      input.select();
+    });
+  }
+
+  function replaceTitleInput(card, value) {
+    if (!editingTitle || editingTitle.card !== card) return;
+    const input = editingTitle.input;
+    const span = document.createElement('span');
+    span.className = 'card-title';
+    span.textContent = value;
+    if (input.parentNode) input.replaceWith(span);
+    editingTitle = null;
+    card.el.classList.remove('is-renaming');
+    updateCardChrome(card);
+  }
+
+  function commitRename() {
+    if (!editingTitle || editingTitle.done) return;
+    const editing = editingTitle;
+    editing.done = true;
+    const value = editing.input.value.trim();
+    if (!value) {
+      replaceTitleInput(editing.card, editing.original);
+      say('名称不能为空，已保留原名。', 'warn');
+      return;
+    }
+    const changed = value !== editing.original;
+    editing.card.title = value;
+    editing.card.short = value.length > 8 ? value.slice(0, 7) + '…' : value;
+    replaceTitleInput(editing.card, value);
+    updateFooter();
+    persist();
+    if (changed) say('已重命名为「' + value + '」。', 'ok');
+    else say('名称没有变化。', 'neutral');
+  }
+
+  function cancelRename() {
+    if (!editingTitle || editingTitle.done) return;
+    const editing = editingTitle;
+    editing.done = true;
+    replaceTitleInput(editing.card, editing.original);
+    say('已取消重命名。', 'neutral');
+  }
+
+  function openSettings(options) {
+    const opts = options || {};
+    if (settingsOpen || restarting) return;
+    if (headerDrag) cleanupHeaderDrag();
+    if (resizeState) cleanupResize();
+    closeMenu();
+    closeRenameIfNeeded();
+    state.hoveredId = null;
+    clearHoverTimer();
+    suppressHoverUntil = nowMs() + 200;
+    settingsOpen = true;
+    lastFocusBeforeSettings = document.activeElement;
+    syncSettings();
+    settingsLayer.classList.add('open');
+    settingsLayer.setAttribute('aria-hidden', 'false');
+    try { settingsClose.focus({ preventScroll: true }); } catch (error) { settingsClose.focus(); }
+    window.setTimeout(() => {
+      if (!settingsOpen) return;
+      try { settingsClose.focus({ preventScroll: true }); } catch (error) { /* no-op */ }
+    }, 70);
+    if (opts.feedback !== false) {
+      say('已打开设置 › 通用 › 会话卡片。开关切换会立即作用到画布。', 'accent');
+    }
+  }
+
+  function closeSettings(options) {
+    const opts = options || {};
+    if (!settingsOpen) return;
+    settingsOpen = false;
+    settingsLayer.classList.remove('open');
+    settingsLayer.setAttribute('aria-hidden', 'true');
+    if (lastFocusBeforeSettings && lastFocusBeforeSettings.focus) {
+      try { lastFocusBeforeSettings.focus({ preventScroll: true }); } catch (error) { /* no-op */ }
+    }
+    lastFocusBeforeSettings = null;
+    if (opts.feedback) {
+      say(state.dynamicSort ? '已关闭设置；画布仍按最近活动自动排序。' : '已关闭设置；固定顺序保持关闭时的位置，没有跳动。', 'neutral');
+    }
+  }
+
+  function closeRenameIfNeeded() {
+    if (editingTitle) cancelRename();
+  }
+
+  function simulateActivity() {
+    if (restarting) return;
+    if (headerDrag) cleanupHeaderDrag();
+    if (resizeState) cleanupResize();
+    closeMenu();
+    const activeIds = state.order.filter((id) => {
+      const card = state.cards.get(id);
+      return card && card.kind === 'active';
+    });
+    if (!activeIds.length) {
+      say('当前没有可交互的运行中卡片。', 'warn');
+      return;
+    }
+    const focusedAt = state.order.indexOf(state.focusedId);
+    let targetId = activeIds.find((id) => id !== state.focusedId && state.order.indexOf(id) > focusedAt);
+    if (!targetId) targetId = activeIds.find((id) => id !== state.focusedId);
+    if (!targetId) targetId = activeIds[0];
+    const card = state.cards.get(targetId);
+    if (!card) return;
+
+    const line = activityLine(card);
+    card.term = (card.term || '') + line;
+    const term = card.el.querySelector('.term');
+    if (term) term.insertAdjacentHTML('beforeend', line);
+    card.el.classList.remove('activity-flash');
+    void card.el.offsetWidth;
+    card.el.classList.add('activity-flash');
+    window.setTimeout(() => card.el.classList.remove('activity-flash'), 1300);
+
+    const fixed = !state.dynamicSort;
+    focusCard(targetId, { source: 'activity', feedback: false, reveal: !fixed });
+    if (fixed) {
+      say('「' + card.title + '」产生一次交互；固定顺序未变（仍在第 ' + (state.order.indexOf(targetId) + 1) + ' 位）。', 'ok');
+    } else {
+      say('「' + card.title + '」产生一次交互，自动排序把它移到最左（第 1 位）。', 'accent');
+    }
+  }
+
+  function activityLine(card) {
+    if (card.mode === 'shell') {
+      return '<div class="ln interact"><span class="who">matou %</span> pnpm test:tooling</div>';
+    }
+    if (card.mode === 'codex') {
+      return '<div class="ln interact"><span class="who">&gt;</span> 再补一组边界用例</div>';
+    }
+    return '<div class="ln interact"><span class="who">&gt;</span> 继续，先补幂等键</div>';
+  }
+
+  function addCard(options) {
+    if (restarting) return;
+    const opts = options || {};
+    if (headerDrag) cleanupHeaderDrag();
+    if (resizeState) cleanupResize();
+    closeMenu();
+    state.counter += 1;
+    const n = state.counter;
+    const id = 'new-' + n;
+    const useShell = n % 2 === 0;
+    const card = {
+      id,
+      title: '新会话 ' + n,
+      short: '新会话 ' + n,
+      mode: useShell ? 'shell' : 'codex',
+      glyph: useShell ? 'S' : 'X',
+      status: 'idle',
+      statusLabel: '空闲',
+      kind: 'active',
+      tag: '',
+      customWidth: null,
+      activitySeq: 0,
+      createdSeq: n,
+      term: '<div class="ln"><span class="dim">&gt;</span> 新会话已创建</div>' +
+        '<div class="ln">• 工作目录 ~/matou</div>' +
+        '<div class="ln dim">等待第一条指令</div>' +
+        '<div class="ln"><span class="dim">&gt;</span> <span class="cursor"></span></div>',
+      el: null,
+      effectiveWidth: 0
+    };
+    state.cards.set(id, card);
+    state.order.push(id);
+    const el = createCardEl(card);
+    card.el = el;
+    el.classList.add('enter');
+    el.addEventListener('animationend', () => el.classList.remove('enter'), { once: true });
+    strip.appendChild(el);
+    layoutCards();
+    focusCard(id, { recordActivity: false, sort: false, reveal: true, feedback: false });
+    updateFooter();
+    persist();
+    if (opts.feedback !== false) {
+      if (state.dynamicSort) {
+        say('新建「' + card.title + '」已按创建顺序排到最右（第 ' + (state.order.indexOf(id) + 1) + ' 位）；产生交互后会自动移到最左。', 'accent');
+      } else {
+        say('新建「' + card.title + '」已按创建顺序排到最右（第 ' + (state.order.indexOf(id) + 1) + ' 位）；固定顺序保持不变。', 'ok');
+      }
+    }
+  }
+
+  function simulateRestart() {
+    if (restarting) return;
+    if (headerDrag) cleanupHeaderDrag();
+    if (resizeState) cleanupResize();
+    closeMenu();
+    closeSettings({ feedback: false });
+    restarting = true;
+    const snapshot = serialize();
+    snapshot.scrollLeft = strip.scrollLeft;
+    writeSnapshot(snapshot);
+    restartVeil.classList.add('show');
+    restartVeil.setAttribute('aria-hidden', 'false');
+    window.clearTimeout(restartTimer);
+    restartTimer = window.setTimeout(() => {
+      const stored = readStored();
+      let ok = false;
+      if (stored) ok = applySnapshot(stored);
+      if (!ok) {
+        /* Keep the current in-memory board if storage is unavailable. */
+        restartVeil.classList.remove('show');
+        restartVeil.setAttribute('aria-hidden', 'true');
+        restarting = false;
+        say('重启模拟完成，但本地存储不可用，已按当前内存状态重新加载。', 'warn');
+        return;
+      }
+      document.documentElement.dataset.theme = state.theme;
+      app.dataset.viewport = state.viewport;
+      syncToolbar();
+      syncSettings();
+      mountBoard({ scrollLeft: typeof stored.scrollLeft === 'number' ? stored.scrollLeft : null });
+      layoutCards();
+      updateFades();
+      restartVeil.classList.remove('show');
+      restartVeil.setAttribute('aria-hidden', 'true');
+      restarting = false;
+
+      const locked = state.order
+        .map((id) => state.cards.get(id))
+        .filter((card) => card && card.customWidth != null);
+      const stageMax = maxWidthFor(stage.clientWidth);
+      const expandedWidth = expandedWidthFor(stage.clientWidth);
+      const bits = [];
+      if (locked.length) {
+        bits.push('恢复 ' + locked.map((card) => {
+          const saved = Math.round(card.customWidth);
+          const rendered = Math.round(card.effectiveWidth || clamp(card.customWidth, expandedWidth, stageMax));
+          return card.title + ' ' + saved + 'px' + (rendered !== saved ? '（当前显示 ' + rendered + 'px）' : '');
+        }).join('、'));
+      } else {
+        bits.push('没有固定宽度');
+      }
+      bits.push(state.dynamicSort ? '自动排序开启' : '固定顺序已冻结（' + state.order.length + ' 张）');
+      if (state.order.length) bits.push('「' + state.cards.get(state.order[0]).title + '」在最左');
+      say('已重启 App：' + bits.join('，') + '。', 'ok');
+    }, prefersReducedMotion() ? 260 : 780);
+  }
+
+  function resetDemo() {
+    window.clearTimeout(restartTimer);
+    restartTimer = 0;
+    restarting = false;
+    restartVeil.classList.remove('show');
+    restartVeil.setAttribute('aria-hidden', 'true');
+    if (headerDrag) cleanupHeaderDrag();
+    if (resizeState) cleanupResize();
+    closeMenu();
+    settingsOpen = false;
+    settingsLayer.classList.remove('open');
+    settingsLayer.setAttribute('aria-hidden', 'true');
+    editingTitle = null;
+    closeRenameIfNeeded();
+    try { window.sessionStorage.removeItem(STORAGE_KEY); } catch (error) { /* no-op */ }
+    const theme = state.theme;
+    const viewport = state.viewport;
+    state = freshState();
+    state.theme = theme;
+    state.viewport = viewport;
+    document.documentElement.dataset.theme = theme;
+    app.dataset.viewport = viewport;
+    syncToolbar();
+    syncSettings();
+    mountBoard({ reveal: false });
+    layoutCards();
+    strip.scrollLeft = 0;
+    updateFades();
+    say('已重置演示：回到 4 张初始卡片，Shell 重新成为聚焦卡。', 'ok');
+  }
+
+  function updateSettingsPage() {
+    syncSettings();
+    updateFades();
+  }
+
+  function onKeyDown(event) {
+    if (event.key === 'Escape') {
+      if (resizeState) {
+        event.preventDefault();
+        cancelResize({ announce: true });
+        return;
+      }
+      if (headerDrag) {
+        event.preventDefault();
+        cancelHeaderDrag({ announce: true });
+        return;
+      }
+      if (menuOpen) {
+        event.preventDefault();
+        closeMenu();
+        return;
+      }
+      if (settingsOpen) {
+        event.preventDefault();
+        closeSettings({ feedback: true });
+        return;
+      }
+      if (editingTitle) {
+        event.preventDefault();
+        cancelRename();
+      }
+    }
+  }
+
+  function onPointerMove(event) {
+    if (resizeState && event.pointerId === resizeState.pointerId) {
+      resizeState.lastClientX = event.clientX;
+      if (event.cancelable) event.preventDefault();
+      applyResizeFromPointer(event.clientX);
+      return;
+    }
+    if (headerDrag) onHeaderPointerMove(event);
+  }
+
+  function onPointerUp(event) {
+    if (resizeState && event.pointerId === resizeState.pointerId) {
+      finishResize();
+      return;
+    }
+    if (headerDrag && event.pointerId === headerDrag.pointerId) {
+      finishHeaderDrag();
+    }
+  }
+
+  function onPointerCancel(event) {
+    if (resizeState && event.pointerId === resizeState.pointerId) {
+      cancelResize({ announce: true });
+      return;
+    }
+    if (headerDrag && event.pointerId === headerDrag.pointerId) {
+      cancelHeaderDrag({ announce: true });
+    }
+  }
+
+  function onWindowBlur() {
+    if (resizeState) cancelResize({ announce: true });
+    if (headerDrag) cancelHeaderDrag({ announce: true });
+    closeMenu();
+  }
+
+  function horizontalWheel(el) {
+    el.addEventListener('wheel', (event) => {
+      if (event.ctrlKey || settingsOpen || resizeState) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (!delta) return;
+      const max = el.scrollWidth - el.clientWidth;
+      const atStart = el.scrollLeft <= 0;
+      const atEnd = el.scrollLeft >= max - 0.5;
+      if ((delta < 0 && atStart) || (delta > 0 && atEnd)) return;
+      event.preventDefault();
+      el.scrollLeft += delta;
+      if (el === strip) updateFades();
+    }, { passive: false });
+  }
+
+  /* Static listeners */
+
+  themeSeg.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-theme-value]');
+    if (button) setTheme(button.dataset.themeValue);
+  });
+
+  viewportSeg.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-viewport-value]');
+    if (button) setViewport(button.dataset.viewportValue);
+  });
+
+  $('openSettingsTop').addEventListener('click', () => openSettings());
+  $('openSettingsSidebar').addEventListener('click', () => openSettings());
+  sortChip.addEventListener('click', () => openSettings());
+  settingsClose.addEventListener('click', () => closeSettings({ feedback: true }));
+
+  settingsLayer.addEventListener('pointerdown', (event) => {
+    if (event.target === settingsLayer) closeSettings({ feedback: false });
+  });
+
+  settingsLayer.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab' || !settingsOpen) return;
+    const focusables = Array.from(settingsLayer.querySelectorAll('button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])'))
+      .filter((el) => !el.disabled && el.getClientRects().length > 0);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+
+  dynamicSortToggle.addEventListener('change', () => {
+    setDynamicSort(dynamicSortToggle.checked);
+  });
+
+  for (const item of settingsLayer.querySelectorAll('.set-nav-item')) {
+    item.addEventListener('click', () => {
+      if (item.dataset.settingsPage === 'session-cards') {
+        syncSettings();
+        return;
+      }
+      say('这套交互稿只展开「会话卡片」页；其他设置项保留为导航样式。', 'neutral');
+    });
+  }
+
+  $('simulateActivityTop').addEventListener('click', simulateActivity);
+  $('newCardTop').addEventListener('click', () => addCard());
+  $('newCardTab').addEventListener('click', () => addCard());
+  $('restartTop').addEventListener('click', simulateRestart);
+  $('resetTop').addEventListener('click', resetDemo);
+
+  strip.addEventListener('scroll', updateFades, { passive: true });
+  horizontalWheel(strip);
+  horizontalWheel(chips);
+
+  window.addEventListener('pointermove', onPointerMove, { passive: false });
+  window.addEventListener('pointerup', onPointerUp, true);
+  window.addEventListener('pointercancel', onPointerCancel, true);
+  window.addEventListener('blur', onWindowBlur);
+  document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('pointerdown', (event) => {
+    if (menuOpen && !contextMenu.contains(event.target)) closeMenu();
+  }, true);
+  window.addEventListener('resize', () => {
+    closeMenu();
+    if (resizeFrame) window.cancelAnimationFrame(resizeFrame);
+    resizeFrame = window.requestAnimationFrame(() => {
+      resizeFrame = 0;
+      layoutCards();
+      updateFades();
+    });
+  });
+
+  if (window.ResizeObserver) {
+    const observer = new ResizeObserver(() => {
+      if (resizeFrame) return;
+      resizeFrame = window.requestAnimationFrame(() => {
+        resizeFrame = 0;
+        layoutCards();
+        updateFades();
+      });
+    });
+    observer.observe(stage);
+  }
+
+  function refreshBoardLayout() {
+    layoutCards();
+    updateFades();
+  }
+
+  window.addEventListener('load', refreshBoardLayout);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(refreshBoardLayout).catch(() => {});
+  }
+
+  window.addEventListener('beforeunload', () => {
+    const snapshot = serialize();
+    snapshot.scrollLeft = strip.scrollLeft;
+    writeSnapshot(snapshot);
+  });
+
+  /* Boot */
+
+  (function boot() {
+    const stored = readStored();
+    let restored = false;
+    if (stored) restored = applySnapshot(stored);
+    if (!restored) state = freshState();
+    document.documentElement.dataset.theme = state.theme;
+    app.dataset.viewport = state.viewport;
+    syncToolbar();
+    syncSettings();
+    mountBoard({
+      scrollLeft: restored && typeof stored.scrollLeft === 'number' ? stored.scrollLeft : null,
+      reveal: !restored
+    });
+    if (restored) {
+      layoutCards();
+      if (typeof stored.scrollLeft !== 'number') {
+        window.requestAnimationFrame(() => revealCard(state.focusedId));
+      }
+      say('已恢复本标签页上次的演示状态（固定宽度、排序开关与卡片顺序）。点「重置演示」可回到初始 4 张卡。', 'neutral');
+    } else {
+      say('准备就绪。拖一张卡的右边缘试试；松手后会锁定宽度，重启也保持。', 'ok');
+    }
+  })();
+})();
+
+</script>
+</body>
+</html>

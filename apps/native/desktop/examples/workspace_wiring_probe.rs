@@ -1491,14 +1491,15 @@ mod workspace {
             foundation::{NSInteger, NSPoint},
         };
         use objc::{msg_send, sel, sel_impl};
-        let (kind, position, modifiers) = match event.to_platform_input() {
+        let (kind, position, modifiers, click_count) = match event.to_platform_input() {
             PlatformInput::MouseDown(event) => (
                 NSEventType::NSLeftMouseDown,
                 event.position,
                 event.modifiers,
+                event.click_count,
             ),
             PlatformInput::MouseUp(event) => {
-                (NSEventType::NSLeftMouseUp, event.position, event.modifiers)
+                (NSEventType::NSLeftMouseUp, event.position, event.modifiers, event.click_count)
             }
             PlatformInput::MouseMove(event) => {
                 let kind = match event.pressed_button {
@@ -1506,7 +1507,7 @@ mod workspace {
                     None => NSEventType::NSMouseMoved,
                     _ => unreachable!(),
                 };
-                (kind, event.position, event.modifiers)
+                (kind, event.position, event.modifiers, 0)
             }
             _ => unreachable!(),
         };
@@ -1519,7 +1520,7 @@ mod workspace {
             let native: id = msg_send![view, window];
             let number: NSInteger = msg_send![native, windowNumber];
             let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
-                nil, kind, location, flags, 0., number, nil, 0, 1, 1.,
+                nil, kind, location, flags, 0., number, nil, 0, click_count as NSInteger, 1.,
             );
             match kind {
                 NSEventType::NSLeftMouseDown => {

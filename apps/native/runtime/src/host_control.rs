@@ -49,6 +49,7 @@ use crate::{
 };
 use matou_native_core::{
     hierarchy::{self, canvas, cards, tabs, tasks, workspaces},
+    session_graph::{card_order_sql, read_dynamic_card_sort},
     storage::{CommandMetadata, CommandReplayConflictError},
 };
 use terminal::{ReadKind, Reply};
@@ -1877,6 +1878,8 @@ struct Target {
     work_status: String,
     environment: Map<String, Value>,
     window: Value,
+    #[serde(skip)]
+    canvas_window_rank: u64,
     workspace: Value,
     task: Value,
     canvas: Value,
@@ -1906,9 +1909,16 @@ fn session_ref(id: &str) -> String {
     format!("session:{id}")
 }
 
-fn read_topology(connection: &Connection) -> rusqlite::Result<Vec<Target>> {
-    // One SELECT establishes the read snapshot for both ranks and all selector inputs.
-    let mut statement = connection.prepare_cached(
+fn read_topology(connection: &Connection) -> Result<Vec<Target>> {
+    let dynamic_sort = read_dynamic_card_sort(connection)?;
+    let fixed_order = if dynamic_sort {
+        "NULL"
+    } else {
+        "m.fixed_order_seq"
+    };
+    let card_order = card_order_sql(dynamic_sort);
+    // One SELECT reads the ranks and selector inputs together.
+    let mut statement = connection.prepare_cached(&format!(
         "WITH active AS (
             SELECT s.id AS session_id, s.title, s.kind, s.cwd, s.work_status,
                    w.id AS workspace_id, w.name AS workspace_name, w.is_pinned,
@@ -1918,9 +1928,11 @@ fn read_topology(connection: &Connection) -> rusqlite::Result<Vec<Target>> {
                    c.id AS canvas_id, c.name AS canvas_name, c.sort_key AS canvas_sort,
                    c.created_at AS canvas_created_at, mount.id AS mount_id,
                    coalesce(d.native_window_key, p.window_id, 'unplaced:' || t.id) AS window_id,
+                   p.window_id AS canvas_window_id,
                    d.native_window_key IS NOT NULL AS detached,
                    relation.to_session_id AS parent_id, m.last_user_interaction_seq,
-                   m.sibling_created_seq, e.id AS context_id, e.kind AS context_kind,
+                   {fixed_order} AS fixed_order_seq, m.sibling_created_seq,
+                   e.id AS context_id, e.kind AS context_kind,
                    git.state AS git_state, coalesce(git.branch, tree.branch_name) AS branch,
                    tree.id AS worktree_id
             FROM session_canvas_memberships AS m
@@ -1943,8 +1955,9 @@ fn read_topology(connection: &Connection) -> rusqlite::Result<Vec<Target>> {
             SELECT id, row_number() OVER (ORDER BY created_at,id) AS ordinal
             FROM app_windows WHERE state<>'closed'
         )
-        SELECT active.*,
+        SELECT membership.*,
             coalesce(windows.ordinal, (SELECT count(*)+1 FROM windows)) AS window_rank,
+            coalesce(canvas_window.ordinal, (SELECT count(*)+1 FROM windows)) AS canvas_window_rank,
             dense_rank() OVER (ORDER BY is_pinned DESC,
                 CASE WHEN is_pinned<>0 THEN pin_sort_key END,
                 CASE WHEN is_pinned=0 THEN last_opened_at END DESC,
@@ -1954,10 +1967,11 @@ fn read_topology(connection: &Connection) -> rusqlite::Result<Vec<Target>> {
             dense_rank() OVER (PARTITION BY task_id
                 ORDER BY canvas_sort,canvas_created_at,canvas_id) AS canvas_rank,
             row_number() OVER (PARTITION BY canvas_id,parent_id
-                ORDER BY last_user_interaction_seq DESC,sibling_created_seq,session_id) AS session_rank
-        FROM active LEFT JOIN windows ON windows.id=active.window_id
+                ORDER BY {card_order}) AS session_rank
+        FROM active AS membership LEFT JOIN windows ON windows.id=membership.window_id
+        LEFT JOIN windows AS canvas_window ON canvas_window.id=membership.canvas_window_id
         ORDER BY canvas_id,parent_id,session_rank",
-    )?;
+    ))?;
     let mut targets = statement
         .query_map([], |row| {
             let session_id = row.get::<_, String>("session_id")?;
@@ -1996,6 +2010,7 @@ fn read_topology(connection: &Connection) -> rusqlite::Result<Vec<Target>> {
                     "kind": if detached { "detached-terminal" } else { "main" },
                     "ordinal": row.get::<_, i64>("window_rank")?
                 }),
+                canvas_window_rank: row.get::<_, i64>("canvas_window_rank")? as u64,
                 mount_id: row.get("mount_id")?,
                 title: row.get("title")?,
                 profile: if profile == "agent-team-member" { "claude-code".into() } else { profile },
@@ -2047,7 +2062,12 @@ fn read_topology(connection: &Connection) -> rusqlite::Result<Vec<Target>> {
     targets.sort_unstable_by(|a, b| {
         let order = |target: &Target| {
             (
-                ordinal(&target.window),
+                if dynamic_sort {
+                    ordinal(&target.window)
+                } else {
+                    // A detached card still occupies its fixed slot in the canvas window.
+                    target.canvas_window_rank
+                },
                 ordinal(&target.workspace),
                 ordinal(&target.task),
                 ordinal(&target.canvas),
@@ -2573,9 +2593,16 @@ fn switch_anchor(
     task_id: Option<&str>,
     scene_id: Option<&str>,
 ) -> WireResult<String> {
+    let dynamic_sort = read_dynamic_card_sort(connection).map_err(|_| {
+        Fault::new(
+            "INTERNAL_ERROR",
+            "could not read host card sorting preference",
+        )
+    })?;
+    let card_order = card_order_sql(dynamic_sort);
     connection
         .query_row(
-            "WITH active_task AS (
+            &format!("WITH active_task AS (
                 SELECT task.id FROM tasks AS task
                 JOIN window_task_placements AS placement ON placement.task_id = task.id
                 LEFT JOIN window_workspace_focus AS focus
@@ -2594,12 +2621,12 @@ fn switch_anchor(
                          scene.sort_key, scene.created_at, scene.id LIMIT 1
             )
             SELECT session.id FROM active_scene AS scene
-            JOIN session_canvas_memberships AS member ON member.scene_id = scene.id
-            JOIN sessions AS session ON session.id = member.session_id AND session.archived_at IS NULL
+            JOIN session_canvas_memberships AS membership ON membership.scene_id = scene.id
+            JOIN sessions AS session ON session.id = membership.session_id AND session.archived_at IS NULL
             LEFT JOIN window_scene_focus AS focus ON focus.window_id = ?1 AND focus.scene_id = scene.id
             ORDER BY (session.id = focus.active_session_id) DESC,
-                     member.last_user_interaction_seq DESC, member.sibling_created_seq, session.id
-            LIMIT 1",
+                     {card_order}
+            LIMIT 1"),
             params![window_id, workspace_id, task_id, scene_id],
             |row| row.get(0),
         )

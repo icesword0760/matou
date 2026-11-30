@@ -274,10 +274,398 @@ fn open_visible(cx: &mut App, width: f32, case: &str) {
         .unwrap();
 }
 
+async fn check_card_layout_drag(cx: &mut AsyncApp) {
+    use crate::settings_shell::SettingsPage;
+    use cocoa::base::{id, nil};
+    use matou_native_terminal::{Terminal, TerminalOptions};
+    use objc::{msg_send, sel, sel_impl};
+
+    let destination = std::env::var_os("MATOU_CARD_LAYOUT_CAPTURE").map(PathBuf::from);
+    let (window, sink) = open_probe_window(
+        cx,
+        1320.,
+        destination
+            .as_ref()
+            .map(|_| "Matou session card layout probe"),
+    );
+    let handle = AnyWindowHandle::from(window);
+    let (view, _) = native_view(handle, cx);
+    let window_number: isize = unsafe {
+        let native: id = msg_send![view, window];
+        msg_send![native, windowNumber]
+    };
+    let paint = |cx: &mut AsyncApp| {
+        let bounds = capture_wiring_bounds(|| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+        });
+        if destination.is_some() {
+            unsafe {
+                let _: () = msg_send![view, displayLayer: nil];
+            }
+        }
+        bounds
+    };
+    let executor = cx.background_executor().clone();
+    let save = |name: &'static str| {
+        let path = destination
+            .as_ref()
+            .map(|dir| dir.join(format!("{name}.png")));
+        let executor = executor.clone();
+        async move {
+            if let Some(path) = path {
+                executor.timer(Duration::from_millis(120)).await;
+                crate::window_capture::capture_png(window_number, &path).unwrap();
+                println!("Captured {}", path.display());
+            }
+        }
+    };
+    let pointer = |position, pressed_button, cx: &mut AsyncApp| {
+        dispatch_mouse(
+            window,
+            cx,
+            MouseMoveEvent {
+                position,
+                pressed_button,
+                ..Default::default()
+            },
+        );
+    };
+    let down = |position, click_count, cx: &mut AsyncApp| {
+        dispatch_mouse(
+            window,
+            cx,
+            MouseDownEvent {
+                click_count,
+                ..mouse_down(position, Modifiers::default())
+            },
+        );
+    };
+    let up = |position, cx: &mut AsyncApp| dispatch_mouse(window, cx, mouse_up(position));
+    let mut fixture = graph();
+    let nodes = fixture["nodes"].as_array_mut().unwrap();
+    nodes.retain(|node| node["sessionId"] != TEAM);
+    for name in ["Third shell", "Fourth shell", "Fifth shell"] {
+        nodes.push(
+            json!({"sessionId": name, "title": name, "currentMode": "shell", "workStatus": "idle"}),
+        );
+    }
+    let publish = |graph, cx: &mut AsyncApp| {
+        window
+            .update(cx, |view, window, cx| {
+                view.apply(
+                    BridgeEvent::Runtime {
+                        generation: 1,
+                        event: Event::Graph(graph),
+                    },
+                    window,
+                    cx,
+                );
+                view.restore_geometry = false;
+                view.focus_follow_until = None;
+            })
+            .unwrap();
+    };
+    publish(fixture.clone(), cx);
+    let seed_terminals = |view: &mut Workspace, cx: &mut Context<Workspace>| {
+        let theme = view.theme_palette().terminal;
+        for session in &view.order {
+            let mut terminal = Terminal::new(TerminalOptions {
+                theme,
+                ..TerminalOptions::new(40, 10, 9, 18)
+            })
+            .unwrap();
+            terminal.feed(b"$ git status --short\r\n M src/workspace.rs\r\n$ ");
+            view.terminals[session].update(cx, |surface, cx| {
+                surface.set_screen(
+                    terminal.screen().unwrap(),
+                    terminal.input_modes().unwrap(),
+                    None,
+                    0,
+                    cx,
+                );
+            });
+            view.session_frames.insert(session.clone());
+            view.recovery.insert(session.clone(), RecoveryState::Ready);
+        }
+    };
+
+    window
+        .update(cx, |view, window, cx| {
+            view.theme.set_preference(ThemePreference::Light);
+            view.apply_theme_palette(cx);
+            seed_terminals(view, cx);
+            window.focus(&view.terminals[A].read(cx).focus);
+        })
+        .unwrap();
+    if destination.is_some() {
+        cx.update(|cx| cx.activate(true)).unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(200))
+            .await;
+    }
+    let header = |id: &str, cx: &mut AsyncApp| paint(cx)[&format!("session-header-{id}")];
+    let width = |cx: &mut AsyncApp| {
+        window
+            .update(cx, |view, _, _| view.card_geometry[0].2)
+            .unwrap()
+    };
+    let take_command =
+        |accept: fn(&Command) -> bool| std::iter::from_fn(|| sink.try_recv().ok()).find(accept);
+    let width_command = |command: &Command| matches!(command, Command::SetSessionCardWidth { .. });
+    let reorder_command =
+        |command: &Command| matches!(command, Command::ReorderSessionCards { .. });
+
+    let bounds = header(A, cx);
+    let start = point(bounds.right(), bounds.bottom() + px(55.));
+    let wide = start + point(px(218.), px(0.));
+    let rest = width(cx);
+    pointer(start, None, cx);
+    paint(cx);
+    window
+        .update(cx, |view, _, _| {
+            assert_eq!(view.hovered_resize_card.as_deref(), Some(A))
+        })
+        .unwrap();
+    down(start, 1, cx);
+    pointer(wide, Some(MouseButton::Left), cx);
+    paint(cx);
+    assert!(width(cx) > 620.);
+    save("resize-light").await;
+    let low = start - point(px(300.), px(0.));
+    pointer(low, Some(MouseButton::Left), cx);
+    paint(cx);
+    assert_eq!(width(cx), rest);
+    save("resize-floor-light").await;
+    press(window, cx, "escape");
+    up(low, cx);
+    paint(cx);
+    assert_eq!(width(cx), rest);
+    assert!(take_command(width_command).is_none());
+
+    down(start, 1, cx);
+    pointer(wide, Some(MouseButton::Left), cx);
+    up(wide, cx);
+    paint(cx);
+    let saved = width(cx);
+    assert!(matches!(take_command(width_command),
+        Some(Command::SetSessionCardWidth { session_id, custom_width: Some(value), .. })
+            if session_id == A && value == saved
+    ));
+    fixture["nodes"][0]["customWidth"] = json!(saved);
+    publish(fixture.clone(), cx);
+    let rendered = f64::from(header(A, cx).size.width);
+    assert!(
+        (rendered - saved).abs() <= 1.,
+        "{rendered} vs saved {saved}"
+    );
+    let bounds = header(A, cx);
+    let reset = point(bounds.right(), bounds.bottom() + px(55.));
+    down(reset, 1, cx);
+    up(reset, cx);
+    down(reset, 2, cx);
+    up(reset, cx);
+    assert!(matches!(take_command(width_command),
+        Some(Command::SetSessionCardWidth { session_id, custom_width: None, .. }) if session_id == A
+    ));
+    fixture["nodes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("customWidth");
+    publish(fixture.clone(), cx);
+    println!(
+        "Resize: right-edge hit, {saved:.1} px, {rest:.1} px expanded-width floor, Escape without a write, Graph echo and double-click restore"
+    );
+
+    window
+        .update(cx, |view, window, cx| {
+            view.toggle_settings(window, cx);
+            view.settings
+                .as_ref()
+                .unwrap()
+                .0
+                .update(cx, |settings, cx| {
+                    settings.select_page(SettingsPage::SessionCards, window, cx);
+                    settings.probe_card_sort_focus(window);
+                });
+        })
+        .unwrap();
+    paint(cx);
+    save("settings-enabled-light").await;
+    press(window, cx, "enter");
+    let request = take_command(|command| matches!(command, Command::SetCardDynamicSort { .. }));
+    let Some(Command::SetCardDynamicSort {
+        request_id,
+        enabled: false,
+    }) = request
+    else {
+        panic!("switch did not send sort command");
+    };
+    window
+        .update(cx, |view, window, cx| {
+            assert!(!view.dynamic_card_sort);
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 1,
+                    event: Event::CardDynamicSortResult {
+                        request_id,
+                        enabled: false,
+                        error: Some("probe persistence failure".into()),
+                    },
+                },
+                window,
+                cx,
+            );
+            assert!(view.dynamic_card_sort);
+            assert!(view.task_toast_error);
+            view.task_toast = None;
+        })
+        .unwrap();
+    paint(cx);
+    press(window, cx, "enter");
+    let request = take_command(|command| matches!(command, Command::SetCardDynamicSort { .. }));
+    let Some(Command::SetCardDynamicSort {
+        request_id,
+        enabled: false,
+    }) = request
+    else {
+        panic!("switch did not retry the sort command");
+    };
+    window
+        .update(cx, |view, window, cx| {
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 1,
+                    event: Event::CardDynamicSortResult {
+                        request_id,
+                        enabled: false,
+                        error: None,
+                    },
+                },
+                window,
+                cx,
+            );
+            view.theme.set_preference(ThemePreference::Dark);
+            view.apply_theme_palette(cx);
+            view.settings.as_ref().unwrap().0.update(cx, |settings, cx| {
+                settings.theme_saved(view.theme, cx);
+            });
+            seed_terminals(view, cx);
+        })
+        .unwrap();
+    fixture["dynamicCardSort"] = json!(false);
+    publish(fixture, cx);
+    paint(cx);
+    save("settings-disabled-dark").await;
+    window
+        .update(cx, |view, window, cx| view.close_settings(window, cx))
+        .unwrap();
+    let order = window.update(cx, |view, _, _| view.order.clone()).unwrap();
+    assert_eq!(&order[..2], [A, B]);
+    println!(
+        "Settings: keyboard toggle sends the command, failed save rolls back, acknowledged graph freezes the current order"
+    );
+
+    let first = header(A, cx);
+    let from = point(first.left() + px(45.), first.center().y);
+    let to = header(B, cx).center() + point(px(30.), px(0.));
+    down(from, 1, cx);
+    pointer(from + point(px(5.), px(0.)), Some(MouseButton::Left), cx);
+    window
+        .update(cx, |view, _, _| {
+            assert!(matches!(
+                view.card_reorder_drag,
+                Some(CardReorderDrag::Pending { .. })
+            ))
+        })
+        .unwrap();
+    pointer(to, Some(MouseButton::Left), cx);
+    paint(cx);
+    save("reorder-dark").await;
+    window
+        .update(cx, |view, _, _| {
+            assert_eq!(view.order, order);
+            assert!(matches!(
+                view.card_reorder_drag,
+                Some(CardReorderDrag::Active {
+                    target_index: 2,
+                    ..
+                })
+            ));
+        })
+        .unwrap();
+
+    let (edges, original_scroll) = window
+        .update(cx, |view, _, _| {
+            (
+                view.carousel_scroll.bounds(),
+                view.carousel_scroll.offset().x,
+            )
+        })
+        .unwrap();
+    pointer(
+        point(edges.right() - px(8.), to.y),
+        Some(MouseButton::Left),
+        cx,
+    );
+    paint(cx);
+    let scroll = |cx: &mut AsyncApp| {
+        window
+            .update(cx, |view, _, _| view.carousel_scroll.offset().x)
+            .unwrap()
+    };
+    let first_scroll = scroll(cx);
+    assert!(
+        first_scroll < original_scroll,
+        "right edge at {edges:?} did not scroll ({original_scroll:?} to {first_scroll:?})"
+    );
+    paint(cx);
+    let scrolled_right = scroll(cx);
+    assert!(scrolled_right < first_scroll);
+    pointer(
+        point(edges.left() + px(8.), to.y),
+        Some(MouseButton::Left),
+        cx,
+    );
+    paint(cx);
+    assert!(scroll(cx) > scrolled_right);
+    press(window, cx, "escape");
+    up(to, cx);
+    assert!(take_command(reorder_command).is_none());
+    window.update(cx, |view, _, _| {
+        view.carousel_scroll.set_offset(point(original_scroll, px(0.)));
+    }).unwrap();
+    paint(cx);
+    down(from, 1, cx);
+    pointer(to, Some(MouseButton::Left), cx);
+    up(to, cx);
+    let expected = [B, A, "Third shell", "Fourth shell", "Fifth shell"];
+    assert!(matches!(take_command(reorder_command),
+        Some(Command::ReorderSessionCards { ordered_session_ids, parent_session_id: None, .. })
+            if ordered_session_ids == expected
+    ));
+    window
+        .update(cx, |view, _, _| assert_eq!(view.order, expected))
+        .unwrap();
+    println!(
+        "Reorder: sub-threshold press, insertion slot, unchanged layout during drag, scroll in both edge zones, Escape, and optimistic drop"
+    );
+}
+
 pub(super) fn run(mode: String) {
     let fixture_root = (mode == "test").then(live_wiring::prepare);
     Application::new().with_assets(NativeAssets).run(move |cx| {
-        if let Some(root) = fixture_root {
+        if mode == "card-layout" {
+            cx.spawn(async move |mut cx| {
+                check_card_layout_drag(&mut cx).await;
+                cx.update(|cx| cx.quit()).unwrap();
+            })
+            .detach();
+        } else if let Some(root) = fixture_root {
             cx.spawn(async move |cx| {
                 check_sidebar_pointer(cx);
                 for width in [700., 720., 900., 1200.] {

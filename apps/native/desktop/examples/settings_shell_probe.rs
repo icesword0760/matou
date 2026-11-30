@@ -1966,7 +1966,7 @@ mod probe {
             .update(cx, |view, window, _| view.arm_settings_entry(window))
             .unwrap();
         // Tab order: Claude Code, Dispatch, Context optimizer, Language,
-        // Diagnostics. Group labels never enter the tab order.
+        // Session cards, Notifications, Diagnostics. Group labels never enter the tab order.
         press(window, "tab", cx);
         press(window, "enter", cx);
         check_shell(window, cx, |shell, _| {
@@ -2006,12 +2006,12 @@ mod probe {
             .unwrap();
         draw(window, cx);
 
-        // From the sidebar button, tab through all six navigation entries,
+        // From the sidebar button, tab through all seven navigation entries,
         // Close and Add. The next button is the first card's Edit.
         window
             .update(cx, |view, window, _| view.arm_settings_entry(window))
             .unwrap();
-        for _ in 0..9 {
+        for _ in 0..10 {
             press(window, "tab", cx);
         }
         press(window, "enter", cx);

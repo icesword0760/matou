@@ -9,6 +9,7 @@ const DANGER_TOP_GAP: f32 = 4.;
 pub enum CardMenuAction {
     Rename,
     RestoreAutomaticTitle,
+    RestoreAutomaticWidth,
     Fork,
     ForkWorktree,
     OpenDetached,
@@ -45,6 +46,7 @@ pub struct CardMenuContext<'a> {
     pub kind: &'a str,
     pub presentation: CardPresentation,
     pub can_rename: bool,
+    pub has_custom_width: bool,
     /// Readiness is present when the caller supplies the peer Fork action.
     pub fork: Option<ForkReadiness>,
     pub git_available: bool,
@@ -195,6 +197,19 @@ pub fn resolve_card_menu(context: CardMenuContext<'_>, locale: InterfaceLocale) 
                 );
             }
         }
+    }
+    if context.has_custom_width && context.presentation != CardPresentation::Archived {
+        add(
+            RestoreAutomaticWidth,
+            locale
+                .text("恢复自动宽度", "Restore automatic width")
+                .into(),
+            context
+                .blocked_reason(locale)
+                .filter(|_| context.read_only)
+                .map(str::to_owned),
+            false,
+        );
     }
     CardMenu {
         items,
@@ -658,5 +673,41 @@ mod tests {
         );
         assert_eq!(clamp_menu_origin((-6., -8.), menu, viewport), (0., 0.));
         assert_eq!(clamp_menu_origin((40., 35.), menu, (80., 70.)), (0., 0.));
+    }
+}
+
+#[cfg(test)]
+mod custom_width_menu_tests {
+    use super::{
+        CardMenuAction, CardMenuContext, CardPresentation, InterfaceLocale, resolve_card_menu,
+    };
+
+    #[test]
+    fn restore_automatic_width_requires_a_saved_width_on_an_attached_or_detached_card() {
+        for presentation in [
+            CardPresentation::Attached,
+            CardPresentation::Detached,
+            CardPresentation::Archived,
+        ] {
+            for has_custom_width in [false, true] {
+                let menu = resolve_card_menu(
+                    CardMenuContext {
+                        presentation,
+                        has_custom_width,
+                        ..Default::default()
+                    },
+                    InterfaceLocale::English,
+                );
+                let item = menu
+                    .items
+                    .iter()
+                    .find(|item| item.action == CardMenuAction::RestoreAutomaticWidth);
+                assert_eq!(
+                    item.map(|item| item.label.as_str()),
+                    (has_custom_width && presentation != CardPresentation::Archived)
+                        .then_some("Restore automatic width")
+                );
+            }
+        }
     }
 }

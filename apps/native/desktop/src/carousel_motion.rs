@@ -183,6 +183,25 @@ impl CarouselLayout {
         }
     }
 
+    pub fn expanded_width(self, viewport: f64) -> f64 {
+        if self.narrow {
+            WidthRule::NarrowExpanded
+        } else {
+            WidthRule::WideExpanded
+        }
+        .width(viewport)
+    }
+
+    pub fn manual_width_bounds(self, viewport: f64) -> (f64, f64) {
+        let min_width = self.expanded_width(viewport);
+        (min_width, (viewport - 20.).max(min_width))
+    }
+
+    pub fn resolved_custom_width(self, custom_width: f64, viewport: f64) -> f64 {
+        let (min, max) = self.manual_width_bounds(viewport);
+        custom_width.clamp(min, max)
+    }
+
     pub fn width_rule(self, selected: bool, hovered: bool) -> WidthRule {
         match (self.narrow, selected, hovered) {
             (true, true, _) => WidthRule::NarrowExpanded,
@@ -235,6 +254,8 @@ pub struct CardWidth {
     // its current blend responsive to the viewport when it becomes the start.
     start: [f64; WIDTH_RULES.len()],
     target: WidthRule,
+    fixed_start: f64,
+    fixed_target: Option<f64>,
     reversing_start: Option<WidthRule>,
     shortening_factor: f64,
     progress: Transition,
@@ -245,19 +266,37 @@ impl CardWidth {
         Self {
             start: rule.weights(),
             target: rule,
+            fixed_start: 0.,
+            fixed_target: None,
             reversing_start: Some(rule),
             shortening_factor: 1.,
             progress: Transition::new(1.),
         }
     }
 
+    pub(crate) fn snap_width(&mut self, width: f64) {
+        self.fixed_target = Some(width);
+        self.progress.snap(1.);
+    }
+
     pub fn retarget(&mut self, rule: WidthRule, now: f64, duration: f64) {
+        if let Some(width) = self.fixed_target.take() {
+            self.start.fill(0.);
+            self.fixed_start = width;
+            self.target = rule;
+            self.reversing_start = None;
+            self.shortening_factor = 1.;
+            self.progress.snap(0.);
+            self.progress.retarget(1., now, duration, Curve::Width);
+            return;
+        }
         if self.target == rule {
             return;
         }
         let progress = self.progress.value(now);
         let previous_target = self.target;
         let end = previous_target.weights();
+        self.fixed_start *= 1. - progress;
         for (start, end) in self.start.iter_mut().zip(end) {
             *start += (end - *start) * progress;
         }
@@ -277,7 +316,9 @@ impl CardWidth {
     }
 
     pub fn value(&self, viewport: f64, now: f64) -> f64 {
-        let end = self.target.width(viewport);
+        let end = self
+            .fixed_target
+            .unwrap_or_else(|| self.target.width(viewport));
         let progress = self.progress.value(now);
         if progress == 1. {
             return end;
@@ -287,6 +328,7 @@ impl CardWidth {
             .zip(self.start)
             .map(|(rule, weight)| rule.width(viewport) * weight)
             .sum();
+        let start = start + self.fixed_start;
         start + (end - start) * progress
     }
 
@@ -428,5 +470,50 @@ mod tests {
             (110., true)
         );
         assert_eq!(hover_restore_step(at, at, 10., 38.2, 100.), (38., false));
+    }
+}
+
+#[cfg(test)]
+mod manual_width_tests {
+    use super::{CardWidth, CarouselLayout, WidthRule};
+
+    #[test]
+    fn manual_width_floor_matches_expanded_width_in_both_layouts() {
+        for (viewport, rule) in [
+            (250., WidthRule::NarrowExpanded),
+            (719., WidthRule::NarrowExpanded),
+            (720., WidthRule::WideExpanded),
+            (1440., WidthRule::WideExpanded),
+        ] {
+            let (min, max) = CarouselLayout::for_viewport(viewport).manual_width_bounds(viewport);
+            assert_eq!(min, rule.width(viewport));
+            assert_eq!(max, (viewport - 20.).max(min));
+        }
+    }
+
+    #[test]
+    fn saved_width_is_clamped_only_for_the_current_viewport() {
+        let saved = 850.;
+        assert_eq!(
+            CarouselLayout::for_viewport(720.).resolved_custom_width(saved, 720.),
+            700.
+        );
+        assert_eq!(
+            CarouselLayout::for_viewport(1440.).resolved_custom_width(saved, 1440.),
+            saved
+        );
+        assert_eq!(
+            CarouselLayout::for_viewport(1440.).resolved_custom_width(260., 1440.),
+            620.
+        );
+    }
+
+    #[test]
+    fn restoring_automatic_width_animates_from_the_visible_saved_width() {
+        let mut motion = CardWidth::new(WidthRule::WideExpanded);
+        motion.snap_width(850.);
+        motion.retarget(WidthRule::WideExpanded, 500., 380.);
+        assert_eq!(motion.value(1440., 500.), 850.);
+        assert_eq!(motion.value(1440., 880.), 620.);
     }
 }

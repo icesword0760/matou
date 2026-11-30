@@ -614,6 +614,21 @@ pub enum Command {
         #[serde(default)]
         time_zone: Value,
     },
+    SetCardDynamicSort {
+        request_id: u64,
+        enabled: bool,
+    },
+    ReorderSessionCards {
+        scene_id: String,
+        parent_session_id: Option<String>,
+        ordered_session_ids: Vec<String>,
+    },
+    SetSessionCardWidth {
+        scene_id: String,
+        session_id: String,
+        #[serde(default, serialize_with = "serialize_card_width")]
+        custom_width: Option<f64>,
+    },
     SaveClaudeAllocation {
         request_id: u64,
         assignments: Value,
@@ -1181,6 +1196,19 @@ pub enum Command {
     Shutdown,
 }
 
+fn serialize_card_width<S: serde::Serializer>(
+    width: &Option<f64>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    // JSON would serialize a non-finite number as null and clear the saved width.
+    if width.is_some_and(|width| !width.is_finite()) {
+        return Err(serde::ser::Error::custom(
+            "Custom card width must be finite",
+        ));
+    }
+    width.serialize(serializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryState {
     Deferred,
@@ -1491,6 +1519,11 @@ pub enum Event {
     },
     History(HistoryReply),
     TimeZoneSettings(TimeZoneSettingsReply),
+    CardDynamicSortResult {
+        request_id: u64,
+        enabled: bool,
+        error: Option<String>,
+    },
     SearchResults {
         session_id: String,
         sequence: u64,
@@ -3887,6 +3920,7 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         | Command::GetTimeZoneSettings { request_id }
         | Command::GetContextOptimizerStats { request_id }
         | Command::SetTimeZoneSettings { request_id, .. }
+        | Command::SetCardDynamicSort { request_id, .. }
         | Command::SetClaudeRoleAssignments { request_id, .. }
         | Command::SaveClaudeAllocation { request_id, .. }
         | Command::SetClaudeModelPreferences { request_id, .. }
@@ -7419,6 +7453,59 @@ fn run_writable(
                         update,
                         error,
                     })?;
+                    continue;
+                }
+                Command::SetCardDynamicSort {
+                    request_id,
+                    enabled,
+                } => {
+                    let result = owner.set_card_dynamic_sort(enabled);
+                    graph_dirty |= result.is_ok() && scene_id.is_some();
+                    let (enabled, error) = match result {
+                        Ok(saved) => (saved, None),
+                        Err(error) => (enabled, Some(format!("{error:#}"))),
+                    };
+                    send.send_blocking(Event::CardDynamicSortResult {
+                        request_id,
+                        enabled,
+                        error,
+                    })?;
+                    continue;
+                }
+                Command::ReorderSessionCards {
+                    scene_id: target_scene,
+                    parent_session_id,
+                    ordered_session_ids,
+                } => {
+                    match owner.reorder_session_cards(
+                        target_scene,
+                        parent_session_id,
+                        ordered_session_ids,
+                        window_id,
+                    ) {
+                        Ok(()) => graph_dirty = true,
+                        Err(error) => {
+                            send.send_blocking(Event::Diagnostic(format!("{error:#}")))?
+                        }
+                    }
+                    continue;
+                }
+                Command::SetSessionCardWidth {
+                    scene_id: target_scene,
+                    session_id,
+                    custom_width,
+                } => {
+                    match owner.set_session_card_width(
+                        target_scene,
+                        session_id,
+                        custom_width,
+                        window_id,
+                    ) {
+                        Ok(()) => graph_dirty = true,
+                        Err(error) => {
+                            send.send_blocking(Event::Diagnostic(format!("{error:#}")))?
+                        }
+                    }
                     continue;
                 }
                 Command::PreviewSceneClose { scene_id } => {

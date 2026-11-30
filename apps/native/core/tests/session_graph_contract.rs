@@ -18,7 +18,10 @@ use serde_json::{Map, Value, json};
 
 #[path = "common/frozen_graph.rs"]
 mod frozen_graph;
-use frozen_graph::apply_permission_default;
+use frozen_graph::apply_graph_defaults;
+
+#[path = "session_graph_contract/card_layout.rs"]
+mod card_layout;
 
 const REFERENCE: &str = include_str!("fixtures/session-graph-reference.json");
 
@@ -454,7 +457,7 @@ fn compare_result(
     match (actual, result, error) {
         (Ok(mut actual), Some(mut expected), None) => {
             omit_embedded_graph_title_source(&mut actual);
-            apply_permission_default(&mut expected);
+            apply_graph_defaults(&mut expected);
             assert_eq!(actual, expected, "{label}");
         }
         (Err(actual), None, Some(expected)) => assert_eq!(actual.to_string(), expected, "{label}"),
@@ -514,7 +517,7 @@ fn normalize_json_columns(mut rows: Vec<Value>) -> Result<Vec<Value>> {
             {
                 let mut parsed: Value = serde_json::from_str(text)
                     .with_context(|| format!("invalid JSON text in {column}"))?;
-                apply_permission_default(&mut parsed);
+                apply_graph_defaults(&mut parsed);
                 omit_embedded_graph_title_source(&mut parsed);
                 *value = json!({ "json": parsed });
             }

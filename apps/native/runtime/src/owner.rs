@@ -1775,6 +1775,72 @@ impl ShellOwner {
         Ok(disposed)
     }
 
+    pub fn set_card_dynamic_sort(&mut self, enabled: bool) -> Result<bool> {
+        let time = now();
+        let command = command(
+            (self.next_id)(),
+            "canvas.set-card-dynamic-sort",
+            enabled.to_string(),
+        );
+        session_graph::set_dynamic_card_sort(&mut self.connection, &command, enabled, time, time)
+    }
+
+    pub fn reorder_session_cards(
+        &mut self,
+        scene_id: String,
+        parent_session_id: Option<String>,
+        ordered_session_ids: Vec<String>,
+        window_id: &str,
+    ) -> Result<()> {
+        let input = session_graph::ReorderSessionCardsInput {
+            scene_id,
+            parent_session_id,
+            ordered_session_ids,
+            now: now(),
+        };
+        let command = command(
+            (self.next_id)(),
+            "canvas.reorder-session-cards",
+            serde_json::to_string(&input)?,
+        );
+        session_graph::reorder_session_cards(
+            &mut self.connection,
+            &command,
+            &input,
+            Some(window_id),
+            input.now,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_session_card_width(
+        &mut self,
+        scene_id: String,
+        session_id: String,
+        custom_width: Option<f64>,
+        window_id: &str,
+    ) -> Result<()> {
+        let input = session_graph::SetSessionCardWidthInput {
+            scene_id,
+            session_id,
+            custom_width,
+            now: now(),
+        };
+        let command = command(
+            (self.next_id)(),
+            "canvas.set-session-card-width",
+            serde_json::to_string(&input)?,
+        );
+        session_graph::set_session_card_width(
+            &mut self.connection,
+            &command,
+            &input,
+            Some(window_id),
+            input.now,
+        )?;
+        Ok(())
+    }
+
     pub fn record_interaction(
         &mut self,
         session_id: &str,

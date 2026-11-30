@@ -627,6 +627,7 @@ impl Workspace {
             *tree = SplitTree::single(scene_id, &request.source);
         }
         if tree.split_session(&request.source, &new, request.direction) {
+            self.cancel_card_drag(cx);
             self.save_split_layout(false, cx);
             self.stop_edge_browse(true);
             if self.wiring_available()
@@ -1123,6 +1124,7 @@ impl Workspace {
         if self.wiring.board_open {
             self.close_board_to_canvas(true, window, cx);
         } else {
+            self.cancel_card_drag(cx);
             self.wiring.board_open = true;
             window.focus(&self.control_focus["sidebar-board"]);
             cx.notify();
@@ -1322,6 +1324,7 @@ impl Workspace {
             return resolve_card_menu(CardMenuContext::default(), self.locale);
         };
         let kind = node["currentMode"].as_str().unwrap_or_default();
+        let in_split = self.active_split_tree().is_some();
         let archived = !node["archivedAt"].is_null();
         let has_terminal = self.terminals.contains_key(id);
         let can_mutate = self.card_action_available(id);
@@ -1352,6 +1355,7 @@ impl Workspace {
                 kind,
                 presentation,
                 can_rename: can_mutate,
+                has_custom_width: !in_split && self.custom_card_widths.contains_key(id),
                 fork,
                 // For Codex, Runtime validates both the repository and the
                 // trusted isolation root when the New worktree action is sent.
@@ -1499,6 +1503,9 @@ impl Workspace {
                 match action {
                     CardMenuAction::Rename => self.open_session_rename(id.into(), window, cx),
                     CardMenuAction::RestoreAutomaticTitle => self.restore_session_title(id, cx),
+                    CardMenuAction::RestoreAutomaticWidth => {
+                        self.set_session_card_width(id, None, cx)
+                    }
                     CardMenuAction::Fork => self.open_fork(id, ForkPlacement::Peer, window, cx),
                     CardMenuAction::ForkWorktree => self.open_fork_with_worktree(
                         id,
@@ -2063,10 +2070,12 @@ impl Workspace {
         &self,
         id: &str,
         title: &str,
+        allow_reorder: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let owner = cx.weak_entity();
         let target = id.to_owned();
+        let reorder_target = target.clone();
         let menu_target = target.clone();
         let body = detached_placeholder(
             title.to_owned(),
@@ -2090,6 +2099,14 @@ impl Workspace {
             .relative()
             .when_some(self.card_controls.get(id), |card, focus| {
                 card.track_focus(focus)
+            })
+            .when(allow_reorder, |card| {
+                card.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event, window, cx| {
+                        this.begin_card_reorder(&reorder_target, event, false, window, cx);
+                    }),
+                )
             })
             .on_mouse_down(
                 MouseButton::Right,

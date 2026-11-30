@@ -961,6 +961,29 @@ fn both_read_only_sources_can_browse_search_and_export_without_changing_source()
                     time_zone: serde_json::json!("UTC"),
                 },
             ),
+            (
+                Some(23),
+                Command::SetCardDynamicSort {
+                    request_id: 23,
+                    enabled: false,
+                },
+            ),
+            (
+                None,
+                Command::ReorderSessionCards {
+                    scene_id: "scene-second".into(),
+                    parent_session_id: None,
+                    ordered_session_ids: vec!["session-second".into()],
+                },
+            ),
+            (
+                None,
+                Command::SetSessionCardWidth {
+                    scene_id: "scene-second".into(),
+                    session_id: "session-second".into(),
+                    custom_width: Some(780.0),
+                },
+            ),
         ];
         for (expected, command) in writes {
             child.send(command)?;

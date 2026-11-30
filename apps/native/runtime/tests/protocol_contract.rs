@@ -30,6 +30,25 @@ fn actual_host_messages_support_serde() {
     require_wire_data::<Event>();
 }
 
+#[test]
+fn invalid_card_width_cannot_serialize_as_a_clear_command() -> Result<()> {
+    let command = |custom_width| Command::SetSessionCardWidth {
+        scene_id: "canvas".into(),
+        session_id: "card".into(),
+        custom_width,
+    };
+    for width in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let error = serde_json::to_value(command(Some(width))).unwrap_err();
+        assert!(error.to_string().contains("must be finite"));
+    }
+    let cleared = serde_json::to_value(command(None))?;
+    assert_eq!(
+        cleared["SetSessionCardWidth"]["custom_width"],
+        serde_json::Value::Null
+    );
+    Ok(())
+}
+
 /// Every byte, including UTF-8 continuation bytes, crosses a Read boundary.
 struct Fragmented<'a>(&'a [u8]);
 

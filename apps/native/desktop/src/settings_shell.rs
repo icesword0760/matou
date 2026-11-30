@@ -1073,6 +1073,7 @@ pub(crate) enum SettingsPage {
     Dispatch,
     Diagnostics,
     ContextOptimizer,
+    SessionCards,
     Notifications,
 }
 
@@ -1082,6 +1083,7 @@ impl SettingsPage {
             Self::ClaudeCode => "Claude Code",
             Self::Language => locale.text("语言与时区", "Language & time zone"),
             Self::Dispatch => locale.text("派活", "Dispatch"),
+            Self::SessionCards => locale.text("会话卡片", "Session cards"),
             Self::Notifications => locale.text("通知", "Notifications"),
             Self::Diagnostics => locale.text("诊断", "Diagnostics"),
             Self::ContextOptimizer => locale.text("上下文优化", "Context optimizer"),
@@ -1097,6 +1099,10 @@ impl SettingsPage {
             Self::Dispatch => locale.text(
                 "设置新派任务的全局默认执行者、模型、时限与重试次数。",
                 "Set the global defaults for new dispatched tasks: executor, model, time limits and retries.",
+            ),
+            Self::SessionCards => locale.text(
+                "控制会话卡片在画布中的排列方式。",
+                "Control how session cards are ordered on the canvas.",
             ),
             Self::Notifications if cfg!(windows) => locale.text(
                 "管理码头在后台时的提醒方式。",
@@ -1124,7 +1130,8 @@ impl SettingsPage {
             Self::Dispatch => 2,
             Self::Diagnostics => 3,
             Self::ContextOptimizer => 4,
-            Self::Notifications => 5,
+            Self::SessionCards => 5,
+            Self::Notifications => 6,
         }
     }
 }
@@ -1135,10 +1142,29 @@ fn visible_settings_pages() -> &'static [SettingsPage] {
         SettingsPage::Dispatch,
         SettingsPage::ContextOptimizer,
         SettingsPage::Language,
+        SettingsPage::SessionCards,
         #[cfg(any(target_os = "macos", windows))]
         SettingsPage::Notifications,
         SettingsPage::Diagnostics,
     ]
+}
+
+fn card_sort_description(locale: InterfaceLocale, enabled: bool) -> &'static str {
+    if enabled {
+        locale.text(
+            "开启后，最近交互过的卡片会自动移到最左侧。关闭后将按当前顺序固定，新卡片排在末尾，并可拖动标题栏调整顺序。",
+            "When enabled, recently active cards move to the far left automatically. Turn off to freeze the current order, append new cards at the end, and drag card headers to reorder.",
+        )
+    } else {
+        locale.text(
+            "已固定当前顺序。新创建的卡片会按创建顺序排在末尾，按住卡片标题栏可左右拖动调整位置。",
+            "Current card order is locked. Newly created cards append in creation order, and you can drag card headers left or right to reorder.",
+        )
+    }
+}
+
+fn card_sort_title(locale: InterfaceLocale) -> &'static str {
+    locale.text("按最近活动自动排序", "Auto-sort by recent activity")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1187,11 +1213,62 @@ mod navigation_tests {
 
     #[cfg(any(target_os = "macos", windows))]
     #[test]
-    fn settings_pages_place_notifications_between_language_and_diagnostics() {
+    fn visible_settings_pages_places_session_cards_under_general_after_language() {
         let pages = visible_settings_pages();
-        assert!(pages.windows(3).any(|pages| {
-            pages == [SettingsPage::Language, SettingsPage::Notifications, SettingsPage::Diagnostics]
+        assert!(pages.windows(4).any(|pages| {
+            pages
+                == [
+                    SettingsPage::Language,
+                    SettingsPage::SessionCards,
+                    SettingsPage::Notifications,
+                    SettingsPage::Diagnostics,
+                ]
         }));
+    }
+
+    #[test]
+    fn session_cards_page_titles_and_toggle_copy_match_spec() {
+        use super::{InterfaceLocale, card_sort_description, card_sort_title};
+        assert_eq!(
+            SettingsPage::SessionCards.title(InterfaceLocale::Chinese),
+            "会话卡片"
+        );
+        assert_eq!(
+            SettingsPage::SessionCards.title(InterfaceLocale::English),
+            "Session cards"
+        );
+        assert_eq!(
+            SettingsPage::SessionCards.subtitle(InterfaceLocale::Chinese),
+            "控制会话卡片在画布中的排列方式。"
+        );
+        assert_eq!(
+            SettingsPage::SessionCards.subtitle(InterfaceLocale::English),
+            "Control how session cards are ordered on the canvas."
+        );
+        assert_eq!(
+            card_sort_title(InterfaceLocale::Chinese),
+            "按最近活动自动排序"
+        );
+        assert_eq!(
+            card_sort_title(InterfaceLocale::English),
+            "Auto-sort by recent activity"
+        );
+        assert_eq!(
+            card_sort_description(InterfaceLocale::Chinese, true),
+            "开启后，最近交互过的卡片会自动移到最左侧。关闭后将按当前顺序固定，新卡片排在末尾，并可拖动标题栏调整顺序。"
+        );
+        assert_eq!(
+            card_sort_description(InterfaceLocale::Chinese, false),
+            "已固定当前顺序。新创建的卡片会按创建顺序排在末尾，按住卡片标题栏可左右拖动调整位置。"
+        );
+        assert_eq!(
+            card_sort_description(InterfaceLocale::English, true),
+            "When enabled, recently active cards move to the far left automatically. Turn off to freeze the current order, append new cards at the end, and drag card headers to reorder."
+        );
+        assert_eq!(
+            card_sort_description(InterfaceLocale::English, false),
+            "Current card order is locked. Newly created cards append in creation order, and you can drag card headers left or right to reorder."
+        );
     }
 
     #[test]
@@ -1204,6 +1281,7 @@ mod navigation_tests {
                 SettingsPage::Dispatch,
                 SettingsPage::ContextOptimizer,
                 SettingsPage::Language,
+                SettingsPage::SessionCards,
                 #[cfg(any(target_os = "macos", windows))]
                 SettingsPage::Notifications,
                 SettingsPage::Diagnostics,
@@ -2095,6 +2173,7 @@ pub enum SettingsShellEvent {
     SaveLocale(LocalePreference),
     SaveTheme(ThemePreference),
     SetSystemNotifications(bool),
+    SetCardDynamicSort(bool),
     OpenProviderKeyPage(&'static str),
     AgentReadinessChanged(Vec<AgentStatus>),
 }
@@ -2139,7 +2218,9 @@ pub struct SettingsShell {
     theme_error: Option<String>,
     keyboard_focus: bool,
     scroll: ScrollHandle,
-    nav_focus: [FocusHandle; 6],
+    nav_focus: [FocusHandle; 7],
+    card_dynamic_sort: bool,
+    card_dynamic_sort_focus: FocusHandle,
     system_notifications_enabled: bool,
     system_notification_toggle_focus: FocusHandle,
     system_notification_settings_focus: FocusHandle,
@@ -2206,6 +2287,8 @@ impl SettingsShell {
             keyboard_focus: false,
             scroll: ScrollHandle::new(),
             nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            card_dynamic_sort: true,
+            card_dynamic_sort_focus: cx.focus_handle().tab_stop(true),
             system_notifications_enabled: true,
             system_notification_toggle_focus: cx.focus_handle().tab_stop(true),
             system_notification_settings_focus: cx.focus_handle().tab_stop(true),
@@ -3851,6 +3934,10 @@ impl SettingsShell {
         cx.notify();
     }
 
+    pub(crate) fn configure_card_dynamic_sort(&mut self, enabled: bool) {
+        self.card_dynamic_sort = enabled;
+    }
+
     pub(crate) fn configure_system_notifications(&mut self, enabled: bool) {
         self.system_notifications_enabled = enabled;
     }
@@ -4842,6 +4929,7 @@ impl SettingsShell {
                     self.load_dispatch(cx);
                 }
             }
+            SettingsPage::SessionCards => {}
             SettingsPage::Notifications => system_notifications::refresh_authorization(),
             SettingsPage::Diagnostics => {
                 // Entering the page asks the host for fresh read-only
@@ -5018,6 +5106,12 @@ impl SettingsShell {
     #[allow(dead_code)]
     pub(crate) fn probe_settings_nav_focus(&self, page: SettingsPage, window: &mut Window) {
         window.focus(&self.nav_focus[page.index()]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[allow(dead_code)]
+    pub(crate) fn probe_card_sort_focus(&self, window: &mut Window) {
+        window.focus(&self.card_dynamic_sort_focus);
     }
 
     #[cfg(debug_assertions)]
@@ -5503,6 +5597,9 @@ impl SettingsShell {
                         .whitespace_normal()
                         .child(language_zone_label(page.title(self.locale))),
                 ),
+                SettingsPage::SessionCards => row
+                    .child(icon("columns-3", 15., icon_color))
+                    .child(page.title(self.locale)),
                 SettingsPage::Notifications => row
                     .child(icon("bell", 15., icon_color))
                     .child(page.title(self.locale)),
@@ -5633,6 +5730,7 @@ impl SettingsShell {
                     .child(self.render_theme_section(cx));
             }
             SettingsPage::Dispatch => unreachable!("dispatch renders its own page"),
+            SettingsPage::SessionCards => body = body.child(self.session_cards_content(cx)),
             SettingsPage::Notifications => body = body.child(self.notifications_content(cx)),
             SettingsPage::Diagnostics => {
                 let content = self.diagnostics_content(cx);
@@ -5646,26 +5744,73 @@ impl SettingsShell {
         div().flex().flex_col().w_full().child(header).child(body)
     }
 
-    fn notifications_content(&self, cx: &mut Context<Self>) -> Div {
+    fn session_cards_content(&self, cx: &mut Context<Self>) -> Div {
         let palette = self.theme.effective().palette().workspace;
-        let available = system_notifications::is_available();
-        let authorization = system_notifications::authorization();
-        let interactive = available
-            && !matches!(self.commands.connection().1, ConnectionPhase::ReadOnly { .. });
-        let checked = available
-            && self.system_notifications_enabled
-            && (authorization == Authorization::Authorized
-                || cfg!(windows) && authorization == Authorization::NotDetermined);
-        // Match the 44 × 26 switches in Context Optimizer.
+        let checked = self.card_dynamic_sort;
+        let switch = self.settings_switch("settings-card-dynamic-sort-toggle", checked);
+        let switch = if matches!(
+            self.commands.connection().1,
+            ConnectionPhase::ReadOnly { .. }
+        ) {
+            switch.opacity(0.55)
+        } else {
+            wire_button(
+                switch.cursor_pointer(),
+                &self.card_dynamic_sort_focus,
+                13.,
+                true,
+                |this, _, cx| {
+                    cx.emit(SettingsShellEvent::SetCardDynamicSort(
+                        !this.card_dynamic_sort,
+                    ))
+                },
+                cx,
+            )
+        };
+        div()
+            .w_full()
+            .mt(px(24.))
+            .pt(px(18.))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(650.))
+                            .text_color(rgba(palette.text))
+                            .child(card_sort_title(self.locale)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(rgba(palette.muted))
+                            .child(card_sort_description(self.locale, checked)),
+                    ),
+            )
+            .child(switch)
+    }
+
+    fn settings_switch(&self, id: &'static str, checked: bool) -> Stateful<Div> {
         let track_color = if checked {
-            palette.accent
+            self.theme.effective().palette().workspace.accent
         } else if self.is_dark() {
             0x3a4048ff
         } else {
             0xcfd4dcff
         };
-        let switch = div()
-            .id("settings-system-notifications-toggle")
+        div()
+            .id(id)
             .w(px(44.))
             .h(px(26.))
             .flex_none()
@@ -5680,7 +5825,23 @@ impl SettingsShell {
                     .rounded_full()
                     .ml(px(if checked { 18. } else { 0. }))
                     .bg(rgb(0xffffff)),
+            )
+    }
+
+    fn notifications_content(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.theme.effective().palette().workspace;
+        let available = system_notifications::is_available();
+        let authorization = system_notifications::authorization();
+        let interactive = available
+            && !matches!(
+                self.commands.connection().1,
+                ConnectionPhase::ReadOnly { .. }
             );
+        let checked = available
+            && self.system_notifications_enabled
+            && (authorization == Authorization::Authorized
+                || cfg!(windows) && authorization == Authorization::NotDetermined);
+        let switch = self.settings_switch("settings-system-notifications-toggle", checked);
         let switch = if interactive {
             wire_button(
                 switch.cursor_pointer(),
