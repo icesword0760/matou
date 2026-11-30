@@ -254,11 +254,21 @@ impl RunHook {
             .unwrap_or_default();
         let usage = sample.or_else(|| {
             let mut fallback = self.hud.usage_sample()?;
-            fallback.estimated_cache_ttl_sec = match self.profile {
-                LaunchProfile::ClaudeCode if self.default_claude_login && !self.uses_gateway => {
+            fallback.estimated_cache_ttl_sec = match (gateway, self.profile) {
+                (Some(gateway), _) => {
+                    let model = self
+                        .hud
+                        .raw_model_candidates()
+                        .0
+                        .or(self.launch_metadata["model"].as_str());
+                    gateway.fallback_estimated_cache_ttl(model)
+                }
+                (None, LaunchProfile::ClaudeCode)
+                    if self.default_claude_login && !self.uses_gateway =>
+                {
                     Some(300)
                 }
-                LaunchProfile::Antigravity => Some(900),
+                (None, LaunchProfile::Antigravity) => Some(900),
                 _ => None,
             };
             Some(fallback)
@@ -1458,7 +1468,7 @@ impl ShellOwner {
         hook.observe_context_usage(Some(gateway));
         ensure!(
             hook.context_guard.can_warm_cache(now() as f64),
-            "Manual cache warming is available when a large session's cache is close to expiring"
+            "Manual cache warming is available when the session's cache is close to expiring"
         );
         let run_id = shell.run_id.clone();
         gateway.warm_cache(move |result| complete(run_id, result))

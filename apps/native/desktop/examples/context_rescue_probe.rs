@@ -69,7 +69,6 @@ mod workspace {
     struct Fixture {
         relay: bool,
         relay_source: bool,
-        cold_episode: u64,
         warm_used: u64,
         warm_hit: bool,
         warm_attempts: u64,
@@ -78,17 +77,11 @@ mod workspace {
     impl Fixture {
         fn cache(&self, id: &str) -> Value {
             let (used, read, remaining, cold, reason) = match id {
-                A if self.warm_hit => (582_000, 580_000, 242, None, "none"),
-                A => (582_000, 577_344, 42, None, "none"),
-                B => (
-                    582_000,
-                    572_000,
-                    0,
-                    Some(10_000 + self.cold_episode),
-                    "expired",
-                ),
+                A if self.warm_hit => (21_000, 20_900, 242, None, "none"),
+                A => (21_000, 20_000, 42, None, "none"),
+                B => (453_000, 452_000, 0, Some(10_000), "expired"),
                 C => (180_000, 32_400, 184, None, "prefix_anomaly"),
-                SMALL => (8_000, 7_000, 210, None, "none"),
+                SMALL => (8_000, 7_000, 0, Some(10_000), "expired"),
                 _ => return Value::Null,
             };
             json!({
@@ -107,7 +100,7 @@ mod workspace {
         fn source(&self) -> Value {
             json!({
                 "sourceSessionId":B, "sourceTitle":title(B),
-                "sourceUsedTokens":582_000, "sourceContextPercent":67.0,
+                "sourceUsedTokens":453_000, "sourceContextPercent":67.0,
             })
         }
 
@@ -120,8 +113,11 @@ mod workspace {
                         "sessionId":id, "currentMode":"claude-code", "title":title(id),
                         "workStatus":"idle", "permissionMode":"default", "terminalActive":true,
                     });
-                    if [A, B, C].contains(&id) {
+                    if id != RELAY {
                         node["cacheHeat"] = self.cache(id);
+                    }
+                    if id == C {
+                        node["contextCardAlert"] = "critical".into();
                     }
                     if id == RELAY && self.relay_source {
                         node["handoffSource"] = self.source();
@@ -294,8 +290,8 @@ mod workspace {
     async fn verify(handle: WindowHandle<Workspace>, cx: &mut AsyncApp, output: Option<&std::path::Path>) {
         wait_for(handle, cx, "cache", true).await;
         let bounds = draw(handle, cx);
-        assert!(bounds.contains_key(&format!("card-cache-heat-{A}")));
-        assert!(!bounds.contains_key(&format!("card-cache-heat-{SMALL}")));
+        assert!(!bounds.keys().any(|key| key.starts_with("card-cache-heat-")));
+        assert!(!bounds.contains_key(&format!("card-cache-decision-{B}")));
         assert!(bounds["context"].right() <= bounds["cache"].left());
         assert!(bounds["cache"].right() <= bounds["egress"].left());
         click(handle, cx, "cache");
@@ -307,7 +303,12 @@ mod workspace {
         assert!(
             radar[&format!("cache-radar-{A}")].top() < radar[&format!("cache-radar-{C}")].top()
         );
-        assert!(!radar.contains_key(&format!("cache-radar-{SMALL}")));
+        assert!(
+            radar[&format!("cache-radar-{B}")].top() < radar[&format!("cache-radar-{SMALL}")].top()
+        );
+        assert!(
+            radar[&format!("cache-radar-{SMALL}")].top() < radar[&format!("cache-radar-{A}")].top()
+        );
         capture(handle, cx, output, "cache-radar-warm").await;
 
         click(handle, cx, &format!("footer-cache-warm-{A}"));
@@ -382,6 +383,22 @@ mod workspace {
         );
         capture(handle, cx, output, "cache-warm-confirmed").await;
 
+        click(handle, cx, &format!("cache-radar-{SMALL}"));
+        wait_for(handle, cx, "footer-cache-menu", false).await;
+        wait_for(handle, cx, "cache", true).await;
+        wait_for(handle, cx, &format!("card-cache-decision-{SMALL}"), false).await;
+        click(handle, cx, "cache");
+        wait_for(handle, cx, &format!("footer-rescue-{SMALL}"), true).await;
+        assert!(!draw(handle, cx).contains_key("footer-cache-compare"));
+        capture(handle, cx, output, "cache-small-cold").await;
+
+        click(handle, cx, &format!("cache-radar-{C}"));
+        wait_for(handle, cx, "footer-cache-menu", false).await;
+        wait_for(handle, cx, &format!("card-cache-decision-{C}"), true).await;
+        capture(handle, cx, output, "context-critical").await;
+
+        wait_for(handle, cx, "cache", true).await;
+        click(handle, cx, "cache");
         click(handle, cx, &format!("cache-radar-{B}"));
         wait_for(handle, cx, "footer-cache-menu", false).await;
         cx.background_executor()
@@ -392,38 +409,29 @@ mod workspace {
                 .update(cx, |view, _, _| view.level_focus() == Some(B))
                 .unwrap()
         );
-        click(handle, cx, &format!("card-cache-pack-{B}"));
+        wait_for(handle, cx, &format!("session-header-{B}"), true).await;
+        let cold_card = draw(handle, cx);
         assert!(
-            handle
-                .update(cx, |view, _, _| view.context_pack_open.contains(B))
-                .unwrap()
+            !cold_card
+                .keys()
+                .any(|key| key.starts_with("card-cache-heat-"))
         );
-        capture(handle, cx, output, "cache-cold-handoff").await;
+        assert!(!cold_card.contains_key(&format!("card-cache-decision-{B}")));
+        capture(handle, cx, output, "cache-cold-card").await;
+
         click(handle, cx, "cache");
         wait_for(handle, cx, &format!("footer-cache-pack-{B}"), true).await;
         let popup = draw(handle, cx);
         assert!(!popup.contains_key(&format!("footer-cache-warm-{B}")));
         assert!(popup.contains_key(&format!("footer-rescue-{B}")));
+        assert!(popup.contains_key("footer-cache-compare"));
         assert!(!popup.contains_key(&format!("card-rescue-{B}")));
         capture(handle, cx, output, "cache-cold-diagnosis").await;
-        click(handle, cx, "cache");
-        wait_for(handle, cx, "footer-cache-menu", false).await;
-        click(handle, cx, &format!("card-cache-continue-{B}"));
-        wait_for(handle, cx, &format!("card-cache-decision-{B}"), false).await;
-        handle
-            .update(cx, |view, _, cx| {
-                view.graph["nodes"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|node| node["sessionId"] == B)
-                    .unwrap()["cacheHeat"]["coldSinceMs"] = 20_000.into();
-                cx.notify();
-            })
-            .unwrap();
-        wait_for(handle, cx, &format!("card-cache-decision-{B}"), true).await;
+        click(handle, cx, &format!("footer-cache-pack-{B}"));
+        wait_for(handle, cx, "footer-cache-pack-list", true).await;
+        capture(handle, cx, output, "cache-cold-handoff").await;
 
-        click(handle, cx, &format!("card-rescue-{B}"));
+        click(handle, cx, &format!("footer-rescue-{B}"));
         wait_for(handle, cx, &format!("card-handoff-source-{RELAY}"), true).await;
         cx.background_executor()
             .timer(Duration::from_millis(430))
@@ -449,6 +457,7 @@ mod workspace {
             handle.update(cx, |_, window, _| window.resize(size(px(width), px(700.)))).unwrap();
             cx.background_executor().timer(Duration::from_millis(170)).await;
             let narrow = draw(handle, cx);
+            assert!(!narrow.keys().any(|key| key.starts_with("card-cache-heat-")));
             let viewport = handle.update(cx, |_, window, _| window.viewport_size().width).unwrap();
             println!("Footer at {viewport:?}: status={:?}, capsule={:?}",
                 narrow["status"].size.width, narrow.get("cache").map(|bounds| bounds.size.width));
@@ -464,8 +473,13 @@ mod workspace {
                 assert!(narrow["egress"].size.width > px(0.));
             }
         }
-        assert!(saw_icon && saw_hidden, "narrow footer did not compact then hide its capsule");
-        println!("Plan C verified: sorted radar, focus, warm miss and hit, cold dismissal and diagnosis, relay close and first input, narrow footer");
+        assert!(
+            saw_icon && saw_hidden,
+            "narrow footer did not compact then hide its capsule"
+        );
+        println!(
+            "Cache HUD verified: sorted radar with small cards, manual warming below 80K, quiet cold cards, footer comparison and packing list, critical alert, relay, narrow footer"
+        );
     }
 
     pub(super) fn run() {
@@ -492,7 +506,7 @@ mod workspace {
                 WindowOptions {
                     show: true, focus: true,
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Matou · 方案 C 验收".into()), ..Default::default()
+                        title: Some("Matou · 缓存状态验收".into()), ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
@@ -530,7 +544,7 @@ mod workspace {
                             Command::GetAgentHud { request_id, session_id } => Event::Graph(json!({
                                 "type":"agentHudResult", "requestId":request_id,
                                 "result":{"hud":{
-                                    "model":"Claude Opus", "contextPercent": if session_id == RELAY { 1 } else { 67 },
+                                    "model":"Claude Opus", "contextPercent": match session_id.as_str() { RELAY => 1, C => 90, _ => 67 },
                                     "contextWindowSize":872000, "contextUsedTokens":fixture.cache(&session_id)["usedTokens"],
                                     "taskStatus":"idle", "contextGuard":{"cache":fixture.cache(&session_id)}
                                 }}
@@ -548,7 +562,7 @@ mod workspace {
                                 Event::Graph(json!({
                                     "type":"warmSessionCacheResult", "requestId":request_id,
                                     "result":{"refreshed":fixture.warm_hit, "usedThisTurn":1,
-                                        "cacheReadTokens":if fixture.warm_hit { 580000 } else { 0 },
+                                        "cacheReadTokens":if fixture.warm_hit { 20900 } else { 0 },
                                         "reason":if fixture.warm_hit { "" } else { "cache-missed" }}
                                 }))
                             }

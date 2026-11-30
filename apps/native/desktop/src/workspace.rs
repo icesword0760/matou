@@ -2958,7 +2958,6 @@ pub struct Workspace {
     project_instructions: HashMap<AnyWindowHandle, project_instructions::Instructions>,
     footer_popovers: HashMap<AnyWindowHandle, FooterPopover>,
     context_rescue_requests: HashMap<String, u64>,
-    dismissed_cold_cache: HashMap<String, u64>,
     dismissed_handoff_source: HashSet<String>,
     context_pack_open: HashSet<String>,
     cache_warm_feedback: HashMap<String, CacheWarmFeedback>,
@@ -4149,7 +4148,6 @@ impl Workspace {
             project_instructions: HashMap::new(),
             footer_popovers: HashMap::new(),
             context_rescue_requests: HashMap::new(),
-            dismissed_cold_cache: HashMap::new(),
             dismissed_handoff_source: HashSet::new(),
             context_pack_open: HashSet::new(),
             cache_warm_feedback: HashMap::new(),
@@ -14485,9 +14483,6 @@ impl Workspace {
                             .text_ellipsis()
                             .child(title.to_owned()),
                     )
-                    .children(node.and_then(|node| {
-                        context_rescue_ui::card_heat_badge(node, palette, locale, true)
-                    }))
                     .children(notification_badge),
             )
             .child(if let Some((message, failed)) = recovery {
@@ -14555,7 +14550,6 @@ impl Workspace {
             title,
             actions,
             &matou_native_desktop::theme_tokens::LIGHT,
-            None,
             None,
             None,
             None,
@@ -14661,7 +14655,6 @@ impl Workspace {
         loading_badge: Option<Div>,
         environment_badges: Option<Div>,
         notification_badge: Option<AnyElement>,
-        cache_badge: Option<Div>,
     ) -> Div {
         let background = rgba(palette.cards.header);
         let has_environment_badges = environment_badges.is_some();
@@ -14698,7 +14691,6 @@ impl Workspace {
                             .font_weight(FontWeight::BOLD)
                             .child(title),
                     )
-                    .children(cache_badge)
                     .children(loading_badge)
                     .children(environment_badges)
                     .children(notification_badge),
@@ -19660,14 +19652,6 @@ impl Render for Workspace {
                             self.card_environment_badges(id, node, width, &palette)
                         }),
                         notification_badge(),
-                        node.and_then(|node| {
-                            context_rescue_ui::card_heat_badge(
-                                node,
-                                &palette,
-                                self.locale,
-                                width < 330.,
-                            )
-                        }),
                     )
                     .id(SharedString::from(format!("session-header-{id}")))
                     .children(workspace_wiring::wiring_probe_bounds(format!(

@@ -1982,7 +1982,6 @@ impl Workspace {
                 .update(cx, |_, window, _| window.remove_window());
         }
         self.wiring.banners.remove(id);
-        self.dismissed_cold_cache.remove(id);
         self.dismissed_handoff_source.remove(id);
         self.context_pack_open.remove(id);
         self.cache_warm_feedback.remove(id);

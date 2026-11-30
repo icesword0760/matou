@@ -2895,5 +2895,37 @@ fn deepseek_gateway_reads_resumed_usage_from_hud_before_any_upstream_response() 
     Ok(())
 }
 
+#[test]
+fn historical_cache_ttl_uses_the_selected_role_or_the_bound_source() -> Result<()> {
+    let address: SocketAddr = "127.0.0.1:1".parse()?;
+    let mut plan = projection(address, address)?;
+    plan.source.as_mut().unwrap().endpoint = url::Url::parse("https://api.anthropic.com")?;
+    let sonnet = plan.request_role("matou-role/sonnet").unwrap();
+    plan.roles[sonnet].as_mut().unwrap().connection.endpoint =
+        url::Url::parse("https://api.deepseek.com/anthropic")?;
+    let gateway = Gateway::start(Arc::new(plan))?;
+
+    assert!(gateway.context_observation().is_none());
+    assert_eq!(
+        gateway.fallback_estimated_cache_ttl(Some("matou-role/sonnet")),
+        Some(600)
+    );
+    assert_eq!(
+        gateway.fallback_estimated_cache_ttl(Some("source-sonnet")),
+        Some(600)
+    );
+    // A resolved role with an unknown upstream lifetime stays unknown.
+    assert_eq!(
+        gateway.fallback_estimated_cache_ttl(Some("source-haiku")),
+        None
+    );
+    assert_eq!(
+        gateway.fallback_estimated_cache_ttl(Some("literal-model")),
+        Some(300)
+    );
+    assert_eq!(gateway.fallback_estimated_cache_ttl(None), Some(300));
+    Ok(())
+}
+
 #[path = "tests/proxy_and_oauth.rs"]
 mod proxy_and_oauth;

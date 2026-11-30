@@ -64,34 +64,6 @@ pub(super) fn cache_pill(
         .child(ui_text(label))
 }
 
-pub(super) fn card_heat_badge(
-    node: &Value,
-    palette: &ThemePalette,
-    locale: InterfaceLocale,
-    narrow: bool,
-) -> Option<Div> {
-    let heat = CacheHeat::from_value(&node["cacheHeat"]).filter(|heat| heat.large())?;
-    let id = node["sessionId"].as_str()?;
-    let mark = heat.tone().mark();
-    let label = if narrow {
-        mark.to_owned()
-    } else {
-        format!("{mark} {}", heat.hot_label(locale))
-    };
-    Some(cache_pill(heat, palette, label).ml(px(5.)).children(
-        workspace_wiring::wiring_probe_bounds(format!("card-cache-heat-{id}")),
-    ))
-}
-
-fn cache_decision(node: &Value, dismissed: Option<u64>) -> Option<(bool, Option<CacheHeat>)> {
-    let heat = CacheHeat::from_value(&node["cacheHeat"]);
-    if node["contextCardAlert"] == "critical" {
-        return Some((true, heat));
-    }
-    let cold = heat.filter(|heat| heat.cold_since.is_some() && heat.cold_since != dismissed)?;
-    Some((false, Some(cold)))
-}
-
 impl Workspace {
     fn cache_action(
         &self,
@@ -266,51 +238,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if self.read_only.is_some() {
+        if self.read_only.is_some() || node["contextCardAlert"] != "critical" {
             return None;
         }
-        let (critical, heat) =
-            cache_decision(node, self.dismissed_cold_cache.get(session).copied())?;
         let palette = self.theme_palette();
         let colors = palette.workspace;
         let locale = self.locale;
-        let tone = if critical {
-            CacheTone::Expiring
-        } else {
-            CacheTone::Cold
-        };
-        let color = tone.color(palette);
-        let cold = (!critical).then_some(heat).flatten();
-        let title = if let Some(heat) = cold {
-            match locale {
-                InterfaceLocale::Chinese => format!("{} 缓存已冷", cache_tokens(heat.used)),
-                InterfaceLocale::English => {
-                    format!("{} context cache is cold", cache_tokens(heat.used))
-                }
-            }
-        } else {
-            locale
-                .text(
-                    "上下文快满了 · 已用 ≥85%",
-                    "Context nearly full · ≥85% used",
-                )
-                .to_owned()
-        };
-        let continue_button = cold.and_then(|heat| heat.cold_since).map(|episode| {
-            let session = session.to_owned();
-            self.cache_action(
-                format!("card-cache-continue-{session}"),
-                locale.text("留在这继续聊", "Keep this card"),
-                false,
-                window,
-                cx,
-                move |this, _, cx| {
-                    this.dismissed_cold_cache.insert(session.clone(), episode);
-                    this.context_pack_open.remove(&session);
-                    cx.notify();
-                },
-            )
-        });
+        let color = CacheTone::Expiring.color(palette);
         let popover_has_rescue = self
             .footer_popovers
             .get(&window.window_handle())
@@ -356,22 +290,25 @@ impl Workspace {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgba(color))
-                        .child(ui_text(title)),
+                        .child(ui_text(locale.text(
+                            "上下文快满了 · 已用 ≥85%",
+                            "Context nearly full · ≥85% used",
+                        ))),
                 )
-                .children(cold.map(|heat| self.cache_compare(heat)))
-                .when(critical, |panel| {
-                    panel.child(div().text_color(rgba(colors.muted)).child(ui_text(locale.text(
-                "带摘要开新卡可以接着做，原卡完整保留在左侧。",
-                "Continue on a new card with a summary. The original stays on the left.",
-            ))))
-                })
+                .child(
+                    div()
+                        .text_color(rgba(colors.muted))
+                        .child(ui_text(locale.text(
+                        "带摘要开新卡可以接着做，原卡完整保留在左侧。",
+                        "Continue on a new card with a summary. The original stays on the left.",
+                    ))),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap(px(5.))
                         .children(rescue.map(measure))
-                        .children(continue_button.map(measure))
                         .child(measure(pack)),
                 )
                 .children(
@@ -425,6 +362,9 @@ impl Workspace {
             .flex()
             .flex_wrap()
             .gap(px(5.))
+            .children(workspace_wiring::wiring_probe_bounds(
+                "footer-cache-compare".into(),
+            ))
             .child(cell(
                 locale.text("留在这继续聊", "Keep this card"),
                 reread,
@@ -571,7 +511,7 @@ impl Workspace {
             .iter()
             .filter_map(|node| {
                 let id = node["sessionId"].as_str()?;
-                let heat = CacheHeat::from_value(&node["cacheHeat"]).filter(|heat| heat.large())?;
+                let heat = CacheHeat::from_value(&node["cacheHeat"])?;
                 let title = node["providerTitle"]
                     .as_str()
                     .or_else(|| node["title"].as_str())
@@ -722,7 +662,6 @@ impl Workspace {
         }
         if cache["manualWarmSupported"] == true
             && cache["manualWarmEnabled"] == true
-            && heat.large()
             && self.read_only.is_none()
         {
             panel = panel.children(self.manual_warm_panel(session, heat, cache, window, cx));
@@ -761,7 +700,10 @@ impl Workspace {
                         locale.text("缓存变化原因", "Why the cache changed"),
                     )))
                     .child(div().text_color(rgba(colors.muted)).child(ui_text(detail)))
-                    .children((heat.cold_since.is_some()).then(|| self.cache_compare(heat)))
+                    .children(
+                        (heat.cold_since.is_some() && heat.used >= 20_000)
+                            .then(|| self.cache_compare(heat)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -770,11 +712,12 @@ impl Workspace {
                             .children(self.cache_rescue_button(session, "footer", window, cx))
                             .child(self.cache_pack_toggle(session, "footer", window, cx)),
                     )
-                    .children(
-                        self.context_pack_open
-                            .contains(session)
-                            .then(|| self.cache_pack_list()),
-                    ),
+                    .children(self.context_pack_open.contains(session).then(|| {
+                        self.cache_pack_list()
+                            .children(workspace_wiring::wiring_probe_bounds(
+                                "footer-cache-pack-list".into(),
+                            ))
+                    })),
             );
         }
         div().child(panel)
@@ -859,26 +802,10 @@ impl Workspace {
 
 #[cfg(test)]
 mod cache_ui_tests {
-    use super::{cache_decision, cache_time, handoff_savings};
-    use serde_json::json;
+    use super::{cache_time, handoff_savings};
 
     #[test]
-    fn cache_decision_prioritizes_pressure_and_dismisses_only_the_same_cold_episode() {
-        let mut node = json!({"cacheHeat": {
-            "usedTokens": 582_000, "timing": "estimate", "warm": false,
-            "remainingSec": 0, "coldSinceMs": 100, "dropReason": "expired"
-        }});
-        assert!(cache_decision(&node, None).is_some_and(|decision| !decision.0));
-        assert!(cache_decision(&node, Some(100)).is_none());
-        node["cacheHeat"]["coldSinceMs"] = 200.into();
-        assert!(cache_decision(&node, Some(100)).is_some());
-        node["cacheHeat"]["usedTokens"] = 79_999.into();
-        assert!(cache_decision(&node, None).is_none());
-        node["cacheHeat"]["usedTokens"] = 582_000.into();
-        node["cacheHeat"]["timing"] = "unknown".into();
-        assert!(cache_decision(&node, None).is_none());
-        node["contextCardAlert"] = "critical".into();
-        assert!(cache_decision(&node, None).is_some_and(|decision| decision.0));
+    fn cache_time_and_handoff_savings_use_readable_units() {
         assert_eq!(handoff_savings(582_000), 99);
         assert_eq!(handoff_savings(80_000), 95);
         assert_eq!(cache_time(42), "~45s");

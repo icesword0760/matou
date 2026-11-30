@@ -116,7 +116,7 @@ pub struct CacheHudStatus {
     pub drop_reason: CacheDropReason,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expired_ago_sec: Option<u64>,
-    /// Stable for one cold episode, so dismissing an alert survives HUD updates.
+    /// The cache deadline once it has passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cold_since_ms: Option<u64>,
     pub manual_warm_supported: bool,
@@ -464,8 +464,7 @@ impl SessionContextGuard {
         now_ms: f64,
         settings: &AgentOptimizerSettings,
     ) -> Option<CardCacheHeat> {
-        if !settings.enabled || !settings.cache_monitor || self.used_tokens? < LARGE_CONTEXT_TOKENS
-        {
+        if !settings.enabled || !settings.cache_monitor {
             return None;
         }
         let cache = self.compute_cache_status(now_ms)?;
@@ -490,7 +489,7 @@ impl SessionContextGuard {
 
     pub(crate) fn can_warm_cache(&self, now_ms: f64) -> bool {
         self.compute_cache_status(now_ms)
-            .is_some_and(|cache| cache.used_tokens >= LARGE_CONTEXT_TOKENS && cache.expiring_soon)
+            .is_some_and(|cache| cache.expiring_soon)
     }
 
     /// Generates a redacted, localized rescue handoff brief ready to copy or
@@ -618,7 +617,7 @@ impl SessionContextGuard {
         );
         let warm = remaining_sec > 0;
         let cold_since_ms = deadline
-            .filter(|_| !warm && used_tokens >= LARGE_CONTEXT_TOKENS)
+            .filter(|_| !warm)
             .map(|(deadline, _, _)| deadline as u64);
         let drop_reason = if cold_since_ms.is_some() {
             CacheDropReason::Expired
@@ -1213,6 +1212,30 @@ mod tests {
     }
 
     #[test]
+    fn small_cache_heat_tracks_expiry_and_warming() {
+        let settings = AgentOptimizerSettings::default();
+        let at = 1_000_000.;
+        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let mut sample = cache_sample(at, None);
+        sample.tokens.input = Some(1_000.);
+        sample.tokens.cache_read_input = Some(20_000.);
+        sample.tokens.cache_creation_input = None;
+        guard.observe_usage(Some(sample), Some(21_000), Some(1), false);
+        let soon = at + 270_000.;
+        assert!(
+            guard
+                .card_cache_heat(soon, &settings)
+                .unwrap()
+                .expiring_soon
+        );
+        assert!(guard.can_warm_cache(soon));
+        let cold = guard.card_cache_heat(at + 300_000., &settings).unwrap();
+        assert_eq!(cold.cold_since_ms, Some(1_300_000));
+        assert_eq!(cold.drop_reason, CacheDropReason::Expired);
+        assert!(!guard.can_warm_cache(at + 300_000.));
+    }
+
+    #[test]
     fn large_cache_heat_uses_distinct_requests_and_explains_drops() {
         let settings = AgentOptimizerSettings::default();
         let at = 1_000_000.;
@@ -1221,7 +1244,6 @@ mod tests {
         sample.tokens.input = Some(70_000.);
         sample.tokens.cache_read_input = Some(10_000.);
         guard.observe_usage(Some(sample), Some(LARGE_CONTEXT_TOKENS - 1), Some(1), false);
-        assert!(guard.card_cache_heat(at, &settings).is_none());
         guard.observe_usage(Some(sample), Some(LARGE_CONTEXT_TOKENS), Some(1), false);
         assert!(guard.card_cache_heat(at, &settings).is_some());
 

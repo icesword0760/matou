@@ -99,9 +99,7 @@ impl CacheHeat {
             .then(|| cache["remainingSec"].as_u64())
             .flatten()
             .filter(|remaining| *remaining > 0 && cache["warm"] == true);
-        let cold_since = (known
-            && cache["warm"] == false
-            && used >= matou_native_runtime::context_guard::LARGE_CONTEXT_TOKENS)
+        let cold_since = (known && cache["warm"] == false)
             .then(|| cache["coldSinceMs"].as_u64())
             .flatten();
         let drop = match cache["dropReason"].as_str() {
@@ -126,9 +124,7 @@ impl CacheHeat {
     }
 
     pub(super) fn tone(self) -> CacheTone {
-        if !self.large() {
-            CacheTone::Quiet
-        } else if self.cold_since.is_some() {
+        if self.cold_since.is_some() {
             CacheTone::Cold
         } else if self.soon {
             CacheTone::Expiring

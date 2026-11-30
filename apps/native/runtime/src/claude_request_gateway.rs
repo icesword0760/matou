@@ -283,6 +283,17 @@ impl Gateway {
         Some((sample, key, false))
     }
 
+    pub(crate) fn fallback_estimated_cache_ttl(&self, model: Option<&str>) -> Option<u64> {
+        let projection = self.current_hud_projection();
+        let connection = model
+            .and_then(|model| projection.request_role(model))
+            .and_then(|role| projection.role_target(role))
+            .map(|target| &target.connection)
+            .or(projection.source.as_ref())?;
+        let dest = destination(connection, "/v1/messages", None)?;
+        estimated_cache_ttl(connection, &dest)
+    }
+
     pub(crate) fn has_warm_snapshot(&self) -> bool {
         self.state.warm.lock().unwrap().snapshot.is_some()
     }
