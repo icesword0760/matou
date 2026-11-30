@@ -60,14 +60,27 @@ impl ContextTokens {
             first_value(usage, keys, Value::as_f64)
                 .filter(|count| (0.0..=u64::MAX as f64).contains(count))
         };
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["cached_tokens"].as_u64())
+            .map(|tokens| tokens as f64);
+        let cache_read_input = count(&["cache_read_input_tokens", "cacheReadInputTokens"]);
+        let input = count(&["input_tokens", "inputTokens", "prompt_tokens"]);
+        // Anthropic input excludes cached tokens. OpenAI prompt/input totals
+        // include them, so subtract the cached part before summing context.
+        let input = match (input, cache_read_input, cached) {
+            (Some(total), None, Some(cached)) => Some((total - cached).max(0.)),
+            _ => input,
+        };
         let tokens = Self {
-            input: count(&["input_tokens", "inputTokens"]),
-            output: count(&["output_tokens", "outputTokens"]),
+            input,
+            output: count(&["output_tokens", "outputTokens", "completion_tokens"]),
             cache_creation_input: count(&[
                 "cache_creation_input_tokens",
                 "cacheCreationInputTokens",
             ]),
-            cache_read_input: count(&["cache_read_input_tokens", "cacheReadInputTokens"]),
+            cache_read_input: cache_read_input.or(cached),
             total: None,
         };
         (tokens != Self::default()).then_some(tokens)

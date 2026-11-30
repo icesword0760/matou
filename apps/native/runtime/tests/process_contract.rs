@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+#[path = "process_contract/cache_hud.rs"]
+mod cache_hud;
 #[path = "process_contract/claude_fork_rebuild.rs"]
 mod claude_fork_rebuild;
 #[path = "process_contract/claude_gateway_restart.rs"]

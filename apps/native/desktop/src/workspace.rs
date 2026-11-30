@@ -89,6 +89,7 @@ use footer_controls::{
 
 #[path = "context_rescue_ui.rs"]
 mod context_rescue_ui;
+use context_rescue_ui::CacheWarmFeedback;
 
 #[path = "project_instructions.rs"]
 mod project_instructions;
@@ -2030,6 +2031,7 @@ const CONTROLS: &[&str] = &[
     "footer-environment",
     "footer-quota",
     "footer-stats",
+    "footer-cache",
     "permission-mode",
     "detached-permission-close",
     "detached-permission-cancel",
@@ -2956,6 +2958,10 @@ pub struct Workspace {
     project_instructions: HashMap<AnyWindowHandle, project_instructions::Instructions>,
     footer_popovers: HashMap<AnyWindowHandle, FooterPopover>,
     context_rescue_requests: HashMap<String, u64>,
+    dismissed_cold_cache: HashMap<String, u64>,
+    dismissed_handoff_source: HashSet<String>,
+    context_pack_open: HashSet<String>,
+    cache_warm_feedback: HashMap<String, CacheWarmFeedback>,
     environment_actions: HashMap<String, EnvironmentActionState>,
     #[cfg(debug_assertions)]
     environment_picker_path: Option<PathBuf>,
@@ -4143,6 +4149,10 @@ impl Workspace {
             project_instructions: HashMap::new(),
             footer_popovers: HashMap::new(),
             context_rescue_requests: HashMap::new(),
+            dismissed_cold_cache: HashMap::new(),
+            dismissed_handoff_source: HashSet::new(),
+            context_pack_open: HashSet::new(),
+            cache_warm_feedback: HashMap::new(),
             environment_actions: HashMap::new(),
             #[cfg(debug_assertions)]
             environment_picker_path: None,
@@ -6677,6 +6687,9 @@ impl Workspace {
             } => {
                 if self.is_stopped_session(&session_id) {
                     return;
+                }
+                if !matches!(state, RecoveryState::Ready) {
+                    self.cache_warm_feedback.remove(&session_id);
                 }
                 if matches!(state, RecoveryState::Ready) {
                     if let Some(code) = history_gap {
@@ -14472,6 +14485,9 @@ impl Workspace {
                             .text_ellipsis()
                             .child(title.to_owned()),
                     )
+                    .children(node.and_then(|node| {
+                        context_rescue_ui::card_heat_badge(node, palette, locale, true)
+                    }))
                     .children(notification_badge),
             )
             .child(if let Some((message, failed)) = recovery {
@@ -14539,6 +14555,7 @@ impl Workspace {
             title,
             actions,
             &matou_native_desktop::theme_tokens::LIGHT,
+            None,
             None,
             None,
             None,
@@ -14644,6 +14661,7 @@ impl Workspace {
         loading_badge: Option<Div>,
         environment_badges: Option<Div>,
         notification_badge: Option<AnyElement>,
+        cache_badge: Option<Div>,
     ) -> Div {
         let background = rgba(palette.cards.header);
         let has_environment_badges = environment_badges.is_some();
@@ -14680,6 +14698,7 @@ impl Workspace {
                             .font_weight(FontWeight::BOLD)
                             .child(title),
                     )
+                    .children(cache_badge)
                     .children(loading_badge)
                     .children(environment_badges)
                     .children(notification_badge),
@@ -17836,6 +17855,7 @@ impl Workspace {
         let live = fields.as_ref().map_or(&Value::Null, |fields| {
             fields.live.unwrap_or(&fields.node["codexHud"])
         });
+        let cache = codex_hud::CacheHeat::from_value(&live["contextGuard"]["cache"]);
         let (agents, quota, more) = fields
             .as_ref()
             .filter(|fields| codex_hud::supports_details(fields.mode))
@@ -17850,6 +17870,7 @@ impl Workspace {
         footer_menu = footer_menu.filter(|popup| match popup.menu {
             FooterMenu::Quota => quota.is_some(),
             FooterMenu::Stats => more.is_some(),
+            FooterMenu::Cache => cache.is_some(),
             FooterMenu::Git => fields
                 .as_ref()
                 .and_then(|fields| fields.git.as_ref())
@@ -17945,6 +17966,19 @@ impl Workspace {
         };
         let show_model = shows_model(status_content_width);
         let show_context = status_content_width > codex_hud::CONTEXT_HIDE_BELOW;
+        let cache_width = move |width| {
+            if cache.is_none() || width < codex_hud::CACHE_HIDE_BELOW {
+                0
+            } else if width < codex_hud::CACHE_ICON_BELOW {
+                1
+            } else {
+                2
+            }
+        };
+        let cache_visibility = cache_width(status_content_width);
+        if cache_visibility == 0 {
+            footer_menu = footer_menu.filter(|popup| popup.menu != FooterMenu::Cache);
+        }
         let compact = !show_count || status_content_width < FOOTER_COMPACT_STATUS_WIDTH;
         let font_size = px(if compact { 10. } else { 10.5 });
         let status_gap = if !show_count {
@@ -18324,6 +18358,29 @@ impl Workspace {
                     );
                 }
             }
+            if let Some(cache) = cache.filter(|_| cache_visibility > 0) {
+                let label = cache.capsule_label(locale);
+                let mark = cache.tone().mark();
+                let text = if cache_visibility == 1 {
+                    mark.to_owned()
+                } else {
+                    format!("{mark} {label}  ▾")
+                };
+                primary = primary.child(
+                    self.footer_menu_trigger(
+                        context_rescue_ui::cache_pill(cache, self.theme_palette(), text)
+                            .id("footer-cache")
+                            .children(footer_bounds_probe("cache"))
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| CardTooltip(label.clone().into())).into()
+                            }),
+                        FooterMenu::Cache,
+                        footer_menu,
+                        window,
+                        cx,
+                    ),
+                );
+            }
             primary = primary.children(agents).children(quota);
             if let Some(guard_view) =
                 matou_native_desktop::context_optimizer_settings::ContextGuardHudView::from_live_hud(
@@ -18332,12 +18389,7 @@ impl Workspace {
             {
                 if let Some(session) = session {
                     if guard_view.show_handoff_button && self.read_only.is_none() {
-                        primary = primary.child(self.context_handoff_actions(
-                            session,
-                            "footer",
-                            guard_view.handoff_urgent,
-                            cx,
-                        ));
+                        primary = primary.child(self.footer_handoff_brief(session, cx));
                     }
                 }
             }
@@ -18377,6 +18429,7 @@ impl Workspace {
                             .is_none_or(|measure| measure.key != measure_key)
                             || actual_show_model != show_model
                             || actual_show_context != show_context
+                            || cache_width(actual_content_width) != cache_visibility
                             || (actual_content_width < FOOTER_COMPACT_STATUS_WIDTH)
                                 != (status_content_width < FOOTER_COMPACT_STATUS_WIDTH);
                         *state = Some(FooterStatusMeasure {
@@ -19607,6 +19660,14 @@ impl Render for Workspace {
                             self.card_environment_badges(id, node, width, &palette)
                         }),
                         notification_badge(),
+                        node.and_then(|node| {
+                            context_rescue_ui::card_heat_badge(
+                                node,
+                                &palette,
+                                self.locale,
+                                width < 330.,
+                            )
+                        }),
                     )
                     .id(SharedString::from(format!("session-header-{id}")))
                     .children(workspace_wiring::wiring_probe_bounds(format!(
@@ -19638,7 +19699,12 @@ impl Render for Workspace {
                     )
                 })
                 .children(self.render_card_egress(id, cx))
-                .children(node.and_then(|node| self.render_context_card_alert(id, node, cx)))
+                .children(node.and_then(|node| {
+                    self.render_handoff_source(id, node, &action_bounds, window, cx)
+                }))
+                .children(node.and_then(|node| {
+                    self.render_context_card_alert(id, node, &action_bounds, window, cx)
+                }))
                 .children(in_split.then(|| self.render_live_teammates(id)).flatten())
                 .children(provider_banner.map(|banner| {
                     self.render_provider_restore_banner(

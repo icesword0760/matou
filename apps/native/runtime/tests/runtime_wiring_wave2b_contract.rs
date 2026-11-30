@@ -1675,13 +1675,12 @@ exec /bin/cat
     assert_eq!(hud["teammates"][0]["teammateId"], "reviewer@team");
     assert_eq!(hud["teammates"][0]["workStatus"], "idle");
     let guard = &hud["hud"]["contextGuard"];
-    assert!(guard["cache"].is_object());
+    assert!(guard.get("cache").is_none());
     assert_eq!(
         *guard,
         json!({
             "contextPressure": "normal",
             "savedNoiseBytes": 0,
-            "cache": guard["cache"],
             "handoffReady": guard["handoffReady"]
         })
     );
@@ -1705,6 +1704,34 @@ exec /bin/cat
             "contextPercent": 21.0
         })
     );
+    post(
+        &format!("{url}?kind=statusline"),
+        &json!({
+            "session_id": PARENT,
+            "context_window": {
+                "context_window_size": 200_000,
+                "current_usage": {"input_tokens": 10_000, "cache_read_input_tokens": 80_000},
+            },
+        }),
+    )?;
+    wait(|| {
+        request_id += 1;
+        let hud = result(
+            &host,
+            Command::GetAgentHud {
+                request_id,
+                session_id: id.clone(),
+            },
+            request_id,
+            "agentHudResult",
+        )?;
+        let cache = &hud["hud"]["contextGuard"]["cache"];
+        if cache["usedTokens"] != 90_000 {
+            return Ok(None);
+        }
+        assert_eq!(cache["manualWarmSupported"], false);
+        Ok(Some(()))
+    })?;
     host.shutdown()
 }
 

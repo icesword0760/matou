@@ -25,6 +25,193 @@ pub(super) const MODEL_HIDE_BELOW: f32 = 210.;
 /// `.status-priority-7` hides the context ring at 250pt or less.
 pub(super) const CONTEXT_HIDE_BELOW: f32 = 250.;
 
+pub(super) const CACHE_ICON_BELOW: f32 = 520.;
+pub(super) const CACHE_HIDE_BELOW: f32 = 400.;
+pub(super) const HANDOFF_ESTIMATED_TOKENS: u64 = 4_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CacheDrop {
+    None,
+    Expired,
+    Switched,
+    Prefix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CacheTone {
+    Cold,
+    Expiring,
+    Low,
+    Warm,
+    Quiet,
+}
+
+impl CacheTone {
+    pub(super) fn mark(self) -> &'static str {
+        match self {
+            Self::Cold => "❄",
+            Self::Expiring => "♨",
+            Self::Low => "⚠",
+            Self::Warm | Self::Quiet => "●",
+        }
+    }
+
+    pub(super) fn color(self, palette: &matou_native_desktop::theme_tokens::ThemePalette) -> u32 {
+        let dark = palette.terminal != matou_native_terminal::Theme::LIGHT;
+        match self {
+            Self::Cold => palette.settings.language_error,
+            Self::Expiring | Self::Low => {
+                if dark {
+                    0xd7b476ff
+                } else {
+                    0x885712ff
+                }
+            }
+            Self::Warm => {
+                if dark {
+                    0x83c9a8ff
+                } else {
+                    palette.recovery_page.success_text
+                }
+            }
+            Self::Quiet => palette.workspace.muted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CacheHeat {
+    pub(super) used: u64,
+    pub(super) remaining: Option<u64>,
+    pub(super) estimate: bool,
+    pub(super) soon: bool,
+    pub(super) cold_since: Option<u64>,
+    pub(super) hit: Option<f64>,
+    pub(super) drop: CacheDrop,
+}
+
+impl CacheHeat {
+    pub(super) fn from_value(cache: &Value) -> Option<Self> {
+        let used = cache["usedTokens"].as_u64().filter(|used| *used > 0)?;
+        let estimate = cache["timing"] == "estimate";
+        let known = estimate || cache["timing"] == "precise";
+        let remaining = known
+            .then(|| cache["remainingSec"].as_u64())
+            .flatten()
+            .filter(|remaining| *remaining > 0 && cache["warm"] == true);
+        let cold_since = (known
+            && cache["warm"] == false
+            && used >= matou_native_runtime::context_guard::LARGE_CONTEXT_TOKENS)
+            .then(|| cache["coldSinceMs"].as_u64())
+            .flatten();
+        let drop = match cache["dropReason"].as_str() {
+            Some("expired") => CacheDrop::Expired,
+            Some("model_or_account_switched") => CacheDrop::Switched,
+            Some("prefix_anomaly") => CacheDrop::Prefix,
+            _ => CacheDrop::None,
+        };
+        Some(Self {
+            used,
+            remaining,
+            estimate,
+            soon: remaining.is_some() && cache["expiringSoon"] == true,
+            cold_since,
+            hit: cache["hitRatioPercent"].as_f64(),
+            drop,
+        })
+    }
+
+    pub(super) fn large(self) -> bool {
+        self.used >= matou_native_runtime::context_guard::LARGE_CONTEXT_TOKENS
+    }
+
+    pub(super) fn tone(self) -> CacheTone {
+        if !self.large() {
+            CacheTone::Quiet
+        } else if self.cold_since.is_some() {
+            CacheTone::Cold
+        } else if self.soon {
+            CacheTone::Expiring
+        } else if self.drop == CacheDrop::Prefix {
+            CacheTone::Low
+        } else if self.remaining.is_some() {
+            CacheTone::Warm
+        } else {
+            CacheTone::Quiet
+        }
+    }
+
+    pub(super) fn hot_label(self, locale: InterfaceLocale) -> String {
+        match self.tone() {
+            CacheTone::Cold => locale.text("已冷", "Cold").to_owned(),
+            CacheTone::Low => locale.text("低命中", "Low hit rate").to_owned(),
+            _ => self
+                .remaining
+                .map(|seconds| {
+                    let time = cache_time(seconds);
+                    match (locale, self.tone()) {
+                        (InterfaceLocale::Chinese, CacheTone::Expiring) => format!("剩 {time}"),
+                        (InterfaceLocale::Chinese, _) => {
+                            format!("约 {}", time.trim_start_matches('~'))
+                        }
+                        _ => time,
+                    }
+                })
+                .unwrap_or_else(|| locale.text("时效未知", "Lifetime unknown").to_owned()),
+        }
+    }
+
+    pub(super) fn capsule_label(self, locale: InterfaceLocale) -> String {
+        let cache = locale.text("缓存", "Cache");
+        if self.cold_since.is_some() {
+            return locale.text("缓存已冷", "Cache cold").to_owned();
+        }
+        let mut label = self.hit.map_or_else(
+            || cache.to_owned(),
+            |hit| format!("{cache} {}", cache_percent(hit)),
+        );
+        if self.large()
+            && let Some(remaining) = self.remaining
+        {
+            label.push_str(&format!(" · {}", cache_time(remaining)));
+        }
+        label
+    }
+
+    pub(super) fn urgency(self) -> (u64, CacheTone, std::cmp::Reverse<u64>) {
+        let remaining = if self.cold_since.is_some() {
+            0
+        } else {
+            self.remaining.unwrap_or(u64::MAX)
+        };
+        (remaining, self.tone(), std::cmp::Reverse(self.used))
+    }
+}
+
+pub(super) fn cache_time(seconds: u64) -> String {
+    if seconds <= 60 {
+        format!("~{}s", seconds.div_ceil(15) * 15)
+    } else {
+        format!("~{}m", seconds.saturating_add(30) / 60)
+    }
+}
+
+pub(super) fn cache_tokens(tokens: u64) -> String {
+    footer_token_count(tokens).replace('k', "K")
+}
+
+pub(super) fn cache_percent(percent: f64) -> String {
+    let value = format!("{percent:.1}");
+    format!("{}%", value.trim_end_matches(".0"))
+}
+
+pub(super) fn handoff_savings(used: u64) -> u64 {
+    if used == 0 {
+        return 0;
+    }
+    (100. * (used.saturating_sub(HANDOFF_ESTIMATED_TOKENS) as f64) / used as f64).round() as u64
+}
+
 const RING_SIZE: f32 = 11.;
 const RING_GAP: f32 = 4.;
 const RING_RADIUS: f32 = 4.5;

@@ -403,7 +403,7 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
     ] {
         let mut fixture = Fixture::new(profile)?;
         fixture.launch(SOURCE, profile)?;
-        let (created, mut prompt) = start_context_rescue(
+        let (created, mut prompt, handoff_source) = start_context_rescue(
             &mut fixture.owner,
             &fixture.data,
             GENERATION,
@@ -464,7 +464,29 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
             }
             ensure!(Instant::now() < end, "fixture did not receive input");
         }
-        let (_, mut replay) = start_context_rescue(
+        fixture
+            .owner
+            .show_handoff_source(card.clone(), handoff_source);
+        let scene = created["scene"]["id"].as_str().unwrap();
+        let projected_source = |owner: &ShellOwner| -> Result<Value> {
+            let graph = owner.graph(scene, Some(WINDOW))?;
+            let node = graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["sessionId"] == card)
+                .context("rescue card in graph")?;
+            Ok(node["handoffSource"].clone())
+        };
+        assert_eq!(projected_source(&fixture.owner)?["sourceSessionId"], SOURCE);
+        assert_eq!(
+            projected_source(&fixture.owner)?["sourceTitle"],
+            source.title
+        );
+        fixture.owner.context_user_submitted(&card);
+        assert!(projected_source(&fixture.owner)?.is_null());
+
+        let (_, mut replay, _) = start_context_rescue(
             &mut fixture.owner,
             &fixture.data,
             GENERATION,
@@ -499,7 +521,7 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
 fn rescue_timeout_after_paste_fences_enter_and_replay() -> Result<()> {
     let mut fixture = Fixture::new(LaunchProfile::Codex)?;
     fixture.launch(SOURCE, LaunchProfile::Codex)?;
-    let (_, mut prompt) = start_context_rescue(
+    let (_, mut prompt, _) = start_context_rescue(
         &mut fixture.owner,
         &fixture.data,
         GENERATION,

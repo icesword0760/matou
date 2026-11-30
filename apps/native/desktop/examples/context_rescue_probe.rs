@@ -1,4 +1,4 @@
-//! Visible offline GPUI probe for context rescue and truncated logs.
+//! Visible GPUI probe for cache heat, warming, and handoff using isolated fixtures.
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use matou_native_desktop::{
     assets, macos, recovery_water_view, rename_input, tab_dialog_style, workspace_drag,
@@ -36,6 +36,10 @@ mod terminal_surface;
 mod ui_text;
 
 #[cfg(all(target_os = "macos", debug_assertions))]
+#[path = "support/window_capture.rs"]
+mod window_capture;
+
+#[cfg(all(target_os = "macos", debug_assertions))]
 #[allow(dead_code)]
 mod workspace {
     include!("../src/workspace.rs");
@@ -44,170 +48,564 @@ mod workspace {
     use matou_native_terminal::{Terminal, TerminalOptions};
     use serde_json::json;
 
-    const A: &str = "rescue-source";
-    const B: &str = "rescue-destination";
+    const A: &str = "release-work";
+    const B: &str = "build-review";
+    const C: &str = "interface-polish";
+    const SMALL: &str = "small-query";
+    const RELAY: &str = "handoff-card";
 
-    fn graph(session_id: &str) -> Value {
-        json!({
-            "sceneId":"main", "focusedSessionId":session_id, "workspaceSessionCount":2,
-            "nodes":[
-                {"sessionId":A, "currentMode":"claude-code", "title":"后台构建会话",
-                    "workStatus":"running", "contextCardAlert":"critical", "permissionMode":"default"},
-                {"sessionId":B, "currentMode":"shell", "title":"新会话（离线样例）", "workStatus":"idle"}
-            ]
-        })
+    fn title(id: &str) -> &'static str {
+        match id {
+            A => "整理发布流程",
+            B => "排查构建问题",
+            C => "调整设置界面",
+            SMALL => "小型查询",
+            RELAY => "构建问题 · 接力",
+            _ => unreachable!(),
+        }
     }
 
-    fn navigation(session_id: &str) -> Event {
-        let task = json!({
-            "id":"task", "workspaceId":"workspace", "title":"离线验收", "status":"open",
-            "executionContextId":"local", "sortKey":"a", "isPinned":false, "pinSortKey":"",
-            "lastOpenedAt":0, "createdAt":0, "updatedAt":0, "version":1
+    #[derive(Default)]
+    struct Fixture {
+        relay: bool,
+        relay_source: bool,
+        cold_episode: u64,
+        warm_used: u64,
+        warm_hit: bool,
+        warm_attempts: u64,
+    }
+
+    impl Fixture {
+        fn cache(&self, id: &str) -> Value {
+            let (used, read, remaining, cold, reason) = match id {
+                A if self.warm_hit => (582_000, 580_000, 242, None, "none"),
+                A => (582_000, 577_344, 42, None, "none"),
+                B => (
+                    582_000,
+                    572_000,
+                    0,
+                    Some(10_000 + self.cold_episode),
+                    "expired",
+                ),
+                C => (180_000, 32_400, 184, None, "prefix_anomaly"),
+                SMALL => (8_000, 7_000, 210, None, "none"),
+                _ => return Value::Null,
+            };
+            json!({
+                "usedTokens": used, "cacheReadTokens": read, "newInputTokens": used - read,
+                "timing": "estimate", "remainingSec": remaining,
+                "warm": remaining > 0, "expiringSoon": remaining > 0 && remaining <= 60,
+                "hitRatioPercent": (read as f64 / used as f64) * 100.,
+                "savedReadPercent": (read as f64 / used as f64) * 100.,
+                "coldSinceMs": cold, "dropReason": reason, "expiredAgoSec": 372,
+                "manualWarmSupported": id == A, "manualWarmEnabled": id == A,
+                "manualWarmUsedThisTurn": if id == A { self.warm_used } else { 0 },
+                "manualWarmMaxPerTurn": 1,
+            })
+        }
+
+        fn source(&self) -> Value {
+            json!({
+                "sourceSessionId":B, "sourceTitle":title(B),
+                "sourceUsedTokens":582_000, "sourceContextPercent":67.0,
+            })
+        }
+
+        fn graph(&self, focused: &str) -> Value {
+            let nodes = [A, B, C, SMALL, RELAY]
+                .into_iter()
+                .filter(|id| *id != RELAY || self.relay)
+                .map(|id| {
+                    let mut node = json!({
+                        "sessionId":id, "currentMode":"claude-code", "title":title(id),
+                        "workStatus":"idle", "permissionMode":"default", "terminalActive":true,
+                    });
+                    if [A, B, C].contains(&id) {
+                        node["cacheHeat"] = self.cache(id);
+                    }
+                    if id == RELAY && self.relay_source {
+                        node["handoffSource"] = self.source();
+                    }
+                    node
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "sceneId":"main", "focusedSessionId":focused,
+                "workspaceSessionCount":nodes.len(), "nodes":nodes,
+            })
+        }
+
+        fn navigation(&self, focused: &str) -> Event {
+            let task = json!({
+                "id":"task", "workspaceId":"workspace", "title":"发布准备", "status":"open",
+                "executionContextId":"local", "sortKey":"a", "isPinned":false, "pinSortKey":"",
+                "lastOpenedAt":0, "createdAt":0, "updatedAt":0, "version":1
+            });
+            let workspace = json!({
+                "id":"workspace", "name":"Matou 验收", "rootDirectory":".", "taskOrder":["task"],
+                "isDefault":true, "isPinned":false, "pinSortKey":"", "lastOpenedAt":0,
+                "createdAt":0, "updatedAt":0, "version":1
+            });
+            let scene = json!({
+                "id":"main", "taskId":"task", "name":"发布与构建", "mode":"terminal", "titlePinned":false,
+                "sortKey":"a", "layoutRevision":0, "createdAt":0, "updatedAt":0
+            });
+            Event::Navigation {
+                hierarchy: serde_json::from_value(json!({
+                    "workspace":workspace, "task":task, "scene":scene,
+                    "session":{"id":focused,"taskId":"task","executionContextId":"local","kind":"claude-code",
+                        "status":"active","title":title(focused),"cwd":".","createdAt":0,"updatedAt":0,
+                        "lastActivityAt":0,"version":1},
+                    "navigation":{"windowId":"context-rescue-probe","activeWorkspaceId":"workspace",
+                        "taskByWorkspace":{},"sceneByTask":{},"sessionByScene":{"main":focused}}
+                })).unwrap(),
+                scenes: vec![serde_json::from_value(scene).unwrap()],
+                graph: self.graph(focused),
+                geometry: vec![],
+            }
+        }
+    }
+
+    fn draw(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) -> HashMap<String, Bounds<Pixels>> {
+        let window_handle: AnyWindowHandle = handle.into();
+        FOOTER_READINGS.with_borrow_mut(|slot| *slot = Some(FooterReadings::default()));
+        let mut bounds = workspace_wiring::capture_wiring_bounds(|| {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
         });
-        let workspace = json!({
-            "id":"workspace", "name":"救援验收工作区", "rootDirectory":".", "taskOrder":["task"],
-            "isDefault":true, "isPinned":false, "pinSortKey":"", "lastOpenedAt":0,
-            "createdAt":0, "updatedAt":0, "version":1
+        FOOTER_READINGS.with_borrow_mut(|slot| {
+            let readings = slot.take().unwrap();
+            bounds.extend(
+                readings
+                    .bounds
+                    .borrow()
+                    .iter()
+                    .map(|(id, bounds)| (id.to_string(), *bounds)),
+            );
         });
-        let scene = json!({
-            "id":"main", "taskId":"task", "name":"会话救援", "mode":"terminal", "titlePinned":false,
-            "sortKey":"a", "layoutRevision":0, "createdAt":0, "updatedAt":0
-        });
-        let (kind, title) = if session_id == A {
-            ("claude-code", "后台构建会话")
-        } else {
-            ("shell", "新会话（离线样例）")
+        bounds
+    }
+
+    fn click(handle: WindowHandle<Workspace>, cx: &mut AsyncApp, target: &str) {
+        use cocoa::{
+            appkit::{NSEvent, NSEventModifierFlags, NSEventType},
+            base::{id, nil},
+            foundation::{NSInteger, NSPoint},
         };
-        Event::Navigation {
-            hierarchy: serde_json::from_value(json!({
-                "workspace":workspace, "task":task, "scene":scene,
-                "session":{"id":session_id,"taskId":"task","executionContextId":"local","kind":kind,"status":"active",
-                "title":title,"cwd":".","createdAt":0,"updatedAt":0,"lastActivityAt":0,"version":1},
-                "navigation":{"windowId":"context-rescue-probe","activeWorkspaceId":"workspace","taskByWorkspace":{},
-                "sceneByTask":{},"sessionByScene":{"main":session_id}}
-            })).unwrap(),
-            scenes: vec![serde_json::from_value(scene).unwrap()],
-            graph: graph(session_id),
-            geometry: vec![],
+        use objc::{msg_send, sel, sel_impl};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let bounds = draw(handle, cx);
+        let position = bounds.get(target)
+            .unwrap_or_else(|| panic!("missing {target}, visible: {:?}", bounds.keys()))
+            .center();
+        let (view, height) = handle.update(cx, |_, window, _| {
+            let RawWindowHandle::AppKit(handle) =
+                HasWindowHandle::window_handle(window).unwrap().as_raw() else { unreachable!() };
+            (handle.ns_view.as_ptr() as id, window.viewport_size().height)
+        }).unwrap();
+        let location = NSPoint::new(f64::from(position.x), f64::from(height - position.y));
+        unsafe {
+            let native: id = msg_send![view, window];
+            let number: NSInteger = msg_send![native, windowNumber];
+            let event = |kind| {
+                NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
+                    nil, kind, location, NSEventModifierFlags::empty(), 0., number, nil, 0, 1, 1.,
+                )
+            };
+            let _: () = msg_send![view, mouseMoved: event(NSEventType::NSMouseMoved)];
+            let _: () = msg_send![view, mouseDown: event(NSEventType::NSLeftMouseDown)];
+            let _: () = msg_send![view, mouseUp: event(NSEventType::NSLeftMouseUp)];
         }
     }
 
-    fn install_fixture(view: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-        view.locale = InterfaceLocale::Chinese;
-        view.runtime_generation = 1;
-        view.transport_connected = true;
-        view.domain_ready = true;
-        let event = navigation(A);
-        if let Event::Navigation { hierarchy, .. } = &event {
-            view.apply_workspaces(hierarchy.workspace.clone().into_iter().collect(), cx);
-            view.apply_tasks(hierarchy.task.clone().into_iter().collect(), cx);
+    async fn wait_for(
+        handle: WindowHandle<Workspace>,
+        cx: &mut AsyncApp,
+        target: &str,
+        visible: bool,
+    ) {
+        for _ in 0..120 {
+            if draw(handle, cx).contains_key(target) == visible {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
         }
-        view.apply(
-            BridgeEvent::Runtime {
-                generation: 1,
-                event,
-            },
-            window,
-            cx,
+        panic!(
+            "expected {target} visible={visible}: {:?}",
+            draw(handle, cx).keys()
         );
-        for id in [A, B] {
-            view.session_frames.insert(id.into());
-            view.first_frame_content.insert(id.into());
-            view.restoring_sessions.remove(id);
-            view.recovery.insert(id.into(), RecoveryState::Ready);
+    }
+
+    async fn capture(
+        handle: WindowHandle<Workspace>,
+        cx: &mut AsyncApp,
+        output: Option<&std::path::Path>,
+        name: &str,
+    ) {
+        use cocoa::base::id;
+        use objc::{msg_send, sel, sel_impl};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(output) = output else {
+            return;
+        };
+        let number: isize = handle
+            .update(cx, |_, window, _| {
+                let RawWindowHandle::AppKit(handle) =
+                    HasWindowHandle::window_handle(window).unwrap().as_raw()
+                else {
+                    unreachable!()
+                };
+                unsafe {
+                    let native: id = msg_send![handle.ns_view.as_ptr() as id, window];
+                    msg_send![native, windowNumber]
+                }
+            })
+            .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(220))
+            .await;
+        let file = output.join(format!("{name}.png"));
+        crate::window_capture::capture_png(number, &file).unwrap();
+        println!("Saved {}", file.display());
+    }
+
+    fn send_input_for_probe(handle: WindowHandle<Workspace>, cx: &mut AsyncApp, target: &str) {
+        handle
+            .update(cx, |view, _, cx| {
+                view.send(
+                    Command::Input {
+                        session_id: target.to_owned(),
+                        bytes: b"continue\r".to_vec(),
+                        defer_ordering: false,
+                    },
+                    cx,
+                );
+            })
+            .unwrap();
+    }
+
+    async fn verify(handle: WindowHandle<Workspace>, cx: &mut AsyncApp, output: Option<&std::path::Path>) {
+        wait_for(handle, cx, "cache", true).await;
+        let bounds = draw(handle, cx);
+        assert!(bounds.contains_key(&format!("card-cache-heat-{A}")));
+        assert!(!bounds.contains_key(&format!("card-cache-heat-{SMALL}")));
+        assert!(bounds["context"].right() <= bounds["cache"].left());
+        assert!(bounds["cache"].right() <= bounds["egress"].left());
+        click(handle, cx, "cache");
+        wait_for(handle, cx, &format!("footer-cache-warm-{A}"), true).await;
+        let radar = draw(handle, cx);
+        assert!(
+            radar[&format!("cache-radar-{B}")].top() < radar[&format!("cache-radar-{A}")].top()
+        );
+        assert!(
+            radar[&format!("cache-radar-{A}")].top() < radar[&format!("cache-radar-{C}")].top()
+        );
+        assert!(!radar.contains_key(&format!("cache-radar-{SMALL}")));
+        capture(handle, cx, output, "cache-radar-warm").await;
+
+        click(handle, cx, &format!("footer-cache-warm-{A}"));
+        wait_for(handle, cx, "footer-cache-warm-status", true).await;
+        wait_for(handle, cx, &format!("footer-cache-warm-{A}"), false).await;
+        for _ in 0..40 {
+            let missed = handle
+                .update(cx, |view, _, _| {
+                    matches!(
+                        view.cache_warm_feedback.get(A),
+                        Some(CacheWarmFeedback::Finished {
+                            refreshed: false,
+                            used: true,
+                            ..
+                        })
+                    )
+                })
+                .unwrap();
+            if missed {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
         }
-        view.sync_terminal_input(window, cx);
-        window.focus(&view.control_focus["sidebar-board"]);
+        assert!(
+            handle
+                .update(cx, |view, _, _| matches!(
+                    view.cache_warm_feedback.get(A),
+                    Some(CacheWarmFeedback::Finished {
+                        refreshed: false,
+                        used: true,
+                        ..
+                    })
+                ))
+                .unwrap()
+        );
+        capture(handle, cx, output, "cache-warm-missed").await;
+        send_input_for_probe(handle, cx, A);
+        wait_for(handle, cx, &format!("footer-cache-warm-{A}"), true).await;
+        click(handle, cx, &format!("footer-cache-warm-{A}"));
+        for _ in 0..40 {
+            let hit = handle
+                .update(cx, |view, _, _| {
+                    matches!(
+                        view.cache_warm_feedback.get(A),
+                        Some(CacheWarmFeedback::Finished {
+                            refreshed: true,
+                            ..
+                        })
+                    )
+                })
+                .unwrap();
+            if hit {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+        }
+        assert!(
+            handle
+                .update(cx, |view, _, _| matches!(
+                    view.cache_warm_feedback.get(A),
+                    Some(CacheWarmFeedback::Finished {
+                        refreshed: true,
+                        used: true,
+                        ..
+                    })
+                ))
+                .unwrap()
+        );
+        capture(handle, cx, output, "cache-warm-confirmed").await;
+
+        click(handle, cx, &format!("cache-radar-{B}"));
+        wait_for(handle, cx, "footer-cache-menu", false).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(430))
+            .await;
+        assert!(
+            handle
+                .update(cx, |view, _, _| view.level_focus() == Some(B))
+                .unwrap()
+        );
+        click(handle, cx, &format!("card-cache-pack-{B}"));
+        assert!(
+            handle
+                .update(cx, |view, _, _| view.context_pack_open.contains(B))
+                .unwrap()
+        );
+        capture(handle, cx, output, "cache-cold-handoff").await;
+        click(handle, cx, "cache");
+        wait_for(handle, cx, &format!("footer-cache-pack-{B}"), true).await;
+        let popup = draw(handle, cx);
+        assert!(!popup.contains_key(&format!("footer-cache-warm-{B}")));
+        assert!(popup.contains_key(&format!("footer-rescue-{B}")));
+        assert!(!popup.contains_key(&format!("card-rescue-{B}")));
+        capture(handle, cx, output, "cache-cold-diagnosis").await;
+        click(handle, cx, "cache");
+        wait_for(handle, cx, "footer-cache-menu", false).await;
+        click(handle, cx, &format!("card-cache-continue-{B}"));
+        wait_for(handle, cx, &format!("card-cache-decision-{B}"), false).await;
+        handle
+            .update(cx, |view, _, cx| {
+                view.graph["nodes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|node| node["sessionId"] == B)
+                    .unwrap()["cacheHeat"]["coldSinceMs"] = 20_000.into();
+                cx.notify();
+            })
+            .unwrap();
+        wait_for(handle, cx, &format!("card-cache-decision-{B}"), true).await;
+
+        click(handle, cx, &format!("card-rescue-{B}"));
+        wait_for(handle, cx, &format!("card-handoff-source-{RELAY}"), true).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(430))
+            .await;
+        capture(handle, cx, output, "cache-handoff-relay").await;
+        click(handle, cx, &format!("card-handoff-dismiss-{RELAY}"));
+        wait_for(handle, cx, &format!("card-handoff-source-{RELAY}"), false).await;
+        handle.update(cx, |view, _, cx| {
+            view.dismissed_handoff_source.remove(RELAY);
+            cx.notify();
+        }).unwrap();
+        wait_for(handle, cx, &format!("card-handoff-source-{RELAY}"), true).await;
+        send_input_for_probe(handle, cx, RELAY);
+        wait_for(handle, cx, &format!("card-handoff-source-{RELAY}"), false).await;
+        assert!(!draw(handle, cx).contains_key("cache"));
+
+        handle.update(cx, |view, window, cx| view.activate_session_card(A, window, cx)).unwrap();
+        wait_for(handle, cx, "cache", true).await;
+        let wide = draw(handle, cx)["cache"].size.width;
+        let mut saw_icon = false;
+        let mut saw_hidden = false;
+        for width in [970., 900., 820., 760., 720.] {
+            handle.update(cx, |_, window, _| window.resize(size(px(width), px(700.)))).unwrap();
+            cx.background_executor().timer(Duration::from_millis(170)).await;
+            let narrow = draw(handle, cx);
+            let viewport = handle.update(cx, |_, window, _| window.viewport_size().width).unwrap();
+            println!("Footer at {viewport:?}: status={:?}, capsule={:?}",
+                narrow["status"].size.width, narrow.get("cache").map(|bounds| bounds.size.width));
+            if let Some(cache) = narrow.get("cache") {
+                if cache.size.width < wide && !saw_icon {
+                    saw_icon = true;
+                    assert!(narrow["context"].right() <= cache.left());
+                    assert!(cache.right() <= narrow["egress"].left());
+                    capture(handle, cx, output, "cache-narrow").await;
+                }
+            } else {
+                saw_hidden = true;
+                assert!(narrow["egress"].size.width > px(0.));
+            }
+        }
+        assert!(saw_icon && saw_hidden, "narrow footer did not compact then hide its capsule");
+        println!("Plan C verified: sorted radar, focus, warm miss and hit, cold dismissal and diagnosis, relay close and first input, narrow footer");
     }
 
     pub(super) fn run() {
-        Application::new().with_assets(NativeAssets).run(|cx| {
+        let output = std::env::var_os("MATOU_CONTEXT_CACHE_OUTPUT").map(PathBuf::from);
+        let verify_mode =
+            output.is_some() || std::env::var_os("MATOU_CONTEXT_CACHE_VERIFY").is_some();
+        let theme = match std::env::var("MATOU_CONTEXT_CACHE_THEME").as_deref() {
+            Ok("dark") => ThemePreference::Dark,
+            _ => ThemePreference::Light,
+        };
+        let data_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("context-cache-fixture-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_root).unwrap();
+        if let Some(output) = &output {
+            std::fs::create_dir_all(output).unwrap();
+        }
+        Application::new().with_assets(NativeAssets).run(move |cx| {
             let (commands, sink) = crate::runtime_bridge::probe_channel();
             let (send, events) = async_channel::unbounded();
-            let bounds = Bounds::centered(None, size(px(1360.), px(760.)), cx);
+            let mut fixture = Fixture::default();
+            let bounds = Bounds::centered(None, size(px(1420.), px(820.)), cx);
             let handle = cx.open_window(
                 WindowOptions {
-                    show: true,
-                    focus: true,
+                    show: true, focus: true,
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Matou Context Rescue Probe".into()),
-                        ..Default::default()
+                        title: Some("Matou · 方案 C 验收".into()), ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| Workspace::new(commands, events, window, cx)),
             ).unwrap();
-            handle.update(cx, install_fixture).unwrap();
+            handle.update(cx, |view, window, cx| {
+                view.locale = InterfaceLocale::Chinese;
+                view.data_root = Some(data_root);
+                view.theme = ThemeState::new(theme, window.appearance());
+                view.apply_theme_palette(cx);
+                view.runtime_generation = 1;
+                view.transport_connected = true;
+                view.domain_ready = true;
+                let event = fixture.navigation(A);
+                if let Event::Navigation { hierarchy, .. } = &event {
+                    view.apply_workspaces(hierarchy.workspace.clone().into_iter().collect(), cx);
+                    view.apply_tasks(hierarchy.task.clone().into_iter().collect(), cx);
+                }
+                view.apply(BridgeEvent::Runtime { generation: 1, event }, window, cx);
+            }).unwrap();
+            let terminal_theme = if theme == ThemePreference::Dark {
+                AppTheme::Dark.palette().terminal
+            } else {
+                AppTheme::Light.palette().terminal
+            };
             cx.activate(true);
             println!("context-rescue-probe: visible");
             cx.spawn(async move |cx| {
-                let guard = json!({
-                    "contextPressure":"critical", "savedNoiseBytes":282624,
-                    "cache":{"timing":"precise","remainingSec":221,"warm":true,"hitRatioPercent":83},
-                    "handoffReady":true
-                });
+                let mut focused = A.to_owned();
                 let mut sequence = 0;
                 loop {
                     while let Ok(command) = sink.try_recv() {
-                        let (kind, request, result) = match command {
-                            Command::GetAgentHud { request_id, session_id } if session_id == A => (
-                                "agentHudResult", request_id, json!({"hud":{
-                                    "model":"Claude", "contextPercent":89, "contextWindowSize":200000,
-                                    "taskStatus":"running", "contextGuard":guard
-                                }})
-                            ),
-                            Command::GetSessionHandoffBrief { request_id, .. } => (
-                                "sessionHandoffBriefResult", request_id, json!({
-                                    "markdown":"# 会话交接摘要\n- 上一次测试：cargo test --workspace，见 log_0042"
-                                })
-                            ),
-                            Command::RescueSessionWithHandoff { request_id, .. } => (
-                                "rescueSessionWithHandoffResult", request_id, json!({
-                                    "sceneId":"main", "sessionId":B, "delivery":"clipboard_fallback",
-                                    "markdown":"# 会话交接摘要\n- 上一次测试：cargo test --workspace，见 log_0042"
-                                })
-                            ),
-                            Command::FocusSession { scene_id, session_id } => {
-                                println!("context-rescue-probe: focus {scene_id}/{session_id}");
+                        let event = match command {
+                            Command::GetAgentHud { request_id, session_id } => Event::Graph(json!({
+                                "type":"agentHudResult", "requestId":request_id,
+                                "result":{"hud":{
+                                    "model":"Claude Opus", "contextPercent": if session_id == RELAY { 1 } else { 67 },
+                                    "contextWindowSize":872000, "contextUsedTokens":fixture.cache(&session_id)["usedTokens"],
+                                    "taskStatus":"idle", "contextGuard":{"cache":fixture.cache(&session_id)}
+                                }}
+                            })),
+                            Command::WarmSessionCache { request_id, session_id } => {
+                                assert_eq!(session_id, A);
+                                assert_eq!(fixture.warm_used, 0);
+                                fixture.warm_attempts += 1;
+                                fixture.warm_used = 1;
+                                fixture.warm_hit = fixture.warm_attempts > 1;
+                                cx.background_executor().timer(Duration::from_millis(380)).await;
                                 let _ = send.send(BridgeEvent::Runtime {
-                                    generation: 1,
-                                    event: navigation(&session_id),
+                                    generation: 1, event: Event::Graph(fixture.graph(&focused)),
                                 }).await;
-                                continue;
+                                Event::Graph(json!({
+                                    "type":"warmSessionCacheResult", "requestId":request_id,
+                                    "result":{"refreshed":fixture.warm_hit, "usedThisTurn":1,
+                                        "cacheReadTokens":if fixture.warm_hit { 580000 } else { 0 },
+                                        "reason":if fixture.warm_hit { "" } else { "cache-missed" }}
+                                }))
+                            }
+                            Command::RescueSessionWithHandoff { request_id, session_id } => {
+                                assert_eq!(session_id, B);
+                                fixture.relay = true;
+                                fixture.relay_source = true;
+                                let _ = send.send(BridgeEvent::Runtime {
+                                    generation: 1, event: Event::Graph(fixture.graph(&focused)),
+                                }).await;
+                                Event::Graph(json!({
+                                    "type":"rescueSessionWithHandoffResult", "requestId":request_id,
+                                    "result":{"sceneId":"main","sessionId":RELAY,"delivery":"delivered","handoffSource":fixture.source()}
+                                }))
+                            }
+                            Command::FocusSession { session_id, .. } => {
+                                focused = session_id;
+                                fixture.navigation(&focused)
+                            }
+                            Command::Input { session_id, .. } if session_id == RELAY => {
+                                fixture.relay_source = false;
+                                Event::Graph(fixture.graph(&focused))
+                            }
+                            Command::Input { session_id, .. } if session_id == A => {
+                                fixture.warm_used = 0;
+                                Event::Graph(fixture.graph(&focused))
                             }
                             Command::Resize { session_id, cols, rows, cell_width_px, cell_height_px } if cols > 0 && rows > 0 => {
                                 let mut terminal = Terminal::new(TerminalOptions::new(cols, rows, cell_width_px, cell_height_px)).unwrap();
-                                let message = if session_id == A {
-                                    "$ cargo test --workspace\r\n    Finished test profile\r\n     Running tests\r\nerror: fixture configuration unavailable\r\n"
-                                } else {
-                                    "$ "
-                                };
-                                terminal.feed(message.as_bytes());
+                                terminal.set_theme(terminal_theme).unwrap();
+                                terminal.feed(match session_id.as_str() {
+                                    A => b"$ pnpm build\r\n  Build finished\r\n\r\n> Review release notes before publishing.\r\n",
+                                    B => b"$ cargo test --workspace\r\n    Finished test profile\r\n\r\n> Check the configuration used by the build.\r\n",
+                                    C => b"> Review the settings layout and labels.\r\n",
+                                    RELAY => b"> Handoff received. Ready to continue.\r\n",
+                                    _ => b"> Ready.\r\n",
+                                });
                                 sequence += 1;
-                                let _ = send.send(BridgeEvent::Runtime {
-                                    generation: 1,
-                                    event: Event::Frame {
-                                        session_id, screen: terminal.screen().unwrap(),
-                                        selection: None, modes: terminal.input_modes().unwrap(),
-                                        sequence, scroll_request_id: 0,
-                                    },
-                                }).await;
-                                continue;
+                                Event::Frame {
+                                    session_id, screen: terminal.screen().unwrap(),
+                                    selection: None, modes: terminal.input_modes().unwrap(),
+                                    sequence, scroll_request_id: 0,
+                                }
                             }
                             _ => continue,
                         };
-                        println!("context-rescue-probe: {kind}");
-                        if send.send(BridgeEvent::Runtime {
-                            generation: 1,
-                            event: Event::Graph(json!({"type":kind, "requestId":request, "result":result})),
-                        }).await.is_err() {
-                            return;
-                        }
+                        if send.send(BridgeEvent::Runtime { generation: 1, event }).await.is_err() { return; }
                     }
-                    cx.background_executor().timer(Duration::from_millis(25)).await;
+                    cx.background_executor().timer(Duration::from_millis(18)).await;
                 }
             }).detach();
+            if verify_mode {
+                cx.spawn(async move |cx| {
+                    verify(handle, cx, output.as_deref()).await;
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+            }
         });
     }
 }

@@ -42,7 +42,7 @@ impl AgentOptimizerCapabilities {
             "claude-code" | "antigravity" | "codex" => Self {
                 sync_hook_intercept: true,
                 cache_monitor: true,
-                cache_keepalive: true,
+                cache_keepalive: agent_id == "claude-code",
                 cli_tools: true,
             },
             "dsh" => Self {
@@ -78,7 +78,7 @@ pub struct AgentOptimizerSettings {
     pub cache_monitor: bool,
     #[serde(default)]
     pub cache_expiry_notify: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub cache_keepalive: bool,
     #[serde(default = "default_keepalive_max")]
     pub cache_keepalive_max_per_turn: u8,
@@ -127,6 +127,7 @@ impl AgentOptimizerSettings {
             read_dedup: interception,
             block_sensitive_reads: interception,
             cli_tools: true,
+            cache_keepalive: agent_id == "claude-code",
             ..Self::default()
         }
     }
@@ -257,7 +258,7 @@ impl AgentOptimizerEntry {
                     _ => Unsupported,
                 };
             }
-            CacheKeepalive => return Pending,
+            CacheKeepalive => self.agent_id == "claude-code",
             CliTools => self.capabilities.cli_tools,
             CacheMonitor | CacheExpiryNotify => self.capabilities.cache_monitor,
         };
@@ -495,7 +496,15 @@ mod tests {
             assert_eq!(entry.settings.noise_filter, interception);
             assert_eq!(entry.settings.read_dedup, interception);
             assert_eq!(entry.settings.block_sensitive_reads, interception);
-            assert!(!entry.settings.cache_keepalive);
+            assert_eq!(entry.settings.cache_keepalive, id == "claude-code");
+            assert_eq!(
+                entry.availability(OptimizerToggle::CacheKeepalive),
+                if id == "claude-code" {
+                    OptimizerAvailability::Available
+                } else {
+                    OptimizerAvailability::Unsupported
+                },
+            );
             assert!(!entry.settings.cache_expiry_notify);
             assert!(entry.settings.cli_tools);
         }

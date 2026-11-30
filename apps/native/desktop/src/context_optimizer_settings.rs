@@ -27,8 +27,27 @@ pub struct AgentSavings {
 }
 
 impl AgentSavings {
-    fn labels(self, locale: InterfaceLocale) -> (String, Option<String>) {
+    fn labels(
+        self,
+        entry: &AgentOptimizerEntry,
+        locale: InterfaceLocale,
+    ) -> (String, Option<String>) {
         if self.bytes7d == 0 {
+            let savings_disabled = entry.settings.enabled
+                && [
+                    OptimizerToggle::NoiseFilter,
+                    OptimizerToggle::ReadDedup,
+                    OptimizerToggle::CliTools,
+                ]
+                .into_iter()
+                .filter(|&field| entry.availability(field) == OptimizerAvailability::Available)
+                .all(|field| !field.checked(&entry.settings));
+            if savings_disabled {
+                return (locale.text(
+                    "压缩、去重和查找工具尚未开启，点下方「恢复推荐设置」后开始统计",
+                    r#"Compression, dedup, and lookup tools are currently off. Click "Restore recommended" below to start saving."#,
+                ).into(), None);
+            }
             return (
                 locale
                     .text(
@@ -201,9 +220,7 @@ fn unavailable_reason(
     locale: InterfaceLocale,
 ) -> Option<&'static str> {
     use OptimizerAvailability::{Available, Pending, Unsupported};
-    use OptimizerToggle::{
-        BlockSensitiveReads, CacheExpiryNotify, CacheKeepalive, NoiseFilter, ReadDedup,
-    };
+    use OptimizerToggle::{BlockSensitiveReads, CacheExpiryNotify, NoiseFilter};
     match (entry.availability(field), field, entry.agent_id.as_str()) {
         (Available, _, _) if field != OptimizerToggle::MasterEnabled && !entry.settings.enabled => {
             Some(locale.text("自动优化已关闭。", "Automatic optimization is off."))
@@ -213,10 +230,6 @@ fn unavailable_reason(
             "Turn on context alerts above to receive cache expiry reminders.",
         )),
         (Available, _, _) => None,
-        (Pending, CacheKeepalive, _) => Some(locale.text(
-            "暂无可靠的静默续命方式：自动发送会进入对话并消耗额度。等能确认送达后再开放。",
-            "There is no reliable way to refresh the cache silently yet. An automatic message would appear in the conversation and use quota. This will be available once silent delivery can be verified.",
-        )),
         (Pending, NoiseFilter, "codex") => Some(locale.text(
             "Codex 当前版本不支持在结果交给 AI 前替换输出，自动省日志暂不可用；已记录，待适配。",
             "Pending integration. This Codex version cannot replace tool output before it reaches the model, so automatic trimming is unavailable.",
@@ -387,10 +400,10 @@ fn advanced_copy(field: OptimizerToggle, locale: InterfaceLocale) -> AdvancedCop
             ),
         },
         CacheKeepalive => AdvancedCopy {
-            title: t("自动续命", "Auto keep-alive"),
+            title: t("允许手动续温", "Allow manual cache warm"),
             description: t(
-                "缓存快过期前尝试静默保活，减少缓存变冷后的重复计费。",
-                "Attempts to keep prompt cache warm before expiry to reduce cold-cache re-billing.",
+                "大对话缓存快过期时，在底栏提供「手动续温 1 次」按钮；仅在你点击时发 1 次极短请求刷新缓存，消耗 1 次请求配额，绝不后台自动循环。",
+                r#"Shows a one-shot "Warm once" action in the footer before a large session's cache expires. Only sends a minimal request when you click it (uses 1 request quota); never loops in the background."#,
             ),
         },
         MasterEnabled => unreachable!("the master switch is outside advanced settings"),
@@ -670,7 +683,7 @@ impl ContextOptimizerSettingsPanel {
         } else {
             palette.muted
         };
-        let (primary, secondary) = self.state.current_savings().labels(locale);
+        let (primary, secondary) = self.state.current_savings().labels(entry, locale);
         let savings = match secondary {
             Some(secondary) => div()
                 .flex()
@@ -1049,7 +1062,14 @@ mod tests {
                 (NoiseFilter, interception),
                 (ReadDedup, interception),
                 (BlockSensitiveReads, interception),
-                (CacheKeepalive, Pending),
+                (
+                    CacheKeepalive,
+                    if id == "claude-code" {
+                        Available
+                    } else {
+                        Unsupported
+                    },
+                ),
                 (CacheExpiryNotify, Available),
                 (CacheMonitor, Available),
                 (CliTools, Available),
@@ -1065,7 +1085,7 @@ mod tests {
             }
             let settings = &state.current_entry().unwrap().settings;
             assert!(
-                settings.cache_keepalive && settings.cache_expiry_notify,
+                settings.cache_keepalive == (id != "claude-code") && settings.cache_expiry_notify,
                 "{id}"
             );
             assert!(!settings.cache_monitor, "{id}");
@@ -1192,7 +1212,9 @@ mod tests {
             }
         );
         assert_eq!(
-            panel.current_savings().labels(InterfaceLocale::Chinese),
+            panel
+                .current_savings()
+                .labels(panel.current_entry().unwrap(), InterfaceLocale::Chinese),
             (
                 "过去 7 天约少读 1280 token".into(),
                 Some("约 5.003 KB".into())
@@ -1200,7 +1222,9 @@ mod tests {
         );
         panel.select_agent("codex");
         assert_eq!(
-            panel.current_savings().labels(InterfaceLocale::English),
+            panel
+                .current_savings()
+                .labels(panel.current_entry().unwrap(), InterfaceLocale::English),
             (
                 "About 256 fewer tokens read in the past 7 days".into(),
                 Some("About 1 KB".into())
@@ -1209,13 +1233,49 @@ mod tests {
         for id in ["antigravity", "dsh"] {
             panel.select_agent(id);
             assert_eq!(
-                panel.current_savings().labels(InterfaceLocale::Chinese),
+                panel
+                    .current_savings()
+                    .labels(panel.current_entry().unwrap(), InterfaceLocale::Chinese),
                 ("还没有节省数据，正常使用后会显示".into(), None)
             );
         }
         panel.select_agent("claude-code");
         panel.set_savings(&serde_json::Value::Null);
         assert_eq!(panel.current_savings(), AgentSavings::default());
+    }
+
+    #[test]
+    fn empty_savings_explains_when_the_available_saving_switches_are_off() {
+        let config = Rc::new(ContextOptimizerConfig::for_data_root(
+            std::env::temp_dir().join(format!("matou-ctx-copy-{}", uuid::Uuid::new_v4())),
+        ));
+        let mut panel = ContextOptimizerPanelState::load(config, InterfaceLocale::Chinese).unwrap();
+        for (id, unsupported) in [("claude-code", false), ("codex", true)] {
+            panel.select_agent(id);
+            let mut entry = panel.current_entry().unwrap().clone();
+            entry.settings.noise_filter = unsupported;
+            entry.settings.read_dedup = unsupported;
+            entry.settings.cli_tools = false;
+            assert!(
+                AgentSavings::default()
+                    .labels(&entry, InterfaceLocale::Chinese)
+                    .0
+                    .contains("恢复推荐设置")
+            );
+            assert!(
+                AgentSavings::default()
+                    .labels(&entry, InterfaceLocale::English)
+                    .0
+                    .contains("Restore recommended")
+            );
+            entry.settings.cli_tools = true;
+            assert_eq!(
+                AgentSavings::default()
+                    .labels(&entry, InterfaceLocale::Chinese)
+                    .0,
+                "还没有节省数据，正常使用后会显示"
+            );
+        }
     }
 
     #[test]

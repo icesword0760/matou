@@ -39,7 +39,7 @@ use crate::{
     environment_runtime::{self, EnvironmentTarget, WorktreeExpectation},
     history_worker::{HistoryReply, HistoryRequest, HistoryWorker},
     host_control::{ControlServer, RescueDelivery, RescuePrompt},
-    owner::{ClaudeForkRebuild, DshLaunch, OwnerEvent, ShellOwner},
+    owner::{ClaudeForkRebuild, DshLaunch, HandoffSource, OwnerEvent, ShellOwner},
     protocol::{
         ClaudeModelCatalogReply, ClaudeModelCatalogResult, ClaudeModelPreferencesReply,
         ClaudeRoleAssignmentsReply, ProviderSettingsReply, ProviderSettingsResult,
@@ -1033,6 +1033,10 @@ pub enum Command {
         session_id: String,
     },
     RescueSessionWithHandoff {
+        request_id: u64,
+        session_id: String,
+    },
+    WarmSessionCache {
         request_id: u64,
         session_id: String,
     },
@@ -3843,6 +3847,9 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         Command::RescueSessionWithHandoff { request_id, .. } => {
             Some(("rescueSessionWithHandoffResult", *request_id))
         }
+        Command::WarmSessionCache { request_id, .. } => {
+            Some(("warmSessionCacheResult", *request_id))
+        }
         Command::LoadDshSession { request_id, .. } => Some(("dshSessionLoadResult", *request_id)),
         Command::LoadAntigravitySession { request_id, .. } => {
             Some(("antigravitySessionLoadResult", *request_id))
@@ -4858,7 +4865,8 @@ fn run_writable(
     let mut catalog_details = Vec::new();
     let mut catalog_load_errors = Vec::new();
     let mut tasks_dirty = false;
-    let mut rescues = HashMap::<u64, (Value, RescuePrompt)>::new();
+    let mut rescues = HashMap::<u64, (Value, RescuePrompt, Option<HandoffSource>)>::new();
+    let (warm_completed, warm_results) = mpsc::channel();
     if recovery_request.is_some() {
         // Reject commands already on the wire during the recovered bootstrap.
         // Neither a second action nor ordinary writes join the new workspace.
@@ -5646,6 +5654,24 @@ fn run_writable(
             if wiring.dispatch_live_update(&command, &data_root, send) {
                 continue;
             }
+            if let Command::WarmSessionCache {
+                request_id,
+                session_id,
+            } = &command
+            {
+                let request = *request_id;
+                let session = session_id.clone();
+                let completed = warm_completed.clone();
+                if let Err(error) = owner.warm_session_cache(session_id, move |run, result| {
+                    let _ = completed.send((request, session, run, result));
+                }) {
+                    let reply = wiring_result("warmSessionCacheResult", request, Err(error));
+                    let projection =
+                        active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                    send.send_blocking(with_graph_projection(reply, projection))?;
+                }
+                continue;
+            }
             if let Command::RescueSessionWithHandoff {
                 request_id,
                 session_id,
@@ -5663,8 +5689,9 @@ fn run_writable(
                     session_id,
                 );
                 match result {
-                    Ok(Some((created, prompt))) => {
-                        if prompt.needs_launch() {
+                    Ok(Some((created, prompt, source))) => {
+                        let new_card = prompt.needs_launch();
+                        if new_card {
                             let workspace_id = created["workspace"]["id"]
                                 .as_str()
                                 .context("Rescue card has no workspace")?
@@ -5688,7 +5715,7 @@ fn run_writable(
                             }
                             graph_dirty = true;
                         }
-                        rescues.insert(*request_id, (created, prompt));
+                        rescues.insert(*request_id, (created, prompt, new_card.then_some(source)));
                     }
                     result => {
                         let result = result.map(|_| Value::Null);
@@ -6354,9 +6381,9 @@ fn run_writable(
                     bytes,
                     defer_ordering,
                 } => {
-                    if let Some((_, prompt)) = rescues
+                    if let Some((_, prompt, _)) = rescues
                         .values_mut()
-                        .find(|(_, prompt)| prompt.session == session_id)
+                        .find(|(_, prompt, _)| prompt.session == session_id)
                     {
                         prompt.yield_to_user_input();
                     }
@@ -7513,7 +7540,8 @@ fn run_writable(
                 | Command::ClaudeAccountCommand { .. }
                 | Command::GetAgentHud { .. }
                 | Command::GetSessionHandoffBrief { .. }
-                | Command::RescueSessionWithHandoff { .. } => {
+                | Command::RescueSessionWithHandoff { .. }
+                | Command::WarmSessionCache { .. } => {
                     unreachable!("Runtime wiring command handled above")
                 }
                 #[cfg(all(test, target_os = "macos"))]
@@ -8240,8 +8268,19 @@ fn run_writable(
             permission_results.push(permission_result(&id, &change.mode, error));
             graph_dirty = true;
         }
+        for (request, session, run, result) in warm_results.try_iter() {
+            if owner.finish_session_cache_warm(&session, &run) {
+                let result = result.map(|outcome| json!(outcome));
+                let reply = wiring_result("warmSessionCacheResult", request, result);
+                let projection =
+                    active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                send.send_blocking(with_graph_projection(reply, projection))?;
+                // Detached and other subscribed windows may need the new heat as well.
+                graph_dirty = true;
+            }
+        }
         let mut rescue_results = Vec::new();
-        for (&request, (created, prompt)) in &mut rescues {
+        for (&request, (created, prompt, source)) in &mut rescues {
             let failed = failed_launches.contains_key(&prompt.session)
                 || (!owner.has_shell_worker(&prompt.session)
                     && !launch_retries.contains_key(&prompt.session));
@@ -8256,6 +8295,9 @@ fn run_writable(
                 if matches!(delivery, RescueDelivery::ClipboardFallback) {
                     result["delivery"] = json!("clipboard_fallback");
                     result["markdown"] = json!(prompt.markdown);
+                } else if let Some(source) = source.take() {
+                    result["handoffSource"] = json!(source);
+                    owner.show_handoff_source(prompt.session.clone(), source);
                 }
                 rescue_results.push((request, result));
             }
@@ -9931,6 +9973,7 @@ fn send_input(
         defer_ordering,
         ..
     } = input;
+    let submits = bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'));
     let interaction = match bytes.as_slice() {
         [13] | [10] => Some("submit"),
         [3] | [4] => Some("control"),
@@ -9939,7 +9982,7 @@ fn send_input(
     let (reply, result) = mpsc::channel();
     let mut pending = None;
     let request = if owner.tracks_shell_input(&session_id) {
-        let submission = if bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+        let submission = if submits {
             let (request, decision) = mpsc::channel();
             pending = Some(PendingShellSubmission {
                 defer_ordering,
@@ -9967,6 +10010,9 @@ fn send_input(
     if let Err(error) = owner.send(&session_id, request) {
         send.send_blocking(Event::Diagnostic(format!("{error:#}")))?;
         return Ok(false);
+    }
+    if submits {
+        owner.context_user_submitted(&session_id);
     }
     operations.push((session_id.clone(), result, true));
     if let Some(pending) = pending {
@@ -11000,10 +11046,11 @@ pub(crate) fn start_context_rescue(
     window_id: &str,
     request_id: u64,
     source: &str,
-) -> Result<Option<(Value, RescuePrompt)>> {
+) -> Result<Option<(Value, RescuePrompt, HandoffSource)>> {
     let Some(brief) = owner.session_handoff_brief(source, data_root) else {
         return Ok(None);
     };
+    let handoff_source = owner.handoff_source(source, &brief);
     let scene = owner
         .notification_scene_id(window_id, source)?
         .context("Source card has no canvas")?;
@@ -11036,7 +11083,7 @@ pub(crate) fn start_context_rescue(
         .as_str()
         .context("Rescue card has no session ID")?;
     let prompt = RescuePrompt::new(owner, session.to_owned(), brief.markdown, time)?;
-    Ok(Some((created, prompt)))
+    Ok(Some((created, prompt, handoff_source)))
 }
 
 fn navigate(

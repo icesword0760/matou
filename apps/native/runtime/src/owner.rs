@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -50,7 +51,7 @@ use crate::{
     antigravity_launch::{
         self, LaunchMode as AntigravityMode, PermissionMode as AntigravityPermission,
     },
-    claude_request_gateway::{Gateway, ProxyEnvironment},
+    claude_request_gateway::{Gateway, ProxyEnvironment, WarmCacheOutcome},
     codex_events::{self, title as codex_title},
     codex_fork::{
         CodexForkAuthority, CodexForkCandidate, CodexForkHook, CodexForkSettings, CodexForkSource,
@@ -58,7 +59,7 @@ use crate::{
     },
     codex_launch::CodexLaunch,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::{HandoffBrief, SessionContextGuard, rescue},
+    context_guard::{CardCacheHeat, HandoffBrief, SessionContextGuard, rescue},
     derived::{CwdTracker, WorkStatusTracker, terminal_summary_lines, utf16_tail},
     dsh_catalog::DshSessionCatalog,
     dsh_events::{DshEventOutcome, DshEvents, DshWorkStatus},
@@ -201,6 +202,7 @@ struct RunHook {
     hud: AgentHudProjection,
     context_guard: SessionContextGuard,
     context_card_alert: Option<&'static str>,
+    cache_heat: Option<CardCacheHeat>,
     rescue_ready: bool,
     context_session_ended: bool,
     dsh_compacted_percent: Option<f64>,
@@ -240,12 +242,17 @@ impl RunHook {
         &mut self,
         gateway: Option<&Gateway>,
     ) -> (Option<f64>, Option<u64>, Option<u64>) {
-        let request = gateway.and_then(Gateway::context_usage).filter(|sample| {
-            sample
-                .observed_at_ms
-                .is_some_and(|at| self.hud.accepts_request_usage(at))
-        });
-        let usage = request.or_else(|| {
+        let request = gateway
+            .and_then(Gateway::context_observation)
+            .filter(|(sample, _, _)| {
+                sample
+                    .observed_at_ms
+                    .is_some_and(|at| self.hud.accepts_request_usage(at))
+            });
+        let (sample, route_key, manual_warm) = request
+            .map(|(sample, key, manual)| (Some(sample), key, manual))
+            .unwrap_or_default();
+        let usage = sample.or_else(|| {
             let mut fallback = self.hud.usage_sample()?;
             fallback.estimated_cache_ttl_sec = match self.profile {
                 LaunchProfile::ClaudeCode if self.default_claude_login && !self.uses_gateway => {
@@ -256,7 +263,7 @@ impl RunHook {
             };
             Some(fallback)
         });
-        let (percent, used, window) = self.hud.context_metrics(request);
+        let (percent, used, window) = self.hud.context_metrics(sample);
         let mut percent = self.codex_context_percent.or(percent);
         if let Some(before) = self.dsh_compacted_percent {
             match percent {
@@ -265,7 +272,28 @@ impl RunHook {
                 None => {}
             }
         }
-        self.context_guard.observe_usage(usage);
+        let model_key = if gateway.is_some() {
+            route_key
+        } else {
+            let (model, label) = self.hud.raw_model_candidates();
+            model
+                .or(label)
+                .or(self.launch_metadata["model"].as_str())
+                .map(|model| {
+                    let mut key = DefaultHasher::new();
+                    model.hash(&mut key);
+                    self.launch_metadata["providerConfigId"]
+                        .as_str()
+                        .hash(&mut key);
+                    key.finish()
+                })
+        };
+        self.context_guard
+            .observe_usage(usage, used, model_key, manual_warm);
+        self.context_guard.set_manual_warm_status(
+            gateway.is_some_and(Gateway::has_warm_snapshot),
+            gateway.map_or(0, Gateway::manual_warm_used_this_turn),
+        );
         if self.context_guard.context_percent() != percent {
             self.context_guard.on_context_percent(percent);
         }
@@ -485,6 +513,15 @@ impl std::fmt::Debug for ClaudeForkRebuild {
 }
 
 /// Serialized database-side owner, used on the runtime thread, never the UI thread.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HandoffSource {
+    source_session_id: String,
+    source_title: String,
+    source_used_tokens: Option<u64>,
+    source_context_percent: Option<f64>,
+}
+
 pub struct ShellOwner {
     shells: HashMap<String, RunningShell>,
     catalog_exit_retries: HashMap<String, CatalogExit>,
@@ -515,6 +552,7 @@ pub struct ShellOwner {
     codex_forks: CodexForks,
     next_context_reminder_poll: Instant,
     context_cards_changed: bool,
+    handoff_sources: HashMap<String, HandoffSource>,
 }
 
 struct CatalogExit {
@@ -596,6 +634,7 @@ impl ShellOwner {
             codex_forks: CodexForks::default(),
             next_context_reminder_poll: Instant::now(),
             context_cards_changed: false,
+            handoff_sources: HashMap::new(),
         };
         let runs = {
             let mut query = owner.connection.prepare("SELECT id FROM session_runs WHERE status IN ('starting','running') AND runtime_generation <> ? ORDER BY started_at")?;
@@ -1351,19 +1390,121 @@ impl ShellOwner {
     pub fn runs(&self, id: &str) -> Result<Vec<SessionRun>> {
         sessions::list_runs(&self.connection, id)
     }
+    pub(crate) fn handoff_source(
+        &mut self,
+        session_id: &str,
+        brief: &HandoffBrief,
+    ) -> HandoffSource {
+        let (percent, used) = self
+            .shells
+            .get_mut(session_id)
+            .and_then(|shell| {
+                let (percent, used, _) = shell
+                    .hook
+                    .as_mut()?
+                    .observe_context_usage(shell.gateway.as_ref());
+                Some((percent, used))
+            })
+            .unwrap_or_default();
+        HandoffSource {
+            source_session_id: session_id.to_owned(),
+            source_title: brief.session_name.clone().unwrap_or_default(),
+            source_used_tokens: used,
+            source_context_percent: percent.or(brief.context_percent),
+        }
+    }
+
+    pub(crate) fn show_handoff_source(&mut self, session_id: String, source: HandoffSource) {
+        self.handoff_sources.insert(session_id, source);
+        self.context_cards_changed = true;
+    }
+
+    pub(crate) fn context_user_submitted(&mut self, session_id: &str) {
+        if let Some(gateway) = self
+            .shells
+            .get(session_id)
+            .and_then(|shell| shell.gateway.as_ref())
+        {
+            gateway.reset_manual_warm_turn();
+        }
+        self.context_cards_changed |= self.handoff_sources.remove(session_id).is_some();
+    }
+
+    pub(crate) fn warm_session_cache(
+        &mut self,
+        session_id: &str,
+        complete: impl FnOnce(String, Result<WarmCacheOutcome>) + Send + 'static,
+    ) -> Result<()> {
+        let shell = self
+            .shells
+            .get_mut(session_id)
+            .filter(|shell| !shell.ended && !shell.retiring && !shell.worker.is_finished())
+            .context("There is no active session to warm")?;
+        let hook = shell
+            .hook
+            .as_mut()
+            .context("Manual cache warming isn't supported for this session")?;
+        let gateway = shell
+            .gateway
+            .as_ref()
+            .filter(|gateway| gateway.has_warm_snapshot())
+            .context("Manual cache warming isn't supported for this session yet")?;
+        let settings = ContextOptimizerConfig::for_data_root(&hook.optimizer_data_root)
+            .effective_for(hook.context_guard.provider_id())?;
+        ensure!(
+            settings.enabled && settings.cache_monitor && settings.cache_keepalive,
+            "Manual cache warming is turned off for this agent"
+        );
+        hook.observe_context_usage(Some(gateway));
+        ensure!(
+            hook.context_guard.can_warm_cache(now() as f64),
+            "Manual cache warming is available when a large session's cache is close to expiring"
+        );
+        let run_id = shell.run_id.clone();
+        gateway.warm_cache(move |result| complete(run_id, result))
+    }
+
+    pub(crate) fn finish_session_cache_warm(&mut self, session_id: &str, run_id: &str) -> bool {
+        let Some(shell) = self.shells.get_mut(session_id).filter(|shell| {
+            shell.run_id == run_id && !shell.ended && !shell.retiring && !shell.worker.is_finished()
+        }) else {
+            return false;
+        };
+        if let Some(hook) = shell.hook.as_mut() {
+            hook.observe_context_usage(shell.gateway.as_ref());
+            if let Ok(settings) = ContextOptimizerConfig::for_data_root(&hook.optimizer_data_root)
+                .effective_for(hook.context_guard.provider_id())
+            {
+                hook.cache_heat = hook.context_guard.card_cache_heat(now() as f64, &settings);
+            }
+        }
+        true
+    }
+
     pub fn graph(&self, scene_id: &str, window_id: Option<&str>) -> Result<Value> {
         let mut graph = session_graph::project_scene_graph(&self.connection, scene_id, window_id)?;
         let focused = graph["focusedSessionId"].as_str().map(str::to_owned);
         if let Some(nodes) = graph["nodes"].as_array_mut() {
             for node in nodes {
-                if let Some(alert) = node["sessionId"]
-                    .as_str()
-                    .and_then(|id| self.shells.get(id))
-                    .filter(|shell| !shell.ended && !shell.retiring)
-                    .and_then(|shell| shell.hook.as_ref())
-                    .and_then(|hook| hook.context_card_alert)
-                {
-                    node["contextCardAlert"] = json!(alert);
+                if let Some(id) = node["sessionId"].as_str().map(str::to_owned) {
+                    if let Some(source) = self.handoff_sources.get(&id) {
+                        node["handoffSource"] = json!(source);
+                    }
+                    if let Some(hook) = self
+                        .shells
+                        .get(&id)
+                        .filter(|shell| {
+                            !shell.ended && !shell.retiring && !shell.worker.is_finished()
+                        })
+                        .and_then(|shell| shell.hook.as_ref())
+                    {
+                        if let Some(alert) = hook.context_card_alert {
+                            node["contextCardAlert"] = json!(alert);
+                        }
+                        if let Some(heat) = &hook.cache_heat {
+                            node["cacheHeat"] = json!(heat);
+                        }
+                    }
                 }
                 if node["environment"]["kind"] == "worktree"
                     && node["environment"]["state"] == "ready"
@@ -1950,6 +2091,7 @@ impl ShellOwner {
         for id in disposed {
             self.egress.unregister_session(id, now() as u64);
             self.summaries.remove(id);
+            self.handoff_sources.remove(id);
             if let Some(shell) = self.shells.get_mut(id)
                 && !shell.retiring
             {
@@ -4025,6 +4167,7 @@ impl ShellOwner {
                 hud,
                 context_guard: SessionContextGuard::new(hud_provider),
                 context_card_alert: None,
+                cache_heat: None,
                 rescue_ready: false,
                 context_session_ended: false,
                 dsh_compacted_percent: None,
@@ -4465,6 +4608,7 @@ impl ShellOwner {
             };
             if !settings.enabled || !settings.cache_monitor {
                 self.context_cards_changed |= hook.context_card_alert.take().is_some();
+                self.context_cards_changed |= hook.cache_heat.take().is_some();
                 continue;
             }
             let Some(work_status) = work_status else {
@@ -4483,6 +4627,9 @@ impl ShellOwner {
                 .then_some("critical");
             self.context_cards_changed |= hook.context_card_alert != card_alert;
             hook.context_card_alert = card_alert;
+            let cache_heat = hook.context_guard.card_cache_heat(time as f64, settings);
+            self.context_cards_changed |= hook.cache_heat != cache_heat;
+            hook.cache_heat = cache_heat;
             let reminders: Vec<_> = hook
                 .context_guard
                 .pending_reminders(time as f64, settings)

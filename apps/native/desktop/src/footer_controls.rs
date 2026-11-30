@@ -20,6 +20,7 @@ pub(super) enum FooterMenu {
     Environment,
     Quota,
     Stats,
+    Cache,
 }
 
 impl FooterMenu {
@@ -29,6 +30,7 @@ impl FooterMenu {
             Self::Environment => "footer-environment",
             Self::Quota => "footer-quota",
             Self::Stats => "footer-stats",
+            Self::Cache => "footer-cache",
         }
     }
 }
@@ -584,7 +586,11 @@ impl Workspace {
                 error: None,
                 git,
                 stats_section: None,
-                _activation: matches!(menu, FooterMenu::Quota | FooterMenu::Stats).then(|| {
+                _activation: matches!(
+                    menu,
+                    FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache
+                )
+                .then(|| {
                     cx.observe_window_activation(window, |this, window, cx| {
                         if !window.is_window_active() {
                             this.dismiss_footer_popover(window, cx);
@@ -596,7 +602,7 @@ impl Workspace {
         match menu {
             FooterMenu::Git => self.refresh_footer_git(window, cx),
             FooterMenu::Environment => self.request_footer_diagnostics(window, cx),
-            FooterMenu::Quota | FooterMenu::Stats => {}
+            FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache => {}
         }
         cx.notify();
     }
@@ -1567,7 +1573,7 @@ impl Workspace {
         if stroke.key == "tab"
             && matches!(
                 popup.menu,
-                FooterMenu::Git | FooterMenu::Environment | FooterMenu::Stats
+                FooterMenu::Git | FooterMenu::Environment | FooterMenu::Stats | FooterMenu::Cache
             )
             && !stroke.modifiers.alt
             && !stroke.modifiers.control
@@ -1636,6 +1642,10 @@ impl Workspace {
                 self.environment_panel(popup, window, cx, dark),
             ),
             FooterMenu::Git => ("footer-git-menu", self.git_panel(popup, window, cx, dark)),
+            FooterMenu::Cache => (
+                "footer-cache-menu",
+                self.cache_panel(&popup.session, window, cx),
+            ),
             FooterMenu::Stats => {
                 let node = self.hud_node(&popup.session).unwrap_or(&Value::Null);
                 let live = self
@@ -1737,8 +1747,7 @@ impl Workspace {
             .occlude()
             .child(panel)
             .children(footer_bounds_probe(id));
-        let quota = popup.menu == FooterMenu::Quota;
-        let anchor = if quota {
+        let anchor = if matches!(popup.menu, FooterMenu::Quota | FooterMenu::Cache) {
             anchored()
                 .anchor(Corner::BottomLeft)
                 .position_mode(AnchoredPositionMode::Local)

@@ -31,7 +31,8 @@ use crate::agent_hud_projection::{ContextUsageSample, HudProvider, ToolActivity,
 pub(crate) mod rescue;
 
 const CACHE_EXPIRING_SOON_SEC: u64 = 60;
-const KEEPALIVE_TRIGGER_WINDOW_SEC: u64 = 45;
+pub const LARGE_CONTEXT_TOKENS: u64 = 80_000;
+pub(crate) const MANUAL_WARM_MAX_PER_TURN: u8 = 1;
 
 const MT_CTX_MANAGED_INSTRUCTIONS: &str = "\
 ## Matou Context Helpers (`mt ctx`)
@@ -47,61 +48,6 @@ pub fn managed_cli_instructions(data_root: &Path, agent_id: &str) -> Option<&'st
         .effective_for(agent_id)
         .ok()?;
     (settings.enabled && settings.cli_tools).then_some(MT_CTX_MANAGED_INSTRUCTIONS)
-}
-
-/// Optional KV-cache keepalive controller.
-///
-/// Strictly opt-in (`cache_keepalive == false` by default). Only triggers for
-/// active primary sessions within the pre-expiry window and caps pings per
-/// user turn until the user sends a new message.
-#[derive(Clone, Debug, Default)]
-pub struct KeepaliveController {
-    pings_this_turn: u8,
-    in_flight: bool,
-}
-
-impl KeepaliveController {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Resets the per-turn ping counter whenever the user sends a new message.
-    pub fn on_user_message(&mut self) {
-        self.pings_this_turn = 0;
-        self.in_flight = false;
-    }
-
-    pub fn on_ping_completed(&mut self) {
-        self.in_flight = false;
-    }
-
-    /// Returns `true` and reserves a ping slot if a keepalive ping should be
-    /// dispatched right now.
-    pub fn should_dispatch(
-        &mut self,
-        agent_id: &str,
-        settings: &AgentOptimizerSettings,
-        cache: Option<&CacheHudStatus>,
-        is_subagent: bool,
-        session_ended: bool,
-    ) -> bool {
-        let effective = settings.effective_for(agent_id);
-        if !effective.enabled || !effective.cache_keepalive || is_subagent || session_ended {
-            return false;
-        }
-        if self.in_flight || self.pings_this_turn >= effective.cache_keepalive_max_per_turn {
-            return false;
-        }
-        let Some(cache) = cache else {
-            return false;
-        };
-        if !cache.warm || cache.remaining_sec == 0 || cache.remaining_sec > KEEPALIVE_TRIGGER_WINDOW_SEC {
-            return false;
-        }
-        self.in_flight = true;
-        self.pings_this_turn = self.pings_this_turn.saturating_add(1);
-        true
-    }
 }
 
 const CONTEXT_WARN_PERCENT: f64 = 75.0;
@@ -139,6 +85,16 @@ pub enum CacheTiming {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheDropReason {
+    #[default]
+    None,
+    Expired,
+    ModelOrAccountSwitched,
+    PrefixAnomaly,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheHudStatus {
@@ -149,6 +105,39 @@ pub struct CacheHudStatus {
     pub expiring_soon: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hit_ratio_percent: Option<f64>,
+    pub used_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_read_percent: Option<f64>,
+    pub consecutive_low_hits: u32,
+    pub drop_reason: CacheDropReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired_ago_sec: Option<u64>,
+    /// Stable for one cold episode, so dismissing an alert survives HUD updates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cold_since_ms: Option<u64>,
+    pub manual_warm_supported: bool,
+    pub manual_warm_enabled: bool,
+    pub manual_warm_used_this_turn: u8,
+    pub manual_warm_max_per_turn: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CardCacheHeat {
+    used_tokens: u64,
+    timing: CacheTiming,
+    remaining_sec: u64,
+    warm: bool,
+    expiring_soon: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hit_ratio_percent: Option<f64>,
+    drop_reason: CacheDropReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cold_since_ms: Option<u64>,
 }
 
 /// Compact optimizer projection embedded into `HudSnapshot` whenever enabled
@@ -188,6 +177,16 @@ pub struct HandoffBrief {
 pub struct SessionContextGuard {
     provider: HudProvider,
     usage: Option<ContextUsageSample>,
+    used_tokens: Option<u64>,
+    last_model_key: Option<u64>,
+    last_usage_manual_warm: bool,
+    last_cache_activity: Option<ContextUsageSample>,
+    previous_cache_activity: Option<ContextUsageSample>,
+    prior_low_hits: u32,
+    consecutive_low_hits: u32,
+    drop_reason: CacheDropReason,
+    manual_warm_supported: bool,
+    manual_warm_used_this_turn: u8,
     warned_pressure: ContextPressure,
     warned_cache_deadline_ms: Option<f64>,
     has_active_tool: bool,
@@ -203,6 +202,16 @@ impl SessionContextGuard {
         Self {
             provider,
             usage: None,
+            used_tokens: None,
+            last_model_key: None,
+            last_usage_manual_warm: false,
+            last_cache_activity: None,
+            previous_cache_activity: None,
+            prior_low_hits: 0,
+            consecutive_low_hits: 0,
+            drop_reason: CacheDropReason::None,
+            manual_warm_supported: false,
+            manual_warm_used_this_turn: 0,
             warned_pressure: ContextPressure::Normal,
             warned_cache_deadline_ms: None,
             has_active_tool: false,
@@ -257,13 +266,95 @@ impl SessionContextGuard {
         self.context_percent = percent;
     }
 
-    pub(crate) fn observe_usage(&mut self, usage: Option<ContextUsageSample>) {
-        self.usage = usage;
+    pub(crate) fn observe_usage(
+        &mut self,
+        sample: Option<ContextUsageSample>,
+        used: Option<u64>,
+        model_key: Option<u64>,
+        manual_warm: bool,
+    ) {
+        self.used_tokens = used;
+        let Some(sample) = sample else {
+            return;
+        };
+        if (self.usage == Some(sample) && self.last_usage_manual_warm == manual_warm)
+            || self.usage.is_some_and(|previous| {
+                sample
+                    .observed_at_ms
+                    .zip(previous.observed_at_ms)
+                    .is_some_and(|(current, previous)| current < previous)
+            })
+        {
+            return;
+        }
+        let same_request = self.usage.is_some_and(|previous| {
+            sample.observed_at_ms.is_some()
+                && sample.observed_at_ms == previous.observed_at_ms
+                && model_key.is_none_or(|key| Some(key) == self.last_model_key)
+                && manual_warm == self.last_usage_manual_warm
+        });
+        if !same_request {
+            self.prior_low_hits = self.consecutive_low_hits;
+            self.previous_cache_activity = self.last_cache_activity;
+        }
+        let switched = if same_request {
+            self.drop_reason == CacheDropReason::ModelOrAccountSwitched
+        } else {
+            model_key
+                .zip(self.last_model_key)
+                .is_some_and(|(current, previous)| current != previous)
+        };
+        if let Some(key) = model_key {
+            self.last_model_key = Some(key);
+        }
+        let large = used.unwrap_or_default() >= LARGE_CONTEXT_TOKENS;
+        let low_hit = large && sample.tokens.cache_hit_ratio().is_some_and(|hit| hit < 50.);
+        let expired = !switched
+            && low_hit
+            && self
+                .previous_cache_activity
+                .and_then(Self::sample_deadline)
+                .zip(sample.observed_at_ms)
+                .is_some_and(|((deadline, _, _), at)| at >= deadline);
+        self.consecutive_low_hits = if switched || expired || !low_hit {
+            0
+        } else if manual_warm {
+            self.prior_low_hits
+        } else {
+            self.prior_low_hits.saturating_add(1)
+        };
+        self.drop_reason = if expired {
+            CacheDropReason::Expired
+        } else if switched {
+            CacheDropReason::ModelOrAccountSwitched
+        } else if self.consecutive_low_hits >= 2 {
+            CacheDropReason::PrefixAnomaly
+        } else {
+            CacheDropReason::None
+        };
+        if sample.tokens.has_cache_activity() {
+            self.last_cache_activity = Some(sample);
+        } else if switched {
+            self.last_cache_activity = None;
+        }
+        self.usage = Some(sample);
+        self.last_usage_manual_warm = manual_warm;
+    }
+
+    pub(crate) fn set_manual_warm_status(&mut self, supported: bool, used_this_turn: u8) {
+        self.manual_warm_supported = supported;
+        self.manual_warm_used_this_turn = used_this_turn;
     }
 
     pub(crate) fn on_compaction(&mut self) {
         self.context_percent = None;
         self.usage = None;
+        self.used_tokens = None;
+        self.last_cache_activity = None;
+        self.previous_cache_activity = None;
+        self.prior_low_hits = 0;
+        self.consecutive_low_hits = 0;
+        self.drop_reason = CacheDropReason::None;
         self.warned_pressure = ContextPressure::Normal;
         self.warned_cache_deadline_ms = None;
     }
@@ -360,9 +451,46 @@ impl SessionContextGuard {
         Some(ContextGuardHudSummary {
             context_pressure,
             saved_noise_bytes: self.saved_noise_bytes,
-            cache: Some(self.compute_cache_status(now_ms)),
+            cache: self.compute_cache_status(now_ms).map(|mut cache| {
+                cache.manual_warm_enabled = settings.cache_keepalive;
+                cache
+            }),
             handoff_ready,
         })
+    }
+
+    pub(crate) fn card_cache_heat(
+        &self,
+        now_ms: f64,
+        settings: &AgentOptimizerSettings,
+    ) -> Option<CardCacheHeat> {
+        if !settings.enabled || !settings.cache_monitor || self.used_tokens? < LARGE_CONTEXT_TOKENS
+        {
+            return None;
+        }
+        let cache = self.compute_cache_status(now_ms)?;
+        // Publish distinct, coarse snapshots for the graph. The focused HUD
+        // still carries the full estimate for client-side presentation.
+        let remaining_sec = if cache.expiring_soon {
+            cache.remaining_sec.div_ceil(15) * 15
+        } else {
+            cache.remaining_sec.saturating_add(30) / 60 * 60
+        };
+        Some(CardCacheHeat {
+            used_tokens: cache.used_tokens,
+            timing: cache.timing,
+            remaining_sec,
+            warm: cache.warm,
+            expiring_soon: cache.expiring_soon,
+            hit_ratio_percent: cache.hit_ratio_percent,
+            drop_reason: cache.drop_reason,
+            cold_since_ms: cache.cold_since_ms,
+        })
+    }
+
+    pub(crate) fn can_warm_cache(&self, now_ms: f64) -> bool {
+        self.compute_cache_status(now_ms)
+            .is_some_and(|cache| cache.used_tokens >= LARGE_CONTEXT_TOKENS && cache.expiring_soon)
     }
 
     /// Generates a redacted, localized rescue handoff brief ready to copy or
@@ -448,7 +576,10 @@ impl SessionContextGuard {
     }
 
     fn cache_deadline(&self) -> Option<(f64, CacheTiming, u64)> {
-        let usage = self.usage?;
+        self.last_cache_activity.and_then(Self::sample_deadline)
+    }
+
+    fn sample_deadline(usage: ContextUsageSample) -> Option<(f64, CacheTiming, u64)> {
         if let Some(expires_at) = usage.cache_expires_at_ms {
             let ttl = usage
                 .observed_at_ms
@@ -464,10 +595,20 @@ impl SessionContextGuard {
         ))
     }
 
-    fn compute_cache_status(&self, now_ms: f64) -> CacheHudStatus {
-        let (remaining_sec, timing, ttl_sec) = self.cache_deadline().map_or(
-            (0, CacheTiming::Unknown, 0),
-            |(deadline, timing, ttl)| {
+    fn compute_cache_status(&self, now_ms: f64) -> Option<CacheHudStatus> {
+        let usage = self.usage?;
+        let tokens = usage.tokens;
+        if !tokens.has_cache_activity()
+            && !(tokens.cache_read_input.is_some()
+                && (self.last_cache_activity.is_some()
+                    || self.drop_reason != CacheDropReason::None))
+        {
+            return None;
+        }
+        let used_tokens = self.used_tokens?;
+        let deadline = self.cache_deadline();
+        let (remaining_sec, timing, ttl_sec) =
+            deadline.map_or((0, CacheTiming::Unknown, 0), |(deadline, timing, ttl)| {
                 (
                     ((deadline - now_ms).max(0.0) / 1000.0).ceil() as u64,
                     timing,
@@ -476,14 +617,50 @@ impl SessionContextGuard {
             },
         );
         let warm = remaining_sec > 0;
-        CacheHudStatus {
+        let cold_since_ms = deadline
+            .filter(|_| !warm && used_tokens >= LARGE_CONTEXT_TOKENS)
+            .map(|(deadline, _, _)| deadline as u64);
+        let drop_reason = if cold_since_ms.is_some() {
+            CacheDropReason::Expired
+        } else {
+            self.drop_reason
+        };
+        let expired_ago_sec = (drop_reason == CacheDropReason::Expired)
+            .then(|| {
+                let (before, after) = if cold_since_ms.is_some() {
+                    (self.last_cache_activity?.observed_at_ms?, now_ms)
+                } else {
+                    (
+                        self.previous_cache_activity?.observed_at_ms?,
+                        usage.observed_at_ms?,
+                    )
+                };
+                Some(((after - before).max(0.) / 1000.) as u64)
+            })
+            .flatten();
+        let hit = tokens.cache_hit_ratio();
+        Some(CacheHudStatus {
             timing,
             ttl_sec,
             remaining_sec,
             warm,
             expiring_soon: warm && remaining_sec <= CACHE_EXPIRING_SOON_SEC,
-            hit_ratio_percent: self.usage.and_then(|usage| usage.tokens.cache_hit_ratio()),
-        }
+            hit_ratio_percent: hit,
+            used_tokens,
+            cache_read_tokens: tokens.cache_read_input.map(|n| n as u64),
+            new_input_tokens: tokens
+                .input
+                .map(|input| (input + tokens.cache_creation_input.unwrap_or_default()) as u64),
+            saved_read_percent: hit,
+            consecutive_low_hits: self.consecutive_low_hits,
+            drop_reason,
+            expired_ago_sec,
+            cold_since_ms,
+            manual_warm_supported: self.manual_warm_supported,
+            manual_warm_enabled: false,
+            manual_warm_used_this_turn: self.manual_warm_used_this_turn,
+            manual_warm_max_per_turn: MANUAL_WARM_MAX_PER_TURN,
+        })
     }
 
     fn push_tool_trace(&mut self, entry: ToolTraceEntry) {
@@ -777,7 +954,7 @@ mod tests {
         let settings = AgentOptimizerSettings::default();
         let at = 1_000_000.;
         let sample = cache_sample(at, None);
-        guard.observe_usage(Some(sample));
+        guard.observe_usage(Some(sample), Some(72_000), None, false);
         let cache = guard
             .project_hud(at + 250_000., &settings)
             .unwrap()
@@ -788,7 +965,12 @@ mod tests {
         assert!(cache.expiring_soon);
         assert!((cache.hit_ratio_percent.unwrap() - 57.142857).abs() < 0.001);
 
-        guard.observe_usage(Some(cache_sample(at, Some(at + 310_500.))));
+        guard.observe_usage(
+            Some(cache_sample(at, Some(at + 310_500.))),
+            Some(72_000),
+            None,
+            false,
+        );
         let cache = guard
             .project_hud(at + 250_000., &settings)
             .unwrap()
@@ -807,15 +989,8 @@ mod tests {
                 estimated_cache_ttl_sec: None,
                 ..sample
             },
-            ContextUsageSample {
-                tokens: ContextTokens {
-                    input: Some(10_000.),
-                    ..Default::default()
-                },
-                ..sample
-            },
         ] {
-            guard.observe_usage(Some(sample));
+            guard.observe_usage(Some(sample), Some(72_000), None, false);
             let cache = guard
                 .project_hud(at + 250_000., &settings)
                 .unwrap()
@@ -824,6 +999,19 @@ mod tests {
             assert_eq!(cache.timing, CacheTiming::Unknown);
             assert!(!cache.warm);
         }
+        guard.observe_usage(
+            Some(ContextUsageSample {
+                tokens: ContextTokens {
+                    input: Some(10_000.),
+                    ..Default::default()
+                },
+                ..sample
+            }),
+            Some(10_000),
+            None,
+            false,
+        );
+        assert!(guard.compute_cache_status(at).is_none());
     }
 
     #[test]
@@ -835,7 +1023,7 @@ mod tests {
             ..Default::default()
         };
         let due = at + 240_000.;
-        guard.observe_usage(Some(cache_sample(at, None)));
+        guard.observe_usage(Some(cache_sample(at, None)), Some(72_000), None, false);
         guard.on_context_percent(Some(74.99));
         assert_eq!(guard.pending_reminders(due - 1., &settings).count(), 0);
         guard.on_context_percent(Some(75.));
@@ -867,7 +1055,7 @@ mod tests {
         guard.on_compaction();
         assert_eq!(guard.pending_reminders(due, &settings).count(), 0);
         guard.on_context_percent(Some(85.));
-        guard.observe_usage(Some(cache_sample(at, None)));
+        guard.observe_usage(Some(cache_sample(at, None)), Some(72_000), None, false);
         for disabled in [
             AgentOptimizerSettings {
                 enabled: false,
@@ -1025,37 +1213,49 @@ mod tests {
     }
 
     #[test]
-    fn keepalive_controller_respects_opt_in_cap_subagents_and_turn_reset() {
-        let mut ctrl = KeepaliveController::new();
-        let expiring = CacheHudStatus {
-            timing: CacheTiming::Estimate,
-            ttl_sec: 300,
-            remaining_sec: 30,
-            warm: true,
-            expiring_soon: true,
-            hit_ratio_percent: Some(90.0),
-        };
-        // Default settings have keepalive OFF.
-        let default_settings = AgentOptimizerSettings::default();
-        assert!(!ctrl.should_dispatch("claude-code", &default_settings, Some(&expiring), false, false));
+    fn large_cache_heat_uses_distinct_requests_and_explains_drops() {
+        let settings = AgentOptimizerSettings::default();
+        let at = 1_000_000.;
+        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let mut sample = cache_sample(at, None);
+        sample.tokens.input = Some(70_000.);
+        sample.tokens.cache_read_input = Some(10_000.);
+        guard.observe_usage(Some(sample), Some(LARGE_CONTEXT_TOKENS - 1), Some(1), false);
+        assert!(guard.card_cache_heat(at, &settings).is_none());
+        guard.observe_usage(Some(sample), Some(LARGE_CONTEXT_TOKENS), Some(1), false);
+        assert!(guard.card_cache_heat(at, &settings).is_some());
 
-        // Opt-in with max 1 ping per turn.
-        let enabled = AgentOptimizerSettings {
-            enabled: true,
-            cache_keepalive: true,
-            cache_keepalive_max_per_turn: 1,
-            ..Default::default()
-        };
-        // Subagents & DSH are always suppressed.
-        assert!(!ctrl.should_dispatch("claude-code", &enabled, Some(&expiring), true, false));
-        assert!(!ctrl.should_dispatch("dsh", &enabled, Some(&expiring), false, false));
+        sample.observed_at_ms = Some(at + 1_000.);
+        guard.observe_usage(Some(sample), Some(104_000), Some(1), false);
+        sample.tokens.output = Some(4_000.);
+        guard.observe_usage(Some(sample), Some(104_000), Some(1), false);
+        let cache = guard.compute_cache_status(at + 1_000.).unwrap();
+        assert_eq!(cache.consecutive_low_hits, 1);
+        assert_eq!(cache.new_input_tokens, Some(90_000));
+        assert_eq!(cache.saved_read_percent, Some(10.));
 
-        // Primary session fires once, blocks second ping until user sends a message.
-        assert!(ctrl.should_dispatch("claude-code", &enabled, Some(&expiring), false, false));
-        ctrl.on_ping_completed();
-        assert!(!ctrl.should_dispatch("claude-code", &enabled, Some(&expiring), false, false));
+        sample.observed_at_ms = Some(at + 2_000.);
+        guard.observe_usage(Some(sample), Some(104_000), Some(1), false);
+        let cache = guard.compute_cache_status(at + 2_000.).unwrap();
+        assert_eq!(cache.drop_reason, CacheDropReason::PrefixAnomaly);
+        assert_eq!(cache.consecutive_low_hits, 2);
 
-        ctrl.on_user_message();
-        assert!(ctrl.should_dispatch("claude-code", &enabled, Some(&expiring), false, false));
+        sample.observed_at_ms = Some(at + 3_000.);
+        guard.observe_usage(Some(sample), Some(104_000), Some(2), false);
+        assert_eq!(
+            guard.compute_cache_status(at + 3_000.).unwrap().drop_reason,
+            CacheDropReason::ModelOrAccountSwitched
+        );
+        let cold = guard.compute_cache_status(at + 305_000.).unwrap();
+        assert_eq!(cold.drop_reason, CacheDropReason::Expired);
+        assert_eq!(cold.expired_ago_sec, Some(302));
+        assert_eq!(cold.cold_since_ms, Some(1_303_000));
+
+        sample.observed_at_ms = Some(at + 306_000.);
+        guard.observe_usage(Some(sample), Some(104_000), Some(2), false);
+        let cache = guard.compute_cache_status(at + 306_000.).unwrap();
+        assert!(cache.warm);
+        assert_eq!(cache.drop_reason, CacheDropReason::Expired);
+        assert_eq!(cache.expired_ago_sec, Some(303));
     }
 }

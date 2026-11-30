@@ -6,6 +6,7 @@ use std::{
     error::Error as _,
     fmt::Write as _,
     future::{Future, poll_fn},
+    hash::{DefaultHasher, Hash, Hasher},
     io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -48,7 +49,8 @@ use tower_service::Service;
 use uuid::Uuid;
 
 use crate::{
-    agent_hud_projection::ContextUsageSample,
+    agent_hud_projection::{ContextTokens, ContextUsageSample, timestamp_ms},
+    context_guard::MANUAL_WARM_MAX_PER_TURN,
     egress_probe::Family,
     host::{load_role_preferences, native_role_catalog, role_assignments_revision},
     http_proxy::{AbortOnDrop, connect_http1, direct_https, http_connector},
@@ -72,6 +74,8 @@ pub(crate) use crate::http_proxy::ProxyEnvironment;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_AUTH_ERROR_BYTES: usize = 256 * 1024;
+const MAX_WARM_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+const WARM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const PATH_ERROR: &str = "Claude request gateway route was not found.";
 const LIMIT_ERROR: &str = "Claude request exceeds the gateway size limit.";
 const CONNECTION_ERROR: &str = "Claude request gateway could not reach the upstream service.";
@@ -85,10 +89,10 @@ pub(crate) type ReadContextUsage =
 
 pub(crate) struct Gateway {
     base_url: String,
-    token_usage: Arc<Mutex<deepseek_token_usage::Tracker>>,
+    state: Arc<State>,
+    runtime: tokio::runtime::Handle,
     hud_projection: Arc<Mutex<(u64, Arc<ClaudeGatewayProjection>)>>,
     hud_refresh: Option<(Arc<ClaudeGatewayRefresh>, PathBuf)>,
-    stopped: Arc<AtomicBool>,
     stop: Option<(oneshot::Sender<()>, thread::JoinHandle<()>)>,
 }
 
@@ -168,8 +172,6 @@ impl Gateway {
         for byte in random {
             write!(prefix, "{byte:02x}").expect("writing to String");
         }
-        let stopped = Arc::new(AtomicBool::new(false));
-        let token_usage = Arc::default();
         let hud_projection = Arc::clone(&projection.hud_projection);
         let hud_refresh = projection.refresh.clone();
         let state = Arc::new(State {
@@ -177,8 +179,9 @@ impl Gateway {
             projection,
             lazy_compaction: OnceCell::new(),
             lazy_subscription: AsyncMutex::default(),
-            stopped: Arc::clone(&stopped),
-            token_usage: Arc::clone(&token_usage),
+            stopped: AtomicBool::new(false),
+            token_usage: Arc::default(),
+            warm: Mutex::default(),
             read_context_usage,
             locale,
             blocked_families,
@@ -189,9 +192,11 @@ impl Gateway {
         });
         let (stop, closed) = oneshot::channel();
         let (ready, bound) = mpsc::sync_channel(1);
+        let serving_state = Arc::clone(&state);
         let serving_thread = thread::Builder::new()
             .name("claude-request-gateway".into())
             .spawn(move || {
+                let state = serving_state;
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
@@ -200,7 +205,10 @@ impl Gateway {
                         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
                         let address = listener.local_addr()?;
                         if ready
-                            .send(Ok(format!("http://{address}{}", state.prefix)))
+                            .send(Ok((
+                                format!("http://{address}{}", state.prefix),
+                                tokio::runtime::Handle::current(),
+                            )))
                             .is_err()
                         {
                             return Ok(());
@@ -221,15 +229,15 @@ impl Gateway {
                 }
             })
             .context("Start Claude request gateway thread")?;
-        let base_url = bound
+        let (base_url, runtime) = bound
             .recv()
             .context("Claude request gateway listener stopped")??;
         Ok(Self {
             base_url,
-            token_usage,
+            state,
+            runtime,
             hud_projection,
             hud_refresh,
-            stopped,
             stop: Some((stop, serving_thread)),
         })
     }
@@ -239,14 +247,102 @@ impl Gateway {
     }
 
     pub(crate) fn bind_usage_identity(&self, id: &str) {
-        self.token_usage
+        let identity = id.parse().ok();
+        let mut warm = self.state.warm.lock().unwrap();
+        if warm.identity != identity {
+            warm.identity = identity;
+            warm.latest_main = None;
+            warm.snapshot = None;
+            warm.latest_warm = None;
+            warm.reset_turn();
+        }
+        self.state
+            .token_usage
             .lock()
             .unwrap()
-            .bind_usage_identity(id.parse().ok());
+            .bind_usage_identity(identity);
     }
 
+    #[cfg(test)]
     pub(crate) fn context_usage(&self) -> Option<ContextUsageSample> {
-        self.token_usage.lock().unwrap().context_usage()
+        self.state.token_usage.lock().unwrap().context_usage()
+    }
+
+    pub(crate) fn context_observation(&self) -> Option<(ContextUsageSample, Option<u64>, bool)> {
+        let warm = self.state.warm.lock().unwrap();
+        let sample = self.state.token_usage.lock().unwrap().context_usage()?;
+        if let Some((at, key)) = warm.latest_warm
+            && sample.observed_at_ms == Some(at)
+        {
+            return Some((sample, Some(key), true));
+        }
+        let key = warm
+            .latest_main
+            .filter(|scope| sample.observed_at_ms == Some(scope.at_ms))
+            .map(|scope| scope.model_key);
+        Some((sample, key, false))
+    }
+
+    pub(crate) fn has_warm_snapshot(&self) -> bool {
+        self.state.warm.lock().unwrap().snapshot.is_some()
+    }
+
+    pub(crate) fn manual_warm_used_this_turn(&self) -> u8 {
+        self.state.warm.lock().unwrap().used_this_turn
+    }
+
+    pub(crate) fn reset_manual_warm_turn(&self) {
+        self.state.warm.lock().unwrap().reset_turn();
+    }
+
+    pub(crate) fn warm_cache(
+        &self,
+        complete: impl FnOnce(Result<WarmCacheOutcome>) + Send + 'static,
+    ) -> Result<()> {
+        let (snapshot, revision) = {
+            let mut warm = self.state.warm.lock().unwrap();
+            let snapshot = Arc::clone(
+                warm.snapshot
+                    .as_ref()
+                    .context("Manual cache warming isn't supported for this session yet")?,
+            );
+            anyhow::ensure!(
+                self.state
+                    .token_usage
+                    .lock()
+                    .unwrap()
+                    .context_usage()
+                    .is_some_and(|sample| {
+                        sample.tokens.has_cache_activity()
+                            && sample
+                                .observed_at_ms
+                                .is_some_and(|at| at >= snapshot.scope.at_ms)
+                    }),
+                "Wait for the current main request to report cache usage"
+            );
+            anyhow::ensure!(
+                !warm.in_flight,
+                "A cache warm request is already in progress"
+            );
+            anyhow::ensure!(
+                warm.used_this_turn < MANUAL_WARM_MAX_PER_TURN,
+                "Manual cache warming has already been used this turn"
+            );
+            warm.in_flight = true;
+            warm.used_this_turn = MANUAL_WARM_MAX_PER_TURN;
+            (snapshot, warm.revision)
+        };
+        let state = Arc::clone(&self.state);
+        self.runtime.spawn(async move {
+            let result =
+                tokio::time::timeout(WARM_REQUEST_TIMEOUT, state.replay_warm_request(&snapshot))
+                    .await
+                    .context("Manual cache warming timed out")
+                    .and_then(|result| result);
+            let outcome = state.finish_warm_request(&snapshot, revision, result);
+            complete(outcome);
+        });
+        Ok(())
     }
 
     pub(crate) fn resolve_hud_model(
@@ -286,7 +382,7 @@ impl Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        self.state.stopped.store(true, Ordering::Release);
         if let Some((stop, serving_thread)) = self.stop.take() {
             let _ = stop.send(());
             // The listener must be closed before a replacement gets its URL.
@@ -297,7 +393,7 @@ impl Drop for Gateway {
 
 struct GatewayRoutes {
     projection: Arc<ClaudeGatewayProjection>,
-    subscriptions: Option<SessionSubscriptions>,
+    subscriptions: Option<Arc<SessionSubscriptions>>,
 }
 
 impl GatewayRoutes {
@@ -326,10 +422,10 @@ impl GatewayRoutes {
                     targets.insert(target.clone(), binding);
                 }
             }
-            Some(SessionSubscriptions {
+            Some(Arc::new(SessionSubscriptions {
                 service: Arc::clone(&previous.service),
                 targets,
-            })
+            }))
         } else {
             anyhow::ensure!(projection.subscription_providers().next().is_none());
             None
@@ -366,7 +462,7 @@ impl ProjectionSlot {
                 revision: 0,
                 routes: Arc::new(GatewayRoutes {
                     projection,
-                    subscriptions,
+                    subscriptions: subscriptions.map(Arc::new),
                 }),
             }),
             hud_projection,
@@ -412,13 +508,54 @@ struct State {
     lazy_subscription: AsyncMutex<Option<Arc<TargetBinding>>>,
     locale: InterfaceLocale,
     blocked_families: Arc<AtomicU8>,
-    stopped: Arc<AtomicBool>,
+    stopped: AtomicBool,
     token_usage: Arc<Mutex<deepseek_token_usage::Tracker>>,
+    warm: Mutex<WarmSlot>,
     read_context_usage: Option<ReadContextUsage>,
     keep_alive_interval: Duration,
     proxy_env: ProxyEnvironment,
     #[cfg(test)]
     fixture: Option<FixtureUpstream>,
+}
+
+struct WarmRequestSnapshot {
+    body: Bytes,
+    connection: ClaudeGatewayConnection,
+    destination: Uri,
+    headers: HeaderMap,
+    subscriptions: Option<Arc<SessionSubscriptions>>,
+    scope: HudUsageScope,
+}
+
+#[derive(Default)]
+struct WarmSlot {
+    identity: Option<Uuid>,
+    latest_main: Option<HudUsageScope>,
+    latest_warm: Option<(f64, u64)>,
+    snapshot: Option<Arc<WarmRequestSnapshot>>,
+    revision: u64,
+    used_this_turn: u8,
+    in_flight: bool,
+}
+
+impl WarmSlot {
+    fn reset_turn(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.used_this_turn = 0;
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WarmCacheOutcome {
+    refreshed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    cache_read_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_sec: Option<u64>,
+    used_this_turn: u8,
+    max_per_turn: u8,
 }
 
 #[cfg(test)]
@@ -444,6 +581,41 @@ struct HudUsageScope {
     at_ms: f64,
     window: Option<u64>,
     estimated_ttl_sec: Option<u64>,
+    model_key: u64,
+}
+
+fn request_model_key(message: &Map<String, Value>, connection: &ClaudeGatewayConnection) -> u64 {
+    let mut hash = DefaultHasher::new();
+    message["model"].as_str().hash(&mut hash);
+    connection.endpoint.as_str().hash(&mut hash);
+    connection.api_key.hash(&mut hash);
+    connection.subscription.hash(&mut hash);
+    connection
+        .official_oauth
+        .as_ref()
+        .map(|account| &account.provider_name)
+        .hash(&mut hash);
+    hash.finish()
+}
+
+fn current_time_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.
+}
+
+fn usage_cache_expiry(usage: &Value) -> Option<f64> {
+    let expiry = usage
+        .get("cache_expires_at_ms")
+        .or_else(|| usage.get("cache_expires_at"))?;
+    if expiry.is_string() {
+        timestamp_ms(expiry)
+    } else {
+        usage["cache_expires_at_ms"].as_f64()
+    }
+    .filter(|at| *at > 0.)
 }
 
 fn request_session_id(message: &Map<String, Value>) -> Option<Uuid> {
@@ -570,53 +742,46 @@ impl State {
                     MessageResponse::default(),
                 )
             };
+        if message_response.track_usage
+            && let Some((scope, bytes)) = message_response.hud_scope.zip(buffered.as_ref())
+        {
+            let mut warm = self.warm.lock().unwrap();
+            if warm.identity == Some(scope.identity)
+                && warm
+                    .latest_main
+                    .is_none_or(|previous| scope.started > previous.started)
+            {
+                warm.latest_main = Some(scope);
+                warm.reset_turn();
+                warm.snapshot = (bytes.len() <= MAX_WARM_SNAPSHOT_BYTES).then(|| {
+                    let mut headers = HeaderMap::new();
+                    for name in ["anthropic-version", "anthropic-beta", "content-type"] {
+                        for value in parts.headers.get_all(name) {
+                            headers.append(name, value.clone());
+                        }
+                    }
+                    Arc::new(WarmRequestSnapshot {
+                        body: bytes.clone(),
+                        connection: connection.clone(),
+                        destination: destination.clone(),
+                        headers,
+                        subscriptions: routes.subscriptions.clone(),
+                        scope,
+                    })
+                });
+            }
+        }
         self.check_egress(connection, &destination)?;
-        if connection.subscription.is_some() {
-            if !matches!(
+        if connection.subscription.is_some()
+            && !matches!(
                 path,
                 "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models"
-            ) {
-                return Err(Fault::new(StatusCode::NOT_FOUND, PATH_ERROR));
-            }
-            request_headers(&mut parts.headers, []);
-            parts.headers.insert(
-                header::ACCEPT_ENCODING,
-                HeaderValue::from_static("identity"),
-            );
-        } else if let Some(official) = &connection.official_oauth {
-            let official = official.clone();
-            let token = tokio::task::spawn_blocking(move || official.read_token())
-                .await
-                .map_err(|_| Fault::bad_gateway(CONNECTION_ERROR))?
-                .map_err(|error| Fault::bad_gateway(error.to_string()))?;
-            let mut bearer = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                Fault::bad_gateway("Claude model target credential is unavailable.")
-            })?;
-            bearer.set_sensitive(true);
-            request_headers(
-                &mut parts.headers,
-                [
-                    (header::AUTHORIZATION, bearer),
-                    (
-                        header::HeaderName::from_static("anthropic-beta"),
-                        HeaderValue::from_static("oauth-2025-04-20"),
-                    ),
-                ],
-            );
-            parts.headers.insert(
-                header::ACCEPT_ENCODING,
-                HeaderValue::from_static("identity"),
-            );
-        } else {
-            let mut key = HeaderValue::from_str(&connection.api_key).map_err(|_| {
-                Fault::bad_gateway("Claude model target credential is unavailable.")
-            })?;
-            key.set_sensitive(true);
-            request_headers(
-                &mut parts.headers,
-                [(header::HeaderName::from_static("x-api-key"), key)],
-            );
+            )
+        {
+            return Err(Fault::new(StatusCode::NOT_FOUND, PATH_ERROR));
         }
+        self.authenticate_headers(connection, &mut parts.headers)
+            .await?;
         let track_deepseek = message_response.track_usage && deepseek_tools::matches(&destination);
         if track_deepseek {
             remove_brotli(&mut parts.headers);
@@ -754,6 +919,214 @@ impl State {
         }
         filter_hop_by_hop(&mut response.headers);
         Ok(Response::from_parts(response, body.boxed_unsync()))
+    }
+
+    async fn authenticate_headers(
+        &self,
+        connection: &ClaudeGatewayConnection,
+        headers: &mut HeaderMap,
+    ) -> Result<(), Fault> {
+        if connection.subscription.is_some() {
+            request_headers(headers, []);
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        } else if let Some(official) = &connection.official_oauth {
+            let official = official.clone();
+            let token = tokio::task::spawn_blocking(move || official.read_token())
+                .await
+                .map_err(|_| Fault::bad_gateway(CONNECTION_ERROR))?
+                .map_err(|error| Fault::bad_gateway(error.to_string()))?;
+            let mut bearer = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                Fault::bad_gateway("Claude model target credential is unavailable.")
+            })?;
+            bearer.set_sensitive(true);
+            request_headers(
+                headers,
+                [
+                    (header::AUTHORIZATION, bearer),
+                    (
+                        header::HeaderName::from_static("anthropic-beta"),
+                        HeaderValue::from_static("oauth-2025-04-20"),
+                    ),
+                ],
+            );
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        } else {
+            let mut key = HeaderValue::from_str(&connection.api_key).map_err(|_| {
+                Fault::bad_gateway("Claude model target credential is unavailable.")
+            })?;
+            key.set_sensitive(true);
+            request_headers(
+                headers,
+                [(header::HeaderName::from_static("x-api-key"), key)],
+            );
+        }
+        Ok(())
+    }
+
+    async fn replay_warm_request(
+        &self,
+        snapshot: &WarmRequestSnapshot,
+    ) -> Result<Option<(ContextTokens, Option<f64>)>> {
+        let connection = &snapshot.connection;
+        let destination = &snapshot.destination;
+        let check_egress = || {
+            self.check_egress(connection, destination)
+                .map_err(|fault| anyhow!(fault.1.into_owned()))
+        };
+        check_egress()?;
+        let mut message: Map<String, Value> = serde_json::from_slice(&snapshot.body)
+            .context("Read the saved main request for manual cache warming")?;
+        message.insert("stream".into(), json!(false));
+        message.insert("max_tokens".into(), json!(1));
+        message.remove("thinking");
+        let bytes = Bytes::from(serde_json::to_vec(&message)?);
+        let (mut parts, body) = Request::builder()
+            .method(Method::POST)
+            .uri(
+                destination
+                    .path_and_query()
+                    .context(CONNECTION_ERROR)?
+                    .as_str(),
+            )
+            .body(full_body(bytes.clone()))?
+            .into_parts();
+        parts.headers = snapshot.headers.clone();
+        self.authenticate_headers(connection, &mut parts.headers)
+            .await
+            .map_err(|fault| anyhow!(fault.1.into_owned()))?;
+        parts.headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        parts.headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(bytes.len() as u64),
+        );
+        parts.headers.insert(
+            header::HOST,
+            HeaderValue::from_str(destination.authority().context(CONNECTION_ERROR)?.as_str())?,
+        );
+        anyhow::ensure!(
+            !self.stopped.load(Ordering::Acquire),
+            "The session has closed"
+        );
+        check_egress()?;
+        let (response, body) = if connection.subscription.is_some() {
+            let subscriptions = snapshot
+                .subscriptions
+                .as_ref()
+                .with_context(|| LaunchIssue::ServiceNotStarted.message(self.locale))?;
+            // No buffered retry here. One click may spend at most one request.
+            self.send_subscription(
+                subscriptions,
+                connection,
+                destination,
+                parts,
+                body,
+                None,
+                false,
+            )
+            .await
+            .map(|(response, body, _)| (response, body))
+        } else {
+            send_once(
+                destination.clone(),
+                Request::from_parts(parts, body),
+                &self.proxy_env,
+                #[cfg(test)]
+                self.fixture
+                    .as_ref()
+                    .filter(|fixture| destination.host() == Some(fixture.host))
+                    .map(|fixture| fixture.address),
+            )
+            .await
+        }
+        .map_err(|fault| anyhow!(fault.1.into_owned()))?;
+        anyhow::ensure!(
+            response.status.is_success(),
+            "Manual cache warming was rejected by the upstream service (HTTP {})",
+            response.status.as_u16()
+        );
+        let bytes = Limited::new(body, MAX_AUTH_ERROR_BYTES)
+            .collect()
+            .await
+            .map_err(|_| anyhow!("Could not read the upstream cache warm response"))?
+            .to_bytes();
+        let usage = serde_json::from_slice::<Value>(&bytes)
+            .context("Upstream cache warm response was not valid JSON")?;
+        let usage = &usage["usage"];
+        Ok(ContextTokens::from_usage(usage)
+            .filter(|tokens| tokens.cache_read_input.unwrap_or_default() > 0.)
+            .map(|tokens| (tokens, usage_cache_expiry(usage))))
+    }
+
+    fn finish_warm_request(
+        &self,
+        snapshot: &WarmRequestSnapshot,
+        revision: u64,
+        result: Result<Option<(ContextTokens, Option<f64>)>>,
+    ) -> Result<WarmCacheOutcome> {
+        let mut warm = self.warm.lock().unwrap();
+        warm.in_flight = false;
+        anyhow::ensure!(
+            !self.stopped.load(Ordering::Acquire) && warm.revision == revision,
+            "The session changed while warming its cache"
+        );
+        let mut outcome = WarmCacheOutcome {
+            refreshed: false,
+            reason: Some("cache-missed"),
+            cache_read_tokens: 0,
+            remaining_sec: None,
+            used_this_turn: warm.used_this_turn,
+            max_per_turn: MANUAL_WARM_MAX_PER_TURN,
+        };
+        if let Some((tokens, expires_at)) = result? {
+            let at_ms = current_time_ms();
+            let mut tracker = self.token_usage.lock().unwrap();
+            let previous = tracker.context_usage();
+            let ttl = snapshot.scope.estimated_ttl_sec.or_else(|| {
+                let previous = previous?;
+                let ttl = previous.cache_expires_at_ms? - previous.observed_at_ms?;
+                (ttl > 0.).then(|| (ttl / 1000.).ceil() as u64)
+            });
+            let sample = ContextUsageSample {
+                tokens: ContextTokens {
+                    // The replay's one output token never enters the session.
+                    output: previous.and_then(|sample| sample.tokens.output),
+                    total: tokens
+                        .input
+                        .is_none()
+                        .then(|| previous?.tokens.used_tokens())
+                        .flatten(),
+                    ..tokens
+                },
+                observed_at_ms: Some(at_ms),
+                cache_expires_at_ms: expires_at,
+                estimated_cache_ttl_sec: ttl,
+                window: snapshot.scope.window,
+            };
+            tracker.publish_context_usage(
+                HudUsageScope {
+                    started: Instant::now(),
+                    ..snapshot.scope
+                },
+                Some(sample),
+            );
+            warm.latest_warm = Some((at_ms, snapshot.scope.model_key));
+            outcome.refreshed = true;
+            outcome.reason = None;
+            outcome.cache_read_tokens = tokens.cache_read_input.unwrap_or_default() as u64;
+            outcome.remaining_sec = expires_at
+                .map(|expiry| ((expiry - at_ms).max(0.) / 1000.).ceil() as u64)
+                .or(ttl);
+        }
+        Ok(outcome)
     }
 
     async fn send_subscription(
@@ -1153,20 +1526,26 @@ impl State {
         let message_response = MessageResponse {
             track_usage: is_message && !marked,
             hud_scope: request_identity
-                .filter(|_| !marked && search.is_none())
+                .filter(|_| {
+                    !marked
+                        && message
+                            .as_ref()
+                            .is_some_and(|message| !pure_web_search(message))
+                })
                 .map(|identity| HudUsageScope {
                     identity,
                     started: Instant::now(),
-                    at_ms: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as f64,
+                    at_ms: current_time_ms(),
                     window: [projection.context_window, target_window]
                         .into_iter()
                         .flatten()
                         .filter(|window| *window > 0)
                         .min(),
                     estimated_ttl_sec: estimated_cache_ttl(connection, &destination),
+                    model_key: request_model_key(
+                        message.as_ref().expect("identified message"),
+                        connection,
+                    ),
                 }),
             lazy_compaction: matches!(compaction, Some(ClaudeGatewayCompaction::OnFirstRequest(_))),
             authentication_label,

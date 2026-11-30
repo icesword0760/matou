@@ -112,6 +112,7 @@ mod workspace {
                 None,
                 None,
                 None,
+                None,
             )
         }
 
@@ -3225,7 +3226,11 @@ mod probe {
         cx.update(|cx| cx.quit()).unwrap();
     }
 
-    fn open_focused_context_optimizer(window: WindowHandle<Workspace>, cx: &mut AsyncApp) {
+    fn open_focused_context_optimizer(
+        window: WindowHandle<Workspace>,
+        agent: &'static str,
+        cx: &mut AsyncApp,
+    ) {
         use cocoa::{
             appkit::{NSEvent, NSEventModifierFlags, NSEventType},
             base::{id, nil},
@@ -3266,7 +3271,7 @@ mod probe {
             draw(window, cx);
         };
         focus_and_press(cx, None);
-        focus_and_press(cx, Some("antigravity"));
+        focus_and_press(cx, Some(agent));
         window
             .update(cx, |view, window, cx| {
                 assert!(
@@ -3274,7 +3279,7 @@ mod probe {
                         .unwrap()
                         .read(cx)
                         .probe_context_optimizer(cx)
-                        .probe_agent_focused_with_advanced_open("antigravity", window)
+                        .probe_agent_focused_with_advanced_open(agent, window)
                 );
             })
             .unwrap();
@@ -3674,6 +3679,15 @@ mod probe {
             } else if let Some(state @ ("context-optimizer" | "ctx-opt-focused-light" | "ctx-opt-focused-dark")) = state.as_deref() {
                 let focused = state != "context-optimizer";
                 let root = probe_root(state);
+                let savings_disabled = std::env::var_os("MATOU_CONTEXT_OPTIMIZER_EMPTY").is_some();
+                if savings_disabled {
+                    std::fs::write(root.join("context-optimizer.json"), json!({
+                        "version": 1,
+                        "agents": {"claude-code": {
+                            "noiseFilter": false, "readDedup": false, "cliTools": false
+                        }}
+                    }).to_string()).unwrap();
+                }
                 if focused {
                     let theme = if state == "ctx-opt-focused-dark" { ThemePreference::Dark } else { ThemePreference::Light };
                     write_theme_preference(&root, theme).unwrap();
@@ -3721,7 +3735,8 @@ mod probe {
                                     "requestId": request_id,
                                     "result": {
                                         "agents": {
-                                            "claude-code": {"bytes7d": 131072, "events7d": 5},
+                                            "claude-code": {"bytes7d": if savings_disabled { 0 } else { 131072 },
+                                                "events7d": if savings_disabled { 0 } else { 5 }},
                                             "antigravity": {"bytes7d": 0, "events7d": 0},
                                             "codex": {"bytes7d": 0, "events7d": 0},
                                             "dsh": {"bytes7d": 0, "events7d": 0}
@@ -3733,9 +3748,11 @@ mod probe {
                             );
                         })
                         .unwrap();
-                    println!("Context optimizer probe: one request, injected 131072 bytes for Claude Code");
+                    println!("Context optimizer probe: one request, zero savings fixture={savings_disabled}");
                     if focused {
-                        open_focused_context_optimizer(window, cx);
+                        open_focused_context_optimizer(
+                            window, if savings_disabled { "claude-code" } else { "antigravity" }, cx,
+                        );
                         capture_visible_window(window.into(), &capture_name, cx).await;
                     }
                 })

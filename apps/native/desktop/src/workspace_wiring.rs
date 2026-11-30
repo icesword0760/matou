@@ -1944,7 +1944,7 @@ impl Workspace {
         }
     }
 
-    fn focus_detached_card(&self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn focus_detached_card(&self, id: &str, cx: &mut Context<Self>) {
         let Some((hierarchy, child)) = self.hierarchy.as_ref().zip(self.wiring.children.get(id))
         else {
             return;
@@ -1982,6 +1982,10 @@ impl Workspace {
                 .update(cx, |_, window, _| window.remove_window());
         }
         self.wiring.banners.remove(id);
+        self.dismissed_cold_cache.remove(id);
+        self.dismissed_handoff_source.remove(id);
+        self.context_pack_open.remove(id);
+        self.cache_warm_feedback.remove(id);
     }
 
     fn reap_detached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2612,6 +2616,8 @@ impl Workspace {
         self.wiring.accounts = AccountUi::default();
         self.wiring.hud.clear();
         self.context_rescue_requests.clear();
+        self.cache_warm_feedback.clear();
+        self.context_pack_open.clear();
     }
 
     fn refresh_frozen_egress(&mut self, cx: &mut Context<Self>) {
@@ -2750,6 +2756,58 @@ impl Workspace {
                 state.canvas = canvas;
             }
         }
+    }
+
+    pub(super) fn request_cache_warm(&mut self, session: &str, cx: &mut Context<Self>) {
+        if matches!(
+            self.cache_warm_feedback.get(session),
+            Some(CacheWarmFeedback::Pending(_))
+        ) {
+            return;
+        }
+        let request_id = self.next_wiring_request();
+        let sent = self
+            .commands
+            .send_at(
+                self.runtime_generation,
+                Command::WarmSessionCache {
+                    request_id,
+                    session_id: session.to_owned(),
+                },
+            )
+            .is_ok();
+        if sent {
+            self.cache_warm_feedback
+                .insert(session.to_owned(), CacheWarmFeedback::Pending(request_id));
+            let session = session.to_owned();
+            cx.spawn(async move |this, cx| {
+                // Give the gateway's 20-second deadline time to reach the window.
+                cx.background_executor().timer(Duration::from_secs(24)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if matches!(this.cache_warm_feedback.get(&session), Some(CacheWarmFeedback::Pending(id)) if *id == request_id) {
+                        let detail = this.locale.text("续温暂未确认，请查看当前缓存状态。", "Cache refresh was not confirmed. Check the current cache status.");
+                        this.cache_warm_feedback.insert(session, CacheWarmFeedback::Finished {
+                            refreshed: false, detail: Some(detail.into()), used: false,
+                        });
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        } else {
+            let detail = self.locale.text(
+                "运行时未就绪，暂时无法续温。",
+                "Runtime not ready. Cache warming is temporarily unavailable.",
+            );
+            self.cache_warm_feedback.insert(
+                session.to_owned(),
+                CacheWarmFeedback::Finished {
+                    refreshed: false,
+                    detail: Some(detail.into()),
+                    used: false,
+                },
+            );
+        }
+        cx.notify();
     }
 
     pub(super) fn request_context_rescue(&mut self, session: &str, cx: &mut Context<Self>) {
@@ -2903,6 +2961,36 @@ impl Workspace {
             self.receive_claude_accounts(request_id, reply, cx);
         }
         self.receive_footer_diagnostics(kind, request_id, reply, cx);
+        if kind == "warmSessionCacheResult" {
+            let session = self
+                .cache_warm_feedback
+                .iter()
+                .find_map(|(session, feedback)| {
+                    matches!(feedback, CacheWarmFeedback::Pending(id) if *id == request_id)
+                        .then(|| session.clone())
+                });
+            if let Some(session) = session {
+                let result = &reply["result"];
+                self.cache_warm_feedback.insert(
+                    session.clone(),
+                    CacheWarmFeedback::Finished {
+                        refreshed: result["refreshed"] == true
+                            && result["cacheReadTokens"]
+                                .as_u64()
+                                .is_some_and(|tokens| tokens > 0),
+                        detail: self.wiring_reply_error(reply),
+                        used: result["usedThisTurn"].as_u64().is_some_and(|used| used > 0),
+                    },
+                );
+                if let Some(hud) = self.wiring.hud.get_mut(&session) {
+                    hud.request = None;
+                    hud.refresh_at = None;
+                }
+                self.refresh_live_wiring(cx);
+                cx.notify();
+            }
+            return;
+        }
         if kind == "rescueSessionWithHandoffResult" {
             let count = self.context_rescue_requests.len();
             self.context_rescue_requests
@@ -2981,6 +3069,15 @@ impl Workspace {
             state.request = None;
             state.result = reply["result"].clone();
             let target = id.clone();
+            let cache = &state.result["hud"]["contextGuard"]["cache"];
+            if cache["manualWarmUsedThisTurn"] == 0
+                && matches!(
+                    self.cache_warm_feedback.get(&target),
+                    Some(CacheWarmFeedback::Finished { used: true, .. })
+                )
+            {
+                self.cache_warm_feedback.remove(&target);
+            }
             let canvas = state.canvas.take();
             let interval = Duration::from_secs(2);
             let refresh_at = self.motion_clock.elapsed() + interval;

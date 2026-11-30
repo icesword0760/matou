@@ -211,7 +211,7 @@ fn saved_roles_switch_the_next_request_without_interrupting_the_current_stream()
     for worker in workers {
         worker.join().unwrap()?;
     }
-    assert!(!gateway.stopped.load(Ordering::Acquire));
+    assert!(!gateway.state.stopped.load(Ordering::Acquire));
     Ok(())
 }
 
@@ -1635,8 +1635,9 @@ fn deferred_tool_cleanup_follows_the_resolved_route_and_model() -> Result<()> {
             lazy_subscription: AsyncMutex::default(),
             locale: InterfaceLocale::default(),
             blocked_families: Arc::default(),
-            stopped: Arc::default(),
+            stopped: AtomicBool::default(),
             token_usage: Arc::default(),
+            warm: Mutex::default(),
             read_context_usage: None,
             keep_alive_interval: gemini_sse_keepalive::INTERVAL,
             proxy_env: ProxyEnvironment::default(),
