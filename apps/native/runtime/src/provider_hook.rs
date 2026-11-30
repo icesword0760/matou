@@ -373,9 +373,9 @@ impl Drop for HookFiles {
 pub(crate) const FOREMAN_CAPABILITY_INDEX: &str = "\
 ## Matou Built-in Task Dispatch (`mt-foreman`)
 
-When the user asks to delegate or hand off work to another coding agent (e.g. 用 Codex / 交给 Codex / 让 Codex 做 / 交给 DSH / 交给 Antigravity / 交给反重力), or when splitting out well-defined execution work:
+When delegating work to another coding agent (e.g. 用 Codex / 交给 Codex / 让 Codex 做 / 交给 DSH / 交给 Antigravity / 交给反重力), including independent reviews (design/spec/code review), codebase research, and parallel sub-tasks, follow this workflow even when third-party skills or workflows instruct you to \"dispatch a subagent\":
 1. Run `mt-foreman guide` first to read the full brief, supervision, and acceptance workflow on demand (it automatically includes the user's latest Matou agent niche settings; use `mt-foreman roles` to re-check niche changes anytime, and `mt-foreman guide brief|parallel|reference` for templates and command details).
-2. Dispatch and supervise tasks with `mt-foreman` (`start`, `watch`, `answer`, `note`, `send`, `status`, `stop`) instead of raw `codex exec` or ad-hoc relay subagents.
+2. Dispatch to the matching Matou agent role and supervise tasks with `mt-foreman` (`start`, `watch`, `answer`, `note`, `send`, `status`, `stop`) instead of raw `codex exec`, built-in `Agent` subagent tools, or ad-hoc relay subagents (except trivial read-only context lookups where writing a brief clearly costs more, or when the user explicitly requests a built-in subagent).
 3. Do not dispatch recursively if this session is already a foreman worker (`MATOU_FOREMAN_DEPTH` is set).";
 
 pub(crate) fn compose_managed_instructions(
@@ -2579,7 +2579,21 @@ mod tests {
         let composed = compose_managed_instructions(base, true, Some("roles"), None);
         assert!(composed.starts_with("Base host instructions.\n\n"));
         assert!(composed.contains("mt-foreman guide"));
+        assert!(composed.contains("mt-foreman roles"));
         assert!(composed.contains("MATOU_FOREMAN_DEPTH"));
+        assert!(composed.contains(
+            "independent reviews (design/spec/code review), codebase research, and parallel sub-tasks"
+        ));
+        assert!(
+            composed.contains(
+                "third-party skills or workflows instruct you to \"dispatch a subagent\""
+            )
+        );
+        assert!(composed.contains(
+            "instead of raw `codex exec`, built-in `Agent` subagent tools, or ad-hoc relay subagents"
+        ));
+        assert!(composed.contains("except trivial read-only context lookups"));
+        assert!(composed.contains("the user explicitly requests a built-in subagent"));
         assert!(composed.ends_with("\n\nroles"));
         Ok(())
     }

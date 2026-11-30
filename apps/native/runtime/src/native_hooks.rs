@@ -90,7 +90,7 @@ Treat Matou's `mt` control plane as authoritative for these requests. Skip alter
             .and_then(|root| DispatchRolesStore::for_data_root(root).snapshot().ok())
             .map(|snapshot| snapshot.config)
             .unwrap_or_default();
-        context.push_str("\n\n在当前码头托管会话中派活请直接运行 `mt-foreman`。配置变更后可运行 `mt-foreman roles` 查看最新配置。\n\n");
+        context.push_str("\n\n在当前码头托管会话中，凡是需要派发子任务、独立审阅（方案/设计/代码审查）、代码调研或并行拆活时——包括第三方技能或工作流提示“dispatch a subagent / 派子代理”的场景——默认一律通过 `mt-foreman` 派给下方对应生态位角色，不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活（仅当只需极轻量的上下文检索且写交代书明显得不偿失，或用户明确要求用内置子代理时除外）。配置变更后可运行 `mt-foreman roles` 查看最新配置。\n\n");
         context.push_str(&format_roles_markdown(&roles));
     }
     if let Some(instructions) = data_root

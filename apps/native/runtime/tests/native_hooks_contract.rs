@@ -56,6 +56,10 @@ fn claude_session_start_runs_with_an_empty_path_on_all_lifecycle_sources() -> Re
         let hook = &output["hookSpecificOutput"];
         assert_eq!(hook["hookEventName"], "SessionStart");
         let context = hook["additionalContext"].as_str().unwrap();
+        assert!(context.contains(
+            "第三方技能或工作流提示“dispatch a subagent / 派子代理”的场景——默认一律通过 `mt-foreman`"
+        ));
+        assert!(context.contains("不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活"));
         assert!(context.contains("mt-foreman roles"));
         assert!(context.contains("用户保存的角色"));
         assert!(context.contains("反重力）**（默认兜底主力"));
@@ -67,6 +71,7 @@ fn claude_session_start_runs_with_an_empty_path_on_all_lifecycle_sources() -> Re
         .as_str()
         .unwrap();
     assert!(!context.contains("mt-foreman"));
+    assert!(!context.contains("用户保存的角色"));
     assert!(context.contains("mt ctx resume"));
 
     fs::write(root.join("dispatch-roles.json"), "{bad")?;
