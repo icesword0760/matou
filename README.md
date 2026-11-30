@@ -15,6 +15,7 @@
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/github/license/icesword0760/matou?color=blue"></a>
   <img alt="Stack: Rust + GPUI + libghostty-vt" src="https://img.shields.io/badge/stack-Rust%20%7C%20GPUI%20%7C%20Ghostty-000000">
   <img alt="Platforms: macOS and Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2563eb">
+  <a href="#feedback"><img alt="QQ Group: 454249629" src="https://img.shields.io/badge/QQ%20Group-454249629-12b7f5?logo=tencentqq&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -24,6 +25,7 @@
   <a href="#multi-session-workbench--cross-card-collaboration">Workbench &amp; DAG</a> ·
   <a href="#download">Download</a> ·
   <a href="#build-from-source">Build</a> ·
+  <a href="#feedback">Community</a> ·
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
@@ -34,6 +36,16 @@ Matou is a native desktop workbench for AI coding on macOS and Windows with zero
 > **Status**: Native release in active development. Published downloads are on [Releases](https://github.com/icesword0760/matou/releases/latest).
 >
 > **Video walkthrough**: [YouTube (Chinese, 5 min)](https://youtu.be/B95aYXkY6iU) · [Bilibili (Chinese, 5 min)](https://www.bilibili.com/video/BV1ZC1WzFEZC)
+>
+> **Community**: Join QQ Group **454249629** ([QR code](#feedback)) · [GitHub Issues](https://github.com/icesword0760/matou/issues)
+
+<details>
+<summary>Scan QQ Group QR code (454249629) / 扫码加入 QQ 体验反馈群</summary>
+
+<br>
+<img src="assets/qq-group.png" width="180" alt="Matou QQ group QR code (454249629)">
+
+</details>
 
 ![Matou native multi-agent desktop workbench walkthrough](assets/shots/en/workspace-demo.gif)
 
@@ -254,7 +266,9 @@ Yes. The UI follows your OS language automatically and supports manual switching
 
 - Open an [issue](https://github.com/icesword0760/matou/issues) for bugs or feature ideas.
 - For recovery, fork, notification, or multi-window reports, include reproduction steps, OS version, and shareable demo data.
-- Chinese-speaking users can also join QQ group **454249629** (QR code in the [Chinese README](README.zh-CN.md#反馈与交流)).
+- Join the user feedback QQ group **454249629**, or scan the QR code below:
+
+<img src="assets/qq-group.png" width="200" alt="Matou QQ group QR code (454249629)">
 
 ## License
 

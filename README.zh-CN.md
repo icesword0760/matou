@@ -15,6 +15,7 @@
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/github/license/icesword0760/matou?color=blue"></a>
   <img alt="Stack: Rust + GPUI + libghostty-vt" src="https://img.shields.io/badge/stack-Rust%20%7C%20GPUI%20%7C%20Ghostty-000000">
   <img alt="Platforms: macOS and Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2563eb">
+  <a href="#反馈与交流"><img alt="QQ 体验反馈群: 454249629" src="https://img.shields.io/badge/QQ%E7%BE%A4-454249629-12b7f5?logo=tencentqq&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -24,6 +25,7 @@
   <a href="#多会话工作台与跨卡片协作">工作台与 DAG</a> ·
   <a href="#下载安装">下载安装</a> ·
   <a href="#从源码构建">从源码构建</a> ·
+  <a href="#反馈与交流">QQ 交流群</a> ·
   <a href="README.md">English</a>
 </p>
 
@@ -34,6 +36,16 @@
 > **项目状态**：原生版持续迭代中，公开安装包见 [Releases](https://github.com/icesword0760/matou/releases/latest)。
 >
 > **演示视频**：[B 站 5 分钟演示](https://www.bilibili.com/video/BV1ZC1WzFEZC) · [YouTube 完整版](https://youtu.be/B95aYXkY6iU)
+>
+> **交流反馈群**：QQ 群 **454249629**（[二维码](#反馈与交流)）· [GitHub Issues](https://github.com/icesword0760/matou/issues)
+
+<details>
+<summary>扫码加入 QQ 体验反馈群（454249629）</summary>
+
+<br>
+<img src="assets/qq-group.png" width="180" alt="码头使用体验反馈群 QQ 群二维码">
+
+</details>
 
 ![码头 Matou 原生多 Agent 工作台演示](assets/shots/workspace-demo.gif)
 
