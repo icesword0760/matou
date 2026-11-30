@@ -173,15 +173,6 @@ impl CacheHeat {
         }
         label
     }
-
-    pub(super) fn urgency(self) -> (u64, CacheTone, std::cmp::Reverse<u64>) {
-        let remaining = if self.cold_since.is_some() {
-            0
-        } else {
-            self.remaining.unwrap_or(u64::MAX)
-        };
-        (remaining, self.tone(), std::cmp::Reverse(self.used))
-    }
 }
 
 pub(super) fn cache_time(seconds: u64) -> String {

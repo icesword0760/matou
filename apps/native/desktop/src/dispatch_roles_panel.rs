@@ -1193,8 +1193,8 @@ impl DispatchRolesPanel {
                     .child(self.text("派活", "Dispatch")))
                 .child(refresh))
             .child(Self::label(colors, self.text(
-                "为码头托管会话统一设置各执行者的启停、默认模型、生态位职责与监督策略。",
-                "Set agent availability, default models, responsibilities and supervision for Matou-managed sessions.",
+                "为码头托管会话统一设置各执行者的启停、默认模型、生态位职责与监督策略。保存后立即对新派活生效，正在运行或续跑的旧任务仍沿用原执行者。",
+                "Set agent availability, default models, responsibilities and supervision for Matou-managed sessions. Changes take effect immediately for new dispatches; ongoing or resumed tasks keep their original agent.",
             )))
             .when(!feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
     }
@@ -1677,7 +1677,14 @@ impl DispatchRolesPanel {
             ))
         } else {
             self.save_status.as_ref().map(|status| match status {
-                Ok(()) => (self.text("已保存", "Saved").to_owned(), colors.success),
+                Ok(()) => (
+                    self.text(
+                        "已保存，立即对新派活生效；进行中或续跑的旧任务仍沿用原执行者",
+                        "Saved. Applies to new dispatches immediately; ongoing or resumed tasks keep their original agent.",
+                    )
+                    .to_owned(),
+                    colors.success,
+                ),
                 Err(error) => (
                     format!("{} {error}", self.text("保存失败。", "Save failed.")),
                     colors.error,

@@ -507,20 +507,6 @@ impl Workspace {
             (_, Some(remaining)) => cache_time(remaining),
             _ => heat.hot_label(locale),
         };
-        let mut radar: Vec<_> = session_levels::nodes(&self.graph)
-            .iter()
-            .filter_map(|node| {
-                let id = node["sessionId"].as_str()?;
-                let heat = CacheHeat::from_value(&node["cacheHeat"])?;
-                let title = node["providerTitle"]
-                    .as_str()
-                    .or_else(|| node["title"].as_str())
-                    .unwrap_or(id)
-                    .replace(['\r', '\n', '\t'], " ");
-                Some((id, title, heat))
-            })
-            .collect();
-        radar.sort_by_key(|(id, _, heat)| (heat.urgency(), *id));
 
         let mut panel = div()
             .id("cache-popover-body")
@@ -576,90 +562,6 @@ impl Workspace {
                         cache["savedReadPercent"].as_f64().map(cache_percent),
                     )),
             );
-        if !radar.is_empty() {
-            panel = panel
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(ui_text(
-                    locale.text("多卡热度雷达", "Cache heat across cards"),
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .children(radar.into_iter().map(|(id, title, heat)| {
-                            let id = id.to_owned();
-                            let selected = id == session;
-                            let key = format!("cache-radar-{id}");
-                            let focus = window
-                                .use_keyed_state(SharedString::from(key.clone()), cx, |_, cx| {
-                                    cx.focus_handle().tab_stop(true)
-                                })
-                                .read(cx)
-                                .clone();
-                            let color = heat.tone().color(palette);
-                            self.button(
-                                div()
-                                    .id(SharedString::from(key.clone()))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .px(px(7.))
-                                    .py(px(4.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(rgba(if selected {
-                                        colors.accent_line
-                                    } else {
-                                        colors.line
-                                    }))
-                                    .bg(rgba(if selected {
-                                        colors.accent_soft
-                                    } else {
-                                        colors.panel
-                                    }))
-                                    .hover(move |row| row.bg(rgba(colors.panel_muted)))
-                                    .cursor_pointer()
-                                    .children(workspace_wiring::wiring_probe_bounds(key))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_color(rgba(color))
-                                            .child(heat.tone().mark()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(ui_text(title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .whitespace_nowrap()
-                                            .text_color(rgba(color))
-                                            .child(ui_text(format!(
-                                                "{} · {}",
-                                                cache_tokens(heat.used),
-                                                heat.hot_label(locale)
-                                            ))),
-                                    ),
-                                &focus,
-                                move |this, window, cx| {
-                                    this.dismiss_footer_popover(window, cx);
-                                    if this.wiring.is_detached(&id) {
-                                        this.focus_detached_card(&id, cx);
-                                    } else {
-                                        this.activate_session_card(&id, window, cx);
-                                    }
-                                },
-                                cx,
-                            )
-                        })),
-                );
-        }
         if cache["manualWarmSupported"] == true
             && cache["manualWarmEnabled"] == true
             && self.read_only.is_none()

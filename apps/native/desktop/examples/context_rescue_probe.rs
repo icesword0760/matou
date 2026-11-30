@@ -296,19 +296,8 @@ mod workspace {
         assert!(bounds["cache"].right() <= bounds["egress"].left());
         click(handle, cx, "cache");
         wait_for(handle, cx, &format!("footer-cache-warm-{A}"), true).await;
-        let radar = draw(handle, cx);
-        assert!(
-            radar[&format!("cache-radar-{B}")].top() < radar[&format!("cache-radar-{A}")].top()
-        );
-        assert!(
-            radar[&format!("cache-radar-{A}")].top() < radar[&format!("cache-radar-{C}")].top()
-        );
-        assert!(
-            radar[&format!("cache-radar-{B}")].top() < radar[&format!("cache-radar-{SMALL}")].top()
-        );
-        assert!(
-            radar[&format!("cache-radar-{SMALL}")].top() < radar[&format!("cache-radar-{A}")].top()
-        );
+        let popover = draw(handle, cx);
+        assert!(!popover.keys().any(|key| key.starts_with("cache-radar-")));
         capture(handle, cx, output, "cache-radar-warm").await;
 
         click(handle, cx, &format!("footer-cache-warm-{A}"));
@@ -383,23 +372,37 @@ mod workspace {
         );
         capture(handle, cx, output, "cache-warm-confirmed").await;
 
-        click(handle, cx, &format!("cache-radar-{SMALL}"));
+        handle
+            .update(cx, |view, window, cx| {
+                view.dismiss_footer_popover(window, cx);
+                view.activate_session_card(SMALL, window, cx);
+            })
+            .unwrap();
         wait_for(handle, cx, "footer-cache-menu", false).await;
         wait_for(handle, cx, "cache", true).await;
         wait_for(handle, cx, &format!("card-cache-decision-{SMALL}"), false).await;
         click(handle, cx, "cache");
         wait_for(handle, cx, &format!("footer-rescue-{SMALL}"), true).await;
         assert!(!draw(handle, cx).contains_key("footer-cache-compare"));
+        assert!(!draw(handle, cx).keys().any(|key| key.starts_with("cache-radar-")));
         capture(handle, cx, output, "cache-small-cold").await;
 
-        click(handle, cx, &format!("cache-radar-{C}"));
+        handle
+            .update(cx, |view, window, cx| {
+                view.dismiss_footer_popover(window, cx);
+                view.activate_session_card(C, window, cx);
+            })
+            .unwrap();
         wait_for(handle, cx, "footer-cache-menu", false).await;
         wait_for(handle, cx, &format!("card-cache-decision-{C}"), true).await;
         capture(handle, cx, output, "context-critical").await;
 
-        wait_for(handle, cx, "cache", true).await;
-        click(handle, cx, "cache");
-        click(handle, cx, &format!("cache-radar-{B}"));
+        handle
+            .update(cx, |view, window, cx| {
+                view.dismiss_footer_popover(window, cx);
+                view.activate_session_card(B, window, cx);
+            })
+            .unwrap();
         wait_for(handle, cx, "footer-cache-menu", false).await;
         cx.background_executor()
             .timer(Duration::from_millis(430))
@@ -478,7 +481,7 @@ mod workspace {
             "narrow footer did not compact then hide its capsule"
         );
         println!(
-            "Cache HUD verified: sorted radar with small cards, manual warming below 80K, quiet cold cards, footer comparison and packing list, critical alert, relay, narrow footer"
+            "Cache HUD verified: single-card cache popover, manual warming below 80K, quiet cold cards, footer comparison and packing list, critical alert, relay, narrow footer"
         );
     }
 
