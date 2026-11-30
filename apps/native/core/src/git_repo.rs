@@ -5,6 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use icu_normalizer::ComposingNormalizer;
@@ -179,7 +180,8 @@ pub fn git_status_detail(cwd: &Path) -> Result<GitStatusDetail> {
             let dirty = if current {
                 dirty_file_count > 0
             } else {
-                !entry.bare && is_dirty(&entry.path).unwrap_or(false)
+                !entry.bare
+                    && is_dirty_with_timeout(&entry.path, DETAIL_IS_DIRTY_TIMEOUT).unwrap_or(false)
             };
             GitWorktreeDetail {
                 path: entry.path,
@@ -519,14 +521,16 @@ fn worktree_head(cwd: &Path) -> Option<String> {
     None
 }
 
+const HUD_IS_DIRTY_TIMEOUT: Duration = Duration::from_millis(if cfg!(windows) { 250 } else { 40 });
+const DETAIL_IS_DIRTY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Query the worktree without writing the index or waiting on a long scan.
 pub fn is_dirty(cwd: &Path) -> Option<bool> {
-    use std::{
-        io::Read,
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
+    is_dirty_with_timeout(cwd, HUD_IS_DIRTY_TIMEOUT)
+}
+
+fn is_dirty_with_timeout(cwd: &Path, timeout: Duration) -> Option<bool> {
+    use std::{io::Read, process::Stdio, thread, time::Instant};
 
     if worktree_head(cwd).is_none() {
         return Some(false);
@@ -557,7 +561,6 @@ pub fn is_dirty(cwd: &Path) -> Option<bool> {
             Some(dirty)
         });
     if let Ok(output) = output {
-        let timeout = Duration::from_millis(if cfg!(windows) { 250 } else { 40 });
         while start.elapsed() < timeout {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -1723,16 +1726,17 @@ mod tests {
 
     #[test]
     fn hud_git_state_tracks_untracked_and_staged_changes() -> Result<()> {
+        let test_timeout = Duration::from_secs(5);
         let root = tempfile::tempdir()?;
         assert_eq!(current_branch(root.path()), None);
-        assert_eq!(is_dirty(root.path()), Some(false));
+        assert_eq!(is_dirty_with_timeout(root.path(), test_timeout), Some(false));
         run(root.path(), &["init", "-b", "hud-fixture"])?;
         assert_eq!(current_branch(root.path()).as_deref(), Some("hud-fixture"));
-        assert_eq!(is_dirty(root.path()), Some(false));
+        assert_eq!(is_dirty_with_timeout(root.path(), test_timeout), Some(false));
         fs::write(root.path().join("tracked.txt"), "fixture")?;
-        assert_eq!(is_dirty(root.path()), Some(true));
+        assert_eq!(is_dirty_with_timeout(root.path(), test_timeout), Some(true));
         run(root.path(), &["add", "tracked.txt"])?;
-        assert_eq!(is_dirty(root.path()), Some(true));
+        assert_eq!(is_dirty_with_timeout(root.path(), test_timeout), Some(true));
         Ok(())
     }
 
