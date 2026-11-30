@@ -2917,6 +2917,7 @@ mod tests {
                     Err(error) => return Err(error.into()),
                 }
             };
+            connection.set_nonblocking(false)?;
             connection.set_read_timeout(Some(LOCAL_PROBE_TIMEOUT))?;
             let mut line = String::new();
             BufReader::new(&connection).read_line(&mut line)?;

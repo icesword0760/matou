@@ -249,6 +249,7 @@ fn serve_control(
             }
             Err(error) => return Err(error.into()),
         };
+        socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(TRANSPORT_TIMEOUT))?;
         socket.set_write_timeout(Some(TRANSPORT_TIMEOUT))?;
         let mut length = [0; 4];

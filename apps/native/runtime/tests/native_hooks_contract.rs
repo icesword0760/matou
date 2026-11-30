@@ -160,6 +160,7 @@ fn native_session_start_hooks_only_callback_for_their_provider_or_legacy_environ
             let should_callback = profile.is_none_or(|profile| profile == provider);
             if should_callback {
                 let (mut connection, _) = listener.accept()?;
+                connection.set_nonblocking(false)?;
                 connection.set_read_timeout(Some(Duration::from_secs(2)))?;
                 let mut request = String::new();
                 connection.read_to_string(&mut request)?;

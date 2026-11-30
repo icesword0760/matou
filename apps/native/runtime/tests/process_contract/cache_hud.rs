@@ -29,7 +29,9 @@ fn upstream_request(listener: &TcpListener) -> Result<(TcpStream, HashMap<String
             Err(error) => return Err(error).context("accept local cache fixture request"),
         }
     };
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
