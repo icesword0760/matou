@@ -23,7 +23,9 @@ use matou_native_runtime::{
     session::{InputOrigin, Session},
     worker::{SessionWorker, WorkerCommand, WorkerEvent},
 };
-use matou_native_terminal::{GridPoint, SelectionAction, SelectionMode, TerminalOptions, Theme};
+use matou_native_terminal::{
+    GridPoint, SelectionAction, SelectionMode, Terminal, TerminalOptions, Theme,
+};
 
 fn shell(root: &Path, id: &str, segment_bytes: u64) -> Result<Session> {
     Session::launch(shell_options(root, id, segment_bytes)?)
@@ -454,7 +456,6 @@ fn real_storage_fault_stops_one_session_and_retries_the_same_sequence() -> Resul
         has_block(events, warmup)
     })?;
 
-    let before_fault = blocked.screen()?;
     let range = root.path().join("journal/blocked/range-index.json");
     if range.exists() {
         fs::remove_file(&range)?;
@@ -478,10 +479,25 @@ fn real_storage_fault_stops_one_session_and_retries_the_same_sequence() -> Resul
         })
         .expect("real rotation failure should pause storage");
     assert!(blocked.write(b"no input during failure\r").is_err());
+    // Any small chunk read before the rotation-triggering payload (for example,
+    // the shell echoing the command line) may legitimately persist and render.
+    // Replaying only the durable output emitted so far must match the visible
+    // screen exactly, proving no undurable bytes leaked onto the screen.
+    let mut replayed = Terminal::new(TerminalOptions::new(80, 24, 9, 18))?;
+    for event in &blocked_events {
+        if let SessionEvent::Output { data, .. } = event {
+            replayed.feed(data);
+        }
+    }
+    let paused_screen = blocked.screen()?;
     assert_eq!(
-        blocked.screen()?,
-        before_fault,
+        paused_screen,
+        replayed.screen()?,
         "undurable output reached the visible screen"
+    );
+    assert!(
+        !output_has(&blocked_events, "FAULT_000000000"),
+        "undurable fault payload was emitted before recovery"
     );
     assert!(!blocked_events.iter().any(
         |event| matches!(event, SessionEvent::Output { sequence: sent, .. } |
@@ -507,7 +523,7 @@ fn real_storage_fault_stops_one_session_and_retries_the_same_sequence() -> Resul
     assert!(output_has(&blocked_events, "FAULT_000000000"));
     assert_ne!(
         blocked.screen()?,
-        before_fault,
+        paused_screen,
         "recovered output should refresh the visible screen"
     );
     assert_eq!(
