@@ -131,19 +131,46 @@ impl ModelRouterManager {
 
     pub fn recover(&self, failed_generation: u64) -> Result<(RouterConnection, RouterLease)> {
         // The transport can observe a crash before the watchdog's next poll.
-        let state = self.shared.state.lock().unwrap();
-        let (state, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(state, POLL * 4, |state| {
-                !state.stopped
-                    && state
-                        .connection
-                        .as_ref()
-                        .is_some_and(|connection| connection.generation == failed_generation)
-            })
-            .unwrap();
-        drop(state);
+        // Wait until the supervisor clears the dead generation; only reuse the
+        // same generation if a direct health probe proves it is still alive.
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            let connection = {
+                let state = self.shared.state.lock().unwrap();
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (state, wait_result) = self
+                    .shared
+                    .changed
+                    .wait_timeout_while(state, remaining.min(POLL * 4), |state| {
+                        !state.stopped
+                            && state
+                                .connection
+                                .as_ref()
+                                .is_some_and(|connection| connection.generation == failed_generation)
+                    })
+                    .unwrap();
+                if !wait_result.timed_out() || state.stopped {
+                    break;
+                }
+                let Some(connection) = state
+                    .connection
+                    .as_ref()
+                    .filter(|connection| connection.generation == failed_generation)
+                    .cloned()
+                else {
+                    break;
+                };
+                connection
+            };
+            if matches!(
+                ManagementClient::new(&connection).ready(Duration::from_millis(250)),
+                Ok(true)
+            ) {
+                break;
+            }
+        }
         self.acquire()
     }
 

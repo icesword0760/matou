@@ -9349,7 +9349,7 @@ mod provider_tests {
         owner.apply_hook(current.clone(), complete(), &mut events);
         let hud = owner.agent_hud(session, root.path())?;
         assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "normal");
-        assert_eq!(hud["hud"]["contextGuard"]["cache"]["timing"], "unknown");
+        assert!(hud["hud"]["contextGuard"]["cache"].is_null());
         assert!(poll_reminders(&mut owner).is_empty());
         let after_context_reminders = notification_count(&owner)?;
         assert_eq!(after_context_reminders, previous_notifications + 3);
