@@ -5707,7 +5707,8 @@ impl SettingsShell {
                         .w_full()
                         .h_full()
                         .min_h_0()
-                        .child(panel)
+                        // Give Dispatch the content bounds without sizing the page from its text.
+                        .child(div().absolute().inset_0().child(panel))
                         .child(header)
                 }
                 _ => div()

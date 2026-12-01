@@ -268,6 +268,7 @@ mod probe {
     use matou_native_core::dispatch_roles::DispatchRolesStore;
     use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
     use matou_native_core::sessions::{InterfaceLocale, LocalePreference, read_locale_preference};
+    use matou_native_desktop::dispatch_roles_panel::probe_dispatch_layout;
     use matou_native_desktop::theme_tokens::{
         AppTheme, ThemePreference, read_theme_preference, write_theme_preference,
     };
@@ -916,6 +917,109 @@ mod probe {
         println!(
             "Hidden GPUI dispatch 720pt: agent cards scroll beneath the policy above the saved actions"
         );
+    }
+
+    fn open_dispatch_layout_window(
+        root: &std::path::Path,
+        dimensions: Size<Pixels>,
+        cx: &mut AsyncApp,
+    ) -> WindowHandle<Workspace> {
+        let config = DispatchRolesStore::for_data_root(root);
+        std::fs::write(config.path(), r#"{"allowSubDispatch":false}"#).unwrap();
+        seed_dispatch_catalog(root);
+
+        let (window, _) = cx
+            .update(|cx| open_window_sized(None, dimensions, cx))
+            .unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                assert_eq!(window.viewport_size(), dimensions);
+                assert_eq!(view.probe_locale(), InterfaceLocale::Chinese);
+                view.open_settings(window, cx);
+            })
+            .unwrap();
+        draw(window, cx);
+        update_shell(window, cx, |shell, window, cx| {
+            shell.configure_data_root(Some(root.to_path_buf()));
+            shell.select_dispatch_for_probe(window, cx);
+        });
+        draw(window, cx);
+        window
+    }
+
+    fn verify_short_path_dispatch_layout(cx: &mut AsyncApp) {
+        // The random path used by other probes is long enough to hide this
+        // regression. Use the canonical macOS temp prefix with a short name.
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let root = PathBuf::from("/private/tmp").join(format!("d{}", &id[..8]));
+        std::fs::create_dir(&root).unwrap();
+        let config = DispatchRolesStore::for_data_root(&root);
+        let window = open_dispatch_layout_window(&root, size(px(1200.), px(780.)), cx);
+        let layout = probe_dispatch_layout(|| draw(window, cx));
+        let agent_scroll = |cx: &mut AsyncApp| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.settings_entity()
+                        .unwrap()
+                        .read(cx)
+                        .probe_dispatch_agent_scroll(cx)
+                })
+                .unwrap()
+        };
+        let (scroll, before) = agent_scroll(cx);
+        if scroll.size.height > px(0.) {
+            scroll_hidden_view(
+                window,
+                point(scroll.left() + px(32.), scroll.top() + px(50.)),
+                cx,
+            );
+            draw(window, cx);
+        }
+        let (_, after) = agent_scroll(cx);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let bottom_padding = layout.policy.bottom() - layout.policy_content_bottom;
+        assert!(
+            (px(10.)..=px(12.)).contains(&bottom_padding),
+            "strategy card has {bottom_padding:?} below its content (card: {:?})",
+            layout.policy
+        );
+        assert!(scroll.size.height > px(0.), "agent scroll viewport is {scroll:?}");
+        assert!(after < before, "agent cards did not scroll: {before:?} to {after:?}");
+        assert!(layout.description.size.height > px(0.));
+        for label in layout.number_labels {
+            assert!(
+                label.size.height > px(0.) && layout.description.bottom() <= label.top(),
+                "description {:?} overlaps number label {label:?}",
+                layout.description
+            );
+        }
+        assert_eq!(
+            layout.file_text,
+            format!("配置文件： {}", config.path().display()),
+            "the rendered configuration path must be complete"
+        );
+        println!("Hidden GPUI dispatch 1200×780: short path, content height, scrolling, text bounds and full path");
+    }
+
+    fn verify_tall_dispatch_footer(cx: &mut AsyncApp) {
+        let root = probe_root("dispatch-tall");
+        let window = open_dispatch_layout_window(&root, size(px(1200.), px(1100.)), cx);
+        let layout = probe_dispatch_layout(|| draw(window, cx));
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let gap = layout.panel.bottom() - layout.footer.bottom();
+        assert!(
+            layout.footer.size.height > px(0.) && gap.abs() <= px(1.),
+            "footer is {gap:?} short of the bottom of the tall panel"
+        );
+        println!("Hidden GPUI dispatch 1200×1100: actions stay at the bottom when all cards fit");
     }
 
     fn verify_theme_window(cx: &mut AsyncApp) {
@@ -3867,6 +3971,8 @@ mod probe {
             } else {
                 verify_commands();
                 cx.spawn(async |cx| {
+                    verify_short_path_dispatch_layout(cx);
+                    verify_tall_dispatch_footer(cx);
                     verify_dispatch_window(cx);
                     verify_narrow_dispatch_scroll(cx);
                     verify_theme_window(cx);

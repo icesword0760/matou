@@ -29,6 +29,47 @@ use crate::{
 const NUMBER_LIMITS: [(f64, f64); 4] = [(1., 60.), (5., 180.), (1., 60.), (0., 5.)];
 const CHOICES: usize = 1 + BUILTIN_AGENTS.len() * 4;
 
+#[cfg(debug_assertions)]
+#[derive(Default)]
+pub struct DispatchLayoutProbe {
+    pub panel: Bounds<Pixels>,
+    pub policy: Bounds<Pixels>,
+    pub policy_content_bottom: Pixels,
+    pub description: Bounds<Pixels>,
+    pub number_labels: [Bounds<Pixels>; 4],
+    pub footer: Bounds<Pixels>,
+    pub file_text: String,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static DISPATCH_LAYOUT_PROBE: RefCell<Option<DispatchLayoutProbe>> = const { RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+pub fn probe_dispatch_layout(draw: impl FnOnce()) -> DispatchLayoutProbe {
+    DISPATCH_LAYOUT_PROBE.replace(Some(DispatchLayoutProbe::default()));
+    draw();
+    DISPATCH_LAYOUT_PROBE.take().unwrap()
+}
+
+#[cfg(debug_assertions)]
+fn observe_layout(
+    element: Div,
+    observe: impl Fn(&mut DispatchLayoutProbe, &[Bounds<Pixels>]) + 'static,
+) -> Div {
+    if !DISPATCH_LAYOUT_PROBE.with_borrow(Option::is_some) {
+        return element;
+    }
+    element.on_children_prepainted(move |children, _, _| {
+        DISPATCH_LAYOUT_PROBE.with_borrow_mut(|probe| {
+            if let Some(probe) = probe {
+                observe(probe, &children);
+            }
+        });
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Default,
@@ -911,11 +952,14 @@ impl DispatchRolesPanel {
     }
 
     fn label(colors: Colors, label: impl Into<SharedString>) -> Div {
+        Self::label_style(colors).child(label.into())
+    }
+
+    fn label_style(colors: Colors) -> Div {
         div()
             .text_size(px(11.))
             .line_height(px(15.))
             .text_color(rgba(colors.palette.muted))
-            .child(label.into())
     }
 
     fn trigger(
@@ -1210,18 +1254,21 @@ impl DispatchRolesPanel {
         let focus = input.read(cx).focus.clone();
         let invalid = self.parsed_number(index, cx).is_none();
         let (min, max) = NUMBER_LIMITS[index];
+        let label = div()
+            .text_size(px(11.))
+            .font_weight(FontWeight(600.))
+            .child(self.text(zh, en));
+        #[cfg(debug_assertions)]
+        let label = observe_layout(label, move |probe, children| {
+            probe.number_labels[index] = children[0];
+        });
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight(600.))
-                    .child(self.text(zh, en)),
-            )
+            .child(label)
             .child(
                 div()
                     .flex()
@@ -1365,7 +1412,14 @@ impl DispatchRolesPanel {
         } else {
             number_row(0..4, cx)
         };
-        colors
+        let description = Self::label(colors, description)
+            .pl(px(21.))
+            .when(inactive, |el| el.text_color(rgba(colors.palette.accent)));
+        #[cfg(debug_assertions)]
+        let description = observe_layout(description, |probe, children| {
+            probe.description = children[0];
+        });
+        let card = colors
             .card()
             .flex_none()
             .child(
@@ -1414,13 +1468,7 @@ impl DispatchRolesPanel {
                             .flex_col()
                             .gap(px(3.))
                             .child(toggle)
-                            .child(
-                                Self::label(colors, description)
-                                    .pl(px(21.))
-                                    .when(inactive, |el| {
-                                        el.text_color(rgba(colors.palette.accent))
-                                    }),
-                            ),
+                            .child(description),
                     ),
             )
             .child(numbers)
@@ -1441,7 +1489,12 @@ impl DispatchRolesPanel {
                         .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
                         .child(format_roles_markdown(&self.draft)),
                 )
-            })
+            });
+        #[cfg(debug_assertions)]
+        let card = observe_layout(card, |probe, children| {
+            probe.policy_content_bottom = children.last().unwrap().bottom();
+        });
+        card
     }
 
     fn agent_card(
@@ -1702,19 +1755,24 @@ impl DispatchRolesPanel {
             path.clone()
         };
         let path = SharedString::from(path);
-        let file = Self::label(
-            colors,
-            format!(
-                "{} {visible_path}",
-                self.text("配置文件：", "Configuration:")
-            ),
-        )
-        .id("dispatch-config-file")
-        .min_w_0()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .text_ellipsis()
-        .tooltip(move |_, cx| cx.new(|_| CardTooltip(path.clone())).into());
+        let file_text = StyledText::new(format!(
+            "{} {visible_path}",
+            self.text("配置文件：", "Configuration:")
+        ));
+        #[cfg(debug_assertions)]
+        let file_layout = file_text.layout().clone();
+        let file = Self::label_style(colors).child(file_text);
+        #[cfg(debug_assertions)]
+        let file = observe_layout(file, move |probe, _| {
+            probe.file_text = file_layout.text();
+        });
+        let file = file
+            .id("dispatch-config-file")
+            .min_w_0()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .tooltip(move |_, cx| cx.new(|_| CardTooltip(path.clone())).into());
         let scope = Self::label(
             colors,
             self.text(
@@ -1824,7 +1882,16 @@ impl Render for DispatchRolesPanel {
         // publishes its new bounds in the current frame.
         let menu = self.render_menu(viewport, colors, cx);
         let backdrop = menu.as_ref().map(|_| self.backdrop(viewport, cx));
-        div()
+        let root = div();
+        #[cfg(debug_assertions)]
+        let root = observe_layout(root, |probe, children| {
+            if let [panel, _, policy, _, footer, ..] = children {
+                probe.panel = *panel;
+                probe.policy = *policy;
+                probe.footer = *footer;
+            }
+        });
+        root
             .id("dispatch-unified")
             .flex()
             .flex_col()
@@ -1852,6 +1919,7 @@ impl Render for DispatchRolesPanel {
             .child(
                 div()
                     .id("dispatch-agent-scroll")
+                    .flex_1()
                     .flex()
                     .flex_col()
                     .min_h_0()
