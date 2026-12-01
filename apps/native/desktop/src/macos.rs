@@ -734,7 +734,11 @@ pub fn is_window_visible(window: &Window) -> Result<bool> {
     }
 }
 
-pub fn apply_sidebar_material(window: &Window) -> Result<()> {
+pub fn apply_window_skin_backdrop(
+    window: &Window,
+    backdrop: matou_native_desktop::skin_engine::SidebarBackdrop,
+    top_is_dark: Option<bool>,
+) -> Result<()> {
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)
         .map_err(|error| anyhow::anyhow!("Read AppKit window handle: {error}"))?
         .as_raw()
@@ -746,16 +750,79 @@ pub fn apply_sidebar_material(window: &Window) -> Result<()> {
     unsafe {
         let native_view = handle.ns_view.as_ptr() as id;
         let native_window: id = msg_send![native_view, window];
+        if native_window == nil {
+            bail!("AppKit view has no window");
+        }
         let content = native_window.contentView();
-        let frame = NSView::bounds(content);
-        let effect: id = msg_send![class!(NSVisualEffectView), alloc];
-        let effect = NSView::initWithFrame_(effect, frame);
-        effect.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable);
-        effect.setMaterial_(NSVisualEffectMaterial::Sidebar);
-        effect.setState_(NSVisualEffectState::Active);
-        effect.setBlendingMode_(NSVisualEffectBlendingMode::BehindWindow);
-        let _: () = msg_send![content, addSubview:effect positioned:NSWindowOrderingMode::NSWindowBelow relativeTo:nil];
-        let _: id = msg_send![effect, autorelease];
+        if content == nil {
+            bail!("AppKit window has no content view");
+        }
+        let identifier = NSString::alloc(nil).init_str("com.matou.sidebar-material");
+        let subviews: id = msg_send![content, subviews];
+        let count: usize = msg_send![subviews, count];
+        let mut effect = nil;
+        for index in 0..count {
+            let child: id = msg_send![subviews, objectAtIndex: index];
+            let child_identifier: id = msg_send![child, identifier];
+            if child_identifier == nil {
+                continue;
+            }
+            let matches: cocoa::base::BOOL =
+                msg_send![child_identifier, isEqualToString: identifier];
+            if matches == cocoa::base::YES {
+                effect = child;
+                break;
+            }
+        }
+        let solid = backdrop == matou_native_desktop::skin_engine::SidebarBackdrop::Solid;
+        window.set_background_appearance(if solid {
+            gpui::WindowBackgroundAppearance::Opaque
+        } else {
+            gpui::WindowBackgroundAppearance::Transparent
+        });
+        if !solid && effect == nil {
+            let frame = NSView::bounds(content);
+            let allocated: id = msg_send![class!(NSVisualEffectView), alloc];
+            effect = NSView::initWithFrame_(allocated, frame);
+            let _: () = msg_send![effect, setIdentifier: identifier];
+            effect.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable);
+            effect.setMaterial_(NSVisualEffectMaterial::Sidebar);
+            effect.setBlendingMode_(NSVisualEffectBlendingMode::BehindWindow);
+            let _: () = msg_send![content, addSubview:effect positioned:NSWindowOrderingMode::NSWindowBelow relativeTo:nil];
+            let _: id = msg_send![effect, autorelease];
+        }
+        let _: () = msg_send![identifier, release];
+        if effect != nil {
+            effect.setState_(if solid {
+                NSVisualEffectState::Inactive
+            } else {
+                NSVisualEffectState::Active
+            });
+            let hidden = if solid {
+                cocoa::base::YES
+            } else {
+                cocoa::base::NO
+            };
+            let _: () = msg_send![effect, setHidden: hidden];
+        }
+        // Only the buttons inherit the local surface appearance. The window
+        // continues to report the OS appearance to GPUI.
+        let appearance = top_is_dark.map_or(nil, |dark| {
+            let name = NSString::alloc(nil).init_str(if dark {
+                "NSAppearanceNameDarkAqua"
+            } else {
+                "NSAppearanceNameAqua"
+            });
+            let appearance: id = msg_send![class!(NSAppearance), appearanceNamed: name];
+            let _: () = msg_send![name, release];
+            appearance
+        });
+        for kind in 0usize..3 {
+            let button: id = msg_send![native_window, standardWindowButton: kind];
+            if button != nil {
+                let _: () = msg_send![button, setAppearance: appearance];
+            }
+        }
     }
     Ok(())
 }

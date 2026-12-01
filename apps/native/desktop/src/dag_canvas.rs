@@ -1758,6 +1758,8 @@ mod view {
         meta: u32,
         top: u32,
         focus: u32,
+        unread: u32,
+        hover_border: u32,
         focus_shadow_alpha: f32,
         shared_text: u32,
         shared_background: u32,
@@ -1778,6 +1780,63 @@ mod view {
     }
 
     impl Palette {
+        fn for_skin(skin: &crate::skin_engine::ResolvedSkin) -> Self {
+            let mut palette = Self::new(skin.topbar_is_dark());
+            if skin.is_custom {
+                let base = skin.palette.workspace;
+                let chrome = skin.palette.chrome;
+                let top = skin.topbar_ext;
+                let history = skin.history;
+                let cards = skin.card_states;
+                let popover = skin.popover;
+                palette.canvas = base.canvas >> 8;
+                palette.grid = base.line_strong;
+                palette.toolbar_border = chrome.divider >> 8;
+                palette.toolbar_text = top.icon >> 8;
+                palette.toolbar_background = chrome.background;
+                palette.toolbar_hover = top.icon_hover_bg;
+                palette.search_border = popover.border >> 8;
+                palette.search_focus = popover.selected_text >> 8;
+                palette.search_background = popover.background;
+                palette.search_result_background = popover.background >> 8;
+                palette.search_result_text = popover.text >> 8;
+                palette.search_result_meta = popover.muted >> 8;
+                palette.search_result_selected = popover.selected_bg;
+                palette.card_border = cards.border_normal >> 8;
+                palette.card_text = base.text >> 8;
+                palette.card_background = base.panel >> 8;
+                palette.card_shadow = cards.shadow_normal >> 8;
+                palette.card_shadow_alpha = f32::from(cards.shadow_normal as u8) / 255.;
+                palette.title = base.text >> 8;
+                palette.top = base.muted >> 8;
+                palette.path = base.muted >> 8;
+                palette.cwd = base.muted >> 8;
+                palette.meta = base.faint >> 8;
+                palette.pre_text = history.text >> 8;
+                palette.pre_background = history.background >> 8;
+                palette.focus = cards.border_focused >> 8;
+                palette.unread = cards.border_unread >> 8;
+                palette.hover_border = cards.border_focused >> 8;
+                palette.legend_derived = base.muted >> 8;
+                palette.shared_text = cards.env_pill_text >> 8;
+                palette.shared_background = cards.env_pill_bg >> 8;
+                palette.stopped_border = base.line >> 8;
+                palette.stopped_text = base.muted >> 8;
+                palette.stopped_background = base.panel_muted >> 8;
+                palette.stopped_title = base.text >> 8;
+                palette.stopped_pre_text = history.muted >> 8;
+                palette.stopped_pre_background = history.background >> 8;
+                palette.aggregate_border = base.line >> 8;
+                palette.aggregate_background = base.panel;
+                palette.aggregate_hover = base.panel_muted >> 8;
+                palette.aggregate_title = base.text >> 8;
+                palette.aggregate_eyebrow = base.muted >> 8;
+                palette.aggregate_range = base.muted >> 8;
+                palette.aggregate_count = base.accent >> 8;
+            }
+            palette
+        }
+
         fn new(dark: bool) -> Self {
             if dark {
                 Self {
@@ -1807,6 +1866,8 @@ mod view {
                     meta: 0x717985,
                     top: 0x8d95a0,
                     focus: 0x5b9de9,
+                    unread: 0x2588ff,
+                    hover_border: 0x596575,
                     focus_shadow_alpha: 0.3,
                     shared_text: 0xe2b35d,
                     shared_background: 0xe2b35d1c,
@@ -1853,6 +1914,8 @@ mod view {
                     meta: 0x717985,
                     top: 0x8d95a0,
                     focus: 0x5b9de9,
+                    unread: 0x2588ff,
+                    hover_border: 0x596575,
                     focus_shadow_alpha: 0.16,
                     shared_text: 0x91620e,
                     shared_background: 0xfff3d5,
@@ -1873,6 +1936,27 @@ mod view {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    #[::core::prelude::v1::test]
+    fn quick_skin_dag_pairs_text_with_its_surface_and_preserves_toolbar_alpha() {
+        let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+            "topbar": {"background": "#f6e7d3", "icon_hover_bg": "#aa603f55"},
+            "card": {"header_bg": "#2d2524", "title_text": "#fff0dc"},
+            "settings": {"background": "#faf4e8", "text": "#302315"},
+            "popover": {"background": "#f9ecda", "selected_bg": "#eac39d80"}
+        }));
+        let palette = Palette::for_skin(&skin);
+        assert_eq!(rgba(palette.toolbar_background), rgba(0xf6e7d3ff));
+        assert_eq!(rgba(palette.toolbar_hover), rgba(0xaa603f55));
+        assert_eq!(rgba(palette.search_background), rgba(0xf9ecdaff));
+        assert_eq!(rgba(palette.search_result_selected), rgba(0xeac39d80));
+        assert_eq!(rgb(palette.title), rgba(skin.palette.workspace.text));
+        assert_eq!(
+            rgb(palette.card_background),
+            rgba(skin.palette.workspace.panel)
+        );
     }
 
     /// Events that belong to the host. The view itself never persists geometry,
@@ -1969,6 +2053,7 @@ mod view {
         #[cfg(target_os = "windows")]
         initial_toolbar_bottom: Option<f64>,
         dark: bool,
+        skin: Option<std::sync::Arc<crate::skin_engine::ResolvedSkin>>,
         transform_frame_pending: bool,
         committed_transform: (f64, f64, f64),
     }
@@ -2023,6 +2108,7 @@ mod view {
                 #[cfg(target_os = "windows")]
                 initial_toolbar_bottom: None,
                 dark,
+                skin: None,
                 transform_frame_pending: false,
                 committed_transform,
             }
@@ -2094,10 +2180,47 @@ mod view {
             cx.notify();
         }
 
+        pub fn set_skin(
+            &mut self,
+            skin: std::sync::Arc<crate::skin_engine::ResolvedSkin>,
+            cx: &mut Context<Self>,
+        ) {
+            let dark = skin.topbar_is_dark();
+            if self.dark == dark
+                && self
+                    .skin
+                    .as_ref()
+                    .is_some_and(|previous| previous.is_custom)
+                && !skin.is_custom
+            {
+                let text = self.search_input.read(cx).text.clone();
+                let placeholder = search_placeholder(self.locale);
+                self.search_input = cx.new(|cx| make_search_input(dark, text, placeholder, cx));
+                self.search_subscription = None;
+            }
+            self.set_dark(dark, cx);
+            self.search_input.update(cx, |input, cx| {
+                if skin.is_custom {
+                    input.text_color = Some(rgba(skin.popover.text));
+                    input.placeholder_color = Some(rgba(skin.popover.muted));
+                }
+                input.set_popover_skin(&skin);
+                cx.notify();
+            });
+            self.skin = Some(skin);
+            cx.notify();
+        }
+
+        fn palette(&self) -> Palette {
+            self.skin
+                .as_deref()
+                .map_or_else(|| Palette::new(self.dark), Palette::for_skin)
+        }
+
         /// Focus the canvas itself. Returns the handle so hosts can route Tab or
         /// menu-driven focus without reaching into private state.
         pub fn background(&self) -> Rgba {
-            rgb(Palette::new(self.dark).canvas)
+            rgb(self.palette().canvas)
         }
 
         pub fn canvas_focus(&self) -> FocusHandle {
@@ -2442,7 +2565,7 @@ mod view {
         }
 
         fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-            let p = Palette::new(self.dark);
+            let p = self.palette();
             let scale = self.canvas.transform.scale;
             #[cfg(target_os = "windows")]
             let (search_width, legend_max_width) =
@@ -2792,7 +2915,7 @@ mod view {
     impl Render for DagCanvasView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.ensure_search_subscription(window, cx);
-            let p = Palette::new(self.dark);
+            let p = self.palette();
             let toolbar = self.render_toolbar(window, cx);
             let transform = self.display_transform();
             if transform != self.canvas.transform {
@@ -3046,7 +3169,7 @@ mod view {
             node.work_status.as_str()
         };
         let border = if notified {
-            0x2588ff
+            p.unread
         } else if focused {
             p.focus
         } else if stopped {
@@ -3124,7 +3247,7 @@ mod view {
         let selector = format!("dag-node-{session_id}");
         let mut shadows = Vec::new();
         if notified {
-            shadows.push(shadow(0x2588ff, 0.32, 0., 0., 2.));
+            shadows.push(shadow(p.unread, 0.32, 0., 0., 2.));
         } else if focused {
             shadows.push(shadow(p.focus, 0.24, 0., 0., 2.));
         }
@@ -3157,6 +3280,7 @@ mod view {
                 .bg(rgb(dot))
         };
 
+        let hover_border = p.hover_border;
         let card = div()
             .id(SharedString::from(selector))
             .absolute()
@@ -3172,7 +3296,7 @@ mod view {
             .shadow(shadows)
             .cursor(CursorStyle::PointingHand)
             .when(!notified, |card| {
-                card.hover(|style| style.border_color(rgb(0x596575)))
+                card.hover(move |style| style.border_color(rgb(hover_border)))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -3669,11 +3793,19 @@ mod view {
 
     impl Render for TooltipText {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let dark = self
-                .canvas
-                .upgrade()
-                .is_some_and(|canvas| canvas.read(cx).dark);
-            Self::element(self.text, dark)
+            if let Some(canvas) = self.canvas.upgrade() {
+                let canvas = canvas.read(cx);
+                if let Some(skin) = canvas.skin.as_ref().filter(|skin| skin.is_custom) {
+                    return crate::workspace::tooltip_box(crate::workspace::skin_popover_colors(
+                        skin,
+                    ))
+                    .max_w(px(320.))
+                    .whitespace_normal()
+                    .child(ui_text(self.text));
+                }
+                return Self::element(self.text, canvas.dark);
+            }
+            Self::element(self.text, false)
         }
     }
 

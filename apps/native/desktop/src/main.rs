@@ -26,7 +26,7 @@ use matou_native_desktop::{macos, window_registry::file_url_path};
 #[cfg(target_os = "windows")]
 mod windows_bounds;
 #[cfg(target_os = "windows")]
-use matou_native_desktop::{windows_theme, workspace::QuitConfirmed};
+use matou_native_desktop::workspace::QuitConfirmed;
 
 actions!(matou_native, [Quit]);
 
@@ -445,16 +445,11 @@ impl Desktop {
             eprintln!("[window-diag] open_window begin");
         }
         cx.open_window(options, |window, cx| {
-            #[cfg(target_os = "macos")]
-            if let Err(error) = macos::apply_sidebar_material(window) {
-                eprintln!("Apply native sidebar material: {error:#}");
-            }
             let runtime = self.runtime.borrow();
             let commands = runtime.commands.clone();
             let events = runtime.events.clone();
             let workspace = cx.new(|cx| Workspace::new(commands, events, window, cx));
-            #[cfg(target_os = "windows")]
-            windows_theme::set_dark(window, workspace.read(cx).uses_dark_theme());
+            workspace.read(cx).apply_window_skin(window);
             cx.subscribe(&workspace, |_, locale: &InterfaceLocale, cx| {
                 set_app_menu(*locale, cx)
             })

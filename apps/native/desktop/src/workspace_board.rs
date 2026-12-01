@@ -371,11 +371,12 @@ mod workspace_board_ui {
     struct BoardDragPreview {
         title: String,
         dark: bool,
+        palette: BoardPalette,
     }
 
     impl Render for BoardDragPreview {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let palette = BoardPalette::new(self.dark);
+            let palette = self.palette;
             div()
                 .w(px(196.))
                 .p(px(11.))
@@ -416,9 +417,46 @@ mod workspace_board_ui {
         drop_tint: Rgba,
         feedback_text: Rgba,
         feedback_bg: Rgba,
+        states: [Rgba; 4],
+        shadow: Option<Rgba>,
     }
 
     impl BoardPalette {
+        fn for_skin(skin: &crate::skin_engine::ResolvedSkin) -> Self {
+            let mut palette = Self::new(skin.popover_is_dark());
+            if skin.is_custom {
+                let base = skin.palette.workspace;
+                let popover = skin.popover;
+                palette = Self {
+                    canvas: rgba(skin.palette.cards.canvas),
+                    panel: rgba(base.panel),
+                    panel_muted: rgba(base.panel_muted),
+                    line: rgba(base.line),
+                    line_strong: rgba(base.line_strong),
+                    text: rgba(base.text),
+                    muted: rgba(base.muted),
+                    faint: rgba(base.faint),
+                    accent: rgba(base.accent),
+                    accent_soft: rgba(base.accent_soft),
+                    accent_line: rgba(base.accent_line),
+                    card_title: rgba(base.text),
+                    column_header: rgba(base.text),
+                    drop_target: rgba(base.accent_soft),
+                    drop_tint: rgba(base.accent),
+                    feedback_text: rgba(popover.text),
+                    feedback_bg: rgba(popover.background),
+                    states: [
+                        rgba(base.muted),
+                        rgba(skin.footer_ext.branch_text),
+                        rgba(popover.danger_text),
+                        rgb(skin.palette.terminal.ansi[2]),
+                    ],
+                    shadow: Some(rgba(skin.card_states.shadow_normal)),
+                };
+            }
+            palette
+        }
+
         fn new(dark: bool) -> Self {
             if dark {
                 Self {
@@ -439,6 +477,8 @@ mod workspace_board_ui {
                     drop_tint: rgb(0x347fd6),
                     feedback_text: rgb(0xd6dbe2),
                     feedback_bg: rgba(0x272a2ff5),
+                    states: [rgb(0x8e98a5), rgb(0xd29a35), rgb(0xd26762), rgb(0x589a70)],
+                    shadow: None,
                 }
             } else {
                 Self {
@@ -459,18 +499,83 @@ mod workspace_board_ui {
                     drop_tint: rgb(0x347fd6),
                     feedback_text: rgb(0x596372),
                     feedback_bg: rgba(0xfffffff0),
+                    states: [rgb(0x8e98a5), rgb(0xd29a35), rgb(0xd26762), rgb(0x589a70)],
+                    shadow: None,
                 }
             }
         }
 
         fn tone(&self, status: BoardStatus) -> Rgba {
-            match status {
-                BoardStatus::Planned => rgb(0x8e98a5),
-                BoardStatus::Active => rgb(0xd29a35),
-                BoardStatus::Blocked => rgb(0xd26762),
-                BoardStatus::Completed => rgb(0x589a70),
-            }
+            self.states[match status {
+                BoardStatus::Planned => 0,
+                BoardStatus::Active => 1,
+                BoardStatus::Blocked => 2,
+                BoardStatus::Completed => 3,
+            }]
         }
+    }
+
+    fn board_heading_colors(
+        skin: &crate::skin_engine::ResolvedSkin,
+        palette: BoardPalette,
+    ) -> (Rgba, Rgba) {
+        if !skin.is_custom {
+            return (palette.text, palette.muted);
+        }
+        use crate::skin_engine::SkinFill;
+        use matou_native_core::skin_pack::contrast_ratio;
+
+        let worst_contrast = |color| {
+            let contrast = |background| contrast_ratio(color, background | 0xff);
+            match &skin.fills.canvas_bg {
+                SkinFill::Solid(background) => contrast(*background),
+                SkinFill::LinearGradient { stops, .. } => stops
+                    .iter()
+                    .map(|&(background, _)| contrast(background))
+                    .fold(f64::INFINITY, f64::min),
+            }
+        };
+        let candidates = [
+            skin.palette.workspace.text,
+            skin.palette.chrome.text,
+            skin.palette.sidebar.heading,
+            skin.palette.footer.text,
+            skin.card_states.title_text,
+        ];
+        let mut text = candidates
+            .into_iter()
+            .max_by(|&left, &right| worst_contrast(left).total_cmp(&worst_contrast(right)))
+            .expect("board heading text candidates");
+        if worst_contrast(text) < 4.5 {
+            text = if worst_contrast(0xffffffff) > worst_contrast(0x000000ff) {
+                0xffffffff
+            } else {
+                0x000000ff
+            };
+        }
+        let title = rgba(text);
+        (
+            title,
+            Rgba {
+                a: title.a * 0.84,
+                ..title
+            },
+        )
+    }
+
+    #[cfg(test)]
+    #[::core::prelude::v1::test]
+    fn quick_skin_board_heading_uses_canvas_contrast() {
+        let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+            "canvas": {"background": "#351f2a"},
+            "settings": {"background": "#faf4e8", "text": "#302315"},
+            "footer": {"text": "#fff1dc"}
+        }));
+        let palette = BoardPalette::for_skin(&skin);
+        let (heading, hint) = board_heading_colors(&skin, palette);
+        assert_ne!(heading, palette.text);
+        assert!(heading.r > 0.8 && heading.g > 0.8 && heading.b > 0.8);
+        assert!(hint.a < heading.a);
     }
 
     fn board_shadow(color: u32, alpha: f32, y: f32, blur: f32) -> BoxShadow {
@@ -489,10 +594,11 @@ mod workspace_board_ui {
 
     pub fn render_workspace_board(
         view: &BoardView,
-        dark: bool,
+        skin: &crate::skin_engine::ResolvedSkin,
         on_move: MoveHandler,
     ) -> impl IntoElement {
-        let palette = BoardPalette::new(dark);
+        let dark = skin.popover_is_dark();
+        let palette = BoardPalette::for_skin(skin);
         let columns = view
             .columns
             .iter()
@@ -501,6 +607,7 @@ mod workspace_board_ui {
                     column,
                     &view.workspace_id,
                     dark,
+                    palette,
                     view.empty,
                     on_move.clone(),
                 )
@@ -508,6 +615,7 @@ mod workspace_board_ui {
             })
             .collect::<Vec<_>>();
 
+        let (heading, hint) = board_heading_colors(skin, palette);
         let header = div()
             .h(px(68.))
             .flex_none()
@@ -527,14 +635,14 @@ mod workspace_board_ui {
                             .truncate()
                             .text_size(px(17.))
                             .font_weight(FontWeight(680.))
-                            .text_color(palette.text)
+                            .text_color(heading)
                             .child(view.title.clone()),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_size(px(11.))
-                            .text_color(palette.muted)
+                            .text_color(hint)
                             .child(view.task_count.clone()),
                     ),
             )
@@ -545,12 +653,14 @@ mod workspace_board_ui {
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(11.))
-                    .text_color(palette.muted)
-                    .child(board_guide_icon())
+                    .text_color(hint)
+                    .child(board_guide_icon(hint))
                     .child(view.drag_hint),
             );
         #[cfg(target_os = "windows")]
-        let header = header.pr(px(18. + crate::windows_titlebar::WINDOWS_CAPTION_CONTROLS_WIDTH));
+        let header = header.pr(px(
+            18. + crate::windows_titlebar::WINDOWS_CAPTION_CONTROLS_WIDTH
+        ));
 
         let scroll = div()
             .id("workspace-board-scroll")
@@ -580,6 +690,11 @@ mod workspace_board_ui {
             .flex_col()
             .overflow_hidden()
             .bg(palette.canvas)
+            .when(skin.is_custom, |board| {
+                board.child(div().absolute().inset_0().child(
+                    crate::skin_decorations::paint_skin_fill(&skin.fills.canvas_bg, 0.),
+                ))
+            })
             .text_color(palette.text)
             .text_size(px(12.))
             .child(header)
@@ -633,14 +748,14 @@ mod workspace_board_ui {
         Animation::new(Duration::from_millis(millis)).with_easing(ease_out_quint())
     }
 
-    fn board_guide_icon() -> Div {
+    fn board_guide_icon(color: Rgba) -> Div {
         let row = || {
             div()
                 .flex()
                 .items_center()
                 .gap(px(3.))
-                .child(div().size(px(1.6)).rounded_full().bg(rgb(0x738194)))
-                .child(div().h(px(1.4)).w(px(8.4)).rounded_full().bg(rgb(0x738194)))
+                .child(div().size(px(1.6)).rounded_full().bg(color))
+                .child(div().h(px(1.4)).w(px(8.4)).rounded_full().bg(color))
         };
         div()
             .size(px(14.))
@@ -658,10 +773,10 @@ mod workspace_board_ui {
         column: &BoardColumn,
         workspace_id: &str,
         dark: bool,
+        palette: BoardPalette,
         empty_text: &'static str,
         on_move: MoveHandler,
     ) -> impl IntoElement {
-        let palette = BoardPalette::new(dark);
         let tone = palette.tone(column.status);
         let column_status = column.status;
         let status_key = column.status.as_str();
@@ -727,6 +842,7 @@ mod workspace_board_ui {
                     card: card.clone(),
                     status: column_status,
                     dark,
+                    palette,
                     on_move: on_move.clone(),
                 }
                 .into_any_element()
@@ -851,12 +967,13 @@ mod workspace_board_ui {
         card: BoardCard,
         status: BoardStatus,
         dark: bool,
+        palette: BoardPalette,
         on_move: MoveHandler,
     }
 
     impl RenderOnce for BoardCardComponent {
         fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-            let palette = BoardPalette::new(self.dark);
+            let palette = self.palette;
             let tone = palette.tone(self.status);
             let card_id =
                 SharedString::from(format!("board-card:{}:{}", self.workspace_id, self.card.id));
@@ -874,7 +991,14 @@ mod workspace_board_ui {
             let hover_state =
                 (!current).then(|| window.use_keyed_state(card_id.clone(), cx, |_, _| false));
             let hovered = !dragging && hover_state.as_ref().is_some_and(|state| *state.read(cx));
-            let shadows = if current {
+            let shadows = if let Some(color) = palette.shadow {
+                vec![BoxShadow {
+                    color: color.into(),
+                    offset: point(px(0.), px(if hovered { 7. } else { 3. })),
+                    blur_radius: px(if hovered { 20. } else { 10. }),
+                    spread_radius: px(0.),
+                }]
+            } else if current {
                 vec![board_shadow(0x2f5d94, 0.08, 5., 18.)]
             } else if hovered && self.dark {
                 vec![board_shadow(0x000000, 0.2, 8., 24.)]
@@ -1000,6 +1124,7 @@ mod workspace_board_ui {
                         let preview = cx.new(|_| BoardDragPreview {
                             title: info.title.clone(),
                             dark: drag_dark,
+                            palette,
                         });
                         cx.set_global(BoardDragState {
                             workspace_id: info.workspace_id.clone(),

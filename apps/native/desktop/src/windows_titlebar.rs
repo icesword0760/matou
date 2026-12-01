@@ -11,7 +11,7 @@ fn appears_transparent_on(os: &str) -> bool {
 
 #[cfg(any(target_os = "windows", test))]
 mod caption {
-    use gpui::{Div, Stateful, WindowControlArea, div, prelude::*, px, rgb, rgba, svg};
+    use gpui::{Div, Stateful, WindowControlArea, div, prelude::*, px, rgba, svg};
 
     pub const WINDOWS_CAPTION_CONTROLS_WIDTH: f32 = 138.;
     const BUTTON_WIDTH: f32 = 46.;
@@ -30,12 +30,22 @@ mod caption {
         close_hover_icon: u32,
     }
 
-    fn caption_palette(dark: bool) -> CaptionPalette {
+    fn caption_palette(skin: &crate::skin_engine::ResolvedSkin) -> CaptionPalette {
+        if skin.is_custom {
+            let top = skin.topbar_ext;
+            return CaptionPalette {
+                icon: top.window_controls_fg,
+                hover: top.window_controls_hover_bg,
+                close_hover: top.window_controls_close_hover_bg,
+                close_hover_icon: top.window_controls_close_hover_fg,
+            };
+        }
+        let dark = skin.topbar_is_dark();
         CaptionPalette {
-            icon: if dark { 0xdce3ef } else { 0x2f3547 },
+            icon: if dark { 0xdce3efff } else { 0x2f3547ff },
             hover: if dark { 0xffffff14 } else { 0x00000010 },
-            close_hover: 0xc42b1c,
-            close_hover_icon: 0xffffff,
+            close_hover: 0xc42b1cff,
+            close_hover_icon: 0xffffffff,
         }
     }
 
@@ -58,7 +68,7 @@ mod caption {
             .path(icon)
             .size(px(ICON_SIZE))
             .flex_none()
-            .text_color(rgb(palette.icon));
+            .text_color(rgba(palette.icon));
         let button = div()
             .id(id)
             .flex_none()
@@ -73,9 +83,9 @@ mod caption {
         if area == WindowControlArea::Close {
             button
                 .group(CLOSE_GROUP)
-                .hover(move |style| style.bg(rgb(palette.close_hover)))
+                .hover(move |style| style.bg(rgba(palette.close_hover)))
                 .child(icon.group_hover(CLOSE_GROUP, move |style| {
-                    style.text_color(rgb(palette.close_hover_icon))
+                    style.text_color(rgba(palette.close_hover_icon))
                 }))
         } else {
             button
@@ -85,8 +95,12 @@ mod caption {
     }
 
     /// Build the native caption controls at the height of their host title bar.
-    pub fn windows_caption_controls(height: f32, dark: bool, maximized: bool) -> Stateful<Div> {
-        let palette = caption_palette(dark);
+    pub fn windows_caption_controls(
+        height: f32,
+        skin: &crate::skin_engine::ResolvedSkin,
+        maximized: bool,
+    ) -> Stateful<Div> {
+        let palette = caption_palette(skin);
         div()
             .id("windows-caption-controls")
             .debug_selector(|| "windows-caption-controls".to_owned())
@@ -122,6 +136,15 @@ mod caption {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::{
+            skin_engine::{ResolvedSkin, resolve_builtin_skin},
+            theme_tokens::AppTheme,
+        };
+        use std::sync::Arc;
+
+        fn light() -> Arc<ResolvedSkin> {
+            resolve_builtin_skin(AppTheme::Light, 0)
+        }
         use crate::assets::NativeAssets;
         use gpui::AssetSource;
 
@@ -130,7 +153,7 @@ mod caption {
             assert_eq!(BUTTON_WIDTH, 46.);
             assert_eq!(WINDOWS_CAPTION_CONTROLS_WIDTH, 3. * BUTTON_WIDTH);
             for height in [48., 42., 40.] {
-                let mut controls = windows_caption_controls(height, false, false);
+                let mut controls = windows_caption_controls(height, &light(), false);
                 assert_eq!(controls.style().size.width, Some(px(138.).into()));
                 assert_eq!(controls.style().size.height, Some(px(height).into()));
 
@@ -139,7 +162,7 @@ mod caption {
                     height,
                     WindowControlArea::Min,
                     ICON_MINIMIZE,
-                    caption_palette(false),
+                    caption_palette(&light()),
                 );
                 assert_eq!(button.style().size.width, Some(px(46.).into()));
                 assert_eq!(button.style().size.height, Some(px(height).into()));
@@ -149,22 +172,46 @@ mod caption {
         #[test]
         fn caption_hover_colors_match_light_and_dark_themes() {
             assert_eq!(
-                caption_palette(false),
+                caption_palette(&light()),
                 CaptionPalette {
-                    icon: 0x2f3547,
+                    icon: 0x2f3547ff,
                     hover: 0x00000010,
-                    close_hover: 0xc42b1c,
-                    close_hover_icon: 0xffffff
+                    close_hover: 0xc42b1cff,
+                    close_hover_icon: 0xffffffff
                 },
             );
             assert_eq!(
-                caption_palette(true),
+                caption_palette(&resolve_builtin_skin(AppTheme::Dark, 0)),
                 CaptionPalette {
-                    icon: 0xdce3ef,
+                    icon: 0xdce3efff,
                     hover: 0xffffff14,
-                    close_hover: 0xc42b1c,
-                    close_hover_icon: 0xffffff
+                    close_hover: 0xc42b1cff,
+                    close_hover_icon: 0xffffffff
                 },
+            );
+        }
+
+        #[test]
+        fn quick_skin_windows_titlebar_caption_palette_reads_topbar_skin_tokens() {
+            let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+                "sidebar": {"background": "#5c1a15"},
+                "topbar": {
+                    "background": "#f9eedb", "window_controls_fg": "#32261c",
+                    "window_controls_hover_bg": "#c09d824d",
+                    "window_controls_close_hover_bg": "#ba1d0a",
+                    "window_controls_close_hover_fg": "#fff4db"
+                }
+            }));
+            assert!(skin.sidebar_is_dark());
+            assert!(!skin.topbar_is_dark());
+            assert_eq!(
+                caption_palette(&skin),
+                CaptionPalette {
+                    icon: 0x32261cff,
+                    hover: 0xc09d824d,
+                    close_hover: 0xba1d0aff,
+                    close_hover_icon: 0xfff4dbff,
+                }
             );
         }
 

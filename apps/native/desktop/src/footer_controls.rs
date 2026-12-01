@@ -1053,13 +1053,35 @@ impl Workspace {
         self.footer_popovers.get_mut(&handle)?.git.as_mut()
     }
 
+    pub(super) fn recolor_footer_inputs(&self, cx: &mut Context<Self>) {
+        let skin = self.skin();
+        let colors = GitColors::for_skin(skin, self.wiring_dark());
+        for input in self
+            .footer_popovers
+            .values()
+            .filter_map(|popup| popup.git.as_ref()?.input.as_ref())
+        {
+            input.update(cx, |input, cx| {
+                if input.search_style || skin.is_custom {
+                    input.text_color = Some(rgba(colors.text));
+                    input.placeholder_color = Some(rgba(colors.muted));
+                } else {
+                    input.text_color = None;
+                    input.placeholder_color = None;
+                }
+                input.set_popover_skin(skin);
+                cx.notify();
+            });
+        }
+    }
+
     fn new_git_input(
         &self,
         placeholder: &str,
         multiline: bool,
         cx: &mut Context<Self>,
     ) -> Entity<RenameInput> {
-        let colors = GitColors::new(self.theme.effective() == AppTheme::Dark);
+        let colors = GitColors::for_skin(self.skin(), self.wiring_dark());
         cx.new(|cx| {
             let mut input = if multiline {
                 let focus = cx.focus_handle().tab_stop(true);
@@ -1073,6 +1095,7 @@ impl Workspace {
                 input.text_color = Some(rgba(colors.text));
                 input.placeholder_color = Some(rgba(colors.muted));
             }
+            input.set_popover_skin(self.skin());
             input
         })
     }
@@ -1634,7 +1657,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let dark = self.theme.effective() == AppTheme::Dark;
+        let dark = self.wiring_dark();
         let viewport = window.viewport_size();
         let (id, panel) = match popup.menu {
             FooterMenu::Environment => (
@@ -1663,7 +1686,7 @@ impl Workspace {
                     node,
                     popup.stats_section,
                     self.locale,
-                    dark,
+                    self.skin(),
                     |section, row| {
                         self.button(
                             row,
@@ -1706,7 +1729,7 @@ impl Workspace {
                     .map(|slot| slot.usage)
                     .collect();
                 }
-                let palette = self.theme_palette().workspace;
+                let palette = self.popover_workspace_palette();
                 (
                     "footer-quota-menu",
                     div()
@@ -1770,6 +1793,9 @@ impl Workspace {
         dark: bool,
     ) -> Div {
         let locale = self.locale;
+        let custom = self.skin().is_custom.then_some(self.skin().popover);
+        let accent = custom.map_or(0x58a6ffff, |colors| colors.selected_text);
+        let muted = custom.map_or(0x8b949eff, |colors| colors.muted);
         let viewport = window.viewport_size();
         let result = popup.result.as_ref().unwrap_or(&Value::Null);
         let node = self.hud_node(&popup.session).unwrap_or(&Value::Null);
@@ -1826,7 +1852,16 @@ impl Workspace {
                 _ if git_missing => Some(git_missing_message(locale)),
                 _ => None,
             });
-        let (bg, border, divider, text, path_bg, button_bg) = if dark {
+        let (bg, border, divider, text, path_bg, button_bg) = if let Some(colors) = custom {
+            (
+                colors.background,
+                colors.border,
+                colors.border,
+                colors.text,
+                colors.hover_bg,
+                colors.selected_bg,
+            )
+        } else if dark {
             (
                 0x161b22ff, 0x30363dff, 0x30363dff, 0xc9d1d9ff, 0x0d1117ff, 0x21262dff,
             )
@@ -1856,7 +1891,7 @@ impl Workspace {
                 .justify_center()
                 .cursor_pointer()
                 .text_size(px(18.))
-                .text_color(rgba(0x8b949eff))
+                .text_color(rgba(muted))
                 .child(ui_text("×")),
             &focuses[0],
             Self::dismiss_footer_popover,
@@ -1899,7 +1934,7 @@ impl Workspace {
                 self.button(
                     button
                         .cursor_pointer()
-                        .hover(|style| style.border_color(rgba(0x58a6ffff))),
+                        .hover(move |style| style.border_color(rgba(accent))),
                     &focuses[index + 1],
                     move |this, window, cx| this.launch_footer_path(&path, action, window, cx),
                     cx,
@@ -1941,7 +1976,7 @@ impl Workspace {
                             self.button(
                                 button
                                     .cursor_pointer()
-                                    .hover(|style| style.border_color(rgba(0x58a6ffff)))
+                                    .hover(move |style| style.border_color(rgba(accent)))
                                     .children(footer_bounds_probe(action.id())),
                                 focus,
                                 move |this, window, cx| {
@@ -1964,11 +1999,16 @@ impl Workspace {
             .text_color(rgba(text))
             .text_size(px(12.))
             .line_height(px(16.8))
-            .shadow(vec![shadow(
-                if dark { 0 } else { 0x1f2328 },
-                if dark { 0.48 } else { 0.2 },
-                14.,
-                40.,
+            .shadow(vec![custom.map_or_else(
+                || {
+                    shadow(
+                        if dark { 0 } else { 0x1f2328 },
+                        if dark { 0.48 } else { 0.2 },
+                        14.,
+                        40.,
+                    )
+                },
+                |_| skin_popover_colors(self.skin()).menu_shadow(),
             )])
             .child(
                 div()
@@ -1986,7 +2026,13 @@ impl Workspace {
                             .items_center()
                             .gap(px(8.))
                             .children(footer_bounds_probe("hud-menu-environment-title"))
-                            .child(div().text_color(rgba(0x79c0ffff)).child(ui_text("▣")))
+                            .child(
+                                div()
+                                    .text_color(rgba(
+                                        custom.map_or(0x79c0ffff, |colors| colors.selected_text),
+                                    ))
+                                    .child(ui_text("▣")),
+                            )
                             .child(
                                 div()
                                     .font_weight(FontWeight::BOLD)
@@ -2010,7 +2056,7 @@ impl Workspace {
                                 div()
                                     .text_size(px(10.))
                                     .line_height(px(14.))
-                                    .text_color(rgba(0x8b949eff))
+                                    .text_color(rgba(muted))
                                     .child(ui_text(locale.text("当前路径", "Current path"))),
                             )
                             .child(
@@ -2044,7 +2090,7 @@ impl Workspace {
                             .child(ui_text(warning.to_owned()))
                     }))
                     .children(git_missing.then(|| {
-                        let colors = GitColors::new(dark);
+                        let colors = GitColors::for_skin(self.skin(), dark);
                         div()
                             .flex()
                             .gap(px(7.))
@@ -2103,7 +2149,7 @@ impl Workspace {
         dark: bool,
     ) -> Div {
         let git = popup.git.as_ref().expect("Git popover state");
-        let colors = GitColors::new(dark);
+        let colors = GitColors::for_skin(self.skin(), dark);
         let viewport = window.viewport_size();
         let feedback = popup
             .error
@@ -3334,6 +3380,25 @@ struct GitColors {
 }
 
 impl GitColors {
+    fn for_skin(skin: &ResolvedSkin, dark: bool) -> Self {
+        if !skin.is_custom {
+            return Self::new(dark);
+        }
+        let popover = skin.popover;
+        Self {
+            panel: popover.background,
+            text: popover.text,
+            muted: popover.muted,
+            line: popover.border,
+            hover: popover.hover_bg,
+            field: popover.hover_bg,
+            primary: popover.selected_bg,
+            primary_text: popover.selected_text,
+            current_tag: popover.selected_bg,
+            current_text: popover.selected_text,
+        }
+    }
+
     fn new(dark: bool) -> Self {
         if dark {
             Self {

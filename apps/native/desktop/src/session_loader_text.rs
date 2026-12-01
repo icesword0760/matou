@@ -24,14 +24,19 @@ impl EventHighlight {
     pub(super) fn new(
         revision: u64,
         active: bool,
-        color: Hsla,
+        skin: &matou_native_desktop::skin_engine::ResolvedSkin,
+        official_color: Hsla,
         ranges: Arc<[Range<usize>]>,
     ) -> Self {
         Self {
             key: HighlightKey {
                 revision,
                 active,
-                color,
+                color: if skin.is_custom {
+                    rgba(skin.history.selection_bg).into()
+                } else {
+                    official_color
+                },
             },
             ranges,
         }
@@ -584,7 +589,12 @@ mod tests {
         ];
         let color = rgb(0xffc262).into();
         let ranges = [1.."A界\né\u{301}".len(), text.len() - 1..text.len()];
-        let runs = highlight_runs(runs, &EventHighlight::new(3, true, color, ranges.into()));
+        let skin =
+            matou_native_desktop::skin_engine::resolve_builtin_skin(matou_native_desktop::theme_tokens::AppTheme::Light, 0);
+        let runs = highlight_runs(
+            runs,
+            &EventHighlight::new(3, true, &skin, color, ranges.into()),
+        );
         let mut start = 0;
         let samples: Vec<_> = runs
             .iter()

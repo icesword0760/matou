@@ -159,6 +159,24 @@ struct Colors {
 }
 
 impl Colors {
+    fn for_skin(skin: &matou_native_desktop::skin_engine::ResolvedSkin, dark: bool) -> Self {
+        if !skin.is_custom {
+            return Self::new(dark);
+        }
+        let popover = skin.popover;
+        Self {
+            bg: rgba(popover.background),
+            text: rgba(popover.text),
+            muted: rgba(popover.muted),
+            border: rgba(popover.border),
+            line: rgba(popover.border),
+            field: rgba(popover.hover_bg),
+            blue: rgba(popover.selected_text),
+            active: rgba(popover.selected_bg),
+            active_border: rgba(popover.border),
+        }
+    }
+
     fn new(dark: bool) -> Self {
         if dark {
             Self {
@@ -201,6 +219,17 @@ impl From<Rgba> for AccountButtonStyle {
 }
 
 impl Workspace {
+    pub(in crate::workspace) fn recolor_account_input(&self, cx: &mut Context<Self>) {
+        if let Some(input) = &self.wiring.accounts.input {
+            let colors = Colors::for_skin(self.skin(), self.wiring_dark());
+            input.update(cx, |input, cx| {
+                input.text_color = Some(colors.text);
+                input.placeholder_color = Some(colors.muted);
+                cx.notify();
+            });
+        }
+    }
+
     pub(in crate::workspace) fn claude_quota_state(&self) -> Option<&ClaudeAccountsState> {
         self.wiring.accounts.quota_state()
     }
@@ -282,6 +311,7 @@ impl Workspace {
         reply: &Value,
         cx: &mut Context<Self>,
     ) {
+        let input_colors = Colors::for_skin(self.skin(), self.wiring_dark());
         let ui = &mut self.wiring.accounts;
         let request = if ui.request.is_some_and(|(id, _)| id == request_id) {
             ui.request.take().map(|(_, reply)| reply)
@@ -339,13 +369,13 @@ impl Workspace {
                     Page::Draft => Some(account_input(
                         text.unwrap_or_default(),
                         "",
-                        self.theme.effective() == AppTheme::Dark,
+                        input_colors,
                         cx,
                     )),
                     Page::Login => Some(account_input(
                         "",
                         self.locale.text("粘贴授权码", "Paste authorization code"),
-                        self.theme.effective() == AppTheme::Dark,
+                        input_colors,
                         cx,
                     )),
                     _ => None,
@@ -395,13 +425,13 @@ impl Workspace {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let dark = self.theme.effective() == AppTheme::Dark;
+        let colors = Colors::for_skin(self.skin(), self.wiring_dark());
         let input = match page {
-            Page::Edit | Page::Draft | Page::Detected => Some(account_input(text, "", dark, cx)),
+            Page::Edit | Page::Draft | Page::Detected => Some(account_input(text, "", colors, cx)),
             Page::Login => Some(account_input(
                 "",
                 self.locale.text("粘贴授权码", "Paste authorization code"),
-                dark,
+                colors,
                 cx,
             )),
             _ => None,
@@ -564,8 +594,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = self.locale;
-        let dark = self.theme.effective() == AppTheme::Dark;
-        let colors = Colors::new(dark);
+        let dark = self.wiring_dark();
+        let colors = Colors::for_skin(self.skin(), dark);
         let ui = &self.wiring.accounts;
         let viewport = window.viewport_size();
         let title = match ui.page {
@@ -765,18 +795,32 @@ impl Workspace {
             .read(cx)
             .clone();
         let disabled = self.wiring.accounts.button_disabled(id.as_ref());
-        let (color, fill, hover) = match appearance.into() {
-            AccountButtonStyle::Plain(color) => (color, None, rgba(0x518ef01a)),
-            AccountButtonStyle::Primary => (
-                rgba(0xffffffff),
-                Some(rgba(0x2b72d0ff)),
-                rgba(0x245facff),
-            ),
-            AccountButtonStyle::Destructive => (
-                rgba(0xffffffff),
-                Some(rgba(0xb85452ff)),
-                rgba(0xa94b4aff),
-            ),
+        let style = appearance.into();
+        let (color, fill, hover) = if self.skin().is_custom {
+            let colors = self.skin().popover;
+            match style {
+                AccountButtonStyle::Plain(color) => (color, None, rgba(colors.hover_bg)),
+                AccountButtonStyle::Primary => (
+                    rgba(colors.selected_text),
+                    Some(rgba(colors.selected_bg)),
+                    rgba(colors.hover_bg),
+                ),
+                AccountButtonStyle::Destructive => (
+                    rgba(colors.danger_text),
+                    Some(rgba(colors.danger_hover_bg)),
+                    rgba(colors.hover_bg),
+                ),
+            }
+        } else {
+            match style {
+                AccountButtonStyle::Plain(color) => (color, None, rgba(0x518ef01a)),
+                AccountButtonStyle::Primary => {
+                    (rgba(0xffffffff), Some(rgba(0x2b72d0ff)), rgba(0x245facff))
+                }
+                AccountButtonStyle::Destructive => {
+                    (rgba(0xffffffff), Some(rgba(0xb85452ff)), rgba(0xa94b4aff))
+                }
+            }
         };
         let button = div()
             .id(id.clone())
@@ -798,9 +842,7 @@ impl Workspace {
             button.opacity(0.55)
         } else {
             self.button(
-                button
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover)),
+                button.cursor_pointer().hover(move |style| style.bg(hover)),
                 &focus,
                 activate,
                 cx,
@@ -1449,39 +1491,37 @@ impl Workspace {
                             cx,
                             back,
                         ))
-                        .child(
-                            self.ca_button(
-                                "claude-confirm-action",
-                                if is_remove {
-                                    t("确认移除", "Remove account")
+                        .child(self.ca_button(
+                            "claude-confirm-action",
+                            if is_remove {
+                                t("确认移除", "Remove account")
+                            } else if apply {
+                                t("应用到本机默认登录", "Apply to device default")
+                            } else {
+                                t("立即切换", "Switch now")
+                            },
+                            if is_remove {
+                                AccountButtonStyle::Destructive
+                            } else {
+                                AccountButtonStyle::Primary
+                            },
+                            window,
+                            cx,
+                            move |this, _, cx| {
+                                let id = id.clone();
+                                let action = if is_remove {
+                                    Action::Remove { id }
                                 } else if apply {
-                                    t("应用到本机默认登录", "Apply to device default")
+                                    Action::Reauth { id }
                                 } else {
-                                    t("立即切换", "Switch now")
-                                },
-                                if is_remove {
-                                    AccountButtonStyle::Destructive
-                                } else {
-                                    AccountButtonStyle::Primary
-                                },
-                                window,
-                                cx,
-                                move |this, _, cx| {
-                                    let id = id.clone();
-                                    let action = if is_remove {
-                                        Action::Remove { id }
-                                    } else if apply {
-                                        Action::Reauth { id }
-                                    } else {
-                                        Action::Switch {
-                                            id,
-                                            remember_scope: this.wiring.accounts.remember,
-                                        }
-                                    };
-                                    this.request_claude_account(action, cx);
-                                },
-                            ),
-                        ),
+                                    Action::Switch {
+                                        id,
+                                        remember_scope: this.wiring.accounts.remember,
+                                    }
+                                };
+                                this.request_claude_account(action, cx);
+                            },
+                        )),
                 );
             }
             Page::List => {}
@@ -1493,11 +1533,10 @@ impl Workspace {
 fn account_input(
     text: &str,
     placeholder: &str,
-    dark: bool,
+    colors: Colors,
     cx: &mut Context<Workspace>,
 ) -> Entity<RenameInput> {
     cx.new(|cx| {
-        let colors = Colors::new(dark);
         let mut input = RenameInput::new(text.into(), cx);
         input.search_style = true;
         input.focus = input.focus.clone().tab_stop(true);

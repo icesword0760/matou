@@ -1015,6 +1015,7 @@ mod ui {
         positions: Vec<f32>,
         current_ratio: f64,
         color: Hsla,
+        hover: Hsla,
         on_ratio: Rc<RatioHandler>,
     }
 
@@ -1126,10 +1127,11 @@ mod ui {
                                     window.prevent_default();
                                     cx.stop_propagation();
                                 });
+                            let hover = self.hover;
                             let line = div()
                                 .absolute()
                                 .bg(self.color)
-                                .group_hover(key, |style| style.bg(rgb(0x58a6ff)));
+                                .group_hover(key, move |style| style.bg(hover));
                             // Place the line in the preceding child's last pixel. The
                             // wider hit target extends across the boundary.
                             if horizontal {
@@ -1167,6 +1169,7 @@ mod ui {
         node: &SplitNode,
         instance: &SharedString,
         divider_color: Hsla,
+        divider_hover: Hsla,
         render_mount: &mut impl FnMut(&str, &str) -> AnyElement,
         on_ratio: &Rc<RatioHandler>,
     ) -> AnyElement {
@@ -1204,6 +1207,7 @@ mod ui {
                         child_node,
                         instance,
                         divider_color,
+                        divider_hover,
                         render_mount,
                         on_ratio,
                     )));
@@ -1221,6 +1225,7 @@ mod ui {
                     positions,
                     current_ratio: tree.child_share(id, 0, count),
                     color: divider_color,
+                    hover: divider_hover,
                     on_ratio: on_ratio.clone(),
                 }
                 .into_any_element()
@@ -1234,6 +1239,7 @@ mod ui {
         tree: &SplitTree,
         instance: SharedString,
         divider_color: Hsla,
+        divider_hover: Hsla,
         mut render_mount: impl FnMut(&str, &str) -> AnyElement,
         on_ratio: impl Fn(SplitRatioChange, &mut Window, &mut App) + 'static,
     ) -> Div {
@@ -1243,6 +1249,7 @@ mod ui {
             tree.root(),
             &instance,
             divider_color,
+            divider_hover,
             &mut render_mount,
             &on_ratio,
         ))

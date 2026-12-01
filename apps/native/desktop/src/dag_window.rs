@@ -1,6 +1,10 @@
 // Independent session graph window over the workspace's Runtime projection.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use matou_native_desktop::skin_engine::ResolvedSkin;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use gpui::{prelude::*, *};
 use matou_native_core::{geometry::GeometryUpdate, sessions::InterfaceLocale};
@@ -39,7 +43,7 @@ pub(super) struct DagWindow {
     viewport_save: Option<Task<()>>,
     target: String,
     locale: InterfaceLocale,
-    dark: bool,
+    skin: Arc<ResolvedSkin>,
     content_focus: FocusHandle,
     refresh_state: GraphRefresh,
     refresh_timeout: Option<Task<()>>,
@@ -48,13 +52,47 @@ pub(super) struct DagWindow {
 }
 
 impl DagWindow {
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(debug_assertions)]
+    #[allow(
+        dead_code,
+        clippy::too_many_arguments,
+        reason = "used by source-including desktop probes"
+    )]
     pub(super) fn open(
         graph: &Value,
         target: &str,
         saved_viewport: Option<&GeometryUpdate>,
         locale: InterfaceLocale,
         dark: bool,
+        visible: bool,
+        owner: &Window,
+        cx: &mut App,
+    ) -> anyhow::Result<WindowHandle<Self>> {
+        use matou_native_desktop::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        let theme = if dark {
+            AppTheme::Dark
+        } else {
+            AppTheme::Light
+        };
+        Self::open_skinned(
+            graph,
+            target,
+            saved_viewport,
+            locale,
+            resolve_builtin_skin(theme, 0),
+            visible,
+            owner,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_skinned(
+        graph: &Value,
+        target: &str,
+        saved_viewport: Option<&GeometryUpdate>,
+        locale: InterfaceLocale,
+        skin: Arc<ResolvedSkin>,
         visible: bool,
         owner: &Window,
         cx: &mut App,
@@ -104,8 +142,7 @@ impl DagWindow {
                 ..Default::default()
             },
             |window, cx| {
-                #[cfg(target_os = "windows")]
-                matou_native_desktop::windows_theme::set_dark(window, dark);
+                Workspace::apply_secondary_window_skin(&skin, window);
                 cx.new(|cx| {
                     let content_focus = cx.focus_handle();
                     let child = cx.weak_entity();
@@ -113,7 +150,7 @@ impl DagWindow {
                         let _ = child.update(cx, |view: &mut Self, cx| view.flush_viewport(cx));
                         true
                     });
-                    let canvas = cx.new(|cx| Self::canvas_view(state, locale, dark, cx));
+                    let canvas = cx.new(|cx| Self::canvas_view(state, locale, skin.clone(), cx));
                     window.focus(&canvas.read(cx).canvas_focus());
                     let canvas_events = cx.subscribe_in(&canvas, window, Self::canvas_event);
                     Self {
@@ -126,7 +163,7 @@ impl DagWindow {
                         viewport_save: None,
                         target: target.to_owned(),
                         locale,
-                        dark,
+                        skin,
                         content_focus,
                         refresh_state: GraphRefresh::Idle,
                         refresh_timeout: None,
@@ -145,22 +182,43 @@ impl DagWindow {
     fn canvas_view(
         state: DagCanvas,
         locale: InterfaceLocale,
-        dark: bool,
+        skin: Arc<ResolvedSkin>,
         cx: &mut Context<DagCanvasView>,
     ) -> DagCanvasView {
-        DagCanvasView::new_with_dark(state, locale, dark, cx)
-            .with_toolbar_right_inset(px(dag_toolbar_right_inset()))
+        let mut view = DagCanvasView::new_with_dark(state, locale, skin.topbar_is_dark(), cx)
+            .with_toolbar_right_inset(px(dag_toolbar_right_inset()));
+        view.set_skin(skin, cx);
+        view
     }
 
+    #[cfg(all(target_os = "macos", debug_assertions))]
     pub(super) fn set_dark(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "windows")]
-        if self.dark != dark {
-            matou_native_desktop::windows_theme::set_dark(window, dark);
+        let theme = if dark {
+            matou_native_desktop::theme_tokens::AppTheme::Dark
+        } else {
+            matou_native_desktop::theme_tokens::AppTheme::Light
+        };
+        self.set_skin(
+            matou_native_desktop::skin_engine::resolve_builtin_skin(theme, 0),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn set_skin(
+        &mut self,
+        skin: Arc<ResolvedSkin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if Arc::ptr_eq(&self.skin, &skin) {
+            return;
         }
-        self.dark = dark;
+        Workspace::apply_secondary_window_skin(&skin, window);
+        self.skin = skin.clone();
         self.canvas.update(cx, |view, cx| {
             let search_focused = view.search_focused(window, cx);
-            view.set_dark(dark, cx);
+            view.set_skin(skin, cx);
             if search_focused {
                 view.focus_search(window, cx);
             }
@@ -185,7 +243,8 @@ impl DagWindow {
                 Ok(layout) => {
                     previous_viewport = self.take_viewport_update(read_only, cx);
                     let (state, viewport) = DagViewport::canvas(layout, target, saved_viewport);
-                    let canvas = cx.new(|cx| Self::canvas_view(state, locale, self.dark, cx));
+                    let canvas =
+                        cx.new(|cx| Self::canvas_view(state, locale, self.skin.clone(), cx));
                     window.focus(&canvas.read(cx).canvas_focus());
                     self.canvas_events = cx.subscribe_in(&canvas, window, Self::canvas_event);
                     self.canvas = canvas;
@@ -349,12 +408,12 @@ impl DagWindow {
 
     fn render_refresh(&self, cx: &mut Context<Self>) -> Option<Div> {
         let label = self.refresh_label()?;
-        let dark = self.dark;
+        let dark = self.skin.topbar_is_dark();
         let failure = matches!(
             self.refresh_state,
             GraphRefresh::Failed | GraphRefresh::Retrying
         );
-        let colors = if failure {
+        let legacy = if failure {
             if dark {
                 (0x2b1919, 0x76453f, 0xf2b7b3)
             } else {
@@ -365,14 +424,28 @@ impl DagWindow {
         } else {
             (0xf2f5fa, 0xcbd5e2, 0x323d4e)
         };
+        let colors = if self.skin.is_custom {
+            let popover = self.skin.popover;
+            (
+                rgba(popover.background),
+                rgba(popover.border),
+                rgba(if failure {
+                    popover.danger_text
+                } else {
+                    popover.text
+                }),
+            )
+        } else {
+            (rgb(legacy.0), rgb(legacy.1), rgb(legacy.2))
+        };
         let retrying = self.refresh_state == GraphRefresh::Retrying;
         let actions = failure.then(|| {
             let button = |id, label| {
                 failure_button(id)
                     .relative()
                     .children(super::workspace_wiring::wiring_probe_bounds(id.to_owned()))
-                    .border_color(rgb(colors.2))
-                    .text_color(rgb(colors.2))
+                    .border_color(colors.2)
+                    .text_color(colors.2)
                     .child(ui_text(label))
             };
             let retry = button("dag-refresh-retry", self.locale.text("重试", "Retry"));
@@ -420,9 +493,9 @@ impl DagWindow {
                 .py(px(6.))
                 .border_1()
                 .rounded(px(6.))
-                .bg(rgb(colors.0))
-                .border_color(rgb(colors.1))
-                .text_color(rgb(colors.2))
+                .bg(colors.0)
+                .border_color(colors.1)
+                .text_color(colors.2)
                 .text_size(px(11.))
                 .children(super::workspace_wiring::wiring_probe_bounds(
                     "dag-refresh-banner".into(),
@@ -640,7 +713,7 @@ impl Render for DagWindow {
                     .occlude(),
             )
             .child(
-                windows_titlebar::windows_caption_controls(40., self.dark, window.is_maximized())
+                windows_titlebar::windows_caption_controls(40., &self.skin, window.is_maximized())
                     .absolute()
                     .top_0()
                     .right_0(),
@@ -920,10 +993,16 @@ impl DagTooltip {
 
 impl Render for DagTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = window
-            .root::<DagWindow>()
-            .flatten()
-            .map_or_else(|| workspace_theme_dark(cx), |dag| dag.read(cx).dark);
+        let dark = window.root::<DagWindow>().flatten().map_or_else(
+            || workspace_theme_dark(cx),
+            |dag| dag.read(cx).skin.popover_is_dark(),
+        );
+        if let Some(dag) = window.root::<DagWindow>().flatten()
+            && dag.read(cx).skin.is_custom
+        {
+            return super::tooltip_box(super::skin_popover_colors(&dag.read(cx).skin))
+                .child(ui_text(self.0.clone()));
+        }
         self.element(dark)
     }
 }

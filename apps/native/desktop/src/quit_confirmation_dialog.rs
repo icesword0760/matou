@@ -21,29 +21,29 @@ pub(super) fn backdrop() -> Stateful<Div> {
 /// The centered 420px confirmation panel with the caller's copy and actions.
 pub(super) fn panel(
     viewport_width: f32,
-    dark: bool,
+    skin: &crate::skin_engine::ResolvedSkin,
     title: &'static str,
     body: &'static str,
     cancel: Stateful<Div>,
     quit: Stateful<Div>,
 ) -> Stateful<Div> {
-    tabs_ui::dialog_panel(viewport_width, dark)
+    tabs_ui::dialog_panel(viewport_width, skin)
         .id("quit-confirmation-panel")
         // The recovery page's modal confirmation already defines the elevated
         // dialog shadow. Reuse it so this prompt stays legible above both the
         // normal workspace and the recovery page.
         .shadow(vec![BoxShadow {
-            color: {
-                let mut color: Hsla = rgb(0x000000).into();
-                color.a = 0.24;
-                color
+            color: if skin.is_custom {
+                rgba(skin.popover.shadow).into()
+            } else {
+                rgba(0x0000003d).into()
             },
             offset: point(px(0.), px(20.)),
             blur_radius: px(80.),
             spread_radius: px(0.),
         }])
-        .child(tabs_ui::dialog_header().child(tabs_ui::dialog_title(title, dark)))
-        .child(tabs_ui::dialog_body(dark).child(ui_text(body)))
+        .child(tabs_ui::dialog_header().child(tabs_ui::dialog_title(title, skin)))
+        .child(tabs_ui::dialog_body(skin).child(ui_text(body)))
         .child(tabs_ui::dialog_footer().child(cancel).child(quit))
 }
 
@@ -56,10 +56,10 @@ pub(super) fn button(
     id: &'static str,
     label: &'static str,
     danger: bool,
-    dark: bool,
+    skin: &crate::skin_engine::ResolvedSkin,
 ) -> Stateful<Div> {
     if !danger {
-        return tabs_ui::dialog_button(id, label, false, false, dark);
+        return tabs_ui::dialog_button(id, label, false, false, skin);
     }
 
     // `dialog_button` hard-codes the blue primary hover and GPUI only allows a
@@ -73,11 +73,26 @@ pub(super) fn button(
         .h(px(32.))
         .px(px(16.))
         .rounded(px(8.))
-        .text_color(rgb(0xffffff))
-        .bg(rgb(DANGER_BACKGROUND))
+        .text_color(if skin.is_custom {
+            rgba(skin.popover.danger_text)
+        } else {
+            rgb(0xffffff)
+        })
+        .bg(if skin.is_custom {
+            rgba(skin.popover.danger_hover_bg)
+        } else {
+            rgb(DANGER_BACKGROUND)
+        })
         .text_size(px(14.))
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(DANGER_HOVER)))
+        .hover({
+            let hover = if skin.is_custom {
+                rgba(skin.popover.hover_bg)
+            } else {
+                rgb(DANGER_HOVER)
+            };
+            move |style| style.bg(hover)
+        })
         .child(ui_text(label).normal_line_height())
 }

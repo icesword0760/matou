@@ -203,8 +203,11 @@ pub fn scrollbar(
     scroll: ScrollHandle,
     state: SidebarScrollbarState,
     interactive: bool,
+    skin: &matou_native_desktop::skin_engine::ResolvedSkin,
     view: WeakEntity<Workspace>,
 ) -> Stateful<Div> {
+    let custom = skin.is_custom;
+    let scrollbar = skin.sidebar_ext;
     let hover_view = view.clone();
     let up_out_view = view.clone();
     div()
@@ -249,12 +252,20 @@ pub fn scrollbar(
                     }
 
                     if let Some(metrics) = ThumbMetrics::compute(bounds, &scroll, scale_factor) {
-                        let color = if state.is_dragging() || state.thumb_hovered {
-                            rgb(0x8b949e)
+                        let active = state.is_dragging() || state.thumb_hovered;
+                        let color = if custom {
+                            let color = rgba(scrollbar.scrollbar_thumb);
+                            Rgba {
+                                a: color.a * if active { 1. } else { 0.8 },
+                                ..color
+                            }
                         } else {
-                            rgb(0xd0d7de)
+                            rgb(if active { 0x8b949e } else { 0xd0d7de })
                         };
                         let radius = px(10.0_f32.min(f32::from(bounds.size.width) / 2.0));
+                        window.paint_quad(
+                            fill(bounds, rgba(scrollbar.scrollbar_track)).corner_radii(radius),
+                        );
                         window.paint_quad(fill(metrics.thumb_bounds, color).corner_radii(radius));
                     }
 

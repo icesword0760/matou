@@ -27,16 +27,24 @@ use matou_native_core::pty::LaunchProfile;
 use matou_native_core::sessions::{
     InterfaceLocale, LocalePreference, current_interface_locale, read_locale_preference,
 };
+use matou_native_core::skin_pack::{
+    ThemeConfig, read_theme_config, sync_skin_spec_doc, write_theme_config,
+};
 use matou_native_core::workspace_paths::WorkspacePathState;
 use matou_native_desktop::notification_sound::{ImportSoundError, NotificationSoundLibrary};
 use matou_native_desktop::provider_brand::ProviderBrand;
+use matou_native_desktop::skin_decorations::{
+    paint_skin_fill, render_decoration_layers, render_notification_drawer_frame,
+    render_topbar_trailing_decal,
+};
+use matou_native_desktop::skin_engine::{ResolvedSkin, SkinLoadOutcome, SkinManager, SkinWatcher};
 use matou_native_desktop::split_tree::{SplitDirection, SplitRect};
 use matou_native_desktop::startup_logo_loader::StartupLogoLoader;
 use matou_native_desktop::system_notifications::{self, Authorization, SystemRequest};
-use matou_native_desktop::theme_tokens::{
-    AppTheme, ThemePalette, ThemePreference, ThemeState, read_theme_preference,
-    write_theme_preference,
-};
+use matou_native_desktop::theme_tokens::{AppTheme, ThemePalette, ThemePreference, ThemeState};
+// The source-including desktop examples use these official-theme fixture helpers.
+#[allow(unused_imports)]
+use matou_native_desktop::theme_tokens::{read_theme_preference, write_theme_preference};
 use matou_native_runtime::history::{
     HistoryCursor, HistoryGapCode, HistoryLine, HistoryPage as OfflineHistoryPage,
     HistorySearchOptions,
@@ -356,13 +364,14 @@ impl Render for TaskDrag {
 struct WorkspaceDrag {
     workspace_id: String,
     snapshot: WorkspaceDragSnapshot,
+    skin: Arc<ResolvedSkin>,
     width: Pixels,
     offset: Point<Pixels>,
 }
 impl Render for WorkspaceDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().relative().w(self.width).child(
-            workspace_drag::group(&self.snapshot, self.width, 1.)
+            workspace_drag::group(&self.snapshot, self.width, 1., &self.skin)
                 .relative()
                 .left(self.offset.x)
                 .top(self.offset.y),
@@ -873,8 +882,12 @@ impl BranchDialog {
         let description = match (locale, peer) {
             (InterfaceLocale::Chinese, true) => format!("复制“{source}”的当前对话并加入当前列表"),
             (InterfaceLocale::Chinese, false) => format!("从“{source}”继续一条独立工作路径"),
-            (InterfaceLocale::English, true) => format!("Copy the conversation from \"{source}\" into this list"),
-            (InterfaceLocale::English, false) => format!("Start a separate branch from \"{source}\""),
+            (InterfaceLocale::English, true) => {
+                format!("Copy the conversation from \"{source}\" into this list")
+            }
+            (InterfaceLocale::English, false) => {
+                format!("Start a separate branch from \"{source}\"")
+            }
         };
         let hint = if peer {
             locale.text(
@@ -1834,7 +1847,14 @@ mod recovery_loading_tests {
                 .skip(1)
                 .map(|dir| dir.join(runtime_name))
                 .find(|candidate| candidate.is_file())
-                .unwrap_or_else(|| current.parent().unwrap().parent().unwrap().join(runtime_name));
+                .unwrap_or_else(|| {
+                    current
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join(runtime_name)
+                });
             let mut bridge = RuntimeBridge::start_with_binary(
                 LaunchOptions {
                     data_root: root.join("data"),
@@ -2041,11 +2061,16 @@ pub(crate) struct PopoverColors {
     card_menu_shadow_alpha: f32,
     card_menu_shadow_y: f32,
     card_menu_shadow_blur: f32,
-    notification: NotificationUiPalette,
     tooltip_shadow_color: u32,
     tooltip_shadow_alpha: f32,
     tooltip_shadow_y: f32,
     tooltip_shadow_blur: f32,
+    #[cfg(debug_assertions)]
+    #[allow(
+        dead_code,
+        reason = "used by the source-including notification center probe"
+    )]
+    notification: NotificationUiPalette,
 }
 
 impl PopoverColors {
@@ -2082,9 +2107,43 @@ impl PopoverColors {
 
 /// Dark/light values copied from the frozen Electron `hierarchy.css` menu
 /// and tooltip rules.
+pub(crate) fn skin_popover_colors(skin: &ResolvedSkin) -> PopoverColors {
+    let mut colors = popover_colors(skin.popover_is_dark());
+    if skin.is_custom {
+        let popover = skin.popover;
+        colors.panel = rgba(popover.background);
+        colors.border = rgba(popover.border);
+        colors.text = rgba(popover.text);
+        colors.muted = rgba(popover.muted);
+        colors.hover = rgba(popover.hover_bg);
+        colors.hover_wash = rgba(popover.hover_bg);
+        colors.active_bg = rgba(popover.selected_bg);
+        colors.active_text = rgba(popover.selected_text);
+        colors.card_menu_panel = colors.panel;
+        colors.card_menu_border = colors.border;
+        colors.card_menu_text = colors.text;
+        colors.card_menu_hover = colors.hover;
+        colors.card_menu_danger_text = rgba(popover.danger_text);
+        colors.card_menu_danger_border = rgba(popover.danger_hover_bg);
+        colors.card_menu_shadow_color = popover.shadow >> 8;
+        colors.card_menu_shadow_alpha = f32::from(popover.shadow as u8) / 255.;
+        colors.menu_shadow_color = colors.card_menu_shadow_color;
+        colors.menu_shadow_alpha = colors.card_menu_shadow_alpha;
+        colors.tooltip_panel = colors.panel;
+        colors.tooltip_border = colors.border;
+        colors.tooltip_text = colors.muted;
+        colors.tooltip_strong = colors.text;
+        colors.tooltip_shadow_color = colors.card_menu_shadow_color;
+        colors.tooltip_shadow_alpha = colors.card_menu_shadow_alpha;
+    }
+    colors
+}
+
 pub(crate) fn popover_colors(dark: bool) -> PopoverColors {
     if dark {
         PopoverColors {
+            #[cfg(debug_assertions)]
+            notification: NotificationUiPalette::for_dark(true),
             panel: rgb(0x1c2128),
             border: rgb(0x30363d),
             text: rgb(0xc9d1d9),
@@ -2111,7 +2170,6 @@ pub(crate) fn popover_colors(dark: bool) -> PopoverColors {
             card_menu_shadow_alpha: 0.38,
             card_menu_shadow_y: 12.,
             card_menu_shadow_blur: 34.,
-            notification: NotificationUiPalette::for_dark(true),
             tooltip_shadow_color: 0x000000,
             tooltip_shadow_alpha: 0.45,
             tooltip_shadow_y: 8.,
@@ -2119,6 +2177,8 @@ pub(crate) fn popover_colors(dark: bool) -> PopoverColors {
         }
     } else {
         PopoverColors {
+            #[cfg(debug_assertions)]
+            notification: NotificationUiPalette::for_dark(false),
             panel: rgb(0xffffff),
             // `.light-theme .perm-menu` drops the border.
             border: rgba(0x00000000),
@@ -2146,7 +2206,6 @@ pub(crate) fn popover_colors(dark: bool) -> PopoverColors {
             card_menu_shadow_alpha: 0.16,
             card_menu_shadow_y: 10.,
             card_menu_shadow_blur: 30.,
-            notification: NotificationUiPalette::for_dark(false),
             tooltip_shadow_color: 0x1f2328,
             tooltip_shadow_alpha: 0.18,
             tooltip_shadow_y: 8.,
@@ -2155,19 +2214,21 @@ pub(crate) fn popover_colors(dark: bool) -> PopoverColors {
     }
 }
 
-/// Effective application theme shared with leaf tooltip views. `Workspace`
-/// refreshes it from `AppTheme` on construction and whenever the preference
-/// changes; it is never derived from the window appearance.
-#[derive(Clone, Copy)]
-struct WorkspaceThemeGlobal {
-    dark: bool,
-}
+/// Leaf tooltips share the same immutable snapshot as the workspace.
+struct WorkspaceThemeGlobal(Arc<ResolvedSkin>);
 
 impl Global for WorkspaceThemeGlobal {}
 
 pub(crate) fn workspace_theme_dark(cx: &App) -> bool {
     cx.try_global::<WorkspaceThemeGlobal>()
-        .is_some_and(|theme| theme.dark)
+        .is_some_and(|skin| skin.0.popover_is_dark())
+}
+
+pub(crate) fn workspace_popover_colors(cx: &App, default_dark: bool) -> PopoverColors {
+    cx.try_global::<WorkspaceThemeGlobal>().map_or_else(
+        || popover_colors(default_dark),
+        |skin| skin_popover_colors(&skin.0),
+    )
 }
 
 pub(crate) struct CardTooltip(pub(crate) SharedString);
@@ -2185,7 +2246,10 @@ impl RemoveNodeTooltip {
 }
 
 pub(crate) fn card_tooltip_box(dark: bool) -> Div {
-    let colors = popover_colors(dark);
+    tooltip_box(popover_colors(dark))
+}
+
+pub(crate) fn tooltip_box(colors: PopoverColors) -> Div {
     div()
         .px(px(9.))
         .py(px(7.))
@@ -2201,13 +2265,13 @@ pub(crate) fn card_tooltip_box(dark: bool) -> Div {
 
 impl Render for RemoveNodeTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        card_tooltip_box(workspace_theme_dark(cx)).child(self.text())
+        tooltip_box(workspace_popover_colors(cx, false)).child(self.text())
     }
 }
 
 impl Render for CardTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        card_tooltip_box(workspace_theme_dark(cx))
+        tooltip_box(workspace_popover_colors(cx, false))
             .max_w(px(460.))
             .whitespace_normal()
             .child(ui_text(self.0.clone()).pre_line())
@@ -2332,6 +2396,7 @@ const CONTROLS: &[&str] = &[
     "dag-open-retry",
     "dag-open-dismiss",
     "split",
+    "quick-skin",
     "shortcuts",
     "project-instructions",
     "project-instructions-close",
@@ -2395,6 +2460,27 @@ struct SearchBarColors {
 }
 
 impl SearchBarColors {
+    fn for_skin(skin: &ResolvedSkin) -> Self {
+        if skin.is_custom {
+            let colors = skin.popover;
+            return Self {
+                background: colors.background,
+                border: colors.border,
+                text: colors.text,
+                placeholder: colors.muted,
+                muted: colors.muted,
+                hover_background: colors.hover_bg,
+                selected: colors.selected_text,
+                error: colors.danger_text,
+            };
+        }
+        Self::for_theme(if skin.topbar_is_dark() {
+            AppTheme::Dark
+        } else {
+            AppTheme::Light
+        })
+    }
+
     fn for_theme(theme: AppTheme) -> Self {
         let chrome = theme.palette().chrome;
         let (background, placeholder, hover_background, error) = match theme {
@@ -2444,7 +2530,10 @@ struct NotificationEntry {
     cooldown_key: Option<String>,
 }
 
-fn notification_entry_for_identifier(entries: &[NotificationEntry], identifier: &str) -> Option<u64> {
+fn notification_entry_for_identifier(
+    entries: &[NotificationEntry],
+    identifier: &str,
+) -> Option<u64> {
     entries
         .iter()
         .find(|entry| entry.session_id.as_deref() == Some(identifier))
@@ -2604,7 +2693,10 @@ impl Notifications {
         self
     }
 
-    #[allow(dead_code, reason = "the notification center probe checks the existing sound contract")]
+    #[allow(
+        dead_code,
+        reason = "the notification center probe checks the existing sound contract"
+    )]
     fn push(&mut self, value: &Value, focused: Option<&str>, now: u64) -> bool {
         self.push_with_receipt(value, focused, now)
             .is_some_and(|receipt| receipt.plays_sound(value, self.sound_enabled))
@@ -2925,7 +3017,11 @@ mod system_notification_tests {
 
         reopened.set_system(true);
         assert_eq!(std::fs::read(&path).unwrap(), b"1");
-        assert!(Notifications::new(None).with_system_path(Some(path.clone())).system_enabled);
+        assert!(
+            Notifications::new(None)
+                .with_system_path(Some(path.clone()))
+                .system_enabled
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3234,7 +3330,6 @@ mod system_notification_tests {
         assert!(notifications.push_with_receipt(&event, None, 14).is_none());
         assert!(notifications.entries.is_empty());
     }
-
 }
 
 struct DatabaseRecoveryPageState {
@@ -3564,7 +3659,6 @@ fn read_only_navigation(active: ReadOnlyNavigation) -> Event {
 pub struct Workspace {
     #[cfg(target_os = "windows")]
     quit_confirmation: QuitConfirmation<QuitConfirmationFocus>,
-    #[cfg(target_os = "windows")]
     main_theme_window: AnyWindowHandle,
     locale: InterfaceLocale,
     locale_preference: LocalePreference,
@@ -3575,6 +3669,9 @@ pub struct Workspace {
     last_shortcut_alt: Option<Instant>,
     locale_save_pending: bool,
     theme: ThemeState,
+    theme_config: ThemeConfig,
+    skins: SkinManager,
+    _skin_watcher: Option<SkinWatcher>,
     history_view: Option<Entity<HistoryView>>,
     history_request: Option<HistoryContextRequest>,
     search: Option<TerminalSearchState>,
@@ -3910,10 +4007,9 @@ impl Workspace {
 
     fn ensure_history_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.history_view.is_none() {
-            let dark = self.theme.effective() == AppTheme::Dark;
             let view = cx.new(|cx| {
                 let mut view = HistoryView::new(cx);
-                view.set_dark(dark, cx);
+                view.set_skin(self.skin(), cx);
                 view
             });
             let generation = self.runtime_generation;
@@ -4219,7 +4315,7 @@ impl Workspace {
             return;
         }
         if self.search.is_none() {
-            let colors = SearchBarColors::for_theme(self.theme.effective());
+            let colors = SearchBarColors::for_skin(self.skin());
             let input = cx.new(move |cx| {
                 let mut input = RenameInput::new(String::new(), cx);
                 input.placeholder = "搜索".into();
@@ -4505,7 +4601,7 @@ impl Workspace {
 
     fn search_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let search = self.search.as_ref().filter(|search| search.open)?;
-        let colors = SearchBarColors::for_theme(self.theme.effective());
+        let colors = SearchBarColors::for_skin(self.skin());
         let count = if let Some(error) = &search.error {
             error.clone()
         } else if search.input.read(cx).text.is_empty() {
@@ -4514,7 +4610,11 @@ impl Workspace {
             self.locale.text("搜索中…", "Searching…").into()
         } else if let Some((index, count)) = search.archive_count {
             if count == 0 {
-                match search.archive.as_ref().map_or(0, |archive| archive.gap_count) {
+                match search
+                    .archive
+                    .as_ref()
+                    .map_or(0, |archive| archive.gap_count)
+                {
                     0 => "0/0".into(),
                     gaps => match self.locale {
                         InterfaceLocale::Chinese => format!("0/0 · {gaps} 处历史缺口"),
@@ -4583,11 +4683,7 @@ impl Workspace {
             (4, "↓", false),
             (5, "×", false),
         ] {
-            let hover_text = if active {
-                colors.selected
-            } else {
-                colors.text
-            };
+            let hover_text = if active { colors.selected } else { colors.text };
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("terminal-search-{index}")))
@@ -4698,7 +4794,9 @@ impl Workspace {
             let mut last_alert_style = system_notifications::alert_style();
             cx.spawn_in(window, async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
                     if this.upgrade().is_none() {
                         break;
                     }
@@ -4751,18 +4849,55 @@ impl Workspace {
             .as_deref()
             .map(read_locale_preference)
             .unwrap_or_default();
-        let theme = data_root.as_deref().map_or(ThemePreference::Light, |root| {
-            read_theme_preference(root).unwrap_or_else(|error| {
-                eprintln!("Read theme preference: {error}");
-                ThemePreference::System
-            })
-        });
-        cx.set_global(WorkspaceThemeGlobal {
-            dark: ThemeState::new(theme, window.appearance()).effective() == AppTheme::Dark,
-        });
+        let system = window.appearance();
+        let theme_config = data_root.as_deref().map_or_else(
+            || ThemeConfig {
+                preference: ThemePreference::Light.into(),
+                active_skin: None,
+            },
+            |root| {
+                if let Err(error) = sync_skin_spec_doc(root) {
+                    eprintln!("Write skin specification: {error}");
+                }
+                read_theme_config(root).unwrap_or_else(|error| {
+                    eprintln!("Read theme configuration: {error}");
+                    ThemeConfig::default()
+                })
+            },
+        );
+        let theme = ThemeState::from_config(&theme_config, system);
+        let skins = SkinManager::new(theme.effective());
+        cx.set_global(WorkspaceThemeGlobal(skins.active().clone()));
+        let skin_watcher = data_root
+            .as_deref()
+            .and_then(|root| match SkinWatcher::new(root) {
+                Ok(watcher) => Some(watcher),
+                Err(error) => {
+                    eprintln!("Watch installed skins: {error}");
+                    None
+                }
+            });
+        let skin_events = skin_watcher.as_ref().map(SkinWatcher::events);
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                if let Some(events) = &skin_events
+                    && events.recv().await.is_err()
+                {
+                    break;
+                }
+                let applied = cx
+                    .update(|window, cx| this.update(cx, |this, cx| this.reload_skin(window, cx)));
+                if skin_events.is_none() || !matches!(applied, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        })
+        .detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme.set_system_appearance(window.appearance()) {
-                this.apply_theme_palette(cx);
+                if this.theme_config.active_skin.is_none() {
+                    this.reload_skin(window, cx);
+                }
                 if let Some((settings, _)) = &this.settings {
                     settings.update(cx, |settings, cx| {
                         settings.configure_theme(this.theme, cx);
@@ -4782,9 +4917,11 @@ impl Workspace {
             shortcut_alt_down: false,
             last_shortcut_alt: None,
             locale_save_pending: false,
-            #[cfg(target_os = "windows")]
             main_theme_window: workspace_window,
-            theme: ThemeState::new(theme, window.appearance()),
+            theme,
+            theme_config,
+            skins,
+            _skin_watcher: skin_watcher,
             history_view: None,
             history_request: None,
             search: None,
@@ -5007,6 +5144,13 @@ impl Workspace {
         }
     }
 
+    // Task 6 can route this entry to SettingsPage::Appearance.
+    fn open_appearance_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            self.toggle_settings(window, cx);
+        }
+    }
+
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((settings, _)) = &self.settings {
             if settings.read(cx).can_close() {
@@ -5161,88 +5305,220 @@ impl Workspace {
         cx.notify();
     }
 
-    fn theme_palette(&self) -> &'static ThemePalette {
-        self.theme.effective().palette()
+    fn skin(&self) -> &Arc<ResolvedSkin> {
+        self.skins.active()
+    }
+
+    fn theme_palette(&self) -> &ThemePalette {
+        &self.skin().palette
+    }
+
+    fn popover_workspace_palette(&self) -> matou_native_desktop::theme_tokens::WorkspacePalette {
+        let skin = self.skin();
+        let mut palette = skin.palette.workspace;
+        if skin.is_custom {
+            let colors = skin.popover;
+            palette.panel = colors.background;
+            palette.panel_muted = colors.hover_bg;
+            palette.line = colors.border;
+            palette.line_strong = colors.border;
+            palette.text = colors.text;
+            palette.muted = colors.muted;
+            palette.faint = colors.muted;
+            palette.accent = colors.selected_text;
+            palette.accent_soft = colors.selected_bg;
+            palette.accent_line = colors.border;
+        }
+        palette
     }
 
     fn save_theme(&mut self, preference: ThemePreference, cx: &mut Context<Self>) {
-        if self.theme.preference() == preference {
+        self.select_skin(
+            ThemeConfig {
+                preference: preference.into(),
+                active_skin: None,
+            },
+            cx,
+        );
+    }
+
+    fn select_skin(&mut self, config: ThemeConfig, cx: &mut Context<Self>) {
+        if self.theme_config == config {
             return;
         }
-        let result = if self.is_read_only() {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Workspace is read-only",
-            ))
-        } else {
-            self.data_root
-                .as_deref()
-                .ok_or_else(|| std::io::Error::other("Theme data root is unavailable"))
-                .and_then(|root| write_theme_preference(root, preference))
-        };
-        if let Err(error) = result {
-            eprintln!("Save theme preference: {error}");
+        if let Err(error) = self.persist_skin_config(&config) {
+            eprintln!("Save theme configuration: {error}");
             if let Some((settings, _)) = &self.settings {
                 settings.update(cx, |settings, cx| settings.theme_save_failed(cx));
             }
+            self.show_error_toast(
+                self.locale
+                    .text("无法保存外观选择", "Could not save appearance"),
+                cx,
+            );
             return;
         }
-        if self.theme.set_preference(preference) {
-            self.apply_theme_palette(cx);
-        }
+        self.theme.set_preference(config.preference.into());
+        self.theme_config = config;
         if let Some((settings, _)) = &self.settings {
             settings.update(cx, |settings, cx| settings.theme_saved(self.theme, cx));
         }
+        let handle = self.main_theme_window;
+        let owner = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = owner.update(cx, |this, cx| this.reload_skin(window, cx));
+            });
+        });
+        cx.notify();
     }
 
-    #[cfg(target_os = "windows")]
-    pub fn uses_dark_theme(&self) -> bool {
-        self.theme.effective() == AppTheme::Dark
+    fn persist_skin_config(&self, config: &ThemeConfig) -> std::io::Result<()> {
+        if self.is_read_only() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Workspace is read-only",
+            ));
+        }
+        self.data_root
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("Theme data root is unavailable"))
+            .and_then(|root| write_theme_config(root, config))
+    }
+
+    fn reload_skin(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(root) = self.data_root.clone() else {
+            return;
+        };
+        let config = self.theme_config.clone();
+        let request = self.skins.request(&config, window.appearance());
+        let scale = window.scale_factor();
+        let load = cx
+            .background_executor()
+            .spawn(async move { request.scan(&root, scale) });
+        cx.spawn(async move |this, cx| {
+            let result = load.await;
+            let _ = this.update(cx, |this, cx| {
+                if config != this.theme_config {
+                    return;
+                }
+                match this.skins.apply(result) {
+                    SkinLoadOutcome::Stale => return,
+                    SkinLoadOutcome::Ready {
+                        changed,
+                        removed_skin,
+                    } => {
+                        if removed_skin.is_some() && removed_skin == this.theme_config.active_skin {
+                            this.clear_missing_skin_selection();
+                        }
+                        if changed {
+                            this.apply_theme_palette(cx);
+                        }
+                    }
+                    SkinLoadOutcome::Failed => {
+                        if let Some(error) = this.skins.last_reload_error() {
+                            eprintln!("Reload skin: {error}");
+                        }
+                        // A broken replacement can recover in place as long as
+                        // this ID has a previously validated snapshot.
+                        if this.skin().id != this.theme_config.active_skin {
+                            this.clear_missing_skin_selection();
+                            let window = this.main_theme_window;
+                            let owner = cx.weak_entity();
+                            cx.defer(move |cx| {
+                                let _ = window.update(cx, |_, window, cx| {
+                                    let _ =
+                                        owner.update(cx, |this, cx| this.reload_skin(window, cx));
+                                });
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_missing_skin_selection(&mut self) {
+        self.theme_config.active_skin = None;
+        if let Err(error) = self.persist_skin_config(&self.theme_config) {
+            eprintln!("Clear unavailable skin selection: {error}");
+        }
+    }
+
+    fn apply_secondary_window_skin(skin: &ResolvedSkin, window: &Window) {
+        #[cfg(target_os = "windows")]
+        matou_native_desktop::windows_theme::apply_window_skin_chrome(
+            window,
+            skin.topbar_is_dark(),
+        );
+        #[cfg(target_os = "macos")]
+        if let Err(error) = crate::macos::apply_window_skin_backdrop(
+            window,
+            matou_native_desktop::skin_engine::SidebarBackdrop::Solid,
+            skin.is_custom.then(|| skin.topbar_is_dark()),
+        ) {
+            eprintln!("Apply native child window chrome: {error:#}");
+        }
+    }
+
+    pub fn apply_window_skin(&self, window: &Window) {
+        #[cfg(target_os = "windows")]
+        matou_native_desktop::windows_theme::apply_window_skin_chrome(
+            window,
+            self.skin().topbar_is_dark(),
+        );
+        #[cfg(target_os = "macos")]
+        if let Err(error) = crate::macos::apply_window_skin_backdrop(
+            window,
+            self.skin().sidebar_backdrop,
+            self.skin().is_custom.then(|| self.skin().sidebar_is_dark()),
+        ) {
+            eprintln!("Apply native sidebar backdrop: {error:#}");
+        }
     }
 
     fn apply_theme_palette(&self, cx: &mut Context<Self>) {
-        let app_theme = self.theme.effective();
-        let dark = app_theme == AppTheme::Dark;
-        cx.set_global(WorkspaceThemeGlobal { dark });
+        let dark = self.skin().popover_is_dark();
+        cx.set_global(WorkspaceThemeGlobal(self.skin().clone()));
         if let Some(logo) = &self.startup_logo {
-            logo.update(cx, |logo, cx| logo.set_theme(app_theme, cx));
+            logo.update(cx, |logo, cx| logo.set_skin(self.skin(), cx));
         }
         if let Some(history) = &self.history_view {
-            history.update(cx, |history, cx| history.set_dark(dark, cx));
+            history.update(cx, |history, cx| history.set_skin(self.skin(), cx));
         }
         if let Some(search) = &self.search {
-            let colors = SearchBarColors::for_theme(app_theme);
+            let colors = SearchBarColors::for_skin(self.skin());
             search.input.update(cx, |input, cx| {
                 input.text_color = Some(rgba(colors.text));
                 input.placeholder_color = Some(rgba(colors.placeholder));
                 cx.notify();
             });
         }
-        #[cfg(target_os = "windows")]
-        {
-            let handle = self.main_theme_window;
-            // The theme shortcut may be handled by any of the three windows.
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |view, window, cx| {
-                    if let Ok(workspace) = view.downcast::<Workspace>() {
-                        matou_native_desktop::windows_theme::set_dark(
-                            window,
-                            workspace.read(cx).uses_dark_theme(),
-                        );
-                    }
-                });
+        let handle = self.main_theme_window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |view, window, cx| {
+                if let Ok(workspace) = view.downcast::<Workspace>() {
+                    workspace.read(cx).apply_window_skin(window);
+                }
             });
-        }
+        });
         let theme = self.theme_palette().terminal;
         for (session_id, terminal) in &self.terminals {
-            terminal.update(cx, |terminal, cx| terminal.set_theme(theme, cx));
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_skin(self.skin().clone(), cx)
+            });
             self.send_terminal_theme(session_id, theme);
         }
+        self.recolor_account_input(cx);
+        self.recolor_footer_inputs(cx);
         match &self.dialog {
             Some(TabDialog::SessionLoader(state)) => {
                 for input in [&state.input, &state.content_input] {
                     input.update(cx, |input, cx| {
                         set_loader_input_colors(input, dark);
+                        input.set_popover_skin(self.skin());
                         cx.notify();
                     });
                 }
@@ -5250,6 +5526,7 @@ impl Workspace {
             Some(TabDialog::Branch(state)) => {
                 state.input.update(cx, |input, cx| {
                     set_branch_input_colors(input, dark);
+                    input.set_popover_skin(self.skin());
                     cx.notify();
                 });
             }
@@ -5259,7 +5536,7 @@ impl Workspace {
                 | TabDialog::RenameSession { input, .. },
             ) => {
                 input.update(cx, |input, cx| {
-                    input.set_dialog_theme(dark);
+                    input.set_dialog_skin(self.skin());
                     cx.notify();
                 });
             }
@@ -5267,10 +5544,14 @@ impl Workspace {
         }
         #[cfg(target_os = "macos")]
         for water in self.recovery_water.values() {
-            water.update(cx, |water, cx| water.set_theme(theme, cx));
+            water.update(cx, |water, cx| {
+                water.set_skin(self.skin(), session_card_radius(self.skin()), cx)
+            });
         }
         if let Some(child) = self.dag_window {
-            let _ = child.update(cx, |view, window, cx| view.set_dark(dark, window, cx));
+            let _ = child.update(cx, |view, window, cx| {
+                view.set_skin(self.skin().clone(), window, cx)
+            });
         }
         cx.notify();
     }
@@ -5683,7 +5964,8 @@ impl Workspace {
             let mut sound = self.notification_batch_sound();
             for event in &events {
                 let Some(receipt) =
-                    self.notifications.push_with_receipt(event, focused.as_deref(), now)
+                    self.notifications
+                        .push_with_receipt(event, focused.as_deref(), now)
                 else {
                     continue;
                 };
@@ -5944,20 +6226,28 @@ impl Workspace {
         if event.starts_with(TEST_NOTIFICATION_PREFIX) {
             return;
         }
-        if let Some((id, scene, session)) = self.notifications.entries.iter()
+        if let Some((id, scene, session)) = self
+            .notifications
+            .entries
+            .iter()
             .chain(self.system_notification_targets.iter().rev())
             .find_map(|entry| {
-                if entry.event_id != event { return None; }
+                if entry.event_id != event {
+                    return None;
+                }
                 let (scene, session) = self.notification_target(entry)?;
                 Some((entry.id, scene.to_owned(), session.to_owned()))
             })
         {
             self.focus_notification(id, scene, session, window, cx);
         } else {
-            self.show_toast(self.locale.text(
-                "通知对应的会话已不可用",
-                "The session for this notification is no longer available",
-            ), cx);
+            self.show_toast(
+                self.locale.text(
+                    "通知对应的会话已不可用",
+                    "The session for this notification is no longer available",
+                ),
+                cx,
+            );
         }
     }
 
@@ -7424,10 +7714,13 @@ impl Workspace {
                     }
                     if matches!(request, Some(LevelFocusRequest::Notification(_))) {
                         #[cfg(windows)]
-                        self.show_toast(self.locale.text(
-                            "通知对应的会话已不可用",
-                            "The session for this notification is no longer available",
-                        ), cx);
+                        self.show_toast(
+                            self.locale.text(
+                                "通知对应的会话已不可用",
+                                "The session for this notification is no longer available",
+                            ),
+                            cx,
+                        );
                         cx.notify();
                         return;
                     }
@@ -7967,7 +8260,7 @@ impl Workspace {
                             this.open_external_link(url, source, window, cx)
                         });
                     });
-                surface.set_theme(theme, cx);
+                surface.set_skin(self.skin().clone(), cx);
                 surface.set_font_size(self.terminal_font_size, cx);
                 surface.begin_transport_generation(self.runtime_generation, cx);
                 surface.set_history_binding(
@@ -8835,8 +9128,10 @@ impl Workspace {
             return Some(
                 overlay.child(
                     pill()
-                        .right((px((viewport - left - current) as f32) - offset + px(8.))
-                            .clamp(px(8.), (px(viewport as f32) - width - px(8.)).max(px(8.))))
+                        .right(
+                            (px((viewport - left - current) as f32) - offset + px(8.))
+                                .clamp(px(8.), (px(viewport as f32) - width - px(8.)).max(px(8.))),
+                        )
                         .top(px(58.))
                         .child(ui_text(label)),
                 ),
@@ -8885,11 +9180,14 @@ impl Workspace {
                             (pointer.y - bounds.top() + px(18.))
                                 .clamp(px(8.), (bounds.size.height - px(36.)).max(px(8.))),
                         )
-                        .children(Self::session_provider_mark(
+                        .children(Self::session_provider_mark_skinned(
                             session_id,
                             node["currentMode"].as_str(),
                             self.locale,
                             self.wiring_dark(),
+                            self.skin()
+                                .is_custom
+                                .then_some(self.skin().card_states.provider_mark),
                         ))
                         .child(
                             div()
@@ -9434,7 +9732,8 @@ impl Workspace {
             },
         );
         let [details_focus, close_focus] = focus.read(cx).clone();
-        let palette = self.theme_palette();
+        let skin = self.skin().clone();
+        let palette = skin.palette;
         let actions = action_bounds.clone();
         let details = self.button(
             div()
@@ -10152,7 +10451,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = self.theme_palette();
+        let palette = self.skin().palette;
         let sidebar_palette = palette.sidebar;
         let active = self
             .hierarchy
@@ -10288,11 +10587,14 @@ impl Workspace {
                         .items_center()
                         .gap(px(6. * scale))
                         .when(self.notifications.unread_for_workspace(&id) > 0, |status| {
-                            status.child(tabs_ui::tab_status_dot().relative().children(
-                                workspace_wiring::wiring_probe_bounds(format!(
-                                    "unread-workspace-{id}"
-                                )),
-                            ))
+                            status.child(
+                                tabs_ui::tab_status_dot()
+                                    .bg(rgba(self.skin().sidebar_ext.unread_dot))
+                                    .relative()
+                                    .children(workspace_wiring::wiring_probe_bounds(format!(
+                                        "unread-workspace-{id}"
+                                    ))),
+                            )
                         })
                         .when(workspace.is_pinned, |status| {
                             status.child(icon("pin", 13. * scale, rgba(sidebar_palette.icon_muted)))
@@ -10462,7 +10764,7 @@ impl Workspace {
         let content = div()
             .relative()
             .when(active, |content| {
-                content.child(workspace_drag::active_marker(scale))
+                content.child(workspace_drag::active_marker(scale, self.skin()))
             })
             .child(header)
             .child(canvas(|_, _, _| (), move |bounds, _, _, cx| {
@@ -10583,6 +10885,7 @@ impl Workspace {
                     WorkspaceDrag {
                         workspace_id: workspace.id.clone(),
                         snapshot,
+                        skin: self.skin().clone(),
                         offset: Point::default(),
                         width: group_bounds
                             .map(|bounds| bounds.size.width)
@@ -10638,15 +10941,48 @@ impl Workspace {
         }
     }
 
+    fn sidebar_settings_button(&self) -> Stateful<Div> {
+        let pressed = self.settings.is_some();
+        if !self.skin().is_custom {
+            return settings_button(pressed, self.locale);
+        }
+        let footer = self.skin().sidebar_ext;
+        let hover = self.skin().palette.sidebar.control_hover;
+        let color = rgba(if pressed {
+            footer.footer_active_text
+        } else {
+            footer.footer_text
+        });
+        div()
+            .id("settings-shell-toggle")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(7.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(7.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .text_color(color)
+            .when(pressed, |button| button.bg(rgba(footer.footer_active_bg)))
+            .hover(move |button| button.bg(rgba(hover)))
+            .child(icon("settings-2", 16., color))
+            .child(self.locale.text("设置", "Settings"))
+    }
+
     fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let palette = self.theme_palette();
+        let palette = self.skin().palette;
         let sidebar_palette = palette.sidebar;
         let background = rgba(sidebar_palette.background);
         let board_open = self.wiring.board_open;
-        let board_color = rgba(if board_open {
+        let board_color = rgba(if board_open && !self.skin().is_custom {
             sidebar_palette.accent_icon
+        } else if board_open {
+            self.skin().sidebar_ext.footer_active_text
         } else {
-            sidebar_palette.toolbar_text
+            self.skin().sidebar_ext.footer_text
         });
         #[cfg(debug_assertions)]
         crate::settings_shell::probe_workspace_surfaces(|probe| probe.sidebar = Some(background));
@@ -10722,11 +11058,27 @@ impl Workspace {
             .border_r_1()
             .border_color(rgba(sidebar_palette.divider))
             .relative()
-            .bg(background)
-            .child(sidebar_glass_highlight(
-                sidebar_palette.glass_highlight,
-                self.sidebar_glass_pointer.clone(),
+            .when(
+                self.skin().sidebar_backdrop
+                    == matou_native_desktop::skin_engine::SidebarBackdrop::Solid,
+                |sidebar| sidebar.bg(rgba(sidebar_palette.background | 0xff)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(paint_skin_fill(&self.skin().fills.sidebar_bg, 0.)),
+            )
+            .child(render_decoration_layers(
+                &self.skin().decorations.sidebar,
+                true,
             ))
+            .when(!self.skin().is_custom, |sidebar| {
+                sidebar.child(sidebar_glass_highlight(
+                    sidebar_palette.glass_highlight,
+                    self.sidebar_glass_pointer.clone(),
+                ))
+            })
             .child(header.child(self.notification_bell(cx)))
             .child(
                 div()
@@ -10764,6 +11116,7 @@ impl Workspace {
                                 && self.workspace_menu.is_none()
                                 && self.task_menu.is_none()
                                 && self.tab_menu.is_none(),
+                            self.skin(),
                             cx.entity().downgrade(),
                         ))
                     }),
@@ -10778,7 +11131,7 @@ impl Workspace {
                     .justify_between()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(sidebar_palette.toolbar_text))
+                    .text_color(rgba(self.skin().sidebar_ext.footer_text))
                     .child(
                         self.mutation_button(
                             div()
@@ -10795,7 +11148,9 @@ impl Workspace {
                                 .items_center()
                                 .gap(px(7.))
                                 .text_color(board_color)
-                                .when(board_open, |button| button.bg(rgba(sidebar_palette.task_active)))
+                                .when(board_open, |button| {
+                                    button.bg(rgba(self.skin().sidebar_ext.footer_active_bg))
+                                })
                                 .child(icon("columns-3", 16., board_color))
                                 .child(self.locale.text("看板", "Board")),
                             &self.control_focus["sidebar-board"],
@@ -10804,7 +11159,7 @@ impl Workspace {
                         ),
                     )
                     .child(self.button(
-                        settings_button(self.settings.is_some(), self.locale),
+                        self.sidebar_settings_button(),
                         &self.control_focus["settings"],
                         Self::toggle_settings,
                         cx,
@@ -10813,7 +11168,7 @@ impl Workspace {
     }
 
     fn task_row(&self, task: &Task, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
-        let palette = self.theme_palette();
+        let palette = self.skin().palette;
         let sidebar_palette = palette.sidebar;
         let active = self
             .hierarchy
@@ -11074,11 +11429,10 @@ impl Workspace {
         let Some(task) = self.tasks.iter().find(|task| task.id == task_id) else {
             return;
         };
-        let dark = self.wiring_dark();
         let input = cx.new(|cx| {
             let mut input = RenameInput::new(task.title.clone(), cx);
             input.placeholder = "请输入事项名称".into();
-            input.set_dialog_theme(dark);
+            input.set_dialog_skin(self.skin());
             input
         });
         self.dialog_controls = (0..3).map(|_| cx.focus_handle().tab_stop(true)).collect();
@@ -11308,10 +11662,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<RenameInput> {
-        let dark = self.wiring_dark();
         let input = cx.new(|cx| {
             let mut input = RenameInput::new(text, cx);
-            input.set_dialog_theme(dark);
+            input.set_dialog_skin(self.skin());
             input
         });
         self.dialog_controls = (0..3).map(|_| cx.focus_handle().tab_stop(true)).collect();
@@ -11640,8 +11993,7 @@ impl Workspace {
                     window.activate_window();
                 }
                 previous_viewport
-            })
-        {
+            }) {
             if let Some(update) = previous_viewport {
                 self.save_dag_viewport(update);
             }
@@ -11677,14 +12029,14 @@ impl Workspace {
         {
             anyhow::bail!("Injected DAG window creation failure");
         }
-        DagWindow::open(
+        DagWindow::open_skinned(
             &self.graph,
             target,
             self.graph["sceneId"]
                 .as_str()
                 .and_then(|scene_id| self.geometry.get(&dag_window::viewport_owner_key(scene_id))),
             self.locale,
-            self.theme.effective() == AppTheme::Dark,
+            self.skin().clone(),
             visible,
             window,
             cx,
@@ -11962,9 +12314,8 @@ impl Workspace {
             .detached_permission_confirmations
             .get(&window.window_handle())?;
         let (title, body, confirm) = state.copy();
-        let dark = self.wiring_dark();
         let close = self.button(
-            tabs_ui::dialog_close("detached-permission-close", dark),
+            tabs_ui::dialog_close("detached-permission-close", self.skin().as_ref()),
             &self.control_focus["detached-permission-close"],
             Self::close_detached_permission,
             cx,
@@ -11975,14 +12326,20 @@ impl Workspace {
                 self.locale.text("取消", "Cancel"),
                 false,
                 false,
-                dark,
+                self.skin().as_ref(),
             ),
             &self.control_focus["detached-permission-cancel"],
             Self::close_detached_permission,
             cx,
         );
         let send = self.button(
-            tabs_ui::dialog_button("detached-permission-confirm", confirm, true, false, dark),
+            tabs_ui::dialog_button(
+                "detached-permission-confirm",
+                confirm,
+                true,
+                false,
+                self.skin().as_ref(),
+            ),
             &self.control_focus["detached-permission-confirm"],
             |this, window, cx| {
                 if let Some(state) = this
@@ -12011,15 +12368,20 @@ impl Workspace {
                     cx.listener(|this, _, window, cx| this.close_detached_permission(window, cx)),
                 )
                 .child(
-                    tabs_ui::dialog_panel(f32::from(window.viewport_size().width), dark)
-                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            tabs_ui::dialog_header()
-                                .child(tabs_ui::dialog_title(title, dark))
-                                .child(close),
-                        )
-                        .child(tabs_ui::dialog_body(dark).child(ui_text(body).pre_line()))
-                        .child(tabs_ui::dialog_footer().child(cancel).child(send)),
+                    tabs_ui::dialog_panel(
+                        f32::from(window.viewport_size().width),
+                        self.skin().as_ref(),
+                    )
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        tabs_ui::dialog_header()
+                            .child(tabs_ui::dialog_title(title, self.skin().as_ref()))
+                            .child(close),
+                    )
+                    .child(
+                        tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(body).pre_line()),
+                    )
+                    .child(tabs_ui::dialog_footer().child(cancel).child(send)),
                 ),
         )
     }
@@ -12462,7 +12824,9 @@ impl Workspace {
             return;
         };
         let input_dark = self.wiring_dark();
-        let placeholder = self.locale.text("例如：修复登录流程", "For example, fix login");
+        let placeholder = self
+            .locale
+            .text("例如：修复登录流程", "For example, fix login");
         let state = BranchDialog {
             scene_id: scene_id.into(),
             session_id: id.into(),
@@ -12473,6 +12837,7 @@ impl Workspace {
             input: cx.new(|cx| {
                 let mut input = RenameInput::session_loader_search(placeholder, cx);
                 set_branch_input_colors(&mut input, input_dark);
+                input.set_popover_skin(self.skin());
                 input
             }),
             submission_key: fork_submission_key(),
@@ -12865,14 +13230,21 @@ impl Workspace {
             SESSION_LOADER_FILTER_PLACEHOLDER,
             "Filter by title, path, model or session ID",
         );
-        let input = cx.new(|cx| loader_search_input(filter_placeholder, self.wiring_dark(), cx));
+        let input = cx.new(|cx| {
+            let mut input = loader_search_input(filter_placeholder, self.wiring_dark(), cx);
+            input.set_popover_skin(self.skin());
+            input
+        });
         let content_placeholder = if history {
             self.locale.text("输入关键词", "Enter a keyword")
         } else {
             self.locale.text("查找右侧内容", "Search content")
         };
-        let content_input =
-            cx.new(|cx| loader_search_input(content_placeholder, self.wiring_dark(), cx));
+        let content_input = cx.new(|cx| {
+            let mut input = loader_search_input(content_placeholder, self.wiring_dark(), cx);
+            input.set_popover_skin(self.skin());
+            input
+        });
         self.dialog_subscription =
             Some(cx.subscribe_in(&input, window, |this, _, event, _, cx| {
                 if matches!(event, RenameInputEvent::Changed) {
@@ -15499,7 +15871,10 @@ impl Workspace {
     }
 
     fn topbar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let palette = self.theme_palette();
+        let skin = self.skin().clone();
+        let mut palette = skin.palette;
+        let top = skin.topbar_ext;
+        palette.tabs.action_text = top.icon;
         let background = rgba(palette.tabs.bar);
         #[cfg(debug_assertions)]
         crate::settings_shell::probe_workspace_surfaces(|probe| probe.topbar = Some(background));
@@ -15510,6 +15885,7 @@ impl Workspace {
             .map(|s| &s.id);
         let tabs = div()
             .id("scene-tabs")
+            .h_full()
             .flex_1()
             .min_w_0()
             .flex()
@@ -15517,8 +15893,6 @@ impl Workspace {
             .overflow_x_scroll()
             .overflow_y_hidden()
             .track_scroll(&self.tab_scroll);
-        #[cfg(target_os = "windows")]
-        let tabs = tabs.h_full();
         let mut tabs = tabs;
         for scene in &self.scenes {
             let active = active_id == Some(&scene.id);
@@ -15536,6 +15910,13 @@ impl Workspace {
                     active,
                     &palette.tabs,
                 )
+                .when(skin.is_custom && !active, |tab| {
+                    tab.hover(move |style| {
+                        style
+                            .bg(rgba(top.tab_hover_bg))
+                            .text_color(rgba(palette.tabs.hover_text))
+                    })
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
                     this.tab_hover = hover.then(|| hover_id.clone());
@@ -15572,12 +15953,15 @@ impl Workspace {
                             .gap(px(6.))
                             .child(tabs_ui::tab_title(title))
                             .when(self.notifications.unread_for_scene(&scene.id) > 0, |tab| {
-                                tab.child(tabs_ui::tab_status_dot().relative().children(
-                                    workspace_wiring::wiring_probe_bounds(format!(
-                                        "unread-tab-{}",
-                                        scene.id
-                                    )),
-                                ))
+                                tab.child(
+                                    tabs_ui::tab_status_dot()
+                                        .bg(rgba(top.tab_unread_dot))
+                                        .relative()
+                                        .children(workspace_wiring::wiring_probe_bounds(format!(
+                                            "unread-tab-{}",
+                                            scene.id
+                                        ))),
+                                )
                             }),
                         title_focus,
                         move |this, _, cx| {
@@ -15607,7 +15991,10 @@ impl Workspace {
                         active
                             || self.tab_hover.as_ref() == Some(&scene.id)
                             || close_focus.is_focused(window),
-                        &palette.tabs,
+                        &matou_native_desktop::theme_tokens::TabPalette {
+                            action_hover: top.close_hover_bg,
+                            ..palette.tabs
+                        },
                     ),
                     close_focus,
                     move |this, _, cx| {
@@ -15631,7 +16018,10 @@ impl Workspace {
                 "create-canvas"
             },
             path_valid,
-            &palette.tabs,
+            &matou_native_desktop::theme_tokens::TabPalette {
+                action_hover: top.add_hover_bg,
+                ..palette.tabs
+            },
         );
         let add = if path_valid {
             self.mutation_button(
@@ -15665,6 +16055,7 @@ impl Workspace {
                             .when(self.tab_overflow_has_unread, |button| {
                                 button.child(
                                     tabs_ui::tab_status_dot()
+                                        .bg(rgba(top.tab_unread_dot))
                                         .absolute()
                                         .top(px(1.))
                                         .right(px(1.))
@@ -15697,21 +16088,42 @@ impl Workspace {
                 )
                 .child(add);
         }
-        #[cfg(target_os = "windows")]
         if !self.tab_overflow {
-            // A zero-basis trailing child only consumes leftover tab space, so
-            // it never adds scroll extent and cannot flip `tab_overflow` back
-            // and forth. The fixed 24px strip below covers the fully-scrolled
-            // overflow state.
-            tabs = tabs.child(
-                div()
-                    .id("windows-tabs-drag")
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .occlude(),
+            let skin = self.skin().clone();
+            // A zero-basis child measures the actual gap after laying out the
+            // tabs. The art contributes neither intrinsic size nor scroll extent.
+            let trailing = div().relative().flex_1().min_w_0().h_full().child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let decal = render_topbar_trailing_decal(
+                            &skin.decorations.topbar,
+                            bounds.size.width,
+                        )?;
+                        let mut element =
+                            div().size_full().relative().child(decal).into_any_element();
+                        element.prepaint_as_root(
+                            bounds.origin,
+                            bounds.size.map(AvailableSpace::Definite),
+                            window,
+                            cx,
+                        );
+                        Some(element)
+                    },
+                    |_, element, window, cx| {
+                        if let Some(mut element) = element {
+                            element.paint(window, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
             );
+            #[cfg(target_os = "windows")]
+            let trailing = trailing
+                .id("windows-tabs-drag")
+                .window_control_area(WindowControlArea::Drag)
+                .occlude();
+            tabs = tabs.child(trailing);
         }
         let bar = div()
             .h(px(48.))
@@ -15725,7 +16137,26 @@ impl Workspace {
         let bar = bar.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
         #[cfg(target_os = "windows")]
         let bar = bar.pr(px(WINDOWS_CAPTION_CONTROLS_WIDTH + 8.));
+        let path = skin
+            .is_custom
+            .then(|| self.active_level_focus().and_then(|id| self.graph_node(id)))
+            .flatten()
+            .and_then(|node| node["cwd"].as_str())
+            .filter(|path| !path.is_empty() && window.viewport_size().width >= px(970.));
         let bar = bar
+            .children(path.map(|path| {
+                div()
+                    .max_w(px(190.))
+                    .flex_none()
+                    .min_w_0()
+                    .px(px(10.))
+                    .text_size(px(12.))
+                    .text_color(rgba(top.path_text))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(path.to_owned())
+            }))
             .child(tabs)
             .when(self.tab_overflow, |bar| bar.child(overflow_actions));
         #[cfg(target_os = "windows")]
@@ -15799,9 +16230,12 @@ impl Workspace {
                 .into_any_element()
             }
         })
+        .child(self.quick_skin_trigger(cx))
         .child({
             let shortcuts = div()
                 .id("shortcuts")
+                .relative()
+                .children(workspace_wiring::wiring_probe_bounds("shortcuts".into()))
                 .size(px(28.))
                 .flex_none()
                 .flex()
@@ -15954,7 +16388,7 @@ impl Workspace {
     }
 
     fn canvas_empty_message(&self, id: &'static str, label: &'static str) -> Div {
-        let palette = self.theme_palette();
+        let palette = self.skin().palette;
         div()
             .flex_1()
             .min_w_0()
@@ -15966,11 +16400,13 @@ impl Workspace {
             .px(px(12.))
             .text_size(px(12.))
             .text_center()
-            .text_color(if palette.terminal == Theme::LIGHT {
-                rgba(0x8a919bff)
-            } else {
-                rgba(palette.workspace.muted)
-            })
+            .text_color(
+                if !self.skin().is_custom && !self.skin().terminal_is_dark() {
+                    rgba(0x8a919bff)
+                } else {
+                    rgba(palette.workspace.muted)
+                },
+            )
             .children(workspace_wiring::wiring_probe_bounds(id.into()))
             .child(ui_text(label))
     }
@@ -16150,10 +16586,11 @@ impl Workspace {
     /// host render path uses `session_card_header_themed`.
     #[allow(dead_code)]
     fn session_card_header(title: UiText, actions: Div) -> Div {
-        Self::session_card_header_themed(
+        Self::session_card_header_skinned(
             title,
             actions,
-            &matou_native_desktop::theme_tokens::LIGHT,
+            &matou_native_desktop::skin_engine::resolve_builtin_skin(AppTheme::Light, 0),
+            false,
             None,
             None,
             None,
@@ -16161,11 +16598,26 @@ impl Workspace {
         )
     }
 
+    #[cfg(debug_assertions)]
+    #[allow(
+        dead_code,
+        reason = "used by the source-including settings shell probe"
+    )]
     fn session_provider_mark(
         id: &str,
         mode: Option<&str>,
         locale: InterfaceLocale,
         dark: bool,
+    ) -> Option<Stateful<Div>> {
+        Self::session_provider_mark_skinned(id, mode, locale, dark, None)
+    }
+
+    fn session_provider_mark_skinned(
+        id: &str,
+        mode: Option<&str>,
+        locale: InterfaceLocale,
+        dark: bool,
+        custom_color: Option<u32>,
     ) -> Option<Stateful<Div>> {
         let mode = mode?;
         let mark = div()
@@ -16178,7 +16630,9 @@ impl Workspace {
                 mark.child(icon(
                     "provider-claude",
                     16.,
-                    rgb(if dark { 0xe08a6c } else { 0xd97757 }),
+                    custom_color
+                        .map(rgba)
+                        .unwrap_or_else(|| rgb(if dark { 0xe08a6c } else { 0xd97757 })),
                 )),
                 locale.text("Claude Code 会话", "Claude Code session"),
             ),
@@ -16186,7 +16640,9 @@ impl Workspace {
                 mark.child(icon(
                     "provider-codex",
                     16.,
-                    rgb(if dark { 0xededed } else { 0x20242a }),
+                    custom_color
+                        .map(rgba)
+                        .unwrap_or_else(|| rgb(if dark { 0xededed } else { 0x20242a })),
                 )),
                 locale.text("Codex 会话", "Codex session"),
             ),
@@ -16195,14 +16651,19 @@ impl Workspace {
                 locale.text("Antigravity 会话", "Antigravity session"),
             ),
             "dsh" => (
-                mark.child(ProviderBrand::DeepSeek.mark(16., dark)),
+                mark.child(custom_color.map_or_else(
+                    || ProviderBrand::DeepSeek.mark(16., dark).into_any_element(),
+                    |color| icon("provider-deepseek", 16., rgba(color)).into_any_element(),
+                )),
                 locale.text("DSH 会话", "DSH session"),
             ),
             "shell" => (
                 mark.child(icon(
                     "provider-shell",
                     16.,
-                    rgb(if dark { 0x98a1ae } else { 0x8a919b }),
+                    custom_color
+                        .map(rgba)
+                        .unwrap_or_else(|| rgb(if dark { 0x98a1ae } else { 0x8a919b })),
                 )),
                 locale.text("Shell", "Shell"),
             ),
@@ -16251,6 +16712,11 @@ impl Workspace {
             .child(div().whitespace_nowrap().child(ui_text(label)))
     }
 
+    #[cfg(debug_assertions)]
+    #[allow(
+        dead_code,
+        reason = "used by the source-including settings shell probe"
+    )]
     fn session_card_header_themed(
         title: UiText,
         actions: Div,
@@ -16260,7 +16726,35 @@ impl Workspace {
         environment_badges: Option<Div>,
         notification_badge: Option<AnyElement>,
     ) -> Div {
-        let background = rgba(palette.cards.header);
+        let theme = if *palette == matou_native_desktop::theme_tokens::DARK {
+            AppTheme::Dark
+        } else {
+            AppTheme::Light
+        };
+        let skin = matou_native_desktop::skin_engine::resolve_builtin_skin(theme, 0);
+        Self::session_card_header_skinned(
+            title,
+            actions,
+            &skin,
+            false,
+            provider_mark,
+            loading_badge,
+            environment_badges,
+            notification_badge,
+        )
+    }
+
+    fn session_card_header_skinned(
+        title: UiText,
+        actions: Div,
+        skin: &ResolvedSkin,
+        unread: bool,
+        provider_mark: Option<Stateful<Div>>,
+        loading_badge: Option<Div>,
+        environment_badges: Option<Div>,
+        notification_badge: Option<AnyElement>,
+    ) -> Div {
+        let background = rgba(skin.palette.cards.header);
         let has_environment_badges = environment_badges.is_some();
         #[cfg(debug_assertions)]
         crate::settings_shell::probe_workspace_surfaces(|probe| {
@@ -16269,12 +16763,21 @@ impl Workspace {
         div()
             .h(px(42.))
             .flex_none()
-            .rounded_t(px(12.))
+            .rounded_t(session_card_radius(skin))
+            .when(skin.is_custom, |header| {
+                header
+                    .border_b_1()
+                    .border_color(rgba(skin.card_states.header_border_bottom))
+            })
             .px(px(12.))
             .flex()
             .items_center()
             .bg(background)
-            .text_color(rgba(palette.cards.title))
+            .text_color(rgba(if skin.is_custom && unread {
+                skin.card_states.title_unread_text
+            } else {
+                skin.card_states.title_text
+            }))
             .child(
                 // The percentage resolves against the space left after the actions.
                 div()
@@ -16307,7 +16810,7 @@ impl Workspace {
         id: &str,
         node: &Value,
         width: f32,
-        palette: &ThemePalette,
+        skin: &ResolvedSkin,
     ) -> Option<Div> {
         // Match the reference card-width breakpoints before allocating header space.
         let git = (width > 500.)
@@ -16318,7 +16821,7 @@ impl Workspace {
         if git.is_none() && !shared {
             return None;
         }
-        let dark = palette.terminal != Theme::LIGHT;
+        let dark = skin.card_header_is_dark();
         let badge = |kind, label: String, title: String, text, background| {
             let id = format!("card-{kind}-{id}");
             div()
@@ -16355,8 +16858,16 @@ impl Workspace {
                         "git",
                         git.label,
                         git.title,
-                        if dark { 0xd2deefb8 } else { 0x596577ff },
-                        if dark { 0xffffff0e } else { 0xedf0f4ff },
+                        if skin.is_custom {
+                            skin.card_states.env_pill_text
+                        } else {
+                            if dark { 0xd2deefb8 } else { 0x596577ff }
+                        },
+                        if skin.is_custom {
+                            skin.card_states.env_pill_bg
+                        } else {
+                            if dark { 0xffffff0e } else { 0xedf0f4ff }
+                        },
                     )
                 }))
                 .children(shared.then(|| {
@@ -16365,8 +16876,16 @@ impl Workspace {
                         "shared",
                         label.into(),
                         label.into(),
-                        if dark { 0xe0ad55ff } else { 0x936410ff },
-                        if dark { 0xe0ad551c } else { 0xfff4d9ff },
+                        if skin.is_custom {
+                            skin.card_states.env_pill_text
+                        } else {
+                            if dark { 0xe0ad55ff } else { 0x936410ff }
+                        },
+                        if skin.is_custom {
+                            skin.card_states.env_pill_bg
+                        } else {
+                            if dark { 0xe0ad551c } else { 0xfff4d9ff }
+                        },
                     )
                 })),
         )
@@ -16474,14 +16993,17 @@ impl Workspace {
         allow_reorder: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = self.theme_palette();
+        let theme = self.skin().palette;
         let palette = theme.cards;
         let title = node["title"].as_str().unwrap_or("Shell");
-        let provider_mark = Self::session_provider_mark(
+        let provider_mark = Self::session_provider_mark_skinned(
             id,
             node["currentMode"].as_str(),
             self.locale,
-            theme.terminal != Theme::LIGHT,
+            self.skin().card_header_is_dark(),
+            self.skin()
+                .is_custom
+                .then_some(self.skin().card_states.provider_mark),
         );
         let has_provider_mark = provider_mark.is_some();
         let remove = self.stopped_remove_visible(node).then(|| {
@@ -16730,13 +17252,12 @@ impl Workspace {
         &self,
         id: &str,
         banner: ProviderRestoreBanner<'_>,
-        theme: Theme,
         action_bounds: &CardActionBounds,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         // The card keeps its light surface and has no theme picker; follow the
         // terminal theme only where the native recovery water already does.
-        let dark = theme.background != Theme::LIGHT.background;
+        let dark = self.skin().terminal_is_dark();
         let solid = |color| Hsla::from(rgb(color));
         let alpha = |color, value| Hsla::from(rgb(color)).alpha(value);
         let restoring = matches!(banner, ProviderRestoreBanner::Restoring { .. });
@@ -17130,6 +17651,7 @@ impl Workspace {
                     EventHighlight::new(
                         state.search_revision,
                         active,
+                        self.skin(),
                         wash(
                             if active { 0xb57821aa } else { 0xb578215c },
                             if active { 0xffc262db } else { 0xffd888a8 },
@@ -18438,7 +18960,7 @@ impl Workspace {
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(panel)
             .children(state.confirmation.as_ref().map(|confirmation| {
-                self.render_loader_confirmation(confirmation, viewport_width, dark, cx)
+                self.render_loader_confirmation(confirmation, viewport_width, cx)
             }))
             .into_any_element()
     }
@@ -18447,11 +18969,10 @@ impl Workspace {
         &self,
         confirmation: &LoaderConfirmation,
         viewport_width: f32,
-        dark: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let close = self.button(
-            tabs_ui::dialog_close("session-loader-confirm-close", dark),
+            tabs_ui::dialog_close("session-loader-confirm-close", self.skin().as_ref()),
             &self.dialog_controls[13],
             Self::cancel_loader_confirmation,
             cx,
@@ -18462,7 +18983,7 @@ impl Workspace {
                 self.locale.text("取消", "Cancel"),
                 false,
                 false,
-                dark,
+                self.skin().as_ref(),
             )
             .children(workspace_wiring::wiring_probe_bounds(
                 "session-loader-confirm-cancel".into(),
@@ -18477,7 +18998,7 @@ impl Workspace {
                 self.locale.text("继续", "Continue"),
                 true,
                 false,
-                dark,
+                self.skin().as_ref(),
             )
             .children(workspace_wiring::wiring_probe_bounds(
                 "session-loader-confirm-continue".into(),
@@ -18486,7 +19007,7 @@ impl Workspace {
             Self::confirm_loader_load,
             cx,
         );
-        let body = tabs_ui::dialog_body(dark)
+        let body = tabs_ui::dialog_body(self.skin().as_ref())
             .gap(px(8.))
             .children(confirmation.takeover_from.as_ref().map(|_| {
                 ui_text(self.locale.text(
@@ -18512,13 +19033,13 @@ impl Workspace {
             )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
-                tabs_ui::dialog_panel(viewport_width, dark)
+                tabs_ui::dialog_panel(viewport_width, self.skin().as_ref())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         tabs_ui::dialog_header()
                             .child(tabs_ui::dialog_title(
                                 self.locale.text("载入会话", "Load session"),
-                                dark,
+                                self.skin().as_ref(),
                             ))
                             .child(close),
                     )
@@ -18691,7 +19212,11 @@ impl Workspace {
             );
         let close = fork_dialog_close(dark);
         let cancel = fork_dialog_button(
-            "fork-dialog-cancel", self.locale.text("取消", "Cancel"), false, state.submitting, dark,
+            "fork-dialog-cancel",
+            self.locale.text("取消", "Cancel"),
+            false,
+            state.submitting,
+            dark,
         );
         let confirm = fork_dialog_button(
             "fork-dialog-confirm",
@@ -18761,13 +19286,13 @@ impl Workspace {
                     let value = trim_name(&input.read(cx).text);
                     let error = if *empty_submitted && value.is_empty() { Some("工作台名称不能为空".into()) }
                         else { self.task_rename_error(task_id, value).or_else(|| failure.as_ref().filter(|(title, _)| title == value).map(|(_, message)| message.clone())) };
-                    let mut body = tabs_ui::dialog_body(dark).child(input.clone());
-                    if let Some(error) = &error { body = body.child(tabs_ui::dialog_error(error.clone(), dark)); }
+                    let mut body = tabs_ui::dialog_body(self.skin().as_ref()).child(input.clone());
+                    if let Some(error) = &error { body = body.child(tabs_ui::dialog_error(error.clone(), self.skin().as_ref())); }
                     ("重命名".into(), body, "确定".into(), true, error.is_some() && !value.is_empty())
                 }
                 TabDialog::RemoveWorkspace { name, .. } => (
                     "移出工作空间".into(),
-                    tabs_ui::dialog_body(dark).child(ui_text(format!(
+                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(format!(
                         "移出 \"{name}\" 会关闭该空间下的事项和终端会话，本地文件保持原样。 是否继续？"
                     )).pre_line()),
                     "移出".into(),
@@ -18776,7 +19301,7 @@ impl Workspace {
                 ),
                 TabDialog::DeleteTask { title, .. } => (
                     self.locale.text("提示", "Notice").into(),
-                    tabs_ui::dialog_body(dark).child(ui_text(match self.locale {
+                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(match self.locale {
                         InterfaceLocale::Chinese => format!("删除 \"{title}\" 会丢失该事项下所有终端会话，但不会删除本地目录。 是否继续？"),
                         InterfaceLocale::English => format!("Deleting \"{title}\" discards every terminal session in this task, but does not delete the local directory. Continue?"),
                     }).pre_line()),
@@ -18789,7 +19314,7 @@ impl Workspace {
                     let (title, body, confirm) = state.copy();
                     (
                         title.into(),
-                        tabs_ui::dialog_body(dark).child(ui_text(body).pre_line()),
+                        tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(body).pre_line()),
                         confirm.into(),
                         true,
                         false,
@@ -18798,9 +19323,9 @@ impl Workspace {
                 TabDialog::Rename { scene_id, input } => {
                     let value = trim_name(&input.read(cx).text);
                     let error = self.rename_error(scene_id, value);
-                    let mut body = tabs_ui::dialog_body(dark).child(input.clone());
+                    let mut body = tabs_ui::dialog_body(self.skin().as_ref()).child(input.clone());
                     if let Some(error) = &error {
-                        body = body.child(tabs_ui::dialog_error(error.clone(), dark));
+                        body = body.child(tabs_ui::dialog_error(error.clone(), self.skin().as_ref()));
                     }
                     (
                         "重命名标签页".into(),
@@ -18812,11 +19337,11 @@ impl Workspace {
                 }
                 TabDialog::RenameSession { input, failure, .. } => {
                     let value = trim_name(&input.read(cx).text);
-                    let mut body = tabs_ui::dialog_body(dark).child(input.clone());
+                    let mut body = tabs_ui::dialog_body(self.skin().as_ref()).child(input.clone());
                     if failure.as_deref() == Some(value) {
                         body = body.child(tabs_ui::dialog_error(
                             self.locale.text("重命名失败，请稍后重试", "Could not rename the session. Try again."),
-                            dark,
+                            self.skin().as_ref(),
                         ));
                     }
                     (
@@ -18886,7 +19411,7 @@ impl Workspace {
                     };
                     (
                         if *is_last { self.locale.text("提示", "Notice") } else { self.locale.text("关闭画布", "Close canvas") }.into(),
-                        tabs_ui::dialog_body(dark).child(ui_text(text).pre_line()),
+                        tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(text).pre_line()),
                         if *is_last {
                             self.locale.text(LAST_TAB_CONFIRM, "Got it")
                         } else {
@@ -18898,14 +19423,14 @@ impl Workspace {
                 }
                 TabDialog::CloseSession { body, .. } => (
                     STOP_SESSION.into(),
-                    tabs_ui::dialog_body(dark).child(ui_text(body.clone()).pre_line()),
+                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(body.clone()).pre_line()),
                     STOP_SESSION.into(),
                     true,
                     false,
                 ),
                 TabDialog::EndStorageProcess { .. } => (
                     self.locale.text(STOP_SESSION, "Stop session").into(),
-                    tabs_ui::dialog_body(dark).child(ui_text(self.locale.text(
+                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(self.locale.text(
                         "停止后，原卡片和已保存的历史会保留。尚未写入的输出将丢失。",
                         "The card and saved history will be kept. Output that has not been written will be lost.",
                     )).pre_line()),
@@ -18915,7 +19440,7 @@ impl Workspace {
                 ),
                 TabDialog::LastSession { .. } => (
                     self.locale.text("提示", "Notice").into(),
-                    tabs_ui::dialog_body(dark).child(ui_text(last_tab_body(self.locale)).pre_line()),
+                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(last_tab_body(self.locale)).pre_line()),
                     self.locale.text(LAST_TAB_CONFIRM, "Got it").into(),
                     false,
                     false,
@@ -18963,14 +19488,25 @@ impl Workspace {
                     "取消"
                 };
                 footer = footer.child(self.button(
-                    tabs_ui::dialog_button("dialog-cancel", cancel, false, false, dark),
+                    tabs_ui::dialog_button(
+                        "dialog-cancel",
+                        cancel,
+                        false,
+                        false,
+                        self.skin().as_ref(),
+                    ),
                     &self.dialog_controls[n - 2],
                     |this, window, cx| this.close_dialog(window, cx),
                     cx,
                 ));
             }
-            let confirm_button =
-                tabs_ui::dialog_button("dialog-confirm", confirm, true, disabled, dark);
+            let confirm_button = tabs_ui::dialog_button(
+                "dialog-confirm",
+                confirm,
+                true,
+                disabled,
+                self.skin().as_ref(),
+            );
             footer = footer.child(if disabled {
                 confirm_button
             } else {
@@ -18992,28 +19528,48 @@ impl Workspace {
                     )
                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
-                        tabs_ui::dialog_panel(f32::from(window.viewport_size().width), dark)
-                            .id("tab-dialog-panel")
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                tabs_ui::dialog_header()
-                                    .child(tabs_ui::dialog_title(title, dark).when(
-                                        matches!(dialog, TabDialog::RemoveSession { .. }),
-                                        |title| title.min_w_0().whitespace_normal(),
-                                    ))
-                                    .child(self.button(
-                                        tabs_ui::dialog_close("dialog-close", dark),
-                                        &self.dialog_controls[0],
-                                        |this, window, cx| this.close_dialog(window, cx),
-                                        cx,
-                                    )),
-                            )
-                            .child(body)
-                            .child(footer),
+                        tabs_ui::dialog_panel(
+                            f32::from(window.viewport_size().width),
+                            self.skin().as_ref(),
+                        )
+                        .id("tab-dialog-panel")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            tabs_ui::dialog_header()
+                                .child(tabs_ui::dialog_title(title, self.skin().as_ref()).when(
+                                    matches!(dialog, TabDialog::RemoveSession { .. }),
+                                    |title| title.min_w_0().whitespace_normal(),
+                                ))
+                                .child(self.button(
+                                    tabs_ui::dialog_close("dialog-close", self.skin().as_ref()),
+                                    &self.dialog_controls[0],
+                                    |this, window, cx| this.close_dialog(window, cx),
+                                    cx,
+                                )),
+                        )
+                        .child(body)
+                        .child(footer),
                     )
                     .into_any_element(),
             );
         }
+        let custom_menu = self
+            .skin()
+            .is_custom
+            .then(|| skin_popover_colors(self.skin()));
+        let hover = custom_menu.map_or(rgb(0xeceef3), |colors| colors.hover);
+        let glyph = custom_menu.map_or(rgb(0x2f3547), |colors| colors.text);
+        let danger = custom_menu.map_or(rgb(0xc5443e), |colors| colors.card_menu_danger_text);
+        let danger_hover =
+            custom_menu.map_or(rgb(0xfff1f0), |colors| colors.card_menu_danger_border);
+        let skin_menu = |menu: Stateful<Div>| {
+            menu.when_some(custom_menu, |menu, colors| {
+                menu.bg(colors.panel)
+                    .text_color(colors.text)
+                    .border_color(colors.border)
+                    .shadow(vec![colors.menu_shadow()])
+            })
+        };
         if let Some((id, position, controls)) = &self.workspace_menu {
             let workspace = self.workspaces.iter().find(|w| &w.id == id)?;
             let invalid = self.workspace_invalid(id);
@@ -19038,7 +19594,7 @@ impl Workspace {
                     .line_height(px(18.5))
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xeceef3)))
+                    .hover(move |s| s.bg(hover))
                     .child(ui_text(label).normal_line_height())
             };
             let relink_id = id.clone();
@@ -19094,8 +19650,8 @@ impl Workspace {
                             .line_height(px(18.5))
                             .whitespace_nowrap()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0xeceef3)))
-                            .child(icon("pin", 13., rgb(0x2f3547)))
+                            .hover(move |s| s.bg(hover))
+                            .child(icon("pin", 13., glyph))
                             .child(ui_text(self.pin_label(pinned)).normal_line_height()),
                         &controls[next_focus],
                         move |this, _, cx| {
@@ -19153,11 +19709,14 @@ impl Workspace {
                             .rounded_b(px(6.))
                             .text_size(px(13.))
                             .line_height(px(18.5))
-                            .text_color(rgb(0xc5443e))
+                            .text_color(danger)
                             .whitespace_nowrap()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0xfff1f0)).text_color(rgb(0xa8322e)))
-                            .child(icon("trash-2", 14., rgb(0xc5443e)))
+                            .hover(move |s| {
+                                s.bg(danger_hover)
+                                    .text_color(custom_menu.map_or(rgb(0xa8322e), |_| danger))
+                            })
+                            .child(icon("trash-2", 14., danger))
                             .child(
                                 ui_text(self.locale.text("移出码头", "Remove from Matou"))
                                     .normal_line_height(),
@@ -19170,7 +19729,7 @@ impl Workspace {
                     ),
                 );
             }
-            return Some(menu.into_any_element());
+            return Some(skin_menu(menu).into_any_element());
         }
         if let Some((id, position, controls)) = &self.task_menu {
             let task = self.tasks.iter().find(|task| &task.id == id)?;
@@ -19190,83 +19749,79 @@ impl Workspace {
                     .text_size(px(13.))
                     .line_height(px(19.5))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xeceef3)))
+                    .hover(move |s| s.bg(hover))
                     .child(icon(
                         symbol,
                         if symbol == "pin" { 13. } else { 14. },
-                        rgb(if symbol == "trash-2" {
-                            0xc5443e
-                        } else {
-                            0x2f3547
-                        }),
+                        if symbol == "trash-2" { danger } else { glyph },
                     ))
                     .child(ui_text(label))
             };
             return Some(
-                tabs_ui::context_menu("task-context-menu")
-                    .w(px(120.))
-                    .p(px(6.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgba(0x00000000))
-                    .left(position.x)
-                    .top(position.y - px(62.25))
-                    .children(workspace_wiring::wiring_probe_bounds(
-                        "task-context-menu".into(),
-                    ))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                skin_menu(
+                    tabs_ui::context_menu("task-context-menu")
+                        .w(px(120.))
+                        .p(px(6.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgba(0x00000000)),
+                )
+                .left(position.x)
+                .top(position.y - px(62.25))
+                .children(workspace_wiring::wiring_probe_bounds(
+                    "task-context-menu".into(),
+                ))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.task_menu = None;
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.mutation_button(
+                    menu_item("task-pin", self.pin_label(pinned), "pin"),
+                    &controls[0],
+                    move |this, _, cx| {
                         this.task_menu = None;
-                        cx.notify();
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.mutation_button(
-                        menu_item("task-pin", self.pin_label(pinned), "pin"),
-                        &controls[0],
-                        move |this, _, cx| {
-                            this.task_menu = None;
-                            this.send(
-                                Command::SetTaskPinned {
-                                    task_id: pin_id.clone(),
-                                    pinned: !pinned,
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ))
-                    .child(self.mutation_button(
-                        menu_item(
-                            "task-rename",
-                            self.locale.text("重命名", "Rename"),
-                            "pencil",
-                        ),
-                        &controls[1],
-                        move |this, window, cx| {
-                            this.open_task_rename(rename_id.clone(), window, cx)
-                        },
-                        cx,
-                    ))
-                    .child(
-                        self.mutation_button(
-                            menu_item("task-delete", self.locale.text("删除", "Delete"), "trash-2")
-                                .mt(px(4.))
-                                .border_t_1()
-                                .border_color(rgb(0xeceef2))
-                                .text_color(rgb(0xc5443e)),
-                            &controls[2],
-                            move |this, window, cx| {
-                                this.open_task_delete(delete_id.clone(), window, cx)
+                        this.send(
+                            Command::SetTaskPinned {
+                                task_id: pin_id.clone(),
+                                pinned: !pinned,
                             },
                             cx,
-                        ),
-                    )
-                    .into_any_element(),
+                        );
+                    },
+                    cx,
+                ))
+                .child(self.mutation_button(
+                    menu_item(
+                        "task-rename",
+                        self.locale.text("重命名", "Rename"),
+                        "pencil",
+                    ),
+                    &controls[1],
+                    move |this, window, cx| this.open_task_rename(rename_id.clone(), window, cx),
+                    cx,
+                ))
+                .child(
+                    self.mutation_button(
+                        menu_item("task-delete", self.locale.text("删除", "Delete"), "trash-2")
+                            .mt(px(4.))
+                            .border_t_1()
+                            .border_color(rgb(0xeceef2))
+                            .text_color(danger),
+                        &controls[2],
+                        move |this, window, cx| {
+                            this.open_task_delete(delete_id.clone(), window, cx)
+                        },
+                        cx,
+                    ),
+                )
+                .into_any_element(),
             );
         }
         if let Some((id, position, focus)) = &self.tab_menu {
             let id = id.clone();
             return Some(
-                tabs_ui::context_menu("tab-context-menu")
+                skin_menu(tabs_ui::context_menu("tab-context-menu"))
                     .left(position.x)
                     .top(position.y)
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -19323,7 +19878,7 @@ impl Workspace {
                 })
                 .fold(200f32, f32::max)
                 .min(360.);
-            let mut panel = tabs_ui::overflow_panel("hidden-tab-panel")
+            let mut panel = skin_menu(tabs_ui::overflow_panel("hidden-tab-panel"))
                 .w(px(menu_width))
                 .right(size.width - bounds.right())
                 .top(top)
@@ -19341,7 +19896,22 @@ impl Workspace {
                 panel = panel.child(
                     self.button(
                         tabs_ui::overflow_item(SharedString::from(format!("hidden-{id}")), active)
-                            .child(tabs_ui::overflow_title(self.scene_title(scene), active))
+                            .when_some(custom_menu, |item, colors| {
+                                item.bg(if active { colors.active_bg } else { rgba(0) })
+                                    .hover(move |style| style.bg(colors.hover))
+                            })
+                            .child(
+                                tabs_ui::overflow_title(self.scene_title(scene), active).when_some(
+                                    custom_menu,
+                                    |title, colors| {
+                                        title.text_color(if active {
+                                            colors.active_text
+                                        } else {
+                                            colors.text
+                                        })
+                                    },
+                                ),
+                            )
                             .when(self.notifications.unread_for_scene(&id) > 0, |item| {
                                 item.child(tabs_ui::overflow_dot().relative().children(
                                     workspace_wiring::wiring_probe_bounds(format!(
@@ -19516,7 +20086,7 @@ impl Workspace {
         let count_width = footer_text_estimate(&count);
         let fields = session.and_then(|id| self.footer_fields_for(id));
         let locale = self.locale;
-        let dark = self.theme.effective() == AppTheme::Dark;
+        let dark = self.wiring_dark();
         let mut footer_menu = self
             .footer_popovers
             .get(&window.window_handle())
@@ -19593,10 +20163,8 @@ impl Workspace {
         if reserve_status_width {
             // Let the breadcrumb shorten before the session indicators hit the viewport edge.
             let available = (sizing.breadcrumb_width - FOOTER_BREADCRUMB_MIN_WIDTH).max(0.);
-            let required = (sizing.status_estimate + available)
-                .min(FOOTER_STATUS_RESERVE_WIDTH);
-            let reduction = (required - sizing.status_estimate)
-                .max(0.);
+            let required = (sizing.status_estimate + available).min(FOOTER_STATUS_RESERVE_WIDTH);
+            let reduction = (required - sizing.status_estimate).max(0.);
             sizing.breadcrumb_width -= reduction;
             sizing.status_estimate += reduction;
             sizing.status_max = sizing.status_max.max(required);
@@ -19613,7 +20181,12 @@ impl Workspace {
         let status_measure = window.use_keyed_state("footer-status-measure", cx, |_, _| {
             None::<FooterStatusMeasure>
         });
-        let measure_key = (viewport_width, label.clone(), count.clone(), px(breadcrumb_width));
+        let measure_key = (
+            viewport_width,
+            label.clone(),
+            count.clone(),
+            px(breadcrumb_width),
+        );
         let status_content_width = status_measure
             .read(cx)
             .as_ref()
@@ -19672,12 +20245,14 @@ impl Workspace {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(reserve_status_width && label_width > breadcrumb_width, |title| {
-                        let label = label.clone();
-                        title.tooltip(move |_, cx| {
-                            cx.new(|_| CardTooltip(label.clone())).into()
-                        })
-                    })
+                    .when(
+                        reserve_status_width && label_width > breadcrumb_width,
+                        |title| {
+                            let label = label.clone();
+                            title
+                                .tooltip(move |_, cx| cx.new(|_| CardTooltip(label.clone())).into())
+                        },
+                    )
                     .child(footer_text("label", label.clone())),
             )
             .children(show_count.then(|| {
@@ -19754,7 +20329,9 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .when(
-                        fields.as_ref().is_none_or(|fields| !codex_hud::supports_details(fields.mode)),
+                        fields
+                            .as_ref()
+                            .is_none_or(|fields| !codex_hud::supports_details(fields.mode)),
                         |breadcrumb| breadcrumb.px(px(breadcrumb_padding)),
                     )
                     .child(content),
@@ -19807,7 +20384,11 @@ impl Workspace {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(rgb(0xff6b35))
+                    .text_color(if self.skin().is_custom {
+                        rgba(self.skin().footer_ext.branch_text)
+                    } else {
+                        rgb(0xff6b35)
+                    })
                     .when(!git.available, |element| element.opacity(0.7))
                     .child(footer_text("git", git.label.clone()))
                     .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.clone())).into());
@@ -19974,8 +20555,7 @@ impl Workspace {
                     );
                 }
             }
-            if show_model
-                && let Some(name) = fields.name.as_deref().filter(|name| !name.is_empty())
+            if show_model && let Some(name) = fields.name.as_deref().filter(|name| !name.is_empty())
             {
                 let full_label = fields
                     .live_hud
@@ -20012,7 +20592,7 @@ impl Workspace {
                         .as_u64()
                         .zip(live["contextWindowSize"].as_u64());
                     primary =
-                        primary.child(codex_hud::context_ring(percent, tokens, palette, dark));
+                        primary.child(codex_hud::context_ring(percent, tokens, self.skin(), dark));
                 } else if codex_hud::supports_details(fields.mode)
                     && context.is_some_and(|hud| hud.has_context_window())
                 {
@@ -20030,14 +20610,20 @@ impl Workspace {
             if let Some(cache) = cache.filter(|_| cache_visibility > 0) {
                 let label = cache.capsule_label(locale);
                 let mark = cache.tone().mark();
-                let text = if cache_visibility == 1 {
+                let text = if self.skin().is_custom {
+                    if cache_visibility == 1 {
+                        String::new()
+                    } else {
+                        format!("{label}  ▾")
+                    }
+                } else if cache_visibility == 1 {
                     mark.to_owned()
                 } else {
                     format!("{mark} {label}  ▾")
                 };
                 primary = primary.child(
                     self.footer_menu_trigger(
-                        context_rescue_ui::cache_pill(cache, self.theme_palette(), text)
+                        context_rescue_ui::cache_pill(cache, self.skin(), text)
                             .id("footer-cache")
                             .children(footer_bounds_probe("cache"))
                             .tooltip(move |_, cx| {
@@ -20155,8 +20741,7 @@ impl Workspace {
         menu_open: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let dark = self.theme.effective() == AppTheme::Dark;
-        let colors = popover_colors(dark);
+        let colors = skin_popover_colors(self.skin());
         let tooltip: SharedString = chip.title.clone().into();
         let cell = div()
             .id("permission-chip")
@@ -20246,7 +20831,7 @@ impl Workspace {
             )
             .read(cx)
             .clone();
-        let colors = popover_colors(self.theme.effective() == AppTheme::Dark);
+        let colors = skin_popover_colors(self.skin());
         let items = chip.modes.iter().copied().enumerate().map(|(index, mode)| {
             let item = permission_menu_item(mode, chip.mode, colors)
                 .children(footer_bounds_probe(mode.value()))
@@ -20328,11 +20913,17 @@ impl Workspace {
                 root
             };
             // Both recovery views have a fixed light background.
-            let dark = !self.invalid_recovery_marker
-                && self.database_recovery.is_none()
-                && self.uses_dark_theme();
+            let recovery = self.invalid_recovery_marker || self.database_recovery.is_some();
+            let recovery_skin;
+            let skin = if recovery {
+                recovery_skin =
+                    matou_native_desktop::skin_engine::resolve_builtin_skin(AppTheme::Light, 0);
+                &recovery_skin
+            } else {
+                self.skin()
+            };
             root.child(
-                windows_caption_controls(48., dark, _window.is_maximized())
+                windows_caption_controls(48., skin, _window.is_maximized())
                     .absolute()
                     .top_0()
                     .right_0(),
@@ -20354,22 +20945,22 @@ impl Workspace {
             window.focus(&focus.cancel);
         }
         let [title, body, cancel_label, quit_label] = quit_dialog_text(self.locale);
-        let dark = self.uses_dark_theme();
+        let skin = self.skin().as_ref();
         let cancel = self.button(
-            quit_confirmation_dialog::button("quit-cancel", cancel_label, false, dark),
+            quit_confirmation_dialog::button("quit-cancel", cancel_label, false, skin),
             &focus.cancel,
             Self::cancel_quit_confirmation,
             cx,
         );
         let quit = self.button(
-            quit_confirmation_dialog::button("quit-confirm", quit_label, true, dark),
+            quit_confirmation_dialog::button("quit-confirm", quit_label, true, skin),
             &focus.quit,
             Self::confirm_quit,
             cx,
         );
         let panel = quit_confirmation_dialog::panel(
             f32::from(window.viewport_size().width),
-            dark,
+            skin,
             title,
             body,
             cancel,
@@ -20399,7 +20990,8 @@ impl EventEmitter<QuitConfirmed> for Workspace {}
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.theme_palette();
+        let skin = self.skin().clone();
+        let palette = skin.palette;
         if self.invalid_recovery_marker || self.database_recovery.is_some() {
             self.release_startup_logo(window, cx);
         }
@@ -20493,7 +21085,7 @@ impl Render for Workspace {
         let connection_status = if startup_loading {
             let theme = self.theme.effective();
             let logo = self.startup_logo.get_or_insert_with(|| {
-                cx.new(|_| StartupLogoLoader::new(theme, reduced_motion()))
+                cx.new(|_| StartupLogoLoader::new(theme, reduced_motion()).with_skin(&skin))
             });
             let badge = if reconnecting {
                 LoadingBadge::Reconnecting
@@ -20530,7 +21122,16 @@ impl Render for Workspace {
                     .items_center()
                     .justify_center()
                     .p(px(16.))
+                    .relative()
                     .bg(rgba(palette.workspace.canvas))
+                    .when(skin.is_custom, |stage| {
+                        stage.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(paint_skin_fill(&skin.fills.canvas_bg, 0.)),
+                        )
+                    })
                     .child(status),
                 true,
                 window,
@@ -20894,7 +21495,10 @@ impl Render for Workspace {
             .pr(px(10. + resize_trailing_space as f32))
             .overflow_x_scroll()
             .track_scroll(&self.carousel_scroll)
-            .bg(rgba(palette.cards.canvas))
+            .relative()
+            .when(!skin.is_custom, |carousel| {
+                carousel.bg(rgba(palette.cards.canvas))
+            })
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.stop_edge_browse(true);
                 if event.button == MouseButton::Left
@@ -20955,8 +21559,9 @@ impl Render for Workspace {
             let elevation = motion.shadow_target;
             let lift = motion.drawn_lift;
             let unread = self.notifications.session_has_unread(id);
-            let notification_badge =
-                || unread.then(|| notification_card_badge(self.locale, animate_notifications));
+            let notification_badge = || {
+                unread.then(|| notification_card_badge(self.locale, animate_notifications, &skin))
+            };
             let allow_resize = !in_split
                 && self.read_only.is_none()
                 && (!narrow || selected)
@@ -20974,19 +21579,42 @@ impl Render for Workspace {
                     .is_some_and(|drag| &drag.session_id == id);
             let resize_owner = cx.weak_entity();
             let place_card = |card: Stateful<Div>| {
-                let glass = dark && selected;
-                let card = card.children(
-                    (glass || weights[2] > 0.).then(|| card_reflection(dark, glass, weights[2])),
-                );
-                let card = card.children(unread.then(|| {
-                    notification_card_frame(CARD_RADIUS, animate_notifications).children(
-                        workspace_wiring::wiring_probe_bounds(format!("unread-card-{id}")),
-                    )
-                }));
-                let mut shadows = card_shadows(dark, weights);
-                if unread {
-                    shadows.push(notification_card_glow());
-                }
+                let radius = session_card_radius(&skin);
+                let (card, shadows) = if skin.is_custom {
+                    let (border, shadow) = skin_card_edge(&skin, selected, unread);
+                    let card = card.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(radius)
+                            .border(px(skin.card_states.border_width))
+                            .border_color(rgba(border)),
+                    );
+                    let shadow = BoxShadow {
+                        color: rgba(shadow).into(),
+                        offset: point(px(0.), px(4.)),
+                        blur_radius: px(14.),
+                        spread_radius: px(0.),
+                    };
+                    (card, vec![shadow])
+                } else {
+                    let glass = dark && selected;
+                    let card = card
+                        .children(
+                            (glass || weights[2] > 0.)
+                                .then(|| card_reflection(dark, glass, weights[2])),
+                        )
+                        .children(unread.then(|| {
+                            notification_card_frame(radius, animate_notifications).children(
+                                workspace_wiring::wiring_probe_bounds(format!("unread-card-{id}")),
+                            )
+                        }));
+                    let mut shadows = card_shadows(dark, weights);
+                    if unread {
+                        shadows.push(notification_card_glow());
+                    }
+                    (card, shadows)
+                };
                 if in_split {
                     card.shadow(shadows).into_any_element()
                 } else {
@@ -20997,7 +21625,7 @@ impl Render for Workspace {
                         .w(px(width))
                         .h_full()
                         .when(reorder_source, |card| card.opacity(0.55))
-                        .child(carousel_card_shadow(shadows))
+                        .child(carousel_card_shadow(shadows, radius))
                         .child(card)
                         .children(allow_resize.then(|| {
                             let target = id.clone();
@@ -21045,7 +21673,7 @@ impl Render for Workspace {
                 .w_full()
                 .h_full()
                 .flex_none()
-                .rounded(CARD_RADIUS)
+                .rounded(session_card_radius(&skin))
                 .overflow_hidden()
                 .bg(background)
                 .flex()
@@ -21210,7 +21838,7 @@ impl Render for Workspace {
                             reduced_motion(),
                             cx,
                         )
-                        .with_bottom_radius(CARD_RADIUS)
+                        .with_skin(&skin, session_card_radius(&skin))
                     })
                 });
                 Some(RecoveryWater::overlay(entity.clone()))
@@ -21514,20 +22142,21 @@ impl Render for Workspace {
                     );
                 }
                 card.child(
-                    Self::session_card_header_themed(
+                    Self::session_card_header_skinned(
                         ui_text(title.replace(['\r', '\n'], " ")),
                         actions,
-                        &palette,
-                        Self::session_provider_mark(
+                        &skin,
+                        unread,
+                        Self::session_provider_mark_skinned(
                             id,
                             node.and_then(|node| node["currentMode"].as_str()),
                             self.locale,
-                            palette.terminal != Theme::LIGHT,
+                            skin.card_header_is_dark(),
+                            skin.is_custom.then_some(skin.card_states.provider_mark),
                         ),
                         header_loading,
-                        node.filter(|_| !in_split).and_then(|node| {
-                            self.card_environment_badges(id, node, width, &palette)
-                        }),
+                        node.filter(|_| !in_split)
+                            .and_then(|node| self.card_environment_badges(id, node, width, &skin)),
                         notification_badge(),
                     )
                     .id(SharedString::from(format!("session-header-{id}")))
@@ -21565,13 +22194,7 @@ impl Render for Workspace {
                 }))
                 .children(in_split.then(|| self.render_live_teammates(id)).flatten())
                 .children(provider_banner.map(|banner| {
-                    self.render_provider_restore_banner(
-                        id,
-                        banner,
-                        palette.terminal,
-                        &action_bounds,
-                        cx,
-                    )
+                    self.render_provider_restore_banner(id, banner, &action_bounds, cx)
                 }))
                 .children(
                     (terminal.is_some()
@@ -21680,7 +22303,7 @@ impl Render for Workspace {
             };
             #[cfg(target_os = "macos")]
             let card = card.children(water);
-            let card = card.when(!compact, |card| {
+            let card = card.when(!compact && !skin.is_custom, |card| {
                 card.child(Self::session_card_header_shadow(self.wiring_dark()))
             });
             #[cfg(debug_assertions)]
@@ -21869,7 +22492,7 @@ impl Render for Workspace {
                     point(x, bounds.top() + px(18.)),
                     size(px(3.), bounds.size.height - px(36.)),
                 );
-                window.paint_quad(fill(track, rgba(0x6faaf024)).corner_radii(px(2.)));
+                window.paint_quad(fill(track, rgba(palette.cards.edge_intent)).corner_radii(px(2.)));
                 let (opacity, scale) = if cruising {
                     let p = (elapsed % 900.) / 900.;
                     (
@@ -21884,7 +22507,7 @@ impl Render for Workspace {
                     let p = (elapsed / 180.).clamp(0., 1.);
                     (0.2 + 0.62 * p, 0.08 + 0.92 * p)
                 };
-                let mut color: Hsla = rgb(0x6faaf0).into();
+                let mut color: Hsla = rgba(palette.cards.edge_intent_progress).into();
                 color.a = opacity as f32;
                 let height = track.size.height * scale as f32;
                 window.paint_quad(
@@ -21912,6 +22535,16 @@ impl Render for Workspace {
             .min_h_0()
             .relative()
             .flex()
+            .when(skin.is_custom, |stage| {
+                stage
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(paint_skin_fill(&skin.fills.canvas_bg, 0.)),
+                    )
+                    .child(render_decoration_layers(&skin.decorations.canvas, true))
+            })
             .when(!showing_board, |stage| {
                 if let Some(tree) = &split_tree {
                     stage.child(self.render_split_canvas(tree, split_cards, cx))
@@ -21920,7 +22553,7 @@ impl Render for Workspace {
                         .overflow_hidden()
                         .child(carousel)
                         .children(
-                            (!self.order.is_empty())
+                            (!skin.is_custom && !self.order.is_empty())
                                 .then(|| carousel_shadow_fade(rgba(palette.cards.canvas))),
                         )
                         .child(indicator)
@@ -22188,6 +22821,18 @@ const NOTIFICATION_UI_ANIMATION_OFFSET: f32 = 8.;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct NotificationUiPalette {
     panel_bg: u32,
+    outer_radius: f32,
+    item_radius: f32,
+    item_border: u32,
+    item_source: u32,
+    item_title: u32,
+    item_body: u32,
+    item_time: u32,
+    scrollbar_thumb: u32,
+    scrollbar_track: u32,
+    switch_on: u32,
+    switch_off: u32,
+    switch_knob: u32,
     text: u32,
     muted: u32,
     count: u32,
@@ -22211,22 +22856,72 @@ impl NotificationUiPalette {
     /// Electron has no light overrides for the muted/count/action/close/
     /// dismiss/empty-state colors, the scrollbar thumb or the switch track,
     /// so those keep the dark values in both themes.
+    fn for_skin(skin: &ResolvedSkin) -> Self {
+        let mut palette = Self::for_dark(skin.notification_drawer_is_dark());
+        if skin.is_custom {
+            let drawer = &skin.notification_drawer;
+            palette.outer_radius = drawer.outer_radius;
+            palette.text = drawer.title_text;
+            palette.count = drawer.title_text;
+            palette.muted = drawer.footer_text;
+            palette.item_bg = rgba(drawer.card_bg);
+            // The skin supplies a single card surface. Hover remains a subtle
+            // change even when it uses an opaque fill.
+            palette.item_hover_bg = palette.item_bg.blend(Rgba {
+                a: 0.07,
+                ..rgba(drawer.card_title_text)
+            });
+            palette.item_radius = drawer.card_radius;
+            palette.item_border = drawer.card_border;
+            palette.item_source = drawer.card_source_text;
+            palette.item_title = drawer.card_title_text;
+            palette.item_body = drawer.card_body_text;
+            palette.item_time = drawer.card_time_text;
+            palette.action = drawer.icon;
+            palette.action_hover = drawer.icon;
+            palette.action_hover_bg = rgba(drawer.icon_hover_bg);
+            palette.close = drawer.icon;
+            palette.close_hover = drawer.icon;
+            palette.dismiss = drawer.card_source_text;
+            palette.dismiss_hover_bg = rgba(drawer.card_border);
+            palette.empty = drawer.footer_text;
+            palette.scrollbar_thumb = drawer.scrollbar_thumb;
+            palette.scrollbar_track = drawer.scrollbar_track;
+            palette.switch_on = drawer.switch_on_bg;
+            palette.switch_off = drawer.switch_off_bg;
+            palette.switch_knob = drawer.switch_knob;
+        }
+        palette
+    }
+
     fn for_dark(dark: bool) -> Self {
         let dark_palette = Self {
             panel_bg: 0x212121,
-            text: 0xdfdfdf,
-            muted: 0x7b7b7b,
-            count: 0x898989,
+            text: 0xdfdfdfff,
+            outer_radius: NOTIFICATION_UI_PANEL_RADIUS,
+            item_radius: 10.,
+            item_border: 0,
+            item_source: 0x7b7b7bff,
+            item_title: 0xdfdfdfff,
+            item_body: 0xdfdfdfff,
+            item_time: 0x7b7b7bff,
+            scrollbar_thumb: 0x30363dff,
+            scrollbar_track: 0,
+            switch_on: 0xff684eff,
+            switch_off: 0x30363dff,
+            switch_knob: 0xffffffff,
+            muted: 0x7b7b7bff,
+            count: 0x898989ff,
             item_bg: rgba(0xffffff0a),
             item_hover_bg: rgba(0xffffff0f),
-            action: 0x797979,
-            action_hover: 0xffffff,
+            action: 0x797979ff,
+            action_hover: 0xffffffff,
             action_hover_bg: rgba(0xffffff0f),
-            close: 0xdfdfdf,
-            close_hover: 0xffffff,
-            dismiss: 0xffffff,
+            close: 0xdfdfdfff,
+            close_hover: 0xffffffff,
+            dismiss: 0xffffffff,
             dismiss_hover_bg: rgba(0xffffff1a),
-            empty: 0x8b949e,
+            empty: 0x8b949eff,
             shadow_alpha: 0.38,
             shadow_y: 8.,
             shadow_blur: 24.,
@@ -22236,7 +22931,9 @@ impl NotificationUiPalette {
         } else {
             Self {
                 panel_bg: 0xffffff,
-                text: 0x2f3547,
+                text: 0x2f3547ff,
+                item_title: 0x2f3547ff,
+                item_body: 0x2f3547ff,
                 item_bg: rgba(0xf7f8faff),
                 item_hover_bg: rgba(0xeceef3ff),
                 shadow_alpha: 0.1,
@@ -22258,7 +22955,7 @@ fn notification_ui_icon_with_hover(
     group: SharedString,
     hover: u32,
 ) -> Svg {
-    icon(name, size, rgb(color)).group_hover(group, move |style| style.text_color(rgb(hover)))
+    icon(name, size, rgba(color)).group_hover(group, move |style| style.text_color(rgba(hover)))
 }
 
 /// One axis of a cubic Bézier with endpoints 0/1.
@@ -22306,7 +23003,7 @@ fn notification_ui_item_dismiss(
         .items_center()
         .justify_center()
         .rounded(px(4.))
-        .text_color(rgb(palette.dismiss))
+        .text_color(rgba(palette.dismiss))
         .opacity(0.)
         .occlude()
         .cursor_pointer()
@@ -22320,7 +23017,7 @@ fn notification_ui_item_dismiss(
             cx.stop_propagation();
             this.dismiss_notification(id, cx);
         }))
-        .child(icon("x", 16., rgb(palette.dismiss)))
+        .child(icon("x", 16., rgba(palette.dismiss)))
 }
 
 fn notification_clear_icon() -> impl IntoElement {
@@ -22358,7 +23055,7 @@ fn notification_item_title(
             "notification-item-title-{}",
             entry.id
         )))
-        .text_color(rgb(palette.text))
+        .text_color(rgba(palette.item_title))
         .text_size(px(14.))
         .line_height(relative(1.4))
         .font_weight(if entry.read {
@@ -22391,11 +23088,19 @@ impl Workspace {
                 .rounded(px(8.))
                 .border(px(1.5))
                 .border_color(rgba(palette.bell_badge_border))
-                .bg(rgb(0xf24d49))
+                .bg(if self.skin().is_custom {
+                    rgba(palette.badge_background)
+                } else {
+                    rgb(0xf24d49)
+                })
                 .text_size(px(10.))
                 .line_height(px(12.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xffffff))
+                .text_color(if self.skin().is_custom {
+                    rgba(palette.badge_text)
+                } else {
+                    rgb(0xffffff)
+                })
                 .child(unread.to_string())
         });
         let bell = div()
@@ -22415,7 +23120,10 @@ impl Workspace {
         self.button(
             bell,
             &self.control_focus["notifications"],
-            |this, _, cx| this.toggle_notifications(cx),
+            |this, window, cx| {
+                this.dismiss_wiring_overlay(window, cx);
+                this.toggle_notifications(cx);
+            },
             cx,
         )
         .tooltip(move |_, cx| {
@@ -22436,8 +23144,9 @@ impl Workspace {
         }
 
         let locale = self.locale;
-        let dark = self.theme.effective() == AppTheme::Dark;
-        let palette = popover_colors(dark).notification;
+        let skin = self.skin();
+        let palette = NotificationUiPalette::for_skin(skin);
+        let drawer = &skin.notification_drawer;
         let viewport = window.viewport_size();
         let viewport_height = f32::from(viewport.height);
         let panel_height =
@@ -22475,12 +23184,12 @@ impl Workspace {
             .gap(px(4.))
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(palette.text))
+            .text_color(rgba(palette.text))
             .child(locale.text("通知", "Notifications"))
             .child(
                 div()
                     .id("notification-panel-count")
-                    .text_color(rgb(palette.count))
+                    .text_color(rgba(palette.count))
                     .child(format!("({})", entries.len())),
             );
 
@@ -22493,12 +23202,12 @@ impl Workspace {
                 .justify_center()
                 .p(px(5.))
                 .rounded(px(6.))
-                .text_color(rgb(palette.action))
+                .text_color(rgba(palette.action))
                 .cursor_pointer()
                 .hover(|style| {
                     style
                         .bg(palette.action_hover_bg)
-                        .text_color(rgb(palette.action_hover))
+                        .text_color(rgba(palette.action_hover))
                 })
                 .child(notification_clear_icon());
             header_actions = header_actions.child(
@@ -22524,12 +23233,12 @@ impl Workspace {
             .justify_center()
             .p(px(4.))
             .rounded(px(6.))
-            .text_color(rgb(palette.close))
+            .text_color(rgba(palette.close))
             .cursor_pointer()
             .hover(|style| {
                 style
                     .bg(palette.action_hover_bg)
-                    .text_color(rgb(palette.close_hover))
+                    .text_color(rgba(palette.close_hover))
             })
             .child(notification_ui_icon_with_hover(
                 "x",
@@ -22547,7 +23256,11 @@ impl Workspace {
             )
             .tooltip(move |_, cx| {
                 cx.new(|_| {
-                    CardTooltip(locale.text("关闭通知中心", "Close notification center").into())
+                    CardTooltip(
+                        locale
+                            .text("关闭通知中心", "Close notification center")
+                            .into(),
+                    )
                 })
                 .into()
             }),
@@ -22578,7 +23291,7 @@ impl Workspace {
                     div()
                         .id("notification-empty-text")
                         .text_size(px(13.))
-                        .text_color(rgb(palette.empty))
+                        .text_color(rgba(palette.empty))
                         .child(locale.text("暂无通知", "No notifications")),
                 )
                 .into_any_element()
@@ -22640,12 +23353,15 @@ impl Workspace {
                         let offset =
                             (height - thumb) * (-scroll.offset().y / overflow).clamp(0., 1.);
                         window.paint_quad(
+                            fill(bounds, rgba(palette.scrollbar_track)).corner_radii(px(2.)),
+                        );
+                        window.paint_quad(
                             fill(
                                 Bounds::new(
                                     bounds.origin + point(px(0.), offset),
                                     size(px(4.), thumb),
                                 ),
-                                rgb(0x30363d),
+                                rgba(palette.scrollbar_thumb),
                             )
                             .corner_radii(px(10.)),
                         );
@@ -22666,11 +23382,11 @@ impl Workspace {
             .w(px(32.))
             .h(px(16.))
             .rounded(px(8.))
-            .bg(if sound_enabled {
-                rgb(0xff684e)
+            .bg(rgba(if sound_enabled {
+                palette.switch_on
             } else {
-                rgb(0x30363d)
-            })
+                palette.switch_off
+            }))
             .child(
                 div()
                     .id("notification-sound-thumb")
@@ -22679,7 +23395,7 @@ impl Workspace {
                     .left(px(if sound_enabled { 18. } else { 2. }))
                     .size(px(12.))
                     .rounded_full()
-                    .bg(rgb(0xffffff)),
+                    .bg(rgba(palette.switch_knob)),
             );
         let sound_toggle = div()
             .id("notification-sound-toggle")
@@ -22692,7 +23408,7 @@ impl Workspace {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(palette.muted))
+                    .text_color(rgba(palette.muted))
                     .child(locale.text("通知声音", "Notification sound")),
             );
         let footer = div()
@@ -22717,15 +23433,19 @@ impl Workspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(NOTIFICATION_UI_PANEL_RADIUS))
-            .bg(rgb(palette.panel_bg))
-            .text_color(rgb(palette.text))
-            .shadow(vec![shadow(
-                0x000000,
-                palette.shadow_alpha,
-                palette.shadow_y,
-                palette.shadow_blur,
-            )])
+            .rounded(px(palette.outer_radius))
+            .when(!skin.is_custom, |panel| panel.bg(rgb(palette.panel_bg)))
+            .text_color(rgba(palette.text))
+            .shadow(vec![BoxShadow {
+                color: if skin.is_custom {
+                    rgba(drawer.shadow).into()
+                } else {
+                    Hsla::from(rgb(0)).alpha(palette.shadow_alpha)
+                },
+                offset: point(px(0.), px(palette.shadow_y)),
+                blur_radius: px(palette.shadow_blur),
+                spread_radius: px(0.),
+            }])
             .occlude()
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 let bell = Bounds::new(
@@ -22736,6 +23456,18 @@ impl Workspace {
                     this.close_notifications(cx);
                 }
             }))
+            .when(skin.is_custom, |panel| {
+                panel
+                    .child(div().absolute().inset_0().child(paint_skin_fill(
+                        &skin.fills.notification_drawer_bg,
+                        palette.outer_radius,
+                    )))
+                    .child(render_notification_drawer_frame(&drawer.frame))
+                    .child(render_decoration_layers(
+                        &skin.decorations.notification_drawer,
+                        true,
+                    ))
+            })
             .child(header)
             .child(list)
             .child(footer);
@@ -22778,7 +23510,11 @@ impl Workspace {
                     .find(|workspace| workspace.id.as_str() == id)
             })
             .map_or_else(
-                || self.locale.text("未知工作区", "Unknown workspace").to_owned(),
+                || {
+                    self.locale
+                        .text("未知工作区", "Unknown workspace")
+                        .to_owned()
+                },
                 |workspace| workspace.name.clone(),
             );
         let task_name = entry
@@ -22809,7 +23545,7 @@ impl Workspace {
             .items_center()
             .gap(px(4.))
             .text_size(px(12.))
-            .text_color(rgb(palette.muted))
+            .text_color(rgba(palette.item_source))
             .child(breadcrumb_part(workspace_name))
             .child(div().flex_none().opacity(0.5).child("/"))
             .child(breadcrumb_part(task_name));
@@ -22841,7 +23577,7 @@ impl Workspace {
                             "notification-item-subtitle-{id}"
                         )))
                         .mb(px(6.))
-                        .text_color(rgb(palette.muted))
+                        .text_color(rgba(palette.item_source))
                         .text_size(px(12.))
                         .line_height(relative(1.4))
                         .child(entry.subtitle.clone()),
@@ -22855,7 +23591,7 @@ impl Workspace {
                             "notification-item-content-{id}"
                         )))
                         .mb(px(4.))
-                        .text_color(rgb(palette.text))
+                        .text_color(rgba(palette.item_body))
                         .text_size(px(12.))
                         .line_height(relative(1.6))
                         .line_clamp(4)
@@ -22868,7 +23604,7 @@ impl Workspace {
                 div()
                     .id(SharedString::from(format!("notification-item-time-{id}")))
                     .mt(px(8.))
-                    .text_color(rgb(palette.muted))
+                    .text_color(rgba(palette.item_time))
                     .text_size(px(12.))
                     .child(notification_time(entry.occurred_at)),
             );
@@ -22880,7 +23616,10 @@ impl Workspace {
             .relative()
             .px(px(12.))
             .py(px(8.))
-            .rounded(px(10.))
+            .rounded(px(palette.item_radius))
+            .when(palette.item_border & 0xff != 0, |card| {
+                card.border_1().border_color(rgba(palette.item_border))
+            })
             .bg(palette.item_bg)
             .hover(|style| style.bg(palette.item_hover_bg))
             .cursor_pointer()
@@ -23400,6 +24139,56 @@ mod hud_theme_and_footer_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn quick_skin_notification_drawer_uses_independent_styles_from_generic_popover() {
+        let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+            "notification_drawer": {
+                "background": "#6d201a", "card_bg": "#fff3e4", "card_source_text": "#49321d",
+                "card_title_text": "#21160e", "card_body_text": "#30251a", "card_time_text": "#705444",
+                "switch_on_bg": "#f34b28"
+            },
+            "popover": {"background": "#f1e4d6", "text": "#342015"}
+        }));
+        let drawer = NotificationUiPalette::for_skin(&skin);
+        let popover = skin_popover_colors(&skin);
+        assert!(skin.notification_drawer_is_dark());
+        assert!(!skin.popover_is_dark());
+        assert_eq!(drawer.item_bg, rgba(0xfff3e4ff));
+        assert_eq!(drawer.item_source, 0x49321dff);
+        assert_eq!(drawer.item_title, 0x21160eff);
+        assert_eq!(drawer.item_body, 0x30251aff);
+        assert_eq!(drawer.item_time, 0x705444ff);
+        assert_eq!(drawer.switch_on, 0xf34b28ff);
+        assert_eq!(popover.panel, rgba(0xf1e4d6ff));
+        assert_eq!(popover.card_menu_panel, popover.panel);
+    }
+
+    #[::core::prelude::v1::test]
+    fn quick_skin_card_border_priority_resolves_unread_focused_over_unread_focused_normal() {
+        let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+            "card": {
+                "radius": 15, "border_normal": "#554a49", "border_focused": "#ab835b",
+                "border_unread": "#e63f21", "border_unread_focused": "#ff6a23",
+                "shadow_normal": "#100c0833", "shadow_unread": "#e63f2155",
+                "title_text": "#fff3e4", "title_unread_text": "#ffc84d",
+                "env_pill_bg": "#aa6523", "env_pill_text": "#fff3e4",
+                "unread_pill_bg": "#ffc84d", "unread_pill_text": "#2b1108"
+            }
+        }));
+        assert_eq!(
+            skin_card_edge(&skin, false, false),
+            (0x554a49ff, 0x100c0833)
+        );
+        assert_eq!(skin_card_edge(&skin, true, false), (0xab835bff, 0x100c0833));
+        assert_eq!(skin_card_edge(&skin, false, true), (0xe63f21ff, 0xe63f2155));
+        assert_eq!(skin_card_edge(&skin, true, true), (0xff6a23ff, 0xe63f2155));
+        assert_eq!(session_card_radius(&skin), px(15.));
+        let card = skin.card_states;
+        assert_ne!(card.title_text, card.title_unread_text);
+        assert_ne!(card.env_pill_bg, card.unread_pill_bg);
+        assert_ne!(card.env_pill_text, card.unread_pill_text);
+    }
+
+    #[::core::prelude::v1::test]
     fn popovers_use_the_electron_light_and_dark_palettes() {
         let light = popover_colors(false);
         assert_eq!(light.panel, rgb(0xffffff));
@@ -23421,9 +24210,12 @@ mod hud_theme_and_footer_tests {
         assert_eq!(dark.card_menu_panel, rgb(0x25282d));
         assert_eq!(light.active_text, dark.active_text);
         assert_eq!(light.active_bg, dark.active_bg);
-        assert_eq!(light.notification.panel_bg, 0xffffff);
-        assert_eq!(light.notification.item_hover_bg, rgb(0xeceef3));
-        assert_eq!(dark.notification.panel_bg, 0x212121);
+        assert_eq!(NotificationUiPalette::for_dark(false).panel_bg, 0xffffff);
+        assert_eq!(
+            NotificationUiPalette::for_dark(false).item_hover_bg,
+            rgb(0xeceef3)
+        );
+        assert_eq!(NotificationUiPalette::for_dark(true).panel_bg, 0x212121);
     }
 
     #[::core::prelude::v1::test]
@@ -23988,7 +24780,12 @@ mod carousel_tests {
 
     #[test]
     fn clicking_without_a_pointer_in_the_carousel_never_requires_confirmation() {
-        assert!(!click_requires_confirm(Some("focused"), false, None, "other"));
+        assert!(!click_requires_confirm(
+            Some("focused"),
+            false,
+            None,
+            "other"
+        ));
     }
 
     #[test]
@@ -24302,7 +25099,33 @@ fn sidebar_glass_highlight(highlight: u32, pointer: Rc<Cell<Option<Point<Pixels>
         )
 }
 
-fn carousel_card_shadow(shadows: Vec<BoxShadow>) -> Canvas<()> {
+fn session_card_radius(skin: &ResolvedSkin) -> Pixels {
+    if skin.is_custom {
+        px(skin.card_states.radius)
+    } else {
+        CARD_RADIUS
+    }
+}
+
+fn skin_card_edge(skin: &ResolvedSkin, focused: bool, unread: bool) -> (u32, u32) {
+    let card = skin.card_states;
+    let border = match (unread, focused) {
+        (true, true) => card.border_unread_focused,
+        (true, false) => card.border_unread,
+        (false, true) => card.border_focused,
+        (false, false) => card.border_normal,
+    };
+    (
+        border,
+        if unread {
+            card.shadow_unread
+        } else {
+            card.shadow_normal
+        },
+    )
+}
+
+fn carousel_card_shadow(shadows: Vec<BoxShadow>, card_radius: Pixels) -> Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -24312,7 +25135,7 @@ fn carousel_card_shadow(shadows: Vec<BoxShadow>) -> Canvas<()> {
                 let extent = shadow.spread_radius + shadow.blur_radius * 3.;
                 layer.union(&(bounds + shadow.offset).dilate(extent))
             });
-            let radius = CARD_RADIUS
+            let radius = card_radius
                 .min(bounds.size.width / 2.)
                 .min(bounds.size.height / 2.);
             window.paint_layer(layer, |window| {
@@ -24546,7 +25369,11 @@ fn notification_card_frame(radius: Pixels, animate: bool) -> Div {
         .child(inner)
 }
 
-fn notification_card_badge(locale: InterfaceLocale, animate: bool) -> AnyElement {
+fn notification_card_badge(
+    locale: InterfaceLocale,
+    animate: bool,
+    skin: &ResolvedSkin,
+) -> AnyElement {
     let badge = div()
         .flex_none()
         .ml(px(8.))
@@ -24555,8 +25382,16 @@ fn notification_card_badge(locale: InterfaceLocale, animate: bool) -> AnyElement
         .flex()
         .items_center()
         .rounded_full()
-        .bg(rgb(0x1677e8))
-        .text_color(rgb(0xffffff))
+        .bg(if skin.is_custom {
+            rgba(skin.card_states.unread_pill_bg)
+        } else {
+            rgb(0x1677e8)
+        })
+        .text_color(if skin.is_custom {
+            rgba(skin.card_states.unread_pill_text)
+        } else {
+            rgb(0xffffff)
+        })
         .font_weight(FontWeight::BOLD)
         .text_size(px(8.))
         .line_height(px(11.))
@@ -24798,7 +25633,12 @@ fn fork_worktree_card(
                 .flex_col()
                 .min_w_0()
                 .gap(px(4.))
-                .child(div().text_size(px(13.)).child(title).when(disabled, |title| title.opacity(0.55)))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .child(title)
+                        .when(disabled, |title| title.opacity(0.55)),
+                )
                 .child(
                     div()
                         .text_color(if dark { rgb(0x8f96a1) } else { rgb(0x737b89) })
@@ -24908,7 +25748,10 @@ fn fork_dialog_panel(
             new_worktree,
             !new_worktree,
             locale.text(FORK_USE_NEW_WORKTREE, "Create from a new worktree"),
-            locale.text(FORK_NEW_WORKTREE_HINT, "Create an isolated Git worktree for parallel work"),
+            locale.text(
+                FORK_NEW_WORKTREE_HINT,
+                "Create an isolated Git worktree for parallel work",
+            ),
             (!new_worktree).then_some(new_worktree_disabled),
             dark,
         ));

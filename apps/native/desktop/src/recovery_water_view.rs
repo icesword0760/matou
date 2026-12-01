@@ -2,6 +2,8 @@
 #[cfg(target_os = "macos")]
 use crate::{recovery_water::Fluid, recovery_water_macos as cg};
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
+use matou_native_desktop::{skin_engine::ResolvedSkin, theme_tokens::RecoveryWaterPalette};
 use matou_native_terminal::Theme;
 #[cfg(target_os = "macos")]
 use std::{sync::Arc, time::Instant};
@@ -100,6 +102,8 @@ struct Output {
 pub struct RecoveryWater {
     generation: u64,
     theme: Theme,
+    #[cfg(target_os = "macos")]
+    skin_colors: Option<RecoveryWaterPalette>,
     reduced_motion: bool,
     requested_visible: bool,
     #[cfg(target_os = "macos")]
@@ -181,6 +185,8 @@ impl RecoveryWater {
         Self {
             generation,
             theme,
+            #[cfg(target_os = "macos")]
+            skin_colors: None,
             reduced_motion,
             requested_visible: true,
             #[cfg(target_os = "macos")]
@@ -189,6 +195,26 @@ impl RecoveryWater {
             state: MacState::new(cx.entity_id().as_u64()),
         }
     }
+    #[cfg(target_os = "macos")]
+    pub fn with_skin(mut self, skin: &ResolvedSkin, radius: Pixels) -> Self {
+        self.skin_colors = skin.is_custom.then_some(skin.palette.recovery_water);
+        self.bottom_radius = radius;
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_skin(&mut self, skin: &ResolvedSkin, radius: Pixels, cx: &mut Context<Self>) {
+        let theme = skin.palette.terminal;
+        let styles = skin.is_custom.then_some(skin.palette.recovery_water);
+        if (self.theme, self.skin_colors, self.bottom_radius) != (theme, styles, radius) {
+            self.theme = theme;
+            self.skin_colors = styles;
+            self.bottom_radius = radius;
+            self.invalidate(true, cx);
+            cx.notify();
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub fn with_bottom_radius(mut self, radius: Pixels) -> Self {
         self.bottom_radius = radius;
@@ -327,7 +353,10 @@ impl RecoveryWater {
     }
     #[cfg(target_os = "macos")]
     fn background_color(&self) -> u32 {
-        cg::water_base_color(self.theme)
+        self.skin_colors.map_or_else(
+            || cg::water_base_color(self.theme),
+            |colors| colors.native_base >> 8,
+        )
     }
     #[cfg(target_os = "macos")]
     fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -363,6 +392,7 @@ impl RecoveryWater {
         let reset_previous = std::mem::take(&mut s.reset_previous);
         let statics = s.images_spec != Some(spec);
         let (theme, reduced) = (self.theme, self.reduced_motion);
+        let skin_colors = self.skin_colors;
         trace!(
             id,
             "request",
@@ -374,14 +404,21 @@ impl RecoveryWater {
             if let Some(previous_ms) = reset_previous { fluid.reset_previous_frame(previous_ms); }
             let frame = fluid.sample(sampled_ms,spec.width,spec.height,spec.dpr,reduced);
             let math_ms = start.elapsed().as_secs_f64()*1000.;
-            let dynamic = cg::draw_fluid(&frame).map(|bitmap| bitmap.render_image());
+            let dynamic = cg::draw_fluid_with_tint(&frame, skin_colors.map(|colors| colors.tint_rgb)).map(|bitmap| bitmap.render_image());
             let draw_ms = start.elapsed().as_secs_f64()*1000. - math_ms;
             let static_start = Instant::now();
             let mut images = Images::default();
             if let Ok(dynamic) = dynamic.as_ref() { images.dynamic = Some(dynamic.clone()); }
             if dynamic.is_ok() && statics {
-                images.background = Some(cg::draw_background(spec.width,spec.height,spec.dpr,theme).render_image());
-                images.edges = Some(cg::draw_edges(spec.width,spec.height,spec.dpr).render_image());
+                let (background, edges) = if let Some(colors) = skin_colors {
+                    (cg::draw_skinned_background(spec.width, spec.height, spec.dpr, colors),
+                     cg::draw_skinned_edges(spec.width, spec.height, spec.dpr, colors))
+                } else {
+                    (cg::draw_background(spec.width, spec.height, spec.dpr, theme),
+                     cg::draw_edges(spec.width, spec.height, spec.dpr))
+                };
+                images.background = Some(background.render_image());
+                images.edges = Some(edges.render_image());
             }
             for image in [&images.background,&images.dynamic,&images.edges].into_iter().flatten() {
                 trace!(id,"image_create",serde_json::json!({"sequence":sequence,"image":format!("{:?}",image.id)}));

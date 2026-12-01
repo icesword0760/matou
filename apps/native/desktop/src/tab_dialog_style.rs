@@ -166,6 +166,30 @@ pub fn tab_add(id: impl Into<ElementId>, enabled: bool, palette: &TabPalette) ->
         )
 }
 
+#[derive(Clone, Copy)]
+pub struct DialogColors {
+    dark: bool,
+    popover: Option<crate::skin_engine::PopoverSurfaceStyles>,
+}
+
+impl From<bool> for DialogColors {
+    fn from(dark: bool) -> Self {
+        Self {
+            dark,
+            popover: None,
+        }
+    }
+}
+
+impl From<&crate::skin_engine::ResolvedSkin> for DialogColors {
+    fn from(skin: &crate::skin_engine::ResolvedSkin) -> Self {
+        Self {
+            dark: skin.popover_is_dark(),
+            popover: skin.is_custom.then_some(skin.popover),
+        }
+    }
+}
+
 /// `.dialog-overlay` (`inset: 0`, flex center, `rgba(0, 0, 0, .58)`).
 pub fn dialog_overlay(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
@@ -180,7 +204,8 @@ pub fn dialog_overlay(id: impl Into<ElementId>) -> Stateful<Div> {
 }
 
 /// `.rename-dialog, [role="alertdialog"]` and its `.light-theme` override.
-pub fn dialog_panel(viewport_width: f32, dark: bool) -> Div {
+pub fn dialog_panel(viewport_width: f32, colors: impl Into<DialogColors>) -> Div {
+    let DialogColors { dark, popover } = colors.into();
     let width = 420.0_f32.min((viewport_width - 40.0).max(0.0));
     div()
         .flex()
@@ -190,6 +215,19 @@ pub fn dialog_panel(viewport_width: f32, dark: bool) -> Div {
         .rounded(px(12.))
         .text_color(if dark { rgb(0xf4f4f4) } else { rgb(0x2f3547) })
         .bg(if dark { rgb(0x292929) } else { rgb(0xffffff) })
+        .when_some(popover, |panel, colors| {
+            panel
+                .border_1()
+                .border_color(rgba(colors.border))
+                .bg(rgba(colors.background))
+                .text_color(rgba(colors.text))
+                .shadow(vec![BoxShadow {
+                    color: rgba(colors.shadow).into(),
+                    offset: point(px(0.), px(8.)),
+                    blur_radius: px(24.),
+                    spread_radius: px(0.),
+                }])
+        })
 }
 
 /// `.rename-dialog header, [role="alertdialog"] header`.
@@ -204,13 +242,15 @@ pub fn dialog_header() -> Div {
 }
 
 /// `.rename-dialog h2, [role="alertdialog"] h2` and its light override.
-pub fn dialog_title(text: impl Into<SharedString>, dark: bool) -> Div {
+pub fn dialog_title(text: impl Into<SharedString>, colors: impl Into<DialogColors>) -> Div {
+    let DialogColors { dark, popover } = colors.into();
     div()
         .text_color(if dark {
             rgb(0xf4f4f4)
         } else {
             color_alpha(0x000000, 0.85)
         })
+        .when_some(popover, |text, colors| text.text_color(rgba(colors.text)))
         .text_size(px(16.))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
@@ -220,7 +260,8 @@ pub fn dialog_title(text: impl Into<SharedString>, dark: bool) -> Div {
 /// `.dialog-close`: the frozen CSS keeps a low-opacity white glyph even on the
 /// light panel; the light surface uses the same alpha over black so the close
 /// affordance stays legible.
-pub fn dialog_close(id: impl Into<ElementId>, dark: bool) -> Stateful<Div> {
+pub fn dialog_close(id: impl Into<ElementId>, colors: impl Into<DialogColors>) -> Stateful<Div> {
+    let DialogColors { dark, popover } = colors.into();
     let (foreground, hover_text, hover_background) = if dark {
         (
             color_alpha(0xffffff, 0.34),
@@ -234,6 +275,10 @@ pub fn dialog_close(id: impl Into<ElementId>, dark: bool) -> Stateful<Div> {
             color_alpha(0x000000, 0.06),
         )
     };
+    let (foreground, hover_text, hover_background) = popover
+        .map_or((foreground, hover_text, hover_background), |colors| {
+            (rgba(colors.muted), rgba(colors.text), rgba(colors.hover_bg))
+        });
     div()
         .id(id)
         .flex()
@@ -252,7 +297,8 @@ pub fn dialog_close(id: impl Into<ElementId>, dark: bool) -> Stateful<Div> {
 }
 
 /// `.rename-dialog-body` / `[role="alertdialog"] > p` in both themes.
-pub fn dialog_body(dark: bool) -> Div {
+pub fn dialog_body(colors: impl Into<DialogColors>) -> Div {
+    let DialogColors { dark, popover } = colors.into();
     div()
         .flex()
         .flex_col()
@@ -264,12 +310,14 @@ pub fn dialog_body(dark: bool) -> Div {
         } else {
             color_alpha(0x000000, 0.65)
         })
+        .when_some(popover, |text, colors| text.text_color(rgba(colors.muted)))
         .text_size(px(14.))
         .line_height(relative(1.6))
 }
 
 /// `.rename-input-wrap` + `input` container styling in both themes.
-pub fn rename_input_wrap(focused: bool, dark: bool) -> Div {
+pub fn rename_input_wrap(focused: bool, colors: impl Into<DialogColors>) -> Div {
+    let DialogColors { dark, popover } = colors.into();
     let base = div()
         .relative()
         .w_full()
@@ -287,10 +335,22 @@ pub fn rename_input_wrap(focused: bool, dark: bool) -> Div {
         } else {
             color_alpha(0x000000, 0.04)
         })
-        .text_size(px(14.));
+        .text_size(px(14.))
+        .when_some(popover, |field, colors| {
+            field
+                .border_1()
+                .border_color(rgba(colors.border))
+                .bg(rgba(colors.hover_bg))
+                .text_color(rgba(colors.text))
+        });
     if focused {
         base.shadow(vec![BoxShadow {
-            color: color_alpha(if dark { 0xffffff } else { 0x000000 }, 0.15).into(),
+            color: popover
+                .map_or_else(
+                    || color_alpha(if dark { 0xffffff } else { 0x000000 }, 0.15),
+                    |colors| rgba(colors.selected_text),
+                )
+                .into(),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(1.),
@@ -303,22 +363,28 @@ pub fn rename_input_wrap(focused: bool, dark: bool) -> Div {
 /// `.rename-input-wrap > span`. The frozen CSS only declares the white alpha
 /// used on the dark panel; the light panel uses the same alpha over black so
 /// the character counter remains readable on white.
-pub fn rename_counter(count: usize, dark: bool) -> Div {
+pub fn rename_counter(count: usize, colors: impl Into<DialogColors>) -> Div {
+    let DialogColors { dark, popover } = colors.into();
     div()
         .absolute()
         .right(px(14.))
         .top(px(6.))
         .text_color(color_alpha(if dark { 0xffffff } else { 0x000000 }, 0.34))
+        .when_some(popover, |text, colors| text.text_color(rgba(colors.muted)))
         .text_size(px(13.))
         .line_height(px(20.))
         .child(format!("{count}/20"))
 }
 
 /// `.rename-dialog-body [role="alert"]`.
-pub fn dialog_error(text: impl Into<SharedString>, dark: bool) -> Div {
+pub fn dialog_error(text: impl Into<SharedString>, colors: impl Into<DialogColors>) -> Div {
+    let DialogColors { dark, popover } = colors.into();
     div()
         .mt(px(8.))
         .text_color(if dark { rgb(0xff7b72) } else { rgb(0xd94238) })
+        .when_some(popover, |text, colors| {
+            text.text_color(rgba(colors.danger_text))
+        })
         .text_size(px(12.))
         .child(ui_text(text))
 }
@@ -342,8 +408,9 @@ pub fn dialog_button(
     label: impl Into<SharedString>,
     primary: bool,
     disabled: bool,
-    dark: bool,
+    colors: impl Into<DialogColors>,
 ) -> Stateful<Div> {
+    let DialogColors { dark, popover } = colors.into();
     let base = div()
         .id(id)
         .flex()
@@ -356,7 +423,23 @@ pub fn dialog_button(
         .text_size(px(14.))
         .whitespace_nowrap()
         .child(ui_text(label).normal_line_height());
-    let styled = if primary {
+    let styled = if let Some(colors) = popover {
+        base.border_1()
+            .border_color(rgba(colors.border))
+            .bg(rgba(if primary {
+                colors.selected_bg
+            } else {
+                colors.background
+            }))
+            .text_color(rgba(if primary {
+                colors.selected_text
+            } else {
+                colors.text
+            }))
+            .when(!disabled, |button| {
+                button.hover(move |style| style.bg(rgba(colors.hover_bg)))
+            })
+    } else if primary {
         let button = base.text_color(rgb(0xffffff)).bg(rgb(0x347fd6));
         if disabled {
             button

@@ -10,6 +10,7 @@ impl AssetSource for NativeAssets {
             "icons/plus.svg" => include_bytes!("../assets/icons/plus.svg"),
             "icons/graph-ring.svg" => include_bytes!("../assets/icons/graph-ring.svg"),
             "icons/history.svg" => include_bytes!("../assets/icons/history.svg"),
+            "icons/palette.svg" => include_bytes!("../assets/icons/palette.svg"),
             "icons/keyboard.svg" => include_bytes!("../assets/icons/keyboard.svg"),
             "icons/provider-claude.svg" => include_bytes!("../assets/icons/provider-claude.svg"),
             "icons/provider-codex.svg" => include_bytes!("../assets/icons/provider-codex.svg"),

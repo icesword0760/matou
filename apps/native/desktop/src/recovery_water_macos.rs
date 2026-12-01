@@ -12,6 +12,7 @@ use core_graphics::{
     gradient::{CGGradient, CGGradientDrawingOptions},
 };
 use gpui::RenderImage;
+use matou_native_desktop::theme_tokens::RecoveryWaterPalette;
 use matou_native_terminal::Theme;
 use serde_json::Value;
 use std::{ffi::c_void, sync::Arc};
@@ -117,19 +118,37 @@ fn path(ctx: &CGContextRef, commands: &Value, dpr: f64) {
         }
     }
 }
-fn gradient(space: &CGColorSpace, stops: &Value) -> CGGradient {
+fn rgb_components(packed: u32) -> [f64; 3] {
+    [(packed >> 16) & 255, (packed >> 8) & 255, packed & 255].map(f64::from)
+}
+
+fn fluid_color(value: &Value, tint: Option<[f64; 3]>) -> [f64; 4] {
+    let color = rgba(value);
+    let Some(tint) = tint else { return color };
+    let luminance = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+    let tone = tint.map(|channel| (channel + (luminance - 0.5) * 0.8).clamp(0., 1.));
+    [tone[0], tone[1], tone[2], color[3]]
+}
+
+fn gradient(space: &CGColorSpace, stops: &Value, tint: Option<[f64; 3]>) -> CGGradient {
     let mut colors = Vec::new();
     let mut locations = Vec::new();
     for stop in stops.as_array().unwrap() {
         locations.push(num(&stop[0]));
-        colors.extend_from_slice(&rgba(&stop[1]));
+        colors.extend_from_slice(&fluid_color(&stop[1], tint));
     }
     CGGradient::create_with_color_components(space, &colors, &locations, locations.len())
 }
-fn paint(ctx: &CGContextRef, space: &CGColorSpace, style: &Value, dpr: f64) {
+fn paint(
+    ctx: &CGContextRef,
+    space: &CGColorSpace,
+    style: &Value,
+    dpr: f64,
+    tint: Option<[f64; 3]>,
+) {
     if let Some(points) = style["points"].as_array() {
         ctx.clip();
-        let g = gradient(space, &style["stops"]);
+        let g = gradient(space, &style["stops"], tint);
         ctx.draw_linear_gradient(
             &g,
             CGPoint::new(num(&points[0]) * dpr, num(&points[1]) * dpr),
@@ -138,7 +157,7 @@ fn paint(ctx: &CGContextRef, space: &CGColorSpace, style: &Value, dpr: f64) {
                 | CGGradientDrawingOptions::CGGradientDrawsAfterEndLocation,
         );
     } else {
-        fill(ctx, rgba(style));
+        fill(ctx, fluid_color(style, tint));
         ctx.fill_path();
     }
 }
@@ -183,6 +202,11 @@ fn finish(mut ctx: CGContext) -> Bitmap {
 }
 /// Draw all source ops; the caller owns time sampling and background scheduling.
 pub fn draw_fluid(frame: &Value) -> Result<Bitmap> {
+    draw_fluid_with_tint(frame, None)
+}
+
+pub fn draw_fluid_with_tint(frame: &Value, tint: Option<u32>) -> Result<Bitmap> {
+    let tint = tint.map(|color| rgb_components(color).map(|channel| channel / 255.));
     let (w, h, dpr) = (
         num(&frame["width"]),
         num(&frame["height"]),
@@ -211,7 +235,7 @@ pub fn draw_fluid(frame: &Value) -> Result<Bitmap> {
         match kind {
             "fill" => {
                 path(&ctx, &op["path"], dpr);
-                paint(&ctx, &space, &op["style"], dpr);
+                paint(&ctx, &space, &op["style"], dpr, tint);
             }
             "rect" => {
                 let r = &op["rect"];
@@ -227,16 +251,16 @@ pub fn draw_fluid(frame: &Value) -> Result<Bitmap> {
                 ctx.add_line_to_point(x + w, y + h);
                 ctx.add_line_to_point(x, y + h);
                 ctx.close_path();
-                paint(&ctx, &space, &op["style"], dpr);
+                paint(&ctx, &space, &op["style"], dpr, tint);
             }
             "stroke" => {
                 path(&ctx, &op["path"], dpr);
-                stroke(&ctx, rgba(&op["style"]));
+                stroke(&ctx, fluid_color(&op["style"], tint));
                 ctx.set_line_width(num(&op["width"]) * dpr);
                 // Canvas paints no shadow when blur and both offsets are zero. Highlights
                 // inherit a shadowColor but must not receive a zero-blur duplicate stroke.
                 if blur > 0. && !op["shadow"].is_null() {
-                    let shadow = rgba(&op["shadow"]);
+                    let shadow = fluid_color(&op["shadow"], tint);
                     if shadow[3] > 0. {
                         ctx.set_shadow_with_color(
                             CGSize::new(0., 0.),
@@ -272,20 +296,40 @@ pub fn draw_background(width: f64, height: f64, dpr: f64, theme: Theme) -> Bitma
 }
 
 fn background_layers(width: f64, height: f64, dpr: f64, theme: Theme, radial: bool) -> Bitmap {
-    let (w, h) = ((width * dpr).round() as u32, (height * dpr).round() as u32);
-    let bg = water_base_color(theme);
-    let base = [
-        f64::from((bg >> 16) & 255),
-        f64::from((bg >> 8) & 255),
-        f64::from(bg & 255),
-    ];
-    let (tint, alpha) = if theme == Theme::LIGHT {
-        ([86., 153., 219.], 0.055)
+    let mut style = if theme == Theme::LIGHT {
+        matou_native_desktop::theme_tokens::LIGHT.recovery_water
     } else {
-        ([71., 147., 222.], 0.05)
+        matou_native_desktop::theme_tokens::DARK.recovery_water
     };
-    let (center_x, center_y) = (width * 0.5 * dpr, height * 0.35 * dpr);
-    let radius = 0.48 * center_x.hypot(height * 0.65 * dpr);
+    style.native_base = water_base_color(theme) << 8 | 0xff;
+    paint_background(width, height, dpr, style, radial)
+}
+
+pub fn draw_skinned_background(
+    width: f64,
+    height: f64,
+    dpr: f64,
+    style: RecoveryWaterPalette,
+) -> Bitmap {
+    paint_background(width, height, dpr, style, true)
+}
+
+fn paint_background(
+    width: f64,
+    height: f64,
+    dpr: f64,
+    style: RecoveryWaterPalette,
+    radial: bool,
+) -> Bitmap {
+    let (w, h) = ((width * dpr).round() as u32, (height * dpr).round() as u32);
+    let base = rgb_components(style.native_base >> 8);
+    let tint = rgb_components(style.tint_rgb);
+    let alpha = style.tint_alpha;
+    let (center_x, center_y) = (
+        width * style.center[0] * dpr,
+        height * style.center[1] * dpr,
+    );
+    let radius = style.fade_end * center_x.hypot(height * (1. - style.center[1]) * dpr);
     let x_distance_squared = (0..w)
         .map(|x| (f64::from(x) + 0.5 - center_x).powi(2))
         .collect::<Vec<_>>();
@@ -334,6 +378,37 @@ fn inset_coverage(size: u32, shift: f64, sigma: f64) -> Vec<f64> {
 }
 
 fn inset_layers(width: f64, height: f64, dpr: f64, shadow: bool, stroke: bool) -> Bitmap {
+    paint_inset(width, height, dpr, shadow, stroke, None)
+}
+
+pub fn draw_skinned_edges(
+    width: f64,
+    height: f64,
+    dpr: f64,
+    style: RecoveryWaterPalette,
+) -> Bitmap {
+    paint_inset(width, height, dpr, true, true, Some(style))
+}
+
+fn paint_inset(
+    width: f64,
+    height: f64,
+    dpr: f64,
+    shadow: bool,
+    stroke: bool,
+    style: Option<RecoveryWaterPalette>,
+) -> Bitmap {
+    let (line, shade, line_opacity, shade_opacity) = style.map_or(
+        ([181., 216., 255.], [19., 92., 159.], 0.055, 0.055),
+        |style| {
+            (
+                rgb_components(style.inner_border >> 8),
+                rgb_components(style.inner_shadow >> 8),
+                f64::from(style.inner_border as u8) / 255.,
+                f64::from(style.inner_shadow as u8) / 255.,
+            )
+        },
+    );
     let width = (width * dpr).round() as u32;
     let height = (height * dpr).round() as u32;
     let sigma = 24. * dpr; // CSS box-shadow blur radius 48px.
@@ -346,17 +421,17 @@ fn inset_layers(width: f64, height: f64, dpr: f64, shadow: bool, stroke: bool) -
                 .min(width as usize - x - 1)
                 .min(y.min(height as usize - y - 1));
             let line_alpha = if stroke {
-                0.055 * (dpr - edge_distance as f64).clamp(0., 1.)
+                line_opacity * (dpr - edge_distance as f64).clamp(0., 1.)
             } else {
                 0.
             };
             // CSS lists the stroke first, so it composites above the soft shadow.
             let shadow_alpha = if shadow {
-                0.055 * (1. - inside_x * inside_y) * (1. - line_alpha)
+                shade_opacity * (1. - inside_x * inside_y) * (1. - line_alpha)
             } else {
                 0.
             };
-            for (line, shade) in [181., 216., 255.].into_iter().zip([19., 92., 159.]) {
+            for (line, shade) in line.into_iter().zip(shade) {
                 premult_rgba.push((line * line_alpha + shade * shadow_alpha).round() as u8);
             }
             premult_rgba.push(((line_alpha + shadow_alpha) * 255.).round() as u8);

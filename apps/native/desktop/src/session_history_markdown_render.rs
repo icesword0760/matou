@@ -141,7 +141,7 @@ impl RenderState {
     /// split across flex children, so wrapping, selection metrics and
     /// cursor/hit-testing stay with the framework's text layout.
     fn inline_text(&mut self, paragraph: &Paragraph) -> AnyElement {
-        let highlights = paragraph_highlights(paragraph);
+        let highlights = paragraph_highlights(paragraph, self.style.skin_history);
         let mut text = StyledText::new(paragraph.text.clone());
         let marker = paragraph
             .mark
@@ -263,9 +263,13 @@ impl RenderState {
             .w_full()
             .min_w_0()
             .whitespace_normal()
-            .when_some(code_foreground(untyped), |block, color| {
-                block.text_color(color)
+            .when_some(self.style.skin_history, |block, history| {
+                block.bg(gpui::rgba(history.code_bg))
             })
+            .when_some(
+                code_foreground(untyped, self.style.skin_history),
+                |block, color| block.text_color(color),
+            )
             .child(self.terminal_rows(&text, marked_row))
     }
 
@@ -386,8 +390,13 @@ fn heading_paint(level: HeadingLevel) -> HeadingPaint {
 /// same #B1B9F9 as inline code; a fence with an explicit language stays in the
 /// ordinary body color, single-colored, because syntax colors are not
 /// reimplemented here.
-fn code_foreground(untyped: bool) -> Option<Rgba> {
-    untyped.then(inline_code_foreground)
+fn code_foreground(
+    untyped: bool,
+    history: Option<matou_native_desktop::skin_engine::HistoryStyles>,
+) -> Option<Rgba> {
+    history
+        .map(|history| gpui::rgba(history.code_text))
+        .or_else(|| untyped.then(inline_code_foreground))
 }
 
 /// Paints terminal-shaped text at fixed terminal columns. Continuous GPUI
@@ -403,10 +412,13 @@ fn search_highlight(style: HistoryStyle) -> HighlightStyle {
 }
 
 fn search_background(style: HistoryStyle) -> Rgba {
-    Rgba {
-        a: 0.35,
-        ..style.amber
-    }
+    style.skin_history.map_or(
+        Rgba {
+            a: 0.35,
+            ..style.amber
+        },
+        |history| gpui::rgba(history.selection_bg),
+    )
 }
 
 fn terminal_rows(
@@ -483,7 +495,10 @@ fn list_marker(start: Option<u64>, index: usize) -> String {
 /// Builds a sorted, non-overlapping highlight list from the parser's spans.
 /// The parser already guarantees this shape; the bounds checks keep a future
 /// parser bug from turning a malformed range into a paint-time panic.
-fn paragraph_highlights(paragraph: &Paragraph) -> Vec<(Range<usize>, HighlightStyle)> {
+fn paragraph_highlights(
+    paragraph: &Paragraph,
+    history: Option<matou_native_desktop::skin_engine::HistoryStyles>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
     let text = paragraph.text.as_ref();
     let mut cursor = 0;
     let mut highlights = Vec::new();
@@ -510,9 +525,31 @@ fn paragraph_highlights(paragraph: &Paragraph) -> Vec<(Range<usize>, HighlightSt
         if span.code {
             // Inline code is foreground-only in the terminal: no fill and no
             // padding spaces. Pin the color so inverted user rows stay legible.
-            highlight.color = Some(inline_code_foreground().into());
+            highlight.color = Some(
+                history
+                    .map_or_else(inline_code_foreground, |history| {
+                        gpui::rgba(history.code_text)
+                    })
+                    .into(),
+            );
+            highlight.background_color = history.map(|history| gpui::rgba(history.code_bg).into());
         }
         highlights.push((start..end, highlight));
+    }
+    if let Some(history) = history {
+        return combine_highlights(
+            highlights,
+            clickable_links(paragraph).into_iter().map(|(range, _)| {
+                (
+                    range,
+                    HighlightStyle {
+                        color: Some(gpui::rgba(history.link_text).into()),
+                        ..Default::default()
+                    },
+                )
+            }),
+        )
+        .collect();
     }
     highlights
 }
@@ -818,7 +855,6 @@ fn is_wide(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::rgba;
 
     fn paragraph(text: &'static str, spans: Vec<super::super::markdown::Span>) -> Paragraph {
         Paragraph {
@@ -846,6 +882,49 @@ mod tests {
     }
 
     #[test]
+    fn session_history_markdown_uses_custom_code_and_link_styles() {
+        let mut body = paragraph(
+            "cmd link",
+            vec![super::super::markdown::Span {
+                range: 0..3,
+                bold: false,
+                italic: false,
+                code: true,
+                link: false,
+            }],
+        );
+        body.links.push((4..8, "https://example.test/".into()));
+        for (code_bg, code_text, link_text) in [
+            ("#f5e1c6", "#692619", "#783424"),
+            ("#3b3038", "#ffbd86", "#81caff"),
+        ] {
+            let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+                "history": {"code_bg": code_bg, "code_text": code_text, "link_text": link_text}
+            }));
+            let history = Some(skin.history);
+            let paint = paragraph_highlights(&body, history);
+            assert_eq!(paint[0].0, 0..3);
+            assert_eq!(
+                paint[0].1.color,
+                Some(gpui::rgba(skin.history.code_text).into())
+            );
+            assert_eq!(
+                paint[0].1.background_color,
+                Some(gpui::rgba(skin.history.code_bg).into())
+            );
+            assert_eq!(paint[1].0, 4..8);
+            assert_eq!(
+                paint[1].1.color,
+                Some(gpui::rgba(skin.history.link_text).into())
+            );
+            assert_eq!(
+                code_foreground(false, history),
+                Some(gpui::rgba(skin.history.code_text))
+            );
+        }
+    }
+
+    #[test]
     fn highlights_keep_each_inline_flag_and_stay_non_overlapping() {
         let paragraph = paragraph(
             "abcdefgh",
@@ -857,7 +936,7 @@ mod tests {
                 span(8..12, false, false, false, false),
             ],
         );
-        let highlights = paragraph_highlights(&paragraph);
+        let highlights = paragraph_highlights(&paragraph, None);
         assert_eq!(highlights.len(), 4);
         assert_eq!(highlights[0].0, 0..2);
         assert_eq!(highlights[0].1.font_weight, Some(FontWeight::BOLD));
@@ -903,8 +982,8 @@ mod tests {
 
     #[test]
     fn untyped_fences_use_inline_code_color_and_tight_fences_skip_the_gap() {
-        assert_eq!(code_foreground(true), Some(inline_code_foreground()));
-        assert_eq!(code_foreground(false), None);
+        assert_eq!(code_foreground(true, None), Some(inline_code_foreground()));
+        assert_eq!(code_foreground(false, None), None);
 
         let tight = Block::Code {
             text: "code".into(),

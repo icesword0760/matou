@@ -1194,11 +1194,9 @@ mod tests {
         assert_eq!(d.edge_intent, 0x6faaf024);
         assert_eq!(d.edge_intent_progress, 0x6faaf0ff);
         assert_eq!(d.compact_background, DARK.chrome.background);
-        assert!(NATIVE_WORKSPACE.contains(&format!("fill(track, rgba(0x{:08x}))", l.edge_intent)));
-        assert!(NATIVE_WORKSPACE.contains(&format!(
-            "let mut color: Hsla = rgb(0x{:06x}).into()",
-            l.edge_intent_progress >> 8
-        )));
+        let resolved = crate::skin_engine::resolve_builtin_skin(AppTheme::Light, 0);
+        assert_eq!(resolved.palette.cards.edge_intent, 0x6faaf024);
+        assert_eq!(resolved.palette.cards.edge_intent_progress, 0x6faaf0ff);
     }
 
     #[test]

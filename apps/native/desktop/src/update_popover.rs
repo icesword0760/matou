@@ -777,6 +777,46 @@ mod update_ui {
     }
 
     impl UpdatePalette {
+        fn for_skin(skin: &crate::skin_engine::ResolvedSkin) -> Self {
+            let mut palette = Self::new(skin.popover_is_dark());
+            if skin.is_custom {
+                let colors = skin.popover;
+                let top = skin.topbar_ext;
+                palette.trigger = rgba(top.icon);
+                palette.trigger_hover = rgba(skin.palette.chrome.text);
+                palette.trigger_hover_bg = rgba(top.icon_hover_bg);
+                palette.trigger_active = rgba(top.icon_active_fg);
+                palette.trigger_active_bg = rgba(top.icon_active_bg);
+                palette.dot = rgba(top.tab_unread_dot);
+                palette.dot_border = rgba(skin.palette.chrome.background);
+                palette.popover_bg = rgba(colors.background);
+                palette.popover_border = rgba(colors.border);
+                palette.text = rgba(colors.text);
+                palette.subtitle = rgba(colors.muted);
+                palette.body = rgba(colors.text);
+                palette.divider = rgba(colors.border);
+                palette.close = rgba(colors.muted);
+                palette.close_hover = rgba(colors.text);
+                palette.close_hover_bg = rgba(colors.hover_bg);
+                palette.button_text = rgba(colors.text);
+                palette.button_bg = rgba(colors.selected_bg);
+                palette.button_hover = rgba(colors.hover_bg);
+                palette.quiet_text = rgba(colors.muted);
+                palette.primary_from = rgba(colors.selected_text);
+                palette.primary_to = palette.primary_from;
+                palette.note_dot = palette.primary_from;
+                palette.download_text = rgba(colors.text);
+                palette.download_rate = rgba(colors.muted);
+                palette.track = rgba(colors.hover_bg);
+                palette.bar_from = palette.primary_from;
+                palette.bar_to = palette.primary_from;
+                palette.error_hint = rgba(colors.danger_text);
+                palette.error_bg = rgba(colors.danger_hover_bg);
+                palette.waiting = palette.primary_from;
+            }
+            palette
+        }
+
         fn new(dark: bool) -> Self {
             if dark {
                 Self {
@@ -896,10 +936,10 @@ mod update_ui {
     /// the model; GPUI has no accessibility tree, so the visible surface stays the icon.
     pub fn render_update_trigger(
         view: &UpdateView,
-        dark: bool,
+        skin: &crate::skin_engine::ResolvedSkin,
         on_action: Rc<dyn Fn(UpdateAction, &mut Window, &mut App)>,
     ) -> impl IntoElement {
-        let palette = UpdatePalette::new(dark);
+        let palette = UpdatePalette::for_skin(skin);
         let highlighted = view.highlight;
         let expanded = view.open;
         let icon_color = if highlighted {
@@ -977,7 +1017,7 @@ mod update_ui {
     /// The owner can focus the panel for Escape handling and restore the previous focus on close.
     pub fn render_update_popover(
         view: &UpdateView,
-        dark: bool,
+        skin: &crate::skin_engine::ResolvedSkin,
         trigger_bounds: Option<Bounds<Pixels>>,
         focus: &FocusHandle,
         on_action: Rc<dyn Fn(UpdateAction, &mut Window, &mut App)>,
@@ -986,7 +1026,8 @@ mod update_ui {
             return Empty.into_any_element();
         }
 
-        let palette = UpdatePalette::new(dark);
+        let palette = UpdatePalette::for_skin(skin);
+        let dark = skin.popover_is_dark();
         let close_action = on_action.clone();
 
         let header = div()
@@ -1092,10 +1133,19 @@ mod update_ui {
             .border_1()
             .border_color(palette.popover_border)
             .bg(palette.popover_bg)
-            .shadow(vec![
-                update_shadow(0x000000, if dark { 0.32 } else { 0.18 }, 24., 60.),
-                update_shadow(0x000000, if dark { 0.16 } else { 0.08 }, 3., 10.),
-            ])
+            .shadow(if skin.is_custom {
+                vec![update_shadow(
+                    skin.popover.shadow >> 8,
+                    f32::from(skin.popover.shadow as u8) / 255.,
+                    12.,
+                    34.,
+                )]
+            } else {
+                vec![
+                    update_shadow(0x000000, if dark { 0.32 } else { 0.18 }, 24., 60.),
+                    update_shadow(0x000000, if dark { 0.16 } else { 0.08 }, 3., 10.),
+                ]
+            })
             .flex()
             .flex_col()
             .text_color(palette.text)

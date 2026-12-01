@@ -21,8 +21,8 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::{
     skin_decorations::ResolvedDecorations,
     theme_tokens::{
-        AppTheme, CardPalette, ChromePalette, FooterPalette, SettingsPalette, SidebarPalette,
-        TabPalette, ThemePalette, ThemePreference, WorkspacePalette,
+        AppTheme, CardPalette, ChromePalette, FooterPalette, RecoveryWaterPalette, SettingsPalette,
+        SidebarPalette, TabPalette, ThemePalette, ThemePreference, WorkspacePalette,
     },
 };
 
@@ -1031,6 +1031,22 @@ pub fn resolve_custom_skin(
             language_menu_text: settings_ext.nav_active_text,
             language_menu_background: settings_card,
             language_menu_active_background: settings_ext.nav_active_bg,
+        },
+        recovery_water: RecoveryWaterPalette {
+            base: terminal_bg | 0xff,
+            native_base: terminal_bg | 0xff,
+            tint_rgb: card_accent >> 8,
+            tint_alpha: 0.07,
+            center: [0.5, 0.35],
+            fade_end: 0.48,
+            inner_border: alpha(card_accent, 0x16),
+            inner_shadow: alpha(card_accent, 0x12),
+            overlay: alpha(terminal_bg, 0xeb),
+            overlay_failed: popover_styles.danger_hover_bg,
+            overlay_text: history_styles.text,
+            panel: popover_styles.background,
+            panel_line: popover_styles.border,
+            panel_muted: popover_styles.muted,
         },
         terminal: terminal_theme,
         ..*stock

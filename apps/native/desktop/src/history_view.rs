@@ -124,6 +124,38 @@ struct HistoryColors {
 }
 
 impl HistoryColors {
+    fn for_skin(skin: &matou_native_desktop::skin_engine::ResolvedSkin) -> Self {
+        let mut colors = Self::for_theme(skin.terminal_is_dark());
+        if skin.is_custom {
+            let history = skin.history;
+            colors.base = rgba(history.background);
+            colors.text = rgba(history.text);
+            colors.chrome = rgba(history.quote_bg);
+            colors.chrome_border = rgba(history.divider);
+            colors.title = rgba(history.text);
+            colors.badge_text = rgba(history.link_text);
+            colors.badge_background = rgba(history.quote_bg);
+            colors.muted = rgba(history.muted);
+            colors.error = rgba(skin.popover.danger_text);
+            colors.line_number = rgba(history.muted);
+            colors.boundary = rgba(history.muted);
+            colors.selection = rgba(history.selection_bg);
+            #[cfg(target_os = "macos")]
+            {
+                colors.use_aqua_selection = false;
+            }
+            colors.current_line_background = rgba(history.quote_bg);
+            colors.current_line_text = rgba(history.text);
+            colors.current_line_marker = rgba(history.quote_border);
+            colors.button_text = rgba(history.link_text);
+            colors.button_border = rgba(history.divider);
+            colors.button_background = rgba(history.background);
+            colors.button_hover = rgba(history.quote_bg);
+            colors.button_focus = rgba(history.link_text);
+        }
+        colors
+    }
+
     fn for_theme(dark: bool) -> Self {
         // History chrome and line colors follow .terminal-history-context in terminal.css.
         let light = Self {
@@ -257,8 +289,12 @@ impl HistoryView {
         }
     }
 
-    pub(crate) fn set_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
-        let colors = HistoryColors::for_theme(dark);
+    pub(crate) fn set_skin(
+        &mut self,
+        skin: &matou_native_desktop::skin_engine::ResolvedSkin,
+        cx: &mut Context<Self>,
+    ) {
+        let colors = HistoryColors::for_skin(skin);
         if self.colors != colors {
             self.colors = colors;
             cx.notify();
@@ -1757,6 +1793,53 @@ fn history_drag_offset(
 mod tests {
     use super::{HistoryColors, history_drag_offset};
     use gpui::{Bounds, point, px, rgb, rgba, size};
+
+    #[test]
+    fn history_view_switches_skin_without_resetting_scroll_and_text_selection() {
+        use super::{HistoryView, TextPoint, TextSelection};
+        use crate::{
+            quick_skin_popover::test_skin, skin_engine::resolve_builtin_skin,
+            theme_tokens::AppTheme,
+        };
+        use gpui::TestAppContext;
+        use serde_json::json;
+
+        let light = resolve_builtin_skin(AppTheme::Light, 0);
+        let crimson = test_skin(json!({"history": {
+            "background": "#faf4e8", "text": "#302315", "quote_bg": "#f6d9af",
+            "quote_border": "#8f4c26", "divider": "#b58864", "selection_bg": "#e7c66766"
+        }}));
+        let dark = test_skin(json!({"history": {
+            "background": "#242227", "text": "#f6eee5", "quote_bg": "#352f38",
+            "quote_border": "#e5986e", "divider": "#625461", "selection_bg": "#895d8b70"
+        }}));
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, cx| HistoryView::new(cx));
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.set_skin(&light, cx);
+                view.selection = Some(TextSelection {
+                    anchor: TextPoint { row: 0, byte: 1 },
+                    head: TextPoint { row: 1, byte: 2 },
+                });
+                view.scroll.set_offset(point(px(0.), px(-42.)));
+                let selection = view.selection;
+                let offset = view.scroll.offset();
+                for skin in [&crimson, &dark] {
+                    view.set_skin(skin, cx);
+                    assert_eq!(view.colors.chrome, rgba(skin.history.quote_bg));
+                    assert_eq!(
+                        view.colors.current_line_marker,
+                        rgba(skin.history.quote_border)
+                    );
+                    assert_eq!(view.colors.chrome_border, rgba(skin.history.divider));
+                    assert_eq!(view.colors.selection, rgba(skin.history.selection_bg));
+                    assert!(view.selection == selection);
+                    assert_eq!(view.scroll.offset(), offset);
+                }
+            })
+            .unwrap();
+    }
 
     #[test]
     fn history_colors_follow_app_theme() {

@@ -12,7 +12,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-pub fn set_dark(window: &gpui::Window, dark: bool) {
+pub fn apply_window_skin_chrome(window: &gpui::Window, dark: bool) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
@@ -31,4 +31,8 @@ pub fn set_dark(window: &gpui::Window, dark: bool) {
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY, value, size);
         }
     }
+}
+
+pub fn set_dark(window: &gpui::Window, dark: bool) {
+    apply_window_skin_chrome(window, dark);
 }

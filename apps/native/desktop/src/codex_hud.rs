@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use super::InterfaceLocale;
 use super::{
-    CardTooltip, card_tooltip_box, footer_bounds_probe, footer_text, footer_token_count,
-    popover_colors, shadow,
+    CardTooltip, footer_bounds_probe, footer_text, footer_token_count, popover_colors, shadow,
+    skin_popover_colors, tooltip_box, workspace_popover_colors,
 };
 use crate::ui_text::ui_text;
 
@@ -56,8 +56,17 @@ impl CacheTone {
         }
     }
 
-    pub(super) fn color(self, palette: &matou_native_desktop::theme_tokens::ThemePalette) -> u32 {
-        let dark = palette.terminal != matou_native_terminal::Theme::LIGHT;
+    pub(super) fn color(self, skin: &matou_native_desktop::skin_engine::ResolvedSkin) -> u32 {
+        if skin.is_custom {
+            return match self {
+                Self::Cold => skin.popover.danger_text,
+                Self::Expiring | Self::Low => skin.footer_ext.cache_pill_text,
+                Self::Warm => skin.footer_ext.cache_pill_dot,
+                Self::Quiet => skin.popover.muted,
+            };
+        }
+        let palette = &skin.palette;
+        let dark = skin.popover_is_dark();
         match self {
             Self::Cold => palette.settings.language_error,
             Self::Expiring | Self::Low => {
@@ -379,7 +388,7 @@ pub(super) fn model_slot(
 pub(super) fn context_ring(
     percent: f64,
     tokens: Option<(u64, u64)>,
-    palette: FooterPalette,
+    skin: &matou_native_desktop::skin_engine::ResolvedSkin,
     dark: bool,
 ) -> Stateful<Div> {
     let label = format_context_percent(percent);
@@ -392,8 +401,18 @@ pub(super) fn context_ring(
         ));
     }
     let tooltip = SharedString::from(tooltip);
-    let (ring, text) = context_colors(percent, palette, dark);
-    let track = rgb(if dark { 0x363636 } else { 0xdadce0 });
+    let palette = skin.palette.footer;
+    let (ring, text, track) = if skin.is_custom {
+        let accent = if percent >= 68. {
+            skin.popover.danger_text
+        } else {
+            palette.usage_accent
+        };
+        (rgba(accent), rgba(palette.usage), rgba(palette.divider))
+    } else {
+        let (ring, text) = context_colors(percent, palette, dark);
+        (ring, text, rgb(if dark { 0x363636 } else { 0xdadce0 }))
+    };
     div()
         .id("footer-context")
         .flex_none()
@@ -644,8 +663,9 @@ fn duration(milliseconds: f64, locale: InterfaceLocale) -> String {
 }
 
 impl Render for AgentsTooltip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let tooltip_strong = popover_colors(self.dark).tooltip_strong;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = workspace_popover_colors(cx, self.dark);
+        let tooltip_strong = colors.tooltip_strong;
         let title = div()
             .mb(px(5.))
             .font_weight(FontWeight::SEMIBOLD)
@@ -670,7 +690,7 @@ impl Render for AgentsTooltip {
                 rows.iter()
                     .map(|row| agent_tooltip_row(row, self.dark, tooltip_strong, &duration_font)),
             );
-        card_tooltip_box(self.dark)
+        tooltip_box(colors)
             .w(px(width))
             .px(px(AGENT_PANEL_PADDING_X))
             .py(px(9.))
@@ -1146,15 +1166,23 @@ pub(super) fn stats_panel(
     node: &Value,
     expanded: Option<StatsSection>,
     locale: InterfaceLocale,
-    dark: bool,
+    skin: &matou_native_desktop::skin_engine::ResolvedSkin,
     mut button: impl FnMut(StatsSection, Stateful<Div>) -> Stateful<Div>,
 ) -> Div {
-    let (background, border, muted, body) = if dark {
+    let dark = skin.popover_is_dark();
+    let palette = skin_popover_colors(skin);
+    let (background, border, muted, body) = if skin.is_custom {
+        (palette.panel, palette.border, palette.muted, palette.text)
+    } else if dark {
         (rgb(0x1b1d21), rgb(0x2d3035), rgb(0xa0a7b2), rgb(0xe7e9ec))
     } else {
-        (rgb(0xffffff), rgba(0x0000001a), rgb(0x6b7280), rgb(0x1f2328))
+        (
+            rgb(0xffffff),
+            rgba(0x0000001a),
+            rgb(0x6b7280),
+            rgb(0x1f2328),
+        )
     };
-    let palette = popover_colors(dark);
     let numeric_features = FontFeatures(std::sync::Arc::new(vec![("tnum".to_owned(), 1)]));
     let sections = [
         (
@@ -1289,7 +1317,9 @@ pub(super) fn stats_panel(
         .border_1()
         .border_color(border)
         .bg(background)
-        .shadow(vec![if dark {
+        .shadow(vec![if skin.is_custom {
+            palette.menu_shadow()
+        } else if dark {
             shadow(0x000000, 0.55, 18., 44.)
         } else {
             popover_colors(false).tooltip_shadow()

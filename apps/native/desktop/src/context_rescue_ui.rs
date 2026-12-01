@@ -7,7 +7,7 @@ impl Workspace {
         session: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let dark = self.theme.effective() == AppTheme::Dark;
+        let dark = self.wiring_dark();
         let copy_session = session.to_owned();
         div()
             .id(SharedString::from(format!("footer-copy-handoff-{session}")))
@@ -46,19 +46,38 @@ pub(super) enum CacheWarmFeedback {
 
 pub(super) fn cache_pill(
     heat: CacheHeat,
-    palette: &ThemePalette,
+    skin: &ResolvedSkin,
     label: impl Into<SharedString>,
 ) -> Div {
-    let color = heat.tone().color(palette);
+    let color = heat.tone().color(skin);
+    let colors = if skin.is_custom {
+        skin.footer_ext
+    } else {
+        matou_native_desktop::skin_engine::FooterExtendedStyles {
+            cache_pill_bg: (color & 0xffffff00) | 0x11,
+            cache_pill_border: (color & 0xffffff00) | 0x26,
+            cache_pill_text: color,
+            cache_pill_dot: color,
+            ..skin.footer_ext
+        }
+    };
     div()
         .flex_none()
         .px(px(5.))
         .py(px(1.))
         .rounded(px(5.))
         .border_1()
-        .border_color(rgba((color & 0xffffff00) | 0x26))
-        .bg(rgba((color & 0xffffff00) | 0x11))
-        .text_color(rgba(color))
+        .border_color(rgba(colors.cache_pill_border))
+        .bg(rgba(colors.cache_pill_bg))
+        .text_color(rgba(colors.cache_pill_text))
+        .when(skin.is_custom, |pill| {
+            pill.flex().items_center().gap(px(4.)).child(
+                div()
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(rgba(colors.cache_pill_dot)),
+            )
+        })
         .text_size(px(10.))
         .whitespace_nowrap()
         .child(ui_text(label))
@@ -74,7 +93,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let palette = self.theme_palette().workspace;
+        let palette = self.popover_workspace_palette();
         let focus = window
             .use_keyed_state(SharedString::from(id.clone()), cx, |_, cx| {
                 cx.focus_handle().tab_stop(true)
@@ -125,8 +144,7 @@ impl Workspace {
     }
 
     fn cache_pack_list(&self) -> Div {
-        let palette = self.theme_palette();
-        let colors = palette.workspace;
+        let colors = self.popover_workspace_palette();
         let locale = self.locale;
         div()
             .flex()
@@ -144,7 +162,7 @@ impl Workspace {
                         "当前改动文件、已定位的关键步骤和日志索引（约 4K）。",
                         "Changed files, key findings and next steps, and log indexes (about 4K).",
                     ),
-                    CacheTone::Warm.color(palette),
+                    CacheTone::Warm.color(self.skin()),
                 ),
                 (
                     locale.text("会甩掉", "Leave behind"),
@@ -232,7 +250,7 @@ impl Workspace {
 
     fn cache_compare(&self, heat: CacheHeat) -> Div {
         let locale = self.locale;
-        let colors = self.theme_palette().workspace;
+        let colors = self.popover_workspace_palette();
         let used = cache_tokens(heat.used);
         let saved = handoff_savings(heat.used);
         let reread = match locale {
@@ -288,7 +306,7 @@ impl Workspace {
                 locale.text("带摘要开新卡", "New card with summary"),
                 locale.text("只读约 4K", "Read about 4K").into(),
                 benefit,
-                CacheTone::Warm.color(self.theme_palette()),
+                CacheTone::Warm.color(self.skin()),
             ))
     }
 
@@ -338,7 +356,7 @@ impl Workspace {
                 cx.notify();
             },
         );
-        let color = CacheTone::Warm.color(self.theme_palette());
+        let color = CacheTone::Warm.color(self.skin());
         Some(
             div()
                 .flex()
@@ -379,8 +397,7 @@ impl Workspace {
             return div();
         };
         let locale = self.locale;
-        let palette = self.theme_palette();
-        let colors = palette.workspace;
+        let colors = self.popover_workspace_palette();
         let width = (window.viewport_size().width - px(24.)).clamp(px(180.), px(360.));
         let height = (window.viewport_size().height - px(62.)).clamp(px(120.), px(540.));
         let stat = |label, value: Option<String>| {
@@ -435,9 +452,7 @@ impl Workspace {
             .text_color(rgba(colors.text))
             .text_size(px(11.))
             .line_height(px(16.))
-            .shadow(vec![
-                popover_colors(palette.terminal != Theme::LIGHT).menu_shadow(),
-            ])
+            .shadow(vec![skin_popover_colors(self.skin()).menu_shadow()])
             .child(
                 div()
                     .flex()
@@ -452,7 +467,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_color(rgba(heat.tone().color(palette)))
+                            .text_color(rgba(heat.tone().color(self.skin())))
                             .child(ui_text(lifetime)),
                     ),
             )
@@ -545,7 +560,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let locale = self.locale;
-        let colors = self.theme_palette().workspace;
+        let colors = self.popover_workspace_palette();
         let feedback = self.cache_warm_feedback.get(session);
         let used = cache["manualWarmUsedThisTurn"].as_u64().unwrap_or_default() > 0;
         if !heat.soon && !used && feedback.is_none() {

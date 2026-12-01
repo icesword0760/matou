@@ -14,7 +14,9 @@ use gpui::{
 };
 use matou_native_core::{pty::LaunchProfile, sessions::InterfaceLocale};
 use matou_native_runtime::{HistoryText, HistoryTextSource, history_text};
-use matou_native_terminal::{Color, Screen, Theme};
+#[cfg(test)]
+use matou_native_terminal::Theme;
+use matou_native_terminal::{Color, Screen};
 use serde_json::Value;
 
 use super::TerminalSurface;
@@ -317,14 +319,21 @@ impl UserRowPaint {
         None
     }
 
-    pub fn fallback(profile: LaunchProfile, theme: Theme, screen: Option<&Screen>) -> Self {
+    pub fn fallback(
+        profile: LaunchProfile,
+        skin: &matou_native_desktop::skin_engine::ResolvedSkin,
+        screen: Option<&Screen>,
+    ) -> Self {
+        let theme = skin.palette.terminal;
         let (foreground, background) = screen
             .map_or((theme.foreground, theme.background), |screen| {
                 (screen.foreground, screen.background)
             });
         let codex = profile == LaunchProfile::Codex;
-        let (foreground, background) = if codex {
-            let gray = if background & 0xff > 127 { 255 } else { 236 };
+        let (foreground, background) = if skin.is_custom {
+            (skin.history.text >> 8, skin.history.quote_bg >> 8)
+        } else if codex {
+            let gray = if skin.terminal_is_dark() { 236 } else { 255 };
             let shade = screen.map_or_else(|| theme.palette()[gray], |screen| screen.palette[gray]);
             (foreground, shade)
         } else {
@@ -1655,6 +1664,7 @@ pub(super) struct HistoryStyle {
     pub tool_background: Rgba,
     pub tool_foreground: Rgba,
     pub label_font_size: Pixels,
+    pub skin_history: Option<matou_native_desktop::skin_engine::HistoryStyles>,
 }
 
 impl HistoryStyle {

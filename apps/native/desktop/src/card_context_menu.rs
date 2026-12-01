@@ -268,7 +268,9 @@ mod view {
         light: bool,
         handler: impl Fn(CardMenuEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> Option<gpui::AnyElement> {
-        card_context_menu_with_selection(menu, position, viewport, focus, light, None, handler)
+        card_context_menu_with_selection(
+            menu, position, viewport, focus, light, None, None, handler,
+        )
     }
 
     pub fn card_context_menu_with_selection(
@@ -278,6 +280,7 @@ mod view {
         focus: &gpui::FocusHandle,
         light: bool,
         selected: Option<usize>,
+        skin: Option<&crate::skin_engine::ResolvedSkin>,
         handler: impl Fn(CardMenuEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> Option<gpui::AnyElement> {
         if !menu.can_open() {
@@ -298,7 +301,10 @@ mod view {
         );
 
         let dark = !light;
-        let colors = popover_colors(dark);
+        let colors = skin.map_or_else(
+            || popover_colors(dark),
+            crate::workspace::skin_popover_colors,
+        );
         let menu_shadow = colors.card_menu_shadow();
 
         let escape_handler = handler.clone();

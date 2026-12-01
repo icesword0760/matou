@@ -87,6 +87,7 @@ pub struct RenameInput {
     pub text_color: Option<Rgba>,
     pub placeholder_color: Option<Rgba>,
     dialog_dark: Option<bool>,
+    popover_skin: Option<crate::skin_engine::PopoverSurfaceStyles>,
     session_loader_search_style: bool,
     selection: Range<usize>,
     reversed: bool,
@@ -113,6 +114,7 @@ impl RenameInput {
             text_color: None,
             placeholder_color: None,
             dialog_dark: None,
+            popover_skin: None,
             session_loader_search_style: false,
             selection: end..end,
             reversed: false,
@@ -130,6 +132,7 @@ impl RenameInput {
     }
 
     pub fn set_dialog_theme(&mut self, dark: bool) {
+        self.popover_skin = None;
         self.dialog_dark = Some(dark);
         self.text_color = Some(if dark {
             rgb(0xe8e8e8)
@@ -141,6 +144,19 @@ impl RenameInput {
         } else {
             rgba(0x00000066)
         });
+    }
+
+    pub fn set_dialog_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin) {
+        self.set_dialog_theme(skin.popover_is_dark());
+        self.set_popover_skin(skin);
+    }
+
+    pub fn set_popover_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin) {
+        self.popover_skin = skin.is_custom.then_some(skin.popover);
+        if let Some(colors) = self.popover_skin {
+            self.text_color = Some(rgba(colors.text));
+            self.placeholder_color = Some(rgba(colors.muted));
+        }
     }
 
     pub fn instructions(text: String, focus: FocusHandle, cx: &mut Context<Self>) -> Self {
@@ -959,12 +975,23 @@ impl Render for RenameInput {
             .w_full()
             .relative()
             .rounded(px(8.))
+            .when_some(self.popover_skin, |el, colors| {
+                el.border_1()
+                    .border_color(rgba(if focused {
+                        colors.selected_text
+                    } else {
+                        colors.border
+                    }))
+                    .bg(rgba(colors.hover_bg))
+            })
             .when(!document && self.dialog_dark.is_none(), |el| {
-                el.bg(rgba(if self.search_style {
-                    0x00000000
-                } else {
-                    0x0000000a
-                }))
+                el.when(self.popover_skin.is_none(), |el| {
+                    el.bg(rgba(if self.search_style {
+                        0x00000000
+                    } else {
+                        0x0000000a
+                    }))
+                })
                 .pl(px(if self.search_style { 0. } else { 14. }))
                 .pr(px(if self.search_style { 0. } else { 50. }))
             })
@@ -1049,10 +1076,15 @@ impl Render for RenameInput {
                 }),
             )
             .when(!document && !self.search_style, |el| {
-                el.child(crate::tab_dialog_style::rename_counter(
-                    self.text.encode_utf16().count(),
-                    self.dialog_dark.unwrap_or(true),
-                ))
+                el.child(
+                    crate::tab_dialog_style::rename_counter(
+                        self.text.encode_utf16().count(),
+                        self.dialog_dark.unwrap_or(true),
+                    )
+                    .when_some(self.popover_skin, |counter, colors| {
+                        counter.text_color(rgba(colors.muted))
+                    }),
+                )
             })
     }
 }

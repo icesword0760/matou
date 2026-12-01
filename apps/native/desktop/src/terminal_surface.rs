@@ -1,6 +1,9 @@
+use matou_native_desktop::skin_engine::{ResolvedSkin, resolve_builtin_skin};
+use matou_native_desktop::theme_tokens::AppTheme;
 use std::{
     ops::Range,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,7 +23,7 @@ use gpui::{
 use matou_native_core::{pty::LaunchProfile, sessions::InterfaceLocale};
 use matou_native_terminal::{
     Cell, Color, CursorStyle, GridSelection, InputModes, MouseEncoding, MouseEvent, MouseProtocol,
-    MouseReporter, MouseWheel, Screen, SelectionAction, SelectionMode, Theme,
+    MouseReporter, MouseWheel, Screen, SelectionAction, SelectionMode,
 };
 use serde_json::Value;
 
@@ -417,7 +420,7 @@ pub struct TerminalSurface {
     resize_frames: Option<ResizeFrames>,
     open_link: Option<std::rc::Rc<LinkHandler>>,
     modes: InputModes,
-    theme: Theme,
+    skin: Arc<ResolvedSkin>,
     grid: Option<VisibleGrid>,
     selection: Option<GridSelection>,
     selection_drag: Option<SelectionMode>,
@@ -597,7 +600,7 @@ impl TerminalSurface {
                 mouse_protocol: matou_native_terminal::MouseProtocol::None,
                 mouse_encoding: matou_native_terminal::MouseEncoding::Default,
             },
-            theme: Theme::default(),
+            skin: resolve_builtin_skin(AppTheme::Light, 0),
             grid: None,
             selection: None,
             selection_drag: None,
@@ -873,9 +876,9 @@ impl TerminalSurface {
         cx.notify();
     }
 
-    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        if self.theme != theme {
-            self.theme = theme;
+    pub fn set_skin(&mut self, skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) {
+        if !Arc::ptr_eq(&self.skin, &skin) {
+            self.skin = skin;
             self.history_user_row = None;
             cx.notify();
         }
@@ -938,12 +941,13 @@ impl TerminalSurface {
         if !disconnected && !reviewing_output {
             return None;
         }
-        let (foreground, background) = self
-            .screen
-            .as_ref()
-            .map_or((self.theme.foreground, self.theme.background), |screen| {
-                (screen.foreground, screen.background)
-            });
+        let (foreground, background) = self.screen.as_ref().map_or(
+            (
+                self.skin.palette.terminal.foreground,
+                self.skin.palette.terminal.background,
+            ),
+            |screen| (screen.foreground, screen.background),
+        );
         let foreground = gpui::Hsla::from(rgb(foreground));
         let label = if disconnected {
             self.history_locale
@@ -1430,12 +1434,13 @@ impl TerminalSurface {
             .as_ref()
             .filter(|history| history.live_latest_failed())?;
         let surface = cx.entity().downgrade();
-        let (foreground, background) = self
-            .screen
-            .as_ref()
-            .map_or((self.theme.foreground, self.theme.background), |screen| {
-                (screen.foreground, screen.background)
-            });
+        let (foreground, background) = self.screen.as_ref().map_or(
+            (
+                self.skin.palette.terminal.foreground,
+                self.skin.palette.terminal.background,
+            ),
+            |screen| (screen.foreground, screen.background),
+        );
         let foreground = rgb(foreground);
         let tint = gpui::Rgba {
             a: 0.08,
@@ -1525,9 +1530,14 @@ impl TerminalSurface {
         } else {
             self.input_footer_height()
         };
-        let foreground = screen.map_or(self.theme.foreground, |screen| screen.foreground);
-        let background = screen.map_or(self.theme.background, |screen| screen.background);
-        let light = self.theme == Theme::LIGHT;
+        let foreground = screen.map_or(self.skin.palette.terminal.foreground, |screen| {
+            screen.foreground
+        });
+        let background = screen.map_or(self.skin.palette.terminal.background, |screen| {
+            screen.background
+        });
+        let light = !self.skin.terminal_is_dark();
+        let custom = self.skin.is_custom.then_some(self.skin.history);
         let dim = rgb(if light {
             0x8a919b
         } else {
@@ -1541,18 +1551,37 @@ impl TerminalSurface {
             .map_or(LaunchProfile::ClaudeCode, |binding| binding.profile);
         let style = HistoryStyle {
             locale: self.history_locale,
-            foreground,
-            dim,
+            foreground: custom.map_or(foreground, |history| rgba(history.text)),
+            dim: custom.map_or(dim, |history| rgba(history.muted)),
             line_height: height,
             cell_width: self.metrics.width,
             grid_width: self.grid.map(|grid| grid.bounds.size.width),
             user_row: self
                 .history_user_row
-                .or_else(|| screen.and_then(|screen| UserRowPaint::from_screen(profile, screen)))
-                .unwrap_or_else(|| UserRowPaint::fallback(profile, self.theme, screen)),
-            accent: rgb(if light { 0x2f6fd0 } else { self.theme.ansi[12] }),
-            amber: rgb(self.theme.ansi[3]),
-            rule: if light {
+                .filter(|_| custom.is_none())
+                .or_else(|| {
+                    custom
+                        .is_none()
+                        .then(|| {
+                            screen.and_then(|screen| UserRowPaint::from_screen(profile, screen))
+                        })
+                        .flatten()
+                })
+                .unwrap_or_else(|| UserRowPaint::fallback(profile, &self.skin, screen)),
+            accent: custom.map_or_else(
+                || {
+                    rgb(if light {
+                        0x2f6fd0
+                    } else {
+                        self.skin.palette.terminal.ansi[12]
+                    })
+                },
+                |history| rgba(history.link_text),
+            ),
+            amber: rgb(self.skin.palette.terminal.ansi[3]),
+            rule: if let Some(history) = custom {
+                rgba(history.divider)
+            } else if light {
                 rgb(0xd5dce6)
             } else {
                 background.blend(gpui::Rgba {
@@ -1560,8 +1589,13 @@ impl TerminalSurface {
                     ..foreground
                 })
             },
-            start_dot: if light { rgb(0xb9c2cf) } else { dim },
-            tool_rule: if light {
+            start_dot: custom.map_or_else(
+                || if light { rgb(0xb9c2cf) } else { dim },
+                |history| rgba(history.muted),
+            ),
+            tool_rule: if let Some(history) = custom {
+                rgba(history.quote_border)
+            } else if light {
                 rgba(0x424b581a)
             } else {
                 gpui::Rgba {
@@ -1569,7 +1603,9 @@ impl TerminalSurface {
                     ..foreground
                 }
             },
-            tool_background: if light {
+            tool_background: if let Some(history) = custom {
+                rgba(history.quote_bg)
+            } else if light {
                 rgb(0xf4f6f9)
             } else {
                 background.blend(gpui::Rgba {
@@ -1577,7 +1613,11 @@ impl TerminalSurface {
                     ..foreground
                 })
             },
-            tool_foreground: if light { rgb(0x5a6475) } else { dim },
+            tool_foreground: custom.map_or_else(
+                || if light { rgb(0x5a6475) } else { dim },
+                |history| rgba(history.text),
+            ),
+            skin_history: custom,
             label_font_size: px(self.font_size as f32 * 0.92),
         };
         let surface = cx.entity();
@@ -1626,6 +1666,8 @@ impl TerminalSurface {
             let count = history.new_messages;
             format!("{return_text} · {count}")
         };
+        let background = custom.map_or(background, |history| rgba(history.background));
+        let legacy_light = light && custom.is_none();
         let layer = div()
             .id("session-history-seam")
             .absolute()
@@ -1713,15 +1755,19 @@ impl TerminalSurface {
                                 .px(px(12.))
                                 .py(px(5.))
                                 .text_size(style.label_font_size)
-                                .text_color(if light {
+                                .text_color(if legacy_light {
                                     rgb(0x4a5262)
                                 } else {
                                     style.foreground
                                 })
                                 .border_1()
-                                .border_color(if light { rgba(0x424b582e) } else { style.rule })
+                                .border_color(if legacy_light {
+                                    rgba(0x424b582e)
+                                } else {
+                                    style.rule
+                                })
                                 .rounded_full()
-                                .bg(if light {
+                                .bg(if legacy_light {
                                     rgb(0xffffff)
                                 } else {
                                     style.tool_background
@@ -2323,10 +2369,25 @@ impl TerminalSurface {
                 ),
                 size(px(3.), px(metrics.thumb_size as f32)),
             );
-            let light = self.theme.background == 0xfcfcfd;
-            let mut color: gpui::Hsla = rgba(if light { 0x6872803d } else { 0xffffff38 }).into();
-            color.a = (if light { 0.24 } else { 0.22 }) * self.scrollbar_opacity;
-            window.paint_quad(fill(thumb, color).corner_radii(px(1.5)));
+            let (mut thumb_color, track) = terminal_scrollbar_colors(&self.skin);
+            thumb_color.a *= self.scrollbar_opacity;
+            if track.a > 0. {
+                let scrollbar_bounds = Bounds::new(
+                    point(thumb.left(), bounds.top()),
+                    size(thumb.size.width, bounds.size.height),
+                );
+                window.paint_quad(
+                    fill(
+                        scrollbar_bounds,
+                        gpui::Rgba {
+                            a: track.a * self.scrollbar_opacity,
+                            ..track
+                        },
+                    )
+                    .corner_radii(px(1.5)),
+                );
+            }
+            window.paint_quad(fill(thumb, thumb_color).corner_radii(px(1.5)));
         }
         // Wait once for the source's 500ms hide deadline rather than keeping
         // the display loop alive after the reveal animation has completed.
@@ -2600,7 +2661,9 @@ impl TerminalSurface {
         }
         let focused = self.focus.is_focused(window) && window.is_window_active();
         let screen = self.screen.as_ref();
-        let background = screen.map_or(self.theme.background, |screen| screen.background);
+        let background = screen.map_or(self.skin.palette.terminal.background, |screen| {
+            screen.background
+        });
         #[cfg(all(target_os = "macos", debug_assertions))]
         if BACKGROUND_PROBE.get().is_some() {
             BACKGROUND_PROBE.set(Some(Some(background)));
@@ -2749,7 +2812,9 @@ impl TerminalSurface {
                 CursorStyle::BlockHollow
             }
         });
-        let cursor_color = screen.cursor_color.unwrap_or(self.theme.cursor);
+        let cursor_color = screen
+            .cursor_color
+            .unwrap_or(self.skin.palette.terminal.cursor);
         let hidden_hint = self.hidden_cli_jump_hint(screen);
         let first_row = screen.scrollbar.offset as usize;
         for (row, cells) in screen
@@ -2776,11 +2841,16 @@ impl TerminalSurface {
                     window.paint_quad(fill(self.metrics.cell(origin, col, row, 1), rgb(bg)));
                 }
             }
-            if let Some(selection) = self.selection {
-                let range = selection.range(first_row + row, cols.min(cells.len()));
+            let selection = self
+                .selection
+                .map(|selection| selection.range(first_row + row, cols.min(cells.len())));
+            if let Some(range) = &selection {
                 if !range.is_empty() {
                     let bounds = self.metrics.cell(origin, range.start, row, range.len());
-                    window.paint_quad(fill(bounds, rgb(self.theme.selection_background)));
+                    window.paint_quad(fill(
+                        bounds,
+                        rgba(self.skin.palette.terminal.effective_selection_rgba()),
+                    ));
                 }
             }
             if let Some(search) = &self.search {
@@ -2800,11 +2870,26 @@ impl TerminalSurface {
                     }
                     let active = search.active.as_ref() == Some(matched);
                     let bounds = self.metrics.cell(origin, start, row, length);
-                    window.paint_quad(fill(bounds, rgb(if active { 0xff9632 } else { 0xffe792 })));
+                    window.paint_quad(fill(
+                        bounds,
+                        rgba(if active {
+                            self.skin.palette.terminal.search_active_background
+                        } else {
+                            self.skin.palette.terminal.search_match_background
+                        }),
+                    ));
                     window.paint_quad(
                         gpui::outline(
                             bounds,
-                            rgb(if active { 0xc86400 } else { 0xd6a800 }),
+                            if self.skin.is_custom {
+                                rgba(if active {
+                                    self.skin.palette.terminal.search_active_background
+                                } else {
+                                    self.skin.palette.terminal.search_match_background
+                                })
+                            } else {
+                                rgb(if active { 0xc86400 } else { 0xd6a800 })
+                            },
                             gpui::BorderStyle::Solid,
                         )
                         .border_widths(px(1.)),
@@ -2825,7 +2910,13 @@ impl TerminalSurface {
                 let (fg, bg) = cell_colors(cell, screen);
                 let fg = if cursor == Some(CursorStyle::Block) {
                     window.paint_quad(fill(bounds, rgb(cursor_color)));
-                    self.theme.cursor_accent
+                    self.skin.palette.terminal.cursor_accent
+                } else if let Some(selected_fg) = self.skin.palette.terminal.selection_foreground
+                    && selection
+                        .as_ref()
+                        .is_some_and(|range| range.start < col + cell_width && col < range.end)
+                {
+                    selected_fg
                 } else if cell.dim {
                     mix(fg, bg)
                 } else {
@@ -3369,6 +3460,18 @@ fn cell_colors(cell: &Cell, screen: &Screen) -> (u32, u32) {
     if cell.inverse { (bg, fg) } else { (fg, bg) }
 }
 
+fn terminal_scrollbar_colors(skin: &ResolvedSkin) -> (gpui::Rgba, gpui::Rgba) {
+    let ext = skin.terminal_ext;
+    let thumb = if skin.is_custom {
+        ext.scrollbar_thumb
+    } else if skin.terminal_is_dark() {
+        0xffffff38
+    } else {
+        0x6872803d
+    };
+    (rgba(thumb), rgba(ext.scrollbar_track))
+}
+
 fn mix(fg: u32, bg: u32) -> u32 {
     let channel = |shift: u32| (((fg >> shift) & 0xff) + ((bg >> shift) & 0xff)) / 2_u32;
     channel(16) << 16 | channel(8) << 8 | channel(0)
@@ -3563,6 +3666,68 @@ mod session_history_tests {
     use matou_native_core::pty::LaunchProfile;
     use matou_native_terminal::{Terminal, TerminalOptions};
     use serde_json::json;
+
+    #[test]
+    fn terminal_scrollbar_and_selection_do_not_rely_on_exact_fcfcfd_or_theme_light_equality() {
+        let skin = crate::quick_skin_popover::test_skin(json!({
+            "terminal": {
+                "background": "#faf4e8", "selection_background": "#e7c66766",
+                "selection_foreground": "#352110", "scrollbar_thumb": "#7c594cb0",
+                "scrollbar_track": "#d8c9b95a"
+            }
+        }));
+        assert!(!skin.terminal_is_dark());
+        assert_eq!(
+            terminal_scrollbar_colors(&skin),
+            (rgba(0x7c594cb0), rgba(0xd8c9b95a))
+        );
+        let mut cx = TestAppContext::single();
+        let handle = cx.add_window(|_, cx| TerminalSurface::new(cx));
+        handle
+            .update(&mut cx, |surface, _, cx| {
+                let point = matou_native_terminal::GridPoint { row: 1, col: 2 };
+                surface.selection = Some(GridSelection {
+                    anchor: point,
+                    end: point,
+                    column: false,
+                });
+                let history = HistoryView::new(None, cx.focus_handle());
+                history.list.reset(8);
+                history.list.scroll_to(gpui::ListOffset {
+                    item_ix: 2,
+                    offset_in_item: px(4.),
+                });
+                surface.session_history = Some(history);
+                let selection = surface.selection;
+                let scroll = surface
+                    .session_history
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .logical_scroll_top();
+                surface.set_skin(skin.clone(), cx);
+                assert_eq!(surface.skin.palette.terminal.background, 0xfaf4e8);
+                assert_eq!(
+                    rgba(surface.skin.palette.terminal.effective_selection_rgba()).a,
+                    0.4
+                );
+                assert_eq!(
+                    surface.skin.palette.terminal.selection_foreground,
+                    Some(0x352110)
+                );
+                assert!(Arc::ptr_eq(&surface.skin, &skin));
+                assert!(surface.selection == selection);
+                let next = surface
+                    .session_history
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .logical_scroll_top();
+                assert_eq!(next.item_ix, scroll.item_ix);
+                assert_eq!(next.offset_in_item, scroll.offset_in_item);
+            })
+            .unwrap();
+    }
 
     #[test]
     fn failed_live_latest_history_keeps_the_grid_and_can_retry_or_close() -> anyhow::Result<()> {

@@ -16,6 +16,7 @@ pub mod notification_sound;
 pub mod provider_brand;
 pub mod provider_context_editor;
 mod provider_settings;
+pub mod quick_skin_popover;
 pub mod runtime_bridge;
 mod settings_shell;
 pub mod skin_decorations;

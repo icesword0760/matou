@@ -4,7 +4,6 @@
 // `hierarchyTerminal.pane` copy; the overlay fills the terminal body and does
 // not read or mutate any session data.
 
-use super::AppTheme;
 use crate::ui_text::ui_text;
 use gpui::{prelude::*, *};
 
@@ -47,9 +46,56 @@ struct DeferredColors {
     secondary_border: u32,
     secondary_text: u32,
     secondary_background: u32,
+    restore_border: u32,
+    restore_text: u32,
+    restore_background: u32,
 }
 
 impl DeferredColors {
+    fn for_skin(skin: &super::ResolvedSkin) -> Self {
+        if !skin.is_custom {
+            return if skin.popover_is_dark() {
+                Self::DARK
+            } else {
+                Self::LIGHT
+            };
+        }
+        let water = skin.palette.recovery_water;
+        let colors = skin.popover;
+        let history = skin.history;
+        Self {
+            overlay_background: water.overlay,
+            overlay_text: water.overlay_text >> 8,
+            card_border: water.panel_line,
+            card_background: water.panel,
+            card_shadow: colors.shadow >> 8,
+            card_shadow_alpha: f32::from(colors.shadow as u8) / 255.,
+            note: water.panel_muted >> 8,
+            badge_text: colors.selected_text >> 8,
+            badge_background: colors.selected_bg,
+            agent: colors.muted >> 8,
+            time_cwd: colors.muted >> 8,
+            title: colors.text >> 8,
+            subtitle: colors.muted >> 8,
+            replies_border: history.divider,
+            replies_background: history.background,
+            replies_label: history.muted >> 8,
+            role: history.link_text >> 8,
+            role_background: history.quote_bg,
+            role_user: history.code_text >> 8,
+            role_user_background: history.code_bg,
+            role_muted: history.muted >> 8,
+            role_muted_background: history.quote_bg,
+            reply_text: history.text >> 8,
+            secondary_border: colors.border,
+            secondary_text: colors.text >> 8,
+            secondary_background: colors.background,
+            restore_border: colors.border,
+            restore_text: colors.selected_text,
+            restore_background: colors.selected_bg,
+        }
+    }
+
     const DARK: Self = Self {
         overlay_background: 0x0d1117e0,
         overlay_text: 0xdbe6f5,
@@ -77,6 +123,9 @@ impl DeferredColors {
         secondary_border: 0x7da1d14d,
         secondary_text: 0xb7c8dd,
         secondary_background: 0x00000000,
+        restore_border: 0x516b8dff,
+        restore_text: 0xe0ebfaff,
+        restore_background: 0x2a3b51ff,
     };
 
     const LIGHT: Self = Self {
@@ -106,6 +155,7 @@ impl DeferredColors {
         secondary_border: 0xc7d3e2ff,
         secondary_text: 0x3d4d63,
         secondary_background: 0xffffffff,
+        ..Self::DARK
     };
 }
 
@@ -137,10 +187,7 @@ impl super::Workspace {
         // button after the session-history dialog closes.
         let [history_focus, restore_focus] = &self.deferred_controls[id];
 
-        let colors = match self.theme.effective() {
-            AppTheme::Light => DeferredColors::LIGHT,
-            AppTheme::Dark => DeferredColors::DARK,
-        };
+        let colors = DeferredColors::for_skin(self.skin());
 
         // `.session-deferred-card { width: min(460px, calc(100% - 16px)) }`
         // inside a 16px overlay padding: the measured terminal body width loses
@@ -406,10 +453,10 @@ impl super::Workspace {
             .px(px(12.))
             .py(px(6.))
             .border_1()
-            .border_color(rgb(0x516b8d))
+            .border_color(rgba(colors.restore_border))
             .rounded(px(7.))
-            .text_color(rgb(0xe0ebfa))
-            .bg(rgb(0x2a3b51))
+            .text_color(rgba(colors.restore_text))
+            .bg(rgba(colors.restore_background))
             .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .line_height(relative(1.2))

@@ -21,7 +21,7 @@ use matou_native_desktop::{
     },
     shortcut_panel::{
         ShortcutLocale, ShortcutPanelAction, ShortcutPanelClose, ShortcutPanelEffect,
-        ShortcutPanelModel, ShortcutPanelState, ShortcutPlatform, ShortcutTheme, shortcut_panel,
+        ShortcutPanelModel, ShortcutPanelState, ShortcutPlatform, shortcut_panel,
     },
     split_tree::{PaneDirection, PaneStep, SplitDirection, SplitTree, split_tree_view},
     team_member_card::{
@@ -46,6 +46,7 @@ use matou_native_runtime::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Overlay {
     Shortcuts,
+    QuickSkin,
     CardMenu,
     Update,
     Egress,
@@ -125,6 +126,7 @@ pub(super) struct WorkspaceWiring {
     update_release: Option<UpdateRelease>,
     update_error: Option<String>,
     update_bounds: TriggerBounds,
+    quick_skin_bounds: TriggerBounds,
     egress: EgressPanelState,
     egress_status: EgressStatus,
     egress_request: Option<(u64, &'static str)>,
@@ -286,6 +288,7 @@ impl WorkspaceWiring {
             update_release: None,
             update_error: None,
             update_bounds: Rc::default(),
+            quick_skin_bounds: Rc::default(),
             egress: EgressPanelState::default(),
             egress_status: EgressStatus {
                 state: EgressState::Unknown,
@@ -425,7 +428,18 @@ impl Workspace {
     ) -> Div {
         let owner = self.carousel_owner.clone().unwrap();
         let view = cx.weak_entity();
-        let palette = self.theme_palette();
+        let skin = self.skin();
+        let palette = &skin.palette;
+        let divider = if skin.is_custom {
+            skin.canvas_ext.split_divider
+        } else {
+            palette.chrome.divider
+        };
+        let hover = if skin.is_custom {
+            skin.card_states.border_focused
+        } else {
+            0x58a6ffff
+        };
         div()
             .relative()
             .flex_1()
@@ -433,13 +447,16 @@ impl Workspace {
             .min_h_0()
             .overflow_hidden()
             .border_t_1()
-            .border_color(rgba(palette.chrome.divider))
-            .bg(rgba(palette.cards.canvas))
+            .border_color(rgba(divider))
+            .when(!self.skin().is_custom, |stage| {
+                stage.bg(rgba(palette.cards.canvas))
+            })
             .children(wiring_probe_bounds("split-canvas".into()))
             .child(split_tree_view(
                 tree,
                 owner.clone().into(),
-                rgba(palette.chrome.divider).into(),
+                rgba(divider).into(),
+                rgba(hover).into(),
                 |_, id| {
                     div()
                         .relative()
@@ -816,7 +833,7 @@ impl Workspace {
     }
 
     pub(super) fn wiring_dark(&self) -> bool {
-        self.theme.effective() == matou_native_desktop::theme_tokens::AppTheme::Dark
+        self.skin().popover_is_dark()
     }
 
     pub(super) fn wiring_available(&self) -> bool {
@@ -993,6 +1010,7 @@ impl Workspace {
             }
             Some(Overlay::Egress) => self.wiring.egress.open = false,
             Some(Overlay::Accounts) => self.wiring.accounts.input = None,
+            Some(Overlay::QuickSkin) => {}
             None => {}
         }
         self.wiring.restore_focus.take()
@@ -1044,6 +1062,14 @@ impl Workspace {
         }
         if self.wiring.overlay == Some(Overlay::Accounts) {
             return self.claude_accounts_key(stroke, window, cx);
+        }
+        if self.wiring.overlay == Some(Overlay::QuickSkin) && stroke.key == "tab" {
+            if stroke.modifiers.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            return true;
         }
         if let Some((id, _)) = self.wiring.card_menu.clone() {
             let menu = self.wiring_card_menu(&id);
@@ -1344,7 +1370,7 @@ impl Workspace {
         Some(
             render_workspace_board(
                 &view,
-                self.wiring_dark(),
+                self.skin(),
                 Rc::new(move |request, _, cx| {
                     let _ = owner.update(cx, |this, cx| this.move_task_on_board(request, cx));
                 }),
@@ -1559,6 +1585,45 @@ impl Workspace {
         let dark = self.wiring_dark();
         let focus = &self.wiring.overlay_focus;
         match self.wiring.overlay? {
+            Overlay::QuickSkin => {
+                use matou_native_desktop::quick_skin_popover::{
+                    QuickSkinAction, quick_skin_popover,
+                };
+                let bounds = self.wiring.quick_skin_bounds.get();
+                let position = bounds.map_or(
+                    point(window.viewport_size().width - px(8.), px(48.)),
+                    |bounds| bounds.bottom_right() + point(px(0.), px(6.)),
+                );
+                Some(anchored().anchor(Corner::TopRight).position(position).snap_to_window()
+                    .child(quick_skin_popover(
+                        self.locale,
+                        &self.theme_config,
+                        self.skins.installed(),
+                        self.skin().popover,
+                        bounds,
+                        focus,
+                        move |action, window, cx| {
+                            let _ = owner.update(cx, |this, cx| match action {
+                                QuickSkinAction::Official(preference) => this.save_theme(preference, cx),
+                                QuickSkinAction::Custom(id) => {
+                                    let mut config = this.theme_config.clone();
+                                    config.active_skin = Some(id);
+                                    this.select_skin(config, cx);
+                                }
+                                QuickSkinAction::CopyPrompt => {
+                                    if let Some(root) = &this.data_root {
+                                        let prompt = matou_native_core::skin_pack::build_agent_skin_prompt(root, this.locale);
+                                        cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+                                        this.dismiss_wiring_overlay(window, cx);
+                                        this.show_toast(this.locale.text("制作提示词已复制", "Skin prompt copied"), cx);
+                                    }
+                                }
+                                QuickSkinAction::Manage => this.open_appearance_settings(window, cx),
+                                QuickSkinAction::Dismiss => this.dismiss_wiring_overlay(window, cx),
+                            });
+                        },
+                    )).into_any_element())
+            }
             Overlay::Shortcuts => shortcut_panel(
                 &self.wiring.shortcuts,
                 ShortcutPanelModel {
@@ -1571,12 +1636,8 @@ impl Workspace {
                         InterfaceLocale::Chinese => ShortcutLocale::ZhCn,
                         InterfaceLocale::English => ShortcutLocale::En,
                     },
-                    theme: if dark {
-                        ShortcutTheme::Dark
-                    } else {
-                        ShortcutTheme::Light
-                    },
                 },
+                self.skin(),
                 focus,
                 move |reason, window, cx| {
                     let _ = owner.update(cx, |this, cx| this.close_shortcuts(reason, window, cx));
@@ -1593,6 +1654,7 @@ impl Workspace {
                     focus,
                     !dark,
                     self.wiring.card_menu_index,
+                    Some(self.skin()),
                     move |event, window, cx| {
                         let _ = owner.update(cx, |this, cx| {
                             this.wiring_card_action(&target, event, window, cx)
@@ -1613,7 +1675,7 @@ impl Workspace {
                         .snap_to_window()
                         .child(render_update_popover(
                             &self.runtime_update_view(),
-                            dark,
+                            self.skin(),
                             bounds,
                             focus,
                             self.update_handler(cx),
@@ -1729,8 +1791,7 @@ impl Workspace {
                 ..Default::default()
             },
             |window, cx| {
-                #[cfg(target_os = "windows")]
-                matou_native_desktop::windows_theme::set_dark(window, !presentation.light);
+                Workspace::apply_secondary_window_skin(&presentation.skin, window);
                 cx.new(|cx| {
                     let owner_updates = owner.upgrade().map(|owner| {
                         cx.observe_in(
@@ -1744,11 +1805,10 @@ impl Workspace {
                                     }
                                     let presentation =
                                         owner.detached_presentation(card.title.clone());
-                                    #[cfg(target_os = "windows")]
-                                    if child.presentation.light != presentation.light {
-                                        matou_native_desktop::windows_theme::set_dark(
+                                    if !Arc::ptr_eq(&child.presentation.skin, &presentation.skin) {
+                                        Workspace::apply_secondary_window_skin(
+                                            &presentation.skin,
                                             window,
-                                            !presentation.light,
                                         );
                                     }
                                     child.presentation = presentation;
@@ -1965,8 +2025,7 @@ impl Workspace {
             } else {
                 DetachedHeaderStatus::Running
             },
-            bg: self.theme_palette().workspace.canvas,
-            footer: self.theme_palette().footer,
+            skin: self.skin().clone(),
         }
     }
 
@@ -2139,6 +2198,49 @@ impl Workspace {
             .into_any_element()
     }
 
+    pub(super) fn quick_skin_trigger(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.skin().topbar_ext;
+        let open = self.wiring.overlay == Some(Overlay::QuickSkin);
+        self.button(
+            div()
+                .id("quick-skin")
+                .relative()
+                .size(px(28.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(open, |button| button.bg(rgba(colors.icon_active_bg)))
+                .hover(move |button| button.bg(rgba(colors.icon_hover_bg)))
+                .tooltip({
+                    let title = self.locale.text("快捷换肤", "Quick skin switcher");
+                    move |_, cx| cx.new(|_| CardTooltip(title.into())).into()
+                })
+                .child(icon(
+                    "palette",
+                    16.,
+                    rgba(if open {
+                        colors.icon_active_fg
+                    } else {
+                        colors.icon
+                    }),
+                ))
+                .child(measure_trigger(self.wiring.quick_skin_bounds.clone()))
+                .children(wiring_probe_bounds("quick-skin".into())),
+            &self.control_focus["quick-skin"],
+            |this, window, cx| {
+                if this.wiring.overlay == Some(Overlay::QuickSkin) {
+                    this.dismiss_wiring_overlay(window, cx);
+                } else {
+                    this.open_wiring_overlay(Overlay::QuickSkin, window, cx);
+                }
+            },
+            cx,
+        )
+    }
+
     pub(super) fn update_trigger(&self, cx: &Context<Self>) -> impl IntoElement {
         div()
             .relative()
@@ -2147,7 +2249,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(render_update_trigger(
                 &self.runtime_update_view(),
-                self.wiring_dark(),
+                self.skin(),
                 self.update_handler(cx),
             ))
             .child(measure_trigger(self.wiring.update_bounds.clone()))
@@ -3396,6 +3498,7 @@ impl Workspace {
     pub(super) fn wiring_overlay_for_probe(&self) -> Option<&'static str> {
         self.wiring.overlay.map(|overlay| match overlay {
             Overlay::Shortcuts => "shortcuts",
+            Overlay::QuickSkin => "quick skin",
             Overlay::CardMenu => "card menu",
             Overlay::Update => "update",
             Overlay::Egress => "egress",
@@ -3709,6 +3812,57 @@ mod update_push_tests {
             .unwrap();
     }
 
+    #[test]
+    fn quick_skin_button_is_ordered_immediately_left_of_keyboard_button() {
+        use super::*;
+
+        struct Topbar(Entity<Workspace>);
+        impl Render for Topbar {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |view, cx| view.topbar(window, cx))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let handle = cx.add_window(|window, cx| {
+            let (_, events) = async_channel::unbounded();
+            let workspace = cx.new(|cx| {
+                Workspace::with_launch_options(
+                    RuntimeCommands::for_test(),
+                    events,
+                    window,
+                    cx,
+                    None,
+                )
+            });
+            Topbar(workspace)
+        });
+        let bounds = capture_wiring_bounds(|| {
+            cx.update(|cx| {
+                cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+            })
+            .unwrap();
+        });
+        let palette = bounds["quick-skin"];
+        let keyboard = bounds["shortcuts"];
+        assert_eq!(palette.size, keyboard.size);
+        assert_eq!(palette.right(), keyboard.left());
+        handle
+            .update(&mut cx, |topbar, window, cx| {
+                topbar.0.update(cx, |view, cx| {
+                    view.open_wiring_overlay(Overlay::Update, window, cx);
+                    view.open_wiring_overlay(Overlay::QuickSkin, window, cx);
+                    assert!(view.wiring.overlay == Some(Overlay::QuickSkin));
+                    view.open_wiring_overlay(Overlay::Shortcuts, window, cx);
+                    assert!(view.wiring.overlay == Some(Overlay::Shortcuts));
+                    view.open_wiring_overlay(Overlay::QuickSkin, window, cx);
+                    assert!(view.wiring_key(&Keystroke::parse("escape").unwrap(), window, cx));
+                    assert!(view.wiring.overlay.is_none());
+                });
+            })
+            .unwrap();
+    }
+
     fn release() -> update_download::Release {
         update_download::Release {
             version: "99.0.0".into(),
@@ -3923,8 +4077,7 @@ struct DetachedPresentation {
     locale: InterfaceLocale,
     light: bool,
     status: DetachedHeaderStatus,
-    bg: u32,
-    footer: matou_native_desktop::theme_tokens::FooterPalette,
+    skin: Arc<ResolvedSkin>,
 }
 
 impl Render for DetachedCardView {
@@ -3975,7 +4128,7 @@ impl Render for DetachedCardView {
             .relative()
             .flex()
             .flex_col()
-            .bg(rgba(presentation.bg))
+            .bg(rgba(presentation.skin.palette.workspace.canvas))
             .child(
                 div()
                     .flex_none()
@@ -3992,7 +4145,14 @@ impl Render for DetachedCardView {
                         Some(window.is_maximized()),
                         #[cfg(not(target_os = "windows"))]
                         None,
-                        unread.then(|| notification_card_badge(presentation.locale, animate)),
+                        Some(&presentation.skin),
+                        unread.then(|| {
+                            notification_card_badge(
+                                presentation.locale,
+                                animate,
+                                &presentation.skin,
+                            )
+                        }),
                         move |action, _, cx| {
                             if action == DetachedWindowAction::ReturnToMain {
                                 let owner = owner.clone();
@@ -4033,12 +4193,24 @@ impl Render for DetachedCardView {
                     .flex_none()
                     .h(px(PERMISSION_FOOTER_HEIGHT))
                     .border_t_1()
-                    .border_color(rgba(presentation.footer.top_line))
-                    .bg(rgba(presentation.footer.background)),
+                    .border_color(rgba(presentation.skin.palette.footer.top_line))
+                    .bg(rgba(presentation.skin.palette.footer.background)),
             );
         }
         root.when(unread, |root| {
-            root.child(notification_card_frame(px(0.), animate))
+            if presentation.skin.is_custom {
+                let (border, _) =
+                    skin_card_edge(&presentation.skin, window.is_window_active(), true);
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border(px(presentation.skin.card_states.border_width))
+                        .border_color(rgba(border)),
+                )
+            } else {
+                root.child(notification_card_frame(px(0.), animate))
+            }
         })
     }
 }

@@ -1,20 +1,9 @@
-//! Frozen shortcut artwork, its readable contents, and panel lifecycle.
-
-const DARK_MAC: &[u8] = include_bytes!("../assets/shortcuts/dark_mac.png");
-const DARK_WIN: &[u8] = include_bytes!("../assets/shortcuts/dark_win.png");
-const LIGHT_MAC: &[u8] = include_bytes!("../assets/shortcuts/white_mac.png");
-const LIGHT_WIN: &[u8] = include_bytes!("../assets/shortcuts/white_win.png");
+//! Keyboard shortcuts and their native panel lifecycle.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutPlatform {
     Mac,
     Windows,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShortcutTheme {
-    Dark,
-    Light,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +15,6 @@ pub enum ShortcutLocale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortcutPanelModel {
     pub platform: ShortcutPlatform,
-    pub theme: ShortcutTheme,
     pub locale: ShortcutLocale,
 }
 
@@ -34,7 +22,6 @@ pub struct ShortcutPanelModel {
 pub struct ShortcutPanelMessages {
     pub title: &'static str,
     pub close: &'static str,
-    pub image_alt: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +33,7 @@ pub struct ShortcutGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortcutEntry {
     pub label: &'static str,
+    english_label: &'static str,
     mac_keys: &'static [&'static str],
     win_keys: &'static [&'static str],
 }
@@ -53,13 +41,22 @@ pub struct ShortcutEntry {
 impl ShortcutEntry {
     const fn new(
         label: &'static str,
+        english_label: &'static str,
         mac_keys: &'static [&'static str],
         win_keys: &'static [&'static str],
     ) -> Self {
         Self {
             label,
+            english_label,
             mac_keys,
             win_keys,
+        }
+    }
+
+    fn label(self, locale: ShortcutLocale) -> &'static str {
+        match locale {
+            ShortcutLocale::ZhCn => self.label,
+            ShortcutLocale::En => self.english_label,
         }
     }
 
@@ -72,49 +69,93 @@ impl ShortcutEntry {
 }
 
 const SPLITS: &[ShortcutEntry] = &[
-    ShortcutEntry::new("竖向分屏（垂直分割）", &["⌘", "D"], &["Ctrl", "D"]),
+    ShortcutEntry::new(
+        "竖向分屏（垂直分割）",
+        "Split vertically",
+        &["⌘", "D"],
+        &["Ctrl", "D"],
+    ),
     ShortcutEntry::new(
         "横向分屏（水平分割）",
+        "Split horizontally",
         &["⌘", "Shift", "D"],
         &["Ctrl", "Shift", "D"],
     ),
-    ShortcutEntry::new("切换到下一个 pane", &["⌘", "]"], &["Ctrl", "]"]),
-    ShortcutEntry::new("切换到上一个pane", &["⌘", "["], &["Ctrl", "["]),
+    ShortcutEntry::new(
+        "切换到下一个 pane",
+        "Next pane",
+        &["⌘", "]"],
+        &["Ctrl", "]"],
+    ),
+    ShortcutEntry::new(
+        "切换到上一个pane",
+        "Previous pane",
+        &["⌘", "["],
+        &["Ctrl", "["],
+    ),
     ShortcutEntry::new(
         "切换到指定方向的 pane",
+        "Focus pane by direction",
         &["⌘", "Option", "↑/↓/←/→"],
         &["Ctrl", "Alt", "↑/↓/←/→"],
     ),
-    ShortcutEntry::new("关闭当前 pane", &["⌘", "W"], &["Ctrl", "W"]),
+    ShortcutEntry::new("关闭当前 pane", "Close pane", &["⌘", "W"], &["Ctrl", "W"]),
 ];
 
 const TABS: &[ShortcutEntry] = &[
-    ShortcutEntry::new("新建标签页", &["⌘", "T"], &["Ctrl", "T"]),
-    ShortcutEntry::new("关闭标签页", &["⌘", "W"], &["Ctrl", "W"]),
-    ShortcutEntry::new("切换到下一个标签页", &["⌘", "Shift", "]"], &["Ctrl", "Tab"]),
+    ShortcutEntry::new("新建标签页", "New tab", &["⌘", "T"], &["Ctrl", "T"]),
+    ShortcutEntry::new("关闭标签页", "Close tab", &["⌘", "W"], &["Ctrl", "W"]),
+    ShortcutEntry::new(
+        "切换到下一个标签页",
+        "Next tab",
+        &["⌘", "Shift", "]"],
+        &["Ctrl", "Tab"],
+    ),
     ShortcutEntry::new(
         "切换到上一个标签页",
+        "Previous tab",
         &["⌘", "Shift", "["],
         &["Ctrl", "Shift", "Tab"],
     ),
-    ShortcutEntry::new("跳转到指定标签页", &["⌘", "1~9"], &["Ctrl", "1~9"]),
+    ShortcutEntry::new(
+        "跳转到指定标签页",
+        "Jump to tab",
+        &["⌘", "1~9"],
+        &["Ctrl", "1~9"],
+    ),
     ShortcutEntry::new(
         "移动标签页位置",
+        "Move tab",
         &["⌘", "Shift", "←/→"],
         &["Ctrl", "Shift", "PgUp/PgDn"],
     ),
 ];
 
 const FONT_SIZE: &[ShortcutEntry] = &[
-    ShortcutEntry::new("放大字号", &["⌘", "+"], &["Ctrl", "+"]),
-    ShortcutEntry::new("缩小字号", &["⌘", "−"], &["Ctrl", "−"]),
-    ShortcutEntry::new("重置字号", &["⌘", "0"], &["Ctrl", "0"]),
-    ShortcutEntry::new("滚轮缩放", &["⌘", "滚轮"], &["Ctrl", "滚轮"]),
+    ShortcutEntry::new(
+        "放大字号",
+        "Increase font size",
+        &["⌘", "+"],
+        &["Ctrl", "+"],
+    ),
+    ShortcutEntry::new(
+        "缩小字号",
+        "Decrease font size",
+        &["⌘", "−"],
+        &["Ctrl", "−"],
+    ),
+    ShortcutEntry::new("重置字号", "Reset font size", &["⌘", "0"], &["Ctrl", "0"]),
+    ShortcutEntry::new(
+        "滚轮缩放",
+        "Scroll to zoom",
+        &["⌘", "滚轮"],
+        &["Ctrl", "滚轮"],
+    ),
 ];
 
 const OTHER: &[ShortcutEntry] = &[
-    ShortcutEntry::new("换肤", &["⌘", "I"], &["Ctrl", "I"]),
-    ShortcutEntry::new("搜索", &["⌘", "F"], &["Ctrl", "F"]),
+    ShortcutEntry::new("换肤", "Switch theme", &["⌘", "I"], &["Ctrl", "I"]),
+    ShortcutEntry::new("搜索", "Search", &["⌘", "F"], &["Ctrl", "F"]),
 ];
 
 impl ShortcutPanelModel {
@@ -123,48 +164,23 @@ impl ShortcutPanelModel {
             ShortcutLocale::ZhCn => ShortcutPanelMessages {
                 title: "快捷键列表",
                 close: "关闭快捷键列表",
-                image_alt: "快捷键说明",
             },
             ShortcutLocale::En => ShortcutPanelMessages {
                 title: "Keyboard shortcuts",
                 close: "Close keyboard shortcuts",
-                image_alt: "Keyboard shortcut reference",
             },
         }
     }
 
-    /// Both frozen locales use the same platform/theme artwork and its Chinese entries.
     pub fn groups(self) -> [ShortcutGroup; 4] {
-        [
-            ShortcutGroup {
-                title: "分屏管理",
-                entries: SPLITS,
-            },
-            ShortcutGroup {
-                title: "标签页管理",
-                entries: TABS,
-            },
-            ShortcutGroup {
-                title: "终端字号管理",
-                entries: FONT_SIZE,
-            },
-            ShortcutGroup {
-                title: match self.platform {
-                    ShortcutPlatform::Mac => "其他",
-                    ShortcutPlatform::Windows => "换肤",
-                },
-                entries: OTHER,
-            },
-        ]
-    }
-
-    pub fn artwork(self) -> &'static [u8] {
-        match (self.platform, self.theme) {
-            (ShortcutPlatform::Mac, ShortcutTheme::Dark) => DARK_MAC,
-            (ShortcutPlatform::Windows, ShortcutTheme::Dark) => DARK_WIN,
-            (ShortcutPlatform::Mac, ShortcutTheme::Light) => LIGHT_MAC,
-            (ShortcutPlatform::Windows, ShortcutTheme::Light) => LIGHT_WIN,
-        }
+        let titles = match self.locale {
+            ShortcutLocale::ZhCn => ["分屏管理", "标签页", "字号", "其他"],
+            ShortcutLocale::En => ["Split panes", "Tabs", "Font size", "Other"],
+        };
+        std::array::from_fn(|index| ShortcutGroup {
+            title: titles[index],
+            entries: [SPLITS, TABS, FONT_SIZE, OTHER][index],
+        })
     }
 }
 
@@ -230,14 +246,14 @@ mod tests {
 切换到上一个pane|⌘ [
 切换到指定方向的 pane|⌘ Option ↑/↓/←/→
 关闭当前 pane|⌘ W
-标签页管理
+标签页
 新建标签页|⌘ T
 关闭标签页|⌘ W
 切换到下一个标签页|⌘ Shift ]
 切换到上一个标签页|⌘ Shift [
 跳转到指定标签页|⌘ 1~9
 移动标签页位置|⌘ Shift ←/→
-终端字号管理
+字号
 放大字号|⌘ +
 缩小字号|⌘ −
 重置字号|⌘ 0
@@ -253,90 +269,58 @@ mod tests {
 切换到上一个pane|Ctrl [
 切换到指定方向的 pane|Ctrl Alt ↑/↓/←/→
 关闭当前 pane|Ctrl W
-标签页管理
+标签页
 新建标签页|Ctrl T
 关闭标签页|Ctrl W
 切换到下一个标签页|Ctrl Tab
 切换到上一个标签页|Ctrl Shift Tab
 跳转到指定标签页|Ctrl 1~9
 移动标签页位置|Ctrl Shift PgUp/PgDn
-终端字号管理
+字号
 放大字号|Ctrl +
 缩小字号|Ctrl −
 重置字号|Ctrl 0
 滚轮缩放|Ctrl 滚轮
-换肤
+其他
 换肤|Ctrl I
 搜索|Ctrl F";
 
     #[test]
-    fn all_locale_platform_and_theme_combinations_match_the_frozen_panel() {
-        for (locale, chrome) in [
-            (
-                ShortcutLocale::ZhCn,
-                ["快捷键列表", "关闭快捷键列表", "快捷键说明"],
-            ),
-            (
-                ShortcutLocale::En,
-                [
-                    "Keyboard shortcuts",
-                    "Close keyboard shortcuts",
-                    "Keyboard shortcut reference",
-                ],
-            ),
+    fn native_shortcut_groups_keep_the_platform_keys() {
+        for (platform, expected) in [
+            (ShortcutPlatform::Mac, MAC_ENTRIES),
+            (ShortcutPlatform::Windows, WIN_ENTRIES),
         ] {
-            for (platform, theme, artwork_fingerprint) in [
-                (
-                    ShortcutPlatform::Mac,
-                    ShortcutTheme::Dark,
-                    0x91cb41da4a415487,
-                ),
-                (
-                    ShortcutPlatform::Mac,
-                    ShortcutTheme::Light,
-                    0xf0fe923be57aaa91,
-                ),
-                (
-                    ShortcutPlatform::Windows,
-                    ShortcutTheme::Dark,
-                    0x327876b01ec3352c,
-                ),
-                (
-                    ShortcutPlatform::Windows,
-                    ShortcutTheme::Light,
-                    0x50d8149aa3c3e275,
-                ),
-            ] {
-                let model = ShortcutPanelModel {
-                    platform,
-                    theme,
-                    locale,
-                };
-                let messages = model.messages();
-                assert_eq!([messages.title, messages.close, messages.image_alt], chrome);
-
-                let mut lines = Vec::new();
-                for group in model.groups() {
-                    lines.push(group.title.to_owned());
-                    lines.extend(
-                        group.entries.iter().map(|entry| {
-                            format!("{}|{}", entry.label, entry.keys(model).join(" "))
-                        }),
-                    );
-                }
-                let expected = match platform {
-                    ShortcutPlatform::Mac => MAC_ENTRIES,
-                    ShortcutPlatform::Windows => WIN_ENTRIES,
-                };
-                assert_eq!(lines.join("\n"), expected, "{model:?}");
-                let artwork_hash = model
-                    .artwork()
-                    .iter()
-                    .fold(0xcbf29ce484222325_u64, |hash, byte| {
-                        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-                    });
-                assert_eq!(artwork_hash, artwork_fingerprint, "{model:?}");
+            let model = ShortcutPanelModel {
+                platform,
+                locale: ShortcutLocale::ZhCn,
+            };
+            let mut lines = Vec::new();
+            for group in model.groups() {
+                lines.push(group.title.to_owned());
+                lines.extend(group.entries.iter().map(|entry| {
+                    format!(
+                        "{}|{}",
+                        entry.label(model.locale),
+                        entry.keys(model).join(" ")
+                    )
+                }));
             }
+            assert_eq!(lines.join("\n"), expected);
+            let english = ShortcutPanelModel {
+                locale: ShortcutLocale::En,
+                ..model
+            };
+            assert_eq!(
+                english.groups().map(|group| group.title),
+                ["Split panes", "Tabs", "Font size", "Other"]
+            );
+            assert_eq!(
+                english.groups()[0].entries[0].label(english.locale),
+                "Split vertically"
+            );
+            assert_eq!(english.messages().title, "Keyboard shortcuts");
+            assert_eq!(model.messages().title, "快捷键列表");
         }
     }
 
@@ -384,38 +368,94 @@ mod tests {
 }
 
 mod ui {
-    use std::{
-        rc::Rc,
-        sync::{Arc, OnceLock},
-        time::Duration,
-    };
+    use std::{rc::Rc, time::Duration};
 
     use gpui::{prelude::*, *};
 
     use super::*;
-    use crate::ui_text::ui_text;
+    use crate::{
+        skin_engine::{PopoverSurfaceStyles, ResolvedSkin},
+        ui_text::ui_text,
+    };
 
     type CloseHandler = dyn Fn(ShortcutPanelClose, &mut Window, &mut App);
 
-    fn cached_artwork(model: ShortcutPanelModel) -> Arc<Image> {
-        static DARK_MAC: OnceLock<Arc<Image>> = OnceLock::new();
-        static DARK_WIN: OnceLock<Arc<Image>> = OnceLock::new();
-        static LIGHT_MAC: OnceLock<Arc<Image>> = OnceLock::new();
-        static LIGHT_WIN: OnceLock<Arc<Image>> = OnceLock::new();
-        let cache = match (model.platform, model.theme) {
-            (ShortcutPlatform::Mac, ShortcutTheme::Dark) => &DARK_MAC,
-            (ShortcutPlatform::Windows, ShortcutTheme::Dark) => &DARK_WIN,
-            (ShortcutPlatform::Mac, ShortcutTheme::Light) => &LIGHT_MAC,
-            (ShortcutPlatform::Windows, ShortcutTheme::Light) => &LIGHT_WIN,
-        };
-        cache
-            .get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Png,
-                    model.artwork().to_vec(),
-                ))
-            })
-            .clone()
+    fn group_card(
+        group: ShortcutGroup,
+        model: ShortcutPanelModel,
+        colors: PopoverSurfaceStyles,
+    ) -> Div {
+        let surface = rgba(colors.background).blend(rgba(colors.hover_bg));
+        let edge = rgba(colors.border);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(11.))
+            .rounded(px(8.))
+            .bg(surface)
+            .border_1()
+            .border_color(edge)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(colors.text))
+                    .pb(px(3.))
+                    .child(ui_text(group.title)),
+            )
+            .children(group.entries.iter().map(|entry| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .min_h(px(25.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(rgba(colors.text))
+                            .child(ui_text(entry.label(model.locale))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(4.))
+                            .max_w(relative(0.58))
+                            .children(entry.keys(model).iter().map(|key| {
+                                let key = if *key == "滚轮" && model.locale == ShortcutLocale::En
+                                {
+                                    "Scroll"
+                                } else {
+                                    *key
+                                };
+                                div()
+                                    .h(px(21.))
+                                    .min_w(px(22.))
+                                    .px(px(5.))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .whitespace_nowrap()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_b(px(2.))
+                                    .border_color(edge)
+                                    .bg(rgba(colors.background))
+                                    .text_color(rgba(colors.selected_text))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(ui_text(key))
+                            })),
+                    )
+            }))
     }
 
     fn opening_animation() -> Animation {
@@ -440,6 +480,7 @@ mod ui {
     #[derive(IntoElement)]
     struct ShortcutDialog {
         model: ShortcutPanelModel,
+        colors: PopoverSurfaceStyles,
         focus: FocusHandle,
         on_close: Rc<CloseHandler>,
         scale: f32,
@@ -448,14 +489,14 @@ mod ui {
     impl RenderOnce for ShortcutDialog {
         fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
             let messages = self.model.messages();
-            let (background, title_color) = match self.model.theme {
-                ShortcutTheme::Dark => (rgb(0x1e1e1e), rgb(0xd1d1d1)),
-                ShortcutTheme::Light => (rgb(0xffffff), rgb(0x2f3547)),
-            };
+            let colors = self.colors;
+            let background = rgba(colors.background);
+            let title_color = rgba(colors.text);
+            let close_color = rgba(colors.muted);
+            let close_hover = rgba(colors.hover_bg);
             let scaled = |value| px(value * self.scale);
             let viewport = window.viewport_size();
             let width = (viewport.width * 0.9).min(px(800.)) * self.scale;
-            let artwork_width = (width - scaled(40.)).max(px(0.));
 
             let close = div()
                 .id("shortcut-panel-close")
@@ -466,12 +507,12 @@ mod ui {
                 .justify_center()
                 .size(scaled(24.))
                 .rounded(scaled(6.))
-                .text_color(rgb(0x7b7b7b))
+                .text_color(close_color)
                 .text_size(scaled(24.))
                 .font_weight(FontWeight(300.))
                 .line_height(scaled(24.))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgba(0x80808026)))
+                .hover(move |style| style.bg(close_hover))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     (self.on_close)(ShortcutPanelClose::Button, window, cx);
@@ -496,6 +537,7 @@ mod ui {
                 )
                 .child(close);
 
+            let groups = self.model.groups();
             let content = div()
                 .id("shortcut-panel-content")
                 .flex()
@@ -503,15 +545,22 @@ mod ui {
                 .flex_shrink()
                 .min_h_0()
                 .overflow_y_scroll()
+                .gap(px(10.))
                 .px(scaled(20.))
-                .child(
-                    img(cached_artwork(self.model))
-                        .id("shortcut-panel-artwork")
+                .pb(scaled(16.))
+                .children(groups.chunks(2).map(|pair| {
+                    div()
+                        .flex()
                         .flex_none()
-                        .w(artwork_width)
-                        .h(artwork_width * (1216. / 1520.))
-                        .with_fallback(move || ui_text(messages.image_alt).into_any_element()),
-                );
+                        .gap(px(10.))
+                        .when(width < px(540.), |row| row.flex_col())
+                        .when(width >= px(540.), |row| row.items_start())
+                        .children(
+                            pair.iter()
+                                .copied()
+                                .map(|group| group_card(group, self.model, colors)),
+                        )
+                }));
 
             div()
                 .flex()
@@ -519,11 +568,18 @@ mod ui {
                 .flex_col()
                 .w(width)
                 .max_h(viewport.height * 0.85 * self.scale)
-                .pb(scaled(32.))
                 .rounded(scaled(12.))
                 .overflow_hidden()
                 .occlude()
                 .bg(background)
+                .border_1()
+                .border_color(rgba(colors.border))
+                .shadow(vec![BoxShadow {
+                    color: rgba(colors.shadow).into(),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(30.),
+                    spread_radius: px(0.),
+                }])
                 .child(header)
                 .child(content)
         }
@@ -534,6 +590,7 @@ mod ui {
     pub fn shortcut_panel(
         state: &ShortcutPanelState,
         model: ShortcutPanelModel,
+        skin: &ResolvedSkin,
         focus: &FocusHandle,
         on_close: impl Fn(ShortcutPanelClose, &mut Window, &mut App) + 'static,
     ) -> Option<Div> {
@@ -555,6 +612,7 @@ mod ui {
 
         let panel = ShortcutDialog {
             model,
+            colors: skin.popover,
             focus: focus.clone(),
             on_close: on_close.clone(),
             scale: 1.0,

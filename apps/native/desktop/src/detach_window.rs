@@ -265,7 +265,7 @@ mod view {
         on_action: impl Fn(DetachedWindowAction, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
         detached_window_header_with_notification(
-            title, locale, status, light, None, None, on_action,
+            title, locale, status, light, None, None, None, on_action,
         )
     }
 
@@ -286,6 +286,7 @@ mod view {
             light,
             Some(maximized),
             None,
+            None,
             on_action,
         )
     }
@@ -296,6 +297,7 @@ mod view {
         status: DetachedHeaderStatus,
         light: bool,
         maximized: Option<bool>,
+        skin: Option<&crate::skin_engine::ResolvedSkin>,
         notification_badge: Option<gpui::AnyElement>,
         on_action: impl Fn(DetachedWindowAction, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
@@ -312,14 +314,39 @@ mod view {
         } else {
             DETACHED_HEADER_RIGHT_INSET
         };
-        let border = if light { rgb(0xe8e8e8) } else { rgb(0x252a33) };
-        let background = if light { rgb(0xffffff) } else { rgb(0x11151c) };
-        let foreground = if light { rgb(0x2f3547) } else { rgb(0xdce3ef) };
-        let status_color = if light { rgb(0x606572) } else { rgb(0x748096) };
-        let button_border = if light { rgb(0xe8e8e8) } else { rgb(0x35415a) };
-        let button_background = if light { rgb(0xf7f8fa) } else { rgb(0x1a2333) };
-        let button_text = if light { rgb(0x2f3547) } else { rgb(0xcbd8f1) };
-        let button_hover = if light { rgb(0xf0f2f5) } else { rgb(0x202b42) };
+        let custom = skin.filter(|skin| skin.is_custom);
+        let border = custom.map_or_else(
+            || if light { rgb(0xe8e8e8) } else { rgb(0x252a33) },
+            |skin| rgba(skin.palette.chrome.divider),
+        );
+        let background = custom.map_or_else(
+            || if light { rgb(0xffffff) } else { rgb(0x11151c) },
+            |skin| rgba(skin.palette.chrome.background),
+        );
+        let foreground = custom.map_or_else(
+            || if light { rgb(0x2f3547) } else { rgb(0xdce3ef) },
+            |skin| rgba(skin.palette.chrome.text),
+        );
+        let status_color = custom.map_or_else(
+            || if light { rgb(0x606572) } else { rgb(0x748096) },
+            |skin| rgba(skin.topbar_ext.path_text),
+        );
+        let button_border = custom.map_or_else(
+            || if light { rgb(0xe8e8e8) } else { rgb(0x35415a) },
+            |skin| rgba(skin.popover.border),
+        );
+        let button_background = custom.map_or_else(
+            || if light { rgb(0xf7f8fa) } else { rgb(0x1a2333) },
+            |skin| rgba(skin.popover.selected_bg),
+        );
+        let button_text = custom.map_or_else(
+            || if light { rgb(0x2f3547) } else { rgb(0xcbd8f1) },
+            |skin| rgba(skin.popover.text),
+        );
+        let button_hover = custom.map_or_else(
+            || if light { rgb(0xf0f2f5) } else { rgb(0x202b42) },
+            |skin| rgba(skin.topbar_ext.icon_hover_bg),
+        );
 
         let header = div();
         #[cfg(debug_assertions)]
@@ -408,8 +435,22 @@ mod view {
             );
         #[cfg(target_os = "windows")]
         let header = if let Some(maximized) = maximized {
+            let official;
+            let skin = if let Some(skin) = skin {
+                skin
+            } else {
+                official = crate::skin_engine::resolve_builtin_skin(
+                    if light {
+                        crate::theme_tokens::AppTheme::Light
+                    } else {
+                        crate::theme_tokens::AppTheme::Dark
+                    },
+                    0,
+                );
+                &official
+            };
             header.child(crate::windows_titlebar::windows_caption_controls(
-                42., !light, maximized,
+                42., skin, maximized,
             ))
         } else {
             header
