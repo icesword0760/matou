@@ -51,6 +51,15 @@ mod workspace {
     include!("../src/workspace.rs");
 
     impl Workspace {
+        pub(super) fn new_for_settings_probe(
+            commands: RuntimeCommands,
+            events: async_channel::Receiver<BridgeEvent>,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            Self::with_launch_options(commands, events, window, cx, None)
+        }
+
         pub(super) fn expose_settings_fixture(&mut self, hidden: bool) {
             if hidden {
                 // Give hidden assertions a stable locale while keeping language changes enabled.
@@ -676,7 +685,8 @@ mod probe {
                 },
                 |window, cx| {
                     cx.new(|cx| {
-                        let mut workspace = Workspace::new(commands, incoming, window, cx);
+                        let mut workspace =
+                            Workspace::new_for_settings_probe(commands, incoming, window, cx);
                         workspace.expose_settings_fixture(visible_state.is_none());
                         workspace
                     })
@@ -3510,6 +3520,187 @@ mod probe {
         }
     }
 
+    fn verify_tier_badges(
+        cx: &mut AsyncApp,
+        width: f32,
+        english: bool,
+        tiers: usize,
+        visible: Option<&str>,
+    ) -> WindowHandle<Workspace> {
+        let root = probe_root("tier-badges");
+        let dark = visible.is_some_and(|name| name.ends_with("-dark"));
+        write_theme_preference(
+            &root,
+            if dark {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            },
+        )
+        .unwrap();
+        let (window, sink) = cx
+            .update(|cx| open_window_sized(visible, size(px(width), px(880.)), cx))
+            .unwrap();
+        window
+            .update(cx, |view, window, cx| {
+                view.load_capture_fixture_for_locale(
+                    root,
+                    window,
+                    if english {
+                        LocalePreference::English
+                    } else {
+                        LocalePreference::Chinese
+                    },
+                );
+                view.open_settings(window, cx);
+            })
+            .unwrap();
+
+        let mut reads = (None, None, None);
+        for command in std::iter::from_fn(|| sink.try_recv().ok()) {
+            match command {
+                Command::GetProviderSettings { request_id } => reads.0 = Some(request_id),
+                Command::GetClaudeRoleAssignments { request_id } => reads.1 = Some(request_id),
+                Command::GetClaudeModelPreferences { request_id } => reads.2 = Some(request_id),
+                _ => {}
+            }
+        }
+        let (provider_read, allocation_read, compaction_read) = reads;
+        let mut relay = row(
+            "relay",
+            if english {
+                "Studio subscription · International production relay"
+            } else {
+                "工作室团队订阅 · 跨区域长上下文生产专线"
+            },
+        );
+        relay["kind"] = json!("subscription");
+        relay["modelMapping"] = json!({"opus":"probe-model", "fable":"probe-model"});
+        relay["subscription"] = json!({
+            "provider":"codex",
+            "account":{"status":"needs-sign-in", "email":"studio@example.invalid", "plan":"Team"}
+        });
+        let roles = match tiers {
+            2 => json!({"opus":{"providerId":"relay", "model":"probe-model"},
+                "sonnet":{"providerId":"sonnet", "model":"probe-model"}}),
+            3 => json!({"opus":{"providerId":"relay", "model":"probe-model"},
+                "sonnet":{"providerId":"relay", "model":"probe-model"}}),
+            4 => json!({}),
+            _ => unreachable!(),
+        };
+        window.update(cx, |view, window, cx| {
+            view.provider_reply(result(provider_read.unwrap(), snapshot(vec![
+                relay, row("sonnet", "DeepSeek"), row("search", "Web Search API"),
+                row("compaction", "Compaction API"),
+            ], if tiers == 4 { "relay" } else { "sonnet" })), window, cx);
+            view.assignment_reply(ClaudeRoleAssignmentsReply {
+                request_id: allocation_read.unwrap(),
+                assignments: Some(serde_json::from_value(roles).unwrap()),
+                web_search: Some(Some(serde_json::from_value(json!({
+                    "providerId":"search", "model":"probe-model",
+                })).unwrap())),
+                error: None,
+            }, window, cx);
+            view.compaction_reply(ClaudeModelPreferencesReply {
+                roles: ClaudeRoleAssignmentsReply {
+                    request_id: compaction_read.unwrap(), assignments: None, web_search: None, error: None,
+                },
+                compaction: Some(json!({"mode":"custom","providerId":"compaction","model":"probe-model"})),
+            }, window, cx);
+        }).unwrap();
+
+        let frame = probe_provider_editor(|| draw(window, cx));
+        let expected = match (english, tiers) {
+            (true, 2) => "Used by Opus · Fable",
+            (true, 3) => "Used by Opus · Fable · Sonnet",
+            (true, 4) => "Used by all 4 tiers",
+            (false, 2) => "用于 Opus · Fable",
+            (false, 3) => "用于 Opus · Fable · Sonnet",
+            (false, 4) => "用于全部 4 档",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            frame.labels.get("provider-tiers-relay").map(String::as_str),
+            Some(expected)
+        );
+        assert_eq!(
+            frame
+                .labels
+                .get("provider-tiers-sonnet")
+                .map(String::as_str),
+            match (english, tiers) {
+                (true, 2) => Some("Used by Sonnet · Haiku"),
+                (false, 2) => Some("用于 Sonnet · Haiku"),
+                (true, 3) => Some("Used by Haiku"),
+                (false, 3) => Some("用于 Haiku"),
+                _ => None,
+            }
+        );
+        assert!(!frame.bounds.contains_key("provider-tiers-search"));
+        assert!(!frame.bounds.contains_key("provider-tiers-compaction"));
+        assert_eq!(
+            frame.labels["provider-status-relay"],
+            if english {
+                "Sign-in required"
+            } else {
+                "需要重新登录"
+            }
+        );
+        let actions = frame.bounds["provider-actions-relay"];
+        let row = frame.bounds["provider-row-relay"];
+        let name = frame.bounds["provider-name-relay"];
+        assert!(
+            name.size.width >= px(100.) && name.size.height <= px(54.),
+            "{width}pt provider name collapsed or overflowed: {name:?}"
+        );
+        for part in [
+            "provider-name-relay",
+            "provider-window-badge-relay",
+            "provider-tiers-relay",
+            "provider-status-relay",
+            "provider-actions-relay",
+        ] {
+            let bounds = frame.bounds[part];
+            assert!(
+                bounds.left() >= row.left() && bounds.right() <= row.right(),
+                "{width}pt {part}: {bounds:?} outside {row:?}"
+            );
+            assert!(
+                bounds.bottom() <= row.bottom(),
+                "{width}pt {part}: {bounds:?} outside {row:?}"
+            );
+            if part != "provider-actions-relay" {
+                assert!(
+                    bounds.right() <= actions.left() || bounds.bottom() <= actions.top(),
+                    "{width}pt {part} overlaps actions: {bounds:?}, {actions:?}"
+                );
+            }
+            if part != "provider-name-relay" {
+                assert!(
+                    name.right() <= bounds.left() || name.bottom() <= bounds.top(),
+                    "{width}pt provider name overlaps {part}: {name:?}, {bounds:?}"
+                );
+            }
+        }
+        if visible.is_none() && tiers == 3 {
+            update_shell(window, cx, |shell, _, cx| {
+                shell.diagnostics_assignment_action(
+                    &AssignmentAction::Provider(2, "sonnet".into()),
+                    cx,
+                );
+            });
+            assert_eq!(
+                probe_provider_editor(|| draw(window, cx)).labels["provider-tiers-relay"],
+                expected
+            );
+        }
+        println!(
+            "Tier badges {width}pt, {}: {expected}, zero-tier exclusions, sign-in and action bounds",
+            if english { "English" } else { "Chinese" }
+        );
+        window
+    }
+
     fn provider_logo_capture(state: &str, cx: &mut App) {
         let (scene, mode) = state.rsplit_once('-').unwrap();
         let dark = mode == "dark";
@@ -3734,6 +3925,46 @@ mod probe {
 
     pub(super) fn run() {
         let args = std::env::args().skip(1).collect::<Vec<_>>();
+        if let Ok(mode) = std::env::var("MATOU_TIER_BADGE_PROBE") {
+            Application::new().with_assets(NativeAssets).run(move |cx| {
+                if mode != "verify" {
+                    cx.activate(true);
+                }
+                cx.spawn(async move |cx| {
+                    if mode == "verify" {
+                        for width in [720., 900., 1180.] {
+                            for english in [false, true] {
+                                for tiers in [2, 3, 4] {
+                                    verify_tier_badges(cx, width, english, tiers, None)
+                                        .update(cx, |_, window, _| window.remove_window())
+                                        .unwrap();
+                                }
+                            }
+                        }
+                        cx.update(|cx| cx.quit()).unwrap();
+                    } else {
+                        let settings: Vec<_> = mode.split('-').collect();
+                        let [width, locale, tiers, theme] = settings.as_slice() else {
+                            panic!("Expected width-locale-tiers-theme");
+                        };
+                        assert!(
+                            matches!(*locale, "zh" | "en") && matches!(*theme, "light" | "dark")
+                        );
+                        let name = format!("settings-tier-badges-{mode}");
+                        let window = verify_tier_badges(
+                            cx,
+                            width.parse().unwrap(),
+                            *locale == "en",
+                            tiers.parse().unwrap(),
+                            Some(&name),
+                        );
+                        capture_visible_window(window.into(), &name, cx).await;
+                    }
+                })
+                .detach();
+            });
+            return;
+        }
         let subscription_only = std::env::var("MATOU_SETTINGS_SUBSCRIPTION_ONLY").as_deref()
             == Ok("verify");
         let state = match args.as_slice() {

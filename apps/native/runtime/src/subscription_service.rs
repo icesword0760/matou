@@ -588,6 +588,15 @@ impl SubscriptionService {
                 ids.iter().all(|id| registered.contains(&id.as_str()))
             })?;
         }
+        let mut catalog_models = models
+            .iter()
+            .map(|model| (model.id.clone(), model.id.clone()))
+            .collect::<BTreeMap<_, _>>();
+        catalog_models.extend(
+            plan.aliases
+                .iter()
+                .map(|alias| (alias.alias.clone(), alias.name.clone())),
+        );
         self.manager
             .remember_aliases(plan.alias_provider(), plan.aliases);
         let models = CLAUDE_ROLES.map(|role| plan.env[&role_model_env_key(role)].clone());
@@ -605,6 +614,7 @@ impl SubscriptionService {
             );
         Ok(PreparedSubscriptionLaunch {
             models,
+            catalog_models,
             environment,
             clear_environment: plan.clear_env,
             settings,

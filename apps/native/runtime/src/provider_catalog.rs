@@ -845,7 +845,7 @@ fn preview_page(
     let mut events = VecDeque::with_capacity(limit);
     let mut last_before_start = None;
     let mut compact_boundary = None;
-    while let Some(row) = read_row(&mut reader, &mut line, skipped, false)? {
+    while let Some(mut row) = read_row(&mut reader, &mut line, skipped, false)? {
         observe_workspace_origin(&mut effective_origin, &row);
         if start.is_none() && row["type"] == "system" && row["subtype"] == "compact_boundary" {
             compact_boundary = row
@@ -853,16 +853,24 @@ fn preview_page(
                 .cloned()
                 .map(|timestamp| (total, timestamp));
         }
-        let Some(mut event) = preview_event(&row) else {
+        let content = &row["message"]["content"];
+        if row["type"] == "api-request-blob"
+            || !preview_fragments(content).any(|fragment| fragment.has_text())
+        {
             continue;
-        };
+        }
         total += 1;
-        event.index = total;
-        event.timestamp = row.get("timestamp").cloned();
-        event.is_compact_summary = row["isCompactSummary"] == true;
+        // Count all eligible events, but only format tool payloads once we know
+        // the final page. Serializing the discarded payloads can dominate a read.
+        let mut keep = || PageEvent {
+            index: total,
+            message: row["message"].take(),
+            timestamp: row.get_mut("timestamp").map(Value::take),
+            is_compact_summary: row["isCompactSummary"] == true,
+        };
         if let Some(start) = start {
             if total < start {
-                last_before_start = Some(event);
+                last_before_start = Some(keep());
                 continue;
             }
             if events.len() == limit {
@@ -872,7 +880,7 @@ fn preview_page(
         } else if events.len() == limit {
             events.pop_front();
         }
-        events.push_back(event);
+        events.push_back(keep());
     }
     // A file without an origin can only return an empty page.
     match effective_origin {
@@ -883,21 +891,27 @@ fn preview_page(
     if let Some(last) = last_before_start {
         events.push_back(last);
     }
-    for event in &mut events {
-        event.timestamp = event
-            .timestamp
-            .take()
-            .and_then(|date| preview_timestamp(date, timestamp));
-    }
-    let start_event_index = events.front().map_or(0, |event| event.index);
-    let end_event_index = events.back().map_or(0, |event| event.index + 1);
+    let mut events: Vec<_> = events
+        .into_iter()
+        .filter_map(|row| {
+            let mut event = preview_message(&row.message)?;
+            event.index = row.index;
+            event.timestamp = row
+                .timestamp
+                .and_then(|date| preview_timestamp(date, timestamp));
+            event.is_compact_summary = row.is_compact_summary;
+            Some(event)
+        })
+        .collect();
+    let start_event_index = events.first().map_or(0, |event| event.index);
+    let end_event_index = events.last().map_or(0, |event| event.index + 1);
     // The latest window carries its compaction marker alongside the page.
     // It does not consume a transcript index or a slot in the message window.
     if total > 0
         && let Some((index, timestamp_value)) = compact_boundary
         && let Some(time) = preview_timestamp(timestamp_value, timestamp)
     {
-        events.push_back(PreviewEvent {
+        events.push(PreviewEvent {
             index: index.max(1),
             kind: "system",
             role: None,
@@ -909,7 +923,7 @@ fn preview_page(
         });
     }
     Ok(Some(SessionDetail {
-        events: events.into(),
+        events,
         page: EventPage {
             start_event_index,
             end_event_index,
@@ -920,11 +934,62 @@ fn preview_page(
     }))
 }
 
+struct PageEvent {
+    index: usize,
+    message: Value,
+    timestamp: Option<Value>,
+    is_compact_summary: bool,
+}
+
+enum PreviewFragment<'a> {
+    Text(&'a str),
+    ToolUse(&'a str, Option<&'a Value>),
+    ToolResult(Option<&'a Value>),
+}
+
+impl PreviewFragment<'_> {
+    fn has_text(&self) -> bool {
+        match self {
+            Self::Text(text) => !trim_preview(text).is_empty(),
+            Self::ToolResult(Some(value)) => value
+                .as_str()
+                .is_none_or(|text| !trim_preview(text).is_empty()),
+            Self::ToolUse(..) => true,
+            Self::ToolResult(None) => false,
+        }
+    }
+}
+
+fn preview_fragments(content: &Value) -> impl Iterator<Item = PreviewFragment<'_>> {
+    content
+        .as_str()
+        .map(PreviewFragment::Text)
+        .into_iter()
+        .chain(
+            content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|block| match block["type"].as_str()? {
+                    "text" => block["text"].as_str().map(PreviewFragment::Text),
+                    "tool_use" => Some(PreviewFragment::ToolUse(
+                        block["name"].as_str()?,
+                        block.get("input"),
+                    )),
+                    "tool_result" => Some(PreviewFragment::ToolResult(block.get("content"))),
+                    _ => None,
+                }),
+        )
+}
+
 fn preview_event(row: &Value) -> Option<PreviewEvent> {
     if row["type"] == "api-request-blob" {
         return None;
     }
-    let message = &row["message"];
+    preview_message(&row["message"])
+}
+
+fn preview_message(message: &Value) -> Option<PreviewEvent> {
     let role = match message["role"].as_str() {
         Some("user") => Some("user"),
         Some("assistant") => Some("assistant"),
@@ -933,17 +998,12 @@ fn preview_event(row: &Value) -> Option<PreviewEvent> {
     let content = &message["content"];
     let mut text = String::new();
     let mut tool_name = None;
-    if let Some(content) = content.as_str() {
-        text.push_str(content);
-    }
-    for block in content.as_array().into_iter().flatten() {
-        let part: Cow<'_, str> = match block["type"].as_str() {
-            Some("text") => block["text"].as_str().unwrap_or_default().into(),
-            Some("tool_use") if let Some(name) = block["name"].as_str() => {
+    for fragment in preview_fragments(content) {
+        let part: Cow<'_, str> = match fragment {
+            PreviewFragment::Text(text) => text.into(),
+            PreviewFragment::ToolUse(name, input) => {
                 tool_name.get_or_insert(name);
-                let input = block
-                    .get("input")
-                    .map_or_else(|| "undefined".into(), Value::to_string);
+                let input = input.map_or_else(|| "undefined".into(), Value::to_string);
                 let name = name.trim_start_matches(is_preview_space);
                 if name.is_empty() {
                     input.into()
@@ -951,15 +1011,14 @@ fn preview_event(row: &Value) -> Option<PreviewEvent> {
                     format!("{name} {input}").into()
                 }
             }
-            Some("tool_result") => {
+            PreviewFragment::ToolResult(content) => {
                 tool_name.get_or_insert("tool_result");
-                match block.get("content") {
+                match content {
                     Some(Value::String(content)) => content.as_str().into(),
                     Some(content) => content.to_string().into(),
                     None => continue,
                 }
             }
-            _ => continue,
         };
         if !part.is_empty() {
             if !text.is_empty() {
@@ -2671,6 +2730,69 @@ mod tests {
         let earlier = read(Some(1)).map_err(anyhow::Error::msg)?;
         assert_eq!(earlier.events.len(), 1);
         assert!(earlier.page.has_later);
+        Ok(())
+    }
+
+    #[test]
+    fn latest_preview_reads_large_claude_transcripts_within_the_scroll_budget() -> anyhow::Result<()>
+    {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().canonicalize()?;
+        let projects = cwd.join("projects");
+        let bucket = projects.join(encode(&cwd));
+        fs::create_dir_all(&bucket)?;
+        let path = bucket.join("large.jsonl");
+        let mut file = io::BufWriter::new(File::create(&path)?);
+        let result = json!(vec![
+            json!({"type": "text", "text": "tool output ".repeat(4)});
+            350
+        ]);
+        let expected_tool_text = result.to_string();
+        let older = json!({
+            "cwd": cwd, "type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": result}
+            ]},
+        });
+        let older = older.to_string();
+        for _ in 0..2626 {
+            writeln!(file, "{older}")?;
+        }
+        writeln!(file, "{}", transcript(&cwd, json!(2627)))?;
+        file.flush()?;
+        let size = path.metadata()?.len();
+        assert!(size >= 64 * 1024 * 1024);
+
+        let begin = Instant::now();
+        let latest = detail(
+            Some(&projects),
+            cwd.to_str().unwrap(),
+            "large",
+            None,
+            Some(200),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let elapsed = begin.elapsed();
+        eprintln!(
+            "Latest page, {:.1} MiB / 2627 lines: {:.3} s",
+            size as f64 / 1048576.,
+            elapsed.as_secs_f64()
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "latest page took {elapsed:?}"
+        );
+        assert_eq!(latest.page.total, 2627);
+        assert_eq!(latest.page.start_event_index, 2428);
+        assert_eq!(latest.page.end_event_index, 2628);
+        assert_eq!(latest.events.len(), 200);
+        assert_eq!(latest.events[0].kind, "tool");
+        assert_eq!(latest.events[0].text, expected_tool_text);
+        assert_eq!(latest.events[199].timestamp, Some(json!(2627)));
         Ok(())
     }
 

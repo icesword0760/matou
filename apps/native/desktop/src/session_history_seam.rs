@@ -28,9 +28,10 @@ mod markdown;
 #[path = "session_history_markdown_render.rs"]
 mod markdown_render;
 
-pub(super) const WHEEL_SETTLE: Duration = Duration::from_millis(120);
+pub(super) const WHEEL_SETTLE: Duration = Duration::from_millis(220);
+const UNPHASED_PIXEL_WHEEL_PAUSE: Duration = Duration::from_millis(500);
 pub(super) const FALSE_START: Duration = Duration::from_millis(200);
-pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const PAGE_SIZE: i64 = 200;
 const COLLAPSED_CHARS: usize = 4_000;
 const EXPANDED_CHARS: usize = 20_000;
@@ -109,12 +110,55 @@ pub(super) struct WheelProbe {
     serial: u64,
     waiting: Option<(u64, u64)>,
     previous_quiet: Option<u64>,
+    last_wheel: Option<Instant>,
+    touch_phase: Option<gpui::TouchPhase>,
+    fresh_intent: bool,
+    queued: bool,
 }
 
 impl WheelProbe {
     pub fn reset(&mut self) {
         self.waiting = None;
         self.previous_quiet = None;
+        self.fresh_intent = false;
+        self.queued = false;
+    }
+
+    // A precise wheel can come from a trackpad or a device that reports pixels
+    // without touch phases. Keep the tail of a known touch out of the probe.
+    pub fn note_wheel(&mut self, phase: Option<gpui::TouchPhase>, now: Instant) {
+        let pause = self
+            .last_wheel
+            .replace(now)
+            .map(|last| now.saturating_duration_since(last));
+        let new_burst = pause.is_none_or(|pause| pause >= WHEEL_SETTLE);
+        match phase {
+            Some(gpui::TouchPhase::Started) => {
+                self.fresh_intent |=
+                    !matches!(self.touch_phase, Some(gpui::TouchPhase::Started)) || new_burst;
+                self.touch_phase = phase;
+            }
+            Some(gpui::TouchPhase::Ended) => {
+                self.touch_phase = phase;
+                self.fresh_intent = false;
+            }
+            Some(gpui::TouchPhase::Moved) => {
+                if !matches!(self.touch_phase, Some(gpui::TouchPhase::Started))
+                    && pause.is_none_or(|pause| pause >= UNPHASED_PIXEL_WHEEL_PAUSE)
+                {
+                    if self.touch_phase.take().is_some() {
+                        // Begin a new pair after a touch tail and a long pause.
+                        self.reset();
+                    }
+                    self.fresh_intent = true;
+                }
+            }
+            None => self.fresh_intent |= new_burst,
+        }
+    }
+
+    pub fn take_intent(&mut self) -> bool {
+        std::mem::take(&mut self.fresh_intent)
     }
 
     pub fn start(&mut self, fingerprint: u64) -> Option<u64> {
@@ -124,6 +168,25 @@ impl WheelProbe {
         self.serial += 1;
         self.waiting = Some((self.serial, fingerprint));
         Some(self.serial)
+    }
+
+    pub fn start_independent(&mut self, fingerprint: u64) -> Option<u64> {
+        if let Some((_, before)) = self.waiting {
+            if before == fingerprint {
+                // Two short, distinct swipes can arrive before the first timer.
+                self.queued = true;
+                return None;
+            }
+            self.reset();
+        }
+        self.start(fingerprint)
+    }
+
+    pub fn start_queued(&mut self, fingerprint: u64) -> Option<u64> {
+        if self.waiting.is_none() && std::mem::take(&mut self.queued) {
+            return self.start(fingerprint);
+        }
+        None
     }
 
     pub fn observe(&mut self, fingerprint: u64) {
@@ -139,7 +202,11 @@ impl WheelProbe {
     }
 
     pub fn settled(&mut self, serial: u64, fingerprint: u64) -> bool {
-        if self.waiting != Some((serial, fingerprint)) {
+        let Some((_, before)) = self.waiting.filter(|(waiting, _)| *waiting == serial) else {
+            return false;
+        };
+        if before != fingerprint {
+            self.reset();
             return false;
         }
         self.waiting = None;
@@ -417,6 +484,15 @@ pub(super) fn fingerprint(screen: &Screen, input_rows: usize) -> u64 {
         normalized(&line).hash(&mut hash);
     }
     hash.finish()
+}
+
+pub(super) fn claude_is_busy(screen: &Screen, input_rows: usize) -> bool {
+    screen_lines(screen, screen.rows)
+        .skip(screen.rows.saturating_sub(input_rows.max(6)))
+        .any(|line| {
+            let line = line.to_ascii_lowercase();
+            line.contains("esc to interrupt") || line.contains("esc to cancel")
+        })
 }
 
 fn normalized(text: &str) -> String {
@@ -948,7 +1024,11 @@ impl HistoryView {
     }
 
     pub fn visible(&self) -> bool {
-        self.ready || self.is_jump() || self.retry == Some(Page::Latest)
+        self.ready || self.is_jump() || (!self.live() && self.retry == Some(Page::Latest))
+    }
+
+    pub fn live_latest_failed(&self) -> bool {
+        !self.ready && self.live() && !self.is_jump() && self.retry == Some(Page::Latest)
     }
 
     pub fn at_bottom(&self) -> bool {
@@ -1604,11 +1684,12 @@ fn div_prefix(prefix: &'static str) -> gpui::Div {
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Retry,
+    DismissFailure,
     Tool(i64),
     Text(i64),
 }
 
-fn click(
+pub(super) fn click(
     surface: &WeakEntity<TerminalSurface>,
     action: Action,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -1714,6 +1795,84 @@ mod tests {
         assert!(!probe.settled(first_again, 7));
         let second = probe.start(7).unwrap();
         assert!(probe.settled(second, 7));
+    }
+
+    #[test]
+    fn trackpad_momentum_never_counts_as_the_second_upward_gesture() {
+        use gpui::TouchPhase::{Ended, Moved, Started};
+
+        let mut probe = WheelProbe::default();
+        let t = Instant::now();
+        probe.note_wheel(Some(Started), t);
+        // A begin event can have zero delta. The intent lasts until a wheel
+        // actually reaches the terminal.
+        probe.note_wheel(Some(Moved), t + Duration::from_millis(12));
+        assert!(probe.take_intent());
+        let first = probe.start(5).unwrap();
+        probe.note_wheel(Some(Ended), t + Duration::from_millis(84));
+        assert!(!probe.settled(first, 5));
+        for gap in [250, 380, 650] {
+            probe.note_wheel(Some(Moved), t + Duration::from_millis(gap));
+            assert!(!probe.take_intent(), "momentum at {gap} ms");
+        }
+        probe.note_wheel(Some(Started), t + Duration::from_millis(690));
+        assert!(probe.take_intent());
+        let second = probe.start(5).unwrap();
+        assert!(probe.settled(second, 5));
+    }
+
+    #[test]
+    fn phaseless_wheel_requires_a_pause_between_bursts() {
+        let mut probe = WheelProbe::default();
+        let t = Instant::now();
+        probe.note_wheel(None, t);
+        assert!(probe.take_intent());
+        let first = probe.start(5).unwrap();
+        probe.note_wheel(None, t + Duration::from_millis(140));
+        assert!(!probe.take_intent());
+        assert!(!probe.settled(first, 5));
+        probe.note_wheel(None, t + Duration::from_millis(280));
+        assert!(!probe.take_intent());
+        probe.note_wheel(None, t + Duration::from_millis(510));
+        assert!(probe.take_intent());
+        let second = probe.start(5).unwrap();
+        assert!(probe.settled(second, 5));
+    }
+
+    #[test]
+    fn pixel_wheels_with_no_touch_phases_require_a_longer_pause() {
+        let mut probe = WheelProbe::default();
+        let t = Instant::now();
+        let moved = Some(gpui::TouchPhase::Moved);
+        probe.note_wheel(moved, t);
+        assert!(probe.take_intent());
+        let first = probe.start(5).unwrap();
+        assert!(!probe.settled(first, 5));
+        for elapsed in [250, 550, 900] {
+            probe.note_wheel(moved, t + Duration::from_millis(elapsed));
+            assert!(!probe.take_intent());
+        }
+        probe.note_wheel(moved, t + Duration::from_millis(1410));
+        assert!(probe.take_intent());
+        let second = probe.start(5).unwrap();
+        assert!(probe.settled(second, 5));
+    }
+
+    #[test]
+    fn two_distinct_quick_swipes_can_finish_both_probes() {
+        use gpui::TouchPhase::{Ended, Started};
+        let mut probe = WheelProbe::default();
+        let t = Instant::now();
+        probe.note_wheel(Some(Started), t);
+        assert!(probe.take_intent());
+        let first = probe.start_independent(5).unwrap();
+        probe.note_wheel(Some(Ended), t + Duration::from_millis(50));
+        probe.note_wheel(Some(Started), t + Duration::from_millis(100));
+        assert!(probe.take_intent());
+        assert!(probe.start_independent(5).is_none());
+        assert!(!probe.settled(first, 5));
+        let second = probe.start_queued(5).unwrap();
+        assert!(probe.settled(second, 5));
     }
 
     #[test]

@@ -35,8 +35,8 @@ use matou_native_core::{
     claude_role_budget::CLAUDE_ROLES,
     provider_launch::{
         ClaudeGatewayCompaction, ClaudeGatewayConnection, ClaudeGatewayProjection,
-        ClaudeGatewayRefresh, ClaudeGatewayRole, EFFORTS, decode_claude_gateway_error,
-        startup_role_alias,
+        ClaudeGatewayRefresh, ClaudeGatewayRole, ClaudeModelSelection, EFFORTS,
+        decode_claude_gateway_error, is_claude_gateway_selector, startup_role_alias,
     },
     sessions::InterfaceLocale,
 };
@@ -91,8 +91,6 @@ pub(crate) struct Gateway {
     base_url: String,
     state: Arc<State>,
     runtime: tokio::runtime::Handle,
-    hud_projection: Arc<Mutex<(u64, Arc<ClaudeGatewayProjection>)>>,
-    hud_refresh: Option<(Arc<ClaudeGatewayRefresh>, PathBuf)>,
     stop: Option<(oneshot::Sender<()>, thread::JoinHandle<()>)>,
 }
 
@@ -172,8 +170,6 @@ impl Gateway {
         for byte in random {
             write!(prefix, "{byte:02x}").expect("writing to String");
         }
-        let hud_projection = Arc::clone(&projection.hud_projection);
-        let hud_refresh = projection.refresh.clone();
         let state = Arc::new(State {
             prefix,
             projection,
@@ -236,8 +232,6 @@ impl Gateway {
             base_url,
             state,
             runtime,
-            hud_projection,
-            hud_refresh,
             stop: Some((stop, serving_thread)),
         })
     }
@@ -365,29 +359,28 @@ impl Gateway {
         projection.resolve_hud_model(model_id, model_label)
     }
 
+    pub(crate) fn resolve_model_selection(
+        &self,
+        model: &str,
+        requested: Option<&str>,
+    ) -> Option<ClaudeModelSelection> {
+        let (_, routes) = self.state.projection.snapshot();
+        routes.projection.resolve_model_selection(model, requested)
+    }
+
     fn current_hud_projection(&self) -> Arc<ClaudeGatewayProjection> {
-        let (cached_revision, current) = {
-            let guard = self.hud_projection.lock().unwrap();
-            (guard.0, Arc::clone(&guard.1))
-        };
-        let Some((context, data_root)) = &self.hud_refresh else {
-            return current;
-        };
-        let revision = role_assignments_revision();
-        if cached_revision == revision {
-            return current;
+        let (revision, routes) = self.state.projection.snapshot();
+        if self.state.projection.needs_refresh(revision) {
+            let state = Arc::clone(&self.state);
+            // A settings save can update an idle card too. Binding a new account
+            // can block, so keep displaying the active routes until it succeeds.
+            self.runtime.spawn(async move {
+                if let Ok(_guard) = state.projection.refresh_lock.try_lock() {
+                    state.projection.refresh_routes().await;
+                }
+            });
         }
-        let preferences = load_role_preferences(data_root);
-        let updated = context
-            .refresh_allocation(data_root, &current, &preferences, &native_role_catalog)
-            .ok()
-            .flatten()
-            .map(Arc::new);
-        let mut guard = self.hud_projection.lock().unwrap();
-        let next = updated.unwrap_or_else(|| Arc::clone(&guard.1));
-        guard.0 = revision;
-        guard.1 = Arc::clone(&next);
-        next
+        Arc::clone(&routes.projection)
     }
 }
 
@@ -449,8 +442,8 @@ impl GatewayRoutes {
 }
 
 struct ProjectionSlot {
-    cache: AsyncMutex<ProjectionCache>,
-    hud_projection: Arc<Mutex<(u64, Arc<ClaudeGatewayProjection>)>>,
+    cache: Mutex<ProjectionCache>,
+    refresh_lock: AsyncMutex<()>,
     refresh: Option<(Arc<ClaudeGatewayRefresh>, PathBuf)>,
 }
 
@@ -465,50 +458,68 @@ impl ProjectionSlot {
         subscriptions: Option<SessionSubscriptions>,
         refresh: Option<(ClaudeGatewayRefresh, PathBuf)>,
     ) -> Self {
-        let hud_projection = Arc::new(Mutex::new((0, Arc::clone(&projection))));
         Self {
             // A save can finish between launch planning and listener bind.
             // Compare the database with the launch assignments on the first request.
-            cache: AsyncMutex::new(ProjectionCache {
+            cache: Mutex::new(ProjectionCache {
                 revision: 0,
                 routes: Arc::new(GatewayRoutes {
                     projection,
                     subscriptions: subscriptions.map(Arc::new),
                 }),
             }),
-            hud_projection,
+            refresh_lock: AsyncMutex::new(()),
             refresh: refresh.map(|(context, data_root)| (Arc::new(context), data_root)),
         }
     }
 
+    fn snapshot(&self) -> (u64, Arc<GatewayRoutes>) {
+        let cached = self.cache.lock().unwrap();
+        (cached.revision, Arc::clone(&cached.routes))
+    }
+
+    fn needs_refresh(&self, revision: u64) -> bool {
+        self.refresh.is_some() && revision != role_assignments_revision()
+    }
+
     async fn current(&self) -> Arc<GatewayRoutes> {
-        let mut cached = self.cache.lock().await;
+        let (revision, routes) = self.snapshot();
+        if !self.needs_refresh(revision) {
+            return routes;
+        }
+        let _guard = self.refresh_lock.lock().await;
+        self.refresh_routes().await
+    }
+
+    // Called under refresh_lock. Publish the projection and its bindings together.
+    async fn refresh_routes(&self) -> Arc<GatewayRoutes> {
+        let (cached_revision, routes) = self.snapshot();
         let Some((context, data_root)) = &self.refresh else {
-            return Arc::clone(&cached.routes);
+            return routes;
         };
         let revision = role_assignments_revision();
-        if cached.revision != revision {
-            let current = Arc::clone(&cached.routes);
+        if cached_revision != revision {
+            let current = Arc::clone(&routes);
             let context = Arc::clone(context);
             let data_root = data_root.clone();
             let next = tokio::task::spawn_blocking(move || current.refresh(&context, &data_root));
-            match next.await {
-                Ok(Ok(Some(routes))) => {
-                    let routes = Arc::new(routes);
-                    *self.hud_projection.lock().unwrap() =
-                        (revision, Arc::clone(&routes.projection));
-                    cached.routes = routes;
+            let routes = match next.await {
+                Ok(Ok(Some(routes))) => Arc::new(routes),
+                Ok(Ok(None)) => routes,
+                _ => {
+                    eprintln!(
+                        "[claude-request-gateway] Kept previous role assignments after refresh failed (revision {revision})"
+                    );
+                    routes
                 }
-                Ok(Ok(None)) => {
-                    self.hud_projection.lock().unwrap().0 = revision;
-                }
-                _ => eprintln!(
-                    "[claude-request-gateway] Kept previous role assignments after refresh failed (revision {revision})"
-                ),
-            }
-            cached.revision = revision;
+            };
+            *self.cache.lock().unwrap() = ProjectionCache {
+                revision,
+                routes: Arc::clone(&routes),
+            };
+            return routes;
         }
-        Arc::clone(&cached.routes)
+        routes
     }
 }
 
@@ -1342,7 +1353,16 @@ impl State {
         path: &str,
         query: Option<&str>,
         headers: &HeaderMap,
-    ) -> Result<(Bytes, &'a ClaudeGatewayConnection, Uri, bool, MessageResponse), Fault> {
+    ) -> Result<
+        (
+            Bytes,
+            &'a ClaudeGatewayConnection,
+            Uri,
+            bool,
+            MessageResponse,
+        ),
+        Fault,
+    > {
         let is_message = path == "/v1/messages";
         let mut message = serde_json::from_slice::<Map<String, Value>>(&body).ok();
         let request_identity = is_message
@@ -1355,7 +1375,7 @@ impl State {
         let role = model.and_then(|model| projection.request_role(model));
         if role.is_none()
             && model.is_some_and(|model| {
-                model.starts_with("matou-role/")
+                is_claude_gateway_selector(model)
                     && projection.literal_model_override(model).is_none()
             })
         {
@@ -1499,6 +1519,13 @@ impl State {
         let destination =
             destination(connection, path, query).ok_or(Fault::bad_gateway(CONNECTION_ERROR))?;
         if let Some(message) = message.as_mut() {
+            if message
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(is_claude_gateway_selector)
+            {
+                return Err(Fault::bad_gateway("Unknown Claude model role."));
+            }
             if deepseek_tools::matches(&destination) {
                 rewritten |= deepseek_thinking::normalize(message);
                 rewritten |= deepseek_tools::convert(message)

@@ -13,7 +13,7 @@
 //! clipboard, and native key handling match the provider editor. Its search
 //! presentation is used because a model id is not capped at the editor's
 //! 20-character label limit and the frozen manual field has no counter.
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use gpui::{prelude::*, *};
 use matou_native_core::{
@@ -201,6 +201,7 @@ pub(crate) struct AssignmentPanel {
     single_provider: Option<Value>,
     all_providers: AssignmentSelect,
     pub(crate) session_window_note: Option<SessionWindowNote>,
+    pub(crate) cross_family_tokenizer_note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,6 +473,7 @@ impl AssignmentView {
             saved,
             save_error,
             session_window_note,
+            cross_family_tokenizer_note,
             single_provider,
             all_providers,
         } = panel;
@@ -710,6 +712,16 @@ impl AssignmentView {
                     }))
                     .whitespace_normal()
                     .child(note.text),
+            );
+        }
+        if let Some(note) = cross_family_tokenizer_note {
+            footer = footer.child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(relative(1.65))
+                    .text_color(rgba(colors.muted))
+                    .whitespace_normal()
+                    .child(note),
             );
         }
         if !collapsed || saved {
@@ -2790,6 +2802,17 @@ impl ClaudeAssignments {
                 )
             })
             .flatten();
+        let cross_family_tokenizer_note = matches!(status, AssignmentStatus::Ready)
+            .then(|| {
+                effective_cross_family_tokenizer_note(
+                    &self.draft,
+                    providers.providers(),
+                    providers.active_id(),
+                    self.native_catalog.models(),
+                    locale,
+                )
+            })
+            .flatten();
         AssignmentPanel {
             locale,
             rows,
@@ -2802,6 +2825,7 @@ impl ClaudeAssignments {
             saved: self.saved,
             save_error: self.save_error,
             session_window_note,
+            cross_family_tokenizer_note,
         }
     }
 
@@ -2825,9 +2849,9 @@ impl ClaudeAssignments {
             .or(providers.active_id())
     }
 
-    pub(crate) fn used_tiers(&self, id: &str, providers: &ProviderSettings) -> usize {
-        self.baseline.as_ref().map_or(0, |saved| {
-            count_provider_tiers(
+    pub(crate) fn used_tiers(&self, id: &str, providers: &ProviderSettings) -> Vec<&'static str> {
+        self.baseline.as_ref().map_or_else(Vec::new, |saved| {
+            provider_tiers(
                 saved,
                 self.active_provider(providers),
                 providers.active_id(),
@@ -2838,7 +2862,7 @@ impl ClaudeAssignments {
 
     pub(crate) fn provider_in_use(&self, id: &str, providers: &ProviderSettings) -> bool {
         self.baseline.is_none()
-            || self.used_tiers(id, providers) > 0
+            || !self.used_tiers(id, providers).is_empty()
             || self
                 .search_baseline
                 .as_ref()
@@ -3462,23 +3486,25 @@ impl ClaudeAssignments {
     }
 }
 
-fn count_provider_tiers(
+fn provider_tiers(
     assignments: &ClaudeRoleAssignments,
     active: Option<&Value>,
     active_id: Option<&str>,
     id: &str,
-) -> usize {
+) -> Vec<&'static str> {
     ROLES
         .into_iter()
-        .filter(|role| {
+        .zip(CLAUDE_ROLE_LABELS)
+        .filter_map(|(role, label)| {
             let role = claude_effective_role(role, assignments, active);
-            assignments
+            (assignments
                 .get(role)
                 .map(|row| row.provider_id.as_str())
                 .or(active_id)
-                == Some(id)
+                == Some(id))
+            .then_some(label)
         })
-        .count()
+        .collect()
 }
 
 fn uniform_provider(rows: &[AssignmentRow; ASSIGNMENT_ROWS]) -> Option<&str> {
@@ -3502,6 +3528,112 @@ fn strip_context_suffix(model: &str) -> &str {
         .split_at_checked(model.len().saturating_sub(4))
         .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("[1m]"))
         .map_or(model, |(base, _)| base)
+}
+
+fn assignment_provider<'a>(providers: &'a [Value], id: &str) -> Option<&'a Value> {
+    providers
+        .iter()
+        .find(|provider| provider["id"].as_str() == Some(id))
+}
+
+fn effective_assignment_model<'a>(
+    role: &str,
+    draft: &'a ClaudeRoleAssignments,
+    providers: &'a [Value],
+    active_provider: Option<&'a Value>,
+    native: &'a [Value],
+) -> Option<(&'a Value, &'a str, bool)> {
+    let effective_role = claude_effective_role(role, draft, active_provider);
+    let assigned = draft.get(effective_role);
+    let provider = match assigned {
+        Some(row) => assignment_provider(providers, &row.provider_id),
+        None => active_provider,
+    }?;
+    let model = assigned
+        .map(|row| row.model.as_str())
+        .or_else(|| default_model(provider, effective_role, native))
+        .unwrap_or_default();
+    Some((provider, model, role != effective_role))
+}
+
+fn tokenizer_family<'a>(provider: &'a Value, effective_model: &str) -> Option<&'a str> {
+    let provider_id = provider["id"].as_str()?;
+    let normalized = strip_context_suffix(effective_model.trim()).to_ascii_lowercase();
+    let mut model = normalized.as_str();
+    while let Some((prefix, name)) = model.split_once('/')
+        && matches!(
+            prefix,
+            "matou-antigravity" | "matou-chatgpt" | "matou-role" | "matou-api" | "anthropic"
+        )
+    {
+        model = name;
+    }
+
+    if (model.is_empty() && provider_id == "anthropic-official")
+        || model.contains("claude")
+        || ["opus", "sonnet", "haiku", "fable", "mythos"]
+            .iter()
+            .any(|prefix| model.starts_with(prefix))
+    {
+        Some("claude")
+    } else if model.contains("gemini") {
+        Some("gemini")
+    } else if model.contains("deepseek") {
+        Some("deepseek")
+    } else if model.contains("gpt")
+        || model.contains("codex")
+        || ["o1", "o3", "o4"].iter().any(|prefix| {
+            model
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.']))
+        })
+        || provider["subscription"]["provider"] == "codex"
+    {
+        Some("openai")
+    } else if model.contains("qwen") {
+        Some("qwen")
+    } else if model.contains("glm") {
+        Some("glm")
+    } else if model.contains("kimi") || model.contains("moonshot") {
+        Some("kimi")
+    } else if model.contains("minimax") {
+        Some("minimax")
+    } else {
+        (!model.is_empty()).then_some(provider_id)
+    }
+}
+
+fn effective_cross_family_tokenizer_note(
+    draft: &ClaudeRoleAssignments,
+    providers: &[Value],
+    active_id: Option<&str>,
+    native: &[Value],
+    locale: InterfaceLocale,
+) -> Option<String> {
+    let active_provider = active_id.and_then(|id| assignment_provider(providers, id));
+    let families: BTreeSet<_> = ROLES
+        .into_iter()
+        .filter_map(|role| {
+            let (provider, model, _) =
+                effective_assignment_model(role, draft, providers, active_provider, native)?;
+            tokenizer_family(provider, model)
+        })
+        .collect();
+    if families.len() < 2 {
+        return None;
+    }
+    let text = if families.contains("claude") {
+        locale.text(
+            "跨模型切换时，各模型分词口径不同，上下文占用比例可能明显跳变（切入 Claude 系通常更高）。",
+            "Switching across model families uses different tokenizers, so context usage may jump (usually higher when switching into Claude).",
+        )
+    } else {
+        locale.text(
+            "跨模型切换时，各模型分词口径不同，上下文占用比例可能明显跳变。",
+            "Switching across model families uses different tokenizers, so context usage may jump.",
+        )
+    };
+    Some(text.into())
 }
 
 fn metadata_tokens(row: Option<&Value>, field: &str) -> Option<u64> {
@@ -3535,21 +3667,13 @@ fn effective_session_window_note(
         }
     }
 
-    let find_provider = |id: Option<&str>| {
-        let id = id?;
-        providers
-            .iter()
-            .find(|provider| provider["id"].as_str() == Some(id))
-    };
-    let active_provider = find_provider(active_id);
+    let active_provider = active_id.and_then(|id| assignment_provider(providers, id));
 
     let mut resolved = Vec::new();
     for (index, role) in ROLES.into_iter().enumerate() {
-        let effective_role = claude_effective_role(role, draft, active_provider);
-        let follows_opus = role != effective_role;
-        let assigned = draft.get(effective_role);
-        let provider = find_provider(assigned.map(|row| row.provider_id.as_str()).or(active_id));
-        let Some(provider) = provider else {
+        let Some((provider, effective_model, follows_opus)) =
+            effective_assignment_model(role, draft, providers, active_provider, native)
+        else {
             continue;
         };
         let Some(provider_id) = provider["id"].as_str() else {
@@ -3557,10 +3681,6 @@ fn effective_session_window_note(
         };
         let provider_name = provider["name"].as_str().unwrap_or(provider_id);
         let models = catalog(provider, native).unwrap_or_default();
-        let effective_model = assigned
-            .map(|row| row.model.as_str())
-            .or_else(|| default_model(provider, effective_role, native))
-            .unwrap_or_default();
         let lookup_id = strip_context_suffix(effective_model.trim());
         let metadata = (!lookup_id.is_empty())
             .then(|| {
@@ -3610,7 +3730,7 @@ fn effective_session_window_note(
 
     if let Some(compaction) = compaction.filter(|value| value["mode"] == "custom")
         && let Some(provider_id) = compaction["providerId"].as_str()
-        && let Some(provider) = find_provider(Some(provider_id))
+        && let Some(provider) = assignment_provider(providers, provider_id)
     {
         let provider_name = provider["name"].as_str().unwrap_or(provider_id);
         let models = catalog(provider, native).unwrap_or_default();
@@ -3724,8 +3844,9 @@ mod assignment_validation_tests {
         ClaudeAssignments, Problem, RuntimeCommands, SessionWindowNote, VIEW_PRIVACY,
         VIEW_SAVE_ERROR, VIEW_SEARCH_FOLLOW_TIER, VIEW_SEARCH_NOTE, VIEW_SEARCH_TIER,
         VIEW_SEARCH_UNASSIGNED, allows_manual, allows_manual_search, available_models,
-        count_provider_tiers, effective_session_window_note, effort_choices, global_effort,
-        row_problem, search_models, search_patch, search_problem, store_search_effort,
+        effective_cross_family_tokenizer_note, effective_session_window_note, effort_choices,
+        global_effort, provider_tiers, row_problem, search_models, search_patch, search_problem,
+        store_search_effort, tokenizer_family,
     };
     use matou_native_core::{
         provider_launch::{ClaudeRoleAssignment, ClaudeRoleAssignments},
@@ -3804,7 +3925,7 @@ mod assignment_validation_tests {
     }
 
     #[test]
-    fn use_counts_resolve_implicit_tiers_and_exclude_search() {
+    fn used_tiers_resolve_implicit_assignments_in_settings_order() {
         let active = json!({"id":"legacy"});
         let assignments = serde_json::from_value(json!({
             "opus":{"providerId":"antigravity","model":"opus"},
@@ -3812,29 +3933,28 @@ mod assignment_validation_tests {
         }))
         .unwrap();
         assert_eq!(
-            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "antigravity"),
-            2
+            provider_tiers(&assignments, Some(&active), Some("legacy"), "antigravity"),
+            ["Opus", "Fable"]
         );
         assert_eq!(
-            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "chat"),
-            1
+            provider_tiers(&assignments, Some(&active), Some("legacy"), "chat"),
+            ["Sonnet"]
         );
         assert_eq!(
-            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "legacy"),
-            1
+            provider_tiers(&assignments, Some(&active), Some("legacy"), "legacy"),
+            ["Haiku"]
+        );
+        assert!(
+            provider_tiers(&assignments, Some(&active), Some("legacy"), "search-only").is_empty()
         );
         assert_eq!(
-            count_provider_tiers(&assignments, Some(&active), Some("legacy"), "search-only"),
-            0
-        );
-        assert_eq!(
-            count_provider_tiers(
+            provider_tiers(
                 &ClaudeRoleAssignments::new(),
                 Some(&active),
                 Some("legacy"),
                 "legacy"
             ),
-            4
+            ["Opus", "Fable", "Sonnet", "Haiku"]
         );
     }
 
@@ -4140,6 +4260,169 @@ mod assignment_validation_tests {
         );
         assert_eq!(Problem::Empty.text(), "请选择或输入模型。");
         assert_eq!(Problem::Invalid.text(), "模型 ID 无效，请检查输入。");
+    }
+
+    #[test]
+    fn tokenizer_note_stays_hidden_for_all_claude_tiers() {
+        let providers = [json!({"id":"anthropic-official"}), json!({"id":"relay"})];
+        let draft = serde_json::from_value(json!({
+            "opus":{"providerId":"relay","model":"matou-api/Anthropic/Opus-5-5[1M]"},
+            "sonnet":{"providerId":"relay","model":"claude-sonnet-5-5"},
+        }))
+        .unwrap();
+        assert_eq!(
+            effective_cross_family_tokenizer_note(
+                &draft,
+                &providers,
+                Some("anthropic-official"),
+                &[],
+                InterfaceLocale::Chinese,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tokenizer_note_localizes_mixed_families_with_claude() {
+        let providers = [
+            json!({"id":"anthropic-official"}),
+            json!({"id":"deepseek","modelMapping":{"sonnet":"deepseek-flash","haiku":"deepseek-flash"}}),
+        ];
+        let draft = serde_json::from_value(json!({
+            "opus":{"providerId":"anthropic-official","model":""},
+        }))
+        .unwrap();
+        for (locale, expected) in [
+            (
+                InterfaceLocale::Chinese,
+                "跨模型切换时，各模型分词口径不同，上下文占用比例可能明显跳变（切入 Claude 系通常更高）。",
+            ),
+            (
+                InterfaceLocale::English,
+                "Switching across model families uses different tokenizers, so context usage may jump (usually higher when switching into Claude).",
+            ),
+        ] {
+            assert_eq!(
+                effective_cross_family_tokenizer_note(
+                    &draft,
+                    &providers,
+                    Some("deepseek"),
+                    &[],
+                    locale
+                )
+                .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn tokenizer_note_localizes_mixed_families_without_claude() {
+        let providers = [json!({"id":"relay"}), json!({"id":"chat"})];
+        let draft = serde_json::from_value(json!({
+            "opus":{"providerId":"relay","model":"deepseek-flash"},
+            "sonnet":{"providerId":"chat","model":"matou-chatgpt/gpt-6.2-sol"},
+        }))
+        .unwrap();
+        for (locale, expected) in [
+            (
+                InterfaceLocale::Chinese,
+                "跨模型切换时，各模型分词口径不同，上下文占用比例可能明显跳变。",
+            ),
+            (
+                InterfaceLocale::English,
+                "Switching across model families uses different tokenizers, so context usage may jump.",
+            ),
+        ] {
+            assert_eq!(
+                effective_cross_family_tokenizer_note(&draft, &providers, None, &[], locale)
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn tokenizer_note_detects_claude_and_gemini_in_one_antigravity_account() {
+        let providers = [json!({
+            "id":"antigravity", "kind":"subscription",
+            "subscription":{"provider":"antigravity"},
+        })];
+        let draft = serde_json::from_value(json!({
+            "opus":{"providerId":"antigravity","model":"matou-antigravity/claude-opus-5-5-high"},
+            "fable":{"providerId":"antigravity","model":"matou-antigravity/gemini-4-neon-high"},
+        }))
+        .unwrap();
+        assert_eq!(
+            effective_cross_family_tokenizer_note(
+                &draft,
+                &providers,
+                None,
+                &[],
+                InterfaceLocale::Chinese
+            )
+            .as_deref(),
+            Some(
+                "跨模型切换时，各模型分词口径不同，上下文占用比例可能明显跳变（切入 Claude 系通常更高）。"
+            )
+        );
+    }
+
+    #[test]
+    fn tokenizer_note_ignores_missing_providers_and_unconfigured_models() {
+        let providers = [json!({"id":"relay"}), json!({"id":"unconfigured"})];
+        let draft = serde_json::from_value(json!({
+            "opus":{"providerId":"relay","model":"deepseek-flash"},
+            "sonnet":{"providerId":"removed","model":"claude-sonnet-5-5"},
+            "haiku":{"providerId":"unconfigured","model":"  "},
+        }))
+        .unwrap();
+        assert_eq!(
+            effective_cross_family_tokenizer_note(
+                &draft,
+                &providers,
+                Some("unconfigured"),
+                &[],
+                InterfaceLocale::Chinese
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tokenizer_family_handles_routed_ids_aliases_and_unknown_providers() {
+        let provider = json!({"id":"relay"});
+        for (model, expected) in [
+            ("matou-role/mythos", "claude"),
+            ("Haiku", "claude"),
+            ("fable-5", "claude"),
+            ("o1", "openai"),
+            ("matou-chatgpt/O3-mini", "openai"),
+            ("o4.preview", "openai"),
+            ("o13", "relay"),
+            ("matou-chatgpt/unknown", "relay"),
+            ("qwen-max", "qwen"),
+            ("glm-5", "glm"),
+            ("moonshot-v1", "kimi"),
+            ("kimi-k2", "kimi"),
+            ("minimax-m3", "minimax"),
+        ] {
+            assert_eq!(
+                tokenizer_family(&provider, model),
+                Some(expected),
+                "{model}"
+            );
+        }
+        let subscription = json!({"id":"subscription","subscription":{"provider":"codex"}});
+        assert_eq!(
+            tokenizer_family(&subscription, "opaque-model"),
+            Some("openai")
+        );
+        let other_provider = json!({"id":"other-relay"});
+        assert_eq!(
+            tokenizer_family(&other_provider, "o13"),
+            Some("other-relay")
+        );
     }
 
     #[test]

@@ -318,13 +318,6 @@ impl ResumeMonitor {
         self.bypass_consent == Some(BypassConsent::Waiting)
     }
 
-    pub(crate) fn saw_bypass_consent(&self) -> bool {
-        matches!(
-            self.bypass_consent,
-            Some(BypassConsent::Waiting | BypassConsent::Submitted)
-        )
-    }
-
     pub(crate) fn submit_bypass_consent(&mut self) {
         self.bypass_consent = Some(BypassConsent::Submitted);
     }

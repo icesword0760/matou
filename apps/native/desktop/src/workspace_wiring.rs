@@ -223,6 +223,8 @@ struct PendingSplit {
 struct PendingShellFocus {
     owner: String,
     existing: Vec<String>,
+    remaining: usize,
+    reveal: bool,
 }
 
 impl WorkspaceWiring {
@@ -574,6 +576,7 @@ impl Workspace {
         {
             return;
         }
+        self.cancel_new_card_reveal();
         self.wiring.pending_split = Some(PendingSplit {
             owner,
             source: id.to_owned(),
@@ -642,15 +645,41 @@ impl Workspace {
     }
 
     pub(super) fn record_pending_shell_focus(&mut self) {
-        self.wiring.pending_shell_focus =
-            self.carousel_owner.clone().map(|owner| PendingShellFocus {
-                owner,
-                existing: self.order.clone(),
-            });
+        let reveal = self.active_split_tree().is_none();
+        if let Some(request) = &mut self.wiring.pending_shell_focus
+            && self.carousel_owner.as_ref() == Some(&request.owner)
+        {
+            request.remaining += 1;
+            request.reveal = reveal;
+        } else {
+            self.wiring.pending_shell_focus =
+                self.carousel_owner.clone().map(|owner| PendingShellFocus {
+                    owner,
+                    existing: self.order.clone(),
+                    remaining: 1,
+                    reveal,
+                });
+        }
     }
 
     pub(super) fn clear_pending_shell_focus(&mut self) {
         self.wiring.pending_shell_focus = None;
+    }
+
+    pub(super) fn cancel_pending_shell_reveal(&mut self) {
+        if let Some(request) = &mut self.wiring.pending_shell_focus {
+            request.reveal = false;
+        }
+    }
+
+    pub(super) fn is_pending_shell_focus(&self, id: Option<&str>, graph: &Value) -> bool {
+        let Some((id, request)) = id.zip(self.wiring.pending_shell_focus.as_ref()) else {
+            return false;
+        };
+        self.carousel_owner.as_ref() == Some(&request.owner)
+            && !request.existing.iter().any(|existing| existing == id)
+            && session_levels::node(session_levels::nodes(graph), id)
+                .is_some_and(|node| node["currentMode"] == "shell")
     }
 
     pub(super) fn finish_pending_shell_focus(
@@ -665,23 +694,27 @@ impl Workspace {
             self.clear_pending_shell_focus();
             return;
         }
-        let Some(new) = self.focused.as_ref().filter(|id| {
-            !request.existing.contains(id)
-                && self.order.contains(id)
-                && self
-                    .graph_node(id)
-                    .is_some_and(|node| node["currentMode"] == "shell")
+        let Some(new) = self.focused.clone().filter(|id| {
+            self.order.contains(id) && self.is_pending_shell_focus(Some(id), &self.graph)
         }) else {
             return;
         };
-        self.wiring.pending_shell_focus = None;
+        let mut request = self.wiring.pending_shell_focus.take().unwrap();
+        if request.reveal {
+            self.start_new_card_reveal(new.clone(), request.owner.clone(), false);
+        }
+        request.remaining -= 1;
+        if request.remaining != 0 {
+            request.existing.push(new.clone());
+            self.wiring.pending_shell_focus = Some(request);
+        }
         // Mounting the new card can leave focus on the previous UI. Reassert
         // the create intent after the authoritative graph update so either
         // entry point leaves the new shell ready for keyboard input.
         if self.wiring_available()
             && !self.wiring.board_open
-            && !self.provider_restore_hides_terminal(new)
-            && let Some(terminal) = self.terminals.get(new)
+            && !self.provider_restore_hides_terminal(&new)
+            && let Some(terminal) = self.terminals.get(&new)
         {
             terminal.read(cx).focus.focus(window);
         }
@@ -1124,6 +1157,7 @@ impl Workspace {
         if self.wiring.board_open {
             self.close_board_to_canvas(true, window, cx);
         } else {
+            self.cancel_new_card_reveal();
             self.cancel_card_drag(cx);
             self.wiring.board_open = true;
             window.focus(&self.control_focus["sidebar-board"]);
@@ -2631,6 +2665,7 @@ impl Workspace {
         }
         self.wiring.accounts = AccountUi::default();
         self.wiring.hud.clear();
+        self.cancel_new_card_reveal();
         self.context_rescue_requests.clear();
         self.cache_warm_feedback.clear();
         self.context_pack_open.clear();
@@ -2842,8 +2877,16 @@ impl Workspace {
             )
             .is_ok()
         {
-            self.context_rescue_requests
-                .insert(session.to_owned(), request_id);
+            self.cancel_new_card_reveal();
+            self.context_rescue_requests.insert(
+                session.to_owned(),
+                ContextRescueRequest {
+                    request_id,
+                    reveal_owner: self.carousel_owner.clone().filter(|_| {
+                        !self.wiring.board_open && self.order.iter().any(|id| id == session)
+                    }),
+                },
+            );
             cx.notify();
         } else {
             self.show_error_toast(
@@ -2851,6 +2894,68 @@ impl Workspace {
                     .text("无法启动救援会话", "Could not start rescue session"),
                 cx,
             );
+        }
+    }
+
+    fn receive_context_rescue_created(
+        &mut self,
+        request_id: u64,
+        result: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((scene, session)) = result["sceneId"].as_str().zip(result["sessionId"].as_str())
+        else {
+            return;
+        };
+        if self.active_scene_id() != Some(scene) || self.wiring.board_open {
+            return;
+        }
+        let Some(owner) = self
+            .context_rescue_requests
+            .values_mut()
+            .find(|request| request.request_id == request_id)
+            .and_then(|request| request.reveal_owner.take())
+            .filter(|owner| self.carousel_owner.as_ref() == Some(owner))
+        else {
+            return;
+        };
+        self.start_new_card_reveal(session.to_owned(), owner, true);
+        self.finish_context_rescue_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn finish_context_rescue_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.new_card_in_order() {
+            return;
+        }
+        let Some(reveal) = self
+            .new_card_reveal
+            .as_mut()
+            .filter(|reveal| reveal.focus_on_mount)
+        else {
+            return;
+        };
+        reveal.focus_on_mount = false;
+        let session = reveal.session_id.clone();
+        let scene = self.active_scene_id().unwrap().to_owned();
+        if self.active_split_tree().is_some() {
+            self.new_card_reveal = None;
+        }
+        if self.send_card_focus(&scene, &session, cx) {
+            self.refresh_level(cx);
+            self.sync_terminal_input(window, cx);
+            if self.wiring_available()
+                && !self.carousel_has_overlay(window)
+                && !self.provider_restore_hides_terminal(&session)
+                && let Some(terminal) = self.terminals.get(&session)
+            {
+                terminal.read(cx).focus.focus(window);
+            }
         }
     }
 
@@ -3007,19 +3112,23 @@ impl Workspace {
             }
             return;
         }
+        if kind == "rescueSessionCreated" {
+            self.receive_context_rescue_created(request_id, &reply["result"], window, cx);
+            return;
+        }
         if kind == "rescueSessionWithHandoffResult" {
+            // A result from an older Runtime can still supply the ID.
+            self.receive_context_rescue_created(request_id, &reply["result"], window, cx);
             let count = self.context_rescue_requests.len();
             self.context_rescue_requests
-                .retain(|_, request| *request != request_id);
+                .retain(|_, request| request.request_id != request_id);
             if count == self.context_rescue_requests.len() {
                 return;
             }
             let result = &reply["result"];
             if let Some(error) = self.wiring_reply_error(reply) {
                 self.show_error_toast(error, cx);
-            } else if let (Some(scene_id), Some(session_id)) =
-                (result["sceneId"].as_str(), result["sessionId"].as_str())
-            {
+            } else if result["sessionId"].is_string() {
                 if result["delivery"] == "clipboard_fallback"
                     && let Some(markdown) = result["markdown"].as_str()
                 {
@@ -3032,13 +3141,6 @@ impl Workspace {
                         cx,
                     );
                 }
-                self.send(
-                    Command::FocusSession {
-                        scene_id: scene_id.to_owned(),
-                        session_id: session_id.to_owned(),
-                    },
-                    cx,
-                );
             } else {
                 self.show_toast(
                     self.locale.text(

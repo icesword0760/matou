@@ -268,6 +268,147 @@ fn claude_gateway_rebuilds_on_cold_resume_fork_and_permission_restart() -> Resul
 }
 
 #[test]
+fn claude_direct_resume_translates_legacy_selectors_and_uses_the_chosen_fallback() -> Result<()> {
+    for (binding, expected) in [
+        (
+            json!({"providerConfigId":"a", "model":"matou-role/haiku"}),
+            "direct-haiku",
+        ),
+        (
+            json!({"providerConfigId":"a", "model":"matou-api/unknown"}),
+            "direct-default",
+        ),
+        (
+            json!({"providerConfigId":"b", "model":"selected-fable", "assignedRole":"fable",
+                "effort":"high", "modelSelection":"exact"}),
+            "direct-default",
+        ),
+    ] {
+        let root = tempfile::tempdir()?;
+        let no_shell = root.path().join("missing-shell");
+        let mut seed = RuntimeChild::spawn_configured(root.path(), "", &no_shell, None)?;
+        seed.ready()?;
+        seed.send(Command::Shutdown)?;
+        seed.closed()?;
+        assert!(seed.wait()?.0.success());
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        upstream.set_nonblocking(true)?;
+        fs::write(
+            seed.data.join("provider-config.json"),
+            json!({
+                "version": 1, "activeProviderIds": {"claude-code": "a"},
+                "claudeAllocationFallback": "a",
+                "providers": {"claude-code": [
+                    {"id":"a", "endpoint":format!("http://{}/a", upstream.local_addr()?),
+                     "apiKey":"synthetic-restart-a", "model":"direct-default",
+                     "modelMapping":{"haiku":"direct-haiku"}},
+                    {"id":"b", "endpoint":format!("http://{}/b", upstream.local_addr()?),
+                     "apiKey":"synthetic-restart-b", "model":"other-default"}
+                ]}
+            })
+            .to_string(),
+        )?;
+        let db = Connection::open(seed.data.join("matou.sqlite"))?;
+        db.execute(
+            "UPDATE sessions SET kind='claude-code' WHERE id=?",
+            [&seed.session],
+        )?;
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                resume_state, metadata_json, created_at, updated_at, validated_at)
+             VALUES ('saved', ?, 'claude-code', ?, 'available', ?, 1, 1, 1)",
+            rusqlite::params![seed.session, PARENT_ID, binding.to_string()],
+        )?;
+        let stub = root.path().join("direct-claude");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" "${ANTHROPIC_MODEL-}" "${ANTHROPIC_DEFAULT_HAIKU_MODEL-}" > "$0.received"
+test "$1" = --settings
+printf '%s\n' "$2" > "$0.settings"
+shift 2
+test "$1" = --model
+test "$3" = --resume
+test -z "${ANTHROPIC_MODEL-}"
+test "${ANTHROPIC_DEFAULT_HAIKU_MODEL-}" = direct-haiku
+printf 'direct resume ready\n'
+/usr/bin/curl --silent --fail --noproxy '*' --max-time 8 \
+  -H "x-api-key: ${ANTHROPIC_AUTH_TOKEN:-${ANTHROPIC_API_KEY-}}" -H 'Content-Type: application/json' \
+  --data "{\"model\":\"$2\"}" "$ANTHROPIC_BASE_URL/v1/messages"
+exec /bin/sleep 60
+"#,
+        )?;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700))?;
+        let mut runtime = RuntimeChild::spawn_configured_with(
+            root.path(),
+            "",
+            &no_shell,
+            Some(&stub),
+            |command| {
+                command.env("ANTHROPIC_MODEL", "matou-role/haiku");
+            },
+        )?;
+        runtime.connect()?;
+        // A cold restore can withhold frames until SessionStart confirms it.
+        let deadline = Instant::now() + TIMEOUT;
+        let settings = loop {
+            if let Ok(settings) = fs::read_to_string(stub.with_extension("settings"))
+                && settings.ends_with('\n')
+            {
+                break settings;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "direct resume of {binding}, CLI received {:?}",
+                fs::read_to_string(stub.with_extension("received"))
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        upstream_request(&upstream, "a", json!({"model":expected}))?;
+        post_claude_identity(Path::new(settings.trim()), PARENT_ID, "default", expected)?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Event::Graph(graph) = runtime.event(deadline, true)?
+                && graph["providerIdentityEvents"]
+                    .as_array()
+                    .is_some_and(|events| events.iter().any(|event| event["result"] == "confirmed"))
+            {
+                break;
+            }
+        }
+        let restored = claude_binding(&db, &runtime.session)?.context("direct binding")?;
+        assert_eq!(restored.metadata["providerConfigId"], "a");
+        assert_ne!(restored.metadata["modelSelection"], "exact");
+        if expected == "direct-haiku" {
+            assert_eq!(
+                post_claude_hook(Path::new(settings.trim()), json!({
+                    "hook_event_name":"PostModelSwitch", "session_id":PARENT_ID,
+                    "transcript_path":runtime.workspace.join(format!("{PARENT_ID}.jsonl")),
+                    "source":"command", "requested_model":"direct-other", "to_model":"direct-other",
+                }))?,
+                200
+            );
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let binding = claude_binding(&db, &runtime.session)?.context("direct selected binding")?;
+                if binding.metadata["modelSelection"] == "exact" {
+                    assert_eq!(binding.metadata["model"], "direct-other");
+                    assert_eq!(binding.metadata["providerConfigId"], "a");
+                    assert!(binding.metadata["assignedRole"].is_null());
+                    break;
+                }
+                runtime.event(deadline, true)?;
+            }
+        }
+        runtime.send(Command::Shutdown)?;
+        runtime.closed()?;
+        assert!(runtime.wait()?.0.success());
+    }
+    Ok(())
+}
+
+#[test]
 fn web_search_gateway_rebuilds_on_cold_resume_fork_and_permission_restart() -> Result<()> {
     assert_gateway_restarts(Some("search"))
 }

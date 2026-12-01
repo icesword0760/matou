@@ -17,8 +17,8 @@ use matou_native_core::{
     },
     pty::ShellLaunch,
     sessions::{
-        current_interface_locale, read_claude_role_launch_preferences, read_locale_preference,
-        save_claude_model_assignments,
+        ClaudeRoleLaunchPreferences, current_interface_locale, read_claude_role_launch_preferences,
+        read_locale_preference, save_claude_model_assignments,
     },
     storage::migrate,
 };
@@ -1166,6 +1166,121 @@ fn bound_resume_and_fork_keep_the_existing_launch_arguments() -> Result<()> {
             "plan",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn legacy_claude_selectors_stay_out_of_direct_launch_arguments_and_environment() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut providers = role_providers();
+    providers["providers"]["claude-code"][0]["modelMapping"]["haiku"] = json!("source-haiku");
+    fs::write(root.join("provider-config.json"), providers.to_string())?;
+    let environment = BTreeMap::from([
+        (
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        ),
+        ("ANTHROPIC_MODEL".into(), "matou-role/haiku".into()),
+        (
+            "ANTHROPIC_DEFAULT_FABLE_MODEL".into(),
+            "matou-api/fable".into(),
+        ),
+    ]);
+    for (stored, expected) in [
+        ("matou-role/haiku", "source-haiku"),
+        ("  matou-role/haiku  ", "source-haiku"),
+        ("matou-api/haiku[1M]", "source-haiku"),
+        ("matou-role/unknown", "source-main[1M]"),
+        ("matou-api/unknown", "source-main[1M]"),
+    ] {
+        let launch = prepare_managed_claude_launch(
+            root,
+            root,
+            &json!({"providerConfigId":"source", "model":stored}),
+            Some(ClaudeTarget::Resume("original")),
+            environment.clone(),
+            80,
+            24,
+        )?;
+        assert_eq!(&launch.launch.argv[..2], ["--model", expected]);
+        assert!(launch.gateway.is_none());
+        assert!(launch.launch.env.values().all(|value| {
+            let value = value.to_string_lossy();
+            !value.starts_with("matou-role/") && !value.starts_with("matou-api/")
+        }));
+    }
+    providers["activeProviderIds"]["claude-code"] = json!("target");
+    providers["claudeAllocationFallback"] = json!("target");
+    fs::write(root.join("provider-config.json"), providers.to_string())?;
+    let launch = prepare_managed_claude_launch(
+        root,
+        root,
+        &json!({
+            "providerConfigId":"source", "model":"source-haiku", "modelSelection":"exact",
+            "assignedRole":"haiku", "effort":"high",
+        }),
+        Some(ClaudeTarget::Resume("original")),
+        environment,
+        80,
+        24,
+    )?;
+    assert_eq!(&launch.launch.argv[..2], ["--model", "target-default"]);
+    assert_eq!(launch.provider_config_id, "target");
+    assert_eq!(launch.assigned_role, None);
+    assert!(!launch.exact_model);
+    Ok(())
+}
+
+#[test]
+fn selected_api_model_is_exact_even_when_it_looks_like_a_fable_alias() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("provider-config.json"),
+        role_providers().to_string(),
+    )?;
+    let environment = BTreeMap::from([(
+        "MATOU_CLAUDE_COMMAND".into(),
+        std::env::current_exe()?.into_os_string(),
+    )]);
+    let mut plan = prepare_managed_claude_launch(
+        root,
+        root,
+        &json!({
+            "providerConfigId":"target", "model":"claude-fable-5-2", "modelSelection":"exact",
+            "assignedRole":"fable", "effort":"medium",
+        }),
+        Some(ClaudeTarget::Resume("original")),
+        environment.clone(),
+        80,
+        24,
+    )?;
+    let mut preferences = ClaudeRoleLaunchPreferences::default();
+    preferences.assignments = parse_claude_role_assignments(&json!({
+        "fable":{"providerId":"source","model":"source-sonnet"}
+    }))?;
+    plan.capture_restart_gateway(&preferences, &Vec::new, &environment)?;
+    let gateway = plan.gateway.take().context("restored API gateway")?;
+    gateway.project_environment(&mut plan.launch, "http://127.0.0.1");
+    assert_eq!(
+        plan.launch.argv[..4],
+        ["--model", "matou-api/exact", "--effort", "medium"]
+    );
+    assert_eq!(
+        gateway.source.as_ref().unwrap().endpoint.host_str(),
+        Some("target.example.invalid")
+    );
+    assert_eq!(gateway.request_role("matou-api/exact"), None);
+    assert_eq!(
+        gateway.literal_model_override("matou-api/exact"),
+        Some("claude-fable-5-2")
+    );
+    assert_ne!(gateway.request_role("matou-role/fable"), None);
+    let rebuilt = plan.for_fork_rebuild("parent", "child")?;
+    assert_eq!(rebuilt.model_for_binding(), "claude-fable-5-2");
+    assert_eq!(rebuilt.assigned_role, Some("fable"));
+    assert!(rebuilt.exact_model);
     Ok(())
 }
 

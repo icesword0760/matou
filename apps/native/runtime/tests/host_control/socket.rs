@@ -2374,6 +2374,7 @@ fn pending_input_cli_protects_and_replaces_drafts_in_shell_and_claude() -> Resul
                     model: "fixture-model".into(),
                     permission_mode: "default".into(),
                     assigned_role: None,
+                    exact_model: false,
                     effort: None,
                     clear_assignment_environment: false,
                     gateway: None,

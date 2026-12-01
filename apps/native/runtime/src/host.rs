@@ -5726,6 +5726,14 @@ fn run_writable(
                     Ok(Some((created, prompt, source))) => {
                         let new_card = prompt.needs_launch();
                         if new_card {
+                            send.send_blocking(wiring_result(
+                                "rescueSessionCreated",
+                                *request_id,
+                                Ok(json!({
+                                    "sessionId": prompt.session,
+                                    "sceneId": created["scene"]["id"],
+                                })),
+                            ))?;
                             let workspace_id = created["workspace"]["id"]
                                 .as_str()
                                 .context("Rescue card has no workspace")?
@@ -7997,6 +8005,20 @@ fn run_writable(
             match event {
                 OwnerEvent::Domain(mut commit) => {
                     graph_dirty = true;
+                    if commit.result["metadata"]["modelSelection"] == "exact"
+                        && let Some(id) = commit.result["sessionId"].as_str()
+                        && let Some(target) = claude_launch_targets.get_mut(id)
+                    {
+                        for key in [
+                            "providerConfigId",
+                            "model",
+                            "assignedRole",
+                            "effort",
+                            "modelSelection",
+                        ] {
+                            target[key] = commit.result["metadata"][key].clone();
+                        }
+                    }
                     // The persisted exit arrives even when terminal delivery is paused.
                     // Keep the target during intentional retirement for permission changes.
                     if commit.result["profile"] == "claude-code"
@@ -10267,9 +10289,10 @@ enum PreparedLaunch {
 fn claude_target_metadata(plan: &ClaudeLaunch) -> Value {
     json!({
         "providerConfigId": plan.provider_config_id,
-        "model": plan.model,
+        "model": plan.model_for_binding(),
         "assignedRole": plan.assigned_role,
         "effort": plan.effort,
+        "modelSelection": plan.exact_model.then_some("exact"),
         "clearAssignmentEnvironment": plan.clear_assignment_environment,
     })
 }

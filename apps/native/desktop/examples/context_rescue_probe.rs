@@ -394,7 +394,10 @@ mod workspace {
             })
             .unwrap();
         wait_for(handle, cx, "footer-cache-menu", false).await;
-        wait_for(handle, cx, &format!("card-cache-decision-{C}"), true).await;
+        wait_for(handle, cx, &format!("session-header-{C}"), true).await;
+        wait_for(handle, cx, "context", true).await;
+        wait_for(handle, cx, "handoff", true).await;
+        wait_for(handle, cx, &format!("card-cache-decision-{C}"), false).await;
         capture(handle, cx, output, "context-critical").await;
 
         handle
@@ -481,7 +484,7 @@ mod workspace {
             "narrow footer did not compact then hide its capsule"
         );
         println!(
-            "Cache HUD verified: single-card cache popover, manual warming below 80K, quiet cold cards, footer comparison and packing list, critical alert, relay, narrow footer"
+            "Cache HUD verified: single-card cache popover, manual warming below 80K, quiet cold cards, footer comparison and packing list, critical card without a banner, relay, narrow footer"
         );
     }
 
@@ -549,7 +552,10 @@ mod workspace {
                                 "result":{"hud":{
                                     "model":"Claude Opus", "contextPercent": match session_id.as_str() { RELAY => 1, C => 90, _ => 67 },
                                     "contextWindowSize":872000, "contextUsedTokens":fixture.cache(&session_id)["usedTokens"],
-                                    "taskStatus":"idle", "contextGuard":{"cache":fixture.cache(&session_id)}
+                                    "taskStatus":"idle", "contextGuard":{
+                                        "cache":fixture.cache(&session_id),
+                                        "contextPressure": if session_id == C { "critical" } else { "normal" },
+                                    }
                                 }}
                             })),
                             Command::WarmSessionCache { request_id, session_id } => {

@@ -6997,6 +6997,16 @@ impl SettingsShell {
             _ => "",
         };
         let used = self.assignments.used_tiers(id, &self.providers);
+        let action_width = if !is_subscription {
+            56.
+        } else if status == "needs-sign-in" {
+            253.
+        } else {
+            157.
+        };
+        let stacked = provider_actions_below(container_width, action_width);
+        let wrap_name = stacked || !status_label.is_empty();
+        let name = provider["name"].as_str().unwrap_or(id);
         let mut identity = div()
             .flex()
             .flex_wrap()
@@ -7006,31 +7016,55 @@ impl SettingsShell {
             .line_height(px(18.))
             .font_weight(FontWeight(650.))
             .text_color(rgba(palette.settings.provider_text))
-            .child(provider["name"].as_str().unwrap_or(id).to_owned())
-            .child(self.render_provider_window_badge(provider));
-        if used > 0 {
-            let label = match self.locale {
-                InterfaceLocale::Chinese => format!("已用于 {used} 档"),
-                InterfaceLocale::English if used == 1 => "Used by 1 tier".to_owned(),
-                InterfaceLocale::English => format!("Used by {used} tiers"),
-            };
-            identity = identity.child(
+            .child(mark_provider(
                 div()
+                    .flex_none()
+                    .max_w_full()
+                    .when(wrap_name, |name| {
+                        name.w_full().whitespace_normal().overflow_hidden()
+                    })
+                    .when(!wrap_name, |name| name.truncate())
+                    .child(name.to_owned()),
+                format!("provider-name-{id}"),
+                name,
+                true,
+            ))
+            .child(self.render_provider_window_badge(provider));
+        if !used.is_empty() {
+            let label = if used.len() == ROLES.len() {
+                self.locale
+                    .text("用于全部 4 档", "Used by all 4 tiers")
+                    .to_owned()
+            } else {
+                format!(
+                    "{} {}",
+                    self.locale.text("用于", "Used by"),
+                    used.join(" · ")
+                )
+            };
+            identity = identity.child(mark_provider(
+                div()
+                    .flex_none()
                     .px(px(6.))
                     .py(px(2.))
                     .rounded_full()
                     .text_size(px(10.))
                     .line_height(px(12.))
-                    .whitespace_nowrap()
+                    .max_w_full()
+                    .truncate()
                     .bg(rgba(if dark { 0x35b87925 } else { 0x22965a1f }))
                     .text_color(rgb(if dark { 0x8ce3b3 } else { 0x16794b }))
-                    .child(label),
-            );
+                    .child(label.clone()),
+                format!("provider-tiers-{id}"),
+                label,
+                true,
+            ));
         }
         if !status_label.is_empty() {
             let colors = EditorColors::new(palette, dark);
-            identity = identity.child(
+            identity = identity.child(mark_provider(
                 div()
+                    .flex_none()
                     .px(px(6.))
                     .py(px(2.))
                     .rounded_full()
@@ -7040,7 +7074,10 @@ impl SettingsShell {
                     .bg(rgba(colors.error_bg))
                     .text_color(rgba(colors.error_text))
                     .child(status_label),
-            );
+                format!("provider-status-{id}"),
+                status_label,
+                true,
+            ));
         }
         let metadata = if is_subscription {
             [account["email"].as_str(), account["plan"].as_str()]
@@ -7105,30 +7142,32 @@ impl SettingsShell {
             .min_w_0()
             .child(provider_row_logo(provider, dark))
             .child(description);
-        let actions = self.provider_actions(provider, is_subscription, status, controls, cx);
-        let action_width = if !is_subscription {
-            56.
-        } else if status == "needs-sign-in" {
-            253.
-        } else {
-            157.
-        };
-        let stacked = provider_actions_below(container_width, action_width);
-        div()
-            .id(SharedString::from(format!("provider-card-{id}")))
-            .flex()
-            .w_full()
-            .min_h(px(62.))
-            .gap(px(PROVIDER_ROW_GAP))
-            .px(px(PROVIDER_ROW_PAD_X))
-            .py(px(10.))
-            .when(!is_last, |row| {
-                row.border_b_1().border_color(rgba(palette.workspace.line))
-            })
-            .when(stacked, |row| row.flex_col())
-            .when(!stacked, |row| row.items_center())
-            .child(content)
-            .child(actions.when(stacked, |actions| actions.w_full().flex_wrap()))
+        let actions = mark_provider(
+            self.provider_actions(provider, is_subscription, status, controls, cx),
+            format!("provider-actions-{id}"),
+            "",
+            true,
+        );
+        mark_provider(
+            div()
+                .id(SharedString::from(format!("provider-card-{id}")))
+                .flex()
+                .w_full()
+                .min_h(px(62.))
+                .gap(px(PROVIDER_ROW_GAP))
+                .px(px(PROVIDER_ROW_PAD_X))
+                .py(px(10.))
+                .when(!is_last, |row| {
+                    row.border_b_1().border_color(rgba(palette.workspace.line))
+                })
+                .when(stacked, |row| row.flex_col())
+                .when(!stacked, |row| row.items_center())
+                .child(content)
+                .child(actions.when(stacked, |actions| actions.w_full().flex_wrap())),
+            format!("provider-row-{id}"),
+            "",
+            true,
+        )
     }
 
     fn provider_actions(

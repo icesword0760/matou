@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     hierarchy::Session,
     provider_launch::{
-        ClaudeRoleAssignment, ClaudeRoleAssignments, parse_claude_compaction,
+        ClaudeModelSelection, ClaudeRoleAssignment, ClaudeRoleAssignments, parse_claude_compaction,
         parse_claude_role_assignments, parse_claude_web_search,
     },
     pty::LaunchProfile,
@@ -779,11 +779,19 @@ pub fn pending_provider_fork(
                     .unwrap_or(Value::Null);
                 Ok(ClaudeFork {
                     source_id: row.get(0)?,
-                    metadata: json!({
+                    metadata: {
+                        let mut metadata = json!({
                         "providerConfigId": binding["providerConfigId"],
                         "model": binding["model"],
                         "permissionMode": permission,
-                    }),
+                        });
+                        if provider == "claude-code" && binding["modelSelection"] == "exact" {
+                            for key in CLAUDE_MODEL_FIELDS {
+                                metadata[key] = binding[key].clone();
+                            }
+                        }
+                        metadata
+                    },
                 })
             },
         )
@@ -1275,10 +1283,12 @@ pub fn load_provider_catalog_binding_with_rollback(
         metadata.remove("invalidationReason");
         metadata.remove("provisional");
         metadata.remove("lastHookEvent");
-        if let Some(model) = input.model {
-            metadata.insert("model".into(), json!(model));
-        } else {
-            metadata.remove("model");
+        if provider != "claude-code" || metadata.get("modelSelection") != Some(&json!("exact")) {
+            if let Some(model) = input.model {
+                metadata.insert("model".into(), json!(model));
+            } else {
+                metadata.remove("model");
+            }
         }
         // A catalog summary may report the provider default for an existing binding.
         metadata
@@ -2036,6 +2046,93 @@ pub struct ProviderIdentity<'a> {
 
 pub type ClaudeIdentity<'a> = ProviderIdentity<'a>;
 
+const CLAUDE_MODEL_FIELDS: [&str; 5] = [
+    "providerConfigId",
+    "model",
+    "assignedRole",
+    "effort",
+    "modelSelection",
+];
+
+pub struct ClaudeModelUpdate<'a> {
+    pub session_id: &'a str,
+    pub run_id: &'a str,
+    pub generation: &'a str,
+    pub provider_session_id: &'a str,
+    pub selected: &'a ClaudeModelSelection,
+}
+
+pub fn record_claude_model_selection(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    input: &ClaudeModelUpdate<'_>,
+    now: i64,
+) -> Result<Option<DomainCommit>> {
+    let binding = |db: &Connection| -> Result<Option<ClaudeBinding>> {
+        Ok(claude_binding(db, input.session_id)?.filter(|binding| {
+            binding.resumable
+                && binding.restore_state == "none"
+                && binding.provider_session_id == input.provider_session_id
+        }))
+    };
+    let Some(current) = binding(db)? else {
+        return Ok(None);
+    };
+    let selected = input.selected;
+    // Effort can vary independently. Only a change of target or tier owns
+    // a model-selection commit and its accompanying effort.
+    if current.metadata["providerConfigId"] == selected.provider_id
+        && current.metadata["model"] == selected.model
+        && current.metadata["assignedRole"].as_str() == selected.role
+    {
+        return Ok(None);
+    }
+    let fields = json!({
+        "providerConfigId": selected.provider_id,
+        "model": selected.model,
+        "assignedRole": selected.role,
+        "effort": selected.effort,
+        "modelSelection": "exact",
+    });
+    execute(db, command, now, |tx, events| {
+        let session = require_session(tx, input.session_id)?;
+        let owns_run: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_runs WHERE id = ? AND runtime_generation = ?
+                AND status = 'running' AND profile = 'claude-code' AND id =
+                (SELECT id FROM session_runs WHERE session_id = ? ORDER BY ordinal DESC LIMIT 1))",
+            params![input.run_id, input.generation, input.session_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            session.archived_at.is_none() && session.kind == "claude-code" && owns_run,
+            "Claude model selection no longer owns its SessionRun"
+        );
+        let current = binding(tx)?.context("Claude model selection no longer owns its binding")?;
+        let mut metadata = current.metadata.as_object().cloned().unwrap_or_default();
+        for key in CLAUDE_MODEL_FIELDS {
+            metadata.insert(key.into(), fields[key].clone());
+        }
+        tx.execute(
+            "UPDATE provider_bindings SET metadata_json = ?, updated_at = ? WHERE id = ?",
+            params![serde_json::to_string(&metadata)?, now, current.id],
+        )?;
+        let payload = json!({
+            "sessionId": input.session_id, "runId": input.run_id, "provider": "claude-code",
+            "providerSessionId": input.provider_session_id, "bindingId": current.id,
+            "metadata": fields, "restoreState": "none", "restoreError": null,
+        });
+        events.push(session_event(
+            command,
+            "provider-binding.recorded",
+            &session,
+            now,
+            payload.clone(),
+        ));
+        Ok(payload)
+    })
+    .map(Some)
+}
+
 pub fn record_claude_identity(
     db: &mut Connection,
     command: &CommandMetadata,
@@ -2312,7 +2409,27 @@ fn record_provider_identity(
                 )?;
             }
         }
+        let claude_exact = provider == "claude-code"
+            && (input.launch_metadata["modelSelection"] == "exact"
+                || metadata.get("modelSelection") == Some(&json!("exact")));
+        if claude_exact
+            && input.first_for_run
+            && (input.launch_metadata["modelSelection"] == "exact"
+                || metadata.get("providerConfigId")
+                    != input.launch_metadata.get("providerConfigId"))
+        {
+            for key in CLAUDE_MODEL_FIELDS {
+                if let Some(value) = input.launch_metadata.get(key) {
+                    metadata.insert(key.into(), value.clone());
+                } else {
+                    metadata.remove(key);
+                }
+            }
+        }
         for (key, value) in input.launch_metadata.as_object().into_iter().flatten() {
+            if claude_exact && CLAUDE_MODEL_FIELDS.contains(&key.as_str()) {
+                continue;
+            }
             if key == "providerConfigId" || (provider == "codex" && key == "permissionMode") {
                 metadata.insert(key.clone(), value.clone());
             } else {
@@ -2325,6 +2442,7 @@ fn record_provider_identity(
                 .as_object()
                 .into_iter()
                 .flatten()
+                .filter(|(key, _)| !(claude_exact && CLAUDE_MODEL_FIELDS.contains(&key.as_str())))
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
         metadata.remove("invalidationReason");

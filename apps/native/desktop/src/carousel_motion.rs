@@ -360,6 +360,39 @@ pub fn focus_scroll_step(current: f64, target: f64) -> f64 {
     }
 }
 
+pub fn new_card_scroll_target(
+    left: f64,
+    width: f64,
+    current: f64,
+    viewport: f64,
+    max_scroll: f64,
+) -> f64 {
+    // Keep both edges inside the viewport even when there is only room
+    // for a fraction of the normal carousel padding.
+    let padding = ((viewport - width) / 2.).clamp(0., 10.);
+    let target = if width > viewport {
+        left
+    } else if left < current - 0.5 {
+        left - padding
+    } else if left + width > current + viewport + 0.5 {
+        left + width + padding - viewport
+    } else {
+        current
+    };
+    target.clamp(0., max_scroll)
+}
+
+/// Apply the remaining fraction of a cubic ease-out to this frame's target.
+/// The target can move as the widths of the cards ahead of it animate.
+pub fn new_card_scroll_step(current: f64, target: f64, previous_ms: f64, elapsed_ms: f64) -> f64 {
+    const DURATION_MS: f64 = 380.;
+    if elapsed_ms >= DURATION_MS || (target - current).abs() <= 0.5 {
+        return target;
+    }
+    let remaining = (DURATION_MS - elapsed_ms) / (DURATION_MS - previous_ms);
+    target + (current - target) * remaining.powi(3)
+}
+
 pub const HOVER_RESTORE_DELAY_MS: f64 = 220.;
 
 pub fn hover_restore_step(
@@ -400,6 +433,38 @@ pub fn fully_visible_scroll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_card_easing_is_time_based_and_tracks_changed_geometry() {
+        let halfway = new_card_scroll_step(0., 2000., 0., 190.);
+        assert_eq!(halfway, 1750.);
+        let mut scroll = 0.;
+        for at in (10..=190).step_by(10) {
+            scroll = new_card_scroll_step(scroll, 2000., f64::from(at - 10), f64::from(at));
+        }
+        assert!((scroll - halfway).abs() < 0.01);
+        let retargeted = new_card_scroll_step(scroll, 2120., 190., 320.);
+        assert!(retargeted > 2100. && retargeted < 2120.);
+        assert_eq!(new_card_scroll_step(retargeted, 2090., 320., 380.), 2090.);
+    }
+
+    #[test]
+    fn new_card_target_keeps_visible_cards_still_and_aligns_oversized_cards_left() {
+        assert_eq!(new_card_scroll_target(210., 500., 200., 600., 900.), 200.);
+        assert_eq!(
+            new_card_scroll_target(1000., 800., 100., 600., 1210.),
+            1000.
+        );
+        assert_eq!(new_card_scroll_target(1000., 400., 100., 600., 810.), 810.);
+        assert_eq!(
+            new_card_scroll_target(1000., 599., 100., 600., 1210.),
+            999.5
+        );
+        assert_eq!(
+            new_card_scroll_target(1000., 599., 1100., 600., 1210.),
+            999.5
+        );
+    }
 
     #[test]
     fn card_widths_match_viewport_breakpoints_and_limits() {

@@ -103,6 +103,7 @@ use crate::{
     carousel_motion::{
         CardElevation, CardWidth, CarouselLayout, Curve, HOVER_RESTORE_DELAY_MS, Transition,
         centered_scroll, focus_scroll_step, fully_visible_scroll, hover_restore_step,
+        new_card_scroll_step, new_card_scroll_target,
     },
     rename_input::{RenameInput, RenameInputEvent, trim_name},
     runtime_bridge::{
@@ -373,6 +374,19 @@ struct CardResizeDrag {
     moved: bool,
 }
 
+struct NewCardReveal {
+    session_id: String,
+    owner: String,
+    focus_on_mount: bool,
+    // Start the easing on the first frame with target geometry.
+    animation: Option<(f64, f64)>,
+}
+
+struct ContextRescueRequest {
+    request_id: u64,
+    reveal_owner: Option<String>,
+}
+
 impl CardResizeDrag {
     fn new(session_id: String, start_x: f64, rendered_width: f64, min_width: f64) -> Self {
         let start_width = rendered_width.max(min_width);
@@ -389,6 +403,10 @@ impl CardResizeDrag {
         let delta = x - self.start_x;
         self.moved |= delta.abs() >= 2.;
         self.current_width = (self.start_width + delta).clamp(min, max);
+    }
+
+    fn custom_width(&self, min: f64) -> Option<f64> {
+        (self.current_width > min + 4.).then_some(self.current_width)
     }
 }
 
@@ -834,6 +852,7 @@ struct BranchDialog {
     input: Entity<RenameInput>,
     submission_key: String,
     submitting: bool,
+    reveal_owner: Option<String>,
     error: Option<String>,
 }
 
@@ -3213,7 +3232,7 @@ pub struct Workspace {
     footer_shell: Option<String>,
     project_instructions: HashMap<AnyWindowHandle, project_instructions::Instructions>,
     footer_popovers: HashMap<AnyWindowHandle, FooterPopover>,
-    context_rescue_requests: HashMap<String, u64>,
+    context_rescue_requests: HashMap<String, ContextRescueRequest>,
     dismissed_handoff_source: HashSet<String>,
     context_pack_open: HashSet<String>,
     cache_warm_feedback: HashMap<String, CacheWarmFeedback>,
@@ -3268,6 +3287,7 @@ pub struct Workspace {
     #[cfg(debug_assertions)]
     motion_trace: Option<MotionTrace>,
     card_motion: HashMap<String, CardMotion>,
+    new_card_reveal: Option<NewCardReveal>,
     focus_follow_until: Option<f64>,
     hovered: Option<String>,
     hover_follow_until: Option<f64>,
@@ -4478,6 +4498,7 @@ impl Workspace {
             #[cfg(debug_assertions)]
             motion_trace: open_motion_trace(),
             card_motion: HashMap::new(),
+            new_card_reveal: None,
             focus_follow_until: None,
             hovered: None,
             hover_follow_until: None,
@@ -5386,6 +5407,24 @@ impl Workspace {
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        let changing_canvas = matches!(
+            &command,
+            Command::CreateWorkspace { .. }
+                | Command::SelectWorkspace { .. }
+                | Command::RemoveWorkspace { .. }
+                | Command::CreateTask { .. }
+                | Command::SelectTask { .. }
+                | Command::DeleteTask { .. }
+                | Command::SelectScene { .. }
+                | Command::CreateCanvas { .. }
+                | Command::CloseScene { .. }
+        );
+        if changing_canvas
+            || matches!(&command, Command::FocusSession { scene_id, .. }
+                if Some(scene_id.as_str()) != self.active_scene_id())
+        {
+            self.cancel_new_card_reveal();
+        }
         if let Some(state) = &mut self.read_only {
             let query = match command {
                 Command::SelectWorkspace { workspace_id } => state.workspace_query(workspace_id),
@@ -5424,21 +5463,14 @@ impl Workspace {
             }
             return;
         }
-        if matches!(
-            &command,
-            Command::CreateWorkspace { .. }
-                | Command::SelectWorkspace { .. }
-                | Command::ReorderPinnedWorkspace { .. }
-                | Command::RemoveWorkspace { .. }
-                | Command::CreateTask { .. }
-                | Command::SelectTask { .. }
-                | Command::DeleteTask { .. }
-                | Command::SelectScene { .. }
-                | Command::CreateCanvas { .. }
-                | Command::CreateShellSibling { .. }
-                | Command::CloseScene { .. }
-                | Command::ReorderScene { .. }
-        ) {
+        if changing_canvas
+            || matches!(
+                &command,
+                Command::ReorderPinnedWorkspace { .. }
+                    | Command::CreateShellSibling { .. }
+                    | Command::ReorderScene { .. }
+            )
+        {
             self.flush_geometry(cx);
         }
         if let Command::FocusSession {
@@ -6368,6 +6400,9 @@ impl Workspace {
                     .map(|s| &s.id)
                     != next_scene;
                 let next_focus = hierarchy.session.as_ref().map(|session| session.id.clone());
+                if scene_changed {
+                    self.cancel_new_card_reveal();
+                }
                 let focus_changed = self.focused != next_focus;
                 let initializing = self.hierarchy.is_none();
                 let focus_confirmed = self.level_focus_request
@@ -6419,7 +6454,13 @@ impl Workspace {
                 if !scene_changed && focus_changed && level_focus_request.is_none() {
                     self.restore_geometry = false;
                 }
-                if scene_changed || (focus_changed && !card_focus_confirmed) {
+                let created_focus = self.is_pending_shell_focus(next_focus.as_deref(), &graph)
+                    || graph["forkSessionResult"]["sessionId"].as_str().is_some_and(|id| {
+                        next_focus.as_deref() == Some(id)
+                            && matches!(&self.dialog, Some(TabDialog::Branch(state))
+                                if state.submitting && graph["forkSessionResult"]["submissionKey"] == state.submission_key)
+                    });
+                if scene_changed || (focus_changed && !card_focus_confirmed && !created_focus) {
                     let at = self.motion_clock.elapsed().as_secs_f64() * 1000.;
                     self.focus_follow_until = Some(at + 440.);
                     self.hovered = None;
@@ -6485,6 +6526,7 @@ impl Workspace {
                 self.replace_fork_graph(graph, window, cx);
                 self.refresh_terminals(window, cx);
                 self.sync_wiring_graph(window, cx);
+                self.finish_context_rescue_focus(window, cx);
                 if fresh_ready || fresh_read_only {
                     if let Some(child) = self.dag_window
                         && child
@@ -6872,6 +6914,7 @@ impl Workspace {
                 self.replace_fork_graph(graph, window, cx);
                 self.refresh_terminals(window, cx);
                 self.sync_wiring_graph(window, cx);
+                self.finish_context_rescue_focus(window, cx);
                 if self.dialog.as_ref().is_some_and(TabDialog::is_session_card) {
                     self.close_invalid_dialog(window, cx);
                 }
@@ -7702,6 +7745,13 @@ impl Workspace {
     }
 
     fn activate_session_card(&mut self, session_id: &str, window: &Window, cx: &mut Context<Self>) {
+        if self
+            .new_card_reveal
+            .as_ref()
+            .is_none_or(|reveal| reveal.session_id != session_id)
+        {
+            self.cancel_new_card_reveal();
+        }
         self.dismiss_session_notification(session_id, cx);
         if self.level_focus() == Some(session_id) {
             return;
@@ -7887,6 +7937,7 @@ impl Workspace {
 
     fn begin_card_drag(&mut self) {
         // Keep the other cards' automatic widths steady while the pointer owns the canvas.
+        self.cancel_new_card_reveal();
         self.card_drag_started_at = self.motion_clock.elapsed().as_secs_f64() * 1000.;
         self.card_drag_cancelled = false;
         self.carousel_drag = None;
@@ -8022,12 +8073,19 @@ impl Workspace {
         }
         if let Some(mut drag) = self.card_resize_drag.take() {
             let viewport = self.carousel_viewport_width(window);
-            drag.update(
-                f64::from(f32::from(event.position.x)),
-                CarouselLayout::for_viewport(viewport).manual_width_bounds(viewport),
-            );
+            let bounds = CarouselLayout::for_viewport(viewport).manual_width_bounds(viewport);
+            drag.update(f64::from(f32::from(event.position.x)), bounds);
             if drag.moved && self.can_drag_card_layout(&drag.session_id, window) {
-                self.set_session_card_width(&drag.session_id, Some(drag.current_width), cx);
+                let custom_width = drag.custom_width(bounds.0);
+                if custom_width.is_none()
+                    && let Some(width) = self
+                        .card_motion
+                        .get_mut(&drag.session_id)
+                        .and_then(|motion| motion.width.as_mut())
+                {
+                    width.snap_width(drag.current_width);
+                }
+                self.set_session_card_width(&drag.session_id, custom_width, cx);
             }
             cx.notify();
             return true;
@@ -8293,6 +8351,33 @@ impl Workspace {
         }
     }
 
+    fn cancel_new_card_reveal(&mut self) {
+        self.new_card_reveal = None;
+        self.cancel_pending_shell_reveal();
+        for request in self.context_rescue_requests.values_mut() {
+            request.reveal_owner = None;
+        }
+        if let Some(TabDialog::Branch(state)) = &mut self.dialog {
+            state.reveal_owner = None;
+        }
+    }
+
+    fn start_new_card_reveal(&mut self, session_id: String, owner: String, focus_on_mount: bool) {
+        self.new_card_reveal = Some(NewCardReveal {
+            session_id,
+            owner,
+            focus_on_mount,
+            animation: None,
+        });
+    }
+
+    fn new_card_in_order(&self) -> bool {
+        self.new_card_reveal.as_ref().is_some_and(|reveal| {
+            self.carousel_owner.as_ref() == Some(&reveal.owner)
+                && self.order.contains(&reveal.session_id)
+        })
+    }
+
     fn leave_carousel(&mut self, cx: &mut Context<Self>) {
         self.pointer_card = None;
         self.pointer_in_carousel = false;
@@ -8456,6 +8541,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_new_card_reveal();
         self.stop_edge_browse(true);
         self.restore_geometry = false;
         self.focus_follow_until = None;
@@ -8518,6 +8604,9 @@ impl Workspace {
     }
 
     fn edge_intent(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        if self.new_card_in_order() {
+            return;
+        }
         let delta = self
             .pointer_position
             .map(|old| f32::from(position.x - old.x))
@@ -8596,6 +8685,9 @@ impl Workspace {
     }
 
     fn hover_card(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.new_card_in_order() {
+            return;
+        }
         let id = id.filter(|_| {
             self.carousel_scroll.bounds().size.width >= px(720.)
                 && self.active_split_tree().is_none()
@@ -10848,6 +10940,7 @@ impl Workspace {
             .is_ok()
         {
             self.clear_pending_split();
+            self.cancel_new_card_reveal();
             self.record_pending_shell_focus();
             cx.notify();
         } else {
@@ -11785,6 +11878,7 @@ impl Workspace {
             }),
             submission_key: fork_submission_key(),
             submitting: false,
+            reveal_owner: None,
             error: None,
         };
         self.workspace_menu = None;
@@ -11859,10 +11953,17 @@ impl Workspace {
                 .map_err(|error| error.to_string())
         };
         let focus = input.focus.clone();
+        let reveal_owner = if result.is_ok() {
+            self.cancel_new_card_reveal();
+            self.carousel_owner.clone()
+        } else {
+            None
+        };
         let Some(TabDialog::Branch(state)) = &mut self.dialog else {
             return;
         };
         state.submitting = result.is_ok();
+        state.reveal_owner = reveal_owner;
         state.error = result.err();
         if state.submitting {
             window.blur();
@@ -11963,6 +12064,7 @@ impl Workspace {
         );
         if let Some(result) = result {
             let error = result["error"].as_str();
+            let current_parent = self.level_parent().map(str::to_owned);
             if let Some(TabDialog::Branch(state)) = &mut self.dialog
                 && state.submitting
                 && result["submissionKey"] == state.submission_key
@@ -11971,16 +12073,28 @@ impl Workspace {
                     state.error = Some(fork_error_text(error, self.locale).into());
                     state.submitting = false;
                     window.focus(&state.input.read(cx).focus);
-                } else if result["sessionId"].is_string() {
-                    if state.placement == ForkPlacement::Child
-                        && session_levels::node(
+                } else if let Some(id) = result["sessionId"].as_str() {
+                    if state.reveal_owner.is_some() && state.reveal_owner == self.carousel_owner {
+                        let scene = &state.scene_id;
+                        let is_child = state.placement == ForkPlacement::Child;
+                        let source_available = session_levels::node(
                             session_levels::nodes(&self.graph),
                             &state.session_id,
                         )
-                        .is_some_and(|node| node["archivedAt"].is_null())
-                    {
-                        self.level_parent_by_scene
-                            .insert(state.scene_id.clone(), Some(state.session_id.clone()));
+                        .is_some_and(|node| node["archivedAt"].is_null());
+                        let parent = if is_child {
+                            Some(state.session_id.as_str())
+                        } else {
+                            current_parent.as_deref()
+                        };
+                        let owner = session_levels::owner_key(scene, parent);
+                        if is_child && source_available {
+                            self.level_parent_by_scene
+                                .insert(scene.clone(), Some(state.session_id.clone()));
+                        }
+                        if !is_child || source_available {
+                            self.start_new_card_reveal(id.to_owned(), owner, false);
+                        }
                     }
                     self.close_dialog(window, cx);
                 }
@@ -13962,7 +14076,14 @@ impl Workspace {
         }
         if owner_changed {
             self.flush_geometry(cx);
+            // A child fork can already be armed for the incoming level.
+            let reveal = self
+                .new_card_reveal
+                .take()
+                .filter(|reveal| owner.as_ref() == Some(&reveal.owner));
+            self.cancel_new_card_reveal();
             self.carousel_owner = owner;
+            self.new_card_reveal = reveal;
             self.restore_geometry = true;
             self.focus_follow_until = (!self.order.is_empty()).then_some(now + 440.);
             self.stop_edge_browse(false);
@@ -13978,6 +14099,11 @@ impl Workspace {
             self.hover_baseline = None;
             self.hover_restore_at = None;
             self.carousel_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if self.new_card_reveal.as_ref().is_some_and(|reveal| {
+            !reveal.focus_on_mount && !self.order.contains(&reveal.session_id)
+        }) {
+            self.new_card_reveal = None;
         }
         let resize_source_left = self
             .card_resize_drag
@@ -14022,6 +14148,7 @@ impl Workspace {
             return;
         }
         let preferred = session_levels::preferred_child(children()).map(str::to_owned);
+        self.cancel_new_card_reveal();
         self.level_parent_by_scene
             .insert(scene.clone(), Some(id.to_owned()));
         self.refresh_level(cx);
@@ -14052,6 +14179,7 @@ impl Workspace {
             .and_then(session_levels::parent_id)
             .filter(|id| self.graph_node(id).is_some())
             .map(str::to_owned);
+        self.cancel_new_card_reveal();
         self.level_parent_by_scene.insert(scene.clone(), ancestor);
         self.refresh_level(cx);
         self.send(
@@ -14137,10 +14265,13 @@ impl Workspace {
             .position(|id| Some(*id) == self.focused.as_ref())
             .unwrap_or(0);
         let next = (current as isize + offset).rem_euclid(sessions.len() as isize) as usize;
+        let session_id = sessions[next].clone();
+        let scene_id = scene_id.to_owned();
+        self.cancel_new_card_reveal();
         self.send(
             Command::FocusSession {
-                scene_id: scene_id.to_owned(),
-                session_id: sessions[next].clone(),
+                scene_id,
+                session_id,
             },
             cx,
         );
@@ -19864,6 +19995,19 @@ impl Render for Workspace {
             self.column_capacity = Some(capacity);
             self.restore_geometry = true;
         }
+        if in_split && self.new_card_in_order() {
+            self.new_card_reveal = None;
+        }
+        let revealing_new_card = self.new_card_in_order();
+        if revealing_new_card {
+            self.restore_geometry = false;
+            self.focus_follow_until = None;
+            self.hovered = None;
+            self.hover_follow_until = None;
+            self.hover_restore_at = None;
+            self.hover_baseline = None;
+            self.stop_edge_browse(false);
+        }
         let was_cruising = self.edge_cruising;
         if !was_cruising {
             self.advance_edge_browse(now, viewport_width, cx);
@@ -19886,7 +20030,13 @@ impl Render for Workspace {
         let mut active_geometry = None;
         let mut preview_geometry = None;
         let mut moving = false;
-        let width_duration = if reduced_motion() { 1. } else { 380. };
+        let mut widths_moving = false;
+        let reduce_motion = reduced_motion();
+        let width_duration = match (reduce_motion, revealing_new_card) {
+            (true, true) => 0.,
+            (true, false) => 1.,
+            (false, _) => 380.,
+        };
         let card_dragging = self.has_card_drag();
         let width_time = if card_dragging {
             self.card_drag_started_at
@@ -19934,10 +20084,10 @@ impl Render for Workspace {
                 preview_geometry = Some((left, width));
             }
             left += width + 12.;
-            moving |= !card_dragging && motion_width.is_running(now)
-                || motion.lift.is_running(now)
-                || motion.hover_elevation.is_running(now);
+            widths_moving |= !card_dragging && motion_width.is_running(now);
+            moving |= motion.lift.is_running(now) || motion.hover_elevation.is_running(now);
         }
+        moving |= widths_moving;
         let total = self
             .card_geometry
             .last()
@@ -20032,12 +20182,35 @@ impl Render for Workspace {
                 self.focus_follow_until = None;
             }
         }
+        if revealing_new_card && let Some(reveal) = self.new_card_reveal.as_mut() {
+            let left = positions[&reveal.session_id];
+            let width = widths[&reveal.session_id];
+            let current =
+                f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
+            let target = new_card_scroll_target(left, width, current, viewport_width, max_scroll);
+            let (started, previous) = reveal.animation.get_or_insert((now, 0.));
+            let elapsed = now - *started;
+            let next = if reduce_motion {
+                target
+            } else {
+                new_card_scroll_step(current, target, *previous, elapsed)
+            };
+            *previous = elapsed;
+            self.carousel_scroll
+                .set_offset(point(px(-next as f32), px(0.)));
+            if !widths_moving && (next - target).abs() <= 0.5 {
+                self.new_card_reveal = None;
+            } else {
+                moving = true;
+            }
+        }
         if !self.wiring.board_open
             && split_tree.is_none()
             && self.hover_baseline.is_none()
             && self.hover_follow_until.is_none()
             && self.focus_follow_until.is_none()
             && !self.restore_geometry
+            && !self.new_card_in_order()
             && !card_dragging
             && self.pending_focus.is_none()
             && active_level_focus.is_some()
@@ -20461,6 +20634,11 @@ impl Render for Workspace {
                             )
                         {
                             // Confirm the card under the stationary pointer without focusing it.
+                            let revealing = this.new_card_reveal.is_some();
+                            this.cancel_new_card_reveal();
+                            if revealing {
+                                cx.notify();
+                            }
                             this.pointer_card = Some(capture_session.clone());
                             this.carousel_drag = None;
                             cx.stop_propagation();
@@ -20735,9 +20913,6 @@ impl Render for Workspace {
                 .children(self.render_card_egress(id, cx))
                 .children(node.and_then(|node| {
                     self.render_handoff_source(id, node, &action_bounds, window, cx)
-                }))
-                .children(node.and_then(|node| {
-                    self.render_context_card_alert(id, node, &action_bounds, window, cx)
                 }))
                 .children(in_split.then(|| self.render_live_teammates(id)).flatten())
                 .children(provider_banner.map(|banner| {
@@ -24647,5 +24822,16 @@ mod card_layout_tests {
         assert_eq!(drag.current_width, 620.);
         drag.update(800., (620., 980.));
         assert_eq!(drag.current_width, 980.);
+    }
+
+    #[test]
+    fn resize_release_near_default_clears_custom_width() {
+        let mut drag = CardResizeDrag::new("card".into(), 300., 820., 620.);
+        drag.update(105., (620., 980.));
+        assert_eq!(drag.custom_width(620.), Some(625.));
+        drag.update(104., (620., 980.));
+        assert_eq!(drag.custom_width(620.), None);
+        drag.update(50., (620., 980.));
+        assert_eq!(drag.custom_width(620.), None);
     }
 }

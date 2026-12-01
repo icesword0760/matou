@@ -84,15 +84,22 @@ fn claude_fork_rebuild_process_contract() -> Result<()> {
             params![seed.session, PARENT],
         )?;
         let state = if manual { "failed" } else { "none" };
+        let mut metadata = json!({
+            "providerConfigId": "fixture", "model": "claude-sonnet-fixture", "permissionMode": "plan",
+            "observedUserPrompt": submitted, "lastHookEvent": "SessionStart",
+        });
+        let selected_model = case == "automatic direct rebuild";
+        if selected_model {
+            metadata["modelSelection"] = json!("exact");
+            metadata["assignedRole"] = json!("sonnet");
+            metadata["effort"] = json!("low");
+        }
         db.execute(
             "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
                  resume_state, restore_state, restore_error, metadata_json, created_at, updated_at, validated_at)
              VALUES ('saved-binding', ?, 'claude-code', ?, ?, ?, ?, ?, 1, 1, 1)",
             params![seed.session, CHILD, if manual { "failed" } else { "available" }, state,
-                manual.then_some(MISSING), json!({
-                    "providerConfigId": "fixture", "model": "claude-sonnet-fixture", "permissionMode": "plan",
-                    "observedUserPrompt": submitted, "lastHookEvent": "SessionStart",
-                }).to_string()],
+                manual.then_some(MISSING), metadata.to_string()],
         )?;
         let parent_absent = case == "parent absent";
         let late_parent = case == "parent appears during ordinary retry";
@@ -257,7 +264,12 @@ esac
                 ]
             );
             if failure.is_none() {
-                post_claude_identity(Path::new(argv[1]), CHILD, "plan", "claude-sonnet-fixture")?;
+                let observed = if selected_model {
+                    "stale-model"
+                } else {
+                    "claude-sonnet-fixture"
+                };
+                post_claude_identity(Path::new(argv[1]), CHILD, "plan", observed)?;
                 let mut confirmed = false;
                 let mut rendered = false;
                 let deadline = Instant::now() + TIMEOUT;
@@ -293,6 +305,13 @@ esac
                     binding,
                     ("saved-binding".into(), CHILD.into(), "none".into())
                 );
+                if selected_model {
+                    let binding = matou_native_core::sessions::claude_binding(&db, &child.session)?
+                        .context("selected rebuild binding")?;
+                    assert_eq!(binding.metadata["model"], "claude-sonnet-fixture");
+                    assert_eq!(binding.metadata["modelSelection"], "exact");
+                    assert_eq!(binding.metadata["assignedRole"], "sonnet");
+                }
             }
             println!("{case} replacement argv: {:?}", &argv[2..]);
         }

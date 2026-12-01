@@ -23,7 +23,8 @@ use matou_native_core::{
     journal::checkpoint::CheckpointCandidate,
     ownership::DatabaseOwner,
     provider_launch::{
-        ClaudeGatewayProjection, ClaudeGatewayRefresh, EFFORTS, attach_claude_settings,
+        ClaudeGatewayProjection, ClaudeGatewayRefresh, ClaudeModelSelection, EFFORTS,
+        attach_claude_settings, is_claude_gateway_selector,
     },
     pty::{LaunchProfile, ShellLaunch, get_var, set_var},
     session_graph,
@@ -193,6 +194,9 @@ struct RunHook {
     default_claude_login: bool,
     deadline: Option<Instant>,
     last_observation: Option<Observation>,
+    claude_model_statusline: Option<(String, ClaudeModelSelection)>,
+    claude_has_model_switch_hook: bool,
+    pending_claude_model: Option<ClaudeModelSelection>,
     idle_while_running_since: Option<Instant>,
     last_submission: Option<Instant>,
     resume: Option<ResumeMonitor>,
@@ -449,6 +453,9 @@ impl RunHook {
             .map(Path::new);
         if let Some((identity, path)) = identity.zip(path)
             && path.is_absolute()
+            && !path
+                .components()
+                .any(|part| part.as_os_str() == "subagents")
             && path.file_name().is_some_and(|name| {
                 name == std::ffi::OsStr::new(&format!("{}.jsonl", identity.trim()))
             })
@@ -468,6 +475,102 @@ impl RunHook {
             self.hud.publish_transcript_context();
             self.claude_transcript_poll = Some(Instant::now());
         }
+    }
+
+    fn main_claude_model_payload(&self, identity: &str, payload: &Value) -> bool {
+        if payload["isSidechain"] == true
+            || payload["is_sidechain"] == true
+            || payload["agent_id"].is_string()
+            || payload["agent_transcript_path"].is_string()
+            || self.context_session_ended
+        {
+            return false;
+        }
+        let Some(path) = payload["transcript_path"]
+            .as_str()
+            .or_else(|| payload["transcriptPath"].as_str())
+        else {
+            return false;
+        };
+        let path = Path::new(path);
+        path.is_absolute()
+            && path.file_stem().is_some_and(|stem| stem == identity)
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && !path
+                .components()
+                .any(|part| part.as_os_str() == "subagents")
+            && self.claude_transcript.as_deref().is_none_or(|main| {
+                path == main
+                    || path
+                        .canonicalize()
+                        .ok()
+                        .zip(main.canonicalize().ok())
+                        .is_some_and(|(path, main)| path == main)
+            })
+    }
+
+    fn observe_claude_model(
+        &mut self,
+        observation: &Observation,
+        payload: &Value,
+        gateway: Option<&Gateway>,
+    ) -> bool {
+        let requested = payload["requested_model"].as_str();
+        let explicit = !observation.statusline;
+        if explicit {
+            self.claude_has_model_switch_hook = true;
+            if !matches!(payload["source"].as_str(), Some("picker" | "command"))
+                || requested == Some("opusplan")
+            {
+                return false;
+            }
+        } else if self.claude_has_model_switch_hook || self.launch_metadata["model"] == "opusplan" {
+            return self.pending_claude_model.is_some();
+        }
+
+        let raw = observation
+            .model
+            .as_deref()
+            .or_else(|| payload["model"]["modelId"].as_str())
+            .and_then(|model| safe_hook_text(model, &self.secrets));
+        let Some(raw) = raw else {
+            return false;
+        };
+        let selector = if gateway.is_some() {
+            raw.strip_suffix("[1m]")
+                .or_else(|| raw.strip_suffix("[1M]"))
+                .unwrap_or(raw)
+        } else {
+            raw
+        };
+        if !explicit
+            && self
+                .claude_model_statusline
+                .as_ref()
+                .is_some_and(|(previous, _)| previous == selector)
+        {
+            return self.pending_claude_model.is_some();
+        }
+        let selection = if let Some(gateway) = gateway {
+            gateway.resolve_model_selection(raw, requested)
+        } else {
+            self.launch_metadata["providerConfigId"]
+                .as_str()
+                .and_then(|provider| ClaudeModelSelection::new(provider, raw, None, None))
+        };
+        let Some(selection) = selection else {
+            return false;
+        };
+        if !explicit {
+            let previous = self
+                .claude_model_statusline
+                .replace((selector.into(), selection.clone()));
+            if previous.is_none_or(|(_, previous)| previous == selection) {
+                return self.pending_claude_model.is_some();
+            }
+        }
+        self.pending_claude_model = Some(selection);
+        true
     }
 
     fn claude_transcript_resumed(&self) -> bool {
@@ -2029,6 +2132,7 @@ impl ShellOwner {
         ids: &canvas::CanvasIds,
         messages: &canvas::CanvasMessages<'_>,
     ) -> Result<Value> {
+        self.flush_claude_hooks(&input.source_session_id);
         canvas::create_fork_child(
             &mut self.connection,
             command,
@@ -2886,10 +2990,22 @@ impl ShellOwner {
         &mut self,
         session_id: &str,
     ) -> Result<Option<mpsc::Receiver<Result<()>>>> {
+        self.flush_claude_hooks(session_id);
         self.shells
             .contains_key(session_id)
             .then(|| self.stop_for_provider_relaunch(session_id))
             .transpose()
+    }
+
+    fn flush_claude_hooks(&mut self, session_id: &str) {
+        if !self.shells.get(session_id).and_then(|shell| shell.hook.as_ref())
+            .is_some_and(|hook| hook.profile == LaunchProfile::ClaudeCode)
+        {
+            return;
+        }
+        let mut events = Vec::new();
+        self.poll_provider_hook_messages(&mut events, HOOK_QUEUE_CAPACITY, |_, _, _| true);
+        self.pending.extend(events);
     }
 
     pub(crate) fn permission_binding(&self, session_id: &str) -> Result<Option<ProviderBinding>> {
@@ -3444,6 +3560,7 @@ impl ShellOwner {
             launch: plan,
             subscriptions,
         } = prepared;
+        let bound_model = plan.model_for_binding().to_owned();
         let mut launch = plan.launch;
         launch.cols = terminal.cols;
         launch.rows = terminal.rows;
@@ -3483,9 +3600,12 @@ impl ShellOwner {
         }
         let safe = |value: &str| safe_hook_text(value, &secrets).unwrap_or("").to_owned();
         let mut metadata = json!({
-            "providerConfigId": safe(&plan.provider_config_id), "model": safe(&plan.model),
+            "providerConfigId": safe(&plan.provider_config_id), "model": safe(&bound_model),
             "permissionMode": safe(&plan.permission_mode), "cwd": safe(&launch.cwd.to_string_lossy()),
         });
+        if plan.exact_model {
+            metadata["modelSelection"] = json!("exact");
+        }
         for (name, value) in [
             ("assignedRole", plan.assigned_role),
             (
@@ -4234,6 +4354,9 @@ impl ShellOwner {
                 default_claude_login,
                 deadline,
                 last_observation: None,
+                claude_model_statusline: None,
+                claude_has_model_switch_hook: false,
+                pending_claude_model: None,
                 idle_while_running_since: None,
                 last_submission: None,
                 resume,
@@ -5796,7 +5919,11 @@ impl ShellOwner {
         if hook.permission_identity_error.is_some() {
             return;
         }
-        if observation.statusline {
+        if observation.event == "PostModelSwitch" && shell.provider_startup_pending {
+            hook.pending_startup_observations.push((scope, observation, received_at));
+            return;
+        }
+        if observation.statusline || observation.event == "PostModelSwitch" {
             if !shell.provider_startup_pending
                 && hook
                     .last_observation
@@ -5805,13 +5932,42 @@ impl ShellOwner {
                     .is_some_and(|identity| observation.identity.as_ref() == Some(identity))
                 && let Some(mut payload) = observation.hud_payload.take()
             {
-                if let Some(payload) = payload.as_object_mut() {
-                    payload.remove("hook_event_name");
-                    payload.remove("hookEventName");
+                let identity = observation.identity.as_deref().unwrap_or_default().trim();
+                let save_selection = hook.profile == LaunchProfile::ClaudeCode
+                    && hook.main_claude_model_payload(identity, &payload)
+                    && hook.observe_claude_model(&observation, &payload, shell.gateway.as_ref());
+                if observation.statusline {
+                    if let Some(data) = payload.as_object_mut() {
+                        data.remove("hook_event_name");
+                        data.remove("hookEventName");
+                    }
+                    hook.remember_claude_transcript(&payload);
+                    hook.hud.ingest_provider(&payload, now() as f64);
+                    hook.sync_gateway_context();
                 }
-                hook.remember_claude_transcript(&payload);
-                hook.hud.ingest_provider(&payload, now() as f64);
-                hook.sync_gateway_context();
+                if save_selection && let Some(selected) = hook.pending_claude_model.as_ref() {
+                    let id = (self.next_id)();
+                    match sessions::record_claude_model_selection(
+                        &mut self.connection,
+                        &command(id.clone(), "provider-hook.model-selection", id),
+                        &sessions::ClaudeModelUpdate {
+                            session_id: &scope.session_id,
+                            run_id: &scope.run_id,
+                            generation: &scope.generation,
+                            provider_session_id: identity,
+                            selected,
+                        },
+                        now(),
+                    ) {
+                        Ok(commit) => {
+                            hook.pending_claude_model = None;
+                            if let Some(commit) = commit {
+                                events.push(OwnerEvent::Domain(commit));
+                            }
+                        }
+                        Err(error) => diagnostic(events, &scope.session_id, format!("{error:#}")),
+                    }
+                }
             }
             return;
         }
@@ -5917,10 +6073,8 @@ impl ShellOwner {
             }
         }
         // Keep transient gateway selectors out of the restored model metadata.
-        observation.model = safe(observation.model).filter(|model| {
-            !hook.uses_gateway
-                || !(model.starts_with("matou-role/") || model.starts_with("matou-api/"))
-        });
+        observation.model =
+            safe(observation.model).filter(|model| !is_claude_gateway_selector(model));
         observation.permission_mode = if first_fresh_identity {
             hook.launch_metadata["permissionMode"]
                 .as_str()
@@ -6003,6 +6157,9 @@ impl ShellOwner {
             hook.last_observation = Some(observation);
             hook.claude_fork_rebuild = None;
             if confirms {
+                hook.claude_model_statusline = None;
+                hook.claude_has_model_switch_hook = false;
+                hook.pending_claude_model = None;
                 if let Some(gateway) = &shell.gateway
                     && let Some(identity) = hook
                         .last_observation
@@ -7335,8 +7492,10 @@ impl ShellOwner {
         if provider_startup_pending
             || pending_restore
                 .as_ref()
-                .is_some_and(|resume| resume.saw_bypass_consent() || resume.fresh_permission())
+                .is_some_and(|resume| resume.permission_respawn)
         {
+            // The permission transaction owns startup failures. Parking the
+            // binding here would turn a rollback into a failed restore.
             return Ok(());
         }
         if let Some(resume) = pending_restore.filter(|_| !retiring) {
@@ -8737,6 +8896,7 @@ mod provider_tests {
                 model: "fixture-model".into(),
                 permission_mode: "default".into(),
                 assigned_role: None,
+                exact_model: false,
                 effort: None,
                 clear_assignment_environment: false,
                 gateway: None,
@@ -8973,6 +9133,7 @@ mod provider_tests {
             model: "fixture-model".into(),
             permission_mode: "default".into(),
             assigned_role: None,
+            exact_model: false,
             effort: None,
             clear_assignment_environment: false,
             gateway: None,

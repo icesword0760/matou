@@ -56,6 +56,10 @@ mod terminal_surface {
             })
         }
 
+        pub(crate) fn grid_bounds_for_canvas_probe(&self) -> Option<Bounds<Pixels>> {
+            self.grid.map(|grid| grid.bounds)
+        }
+
         pub(crate) fn assert_no_terminal_drag_for_split_probe(&self) {
             assert!(!self.selecting, "divider started a terminal selection");
             assert!(
@@ -414,7 +418,9 @@ mod workspace {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
                     },
-                    |window, cx| cx.new(|cx| Workspace::new(commands, events, window, cx)),
+                    |window, cx| {
+                        cx.new(|cx| Workspace::with_launch_options(commands, events, window, cx, None))
+                    },
                 )
                 .unwrap();
             handle.update(cx, install_fixture).unwrap();
@@ -1824,7 +1830,18 @@ mod workspace {
         cx: &mut AsyncApp,
         position: Point<Pixels>,
         units: core_graphics::event::CGScrollEventUnit,
-        steps: i32,
+        vertical: i32,
+        flags: core_graphics::event::CGEventFlags,
+    ) {
+        scroll_axes_at(window, cx, position, units, (0, vertical), flags);
+    }
+
+    fn scroll_axes_at(
+        window: AnyWindowHandle,
+        cx: &mut AsyncApp,
+        position: Point<Pixels>,
+        units: core_graphics::event::CGScrollEventUnit,
+        (horizontal, vertical): (i32, i32),
         flags: core_graphics::event::CGEventFlags,
     ) {
         use cocoa::{
@@ -1854,14 +1871,9 @@ mod workspace {
         }
         let (view, size) = native_view(window, cx);
         unsafe {
-            let event = CGEventCreateScrollWheelEvent2(
-                std::ptr::null(),
-                units,
-                1,
-                steps,
-                0,
-                0,
-            );
+            let axes = if horizontal == 0 { 1 } else { 2 };
+            let event =
+                CGEventCreateScrollWheelEvent2(std::ptr::null(), units, axes, vertical, horizontal, 0);
             assert!(!event.is_null());
             CGEventSetLocation(
                 event,
@@ -2260,6 +2272,8 @@ mod workspace {
     }
 
     async fn verify_carousel_and_zoom(cx: &mut AsyncApp, root: &std::path::Path) {
+        use matou_native_terminal::{Terminal, TerminalOptions};
+
         let (window, sink) = open_probe_at(cx, 1260.);
         let toolbar = draw(window.into(), cx)["create-shell"].center();
         click(window.into(), cx, MouseButton::Left, toolbar);
@@ -2267,13 +2281,41 @@ mod workspace {
             matches!(command, Command::CreateShellSibling { scene_id, source_session_id, parent_session_id: None }
                 if scene_id == "main" && source_session_id == A)));
         publish_shell(window, cx, "new-float");
+        let reveal_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            draw(window.into(), cx);
+            if window
+                .update(cx, |view, _, _| view.new_card_reveal.is_none())
+                .unwrap()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < reveal_deadline,
+                "new shell reveal stalled"
+            );
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+        }
         let bounds = draw(window.into(), cx);
         assert!(!bounds.contains_key("split-canvas"));
         assert!(card_bounds(window, cx, "new-float").size.width > px(0.));
         window
             .update(cx, |view, window, cx| {
                 view.data_root = Some(root.to_owned());
-                window.focus(&view.terminals["new-float"].read(cx).focus);
+                let mut terminal = Terminal::new(TerminalOptions::new(80, 48, 9, 18)).unwrap();
+                terminal.feed(b"$ ");
+                view.first_frame_content.insert("new-float".into());
+                let surface = &view.terminals["new-float"];
+                surface.update(cx, |surface, cx| {
+                    surface.set_screen(
+                        terminal.screen().unwrap(),
+                        terminal.input_modes().unwrap(),
+                        None,
+                        0,
+                        cx,
+                    );
+                });
+                window.focus(&surface.read(cx).focus);
             })
             .unwrap();
         let metrics = |cx: &mut AsyncApp| {
@@ -2313,7 +2355,17 @@ mod workspace {
             visible_right - visible_left > px(20.),
             "floating card must intersect the viewport: {card:?}"
         );
-        let position = point((visible_left + visible_right) / 2., card.center().y);
+        let position = window
+            .update(cx, |view, _, cx| {
+                let grid = view.terminals["new-float"]
+                    .read(cx)
+                    .grid_bounds_for_canvas_probe()
+                    .unwrap()
+                    .intersect(&view.carousel_scroll.bounds());
+                assert!(grid.size.width > px(20.) && grid.size.height > px(20.));
+                grid.center()
+            })
+            .unwrap();
         dispatch_mouse(
             window,
             cx,

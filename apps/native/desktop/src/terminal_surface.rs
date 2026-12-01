@@ -85,6 +85,7 @@ fn font_zoom_for_wheel(
 
 const DEFAULT_VERTICAL_INSET: Pixels = px(14.);
 const CANVAS_VERTICAL_INSET: Pixels = px(12.);
+const HISTORY_FAILURE_HEIGHT: Pixels = px(26.);
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const RESIZE_FRAME_QUIET: Duration = Duration::from_millis(100);
 const RESIZE_FRAME_LIMIT: Duration = Duration::from_millis(500);
@@ -723,8 +724,11 @@ impl TerminalSurface {
                 self.history_user_row = UserRowPaint::from_screen(binding.profile, &screen);
             }
             if self.history_probe.needs_observation() {
-                let input_rows = self.history_input_rows(&screen);
-                self.history_probe.observe(fingerprint(&screen, input_rows));
+                if let Some(fingerprint) = self.history_probe_fingerprint(&screen) {
+                    self.history_probe.observe(fingerprint);
+                } else {
+                    self.history_probe.reset();
+                }
             }
         } else {
             self.history_probe.reset();
@@ -1035,19 +1039,35 @@ impl TerminalSurface {
                 .is_some_and(HistoryView::visible)
     }
 
+    fn history_probe_fingerprint(&self, screen: &Screen) -> Option<u64> {
+        let binding = self.history_binding.as_ref()?;
+        let input_rows = self.history_input_rows(screen);
+        if binding.profile == LaunchProfile::ClaudeCode
+            && session_history_seam::claude_is_busy(screen, input_rows)
+        {
+            return None;
+        }
+        Some(fingerprint(screen, input_rows))
+    }
+
     fn start_history_probe(&mut self, cx: &mut Context<Self>) {
-        if self.history_binding.is_none() || self.session_history.is_some() {
+        if !self.history_probe.take_intent() || self.session_history.is_some() {
             return;
         }
-        let Some(screen) = &self.screen else {
-            return;
-        };
-        let Some(serial) = self
-            .history_probe
-            .start(fingerprint(screen, self.history_input_rows(screen)))
+        let Some(fingerprint) = self
+            .screen
+            .as_ref()
+            .and_then(|screen| self.history_probe_fingerprint(screen))
         else {
+            self.history_probe.reset();
             return;
         };
+        if let Some(serial) = self.history_probe.start_independent(fingerprint) {
+            self.wait_for_history_probe(serial, cx);
+        }
+    }
+
+    fn wait_for_history_probe(&mut self, serial: u64, cx: &mut Context<Self>) {
         let timer = cx.background_executor().timer(WHEEL_SETTLE);
         cx.spawn(async move |this, cx| {
             timer.await;
@@ -1055,13 +1075,20 @@ impl TerminalSurface {
                 let Some(screen) = this.screen.as_ref().filter(|screen| screen.alternate) else {
                     return;
                 };
+                let Some(fingerprint) = this.history_probe_fingerprint(screen) else {
+                    this.history_probe.reset();
+                    return;
+                };
                 if this.input_disabled
                     || this.transport_suspended
                     || this.session_history.is_some()
-                    || !this
-                        .history_probe
-                        .settled(serial, fingerprint(screen, this.history_input_rows(screen)))
                 {
+                    return;
+                }
+                if !this.history_probe.settled(serial, fingerprint) {
+                    if let Some(next) = this.history_probe.start_queued(fingerprint) {
+                        this.wait_for_history_probe(next, cx);
+                    }
                     return;
                 }
                 this.history_probe.reset();
@@ -1274,6 +1301,11 @@ impl TerminalSurface {
                     self.request_history_page(page, cx);
                 }
             }
+            HistoryAction::DismissFailure => {
+                if history.live_latest_failed() {
+                    self.session_history = None;
+                }
+            }
             HistoryAction::Tool(index) => history.expand_tool(index),
             HistoryAction::Text(index) => history.expand_text(index),
         }
@@ -1314,7 +1346,7 @@ impl TerminalSurface {
         };
         history.closing = true;
         self.send(keys.to_vec(), cx);
-        let timer = cx.background_executor().timer(WHEEL_SETTLE);
+        let timer = cx.background_executor().timer(Duration::from_millis(120));
         cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |this, cx| {
@@ -1390,6 +1422,83 @@ impl TerminalSurface {
         self.maybe_prefetch_history(cx);
         cx.notify();
         true
+    }
+
+    fn render_history_failure(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let history = self
+            .session_history
+            .as_ref()
+            .filter(|history| history.live_latest_failed())?;
+        let surface = cx.entity().downgrade();
+        let (foreground, background) = self
+            .screen
+            .as_ref()
+            .map_or((self.theme.foreground, self.theme.background), |screen| {
+                (screen.foreground, screen.background)
+            });
+        let foreground = rgb(foreground);
+        let tint = gpui::Rgba {
+            a: 0.08,
+            ..foreground
+        };
+        let border = gpui::Rgba {
+            a: 0.19,
+            ..foreground
+        };
+        let button = |id, label, action| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .px(px(4.))
+                .rounded(px(3.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(tint))
+                .on_click(session_history_seam::click(&surface, action))
+                .child(label)
+        };
+        Some(
+            div()
+                .id("live-history-read-failed")
+                .absolute()
+                .top(px(4.))
+                .left(px(14.))
+                .right(px(14.))
+                .h(HISTORY_FAILURE_HEIGHT)
+                .occlude()
+                .cursor(PointerStyle::Arrow)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(border)
+                .bg(rgb(background).blend(tint))
+                .text_color(foreground)
+                .text_size(px(12.))
+                .child(div().flex_1().min_w_0().text_ellipsis().child(
+                    if history.pending.is_some() {
+                        self.history_locale
+                            .text("正在重试读取记录…", "Retrying history…")
+                    } else {
+                        self.history_locale
+                            .text("读取不到更早的记录", "Couldn't read earlier history")
+                    },
+                ))
+                .when(history.pending.is_none(), |banner| {
+                    banner.child(button(
+                        "retry-live-history",
+                        self.history_locale.text("重试", "Retry"),
+                        HistoryAction::Retry,
+                    ))
+                })
+                .child(button(
+                    "dismiss-live-history-failure",
+                    "×",
+                    HistoryAction::DismissFailure,
+                )),
+        )
     }
 
     fn render_session_history(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -2362,6 +2471,11 @@ impl TerminalSurface {
         let alternate = self.screen.as_ref().is_some_and(|screen| screen.alternate);
         let upwards = event.delta.pixel_delta(px(20.)).y > px(0.);
         let downwards = event.delta.pixel_delta(px(20.)).y < px(0.);
+        if alternate {
+            let phase =
+                (cfg!(target_os = "macos") && event.delta.precise()).then_some(event.touch_phase);
+            self.history_probe.note_wheel(phase, Instant::now());
+        }
         if upwards
             && !alternate
             && self.terminal_active == Some(false)
@@ -2382,8 +2496,7 @@ impl TerminalSurface {
                 .is_some_and(|history| !history.visible())
             {
                 self.session_history = None;
-                cx.stop_propagation();
-                return;
+                cx.notify();
             }
         }
         if reports_wheel || alternate {
@@ -2761,12 +2874,17 @@ impl Render for TerminalSurface {
         let generation = self.transport_generation;
         let can_drop_files = !self.input_disabled && !self.transport_suspended;
         let drop_tint = rgba(0x436ff61f);
+        let live_history_failure = self.render_history_failure(cx);
         div()
             .id("terminal-surface")
             .size_full()
             .relative()
             .px(px(14.))
             .py(self.vertical_inset)
+            .when(live_history_failure.is_some(), |element| {
+                // Put the notice above the grid, outside the conversation lines.
+                element.pt(HISTORY_FAILURE_HEIGHT + px(6.))
+            })
             .overflow_hidden()
             .cursor(if self.modes.mouse_protocol == MouseProtocol::None {
                 PointerStyle::IBeam
@@ -3050,6 +3168,7 @@ impl Render for TerminalSurface {
                     .cursor(PointerStyle::Arrow),
             )
             .children(self.render_session_history(cx))
+            .children(live_history_failure)
             .children(self.render_input_footer(cx))
             .when(can_drop_files, |element| {
                 // Paint the tint above the opaque terminal canvas.
@@ -3442,6 +3561,105 @@ mod session_history_tests {
     use super::*;
     use gpui::TestAppContext;
     use matou_native_core::pty::LaunchProfile;
+    use matou_native_terminal::{Terminal, TerminalOptions};
+    use serde_json::json;
+
+    #[test]
+    fn failed_live_latest_history_keeps_the_grid_and_can_retry_or_close() -> anyhow::Result<()> {
+        let mut cx = TestAppContext::single();
+        let handle = cx.add_window(|_, cx| TerminalSurface::new(cx));
+        let mut terminal = Terminal::new(TerminalOptions::new(50, 18, 8, 16))?;
+        terminal.feed(b"\x1b[?1049h\x1b[2;1HLive conversation stays here");
+        let screen = terminal.screen()?;
+        handle.update(&mut cx, |surface, window, cx| {
+            surface.set_history_binding(
+                Some(HistoryBinding {
+                    profile: LaunchProfile::ClaudeCode,
+                    cwd: "/work".into(),
+                    provider_session_id: Some("transcript".into()),
+                }),
+                Some(true),
+                InterfaceLocale::Chinese,
+                window,
+                cx,
+            );
+            surface.set_screen(screen.clone(), terminal.input_modes().unwrap(), None, 0, cx);
+            surface.focus.focus(window);
+            surface.session_history = Some(HistoryView::new(Some(&screen), cx.focus_handle()));
+            surface.request_history_page(HistoryPage::Latest, cx);
+            surface.history_read_failed(HistoryPage::Latest, cx);
+            assert!(surface.render_session_history(cx).is_none());
+            assert!(surface.render_history_failure(cx).is_some());
+            assert_eq!(surface.screen.as_ref(), Some(&screen));
+            assert!(surface.focus.is_focused(window));
+
+            surface.history_action(HistoryAction::Retry, cx);
+            assert!(surface.session_history.as_ref().unwrap().pending.is_some());
+            assert!(surface.render_session_history(cx).is_none());
+            assert!(surface.render_history_failure(cx).is_some());
+            surface.set_history_request_id(9);
+            surface.receive_history(
+                Some("claude-code"),
+                Some(9),
+                &json!({
+                    "events": [{"index": 1, "kind": "assistant", "text": "Earlier conversation"}],
+                    "page": {"total": 1, "startEventIndex": 1, "endEventIndex": 2}
+                }),
+                cx,
+            );
+            assert!(surface.render_session_history(cx).is_some());
+            assert!(surface.render_history_failure(cx).is_none());
+
+            let mut failed = HistoryView::new(Some(&screen), cx.focus_handle());
+            failed.fail(HistoryPage::Latest);
+            surface.session_history = Some(failed);
+            surface.history_action(HistoryAction::DismissFailure, cx);
+            assert!(surface.session_history.is_none());
+            assert!(surface.focus.is_focused(window));
+
+            let mut jump =
+                HistoryView::new_jump(Some(&screen), cx.focus_handle(), 1, "hit".into(), None);
+            jump.fail(HistoryPage::Around(1));
+            surface.session_history = Some(jump);
+            assert!(surface.render_session_history(cx).is_some());
+            assert!(surface.render_history_failure(cx).is_none());
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn claude_busy_status_in_the_footer_cancels_a_quiet_wheel_probe() -> anyhow::Result<()> {
+        let mut cx = TestAppContext::single();
+        let handle = cx.add_window(|_, cx| TerminalSurface::new(cx));
+        let mut terminal = Terminal::new(TerminalOptions::new(50, 18, 8, 16))?;
+        terminal.feed("\x1b[?1049h\x1b[2;1HConversation\x1b[15;1H❯ ".as_bytes());
+        let idle = terminal.screen()?;
+        terminal.feed(b"\x1b[18;1H(ESC to interrupt)");
+        let busy = terminal.screen()?;
+        handle.update(&mut cx, |surface, window, cx| {
+            surface.set_history_binding(
+                Some(HistoryBinding {
+                    profile: LaunchProfile::ClaudeCode,
+                    cwd: "/work".into(),
+                    provider_session_id: Some("transcript".into()),
+                }),
+                Some(true),
+                InterfaceLocale::Chinese,
+                window,
+                cx,
+            );
+            let hash = surface.history_probe_fingerprint(&idle).unwrap();
+            let first = surface.history_probe.start(hash).unwrap();
+            assert!(!surface.history_probe.settled(first, hash));
+            assert!(surface.history_probe.needs_observation());
+            assert!(surface.history_probe_fingerprint(&busy).is_none());
+            surface.set_screen(busy, terminal.input_modes().unwrap(), None, 0, cx);
+            assert!(!surface.history_probe.needs_observation());
+            let next = surface.history_probe.start(hash).unwrap();
+            assert!(!surface.history_probe.settled(next, hash));
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn history_preserves_the_input_area_when_the_terminal_resumes() -> anyhow::Result<()> {

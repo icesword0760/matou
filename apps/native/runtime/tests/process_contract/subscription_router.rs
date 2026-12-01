@@ -754,107 +754,489 @@ fn subscription_start_resume_and_handoff_reply_on_the_bound_account_after_switch
     stop(&mut resumed)
 }
 
+fn read_restored_hud_model(
+    host: &mut RuntimeChild,
+    launch: &Launch,
+    request_id: u64,
+) -> Result<Value> {
+    host.send(Command::GetAgentHud {
+        request_id,
+        session_id: launch.session.clone(),
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Graph(graph) = host.event(deadline, true)?
+            && graph["type"] == "agentHudResult"
+            && graph["requestId"] == request_id
+        {
+            return Ok(graph["result"]["hud"]["model"].clone());
+        }
+    }
+}
+
+fn report_restored_model(launch: &Launch, id: &str) -> Result<()> {
+    assert_eq!(
+        post_claude_hook(
+            &launch.settings,
+            json!({
+                "hook_event_name": "UserPromptSubmit", "session_id": PARENT,
+                "model": {"id": id, "display_name": "Opus"},
+            })
+        )?,
+        200
+    );
+    Ok(())
+}
+
+fn assert_upstream_model(
+    host: &RuntimeChild,
+    launch: &Launch,
+    requested: &str,
+    operation: &str,
+    expected: &str,
+) -> Result<()> {
+    let (status, body) = request(launch, requested, operation)?;
+    assert_eq!(status, 200, "{body}");
+    let events = router_events(host, "message")?;
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| event["operation"] == operation)
+        .with_context(|| format!("upstream did not receive {operation}"))?;
+    assert_eq!(event["model"], expected);
+    Ok(())
+}
+
 #[test]
 fn subscription_resume_keeps_exact_model_and_hud_through_allocation_refresh() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut host = fixture.spawn(None)?;
     host.hello()?;
+    let gemini = "gemini-4-neon-high";
+    let exact = "matou-antigravity/gemini-4-neon-high";
+    let name = "Gemini 4 Neon";
+    let matching_name = "Mt-Opus/Gemini 4 Neon";
     let mut agy = antigravity();
-    for metadata in agy["subscription"]["modelMetadata"].as_array_mut().unwrap() {
-        if metadata["id"] == "agy-sonnet" {
-            metadata["displayName"] = json!("Antigravity Sonnet Slot Model");
-        }
-    }
-    let chatgpt = codex(false);
-    write_config(&host, ANTIGRAVITY_ID, &[agy.clone(), chatgpt.clone()])?;
-    credential(&host, &agy, &["agy-opus", "agy-sonnet", "agy-haiku"])?;
+    agy["model"] = json!(gemini);
+    agy["modelMapping"]["sonnet"] = json!(gemini);
+    let gemini_metadata = json!({
+        "id": gemini, "displayName": name, "contextWindow": 600000,
+        "supportedEfforts": ["high", "medium"]
+    });
+    agy["subscription"]["modelMetadata"]
+        .as_array_mut()
+        .unwrap()
+        .push(gemini_metadata.clone());
+    let mut chatgpt = codex(false);
+    chatgpt["subscription"]["modelMetadata"]
+        .as_array_mut()
+        .unwrap()
+        .push(gemini_metadata);
+    let missing = row(
+        "unavailable-subscription",
+        "codex",
+        "missing.json",
+        "missing-index",
+        "missing",
+        false,
+    );
+    write_config(
+        &host,
+        ANTIGRAVITY_ID,
+        &[agy.clone(), chatgpt.clone(), missing],
+    )?;
+    credential(&host, &agy, &["agy-opus", gemini, "agy-haiku"])?;
     credential(
         &host,
         &chatgpt,
-        &["codex-opus", "codex-sonnet", "codex-haiku"],
+        &["codex-opus", "codex-sonnet", "codex-haiku", gemini],
     )?;
     let mut assignments = json!({
-        "opus": target(ANTIGRAVITY_ID, "agy-sonnet"),
+        "opus": target(ANTIGRAVITY_ID, gemini),
         "sonnet": target(CODEX_ID, "codex-sonnet"),
         "haiku": target(ANTIGRAVITY_ID, "agy-haiku"),
     });
     preferences(&mut host, assignments.clone(), None, None)?;
     host.input("claude")?;
     let initial = fixture.launch(&mut host, "initial")?;
-    confirm(&mut host, &initial, PARENT, "default", "agy-sonnet")?;
+    confirm(&mut host, &initial, PARENT, "default", gemini)?;
     let db = Connection::open(host.data.join("matou.sqlite"))?;
     let binding = claude_binding(&db, &initial.session)?.context("assigned binding")?;
-    assert_eq!(binding.metadata["model"], "agy-sonnet");
+    assert_eq!(binding.metadata["model"], gemini);
     assert_eq!(binding.metadata["assignedRole"], "opus");
     stop(&mut host)?;
 
     let mut host = fixture.spawn(None)?;
     host.connect()?;
     let resumed = fixture.launch(&mut host, "resume")?;
-    let exact = "matou-antigravity/agy-sonnet";
-    let alias = "matou-antigravity/matou-sonnet";
     assert_eq!(resumed.session, initial.session);
     assert_eq!(
         resumed.args,
         ["--model", exact, "--effort", "high", "--resume", PARENT]
     );
     confirm(&mut host, &resumed, PARENT, "default", exact)?;
+    report_restored_model(&resumed, &format!("{exact}[1M]"))?;
+    assert_eq!(
+        read_restored_hud_model(&mut host, &resumed, 60)?,
+        matching_name
+    );
+    assert_upstream_model(&host, &resumed, exact, "restore-match", exact)?;
 
-    for (request_id, refreshed) in [(31, false), (32, true)] {
-        if refreshed {
-            assignments["haiku"] = target(CODEX_ID, "codex-haiku");
-            preferences(&mut host, assignments.clone(), None, None)?;
-        }
-        let (status, body) = request(&resumed, exact, "restored-exact")?;
-        assert_eq!(status, 200, "{body}");
-        assert!(body.contains(exact), "{body}");
-        let (status, body) = request(&resumed, alias, "source-sonnet-alias")?;
-        assert_eq!(status, 200, "{body}");
-        let routed_alias = if refreshed {
-            "matou-chatgpt/codex-sonnet"
-        } else {
-            alias
-        };
-        assert!(body.contains(routed_alias), "{body}");
+    // A model switch within this session must not inherit the stored role label.
+    let switched = "matou-antigravity/agy-opus";
+    report_restored_model(&resumed, switched)?;
+    assert_eq!(
+        read_restored_hud_model(&mut host, &resumed, 61)?,
+        "agy-opus"
+    );
+    assert_upstream_model(&host, &resumed, switched, "switch-in-session", switched)?;
+    report_restored_model(&resumed, exact)?;
 
-        for (hud_request_id, model, label) in [
-            (request_id * 2, exact, "Antigravity Sonnet Slot Model"),
-            (
-                request_id * 2 + 1,
-                alias,
-                if refreshed {
-                    "Mt-Sonnet/codex-sonnet"
-                } else {
-                    "Antigravity Sonnet Slot Model"
-                },
-            ),
-        ] {
-            assert_eq!(
-                post_claude_hook(
-                    &resumed.settings,
-                    json!({
-                        "hook_event_name": "UserPromptSubmit", "session_id": PARENT,
-                        "model": {"id": model, "display_name": "Sonnet"},
-                    })
-                )?,
-                200
-            );
-            host.send(Command::GetAgentHud {
-                request_id: hud_request_id,
-                session_id: resumed.session.clone(),
-            })?;
-            let deadline = Instant::now() + TIMEOUT;
-            loop {
-                if let Event::Graph(graph) = host.event(deadline, true)?
-                    && graph["type"] == "agentHudResult"
-                    && graph["requestId"] == hud_request_id
-                {
-                    assert_eq!(graph["result"]["hud"]["model"], label);
-                    break;
-                }
+    let source_alias = "matou-antigravity/matou-sonnet";
+    assert_upstream_model(
+        &host,
+        &resumed,
+        source_alias,
+        "legacy-source-alias",
+        source_alias,
+    )?;
+    assignments["haiku"] = target(CODEX_ID, "codex-haiku");
+    preferences(&mut host, assignments.clone(), None, None)?;
+    assert_upstream_model(
+        &host,
+        &resumed,
+        source_alias,
+        "refreshed-source-alias",
+        "matou-chatgpt/codex-sonnet",
+    )?;
+    assert_upstream_model(&host, &resumed, exact, "restore-unrelated-refresh", exact)?;
+    assert_eq!(
+        read_restored_hud_model(&mut host, &resumed, 62)?,
+        matching_name
+    );
+
+    // The directory accepts this tier, but the subscription cannot bind.
+    assignments["opus"] = target("unavailable-subscription", "missing-opus");
+    preferences(&mut host, assignments.clone(), None, None)?;
+    assert_eq!(
+        read_restored_hud_model(&mut host, &resumed, 63)?,
+        matching_name
+    );
+    assert_upstream_model(
+        &host,
+        &resumed,
+        "matou-role/opus",
+        "failed-refresh-role",
+        exact,
+    )?;
+    assert_upstream_model(&host, &resumed, exact, "failed-refresh-exact", exact)?;
+    assert_eq!(
+        read_restored_hud_model(&mut host, &resumed, 64)?,
+        matching_name
+    );
+
+    let mut request_id = 64;
+    for (provider, model, effective_role) in [
+        (ANTIGRAVITY_ID, "agy-opus", switched),
+        (CODEX_ID, gemini, "matou-chatgpt/gemini-4-neon-high"),
+    ] {
+        // Restore the prefix between cases so each removal is independently asserted.
+        assignments["opus"] = target(ANTIGRAVITY_ID, gemini);
+        preferences(&mut host, assignments.clone(), None, None)?;
+        assert_upstream_model(&host, &resumed, "matou-role/opus", "reset-role", exact)?;
+        request_id += 1;
+        assert_eq!(
+            read_restored_hud_model(&mut host, &resumed, request_id)?,
+            matching_name
+        );
+        assignments["opus"] = target(provider, model);
+        preferences(&mut host, assignments.clone(), None, None)?;
+        // Observe an idle allocation change before making another model request.
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            request_id += 1;
+            let observed = read_restored_hud_model(&mut host, &resumed, request_id)?;
+            if observed == name {
+                break;
             }
+            ensure!(
+                Instant::now() < deadline,
+                "HUD after {provider}/{model}: {observed}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
+        assert_upstream_model(&host, &resumed, exact, "changed-allocation-exact", exact)?;
+        assert_upstream_model(
+            &host,
+            &resumed,
+            "matou-role/opus",
+            "changed-allocation-role",
+            effective_role,
+        )?;
     }
+    stop(&mut host)
+}
+
+#[test]
+fn claude_model_switch_persists_exact_target_through_resume_permission_and_fork() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.cli.with_extension("skip-messages"), "")?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    let agy = antigravity();
+    let model = "agy-extra";
+    let exact = "matou-antigravity/agy-extra";
+    write_config(&host, "api", &[api(), agy.clone()])?;
+    credential(
+        &host,
+        &agy,
+        &[
+            "agy-opus",
+            "agy-sonnet",
+            "agy-haiku",
+            "agy-extra",
+            "anthropic/claude-fable-5-2",
+        ],
+    )?;
+    let mut assignments = json!({
+        "opus": target("api", "api-primary"),
+        "fable": target(ANTIGRAVITY_ID, model),
+        "sonnet": target("api", "api-primary"),
+        "haiku": target("api", "api-primary"),
+    });
+    preferences(&mut host, assignments.clone(), None, None)?;
+    host.input("claude")?;
+    let initial = fixture.launch(&mut host, "initial")?;
+    confirm(&mut host, &initial, PARENT, "default", "matou-role/haiku")?;
+    let db = Connection::open(host.data.join("matou.sqlite"))?;
+    db.execute(
+        "UPDATE provider_bindings SET metadata_json = json_remove(json_set(metadata_json,
+          '$.providerConfigId', 'api', '$.model', 'matou-role/haiku'), '$.assignedRole')
+         WHERE session_id = ?",
+        [&initial.session],
+    )?;
+    let transcript = host.workspace.join(format!("{PARENT}.jsonl"));
+    let url = claude_hook_url(&initial.settings)?;
+    let status = |id: &str, path: &Path, model: &str| -> Result<()> {
+        assert_eq!(
+            post_claude_hook_url(
+                &format!("{url}?kind=statusline"),
+                json!({
+                    "session_id": id, "transcript_path": path,
+                    "model": {"id":model, "display_name":"fixture model"},
+                })
+            )?,
+            200
+        );
+        Ok(())
+    };
+    let writes = || -> Result<i64> {
+        Ok(db.query_row(
+            "SELECT count(*) FROM command_deduplication WHERE command_type='provider-hook.model-selection'",
+            [], |row| row.get(0),
+        )?)
+    };
+    for _ in 0..4 {
+        status(PARENT, &transcript, "matou-role/haiku")?;
+        status(PARENT, &transcript, "matou-role/haiku[1m]")?;
+    }
+    status(
+        PARENT,
+        &host
+            .workspace
+            .join("subagents")
+            .join(format!("{PARENT}.jsonl")),
+        "matou-role/fable",
+    )?;
+    assert_eq!(writes()?, 0);
+    status(PARENT, &transcript, "matou-role/sonnet")?;
+    let deadline = Instant::now() + TIMEOUT;
+    while writes()? == 0 {
+        host.event(deadline, true)?;
+    }
+    let fallback = claude_binding(&db, &initial.session)?.context("statusline selection")?;
+    assert_eq!(fallback.metadata["assignedRole"], "sonnet");
+    assert_eq!(fallback.metadata["model"], "api-primary");
+
+    for (source, to_model) in [
+        ("picker", "matou-role/fable"),
+        ("auto", "matou-role/haiku"),
+        ("resume", "matou-role/haiku"),
+        ("picker", "matou-role/fable"),
+    ] {
+        assert_eq!(
+            post_claude_hook(
+                &initial.settings,
+                json!({
+                    "hook_event_name":"PostModelSwitch", "source":source, "requested_model":"fable",
+                    "to_model":to_model, "from_model":"matou-role/haiku",
+                    "session_id":PARENT, "transcript_path":transcript
+                })
+            )?,
+            200
+        );
+    }
+    for _ in 0..4 {
+        status(PARENT, &transcript, "matou-role/haiku")?;
+    }
+    for event in ["UserPromptSubmit", "Stop", "PreToolUse", "SessionStart"] {
+        let mut payload = json!({"hook_event_name":event, "session_id":PARENT});
+        if event == "SessionStart" {
+            payload["source"] = json!("compact");
+            payload["model"] = json!("api-primary");
+        }
+        assert_eq!(post_claude_hook(&initial.settings, payload)?, 200);
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let binding = loop {
+        let binding = claude_binding(&db, &initial.session)?.context("model-binding")?;
+        if binding.metadata["canFork"] == true
+            && binding.metadata["lastHookEvent"] == "SessionStart"
+        {
+            break binding;
+        }
+        host.event(deadline, true)?;
+    };
+    assert_eq!(writes()?, 2);
+    assert_eq!(binding.metadata["providerConfigId"], ANTIGRAVITY_ID);
+    assert_eq!(binding.metadata["model"], model);
+    assert_eq!(binding.metadata["assignedRole"], "fable");
+    assert_eq!(binding.metadata["modelSelection"], "exact");
+    assert_eq!(binding.metadata["effort"], "medium");
+    assert_upstream_model(&host, &initial, "matou-role/fable", "live-fable", exact)?;
+    stop(&mut host)?;
+
+    let mut host = fixture.spawn(None)?;
+    host.connect()?;
+    let resumed = fixture.launch(&mut host, "resume")?;
+    assert_eq!(
+        resumed.args,
+        ["--model", exact, "--effort", "medium", "--resume", PARENT]
+    );
+    confirm(&mut host, &resumed, PARENT, "default", exact)?;
+    assert_upstream_model(&host, &resumed, exact, "resumed-fable", exact)?;
+    assignments["fable"] = target(ANTIGRAVITY_ID, "agy-sonnet");
+    preferences(&mut host, assignments, None, None)?;
+    assert_upstream_model(
+        &host,
+        &resumed,
+        "matou-role/fable",
+        "updated-fable",
+        "matou-antigravity/agy-sonnet",
+    )?;
+    assert_upstream_model(&host, &resumed, exact, "pinned-fable", exact)?;
+
+    host.send(Command::SetProviderPermissionMode {
+        session_id: resumed.session.clone(),
+        mode: "plan".into(),
+    })?;
+    let permission = fixture.launch(&mut host, "permission")?;
+    assert_eq!(
+        permission.args,
+        [
+            "--model",
+            exact,
+            "--effort",
+            "medium",
+            "--resume",
+            PARENT,
+            "--permission-mode",
+            "plan"
+        ]
+    );
+    confirm(&mut host, &permission, PARENT, "plan", exact)?;
+    assert_upstream_model(&host, &permission, exact, "permission-fable", exact)?;
+
+    host.send(Command::ForkSession {
+        scene_id: host.scene.clone(),
+        source_session_id: permission.session.clone(),
+        placement: ForkPlacement::Child,
+        name: "Selected model fork".into(),
+        worktree_mode: ForkWorktreeMode::Current,
+        submission_key: "selected-model-fork".into(),
+    })?;
+    let forked = fixture.launch(&mut host, "fork")?;
+    assert_eq!(
+        &forked.args[..7],
+        [
+            "--model",
+            exact,
+            "--effort",
+            "medium",
+            "--resume",
+            PARENT,
+            "--fork-session"
+        ]
+    );
+    confirm(&mut host, &forked, "selected-model-child", "plan", exact)?;
+    assert_upstream_model(&host, &forked, exact, "fork-fable", exact)?;
+    let child = claude_binding(&db, &forked.session)?.context("fork binding")?;
+    assert_eq!(child.metadata["model"], model);
+    assert_eq!(child.metadata["assignedRole"], "fable");
+    assert_eq!(child.metadata["modelSelection"], "exact");
+    assert_eq!(writes()?, 2);
+    stop(&mut host)
+}
+
+#[test]
+fn claude_single_subscription_switch_stores_the_directory_model() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.cli.with_extension("skip-messages"), "")?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    let agy = antigravity();
+    write_config(&host, ANTIGRAVITY_ID, &[agy.clone()])?;
+    credential(
+        &host,
+        &agy,
+        &[
+            "agy-opus",
+            "agy-sonnet",
+            "agy-haiku",
+            "anthropic/claude-fable-5-2",
+        ],
+    )?;
+    host.input("claude")?;
+    let initial = fixture.launch(&mut host, "initial")?;
+    let alias = |role: &str| -> &str {
+        initial.config["env"][format!("ANTHROPIC_DEFAULT_{role}_MODEL")]
+            .as_str()
+            .unwrap()
+    };
+    confirm(&mut host, &initial, PARENT, "default", alias("SONNET"))?;
+    let transcript = host.workspace.join(format!("{PARENT}.jsonl"));
+    assert_eq!(
+        post_claude_hook(
+            &initial.settings,
+            json!({
+                "hook_event_name":"PostModelSwitch", "source":"command",
+                "requested_model":"haiku", "to_model":alias("HAIKU"),
+                "session_id":PARENT, "transcript_path":transcript,
+            })
+        )?,
+        200
+    );
+    let db = Connection::open(host.data.join("matou.sqlite"))?;
+    let deadline = Instant::now() + TIMEOUT;
+    let binding = loop {
+        let binding =
+            claude_binding(&db, &initial.session)?.context("single subscription binding")?;
+        if binding.metadata["modelSelection"] == "exact" {
+            break binding;
+        }
+        host.event(deadline, true)?;
+    };
+    assert_eq!(binding.metadata["providerConfigId"], ANTIGRAVITY_ID);
+    assert_eq!(binding.metadata["model"], "agy-haiku");
+    assert!(binding.metadata["assignedRole"].is_null());
+    stop(&mut host)?;
+    let mut host = fixture.spawn(None)?;
+    host.connect()?;
+    let resumed = fixture.launch(&mut host, "resume")?;
+    let exact = "matou-antigravity/agy-haiku";
+    assert_eq!(resumed.args, ["--model", exact, "--resume", PARENT]);
+    confirm(&mut host, &resumed, PARENT, "default", exact)?;
+    assert_upstream_model(&host, &resumed, exact, "single-subscription-haiku", exact)?;
     stop(&mut host)
 }
 

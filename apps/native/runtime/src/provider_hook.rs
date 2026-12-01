@@ -34,7 +34,7 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_millis(100);
 const MAX_HOOK_BYTES: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 8;
-const EVENTS: [(&str, u8); 10] = [
+const EVENTS: [(&str, u8); 11] = [
     ("SessionStart", 5),
     ("SessionEnd", 3),
     ("UserPromptSubmit", 5),
@@ -42,6 +42,7 @@ const EVENTS: [(&str, u8); 10] = [
     ("PostToolUse", 10),
     ("PostToolUseFailure", 5),
     ("PostCompact", 5),
+    ("PostModelSwitch", 2),
     ("PermissionRequest", 10),
     ("Stop", 5),
     ("Notification", 5),
@@ -123,9 +124,12 @@ impl Observation {
         Self {
             event,
             identity: identity.map(str::to_owned),
-            model: text(&["model"])
-                .or_else(|| payload.get("model")?.get("id").and_then(nonempty))
-                .map(str::to_owned),
+            model: if event == "PostModelSwitch" {
+                text(&["to_model"])
+            } else {
+                text(&["model"]).or_else(|| payload.get("model")?.get("id").and_then(nonempty))
+            }
+            .map(str::to_owned),
             permission_mode: text(&["permission_mode", "permissionMode"]).map(str::to_owned),
             cwd: text(&["cwd"]).map(str::to_owned),
             notification: Notification::parse(event, payload, title),
@@ -1052,7 +1056,7 @@ fn settings(url: &str, script: &Path) -> Result<Value> {
     hooks.insert(
         "SessionStart".into(),
         json!([{
-            "matcher": "startup|resume|clear|compact",
+            "matcher": "startup|resume|clear|compact|fork",
             "hooks": [{"type": "command", "command": runtime,
                        "args": [crate::native_hooks::MODE, "claude-session-start"], "timeout": 5}]
         }]),
@@ -1361,7 +1365,9 @@ fn read_request(
     let agy_sandbox_bypass =
         agy_pre_tool_use && should_bypass_antigravity_sandbox(&payload, &record.data_root);
     let received_at = Instant::now();
-    let eval_scope = (!statusline).then(|| {
+    let model_switch = profile == LaunchProfile::ClaudeCode
+        && payload.get("hook_event_name").and_then(Value::as_str) == Some("PostModelSwitch");
+    let eval_scope = (!statusline && !model_switch).then(|| {
         (
             record.data_root.clone(),
             record.scope.profile,
@@ -2757,6 +2763,7 @@ mod tests {
             ("PostToolUse", 10),
             ("PostToolUseFailure", 5),
             ("PostCompact", 5),
+            ("PostModelSwitch", 2),
             ("PermissionRequest", 10),
             ("Stop", 5),
             ("Notification", 5),
@@ -2771,7 +2778,7 @@ mod tests {
         assert_eq!(session_start["timeout"], 5);
         assert_eq!(session_start["command"], json!(std::env::current_exe()?));
         assert_eq!(session_start["args"], json!(["--hook", "claude-session-start"]));
-        assert_eq!(config["hooks"]["SessionStart"][0]["matcher"], "startup|resume|clear|compact");
+        assert_eq!(config["hooks"]["SessionStart"][0]["matcher"], "startup|resume|clear|compact|fork");
         #[cfg(not(windows))]
         {
             assert_eq!(
