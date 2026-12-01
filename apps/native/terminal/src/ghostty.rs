@@ -67,6 +67,7 @@ unsafe extern "C" {
         background: u32,
         cursor: u32,
         palette: *const u32,
+        default_cursor_style: u8,
     ) -> c_int;
     fn matou_vt_feed(terminal: *mut c_void, data: *const u8, len: usize);
     fn matou_vt_snapshot_ready(terminal: *mut c_void, ready: *mut bool) -> c_int;
@@ -382,6 +383,7 @@ impl Terminal {
                     theme.background,
                     theme.cursor,
                     palette.as_ptr(),
+                    theme.default_cursor_style as u8,
                 )
             },
             "set theme",

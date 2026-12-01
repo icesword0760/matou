@@ -16,8 +16,8 @@ use matou_native_runtime::{
     search::{SearchRequest, SearchResult},
 };
 use matou_native_terminal::{
-    Color, MouseEncoding, MouseProtocol, SearchMatch, SearchOptions, SelectionAction, Terminal,
-    TerminalOptions,
+    Color, CursorStyle, MouseEncoding, MouseProtocol, SearchMatch, SearchOptions, SelectionAction,
+    Terminal, TerminalOptions, Theme,
 };
 use rusqlite::Connection;
 use serde::{Serialize, de::DeserializeOwned};
@@ -28,6 +28,39 @@ fn actual_host_messages_support_serde() {
     fn require_wire_data<T: Serialize + DeserializeOwned>() {}
     require_wire_data::<Command>();
     require_wire_data::<Event>();
+}
+
+#[test]
+fn theme_command_preserves_rgba_selection_search_and_cursor_style() -> Result<()> {
+    let theme = Theme {
+        selection_background_rgba: Some(0xe7c66788),
+        selection_foreground: Some(0x382512),
+        default_cursor_style: CursorStyle::BlockHollow,
+        search_match_background: 0xe7c66755,
+        search_active_background: 0xf3a159cc,
+        ..Theme::LIGHT
+    };
+    let mut stream = Vec::new();
+    write_message(
+        &mut stream,
+        &ClientMessage::Command(Command::Theme {
+            session_id: "shell".into(),
+            theme,
+        }),
+    )?;
+    let read = read_messages::<ClientMessage>(stream.as_slice())
+        .next()
+        .context("theme message")??;
+    let ClientMessage::Command(Command::Theme {
+        session_id,
+        theme: decoded,
+    }) = read
+    else {
+        bail!("expected Theme command");
+    };
+    assert_eq!(session_id, "shell");
+    assert_eq!(decoded, theme);
+    Ok(())
 }
 
 #[test]
