@@ -5,8 +5,8 @@ use std::{
     ops::Range,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -112,7 +112,9 @@ use crate::{
         BridgeEvent, Command, ConnectionPhase, DatabaseRecoveryAction, DatabaseRecoveryDetails,
         Event, ReadOnlyNavigation, ReadOnlyQuery, RecoveryState, RuntimeCommands, StartupBlockKind,
     },
-    settings_shell::{SettingsShell, SettingsShellEvent, settings_button},
+    settings_shell::{
+        SettingsShell, SettingsShellEvent, settings_button, system_notification_controls_enabled,
+    },
     sidebar_scrollbar::{self, SidebarScrollbarState},
     tab_dialog_style as tabs_ui,
     terminal_surface::{self, SurfaceEvent, SurfaceEventKind, TerminalSurface},
@@ -2474,6 +2476,31 @@ fn should_post_system(
     enabled && authorized && (always || (unread && !app_active))
 }
 
+const TEST_NOTIFICATION_PREFIX: &str = "test-";
+
+fn test_notification_request(locale: InterfaceLocale, play_sound: bool) -> SystemRequest {
+    static SEQUENCE: OnceLock<AtomicU64> = OnceLock::new();
+    let seq = SEQUENCE
+        .get_or_init(|| AtomicU64::new(notification_now()))
+        .fetch_add(1, Ordering::Relaxed);
+    let event_id = format!("{TEST_NOTIFICATION_PREFIX}{seq}");
+    SystemRequest {
+        identifier: system_notifications::notification_identifier(None, &event_id),
+        title: locale.text("码头", "Matou").into(),
+        subtitle: locale.text("测试通知", "Test notification").into(),
+        body: locale
+            .text(
+                "看到这条横幅说明系统通知已正常生效。",
+                "System notifications are working.",
+            )
+            .into(),
+        thread_id: None,
+        event_id,
+        play_sound,
+        allow_foreground: true,
+    }
+}
+
 struct NotificationBatchSound {
     uses_system_default: bool,
     enabled: bool,
@@ -2795,8 +2822,8 @@ mod system_notification_tests {
     use serde_json::json;
 
     use super::{
-        NotificationBatchSound, Notifications, notification_entry_for_identifier,
-        should_post_system,
+        InterfaceLocale, NotificationBatchSound, Notifications, notification_entry_for_identifier,
+        should_post_system, test_notification_request,
     };
 
     #[test]
@@ -3002,6 +3029,83 @@ mod system_notification_tests {
         verify(false, true, &[silent], &[false], false);
         verify(false, true, &[focused], &[false], false);
         verify(false, false, &[accepted, in_app], &[false, false], false);
+    }
+
+    #[test]
+    fn test_notification_uses_real_sound_routing_and_unique_foreground_requests() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let mut previous = None;
+        for (enabled, uses_default, accepted, system_sound, app_sound) in [
+            (false, true, Some(true), false, false),
+            (false, false, Some(false), false, false),
+            (true, false, Some(true), false, true),
+            (true, true, Some(true), true, false),
+            (true, true, Some(false), true, true),
+            (true, true, None, true, true),
+        ] {
+            let mut sound = NotificationBatchSound::new(uses_default, enabled);
+            let request = test_notification_request(
+                InterfaceLocale::English,
+                sound.record_event(false, None, true),
+            );
+            let suffix = request.event_id.strip_prefix("test-").unwrap();
+            let sequence: u64 = suffix.parse().unwrap();
+            assert!(previous.is_none_or(|previous| sequence > previous));
+            previous = Some(sequence);
+            assert_eq!(request.identifier, format!("event:{}", request.event_id));
+            assert_eq!(request.title, "Matou");
+            assert_eq!(request.subtitle, "Test notification");
+            assert_eq!(request.body, "System notifications are working.");
+            assert!(request.thread_id.is_none());
+            assert!(request.allow_foreground);
+            assert_eq!(request.play_sound, system_sound);
+            sound.track_request(
+                request.play_sound,
+                accepted.map(|accepted| {
+                    let (send, receive) = async_channel::bounded(1);
+                    send.try_send(accepted).unwrap();
+                    receive
+                }),
+            );
+            assert_eq!(
+                pin!(sound.needs_app_sound()).poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(app_sound),
+            );
+        }
+        let chinese = test_notification_request(InterfaceLocale::Chinese, false);
+        assert_eq!(chinese.title, "码头");
+        assert_eq!(chinese.subtitle, "测试通知");
+        assert_eq!(chinese.body, "看到这条横幅说明系统通知已正常生效。");
+    }
+
+    #[test]
+    fn clicking_test_notification_skips_missing_session_toast() {
+        use super::{RuntimeCommands, Workspace};
+        use gpui::TestAppContext;
+
+        let (_events, incoming) = async_channel::unbounded();
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|window, cx| {
+            Workspace::with_launch_options(RuntimeCommands::for_test(), incoming, window, cx, None)
+        });
+        handle
+            .update(&mut app, |workspace, window, cx| {
+                let request = test_notification_request(workspace.locale, false);
+                workspace.open_notification_by_identifier(&request.identifier, window, cx);
+                workspace.open_notification_from_system(&request.event_id, window, cx);
+                assert!(workspace.task_toast.is_none());
+                assert!(workspace.notifications.entries.is_empty());
+                assert_eq!(workspace.notifications.unread().count(), 0);
+
+                workspace.open_notification_from_system("missing-session", window, cx);
+                assert!(workspace.task_toast.is_some());
+            })
+            .unwrap();
     }
 
     #[test]
@@ -3512,7 +3616,7 @@ pub struct Workspace {
     sidebar_overflow: bool,
     pub(crate) sidebar_scrollbar: SidebarScrollbarState,
     notifications: Notifications,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     system_notification_targets: std::collections::VecDeque<NotificationEntry>,
     notification_open: bool,
     notification_scene_sessions: HashMap<String, (String, HashSet<String>)>,
@@ -4591,6 +4695,7 @@ impl Workspace {
             // The desktop has one event-receiving Workspace. Detached windows
             // are views of that Workspace and do not consume system activations.
             let mut last_authorization = system_notifications::authorization();
+            let mut last_alert_style = system_notifications::alert_style();
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -4599,16 +4704,19 @@ impl Workspace {
                     }
 
                     let authorization = system_notifications::authorization();
+                    let alert_style = system_notifications::alert_style();
                     let activations = system_notifications::take_pending_activations();
-                    let authorization_changed = authorization != last_authorization;
+                    let settings_changed =
+                        authorization != last_authorization || alert_style != last_alert_style;
                     last_authorization = authorization;
-                    if !authorization_changed && activations.is_empty() {
+                    last_alert_style = alert_style;
+                    if !settings_changed && activations.is_empty() {
                         continue;
                     }
 
                     let applied = cx.update(|window, cx| {
                         this.update(cx, |this, cx| {
-                            if authorization_changed && let Some((settings, _)) = &this.settings {
+                            if settings_changed && let Some((settings, _)) = &this.settings {
                                 settings.update(cx, |settings, cx| {
                                     settings.update_system_notification_access(
                                         system_notifications::is_available(),
@@ -4720,7 +4828,7 @@ impl Workspace {
             sidebar_overflow: false,
             sidebar_scrollbar: SidebarScrollbarState::default(),
             notifications,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             system_notification_targets: std::collections::VecDeque::new(),
             notification_open: false,
             notification_scene_sessions: HashMap::new(),
@@ -4943,6 +5051,7 @@ impl Workspace {
                 self.notifications.system_enabled,
                 self.notifications.system_always,
             );
+            settings.update_notification_workspace_read_only(self.is_read_only(), window, cx);
             settings.configure_notification_sound(
                 self.notifications.sound_enabled,
                 self.notifications.sound_library.snapshot(),
@@ -4994,6 +5103,7 @@ impl Workspace {
                         });
                     }
                 }
+                SettingsShellEvent::SendTestNotification => this.send_test_notification(cx),
                 SettingsShellEvent::SetNotificationSoundEnabled(enabled) => {
                     this.set_notification_sound_enabled(*enabled, cx);
                 }
@@ -5368,8 +5478,58 @@ impl Workspace {
             )
     }
 
+    fn sync_notification_read_only(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                settings.update_notification_workspace_read_only(self.is_read_only(), window, cx);
+            });
+        }
+    }
+
     fn can_use_notification_sounds(&self) -> bool {
         self.notifications.sound_enabled && !self.notification_preferences_read_only()
+    }
+
+    fn send_test_notification(&self, cx: &mut Context<Self>) {
+        if !system_notification_controls_enabled(
+            system_notifications::is_available(),
+            self.notifications.system_enabled,
+            self.notification_preferences_read_only(),
+            system_notifications::authorization(),
+        ) {
+            return;
+        }
+
+        let mut sound = self.notification_batch_sound();
+        let play_sound = sound.record_event(false, None, true);
+        let request = test_notification_request(self.locale, play_sound);
+        sound.track_request(play_sound, system_notifications::post(request));
+        self.play_notification_batch_sound(sound, cx);
+    }
+
+    fn notification_batch_sound(&self) -> NotificationBatchSound {
+        NotificationBatchSound::new(
+            self.notifications.sound_library.uses_system_default(),
+            self.notifications.sound_enabled,
+        )
+    }
+
+    fn play_notification_batch_sound(&self, sound: NotificationBatchSound, cx: &mut Context<Self>) {
+        if !sound.wants_sound {
+            return;
+        }
+        if !sound.uses_system_default {
+            self.notifications.sound_library.play_selected();
+        } else if sound.audible_system_requests.is_empty() {
+            NotificationSoundLibrary::play_system_default();
+        } else {
+            cx.spawn(async move |_, _| {
+                if sound.needs_app_sound().await {
+                    NotificationSoundLibrary::play_system_default();
+                }
+            })
+            .detach();
+        }
     }
 
     fn set_notification_sound_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -5520,10 +5680,7 @@ impl Workspace {
             let authorized =
                 cfg!(windows) || system_notifications::authorization() == Authorization::Authorized;
             let system_always = self.notifications.system_always;
-            let mut sound = NotificationBatchSound::new(
-                self.notifications.sound_library.uses_system_default(),
-                self.notifications.sound_enabled,
-            );
+            let mut sound = self.notification_batch_sound();
             for event in &events {
                 let Some(receipt) =
                     self.notifications.push_with_receipt(event, focused.as_deref(), now)
@@ -5572,18 +5729,7 @@ impl Workspace {
                 }
                 sound.track_request(play_sound, system_request);
             }
-            if sound.wants_sound {
-                if sound.audible_system_requests.is_empty() {
-                    self.notifications.sound_library.play_selected();
-                } else {
-                    cx.spawn(async move |_, _| {
-                        if sound.needs_app_sound().await {
-                            NotificationSoundLibrary::play_system_default();
-                        }
-                    })
-                    .detach();
-                }
-            }
+            self.play_notification_batch_sound(sound, cx);
             self.reconcile_notification_targets(graph);
             self.notifications_changed(cx);
         } else if self.reconcile_notification_targets(graph) {
@@ -5776,19 +5922,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if identifier
+            .strip_prefix("event:")
+            .is_some_and(|event| event.starts_with(TEST_NOTIFICATION_PREFIX))
+        {
+            return;
+        }
         if let Some(id) = notification_entry_for_identifier(&self.notifications.entries, identifier)
         {
             self.open_notification(id, window, cx);
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub fn open_notification_from_system(
         &mut self,
         event: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.starts_with(TEST_NOTIFICATION_PREFIX) {
+            return;
+        }
         if let Some((id, scene, session)) = self.notifications.entries.iter()
             .chain(self.system_notification_targets.iter().rev())
             .find_map(|entry| {
@@ -6447,7 +6602,9 @@ impl Workspace {
                     ConnectionPhase::Blocked(_) | ConnectionPhase::Stopped => {
                         self.release_startup_logo(window, cx);
                         self.database_recovery = None;
-                        self.read_only = None;
+                        if self.read_only.take().is_some() {
+                            self.sync_notification_read_only(window, cx);
+                        }
                     }
                     // The next projection atomically replaces the workspace.
                     ConnectionPhase::Ready | ConnectionPhase::ReadOnly { .. } => {}
@@ -6507,6 +6664,7 @@ impl Workspace {
             self.invalid_recovery_marker = false;
             self.database_recovery = None;
             if self.read_only.take().is_some() {
+                self.sync_notification_read_only(window, cx);
                 self.clear_read_only_history(cx);
                 self.geometry.clear();
                 self.hierarchy = None;
@@ -6536,6 +6694,7 @@ impl Workspace {
                     export_feedback: feedback,
                     ..ReadOnlyState::default()
                 });
+                self.sync_notification_read_only(window, cx);
                 self.transport_connected = false;
                 self.domain_ready = false;
                 self.transport_fault = None;

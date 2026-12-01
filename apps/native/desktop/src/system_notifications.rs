@@ -5,6 +5,40 @@ pub enum Authorization {
     Authorized,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertStyle {
+    Unknown,
+    None,
+    Banner,
+    Alert,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl AlertStyle {
+    fn from_cached(value: u8) -> Self {
+        match value {
+            1 => Self::None,
+            2 => Self::Banner,
+            3 => Self::Alert,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn cache_value(native_style: isize) -> u8 {
+        match native_style {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn alert_style() -> AlertStyle {
+    AlertStyle::Unknown
+}
+
 pub struct SystemRequest {
     pub identifier: String,
     pub title: String,
@@ -62,7 +96,7 @@ mod platform {
         sel, sel_impl,
     };
 
-    use super::{Authorization, SystemRequest};
+    use super::{AlertStyle, Authorization, SystemRequest};
 
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {
@@ -91,6 +125,7 @@ mod platform {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     static DELEGATE: OnceLock<usize> = OnceLock::new();
     static AUTHORIZATION: AtomicU8 = AtomicU8::new(0);
+    static ALERT_STYLE: AtomicU8 = AtomicU8::new(0);
     static REQUESTING: AtomicBool = AtomicBool::new(false);
     static ACTIVATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -204,14 +239,24 @@ mod platform {
         }
     }
 
+    pub fn alert_style() -> AlertStyle {
+        AlertStyle::from_cached(ALERT_STYLE.load(Ordering::Relaxed))
+    }
+
     fn store_status(status: isize) {
         AUTHORIZATION.store(status as u8, Ordering::Relaxed);
     }
 
-    fn get_settings(on_status: impl Fn(isize) + Send + Sync + 'static) {
+    fn store_settings(status: isize, style: isize) {
+        store_status(status);
+        ALERT_STYLE.store(AlertStyle::cache_value(style), Ordering::Relaxed);
+    }
+
+    fn get_settings(on_settings: impl Fn(isize, isize) + Send + Sync + 'static) {
         let handler = RcBlock::new(move |settings: *mut c_void| unsafe {
             let status: isize = msg_send![settings as id, authorizationStatus];
-            on_status(status);
+            let style: isize = msg_send![settings as id, alertStyle];
+            on_settings(status, style);
         });
         unsafe {
             let _: () = msg_send![
@@ -225,8 +270,8 @@ mod platform {
         if !is_available() || REQUESTING.swap(true, Ordering::AcqRel) {
             return;
         }
-        get_settings(|status| {
-            store_status(status);
+        get_settings(|status, style| {
+            store_settings(status, style);
             if status != 0 {
                 REQUESTING.store(false, Ordering::Release);
                 return;
@@ -256,9 +301,9 @@ mod platform {
 
     pub fn refresh_authorization() {
         if is_available() && !REQUESTING.load(Ordering::Acquire) {
-            get_settings(|status| {
+            get_settings(|status, style| {
                 if !REQUESTING.load(Ordering::Acquire) {
-                    store_status(status);
+                    store_settings(status, style);
                 }
             });
         }
@@ -748,6 +793,21 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_alert_style_distinguishes_no_query_from_none() {
+        assert_eq!(AlertStyle::from_cached(0), AlertStyle::Unknown);
+        for (native, cached, expected) in [
+            (0, 1, AlertStyle::None),
+            (1, 2, AlertStyle::Banner),
+            (2, 3, AlertStyle::Alert),
+            (-1, 0, AlertStyle::Unknown),
+            (3, 0, AlertStyle::Unknown),
+        ] {
+            assert_eq!(AlertStyle::cache_value(native), cached);
+            assert_eq!(AlertStyle::from_cached(cached), expected);
+        }
+    }
 
     #[test]
     fn notification_identifier_prefers_session() {

@@ -39,7 +39,7 @@ use matou_native_desktop::provider_context_editor::{
     context_unknown_hint, context_window_badge_view, format_tokens, provider_window_badge_label,
     resolve_context_tokens,
 };
-use matou_native_desktop::system_notifications::{self, Authorization};
+use matou_native_desktop::system_notifications::{self, AlertStyle, Authorization};
 use matou_native_desktop::theme_tokens::{
     AppTheme, ThemePalette, ThemePreference, ThemeState, theme_preference_picker,
 };
@@ -1183,7 +1183,7 @@ fn system_toggle_action(enabled: bool, authorization: Authorization) -> SystemTo
     }
 }
 
-fn always_notification_interactive(
+pub(crate) fn system_notification_controls_enabled(
     available: bool,
     system_enabled: bool,
     read_only: bool,
@@ -1194,6 +1194,32 @@ fn always_notification_interactive(
         && !read_only
         && (authorization == Authorization::Authorized
             || cfg!(windows) && authorization == Authorization::NotDetermined)
+}
+
+fn system_notification_hint(
+    locale: InterfaceLocale,
+    windows: bool,
+    alert_style: AlertStyle,
+) -> (bool, &'static str) {
+    if windows {
+        return (
+            false,
+            locale.text(
+                "Windows 开启勿扰时，仍可在码头查看未读提醒。",
+                "When Windows Do not disturb is on, unread alerts remain available in Matou.",
+            ),
+        );
+    }
+    match alert_style {
+        AlertStyle::None => (true, locale.text(
+            "macOS 中码头的提醒样式当前为「无」，横幅不会弹出。请在系统设置中改为「横幅」或「提醒」。",
+            "Matou’s alert style is set to None in macOS, so banners will not appear. Change it to Banners or Alerts in System Settings.",
+        )),
+        _ => (false, locale.text(
+            "收不到横幅？请检查勿扰/专注模式，或在系统设置中开启「镜像或共享显示器时允许通知」（部分录屏或 AI 桌面工具会触发屏幕共享状态）。",
+            "Not seeing banners? Check Focus / Do Not Disturb, or enable \"Allow notifications when mirroring or sharing the display\" in System Settings (some screen-capture or AI desktop tools trigger screen-sharing mode).",
+        )),
+    }
 }
 
 fn notification_sound_interactive(sound_enabled: bool, read_only: bool) -> bool {
@@ -1235,9 +1261,9 @@ fn notification_sound_import_error(
 #[cfg(test)]
 mod notification_settings_tests {
     use super::{
-        Authorization, InterfaceLocale, RuntimeCommands, SettingsPage, SettingsShell,
-        always_notification_interactive, notification_sound_import_error,
-        notification_sound_interactive,
+        AlertStyle, Authorization, InterfaceLocale, RuntimeCommands, SettingsPage, SettingsShell,
+        SettingsShellEvent, notification_sound_import_error, notification_sound_interactive,
+        system_notification_controls_enabled, system_notification_hint,
     };
     use gpui::Keystroke;
     use matou_native_desktop::notification_sound::ImportSoundError;
@@ -1267,6 +1293,33 @@ mod notification_settings_tests {
     }
 
     #[test]
+    fn notification_hint_warns_only_when_macos_reports_none() {
+        for (locale, warning_text, regular_text, windows_text) in [
+            (
+                InterfaceLocale::Chinese,
+                "提醒样式当前为「无」",
+                "镜像或共享显示器时允许通知",
+                "Windows 开启勿扰",
+            ),
+            (
+                InterfaceLocale::English,
+                "alert style is set to None",
+                "Allow notifications when mirroring or sharing the display",
+                "Windows Do not disturb",
+            ),
+        ] {
+            let (warning, text) = system_notification_hint(locale, false, AlertStyle::None);
+            assert!(warning && text.contains(warning_text));
+            for style in [AlertStyle::Unknown, AlertStyle::Banner, AlertStyle::Alert] {
+                let (warning, text) = system_notification_hint(locale, false, style);
+                assert!(!warning && text.contains(regular_text));
+            }
+            let (warning, text) = system_notification_hint(locale, true, AlertStyle::Unknown);
+            assert!(!warning && text.contains(windows_text));
+        }
+    }
+
+    #[test]
     fn notification_controls_require_permission_and_writable_preferences() {
         for authorization in [
             Authorization::Authorized,
@@ -1276,7 +1329,12 @@ mod notification_settings_tests {
             for bits in 0..8 {
                 let (available, enabled, read_only) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
                 assert_eq!(
-                    always_notification_interactive(available, enabled, read_only, authorization),
+                    system_notification_controls_enabled(
+                        available,
+                        enabled,
+                        read_only,
+                        authorization
+                    ),
                     available
                         && enabled
                         && !read_only
@@ -1292,15 +1350,28 @@ mod notification_settings_tests {
     }
 
     #[test]
-    fn disabled_always_toggle_leaves_tab_order_and_recovers_focus() {
+    fn notification_actions_follow_tab_order_and_recover_focus_when_disabled() {
+        use std::{cell::Cell, rc::Rc};
+
         let mut app = gpui::TestAppContext::single();
         let handle = app
             .add_window(|window, cx| SettingsShell::new(RuntimeCommands::for_test(), window, cx));
-        let change = |app: &mut gpui::TestAppContext, enabled, authorization| {
+        let shell = handle.root(&mut app).unwrap();
+        let test_requests = Rc::new(Cell::new(0));
+        let observed = test_requests.clone();
+        let _subscription = app.update(|cx| {
+            cx.subscribe(&shell, move |_, event, _| {
+                if matches!(event, SettingsShellEvent::SendTestNotification) {
+                    observed.set(observed.get() + 1);
+                }
+            })
+        });
+        let change = |app: &mut gpui::TestAppContext, enabled, authorization, read_only| {
             handle
                 .update(app, |shell, window, cx| {
                     shell.page = SettingsPage::Notifications;
                     shell.configure_system_notifications(enabled, true);
+                    shell.update_notification_workspace_read_only(read_only, window, cx);
                     shell.update_system_notification_access(true, authorization, window, cx);
                 })
                 .unwrap();
@@ -1311,7 +1382,15 @@ mod notification_settings_tests {
                 })
                 .unwrap();
         };
-        change(&mut app, true, Authorization::Authorized);
+        let press_notification_keys = |app: &mut gpui::TestAppContext| {
+            gpui::AnyWindowHandle::from(handle)
+                .update(app, |_, window, cx| {
+                    ["enter", "space"]
+                        .map(|key| window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx))
+                })
+                .unwrap()
+        };
+        change(&mut app, true, Authorization::Authorized, false);
         handle
             .update(&mut app, |shell, window, _| {
                 window.focus(&shell.system_notification_toggle_focus);
@@ -1321,10 +1400,17 @@ mod notification_settings_tests {
                         .system_notification_always_toggle_focus
                         .is_focused(window)
                 );
+                window.focus_next();
+                assert!(shell.system_notification_test_focus.is_focused(window));
+                window.focus_next();
+                assert!(shell.system_notification_settings_focus.is_focused(window));
+                window.focus(&shell.system_notification_test_focus);
             })
             .unwrap();
+        press_notification_keys(&mut app);
+        assert_eq!(test_requests.get(), 2);
 
-        change(&mut app, true, Authorization::Denied);
+        change(&mut app, true, Authorization::Denied, false);
         handle
             .update(&mut app, |shell, window, _| {
                 assert!(shell.system_notification_toggle_focus.is_focused(window));
@@ -1338,7 +1424,7 @@ mod notification_settings_tests {
             })
             .unwrap();
 
-        change(&mut app, false, Authorization::Authorized);
+        change(&mut app, false, Authorization::Authorized, false);
         handle
             .update(&mut app, |shell, window, _| {
                 window.focus(&shell.system_notification_toggle_focus);
@@ -1349,15 +1435,10 @@ mod notification_settings_tests {
                 assert!(shell.system_notifications_always);
             })
             .unwrap();
-        gpui::AnyWindowHandle::from(handle)
-            .update(&mut app, |_, window, cx| {
-                for key in ["enter", "space"] {
-                    assert!(!window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
-                }
-            })
-            .unwrap();
+        assert_eq!(press_notification_keys(&mut app), [false; 2]);
+        assert_eq!(test_requests.get(), 2);
 
-        change(&mut app, true, Authorization::Authorized);
+        change(&mut app, true, Authorization::Authorized, false);
         handle
             .update(&mut app, |shell, window, _| {
                 window.focus(&shell.system_notification_toggle_focus);
@@ -1368,8 +1449,19 @@ mod notification_settings_tests {
                         .is_focused(window)
                 );
                 assert!(shell.system_notifications_always);
+                window.focus(&shell.system_notification_test_focus);
             })
             .unwrap();
+
+        change(&mut app, true, Authorization::Authorized, true);
+        handle
+            .update(&mut app, |shell, window, _| {
+                assert!(shell.nav_focus[SettingsPage::Notifications.index()].is_focused(window));
+                window.focus(&shell.system_notification_test_focus);
+            })
+            .unwrap();
+        assert_eq!(press_notification_keys(&mut app), [false; 2]);
+        assert_eq!(test_requests.get(), 2);
     }
 }
 
@@ -2363,6 +2455,7 @@ pub enum SettingsShellEvent {
     SaveTheme(ThemePreference),
     SetSystemNotifications(bool),
     SetSystemNotificationsAlways(bool),
+    SendTestNotification,
     SetNotificationSoundEnabled(bool),
     SelectNotificationSound(String),
     PreviewNotificationSound(String),
@@ -2420,8 +2513,10 @@ pub struct SettingsShell {
     system_notifications_always: bool,
     system_notifications_available: bool,
     system_notification_authorization: Authorization,
+    notification_workspace_read_only: bool,
     system_notification_toggle_focus: FocusHandle,
     system_notification_always_toggle_focus: FocusHandle,
+    system_notification_test_focus: FocusHandle,
     system_notification_settings_focus: FocusHandle,
     notification_sound_enabled: bool,
     notification_sounds: SoundSnapshot,
@@ -2496,8 +2591,10 @@ impl SettingsShell {
             system_notifications_always: false,
             system_notifications_available: system_notifications::is_available(),
             system_notification_authorization: system_notifications::authorization(),
+            notification_workspace_read_only: false,
             system_notification_toggle_focus: cx.focus_handle().tab_stop(true),
             system_notification_always_toggle_focus: cx.focus_handle().tab_stop(true),
+            system_notification_test_focus: cx.focus_handle().tab_stop(true),
             system_notification_settings_focus: cx.focus_handle().tab_stop(true),
             notification_sound_enabled: true,
             notification_sounds: SoundSnapshot::default(),
@@ -4172,6 +4269,19 @@ impl SettingsShell {
         self.system_notifications_always = always;
     }
 
+    pub(crate) fn update_notification_workspace_read_only(
+        &mut self,
+        read_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notification_workspace_read_only != read_only {
+            self.notification_workspace_read_only = read_only;
+            self.restore_system_notification_focus(window);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn update_system_notification_access(
         &mut self,
         available: bool,
@@ -4186,11 +4296,14 @@ impl SettingsShell {
     }
 
     pub(crate) fn restore_system_notification_focus(&self, window: &mut Window) {
-        if !self
+        let lost_focus = ((self
             .system_notification_always_toggle_focus
             .is_focused(window)
-            || self.can_set_system_notifications_always()
-        {
+            || self.system_notification_test_focus.is_focused(window))
+            && !self.can_set_system_notifications_always())
+            || (self.system_notification_settings_focus.is_focused(window)
+                && !(self.system_notifications_available && self.system_notifications_enabled));
+        if !lost_focus {
             return;
         }
         let focus =
@@ -4203,7 +4316,7 @@ impl SettingsShell {
     }
 
     pub(crate) fn can_set_system_notifications_always(&self) -> bool {
-        always_notification_interactive(
+        system_notification_controls_enabled(
             self.system_notifications_available,
             self.system_notifications_enabled,
             self.notification_settings_read_only(),
@@ -4212,10 +4325,11 @@ impl SettingsShell {
     }
 
     fn notification_settings_read_only(&self) -> bool {
-        matches!(
-            self.commands.connection().1,
-            ConnectionPhase::ReadOnly { .. }
-        )
+        self.notification_workspace_read_only
+            || matches!(
+                self.commands.connection().1,
+                ConnectionPhase::ReadOnly { .. }
+            )
     }
 
     fn can_edit_notification_sounds(&self) -> bool {
@@ -6142,7 +6256,7 @@ impl SettingsShell {
         let palette = &self.theme.effective().palette().workspace;
         let read_only = self.notification_settings_read_only();
         let main_interactive = self.system_notifications_available && !read_only;
-        let checked = always_notification_interactive(
+        let checked = system_notification_controls_enabled(
             self.system_notifications_available,
             self.system_notifications_enabled,
             false,
@@ -6228,13 +6342,6 @@ impl SettingsShell {
                 |_, _, _| system_notifications::open_notification_settings(),
                 cx,
             ));
-        } else if cfg!(windows) && self.system_notifications_enabled {
-            detail = detail.child(div().text_size(px(12.)).line_height(px(17.))
-                .text_color(rgba(palette.muted))
-                .child(self.locale.text(
-                    "Windows 开启勿扰时，仍可在码头查看未读提醒。",
-                    "When Windows Do not disturb is on, unread alerts remain available in Matou.",
-                )));
         }
 
         let always_interactive = self.can_set_system_notifications_always();
@@ -6280,9 +6387,86 @@ impl SettingsShell {
             .child(
                 self.notification_section(system_title)
                     .child(Self::notification_setting_row().child(detail).child(main))
-                    .child(always_row),
+                    .child(always_row)
+                    .when(
+                        self.system_notifications_available
+                            && self.system_notifications_enabled
+                            && authorization != Authorization::Denied,
+                        |section| section.child(self.system_notification_actions(cx)),
+                    ),
             )
             .child(self.notification_sound_section(cx))
+    }
+
+    fn system_notification_actions(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.theme.effective().palette();
+        let (warning, hint) = system_notification_hint(
+            self.locale,
+            cfg!(windows),
+            system_notifications::alert_style(),
+        );
+        let hover = rgba(palette.settings.language_button_hover);
+        let ring = FocusRingStyle::Themed(palette.workspace.accent);
+        let test = self.notification_button(
+            "settings-system-notifications-test".into(),
+            self.locale.text("发送测试通知", "Send test notification"),
+        );
+        let test = if self.can_set_system_notifications_always() {
+            wire_button_with_ring(
+                test.cursor_pointer().hover(move |style| style.bg(hover)),
+                &self.system_notification_test_focus,
+                6.,
+                self.keyboard_focus,
+                ring,
+                |this, _, cx| {
+                    if this.can_set_system_notifications_always() {
+                        cx.emit(SettingsShellEvent::SendTestNotification);
+                    }
+                },
+                cx,
+            )
+        } else {
+            test.opacity(0.48)
+        };
+        let settings = wire_button_with_ring(
+            self.notification_button(
+                "settings-system-notifications-open-settings".into(),
+                self.locale.text("前往系统设置", "Open System Settings"),
+            )
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover)),
+            &self.system_notification_settings_focus,
+            6.,
+            self.keyboard_focus,
+            ring,
+            |_, _, _| system_notifications::open_notification_settings(),
+            cx,
+        );
+        div()
+            .mt(px(10.))
+            .pl(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgba(if warning {
+                        palette.settings.language_error
+                    } else {
+                        palette.workspace.muted
+                    }))
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(test)
+                    .child(settings),
+            )
     }
 
     fn notification_section(&self, title: &'static str) -> Div {
@@ -6422,7 +6606,7 @@ impl SettingsShell {
         }
 
         let import = self
-            .notification_sound_button(
+            .notification_button(
                 "settings-notification-sound-import".into(),
                 self.locale.text("+ 导入本地音频…", "+ Import audio…"),
             )
@@ -6583,7 +6767,7 @@ impl SettingsShell {
             move || SettingsShellEvent::SelectNotificationSound(select_id.clone()),
             cx,
         );
-        let preview = self.notification_sound_button(
+        let preview = self.notification_button(
             SharedString::from(format!("notification-sound-preview-{id}")).into(),
             self.locale.text("▶ 试听", "▶ Preview"),
         );
@@ -6603,7 +6787,7 @@ impl SettingsShell {
         if custom {
             let delete_label = self.locale.text("删除", "Delete");
             let delete = self
-                .notification_sound_button(
+                .notification_button(
                     SharedString::from(format!("notification-sound-delete-{id}")).into(),
                     "×",
                 )
@@ -6644,7 +6828,7 @@ impl SettingsShell {
             .child(actions)
     }
 
-    fn notification_sound_button(&self, id: ElementId, label: &'static str) -> Stateful<Div> {
+    fn notification_button(&self, id: ElementId, label: &'static str) -> Stateful<Div> {
         let palette = &self.theme.effective().palette().workspace;
         div()
             .id(id)
