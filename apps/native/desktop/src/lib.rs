@@ -48,6 +48,7 @@ pub mod egress_panel;
 pub mod recovery_water_view;
 pub mod shortcut_panel;
 pub mod split_tree;
+pub mod startup_logo_loader;
 pub mod update_popover;
 pub mod workspace_board;
 

@@ -29,6 +29,7 @@ use matou_native_core::sessions::{
 use matou_native_core::workspace_paths::WorkspacePathState;
 use matou_native_desktop::provider_brand::ProviderBrand;
 use matou_native_desktop::split_tree::{SplitDirection, SplitRect};
+use matou_native_desktop::startup_logo_loader::StartupLogoLoader;
 use matou_native_desktop::system_notifications::{self, Authorization, SystemRequest};
 use matou_native_desktop::theme_tokens::{
     AppTheme, ThemePalette, ThemePreference, ThemeState, read_theme_preference,
@@ -1556,6 +1557,54 @@ mod recovery_loading_tests {
     use super::{LoadingBadge, RecoveryState, clear_exited_recovery_sessions, session_levels};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn startup_logo_loader_workspace_releases_on_hierarchy_event() -> anyhow::Result<()> {
+        use super::{BridgeEvent, Event, RuntimeCommands, Workspace};
+        use gpui::{AnyWindowHandle, TestAppContext};
+
+        let mut cx = TestAppContext::single();
+        let (_events, incoming) = async_channel::unbounded();
+        let handle = cx.add_window(|window, cx| {
+            Workspace::with_launch_options(RuntimeCommands::for_test(), incoming, window, cx, None)
+        });
+        let (drawn, frame) = super::database_recovery_page::probe_draw(|| {
+            AnyWindowHandle::from(handle).update(&mut cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            })
+        });
+        drawn?;
+        assert_eq!(frame.root, Some(gpui::ElementId::from("startup-neutral")));
+        cx.run_until_parked();
+        handle.update(&mut cx, |workspace, window, cx| {
+            assert!(workspace.startup_logo.is_some());
+            let hierarchy = serde_json::from_value(json!({
+                "navigation": {
+                    "windowId": "startup-logo-test",
+                    "taskByWorkspace": {}, "sceneByTask": {}, "sessionByScene": {}
+                }
+            }))?;
+            workspace.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Ready {
+                        hierarchy,
+                        scenes: Vec::new(),
+                        graph: json!({"nodes": []}),
+                        geometry: Vec::new(),
+                    },
+                },
+                window,
+                cx,
+            );
+            assert!(workspace.hierarchy.is_some());
+            assert!(workspace.startup_logo.is_none());
+            Ok::<_, anyhow::Error>(())
+        })??;
+        Ok(())
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -3128,6 +3177,7 @@ pub struct Workspace {
     loader_request_id: u64,
     #[cfg(target_os = "macos")]
     recovery_water: HashMap<String, Entity<RecoveryWater>>,
+    startup_logo: Option<Entity<StartupLogoLoader>>,
     first_frame_content: HashSet<String>,
     #[cfg(target_os = "macos")]
     recovery_water_visibility: Option<gpui::Task<()>>,
@@ -4337,6 +4387,7 @@ impl Workspace {
             loader_request_id: 0,
             #[cfg(target_os = "macos")]
             recovery_water: HashMap::new(),
+            startup_logo: None,
             first_frame_content: HashSet::new(),
             #[cfg(target_os = "macos")]
             recovery_water_visibility: None,
@@ -4531,6 +4582,9 @@ impl Workspace {
         let app_theme = self.theme.effective();
         let dark = app_theme == AppTheme::Dark;
         cx.set_global(WorkspaceThemeGlobal { dark });
+        if let Some(logo) = &self.startup_logo {
+            logo.update(cx, |logo, cx| logo.set_theme(app_theme, cx));
+        }
         if let Some(history) = &self.history_view {
             history.update(cx, |history, cx| history.set_dark(dark, cx));
         }
@@ -5743,6 +5797,7 @@ impl Workspace {
                 }
                 match &phase {
                     ConnectionPhase::DatabaseRecovery { details, .. } => {
+                        self.release_startup_logo(window, cx);
                         self.invalid_recovery_marker = false;
                         if let Some(state) = &mut self.database_recovery
                             && state.details.recovery_id == details.recovery_id
@@ -5774,6 +5829,7 @@ impl Workspace {
                         }
                     }
                     ConnectionPhase::Blocked(_) | ConnectionPhase::Stopped => {
+                        self.release_startup_logo(window, cx);
                         self.database_recovery = None;
                         self.read_only = None;
                     }
@@ -6286,6 +6342,7 @@ impl Workspace {
                     self.run_search(false, cx);
                 }
                 self.hierarchy = Some(hierarchy);
+                self.release_startup_logo(window, cx);
                 self.finish_card_action(&graph["sessionCardAction"]);
                 self.replace_fork_graph(graph, window, cx);
                 self.refresh_terminals(window, cx);
@@ -19255,6 +19312,12 @@ impl Workspace {
 }
 
 impl Workspace {
+    fn release_startup_logo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(logo) = self.startup_logo.take() {
+            logo.update(cx, |logo, cx| logo.release_images(window, cx));
+        }
+    }
+
     fn workspace_frame(
         &self,
         root: Stateful<Div>,
@@ -19354,6 +19417,9 @@ impl EventEmitter<QuitConfirmed> for Workspace {}
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.theme_palette();
+        if self.invalid_recovery_marker || self.database_recovery.is_some() {
+            self.release_startup_logo(window, cx);
+        }
         if self.invalid_recovery_marker {
             return self.workspace_frame(
                 database_recovery_page::render_invalid_marker(
@@ -19410,6 +19476,10 @@ impl Render for Workspace {
             ),
             _ => None,
         };
+        let startup_loading = self.hierarchy.is_none() && waiting && connection_message.is_none();
+        if !startup_loading {
+            self.release_startup_logo(window, cx);
+        }
         let connection_status = || {
             if let Some(message) = connection_message {
                 div()
@@ -19437,9 +19507,35 @@ impl Render for Workspace {
                     .text_size(px(13.))
             }
         };
-        let connection_status = (waiting
-            || connection_message.is_some() && self.read_only.is_none())
-        .then(connection_status);
+        let connection_status = if startup_loading {
+            let theme = self.theme.effective();
+            let logo = self.startup_logo.get_or_insert_with(|| {
+                cx.new(|_| StartupLogoLoader::new(theme, reduced_motion()))
+            });
+            let badge = if reconnecting {
+                LoadingBadge::Reconnecting
+            } else {
+                LoadingBadge::Loading
+            };
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .mt(px(-16.))
+                    .child(logo.clone())
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .text_size(px(13.))
+                            .text_color(rgba(palette.workspace.text))
+                            .child(ui_text(badge.label(&self.locale))),
+                    ),
+            )
+        } else {
+            (waiting || connection_message.is_some() && self.read_only.is_none())
+                .then(connection_status)
+        };
         if self.hierarchy.is_none()
             && let Some(status) = connection_status
         {

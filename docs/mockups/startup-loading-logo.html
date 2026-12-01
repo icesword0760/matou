@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>码头 · 启动加载动画定稿基准</title>
+<style>
+  :root {
+    --page-bg: #ebedf2;
+    --win-bg: #f7f8fa;
+    --win-border: rgba(0, 0, 0, 0.08);
+    --win-shadow: 0 28px 80px rgba(0, 0, 0, 0.10), 0 3px 14px rgba(0, 0, 0, 0.04);
+    --text-main: #303744;
+    --text-muted: #7e8794;
+    --dock-bg: rgba(255, 255, 255, 0.88);
+    --dock-border: rgba(0, 0, 0, 0.08);
+    --dock-text: #272d38;
+    --dock-hover: rgba(0, 0, 0, 0.05);
+    --dock-active-bg: #162C4C;
+    --dock-active-text: #ffffff;
+  }
+
+  body.theme-dark {
+    --page-bg: #0c0e12;
+    --win-bg: #181a1e;
+    --win-border: rgba(255, 255, 255, 0.08);
+    --win-shadow: 0 34px 96px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.32);
+    --text-main: #e1e5eb;
+    --text-muted: #8d96a2;
+    --dock-bg: rgba(28, 31, 38, 0.86);
+    --dock-border: rgba(255, 255, 255, 0.10);
+    --dock-text: #e1e5eb;
+    --dock-hover: rgba(255, 255, 255, 0.08);
+    --dock-active-bg: #edf1f7;
+    --dock-active-text: #14171c;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--page-bg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    transition: background 240ms ease;
+  }
+
+  .app-shell {
+    width: 100vw;
+    height: 100vh;
+    padding: 20px 24px 84px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .matou-window {
+    position: relative;
+    width: min(1320px, 100%);
+    height: 100%;
+    border-radius: 14px;
+    overflow: hidden;
+    background: var(--win-bg);
+    border: 1px solid var(--win-border);
+    box-shadow: var(--win-shadow);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    transition: background 240ms ease, border-color 240ms ease, box-shadow 240ms ease;
+    user-select: none;
+  }
+
+  .traffic-lights {
+    position: absolute;
+    top: 15px;
+    left: 16px;
+    z-index: 10;
+    display: flex;
+    gap: 8px;
+    pointer-events: none;
+  }
+
+  .traffic-lights i {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 0.5px solid rgba(0, 0, 0, 0.16);
+  }
+  .traffic-lights i:nth-child(1) { background: #ff5f57; }
+  .traffic-lights i:nth-child(2) { background: #febc2e; }
+  .traffic-lights i:nth-child(3) { background: #28c840; }
+
+  .scene-meta {
+    position: absolute;
+    top: 14px;
+    right: 18px;
+    z-index: 10;
+    font-size: 12px;
+    color: var(--text-muted);
+    opacity: 0.78;
+    letter-spacing: 0.02em;
+    pointer-events: none;
+  }
+
+  .center-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    transform: translateY(-8px);
+  }
+
+  .logo-stage {
+    position: relative;
+    width: 248px;
+    height: 248px;
+  }
+
+  .logo-stage canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .status-block {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    pointer-events: none;
+  }
+
+  .status-main {
+    font-size: 13px;
+    font-weight: 450;
+    letter-spacing: 0.03em;
+    color: var(--text-main);
+    transition: color 240ms ease;
+  }
+
+  .status-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+    opacity: 0.76;
+    font-variant-numeric: tabular-nums;
+    min-height: 16px;
+    transition: color 240ms ease;
+  }
+
+  .floating-dock {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 13px;
+    background: var(--dock-bg);
+    border: 1px solid var(--dock-border);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.11);
+    max-width: calc(100vw - 24px);
+    overflow-x: auto;
+  }
+
+  .dock-group {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .dock-divider {
+    width: 1px;
+    height: 18px;
+    background: var(--dock-border);
+    margin: 0 4px;
+    flex-shrink: 0;
+  }
+
+  .dock-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--dock-text);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 150ms ease, color 150ms ease;
+  }
+
+  .dock-btn:hover {
+    background: var(--dock-hover);
+  }
+
+  .dock-btn.active {
+    background: var(--dock-active-bg);
+    color: var(--dock-active-text);
+  }
+
+  .dock-btn .idx {
+    opacity: 0.5;
+    margin-right: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+  <div class="app-shell">
+    <div class="matou-window" id="win">
+      <div class="traffic-lights"><i></i><i></i><i></i></div>
+      <div class="scene-meta" id="sceneMeta">01 · 动量直穿 @ 1.35× · 同步高速冲核直穿成 3 个，搭配命令行光标 _ 闪烁（定稿基准）</div>
+
+      <div class="center-stage">
+        <div class="logo-stage" id="logoStage">
+          <canvas id="glCanvas"></canvas>
+        </div>
+        <div class="status-block">
+          <div class="status-main" id="statusMain">正在打开会话…</div>
+          <div class="status-sub" id="statusSub">连接本地运行时</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <nav class="floating-dock" aria-label="动效编排切换">
+    <div class="dock-group" id="modeGroup">
+      <button class="dock-btn active" data-mode="0"><span class="idx">01</span>动量直穿</button>
+      <button class="dock-btn" data-mode="1"><span class="idx">02</span>整周旋汇</button>
+      <button class="dock-btn" data-mode="2"><span class="idx">03</span>撞核弹射回位</button>
+      <button class="dock-btn" data-mode="3"><span class="idx">0</span>静态原版</button>
+    </div>
+    <div class="dock-divider"></div>
+    <div class="dock-group" id="speedGroup">
+      <button class="dock-btn" data-speed="0.75">0.75×</button>
+      <button class="dock-btn" data-speed="1">1×</button>
+      <button class="dock-btn active" data-speed="1.35">1.35×</button>
+    </div>
+    <div class="dock-divider"></div>
+    <div class="dock-group" id="themeGroup">
+      <button class="dock-btn active" data-theme="light">浅色</button>
+      <button class="dock-btn" data-theme="dark">深色</button>
+    </div>
+    <div class="dock-divider"></div>
+    <button class="dock-btn" id="finishBtn">模拟加载完成</button>
+  </nav>
+
+<script>
+(() => {
+  const canvas = document.getElementById('glCanvas');
+  const sceneMeta = document.getElementById('sceneMeta');
+  const statusMain = document.getElementById('statusMain');
+  const statusSub = document.getElementById('statusSub');
+
+  const METAS = [
+    '01 · 动量直穿 @ 1.35× · 同步高速冲核直穿成 3 个，搭配命令行光标 _ 闪烁（定稿基准）',
+    '02 · 整周旋汇 · 每次到达最大外围直径先清晰旋转恰好 1 周回原点，再利落冲核贯穿',
+    '03 · 撞核弹射 · 同步加速撞进中心融成 1 颗，动量回弹冲过原位拉出长丝再被张力拉回原版 Logo',
+    '0 · 1:1 静态原版 Logo 基准（零形变对照）',
+  ];
+
+  const STAGES = [
+    '连接本地运行时',
+    '载入工作区与画布',
+    '回放长会话记录 · 2 / 5',
+    '同步终端缓冲区 · 4 / 5',
+    '即将进入工作区',
+  ];
+
+  // ===== 严格取自 assets/logo.svg 的 1024 原始坐标系 =====
+  const O0 = { x: 542.65, y: 402.86, r: 59.13 };
+  const G0 = { x: 738.59, y: 553.58, r: 25.51 };
+  const B0 = { x: 496.28, y: 699.67, r: 41.74 };
+  const CENTER = { x: 600.0, y: 548.0 };
+
+  const state = {
+    mode: 0,
+    dark: false,
+    speed: 1.35,
+    finishTimer: 0,
+  };
+
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, premultipliedAlpha: true })
+    || canvas.getContext('webgl', { alpha: true, antialias: false, premultipliedAlpha: true });
+  const isGL2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+
+  const VS = isGL2
+    ? `#version 300 es
+      in vec2 a_pos;
+      void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`
+    : `attribute vec2 a_pos;
+      void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
+
+  const FS = (isGL2
+    ? `#version 300 es
+      precision highp float;
+      out vec4 outColor;
+      #define OUT outColor`
+    : `precision highp float;
+      #define OUT gl_FragColor`) + `
+
+    uniform vec2 u_res;
+    uniform float u_dark;
+    uniform vec3 u_o;
+    uniform vec3 u_g;
+    uniform vec3 u_b;
+    uniform float u_kMerge;
+    uniform vec3 u_bridgeW;
+    uniform float u_bendSign;
+    uniform float u_swirl;
+    uniform float u_barAlpha;
+
+    vec2 sminC(float a, float b, float k) {
+      if (k <= 0.001) return (a < b) ? vec2(a, 1.0) : vec2(b, 0.0);
+      float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+      return vec2(mix(b, a, h) - k * h * (1.0 - h), h);
+    }
+
+    float sdSegment(vec2 p, vec2 a, vec2 b) {
+      vec2 pa = p - a, ba = b - a;
+      float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+      return length(pa - ba * h);
+    }
+
+    float sdChevron(vec2 p) {
+      vec2 a = vec2(241.21, 357.44);
+      vec2 m = vec2(429.00, 473.00);
+      vec2 b = vec2(241.19, 589.61);
+      float halfW = 24.0;
+
+      vec2 u1 = normalize(m - a);
+      vec2 p1 = p - a;
+      float t1 = dot(p1, u1);
+      float d1 = (t1 < 0.0)
+        ? length(vec2(-t1, max(abs(dot(p1, vec2(-u1.y, u1.x))) - halfW, 0.0)))
+        : sdSegment(p, a, m) - halfW;
+
+      vec2 u2 = normalize(m - b);
+      vec2 p2 = p - b;
+      float t2 = dot(p2, u2);
+      float d2 = (t2 < 0.0)
+        ? length(vec2(-t2, max(abs(dot(p2, vec2(-u2.y, u2.x))) - halfW, 0.0)))
+        : sdSegment(p, b, m) - halfW;
+
+      return min(d1, d2);
+    }
+
+    float sdBar(vec2 p) {
+      vec2 c = vec2(435.0 + 132.0, 582.0 + 14.0);
+      vec2 b = vec2(132.0, 14.0);
+      vec2 d = abs(p - c) - b;
+      return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+    }
+
+    float sdBridge(vec2 p, vec3 A, vec3 B, float baseWaist, float bend, out float tAlong) {
+      vec2 ba = B.xy - A.xy;
+      float len = length(ba);
+      if (len < 1.0) { tAlong = 0.5; return 1e5; }
+      vec2 u = ba / len;
+      vec2 n = vec2(-u.y, u.x);
+
+      vec2 pa = p - A.xy;
+      float h = clamp(dot(pa, u) / len, 0.0, 1.0);
+      tAlong = h;
+
+      float arch = sin(h * 3.14159265) * bend;
+      vec2 spine = A.xy + ba * h + n * arch;
+
+      float rRoot = mix(A.z * 0.72, B.z * 0.76, h);
+      float pinch = pow(max(0.0, sin(h * 3.14159265)), 0.72);
+      float w = mix(rRoot, baseWaist, pinch);
+      return length(p - spine) - w;
+    }
+
+    vec3 gradOG(float t) {
+      vec3 cO = vec3(0.8431, 0.4588, 0.3255);
+      vec3 cM = vec3(0.6392, 0.6039, 0.4471);
+      vec3 cG = vec3(0.0275, 0.7569, 0.3765);
+      if (t < 0.51) return mix(cO, cM, smoothstep(0.30, 0.51, t));
+      return mix(cM, cG, smoothstep(0.51, 0.82, t));
+    }
+
+    vec3 gradGB(float t) {
+      vec3 cG = vec3(0.0275, 0.7569, 0.3765);
+      vec3 cM = vec3(0.0667, 0.5569, 0.6784);
+      vec3 cB = vec3(0.0275, 0.4078, 0.9569);
+      if (t < 0.52) return mix(cG, cM, smoothstep(0.18, 0.52, t));
+      return mix(cM, cB, smoothstep(0.52, 0.79, t));
+    }
+
+    vec3 gradOB(float t) {
+      vec3 cO = vec3(0.8431, 0.4588, 0.3255);
+      vec3 cM = vec3(0.6353, 0.4275, 0.6196);
+      vec3 cB = vec3(0.0275, 0.4078, 0.9569);
+      if (t < 0.79) return mix(cO, cM, smoothstep(0.68, 0.79, t));
+      return mix(cM, cB, smoothstep(0.79, 0.86, t));
+    }
+
+    void main() {
+      vec2 frag = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+      float viewSpan = 860.0;
+      float px = viewSpan / min(u_res.x, u_res.y);
+      vec2 p = (frag - 0.5 * u_res) * px + vec2(506.0, 522.0);
+
+      vec3 cOrange = vec3(0.8431, 0.4588, 0.3255);
+      vec3 cGreen  = vec3(0.0275, 0.7569, 0.3765);
+      vec3 cBlue   = vec3(0.0275, 0.4078, 0.9569);
+
+      float dO = length(p - u_o.xy) - u_o.z;
+      float dG = length(p - u_g.xy) - u_g.z;
+      float dB = length(p - u_b.xy) - u_b.z;
+
+      float tOG, tGB, tOB;
+      float bOG = (u_bridgeW.x > 0.01)
+        ? sdBridge(p, u_o, u_g, mix(3.5, 15.0, u_bridgeW.x), -5.5 * u_bridgeW.x * u_bendSign, tOG)
+        : 1e5;
+      float bGB = (u_bridgeW.y > 0.01)
+        ? sdBridge(p, u_g, u_b, mix(3.5, 12.2, u_bridgeW.y),  5.0 * u_bridgeW.y * u_bendSign, tGB)
+        : 1e5;
+      float bOB = (u_bridgeW.z > 0.01)
+        ? sdBridge(p, u_o, u_b, mix(3.5, 17.6, u_bridgeW.z),  6.0 * u_bridgeW.z * u_bendSign, tOB)
+        : 1e5;
+
+      float dBack = 1e5;
+      vec3 colBack = cGreen;
+      if (bOG < dBack) { dBack = bOG; colBack = gradOG(tOG); }
+      if (bGB < dBack) { dBack = bGB; colBack = gradGB(tGB); }
+      float maskBack = 1.0 - smoothstep(-px * 0.9, px * 0.9, dBack);
+
+      vec3 inkCol = mix(vec3(0.0863, 0.1725, 0.2980), vec3(0.8627, 0.9020, 0.9569), u_dark);
+      float maskChevron = 1.0 - smoothstep(-px * 0.9, px * 0.9, sdChevron(p));
+      float maskBar     = 1.0 - smoothstep(-px * 0.9, px * 0.9, sdBar(p));
+
+      vec2 mOG  = sminC(dO, dG, u_kMerge);
+      vec2 mOGB = sminC(mOG.x, dB, u_kMerge);
+      float dBalls = mOGB.x;
+
+      vec2 mFront = sminC(dBalls, bOB, 24.0 * u_bridgeW.z + 4.0);
+      float maskFront = 1.0 - smoothstep(-px * 0.9, px * 0.9, mFront.x);
+
+      float dOG = length(u_o.xy - u_g.xy);
+      float dGB = length(u_g.xy - u_b.xy);
+      float dBO = length(u_b.xy - u_o.xy);
+      float mergedness = smoothstep(210.0, 48.0, (dOG + dGB + dBO) / 3.0);
+
+      vec2 triCenter = (u_o.xy + u_g.xy + u_b.xy) / 3.0;
+      float ca = cos(u_swirl), sa = sin(u_swirl);
+      mat2 R = mat2(ca, -sa, sa, ca);
+
+      vec2 co = mix(u_o.xy, triCenter + R * vec2(-42.0, -56.0), mergedness);
+      vec2 cg = mix(u_g.xy, triCenter + R * vec2( 66.0,   4.0), mergedness);
+      vec2 cb = mix(u_b.xy, triCenter + R * vec2(-32.0,  58.0), mergedness);
+
+      float sig = mix(52.0, 62.0, mergedness);
+      float wO = exp(-dot(p - co, p - co) / (2.0 * sig * sig)) * 1.15;
+      float wG = exp(-dot(p - cg, p - cg) / (2.0 * sig * sig)) * 0.96;
+      float wB = exp(-dot(p - cb, p - cb) / (2.0 * sig * sig)) * 1.08;
+      vec3 colBalls = (cOrange * wO + cGreen * wG + cBlue * wB) / (wO + wG + wB + 1e-5);
+
+      float luma = dot(colBalls, vec3(0.299, 0.587, 0.114));
+      colBalls = mix(vec3(luma), colBalls, 1.0 + mergedness * 0.24);
+
+      float iso = 1.0 - mergedness;
+      colBalls = mix(colBalls, cOrange, iso * (1.0 - smoothstep(-2.0, 8.0, dO)));
+      colBalls = mix(colBalls, cGreen,  iso * (1.0 - smoothstep(-2.0, 6.0, dG)));
+      colBalls = mix(colBalls, cBlue,   iso * (1.0 - smoothstep(-2.0, 8.0, dB)));
+
+      vec3 colFront = mix(gradOB(tOB), colBalls, smoothstep(0.15, 0.85, mFront.y));
+
+      vec3 col = colBack;
+      float alpha = maskBack;
+
+      float barLayer = maskBar * u_barAlpha;
+      float maskInk = max(maskChevron, barLayer);
+      col = mix(col, inkCol, maskInk);
+      alpha = max(alpha, maskInk);
+
+      col = mix(col, colFront, maskFront);
+      alpha = max(alpha, maskFront);
+
+      OUT = vec4(col * alpha, alpha);
+    }
+  `;
+
+  function buildProg() {
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    };
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(p);
+    return {
+      prog: p,
+      aPos: gl.getAttribLocation(p, 'a_pos'),
+      uRes: gl.getUniformLocation(p, 'u_res'),
+      uDark: gl.getUniformLocation(p, 'u_dark'),
+      uO: gl.getUniformLocation(p, 'u_o'),
+      uG: gl.getUniformLocation(p, 'u_g'),
+      uB: gl.getUniformLocation(p, 'u_b'),
+      uKMerge: gl.getUniformLocation(p, 'u_kMerge'),
+      uBridgeW: gl.getUniformLocation(p, 'u_bridgeW'),
+      uBendSign: gl.getUniformLocation(p, 'u_bendSign'),
+      uSwirl: gl.getUniformLocation(p, 'u_swirl'),
+      uBarAlpha: gl.getUniformLocation(p, 'u_barAlpha'),
+    };
+  }
+
+  const prog = gl ? buildProg() : null;
+  const quadBuf = gl ? gl.createBuffer() : null;
+  if (gl) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  }
+
+  const CSS_SIZE = 248;
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(CSS_SIZE * dpr);
+    canvas.height = Math.round(CSS_SIZE * dpr);
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  function computePose(mode, t, settle) {
+    const active = 1 - settle;
+
+    let o = { ...O0 };
+    let g = { ...G0 };
+    let b = { ...B0 };
+    let kMerge = 22.0;
+    let bendSign = 1.0;
+    let swirl = 0.0;
+    let barAlpha = 1.0;
+
+    if (mode === 3 || active < 0.001) {
+      return { o, g, b, kMerge: 22.0, bw: [1, 1, 1], bendSign: 1.0, swirl: 0.0, barAlpha: 1.0 };
+    }
+
+    const vO = { x: O0.x - CENTER.x, y: O0.y - CENTER.y };
+    const vG = { x: G0.x - CENTER.x, y: G0.y - CENTER.y };
+    const vB = { x: B0.x - CENTER.x, y: B0.y - CENTER.y };
+
+    if (mode === 0) {
+      const period = 2.8;
+      const theta = (t / period) * Math.PI * 2;
+      const raw = Math.cos(theta);
+      const shaped = Math.sign(raw) * Math.pow(Math.abs(raw), 0.78);
+      const s = lerp(1.0, shaped, active);
+
+      const scaleO = s >= 0 ? s : s * 0.84;
+      const scaleG = s >= 0 ? s : s * 0.70;
+      const scaleB = s >= 0 ? s : s * 0.84;
+
+      o.x = CENTER.x + vO.x * scaleO;
+      o.y = CENTER.y + vO.y * scaleO;
+      g.x = CENTER.x + vG.x * scaleG;
+      g.y = CENTER.y + vG.y * scaleG;
+      b.x = CENTER.x + vB.x * scaleB;
+      b.y = CENTER.y + vB.y * scaleB;
+
+      const nearCenter = 1 - Math.abs(s);
+      const coreBoost = Math.pow(nearCenter, 1.4);
+      o.r = O0.r * (1 + coreBoost * 0.24);
+      g.r = G0.r * (1 + coreBoost * 0.45);
+      b.r = B0.r * (1 + coreBoost * 0.28);
+
+      const burstPull = Math.sin(nearCenter * Math.PI);
+      kMerge = 22.0 + coreBoost * 46.0 + burstPull * 30.0;
+      bendSign = s >= 0 ? 1.0 : -1.0;
+      swirl = (1 - s) * 1.15;
+
+      const blinkPeriod = 1.06;
+      const bu = ((t % blinkPeriod) + blinkPeriod) % blinkPeriod / blinkPeriod;
+      const smoothBlink = (edge0, edge1, x) => {
+        const v = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+        return v * v * (3 - 2 * v);
+      };
+      let cursorOn = 1.0;
+      if (bu < 0.46) cursorOn = 1.0;
+      else if (bu < 0.54) cursorOn = 1.0 - smoothBlink(0.46, 0.54, bu);
+      else if (bu < 0.92) cursorOn = 0.0;
+      else cursorOn = smoothBlink(0.92, 1.0, bu);
+      barAlpha = lerp(1.0, 0.06 + 0.94 * cursorOn, active);
+    } else if (mode === 1) {
+      const period = 4.6;
+      const u = ((t % period) + period) % period / period;
+      const PI = Math.PI;
+      const TAU = PI * 2;
+      const easeInOut = (x) => {
+        x = clamp(x, 0, 1);
+        return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+      };
+      const surgeShaped = (p) => {
+        const c = Math.cos(p * PI);
+        return Math.sign(c) * Math.pow(Math.abs(c), 0.78);
+      };
+
+      let radSigned;
+      let spinAng;
+      if (u < 0.30) {
+        const p = u / 0.30;
+        radSigned = 1.0;
+        spinAng = easeInOut(p / 0.84) * TAU;
+      } else if (u < 0.50) {
+        const p = (u - 0.30) / 0.20;
+        radSigned = surgeShaped(p);
+        spinAng = Math.sin(p * PI) * 0.14 * PI;
+      } else if (u < 0.80) {
+        const p = (u - 0.50) / 0.30;
+        radSigned = -1.0;
+        spinAng = easeInOut(p / 0.84) * TAU;
+      } else {
+        const p = (u - 0.80) / 0.20;
+        radSigned = -surgeShaped(p);
+        spinAng = -Math.sin(p * PI) * 0.14 * PI;
+      }
+
+      const nearestFull = Math.round(spinAng / TAU) * TAU;
+      const finalSigned = lerp(1.0, radSigned, active);
+      const finalAng = lerp(nearestFull, spinAng, active);
+      const nearCenter = 1 - Math.abs(finalSigned);
+      const signedScale = finalSigned >= 0 ? finalSigned : finalSigned * 0.88;
+
+      const ca = Math.cos(finalAng), sa = Math.sin(finalAng);
+      const rotVec = (v) => ({
+        x: (v.x * ca - v.y * sa) * signedScale,
+        y: (v.x * sa + v.y * ca) * signedScale,
+      });
+      const rO = rotVec(vO), rG = rotVec(vG), rB = rotVec(vB);
+
+      const softMax0 = (val, k = 12) => k * Math.log(1 + Math.exp(val / k));
+      const needPushFor = (rv, radius) => {
+        const bx = CENTER.x + rv.x;
+        const by = CENTER.y + rv.y;
+        const chevronRight = 453 - Math.abs(by - 473) * 0.44;
+        return (chevronRight + 28) - (bx - radius);
+      };
+      const rawPush = Math.max(needPushFor(rO, O0.r), needPushFor(rG, G0.r), needPushFor(rB, B0.r));
+      const pushRight = Math.max(0, softMax0(rawPush, 12) - softMax0(-24, 12));
+      const spinCX = CENTER.x + pushRight;
+
+      o.x = spinCX + rO.x; o.y = CENTER.y + rO.y;
+      g.x = spinCX + rG.x; g.y = CENTER.y + rG.y;
+      b.x = spinCX + rB.x; b.y = CENTER.y + rB.y;
+
+      const coreBoost = Math.pow(nearCenter, 1.4);
+      o.r = O0.r * (1 + coreBoost * 0.24);
+      g.r = G0.r * (1 + coreBoost * 0.45);
+      b.r = B0.r * (1 + coreBoost * 0.28);
+
+      const burstPull = Math.sin(nearCenter * PI);
+      kMerge = 22.0 + coreBoost * 46.0 + burstPull * 30.0;
+      bendSign = finalSigned >= 0 ? 1.0 : -1.0;
+      swirl = finalAng + (1 - finalSigned) * 0.9;
+    } else if (mode === 2) {
+      const period = 2.15;
+      const u = (t % period) / period;
+      let rScale;
+      if (u < 0.38) {
+        const p = u / 0.38;
+        rScale = 1.0 - p * p * p;
+      } else if (u < 0.72) {
+        const p = (u - 0.38) / 0.34;
+        rScale = 1.15 * (1 - Math.pow(1 - p, 2.6));
+      } else if (u < 0.90) {
+        const p = (u - 0.72) / 0.18;
+        const sm = p * p * (3 - 2 * p);
+        rScale = lerp(1.15, 1.0, sm);
+      } else {
+        rScale = 1.0;
+      }
+      rScale = lerp(1.0, rScale, active);
+
+      o.x = CENTER.x + vO.x * rScale; o.y = CENTER.y + vO.y * rScale;
+      g.x = CENTER.x + vG.x * rScale; g.y = CENTER.y + vG.y * rScale;
+      b.x = CENTER.x + vB.x * rScale; b.y = CENTER.y + vB.y * rScale;
+
+      const nearCenter = clamp(1 - rScale, 0, 1);
+      const coreBoost = Math.pow(nearCenter, 1.35);
+      o.r = O0.r * (1 + coreBoost * 0.26);
+      g.r = G0.r * (1 + coreBoost * 0.48);
+      b.r = B0.r * (1 + coreBoost * 0.30);
+
+      const burstPull = Math.sin(nearCenter * Math.PI);
+      kMerge = 22.0 + coreBoost * 48.0 + burstPull * 32.0;
+      swirl = coreBoost * 1.6;
+    }
+
+    const bridgeFactor = (pA, pB, origA, origB) => {
+      const d = Math.hypot(pA.x - pB.x, pA.y - pB.y);
+      const d0 = Math.hypot(origA.x - origB.x, origA.y - origB.y);
+      return clamp((d / d0 - 0.38) / 0.48, 0, 1);
+    };
+
+    const bw = [
+      bridgeFactor(o, g, O0, G0),
+      bridgeFactor(g, b, G0, B0),
+      bridgeFactor(o, b, O0, B0),
+    ];
+
+    return { o, g, b, kMerge, bw, bendSign, swirl, barAlpha };
+  }
+
+  function setMode(idx) {
+    state.mode = idx;
+    sceneMeta.textContent = METAS[idx];
+    document.querySelectorAll('#modeGroup button').forEach(b => {
+      b.classList.toggle('active', parseInt(b.dataset.mode, 10) === idx);
+    });
+  }
+
+  function setSpeed(sp) {
+    state.speed = sp;
+    document.querySelectorAll('#speedGroup button').forEach(b => {
+      b.classList.toggle('active', Math.abs(parseFloat(b.dataset.speed) - sp) < 0.01);
+    });
+  }
+
+  function setTheme(dark) {
+    state.dark = dark;
+    document.body.classList.toggle('theme-dark', dark);
+    document.querySelectorAll('#themeGroup button').forEach(b => {
+      b.classList.toggle('active', (b.dataset.theme === 'dark') === dark);
+    });
+  }
+
+  document.getElementById('modeGroup').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-mode]');
+    if (btn) setMode(parseInt(btn.dataset.mode, 10));
+  });
+
+  document.getElementById('speedGroup').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-speed]');
+    if (btn) setSpeed(parseFloat(btn.dataset.speed));
+  });
+
+  document.getElementById('themeGroup').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-theme]');
+    if (btn) setTheme(btn.dataset.theme === 'dark');
+  });
+
+  document.getElementById('finishBtn').addEventListener('click', () => {
+    state.finishTimer = 1.6;
+    statusMain.textContent = '会话已就绪';
+    statusSub.textContent = '动量卸力归位 · 静态原版 Logo';
+  });
+
+  window.addEventListener('keydown', e => {
+    if (e.key === '1') setMode(0);
+    else if (e.key === '2') setMode(1);
+    else if (e.key === '3') setMode(2);
+    else if (e.key === '0') setMode(3);
+    else if (e.key === 'd' || e.key === 'D') setTheme(!state.dark);
+  });
+
+  let simTime = 0.0;
+  let darkBlend = state.dark ? 1.0 : 0.0;
+  let settle = 0.0;
+  let lastNow = performance.now();
+  let lastStage = -1;
+
+  function frame(now) {
+    const dt = Math.min((now - lastNow) / 1000, 0.05);
+    lastNow = now;
+    simTime += dt * state.speed;
+
+    darkBlend += ((state.dark ? 1 : 0) - darkBlend) * (1 - Math.exp(-dt * 14.0));
+
+    if (state.finishTimer > 0) {
+      state.finishTimer = Math.max(0, state.finishTimer - dt);
+      settle += (1 - settle) * (1 - Math.exp(-dt * 11.0));
+      if (state.finishTimer === 0) {
+        statusMain.textContent = '正在打开会话…';
+        lastStage = -1;
+      }
+    } else {
+      settle += (0 - settle) * (1 - Math.exp(-dt * 6.5));
+      const idx = Math.floor(simTime / 4.2) % STAGES.length;
+      if (idx !== lastStage) {
+        lastStage = idx;
+        statusSub.textContent = STAGES[idx];
+      }
+    }
+
+    if (gl && prog) {
+      const pose = computePose(state.mode, simTime, settle);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(prog.prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.enableVertexAttribArray(prog.aPos);
+      gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, 0, 0);
+
+      gl.uniform2f(prog.uRes, canvas.width, canvas.height);
+      gl.uniform1f(prog.uDark, darkBlend);
+      gl.uniform3f(prog.uO, pose.o.x, pose.o.y, pose.o.r);
+      gl.uniform3f(prog.uG, pose.g.x, pose.g.y, pose.g.r);
+      gl.uniform3f(prog.uB, pose.b.x, pose.b.y, pose.b.r);
+      gl.uniform1f(prog.uKMerge, pose.kMerge);
+      gl.uniform3f(prog.uBridgeW, pose.bw[0], pose.bw[1], pose.bw[2]);
+      gl.uniform1f(prog.uBendSign, pose.bendSign);
+      gl.uniform1f(prog.uSwirl, pose.swirl);
+      gl.uniform1f(prog.uBarAlpha, pose.barAlpha);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

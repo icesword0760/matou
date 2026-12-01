@@ -58,6 +58,21 @@ mod workspace {
     include!("../src/workspace.rs");
 
     impl Workspace {
+        pub(super) fn configure_startup_visual(&mut self, cx: &mut Context<Self>) {
+            self.locale = InterfaceLocale::Chinese;
+            let preference = if std::env::args().any(|arg| arg == "--dark") {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            };
+            self.theme.set_preference(preference);
+            self.apply_theme_palette(cx);
+        }
+
+        pub(super) fn assert_startup_logo(&self, expected: bool) {
+            assert_eq!(self.startup_logo.is_some(), expected);
+        }
+
         pub(super) fn receive(
             &mut self,
             generation: u64,
@@ -871,6 +886,9 @@ mod probe {
             size(px(1200.), px(780.)),
         );
         has(&expect_root(normal, cx, "startup-neutral"), "正在打开会话…");
+        normal
+            .update(cx, |view, _, _| view.assert_startup_logo(true))
+            .unwrap();
         normal_sink.generation(1);
         normal
             .update(cx, |view, window, cx| {
@@ -882,6 +900,9 @@ mod probe {
         let labels = expect_root(normal, cx, "startup-neutral");
         has(&labels, "无法连接运行时");
         has(&labels, "probe read-only recovery");
+        normal
+            .update(cx, |view, _, _| view.assert_startup_logo(false))
+            .unwrap();
         normal_sink.reconnecting();
         normal
             .update(cx, |view, window, cx| {
@@ -904,6 +925,9 @@ mod probe {
             })
             .unwrap();
         has(&expect_root(normal, cx, "startup-neutral"), "正在重新连接…");
+        normal
+            .update(cx, |view, _, _| view.assert_startup_logo(true))
+            .unwrap();
         let normal_projection = Event::Ready {
             hierarchy: hierarchy.clone(),
             scenes: scenes.clone(),
@@ -914,10 +938,21 @@ mod probe {
             .update(cx, |view, window, cx| {
                 view.receive(2, normal_projection, window, cx);
                 assert!(view.workspaces_ready());
+                view.assert_startup_logo(false);
             })
             .unwrap();
         expect_root(normal, cx, "workspace-root");
-        draw(normal, cx, false);
+        normal_sink.reconnecting();
+        normal
+            .update(cx, |view, window, cx| {
+                view.change(2, ConnectionPhase::Reconnecting, window, cx);
+            })
+            .unwrap();
+        has(&expect_root(normal, cx, "workspace-root"), "正在重新连接…");
+        normal
+            .update(cx, |view, _, _| view.assert_startup_logo(false))
+            .unwrap();
+        normal_sink.generation(2);
         println!(
             "hidden normal startup: Opening -> Reconnecting across new attempt and bridge Ready -> workspace at projection"
         );
@@ -1209,12 +1244,43 @@ mod probe {
         std::fs::remove_dir_all(scratch).unwrap();
     }
 
+    async fn startup_logo_visual(cx: &mut AsyncApp) {
+        let (commands, sink) = runtime_bridge::probe_channel();
+        let (_events, incoming) = async_channel::unbounded();
+        sink.starting();
+        let probe = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(120.), px(120.)),
+                        size(px(800.), px(560.)),
+                    ))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Matou Startup Logo Probe".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| Workspace::new(commands, incoming, window, cx)),
+            )
+            .unwrap();
+        probe
+            .update(cx, |view, _, cx| view.configure_startup_visual(cx))
+            .unwrap();
+        cx.update(|cx| cx.activate(false)).unwrap();
+        cx.background_executor().timer(Duration::from_secs(120)).await;
+    }
+
     pub fn run() {
         Application::new()
             .with_assets(crate::assets::NativeAssets)
             .run(|cx| {
                 cx.spawn(async move |cx| {
-                    verify(cx).await;
+                    if std::env::args().any(|arg| arg == "--startup-logo-visual") {
+                        startup_logo_visual(cx).await;
+                    } else {
+                        verify(cx).await;
+                    }
                     cx.update(|cx| cx.quit()).unwrap();
                 })
                 .detach();
