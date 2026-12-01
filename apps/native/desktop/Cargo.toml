@@ -16,6 +16,7 @@ unicode-segmentation = "1"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts"] }
 tiny-skia = "=0.11.4"
+cosmic-text = "=0.14.2"
 notify = "8"
 raw-window-handle = "0.6"
 pulldown-cmark = { version = "0.13.6", default-features = false }
