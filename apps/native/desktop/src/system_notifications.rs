@@ -13,6 +13,7 @@ pub struct SystemRequest {
     pub thread_id: Option<String>,
     pub event_id: String,
     pub play_sound: bool,
+    pub allow_foreground: bool,
 }
 
 pub fn notification_identifier(session_id: Option<&str>, event_id: &str) -> String {
@@ -271,7 +272,10 @@ mod platform {
     }
 
     pub fn post(request: SystemRequest) -> Option<async_channel::Receiver<bool>> {
-        if !is_available() || authorization() != Authorization::Authorized || app_is_active() {
+        if !is_available()
+            || authorization() != Authorization::Authorized
+            || (!request.allow_foreground && app_is_active())
+        {
             return None;
         }
         let (send, result) = async_channel::bounded(1);
@@ -654,7 +658,7 @@ mod platform {
 
     pub fn post(request: SystemRequest) -> Option<async_channel::Receiver<bool>> {
         let worker = worker()?;
-        if app_is_active() {
+        if !request.allow_foreground && app_is_active() {
             return None;
         }
         let (send, result) = async_channel::bounded(1);
@@ -779,6 +783,7 @@ mod tests {
             thread_id: None,
             event_id: "e1".into(),
             play_sound: false,
+            allow_foreground: false,
         };
         let xml = windows_toast::xml(&request).unwrap();
         assert_eq!(

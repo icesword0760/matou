@@ -103,6 +103,10 @@ mod workspace {
             self.locale_preference = preference;
         }
 
+        pub(super) fn load_notification_preferences(&mut self, root: PathBuf) {
+            self.notifications = Notifications::for_data_root(Some(root));
+        }
+
         pub(super) fn preview_card_header(
             provider: &str,
             title: &'static str,
@@ -3701,6 +3705,86 @@ mod probe {
         window
     }
 
+    fn notification_settings_capture(state: &str, cx: &mut App) {
+        use matou_native_desktop::{
+            notification_sound::{CustomSound, SoundSnapshot},
+            system_notifications::Authorization,
+        };
+
+        let live = state == "notifications-live";
+        let root = if live {
+            PathBuf::from(
+                std::env::var_os("MATOU_NOTIFICATION_TEST_ROOT").expect("isolated test root"),
+            )
+        } else {
+            probe_root(state)
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        let dark = state == "notifications-dark";
+        let theme = if dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        write_theme_preference(&root, theme).unwrap();
+        let locale = if dark {
+            LocalePreference::English
+        } else {
+            LocalePreference::Chinese
+        };
+        let (window, _sink) = open_window_sized(Some(state), size(px(1150.), px(820.)), cx);
+        window
+            .update(cx, |view, window, cx| {
+                view.load_capture_fixture_for_locale(root.clone(), window, locale);
+                view.load_notification_preferences(root.clone());
+                view.open_settings(window, cx);
+                view.settings_entity().unwrap().update(cx, |shell, cx| {
+                    shell.select_page(SettingsPage::Notifications, window, cx);
+                    if !live {
+                        let enabled = state != "notifications-disabled";
+                        shell.configure_system_notifications(enabled, true);
+                        shell.update_system_notification_access(
+                            true,
+                            Authorization::Authorized,
+                            window,
+                            cx,
+                        );
+                        shell.configure_notification_sound(
+                            enabled,
+                            SoundSnapshot {
+                                selected: if dark {
+                                    "custom-preview".into()
+                                } else {
+                                    "system".into()
+                                },
+                                custom_sounds: if dark {
+                                    vec![CustomSound {
+                                        id: "custom-preview".into(),
+                                        name: "呀哈哈！.wav".into(),
+                                        file_name: "custom-preview.wav".into(),
+                                        size_bytes: 28032,
+                                    }]
+                                } else {
+                                    Vec::new()
+                                },
+                            },
+                            None,
+                        );
+                    }
+                });
+            })
+            .unwrap();
+        cx.activate(true);
+        let name = state.to_owned();
+        cx.spawn(async move |cx| {
+            capture_visible_window(window.into(), &name, cx).await;
+            if !live {
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        })
+        .detach();
+    }
+
     fn provider_logo_capture(state: &str, cx: &mut App) {
         let (scene, mode) = state.rsplit_once('-').unwrap();
         let dark = mode == "dark";
@@ -3979,6 +4063,10 @@ mod probe {
                                 | "dispatch-light"
                                 | "dispatch-dark"
                                 | "dispatch-narrow"
+                                | "notifications-light"
+                                | "notifications-dark"
+                                | "notifications-disabled"
+                                | "notifications-live"
                                 | "context-optimizer"
                                 | "ctx-opt-focused-light"
                                 | "ctx-opt-focused-dark"
@@ -4000,11 +4088,13 @@ mod probe {
                 Some(state.clone())
             }
             _ => panic!(
-                "usage: settings_shell_probe [--visible-state loading|empty|dispatch-light|dispatch-dark|dispatch-narrow|context-optimizer|ctx-opt-focused-light|ctx-opt-focused-dark|provider-editor-official-light|claude-icon-preview|subscription-browser-failure|provider-{{list,picker,edit,login,cards}}-{{light,dark}}]"
+                "usage: settings_shell_probe [--visible-state loading|empty|dispatch-light|dispatch-dark|dispatch-narrow|notifications-{{light,dark,disabled,live}}|context-optimizer|ctx-opt-focused-light|ctx-opt-focused-dark|provider-editor-official-light|claude-icon-preview|subscription-browser-failure|provider-{{list,picker,edit,login,cards}}-{{light,dark}}]"
             ),
         };
         Application::new().with_assets(NativeAssets).run(move |cx| {
-            if let Some(state) = state.as_deref().filter(|state| state.starts_with("scheme2-")) {
+            if let Some(state) = state.as_deref().filter(|state| state.starts_with("notifications-")) {
+                notification_settings_capture(state, cx);
+            } else if let Some(state) = state.as_deref().filter(|state| state.starts_with("scheme2-")) {
                 scheme2_capture(state, cx);
             } else if let Some(state) = state.as_deref().filter(|state| {
                 state.starts_with("provider-") && *state != "provider-editor-official-light"

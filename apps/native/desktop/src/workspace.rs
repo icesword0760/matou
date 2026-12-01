@@ -28,6 +28,7 @@ use matou_native_core::sessions::{
     InterfaceLocale, LocalePreference, current_interface_locale, read_locale_preference,
 };
 use matou_native_core::workspace_paths::WorkspacePathState;
+use matou_native_desktop::notification_sound::{ImportSoundError, NotificationSoundLibrary};
 use matou_native_desktop::provider_brand::ProviderBrand;
 use matou_native_desktop::split_tree::{SplitDirection, SplitRect};
 use matou_native_desktop::startup_logo_loader::StartupLogoLoader;
@@ -2463,8 +2464,56 @@ impl PushReceipt {
     }
 }
 
-fn should_post_system(unread: bool, enabled: bool, app_active: bool, authorized: bool) -> bool {
-    unread && enabled && !app_active && authorized
+fn should_post_system(
+    unread: bool,
+    enabled: bool,
+    always: bool,
+    app_active: bool,
+    authorized: bool,
+) -> bool {
+    enabled && authorized && (always || (unread && !app_active))
+}
+
+struct NotificationBatchSound {
+    uses_system_default: bool,
+    enabled: bool,
+    wants_sound: bool,
+    audible_system_requests: Vec<async_channel::Receiver<bool>>,
+}
+
+impl NotificationBatchSound {
+    fn new(uses_system_default: bool, enabled: bool) -> Self {
+        Self {
+            uses_system_default,
+            enabled,
+            wants_sound: false,
+            audible_system_requests: Vec::new(),
+        }
+    }
+
+    fn record_event(&mut self, unread: bool, sound: Option<bool>, attempted_system: bool) -> bool {
+        let audible = self.enabled && sound != Some(false);
+        self.wants_sound |= audible && (unread || attempted_system);
+        self.uses_system_default && audible && attempted_system
+    }
+
+    fn track_request(&mut self, play_sound: bool, receipt: Option<async_channel::Receiver<bool>>) {
+        if play_sound {
+            self.audible_system_requests.extend(receipt);
+        }
+    }
+
+    async fn needs_app_sound(self) -> bool {
+        if !self.wants_sound {
+            return false;
+        }
+        for request in self.audible_system_requests {
+            if request.recv().await == Ok(true) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 struct Notifications {
@@ -2476,6 +2525,9 @@ struct Notifications {
     sound_path: Option<PathBuf>,
     system_enabled: bool,
     system_path: Option<PathBuf>,
+    system_always: bool,
+    system_always_path: Option<PathBuf>,
+    sound_library: NotificationSoundLibrary,
 }
 
 impl Notifications {
@@ -2492,7 +2544,19 @@ impl Notifications {
             sound_path,
             system_enabled: true,
             system_path: None,
+            system_always: false,
+            system_always_path: None,
+            sound_library: NotificationSoundLibrary::load(None),
         }
+    }
+
+    fn for_data_root(data_root: Option<PathBuf>) -> Self {
+        let preference = |name| data_root.as_ref().map(|root| root.join(name));
+        let mut notifications = Self::new(preference("notification-sound"))
+            .with_system_path(preference("notification-system"))
+            .with_system_always_path(preference("notification-system-always"));
+        notifications.sound_library = NotificationSoundLibrary::load(data_root);
+        notifications
     }
 
     fn with_system_path(mut self, path: Option<PathBuf>) -> Self {
@@ -2501,6 +2565,15 @@ impl Notifications {
             .and_then(|path| std::fs::read(path).ok())
             .is_none_or(|bytes| bytes != b"0");
         self.system_path = path;
+        self
+    }
+
+    fn with_system_always_path(mut self, path: Option<PathBuf>) -> Self {
+        self.system_always = path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .is_some_and(|bytes| bytes == b"1");
+        self.system_always_path = path;
         self
     }
 
@@ -2691,37 +2764,40 @@ impl Notifications {
 
     fn set_sound(&mut self, enabled: bool) {
         self.sound_enabled = enabled;
-        if let Some(path) = &self.sound_path {
-            let temporary = path.with_extension("tmp");
-            let bytes = if enabled { b"1" } else { b"0" };
-            if let Err(error) =
-                std::fs::write(&temporary, bytes).and_then(|_| std::fs::rename(&temporary, path))
-            {
-                eprintln!("Save notification sound preference: {error}");
-            }
-        }
+        write_notification_toggle(self.sound_path.as_deref(), enabled);
     }
 
     fn set_system(&mut self, enabled: bool) {
         self.system_enabled = enabled;
-        if let Some(path) = &self.system_path {
-            let temporary = path.with_extension("tmp");
-            let bytes = if enabled { b"1" } else { b"0" };
-            if let Err(error) =
-                std::fs::write(&temporary, bytes).and_then(|_| std::fs::rename(&temporary, path))
-            {
-                eprintln!("Save system notification preference: {error}");
-            }
-        }
+        write_notification_toggle(self.system_path.as_deref(), enabled);
     }
 
+    fn set_system_always(&mut self, enabled: bool) {
+        self.system_always = enabled;
+        write_notification_toggle(self.system_always_path.as_deref(), enabled);
+    }
+}
+
+fn write_notification_toggle(path: Option<&std::path::Path>, enabled: bool) {
+    let Some(path) = path else { return };
+    let temporary = path.with_extension("tmp");
+    let bytes = if enabled { b"1" } else { b"0" };
+    if let Err(error) =
+        std::fs::write(&temporary, bytes).and_then(|_| std::fs::rename(&temporary, path))
+    {
+        let _ = std::fs::remove_file(temporary);
+        eprintln!("Save {} preference: {error}", path.display());
+    }
 }
 
 #[cfg(test)]
 mod system_notification_tests {
     use serde_json::json;
 
-    use super::{Notifications, notification_entry_for_identifier, should_post_system};
+    use super::{
+        NotificationBatchSound, Notifications, notification_entry_for_identifier,
+        should_post_system,
+    };
 
     #[test]
     fn notification_entry_for_identifier_prefers_exact_session_match() {
@@ -2827,12 +2903,201 @@ mod system_notification_tests {
     }
 
     #[test]
-    fn system_posts_only_for_unread_background_authorized() {
-        assert!(should_post_system(true, true, false, true));
-        assert!(!should_post_system(true, true, true, true));
-        assert!(!should_post_system(true, false, false, true));
-        assert!(!should_post_system(true, true, false, false));
-        assert!(!should_post_system(false, true, false, true));
+    fn system_always_defaults_off_and_only_exact_one_enables() {
+        let path = std::env::temp_dir().join(format!(
+            "notification-system-always-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let load = || Notifications::new(None).with_system_always_path(Some(path.clone()));
+        assert!(!load().system_always);
+        for bytes in [b"0".as_slice(), b"1\n", b"true", b"\xff", b""] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!load().system_always);
+        }
+        let mut notifications = load();
+        notifications.set_system_always(true);
+        assert_eq!(std::fs::read(&path).unwrap(), b"1");
+        assert!(load().system_always);
+        notifications.set_system(false);
+        assert!(notifications.system_always);
+        notifications.set_system_always(false);
+        assert_eq!(std::fs::read(&path).unwrap(), b"0");
+        assert!(!load().system_always);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn should_post_system_matrix() {
+        for bits in 0..32 {
+            let flag = |bit: u32| bits & (1 << bit) != 0;
+            let (unread, enabled, always, active, authorized) =
+                (flag(0), flag(1), flag(2), flag(3), flag(4));
+            let expected = if always {
+                enabled && authorized
+            } else {
+                unread && enabled && !active && authorized
+            };
+            assert_eq!(
+                should_post_system(unread, enabled, always, active, authorized),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn sound_routing_matrix() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        // (unread, event sound flag, attempted post, received acceptance)
+        type Event = (bool, Option<bool>, bool, Option<bool>);
+        let verify = |uses_default, enabled, events: &[Event], system_audio: &[bool], app_audio| {
+            let mut batch = NotificationBatchSound::new(uses_default, enabled);
+            let plan = events
+                .iter()
+                .map(|&(unread, sound, attempted, accepted)| {
+                    let play_sound = batch.record_event(unread, sound, attempted);
+                    let result = accepted.map(|accepted| {
+                        let (send, receive) = async_channel::bounded(1);
+                        send.try_send(accepted).unwrap();
+                        receive
+                    });
+                    batch.track_request(play_sound, result);
+                    play_sound
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(plan, system_audio);
+            let result = pin!(batch.needs_app_sound());
+            assert_eq!(
+                result.poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(app_audio)
+            );
+        };
+        let accepted = (false, Some(true), true, Some(true));
+        let rejected = (false, None, true, Some(false));
+        let blocked = (false, None, true, None);
+        let silent = (true, Some(false), true, Some(true));
+        let in_app = (true, None, false, None);
+        let focused = (false, None, false, None);
+        verify(true, true, &[accepted], &[true], false);
+        verify(true, true, &[rejected], &[true], true);
+        verify(true, true, &[blocked], &[true], true);
+        verify(true, true, &[silent, rejected], &[false, true], true);
+        verify(true, true, &[rejected, accepted], &[true, true], false);
+        verify(true, true, &[silent], &[false], false);
+        verify(true, true, &[in_app, silent], &[false, false], true);
+        verify(true, true, &[focused], &[false], false);
+        verify(true, false, &[accepted, in_app], &[false, false], false);
+        verify(
+            false,
+            true,
+            &[accepted, rejected, silent],
+            &[false, false, false],
+            true,
+        );
+        verify(false, true, &[in_app], &[false], true);
+        verify(false, true, &[silent], &[false], false);
+        verify(false, true, &[focused], &[false], false);
+        verify(false, false, &[accepted, in_app], &[false, false], false);
+    }
+
+    #[test]
+    fn notification_sound_settings_and_footer_share_writable_state() {
+        use super::{RuntimeCommands, SettingsShellEvent, Workspace};
+        use gpui::TestAppContext;
+
+        let root = std::env::temp_dir().join(format!(
+            "matou-notification-settings-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let sound_path = root.join("notification-sound");
+        let always_path = root.join("notification-system-always");
+        let (_events, incoming) = async_channel::unbounded();
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|window, cx| {
+            let mut workspace = Workspace::with_launch_options(
+                RuntimeCommands::for_test(),
+                incoming,
+                window,
+                cx,
+                None,
+            );
+            workspace.notifications = Notifications::new(Some(sound_path.clone()))
+                .with_system_always_path(Some(always_path.clone()));
+            workspace.notifications.set_system_always(true);
+            workspace
+        });
+        let settings = handle
+            .update(&mut app, |workspace, window, cx| {
+                workspace.toggle_settings(window, cx);
+                workspace.settings.as_ref().unwrap().0.clone()
+            })
+            .unwrap();
+        let assert_sound = |app: &mut TestAppContext, enabled| {
+            handle
+                .update(app, |workspace, _, cx| {
+                    assert_eq!(workspace.notifications.sound_enabled, enabled);
+                    assert_eq!(
+                        settings.read(cx).notification_sound_enabled_for_test(),
+                        enabled
+                    );
+                })
+                .unwrap();
+        };
+        assert_sound(&mut app, true);
+        handle
+            .update(&mut app, |workspace, _, cx| {
+                workspace.toggle_notification_sound(cx)
+            })
+            .unwrap();
+        assert_sound(&mut app, false);
+        assert_eq!(std::fs::read(&sound_path).unwrap(), b"0");
+
+        let send = |app: &mut TestAppContext, event| {
+            handle
+                .update(app, |_, _, cx| {
+                    settings.update(cx, |_, cx| cx.emit(event));
+                })
+                .unwrap();
+        };
+        send(
+            &mut app,
+            SettingsShellEvent::SetNotificationSoundEnabled(true),
+        );
+        assert_sound(&mut app, true);
+        assert_eq!(std::fs::read(&sound_path).unwrap(), b"1");
+        handle
+            .update(&mut app, |workspace, _, cx| {
+                workspace.read_only = Some(Default::default());
+                workspace.toggle_notification_sound(cx);
+            })
+            .unwrap();
+        send(
+            &mut app,
+            SettingsShellEvent::SetNotificationSoundEnabled(false),
+        );
+        send(
+            &mut app,
+            SettingsShellEvent::SetSystemNotificationsAlways(false),
+        );
+        send(
+            &mut app,
+            SettingsShellEvent::SelectNotificationSound("chord".into()),
+        );
+        assert_sound(&mut app, true);
+        assert_eq!(std::fs::read(&sound_path).unwrap(), b"1");
+        assert_eq!(std::fs::read(&always_path).unwrap(), b"1");
+        handle
+            .update(&mut app, |workspace, _, _| {
+                assert!(workspace.notifications.system_always);
+                assert!(workspace.notifications.sound_library.uses_system_default());
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4312,10 +4577,7 @@ impl Workspace {
         let data_root = launch_options
             .as_ref()
             .map(|options| options.data_root.clone());
-        let notifications = Notifications::new(
-            data_root.as_ref().map(|root| root.join("notification-sound")),
-        )
-        .with_system_path(data_root.as_ref().map(|root| root.join("notification-system")));
+        let notifications = Notifications::for_data_root(data_root.clone());
         if system_notifications::is_available() {
             if notifications.system_enabled {
                 system_notifications::request_authorization_once();
@@ -4328,8 +4590,8 @@ impl Workspace {
             .detach();
             // The desktop has one event-receiving Workspace. Detached windows
             // are views of that Workspace and do not consume system activations.
+            let mut last_authorization = system_notifications::authorization();
             cx.spawn_in(window, async move |this, cx| {
-                let mut last_authorization = system_notifications::authorization();
                 loop {
                     cx.background_executor().timer(Duration::from_millis(250)).await;
                     if this.upgrade().is_none() {
@@ -4346,10 +4608,15 @@ impl Workspace {
 
                     let applied = cx.update(|window, cx| {
                         this.update(cx, |this, cx| {
-                            if authorization_changed
-                                && let Some((settings, _)) = &this.settings
-                            {
-                                settings.update(cx, |_, cx| cx.notify());
+                            if authorization_changed && let Some((settings, _)) = &this.settings {
+                                settings.update(cx, |settings, cx| {
+                                    settings.update_system_notification_access(
+                                        system_notifications::is_available(),
+                                        authorization,
+                                        window,
+                                        cx,
+                                    );
+                                });
                             }
                             if !activations.is_empty() {
                                 window.activate_window();
@@ -4672,53 +4939,113 @@ impl Workspace {
                 self.locale_save_pending,
             );
             settings.configure_theme(self.theme, cx);
-            settings.configure_system_notifications(self.notifications.system_enabled);
+            settings.configure_system_notifications(
+                self.notifications.system_enabled,
+                self.notifications.system_always,
+            );
+            settings.configure_notification_sound(
+                self.notifications.sound_enabled,
+                self.notifications.sound_library.snapshot(),
+                None,
+            );
             settings.configure_card_dynamic_sort(self.dynamic_card_sort);
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
             settings
         });
-        let subscription =
-            cx.subscribe_in(
-                &settings,
-                window,
-                |this, settings, event, window, cx| match event {
-                    SettingsShellEvent::Close => this.close_settings(window, cx),
-                    SettingsShellEvent::SaveLocale(preference) => {
-                        this.save_interface_locale(*preference, window, cx);
-                    }
-                    SettingsShellEvent::SaveTheme(preference) => this.save_theme(*preference, cx),
-                    SettingsShellEvent::SetSystemNotifications(enabled) => {
-                        if this.read_only.is_none() {
-                            this.notifications.set_system(*enabled);
-                            if *enabled {
-                                system_notifications::request_authorization_once();
-                            }
-                            settings.update(cx, |settings, cx| {
-                                settings.configure_system_notifications(*enabled);
-                                cx.notify();
-                            });
-                            cx.notify();
+        let subscription = cx.subscribe_in(
+            &settings,
+            window,
+            |this, settings, event, window, cx| match event {
+                SettingsShellEvent::Close => this.close_settings(window, cx),
+                SettingsShellEvent::SaveLocale(preference) => {
+                    this.save_interface_locale(*preference, window, cx);
+                }
+                SettingsShellEvent::SaveTheme(preference) => this.save_theme(*preference, cx),
+                SettingsShellEvent::SetSystemNotifications(enabled) => {
+                    if !this.notification_preferences_read_only() {
+                        this.notifications.set_system(*enabled);
+                        if *enabled {
+                            system_notifications::request_authorization_once();
                         }
-                    }
-                    SettingsShellEvent::SetCardDynamicSort(enabled) => {
-                        this.set_card_dynamic_sort(*enabled, cx);
-                    }
-                    SettingsShellEvent::OpenProviderKeyPage(url) => {
-                        this.open_external_link(
-                            url,
-                            LinkSource::ProviderKeyPage { key_url: url },
-                            window,
-                            cx,
-                        );
-                    }
-                    SettingsShellEvent::AgentReadinessChanged(readings) => {
-                        this.agent_readiness = Some(readings.clone());
+                        settings.update(cx, |settings, cx| {
+                            settings.configure_system_notifications(
+                                *enabled,
+                                this.notifications.system_always,
+                            );
+                            settings.restore_system_notification_focus(window);
+                            cx.notify();
+                        });
                         cx.notify();
                     }
-                },
-            );
+                }
+                SettingsShellEvent::SetSystemNotificationsAlways(always) => {
+                    if !this.notification_preferences_read_only()
+                        && settings.read(cx).can_set_system_notifications_always()
+                    {
+                        this.notifications.set_system_always(*always);
+                        settings.update(cx, |settings, cx| {
+                            settings.configure_system_notifications(
+                                this.notifications.system_enabled,
+                                *always,
+                            );
+                            cx.notify();
+                        });
+                    }
+                }
+                SettingsShellEvent::SetNotificationSoundEnabled(enabled) => {
+                    this.set_notification_sound_enabled(*enabled, cx);
+                }
+                SettingsShellEvent::SelectNotificationSound(id) => {
+                    if this.can_use_notification_sounds() {
+                        let error = if this.notifications.sound_library.select(id) {
+                            this.notifications.sound_library.preview(id);
+                            None
+                        } else {
+                            Some(ImportSoundError::StorageFailed(
+                                "Selection could not be saved".into(),
+                            ))
+                        };
+                        this.sync_notification_sound_settings(error, cx);
+                    }
+                }
+                SettingsShellEvent::PreviewNotificationSound(id) => {
+                    if this.can_use_notification_sounds() {
+                        this.notifications.sound_library.preview(id);
+                    }
+                }
+                SettingsShellEvent::ImportNotificationSound => {
+                    this.choose_notification_sound(settings.downgrade(), cx);
+                }
+                SettingsShellEvent::DeleteNotificationSound(id) => {
+                    if this.can_use_notification_sounds() {
+                        let error =
+                            (!this.notifications.sound_library.remove_custom(id)).then(|| {
+                                ImportSoundError::StorageFailed(
+                                    "Custom sound could not be deleted".into(),
+                                )
+                            });
+                        this.sync_notification_sound_settings(error, cx);
+                    }
+                }
+                SettingsShellEvent::SetCardDynamicSort(enabled) => {
+                    this.set_card_dynamic_sort(*enabled, cx);
+                }
+                SettingsShellEvent::OpenProviderKeyPage(url) => {
+                    this.open_external_link(
+                        url,
+                        LinkSource::ProviderKeyPage { key_url: url },
+                        window,
+                        cx,
+                    );
+                }
+                SettingsShellEvent::AgentReadinessChanged(readings) => {
+                    this.agent_readiness = Some(readings.clone());
+                    cx.notify();
+                }
+            },
+        );
         self.settings = Some((settings, subscription));
         self.sync_terminal_input(window, cx);
         cx.notify();
@@ -5030,12 +5357,91 @@ impl Workspace {
     }
 
     fn toggle_notification_sound(&mut self, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
+        self.set_notification_sound_enabled(!self.notifications.sound_enabled, cx);
+    }
+
+    fn notification_preferences_read_only(&self) -> bool {
+        self.is_read_only()
+            || matches!(
+                self.commands.connection().1,
+                ConnectionPhase::ReadOnly { .. }
+            )
+    }
+
+    fn can_use_notification_sounds(&self) -> bool {
+        self.notifications.sound_enabled && !self.notification_preferences_read_only()
+    }
+
+    fn set_notification_sound_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.notification_preferences_read_only() {
             return;
         }
-        self.notifications
-            .set_sound(!self.notifications.sound_enabled);
+        self.notifications.set_sound(enabled);
+        self.sync_notification_sound_settings(None, cx);
+    }
+
+    fn sync_notification_sound_settings(
+        &self,
+        error: Option<ImportSoundError>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                settings.configure_notification_sound(
+                    self.notifications.sound_enabled,
+                    self.notifications.sound_library.snapshot(),
+                    error,
+                );
+                cx.notify();
+            });
+        }
         cx.notify();
+    }
+
+    fn choose_notification_sound(
+        &self,
+        requester: WeakEntity<SettingsShell>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_use_notification_sounds() {
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.locale.text("导入本地音频…", "Import audio…").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next().map(Ok),
+                Ok(Ok(None)) => None,
+                _ => Some(Err(ImportSoundError::Unreadable)),
+            };
+            let Some(result) = result else { return };
+            let _ = this.update(cx, |this, cx| {
+                if !this.can_use_notification_sounds()
+                    || !this
+                        .settings
+                        .as_ref()
+                        .is_some_and(|(settings, _)| settings.downgrade() == requester)
+                {
+                    return;
+                }
+                let error = result
+                    .and_then(|path| {
+                        let sound = this.notifications.sound_library.import_from_path(&path)?;
+                        this.notifications.sound_library.preview(&sound.id);
+                        Ok(())
+                    })
+                    .err();
+                if let Some(ImportSoundError::StorageFailed(details)) = &error {
+                    eprintln!("Import notification sound: {details}");
+                }
+                this.sync_notification_sound_settings(error, cx);
+            });
+        })
+        .detach();
     }
 
     #[cfg(all(target_os = "macos", debug_assertions))]
@@ -5056,6 +5462,7 @@ impl Workspace {
                     if !should_post_system(
                         true,
                         enabled,
+                        false,
                         active,
                         authorization == Authorization::Authorized,
                     ) {
@@ -5072,6 +5479,7 @@ impl Workspace {
                         thread_id: None,
                         event_id: "probe".into(),
                         play_sound: false,
+                        allow_foreground: false,
                     })
                 })
             });
@@ -5109,20 +5517,29 @@ impl Workspace {
             let system_enabled =
                 self.notifications.system_enabled && system_notifications::is_available();
             let app_active = !system_enabled || system_notifications::app_is_active();
-            let authorized = cfg!(windows)
-                || system_notifications::authorization() == Authorization::Authorized;
-            let sound_enabled = self.notifications.sound_enabled;
-            let mut play_sound = false;
-            let mut system_requests = Vec::new();
+            let authorized =
+                cfg!(windows) || system_notifications::authorization() == Authorization::Authorized;
+            let system_always = self.notifications.system_always;
+            let mut sound = NotificationBatchSound::new(
+                self.notifications.sound_library.uses_system_default(),
+                self.notifications.sound_enabled,
+            );
             for event in &events {
                 let Some(receipt) =
                     self.notifications.push_with_receipt(event, focused.as_deref(), now)
                 else {
                     continue;
                 };
-                let event_sound = receipt.plays_sound(event, sound_enabled);
-                play_sound |= event_sound;
-                if !should_post_system(receipt.unread, system_enabled, app_active, authorized) {
+                let attempted_system = should_post_system(
+                    receipt.unread,
+                    system_enabled,
+                    system_always,
+                    app_active,
+                    authorized,
+                );
+                let play_sound =
+                    sound.record_event(receipt.unread, event["sound"].as_bool(), attempted_system);
+                if !attempted_system {
                     continue;
                 }
                 let Some(entry) = self
@@ -5143,7 +5560,8 @@ impl Workspace {
                     body: entry.body.clone(),
                     thread_id: entry.scene_id.clone().or_else(|| entry.session_id.clone()),
                     event_id: entry.event_id.clone(),
-                    play_sound: if cfg!(windows) { event_sound } else { sound_enabled },
+                    play_sound,
+                    allow_foreground: system_always,
                 });
                 #[cfg(windows)]
                 if system_request.is_some() {
@@ -5152,21 +5570,16 @@ impl Workspace {
                     }
                     self.system_notification_targets.push_back(entry.clone());
                 }
-                if !cfg!(windows) || event_sound {
-                    system_requests.extend(system_request);
-                }
+                sound.track_request(play_sound, system_request);
             }
-            if play_sound {
-                if system_requests.is_empty() {
-                    play_notification_sound();
+            if sound.wants_sound {
+                if sound.audible_system_requests.is_empty() {
+                    self.notifications.sound_library.play_selected();
                 } else {
                     cx.spawn(async move |_, _| {
-                        for request in system_requests {
-                            if request.recv().await == Ok(true) {
-                                return;
-                            }
+                        if sound.needs_app_sound().await {
+                            NotificationSoundLibrary::play_system_default();
                         }
-                        play_notification_sound();
                     })
                     .detach();
                 }
@@ -22326,27 +22739,6 @@ fn notification_now() -> u64 {
 
 fn notification_time(timestamp: u64) -> String {
     local_date_time(timestamp).1
-}
-
-fn play_notification_sound() {
-    #[cfg(target_os = "macos")]
-    {
-        #[link(name = "AppKit", kind = "framework")]
-        unsafe extern "C" {
-            fn NSBeep();
-        }
-        // Workspace handles graph events on the GPUI main thread.
-        unsafe { NSBeep() };
-    }
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn MessageBeep(kind: u32) -> i32;
-        }
-        // Zero selects the standard system notification sound.
-        unsafe { MessageBeep(0) };
-    }
 }
 
 fn trimmed_graph_text(value: &Value) -> Option<&str> {

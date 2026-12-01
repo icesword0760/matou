@@ -32,6 +32,7 @@ use matou_native_core::dispatch_roles::DispatchRolesStore;
 use matou_native_core::sessions::{InterfaceLocale, LocalePreference};
 use matou_native_desktop::context_optimizer_settings::ContextOptimizerSettingsPanel;
 use matou_native_desktop::dispatch_roles_panel::DispatchRolesPanel;
+use matou_native_desktop::notification_sound::{BUILTIN_SOUNDS, ImportSoundError, SoundSnapshot};
 use matou_native_desktop::provider_brand::{PROVIDER_LOGO_SIZE, ProviderBrand, ProviderLogoSize};
 use matou_native_desktop::provider_context_editor::{
     context_mode_subtitle, context_mode_title, context_mode_tokens, context_multi_model_hint,
@@ -409,6 +410,7 @@ pub(super) enum FocusRingStyle {
     /// `.model-settings__heading > button:focus-visible` etc.: 2px accent-line,
     /// 1px outside the control.
     Shell,
+    Themed(u32),
     /// `.provider-setup button:focus-visible`: 3px #b9d8ff, 2px outside.
     Dialog,
 }
@@ -420,8 +422,9 @@ pub(super) fn focus_ring_with(
     style: FocusRingStyle,
 ) -> AnyElement {
     let (color, width, offset) = match style {
-        FocusRingStyle::Shell => (ACCENT_LINE, 2., 1.),
-        FocusRingStyle::Dialog => (0xb9d8ff, 3., 2.),
+        FocusRingStyle::Shell => (rgb(ACCENT_LINE), 2., 1.),
+        FocusRingStyle::Themed(color) => (rgba(color), 2., 1.),
+        FocusRingStyle::Dialog => (rgb(0xb9d8ff), 3., 2.),
     };
     canvas(
         |_, _, _| (),
@@ -435,7 +438,7 @@ pub(super) fn focus_ring_with(
                     ),
                 );
                 window.paint_quad(
-                    outline(outer, rgb(color), BorderStyle::default())
+                    outline(outer, color, BorderStyle::default())
                         .corner_radii(px(radius + offset))
                         .border_widths(px(width)),
                 );
@@ -1104,13 +1107,9 @@ impl SettingsPage {
                 "控制会话卡片在画布中的排列方式。",
                 "Control how session cards are ordered on the canvas.",
             ),
-            Self::Notifications if cfg!(windows) => locale.text(
-                "管理码头在后台时的提醒方式。",
-                "Manage how Matou alerts you while it is in the background.",
-            ),
             Self::Notifications => locale.text(
-                "设置码头在后台时是否通过 macOS 通知中心提醒你。",
-                "Choose whether Matou notifies you through macOS while it is in the background.",
+                "管理 AI 会话的系统通知时机与提示声音。",
+                "Manage when AI session notifications appear and how they sound.",
             ),
             Self::Diagnostics => locale.text(
                 "查看本机 Agent、运行环境和账号状态。",
@@ -1181,6 +1180,196 @@ fn system_toggle_action(enabled: bool, authorization: Authorization) -> SystemTo
             SystemToggleAction::RequestAuthorization
         }
         _ => SystemToggleAction::Flip(!enabled),
+    }
+}
+
+fn always_notification_interactive(
+    available: bool,
+    system_enabled: bool,
+    read_only: bool,
+    authorization: Authorization,
+) -> bool {
+    available
+        && system_enabled
+        && !read_only
+        && (authorization == Authorization::Authorized
+            || cfg!(windows) && authorization == Authorization::NotDetermined)
+}
+
+fn notification_sound_interactive(sound_enabled: bool, read_only: bool) -> bool {
+    sound_enabled && !read_only
+}
+
+fn notification_sound_import_error(
+    locale: InterfaceLocale,
+    error: &ImportSoundError,
+) -> &'static str {
+    match error {
+        ImportSoundError::UnsupportedFormat if cfg!(target_os = "macos") => locale.text(
+            "不支持此格式。请选择 MP3、WAV、M4A、AIFF、AIF 或 CAF 文件。",
+            "Unsupported format. Choose an MP3, WAV, M4A, AIFF, AIF, or CAF file.",
+        ),
+        ImportSoundError::UnsupportedFormat => locale.text(
+            "不支持此格式。请选择 MP3、WAV 或 M4A 文件。",
+            "Unsupported format. Choose an MP3, WAV, or M4A file.",
+        ),
+        ImportSoundError::FileTooLarge => locale.text(
+            "音频超过 5 MiB。请选择更小的文件。",
+            "This audio file is larger than 5 MiB. Choose a smaller file.",
+        ),
+        ImportSoundError::Unreadable => locale.text(
+            "无法读取文件。请检查文件是否可访问，然后重试。",
+            "Could not read the file. Check that it is accessible and try again.",
+        ),
+        ImportSoundError::InvalidAudio => locale.text(
+            "无法播放此音频。文件可能已损坏，或使用了系统不支持的编码。",
+            "This audio could not be opened. The file may be damaged or use an unsupported codec.",
+        ),
+        ImportSoundError::StorageFailed(_) => locale.text(
+            "无法保存通知声音的改动。请检查码头数据目录后重试。",
+            "Could not save the notification sound change. Check the Matou data folder and try again.",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod notification_settings_tests {
+    use super::{
+        Authorization, InterfaceLocale, RuntimeCommands, SettingsPage, SettingsShell,
+        always_notification_interactive, notification_sound_import_error,
+        notification_sound_interactive,
+    };
+    use gpui::Keystroke;
+    use matou_native_desktop::notification_sound::ImportSoundError;
+
+    #[test]
+    fn notification_subtitle_and_import_errors_are_localized() {
+        assert_eq!(
+            SettingsPage::Notifications.subtitle(InterfaceLocale::Chinese),
+            "管理 AI 会话的系统通知时机与提示声音。"
+        );
+        assert_eq!(
+            SettingsPage::Notifications.subtitle(InterfaceLocale::English),
+            "Manage when AI session notifications appear and how they sound."
+        );
+        for error in [
+            ImportSoundError::UnsupportedFormat,
+            ImportSoundError::FileTooLarge,
+            ImportSoundError::Unreadable,
+            ImportSoundError::InvalidAudio,
+            ImportSoundError::StorageFailed("details".into()),
+        ] {
+            let zh = notification_sound_import_error(InterfaceLocale::Chinese, &error);
+            let en = notification_sound_import_error(InterfaceLocale::English, &error);
+            assert!(!zh.is_ascii());
+            assert!(en.is_ascii() && !en.is_empty() && !en.contains("details"));
+        }
+    }
+
+    #[test]
+    fn notification_controls_require_permission_and_writable_preferences() {
+        for authorization in [
+            Authorization::Authorized,
+            Authorization::Denied,
+            Authorization::NotDetermined,
+        ] {
+            for bits in 0..8 {
+                let (available, enabled, read_only) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                assert_eq!(
+                    always_notification_interactive(available, enabled, read_only, authorization),
+                    available
+                        && enabled
+                        && !read_only
+                        && (authorization == Authorization::Authorized
+                            || cfg!(windows) && authorization == Authorization::NotDetermined)
+                );
+            }
+        }
+        assert!(notification_sound_interactive(true, false));
+        assert!(!notification_sound_interactive(true, true));
+        assert!(!notification_sound_interactive(false, false));
+        assert!(!notification_sound_interactive(false, true));
+    }
+
+    #[test]
+    fn disabled_always_toggle_leaves_tab_order_and_recovers_focus() {
+        let mut app = gpui::TestAppContext::single();
+        let handle = app
+            .add_window(|window, cx| SettingsShell::new(RuntimeCommands::for_test(), window, cx));
+        let change = |app: &mut gpui::TestAppContext, enabled, authorization| {
+            handle
+                .update(app, |shell, window, cx| {
+                    shell.page = SettingsPage::Notifications;
+                    shell.configure_system_notifications(enabled, true);
+                    shell.update_system_notification_access(true, authorization, window, cx);
+                })
+                .unwrap();
+            gpui::AnyWindowHandle::from(handle)
+                .update(app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+        };
+        change(&mut app, true, Authorization::Authorized);
+        handle
+            .update(&mut app, |shell, window, _| {
+                window.focus(&shell.system_notification_toggle_focus);
+                window.focus_next();
+                assert!(
+                    shell
+                        .system_notification_always_toggle_focus
+                        .is_focused(window)
+                );
+            })
+            .unwrap();
+
+        change(&mut app, true, Authorization::Denied);
+        handle
+            .update(&mut app, |shell, window, _| {
+                assert!(shell.system_notification_toggle_focus.is_focused(window));
+                window.focus_next();
+                assert!(
+                    !shell
+                        .system_notification_always_toggle_focus
+                        .is_focused(window)
+                );
+                assert!(shell.system_notifications_always);
+            })
+            .unwrap();
+
+        change(&mut app, false, Authorization::Authorized);
+        handle
+            .update(&mut app, |shell, window, _| {
+                window.focus(&shell.system_notification_toggle_focus);
+                window.focus_next();
+                assert!(shell.notification_sound_toggle_focus.is_focused(window));
+                // Force the stale handle to simulate key events queued before disable.
+                window.focus(&shell.system_notification_always_toggle_focus);
+                assert!(shell.system_notifications_always);
+            })
+            .unwrap();
+        gpui::AnyWindowHandle::from(handle)
+            .update(&mut app, |_, window, cx| {
+                for key in ["enter", "space"] {
+                    assert!(!window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
+                }
+            })
+            .unwrap();
+
+        change(&mut app, true, Authorization::Authorized);
+        handle
+            .update(&mut app, |shell, window, _| {
+                window.focus(&shell.system_notification_toggle_focus);
+                window.focus_next();
+                assert!(
+                    shell
+                        .system_notification_always_toggle_focus
+                        .is_focused(window)
+                );
+                assert!(shell.system_notifications_always);
+            })
+            .unwrap();
     }
 }
 
@@ -2173,6 +2362,12 @@ pub enum SettingsShellEvent {
     SaveLocale(LocalePreference),
     SaveTheme(ThemePreference),
     SetSystemNotifications(bool),
+    SetSystemNotificationsAlways(bool),
+    SetNotificationSoundEnabled(bool),
+    SelectNotificationSound(String),
+    PreviewNotificationSound(String),
+    ImportNotificationSound,
+    DeleteNotificationSound(String),
     SetCardDynamicSort(bool),
     OpenProviderKeyPage(&'static str),
     AgentReadinessChanged(Vec<AgentStatus>),
@@ -2222,8 +2417,16 @@ pub struct SettingsShell {
     card_dynamic_sort: bool,
     card_dynamic_sort_focus: FocusHandle,
     system_notifications_enabled: bool,
+    system_notifications_always: bool,
+    system_notifications_available: bool,
+    system_notification_authorization: Authorization,
     system_notification_toggle_focus: FocusHandle,
+    system_notification_always_toggle_focus: FocusHandle,
     system_notification_settings_focus: FocusHandle,
+    notification_sound_enabled: bool,
+    notification_sounds: SoundSnapshot,
+    notification_sound_error: Option<ImportSoundError>,
+    notification_sound_toggle_focus: FocusHandle,
     diagnostics_cleanup_focus: FocusHandle,
     agent_diagnostics_focus: FocusHandle,
     agent_diagnostics: Option<Vec<AgentStatus>>,
@@ -2290,8 +2493,16 @@ impl SettingsShell {
             card_dynamic_sort: true,
             card_dynamic_sort_focus: cx.focus_handle().tab_stop(true),
             system_notifications_enabled: true,
+            system_notifications_always: false,
+            system_notifications_available: system_notifications::is_available(),
+            system_notification_authorization: system_notifications::authorization(),
             system_notification_toggle_focus: cx.focus_handle().tab_stop(true),
+            system_notification_always_toggle_focus: cx.focus_handle().tab_stop(true),
             system_notification_settings_focus: cx.focus_handle().tab_stop(true),
+            notification_sound_enabled: true,
+            notification_sounds: SoundSnapshot::default(),
+            notification_sound_error: None,
+            notification_sound_toggle_focus: cx.focus_handle().tab_stop(true),
             diagnostics_cleanup_focus: cx.focus_handle().tab_stop(true),
             agent_diagnostics_focus: cx.focus_handle().tab_stop(true),
             agent_diagnostics: None,
@@ -3956,8 +4167,78 @@ impl SettingsShell {
         self.card_dynamic_sort = enabled;
     }
 
-    pub(crate) fn configure_system_notifications(&mut self, enabled: bool) {
+    pub(crate) fn configure_system_notifications(&mut self, enabled: bool, always: bool) {
         self.system_notifications_enabled = enabled;
+        self.system_notifications_always = always;
+    }
+
+    pub(crate) fn update_system_notification_access(
+        &mut self,
+        available: bool,
+        authorization: Authorization,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_notifications_available = available;
+        self.system_notification_authorization = authorization;
+        self.restore_system_notification_focus(window);
+        cx.notify();
+    }
+
+    pub(crate) fn restore_system_notification_focus(&self, window: &mut Window) {
+        if !self
+            .system_notification_always_toggle_focus
+            .is_focused(window)
+            || self.can_set_system_notifications_always()
+        {
+            return;
+        }
+        let focus =
+            if self.system_notifications_available && !self.notification_settings_read_only() {
+                &self.system_notification_toggle_focus
+            } else {
+                &self.nav_focus[SettingsPage::Notifications.index()]
+            };
+        window.focus(focus);
+    }
+
+    pub(crate) fn can_set_system_notifications_always(&self) -> bool {
+        always_notification_interactive(
+            self.system_notifications_available,
+            self.system_notifications_enabled,
+            self.notification_settings_read_only(),
+            self.system_notification_authorization,
+        )
+    }
+
+    fn notification_settings_read_only(&self) -> bool {
+        matches!(
+            self.commands.connection().1,
+            ConnectionPhase::ReadOnly { .. }
+        )
+    }
+
+    fn can_edit_notification_sounds(&self) -> bool {
+        notification_sound_interactive(
+            self.notification_sound_enabled,
+            self.notification_settings_read_only(),
+        )
+    }
+
+    pub(crate) fn configure_notification_sound(
+        &mut self,
+        enabled: bool,
+        snapshot: SoundSnapshot,
+        error: Option<ImportSoundError>,
+    ) {
+        self.notification_sound_enabled = enabled;
+        self.notification_sounds = snapshot;
+        self.notification_sound_error = error;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notification_sound_enabled_for_test(&self) -> bool {
+        self.notification_sound_enabled
     }
 
     pub(crate) fn configure_locale(
@@ -4428,6 +4709,7 @@ impl SettingsShell {
     }
 
     pub fn connection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_system_notification_focus(window);
         let update = self.providers.connection_changed();
         self.apply_update(update, window, cx);
         let request = self
@@ -5582,11 +5864,20 @@ impl SettingsShell {
                 row = row.hover(move |style| style.bg(rgba(hover)));
             }
             if !saving_allocation {
-                row = wire_button(
+                let (keyboard_focus, ring) = if page == SettingsPage::Notifications {
+                    (
+                        self.keyboard_focus,
+                        FocusRingStyle::Themed(palette.workspace.accent),
+                    )
+                } else {
+                    (true, FocusRingStyle::Shell)
+                };
+                row = wire_button_with_ring(
                     row,
                     &focus,
                     7.,
-                    true,
+                    keyboard_focus,
+                    ring,
                     move |this, window, cx| this.select_page(page, window, cx),
                     cx,
                 );
@@ -5821,13 +6112,13 @@ impl SettingsShell {
     }
 
     fn settings_switch(&self, id: &'static str, checked: bool) -> Stateful<Div> {
+        let palette = self.theme.effective().palette();
         let track_color = if checked {
-            self.theme.effective().palette().workspace.accent
-        } else if self.is_dark() {
-            0x3a4048ff
+            palette.workspace.accent
         } else {
-            0xcfd4dcff
+            palette.settings.switch_off
         };
+        let thumb_color = palette.settings.switch_thumb;
         div()
             .id(id)
             .w(px(44.))
@@ -5843,96 +6134,72 @@ impl SettingsShell {
                     .size(px(20.))
                     .rounded_full()
                     .ml(px(if checked { 18. } else { 0. }))
-                    .bg(rgb(0xffffff)),
+                    .bg(rgba(thumb_color)),
             )
     }
 
     fn notifications_content(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.theme.effective().palette().workspace;
-        let available = system_notifications::is_available();
-        let authorization = system_notifications::authorization();
-        let interactive = available
-            && !matches!(
-                self.commands.connection().1,
-                ConnectionPhase::ReadOnly { .. }
-            );
-        let checked = available
-            && self.system_notifications_enabled
-            && (authorization == Authorization::Authorized
-                || cfg!(windows) && authorization == Authorization::NotDetermined);
-        let switch = self.settings_switch("settings-system-notifications-toggle", checked);
-        let switch = if interactive {
-            wire_button(
-                switch.cursor_pointer(),
+        let palette = &self.theme.effective().palette().workspace;
+        let read_only = self.notification_settings_read_only();
+        let main_interactive = self.system_notifications_available && !read_only;
+        let checked = always_notification_interactive(
+            self.system_notifications_available,
+            self.system_notifications_enabled,
+            false,
+            self.system_notification_authorization,
+        );
+        let main = self.settings_switch("settings-system-notifications-toggle", checked);
+        let main = if main_interactive {
+            wire_button_with_ring(
+                main.cursor_pointer(),
                 &self.system_notification_toggle_focus,
                 13.,
-                true,
-                |this, _, cx| {
-                    match system_toggle_action(
-                        this.system_notifications_enabled,
-                        system_notifications::authorization(),
-                    ) {
-                        SystemToggleAction::Flip(enabled) => {
-                            cx.emit(SettingsShellEvent::SetSystemNotifications(enabled));
-                        }
-                        SystemToggleAction::RequestAuthorization => {
-                            system_notifications::request_authorization_once();
-                        }
-                        SystemToggleAction::OpenSettings => {
-                            system_notifications::open_notification_settings();
-                        }
+                self.keyboard_focus,
+                FocusRingStyle::Themed(palette.accent),
+                |this, _, cx| match system_toggle_action(
+                    this.system_notifications_enabled,
+                    this.system_notification_authorization,
+                ) {
+                    SystemToggleAction::Flip(enabled) => {
+                        cx.emit(SettingsShellEvent::SetSystemNotifications(enabled));
+                    }
+                    SystemToggleAction::RequestAuthorization => {
+                        system_notifications::request_authorization_once();
+                    }
+                    SystemToggleAction::OpenSettings => {
+                        system_notifications::open_notification_settings();
                     }
                 },
                 cx,
             )
         } else {
-            switch.opacity(0.55)
+            main.opacity(0.55)
         };
-        let mut detail = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap(px(5.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(650.))
-                    .text_color(rgba(palette.text))
-                    .child(self.locale.text("系统通知", "System notifications")),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(rgba(palette.muted))
-                    .child(if cfg!(windows) {
-                        self.locale.text(
-                            "码头在后台或最小化时接收 AI 会话提醒。点击通知可回到对应卡片。",
-                            "Receive AI session alerts while Matou is in the background or minimized. Select an alert to return to its card.",
-                        )
-                    } else {
-                        self.locale.text(
-                            "码头不在前台时，在 macOS 通知中心显示所有 AI 会话的提醒。点击通知会回到对应卡片。",
-                            "Show alerts from all AI sessions in macOS Notification Center while Matou is in the background. Click a notification to return to its card.",
-                        )
-                    }),
-            );
-        if !available {
+        let system_title = self.locale.text("系统通知", "System notifications");
+        let mut detail = self.notification_setting_label(
+            system_title,
+            if cfg!(windows) {
+                self.locale.text(
+                    "在 Windows 通知中心显示 AI 会话提醒，点击通知可回到对应卡片。",
+                    "Show AI session alerts in Windows Notification Center. Select an alert to return to its card.",
+                )
+            } else {
+                self.locale.text(
+                    "在 macOS 通知中心显示 AI 会话提醒，点击通知可回到对应卡片。",
+                    "Show AI session alerts in macOS Notification Center. Click an alert to return to its card.",
+                )
+            },
+        );
+        let authorization = self.system_notification_authorization;
+        if !self.system_notifications_available {
             detail = detail.child(
                 div()
                     .text_size(px(12.))
                     .text_color(rgba(palette.muted))
-                    .child(if cfg!(windows) {
-                        self.locale.text(
-                            "安装版码头支持系统通知。",
-                            "Install Matou to enable system notifications.",
-                        )
-                    } else {
-                        self.locale.text(
-                            "仅在打包后的码头中可用",
-                            "Only available in the packaged Matou app",
-                        )
-                    }),
+                    .child(self.locale.text(
+                        "安装版码头支持系统通知。",
+                        "Install Matou to enable system notifications.",
+                    )),
             );
         } else if self.system_notifications_enabled && authorization == Authorization::Denied {
             let link = div()
@@ -5952,38 +6219,485 @@ impl SettingsShell {
                         "Notifications are disabled in macOS. Open System Settings to enable them.",
                     )
                 });
-            detail = detail.child(wire_button(
+            detail = detail.child(wire_button_with_ring(
                 link,
                 &self.system_notification_settings_focus,
                 3.,
-                true,
+                self.keyboard_focus,
+                FocusRingStyle::Themed(palette.accent),
                 |_, _, _| system_notifications::open_notification_settings(),
                 cx,
             ));
         } else if cfg!(windows) && self.system_notifications_enabled {
-            detail = detail.child(
+            detail = detail.child(div().text_size(px(12.)).line_height(px(17.))
+                .text_color(rgba(palette.muted))
+                .child(self.locale.text(
+                    "Windows 开启勿扰时，仍可在码头查看未读提醒。",
+                    "When Windows Do not disturb is on, unread alerts remain available in Matou.",
+                )));
+        }
+
+        let always_interactive = self.can_set_system_notifications_always();
+        let always = self.settings_switch(
+            "settings-system-notifications-always-toggle",
+            self.system_notifications_always,
+        );
+        let always = if always_interactive {
+            wire_button_with_ring(
+                always.cursor_pointer(),
+                &self.system_notification_always_toggle_focus,
+                13.,
+                self.keyboard_focus,
+                FocusRingStyle::Themed(palette.accent),
+                |this, _, cx| {
+                    if this.can_set_system_notifications_always() {
+                        cx.emit(SettingsShellEvent::SetSystemNotificationsAlways(
+                            !this.system_notifications_always,
+                        ));
+                    }
+                },
+                cx,
+            )
+        } else {
+            always
+        };
+        let always_row = Self::notification_setting_row()
+            .mt(px(14.))
+            .pl(px(14.))
+            .border_l_2()
+            .border_color(rgba(palette.line))
+            .when(!always_interactive, |row| row.opacity(0.48))
+            .child(self.notification_setting_label(
+                self.locale.text("始终发送系统通知", "Always send system notifications"),
+                self.locale.text(
+                    "默认仅在码头不在前台时发送。开启后，即使码头在前台或正停在当前卡片，也会发送系统通知。",
+                    "By default, alerts are sent while Matou is in the background. Enable this to receive them while Matou is in front or the current card is focused.",
+                ),
+            ))
+            .child(always);
+        div()
+            .w_full()
+            .child(
+                self.notification_section(system_title)
+                    .child(Self::notification_setting_row().child(detail).child(main))
+                    .child(always_row),
+            )
+            .child(self.notification_sound_section(cx))
+    }
+
+    fn notification_section(&self, title: &'static str) -> Div {
+        let palette = &self.theme.effective().palette().workspace;
+        div()
+            .w_full()
+            .mt(px(21.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .mb(px(9.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight(650.))
+                    .text_color(rgba(palette.muted))
+                    .child(title),
+            )
+    }
+
+    fn notification_setting_row() -> Div {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(18.))
+    }
+
+    fn notification_setting_label(&self, title: &'static str, detail: &'static str) -> Div {
+        let palette = &self.theme.effective().palette().workspace;
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .flex_1()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight(650.))
+                    .text_color(rgba(palette.text))
+                    .child(title),
+            )
+            .child(
                 div()
                     .text_size(px(12.))
                     .line_height(px(17.))
                     .text_color(rgba(palette.muted))
+                    .child(detail),
+            )
+    }
+
+    fn notification_sound_section(&self, cx: &mut Context<Self>) -> Div {
+        let palette = self.theme.effective().palette();
+        let colors = &palette.workspace;
+        let read_only = self.notification_settings_read_only();
+        let enabled = self.can_edit_notification_sounds();
+        let switch = self.settings_switch(
+            "settings-notification-sound-toggle",
+            self.notification_sound_enabled,
+        );
+        let switch = if read_only {
+            switch.opacity(0.55)
+        } else {
+            wire_button_with_ring(
+                switch.cursor_pointer(),
+                &self.notification_sound_toggle_focus,
+                13.,
+                self.keyboard_focus,
+                FocusRingStyle::Themed(colors.accent),
+                |this, _, cx| {
+                    cx.emit(SettingsShellEvent::SetNotificationSoundEnabled(
+                        !this.notification_sound_enabled,
+                    ))
+                },
+                cx,
+            )
+        };
+        let group_label = |label| {
+            div()
+                .px(px(12.))
+                .pt(px(8.))
+                .pb(px(5.))
+                .text_size(px(11.))
+                .font_weight(FontWeight(650.))
+                .text_color(rgba(colors.muted))
+                .child(label)
+        };
+        let mut list = div()
+            .mt(px(12.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(colors.line))
+            .overflow_hidden()
+            .bg(rgba(colors.panel_muted))
+            .when(!enabled, |list| list.opacity(0.48))
+            .child(group_label(
+                self.locale.text("内置提示音", "Built-in sounds"),
+            ));
+        for sound in BUILTIN_SOUNDS {
+            list = list.child(self.notification_sound_row(
+                sound.id,
+                self.locale.text(sound.zh_name, sound.en_name),
+                self.locale.text(sound.zh_desc, sound.en_desc).into(),
+                false,
+                enabled,
+                cx,
+            ));
+        }
+        list = list.child(group_label(self.locale.text("自定义声音", "Custom sounds")));
+        if self.notification_sounds.custom_sounds.is_empty() {
+            list = list.child(
+                div()
+                    .border_t_1()
+                    .border_color(rgba(colors.line))
+                    .bg(rgba(colors.panel))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(colors.muted))
                     .child(self.locale.text(
-                        "Windows 开启勿扰时，仍可在码头查看未读提醒。",
-                        "When Windows Do not disturb is on, unread alerts remain available in Matou.",
+                        "还没有自定义声音。可以导入一段本地短音频。",
+                        "Import a short audio file to add your own notification sound.",
                     )),
             );
         }
-        div()
-            .w_full()
-            .mt(px(24.))
-            .pt(px(18.))
-            .border_t_1()
-            .border_color(rgba(palette.line))
+        for sound in &self.notification_sounds.custom_sounds {
+            list = list.child(self.notification_sound_row(
+                &sound.id,
+                &sound.name,
+                format!("{:.1} KB", sound.size_bytes as f64 / 1024.).into(),
+                true,
+                enabled,
+                cx,
+            ));
+        }
+
+        let import = self
+            .notification_sound_button(
+                "settings-notification-sound-import".into(),
+                self.locale.text("+ 导入本地音频…", "+ Import audio…"),
+            )
+            .text_color(rgba(colors.accent));
+        let import = self.wire_sound_action(
+            import,
+            enabled,
+            || SettingsShellEvent::ImportNotificationSound,
+            cx,
+        );
+        let format_hint = if cfg!(target_os = "macos") {
+            "MP3 / WAV / M4A / AIFF / AIF / CAF · ≤ 5 MiB"
+        } else {
+            "MP3 / WAV / M4A · ≤ 5 MiB"
+        };
+        list = list.child(
+            div()
+                .border_t_1()
+                .border_color(rgba(colors.line))
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(rgba(colors.muted))
+                        .child(format_hint)
+                        .child(div().child(self.locale.text(
+                            "导入后会复制到码头目录保存。",
+                            "Imported audio is copied to Matou.",
+                        ))),
+                )
+                .child(import),
+        );
+        if let Some(error) = &self.notification_sound_error {
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(9.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(palette.settings.language_error))
+                    .child(notification_sound_import_error(self.locale, error)),
+            );
+        }
+        self.notification_section(self.locale.text("通知声音", "Notification sound"))
+            .child(
+                Self::notification_setting_row()
+                    .child(
+                        self.notification_setting_label(
+                            self.locale
+                                .text("开启通知声音", "Enable notification sound"),
+                            self.locale.text(
+                                "与通知中心底部的声音开关保持同步。",
+                                "This also updates the sound switch in Notification Center.",
+                            ),
+                        ),
+                    )
+                    .child(switch),
+            )
+            .child(list)
+    }
+
+    fn notification_sound_row(
+        &self,
+        id: &str,
+        name: &str,
+        detail: SharedString,
+        custom: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = self.theme.effective().palette();
+        let colors = &palette.workspace;
+        let selected = self.notification_sounds.selected == id;
+        let radio = div()
+            .size(px(15.))
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(if selected {
+                colors.accent
+            } else {
+                palette.settings.language_radio_border
+            }))
             .flex()
-            .items_start()
-            .justify_between()
-            .gap(px(18.))
-            .child(detail)
-            .child(switch)
+            .items_center()
+            .justify_center()
+            .when(selected, |radio| {
+                radio.child(div().size(px(7.)).rounded_full().bg(rgba(colors.accent)))
+            });
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight(650.))
+                    .child(name.to_owned()),
+            )
+            .when(custom, |title| {
+                title.child(
+                    div()
+                        .flex_none()
+                        .rounded_full()
+                        .px(px(6.))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight(650.))
+                        .bg(rgba(colors.accent_soft))
+                        .text_color(rgba(colors.accent))
+                        .child(self.locale.text("自定义", "Custom")),
+                )
+            });
+        let label = div()
+            .id(SharedString::from(format!(
+                "notification-sound-select-{id}"
+            )))
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .pl(px(12.))
+            .border_1()
+            .border_color(transparent_black())
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(radio)
+            .child(
+                div().min_w_0().flex_1().child(title).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .mt(px(2.))
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.muted))
+                        .child(detail),
+                ),
+            );
+        let select_id = id.to_owned();
+        let preview_id = id.to_owned();
+        let delete_id = id.to_owned();
+        let label = self.wire_sound_action(
+            label,
+            enabled,
+            move || SettingsShellEvent::SelectNotificationSound(select_id.clone()),
+            cx,
+        );
+        let preview = self.notification_sound_button(
+            SharedString::from(format!("notification-sound-preview-{id}")).into(),
+            self.locale.text("▶ 试听", "▶ Preview"),
+        );
+        let preview = self.wire_sound_action(
+            preview,
+            enabled,
+            move || SettingsShellEvent::PreviewNotificationSound(preview_id.clone()),
+            cx,
+        );
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(5.))
+            .child(preview);
+        if custom {
+            let delete_label = self.locale.text("删除", "Delete");
+            let delete = self
+                .notification_sound_button(
+                    SharedString::from(format!("notification-sound-delete-{id}")).into(),
+                    "×",
+                )
+                .when(enabled, |button| {
+                    button.tooltip(move |_, cx| {
+                        cx.new(|_| crate::workspace::CardTooltip(delete_label.into()))
+                            .into()
+                    })
+                });
+            actions = actions.child(self.wire_sound_action(
+                delete,
+                enabled,
+                move || SettingsShellEvent::DeleteNotificationSound(delete_id.clone()),
+                cx,
+            ));
+        }
+        let hover = palette.settings.language_hover;
+        div()
+            .id(SharedString::from(format!("notification-sound-row-{id}")))
+            .h(px(46.))
+            .w_full()
+            .border_t_1()
+            .border_color(rgba(colors.line))
+            .pr(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .bg(rgba(if selected {
+                colors.accent_soft
+            } else {
+                colors.panel
+            }))
+            .when(enabled && !selected, |row| {
+                row.hover(move |style| style.bg(rgba(hover)))
+            })
+            .child(label)
+            .child(actions)
+    }
+
+    fn notification_sound_button(&self, id: ElementId, label: &'static str) -> Stateful<Div> {
+        let palette = &self.theme.effective().palette().workspace;
+        div()
+            .id(id)
+            .flex_none()
+            .h(px(26.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .bg(rgba(palette.panel))
+            .text_color(rgba(palette.text))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.))
+            .font_weight(FontWeight(550.))
+            .child(label)
+    }
+
+    fn wire_sound_action(
+        &self,
+        button: Stateful<Div>,
+        enabled: bool,
+        event: impl Fn() -> SettingsShellEvent + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if !enabled {
+            return button;
+        }
+        let palette = self.theme.effective().palette();
+        let focus_line = palette.workspace.accent;
+        let hover = palette.settings.language_hover;
+        let event = Rc::new(event);
+        let key_event = event.clone();
+        button
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgba(hover)))
+            .when(self.keyboard_focus, |button| {
+                button.focus(move |style| style.border_color(rgba(focus_line)))
+            })
+            .on_key_down(cx.listener(move |this, key: &KeyDownEvent, _, cx| {
+                if this.can_edit_notification_sounds()
+                    && !key.keystroke.modifiers.modified()
+                    && matches!(key.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                    cx.emit(key_event());
+                }
+            }))
+            .on_click(cx.listener(move |this, click, _, cx| {
+                if this.can_edit_notification_sounds() && !matches!(click, ClickEvent::Keyboard(_))
+                {
+                    cx.stop_propagation();
+                    cx.emit(event());
+                }
+            }))
     }
 
     fn diagnostics_content(&mut self, cx: &mut Context<Self>) -> Div {
