@@ -13,7 +13,10 @@ matou-native-terminal = { path = "../terminal" }
 matou-native-runtime = { path = "../runtime" }
 serde_json = "1"
 unicode-segmentation = "1"
-image = { version = "=0.25.10", default-features = false }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts"] }
+tiny-skia = "=0.11.4"
+notify = "8"
 raw-window-handle = "0.6"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 
@@ -40,6 +43,7 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders", "test-support"] }

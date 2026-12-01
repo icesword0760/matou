@@ -6,7 +6,11 @@ use gpui::{
     App, BoxShadow, Div, ElementId, FontWeight, Stateful, Window, WindowAppearance, div, px, rgb,
     rgba,
 };
-use matou_native_core::sessions::InterfaceLocale;
+use matou_native_core::{sessions::InterfaceLocale, skin_pack::ThemePreferenceValue};
+
+pub use matou_native_core::skin_pack::{
+    THEME_PREFERENCE_FILE, ThemeConfig, read_theme_config, write_theme_config,
+};
 
 use std::{
     fs::{self, OpenOptions},
@@ -18,8 +22,6 @@ use std::{
 
 use matou_native_terminal::Theme;
 use serde_json::Value;
-
-pub const THEME_PREFERENCE_FILE: &str = "theme.json";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemePreference {
@@ -61,6 +63,26 @@ impl ThemePreference {
     }
 }
 
+impl From<ThemePreferenceValue> for ThemePreference {
+    fn from(value: ThemePreferenceValue) -> Self {
+        match value {
+            ThemePreferenceValue::System => Self::System,
+            ThemePreferenceValue::Light => Self::Light,
+            ThemePreferenceValue::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<ThemePreference> for ThemePreferenceValue {
+    fn from(value: ThemePreference) -> Self {
+        match value {
+            ThemePreference::System => Self::System,
+            ThemePreference::Light => Self::Light,
+            ThemePreference::Dark => Self::Dark,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppTheme {
     Light,
@@ -88,6 +110,11 @@ pub struct ThemeState {
 impl ThemeState {
     pub const fn new(preference: ThemePreference, system: WindowAppearance) -> Self {
         Self { preference, system }
+    }
+
+    /// Set the official fallback while SkinManager resolves any saved custom ID.
+    pub fn from_config(config: &ThemeConfig, system: WindowAppearance) -> Self {
+        Self::new(config.preference.into(), system)
     }
 
     pub const fn preference(self) -> ThemePreference {
@@ -133,7 +160,8 @@ pub fn read_theme_preference(data_root: &Path) -> io::Result<ThemePreference> {
         .unwrap_or_default())
 }
 
-/// Replaces the dedicated theme file with a complete JSON document.
+/// Saves an explicit official selection. Skin-aware callers can preserve a
+/// custom selection and change its fallback via `write_theme_config`.
 pub fn write_theme_preference(data_root: &Path, preference: ThemePreference) -> io::Result<()> {
     publish_preference(data_root, preference, |from, to| fs::rename(from, to))
 }
@@ -974,6 +1002,31 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(read_theme_preference(root)?, Light);
         assert_eq!(fs::read_dir(root)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn theme_config_bridge_keeps_custom_id_and_resolves_the_official_fallback() -> io::Result<()> {
+        let dir = TestDir::new()?;
+        let root = &dir.0;
+        let config = ThemeConfig {
+            preference: ThemePreference::Dark.into(),
+            active_skin: Some("orbit".into()),
+        };
+        write_theme_config(root, &config)?;
+        assert_eq!(read_theme_config(root)?, config);
+        assert_eq!(read_theme_preference(root)?, Dark);
+        let state = ThemeState::from_config(&config, WindowAppearance::Light);
+        assert_eq!(state.preference(), Dark);
+        assert_eq!(state.effective(), AppTheme::Dark);
+        write_theme_preference(root, Light)?;
+        assert_eq!(
+            read_theme_config(root)?,
+            ThemeConfig {
+                preference: ThemePreference::Light.into(),
+                active_skin: None,
+            }
+        );
         Ok(())
     }
 
