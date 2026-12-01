@@ -3,12 +3,7 @@
 //! The frozen renderer is the coordinate and interaction reference. Runtime
 //! transport, geometry persistence, and owner-window focus belong to the host.
 
-use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-    fmt,
-    ops::Range,
-};
+use std::{cmp::Ordering, collections::HashMap, fmt, ops::Range};
 
 use serde_json::Value;
 
@@ -154,6 +149,20 @@ impl DagRect {
         self.y + self.height / 2.
     }
 
+    fn left_center(self) -> DagPoint {
+        DagPoint {
+            x: self.x,
+            y: self.center_y(),
+        }
+    }
+
+    fn right_center(self) -> DagPoint {
+        DagPoint {
+            x: self.x + self.width,
+            y: self.center_y(),
+        }
+    }
+
     fn intersects(self, bounds: DagWorldBounds) -> bool {
         self.x + self.width >= bounds.left
             && self.x <= bounds.right
@@ -196,6 +205,13 @@ impl DagTransform {
         DagPoint {
             x: (point.x - self.x) / self.scale,
             y: (point.y - self.y) / self.scale,
+        }
+    }
+
+    fn screen(self, point: DagPoint) -> DagPoint {
+        DagPoint {
+            x: self.x + point.x * self.scale,
+            y: self.y + point.y * self.scale,
         }
     }
 }
@@ -602,14 +618,8 @@ impl DagLayout {
                     from_session_id: edge.parent_session_id,
                     to_session_id: edge.child_session_id,
                     relation_kind: edge.relation_kind,
-                    from: DagPoint {
-                        x: parent.x + parent.width,
-                        y: parent.center_y(),
-                    },
-                    to: DagPoint {
-                        x: child.x,
-                        y: child.center_y(),
-                    },
+                    from: parent.right_center(),
+                    to: child.left_center(),
                 })
             })
             .collect();
@@ -867,7 +877,31 @@ pub struct DagAggregate<'a> {
 pub struct DagRenderModel<'a> {
     pub real_nodes: Vec<&'a DagLayoutNode>,
     pub aggregates: Vec<DagAggregate<'a>>,
-    pub edges: Vec<&'a DagLayoutEdge>,
+    pub edges: Vec<DagRenderEdge<'a>>,
+}
+
+#[derive(Debug)]
+pub struct DagRenderEdge<'a> {
+    pub layout_edge: &'a DagLayoutEdge,
+    pub from: DagPoint,
+    pub to: DagPoint,
+}
+
+fn root_guide_endpoints(
+    real_nodes: &[&DagLayoutNode],
+    transform: DagTransform,
+    viewport: DagSize,
+) -> Vec<DagPoint> {
+    real_nodes
+        .iter()
+        .filter(|node| node.depth == 0)
+        .map(|node| node.rect.left_center())
+        .filter(|&endpoint| {
+            let screen = transform.screen(endpoint);
+            (0. ..=viewport.width).contains(&screen.x)
+                && (0. ..=viewport.height).contains(&screen.y)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -923,19 +957,47 @@ pub fn build_render_model<'a>(
     }
 
     let groups = aggregate_far_nodes(layout, first, last, input.center_world_y);
-    real_nodes.truncate(input.max_items - usize::from(!groups.is_empty()));
-    let aggregates = cap_aggregates(groups, input.max_items - real_nodes.len());
-    let visible: HashSet<&str> = real_nodes
+    let before_depth = first.saturating_sub(1);
+    let align_before = groups
         .iter()
-        .map(|node| node.node.session_id.as_str())
-        .chain(aggregates.iter().map(|item| item.target_session_id))
+        .any(|group| group.direction == DagDirection::Before && group.maximum_depth < before_depth);
+    real_nodes.truncate(input.max_items - usize::from(!groups.is_empty()));
+    let mut aggregates = cap_aggregates(groups, input.max_items - real_nodes.len());
+    if align_before {
+        for group in aggregates
+            .iter_mut()
+            .filter(|group| group.direction == DagDirection::Before)
+        {
+            // Overflow keeps the representative group's members at the front.
+            // Its first member is a local root even if its parent is in another scene.
+            let root = layout
+                .node(group.session_ids[0])
+                .expect("an aggregate member exists in the layout");
+            group.rect.x = INSET + before_depth as f64 * COLUMN_STEP;
+            group.rect.y = root.rect.y;
+            group.rect.height = root.rect.height;
+        }
+    }
+    let visible_rects: HashMap<&str, DagRect> = real_nodes
+        .iter()
+        .map(|node| (node.node.session_id.as_str(), node.rect))
+        .chain(
+            aggregates
+                .iter()
+                .map(|item| (item.target_session_id, item.rect)),
+        )
         .collect();
     let edges = layout
         .edges
         .iter()
-        .filter(|edge| {
-            visible.contains(edge.from_session_id.as_str())
-                && visible.contains(edge.to_session_id.as_str())
+        .filter_map(|edge| {
+            let from = visible_rects.get(edge.from_session_id.as_str())?;
+            let to = visible_rects.get(edge.to_session_id.as_str())?;
+            Some(DagRenderEdge {
+                layout_edge: edge,
+                from: from.right_center(),
+                to: to.left_center(),
+            })
         })
         .take(input.max_edges)
         .collect();
@@ -1441,6 +1503,113 @@ mod tests {
             height: 589.5,
         };
         canvas
+    }
+
+    #[test]
+    fn dag_root_guides_follow_rendered_roots_and_the_item_budget() {
+        for root_count in [1, 2] {
+            let canvas = initial_focus_fixture(root_count, None);
+            let input = DagRenderInput {
+                full_depths: &[0],
+                world_bounds: canvas.world_bounds(),
+                center_world_y: 0.,
+                preview_session_id: &canvas.preview_session_id,
+                max_items: root_count,
+                max_edges: 800,
+            };
+            let expanded = build_render_model(&canvas.layout, input);
+            let endpoints =
+                root_guide_endpoints(&expanded.real_nodes, canvas.transform, canvas.viewport);
+            let expected: Vec<_> = (0..root_count)
+                .rev()
+                .map(|index| DagPoint {
+                    x: 50.,
+                    y: 137. + 200. * index as f64,
+                })
+                .collect();
+            assert_eq!(endpoints, expected);
+
+            let capped = build_render_model(
+                &canvas.layout,
+                DagRenderInput {
+                    max_items: 1,
+                    ..input
+                },
+            );
+            assert_eq!(
+                root_guide_endpoints(&capped.real_nodes, canvas.transform, canvas.viewport),
+                expected[..1],
+            );
+        }
+    }
+
+    #[test]
+    fn dag_root_guides_disappear_when_the_single_root_is_folded() {
+        let graph = DagGraph::from_snapshot(&json!({
+            "sceneId": "scene",
+            "nodes": [
+                {"sessionId": "a", "title": "Root", "cwd": "/fixture"},
+                {"sessionId": "b", "parentSessionId": "a", "title": "Second", "cwd": "/fixture"},
+                {"sessionId": "c", "parentSessionId": "b", "title": "Third", "cwd": "/fixture"},
+                {"sessionId": "d", "parentSessionId": "c", "title": "Fourth", "cwd": "/fixture"},
+            ],
+            "edges": [
+                {"parentSessionId": "a", "childSessionId": "b", "relationKind": "forked-from"},
+                {"parentSessionId": "b", "childSessionId": "c", "relationKind": "forked-from"},
+                {"parentSessionId": "c", "childSessionId": "d", "relationKind": "forked-from"},
+            ],
+        }))
+        .unwrap();
+        let canvas = DagCanvas::new(
+            DagLayout::new(graph).unwrap(),
+            "d",
+            Some(DagTransform {
+                x: -370.,
+                y: 40.,
+                scale: 1.,
+            }),
+        );
+        let model = canvas.render_model();
+        assert_eq!(model.aggregates.len(), 1);
+        assert_eq!(model.aggregates[0].session_ids, ["a", "b"]);
+        assert_eq!(model.edges.len(), 2);
+        assert!(
+            root_guide_endpoints(&model.real_nodes, canvas.transform, canvas.viewport).is_empty()
+        );
+    }
+
+    #[test]
+    fn dag_root_guides_require_the_left_midpoint_inside_the_painted_viewport() {
+        let canvas = initial_focus_fixture(2, None);
+        let model = canvas.render_model();
+        assert_eq!(model.real_nodes.len(), 2);
+        let endpoint = DagPoint { x: 50., y: 137. };
+        let viewport = DagSize {
+            width: 300.,
+            height: 70.,
+        };
+        for scale in [0.4, 1., 2.] {
+            let transform = DagTransform {
+                x: 1. - endpoint.x * scale,
+                y: 1. - endpoint.y * scale,
+                scale,
+            };
+            assert_eq!(
+                root_guide_endpoints(&model.real_nodes, transform, viewport),
+                [endpoint]
+            );
+            // Each pan hides the midpoint while at least part of a root card can still be drawn.
+            for (x, y) in [
+                (transform.x - 2., transform.y),
+                (transform.x + viewport.width, transform.y),
+                (transform.x, transform.y - 2.),
+                (transform.x, transform.y + viewport.height),
+            ] {
+                let panned = DagTransform { x, y, scale };
+                assert!(root_guide_endpoints(&model.real_nodes, panned, viewport).is_empty());
+            }
+            assert!(root_guide_endpoints(&[], transform, viewport).is_empty());
+        }
     }
 
     #[test]
@@ -2631,30 +2800,27 @@ mod view {
                 self.centering = None;
             }
             let scale = transform.scale as f32;
+            // Paths and card elements must project with the same scale.
+            let transform = DagTransform {
+                scale: f64::from(scale),
+                ..transform
+            };
             let tx = transform.x;
             let ty = transform.y;
             let viewport = self.canvas.viewport;
             let layout_height = self.canvas.layout.height;
-            let world_bounds = self.canvas.world_bounds();
             let model = self.canvas.render_model();
-            let roots: Vec<DagPoint> = self
-                .canvas
-                .layout
-                .depth_nodes(0)
-                .iter()
-                .filter(|node| {
-                    node.rect.y + node.rect.height >= world_bounds.top
-                        && node.rect.y <= world_bounds.bottom
-                })
-                .map(|node| DagPoint {
-                    x: node.rect.x,
-                    y: node.rect.y + node.rect.height / 2.,
-                })
-                .collect();
+            let roots = root_guide_endpoints(&model.real_nodes, transform, viewport);
             let edges: Vec<(DagPoint, DagPoint, bool)> = model
                 .edges
                 .iter()
-                .map(|edge| (edge.from, edge.to, edge.relation_kind == "forked-from"))
+                .map(|edge| {
+                    (
+                        edge.from,
+                        edge.to,
+                        edge.layout_edge.relation_kind == "forked-from",
+                    )
+                })
                 .collect();
 
             let entity = cx.entity().downgrade();
@@ -2717,10 +2883,8 @@ mod view {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         // The canvas can be embedded at a non-zero window origin.
                         let screen = |x: f64, y: f64| {
-                            point(
-                                origin_x + px((tx + x * f64::from(scale)) as f32),
-                                origin_y + px((ty + y * f64::from(scale)) as f32),
-                            )
+                            let local = transform.screen(DagPoint { x, y });
+                            point(origin_x + px(local.x as f32), origin_y + px(local.y as f32))
                         };
                         for root in &roots {
                             let mut guide = PathBuilder::stroke(px((1.5 * scale).max(1.)));

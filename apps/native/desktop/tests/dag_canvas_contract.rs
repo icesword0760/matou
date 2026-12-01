@@ -2,9 +2,9 @@ use std::sync::LazyLock;
 
 use matou_native_core::{session_graph::project_scene_graph, startup};
 use matou_native_desktop::dag_canvas::{
-    DagAggregateKind, DagCanvas, DagError, DagGraph, DagGraphUpdate, DagLayout, DagLayoutEdge,
-    DagLayoutNode, DagNode, DagPoint, DagRect, DagRelation, DagRenderInput, DagRenderModel,
-    DagScope, DagTransform, DagWorldBounds, MAX_LAYOUT_NODES, build_render_model,
+    DagAggregateKind, DagCanvas, DagDirection, DagError, DagGraph, DagGraphUpdate, DagLayout,
+    DagLayoutEdge, DagLayoutNode, DagNode, DagPoint, DagRect, DagRelation, DagRenderInput,
+    DagRenderModel, DagScope, DagTransform, DagWorldBounds, MAX_LAYOUT_NODES, build_render_model,
 };
 use serde_json::{Value, json};
 
@@ -101,12 +101,12 @@ fn node_row(actual: &DagLayoutNode) -> Value {
     ])
 }
 
-fn edge_object(actual: &DagLayoutEdge) -> Value {
+fn edge_object(actual: &DagLayoutEdge, from: DagPoint, to: DagPoint) -> Value {
     json!({
         "fromSessionId": actual.from_session_id, "toSessionId": actual.to_session_id,
         "relationKind": actual.relation_kind,
-        "from": {"x": coordinate(actual.from.x), "y": coordinate(actual.from.y)},
-        "to": {"x": coordinate(actual.to.x), "y": coordinate(actual.to.y)},
+        "from": {"x": coordinate(from.x), "y": coordinate(from.y)},
+        "to": {"x": coordinate(to.x), "y": coordinate(to.y)},
     })
 }
 
@@ -157,7 +157,11 @@ fn assert_layout(layout: &DagLayout, expected: &Value) {
         assert_eq!(actual.depth, uint(&expected["depth"]));
         assert_rect(actual.rect, expected);
     }
-    let edges: Vec<_> = layout.edges.iter().map(edge_object).collect();
+    let edges: Vec<_> = layout
+        .edges
+        .iter()
+        .map(|edge| edge_object(edge, edge.from, edge.to))
+        .collect();
     assert_eq!(json!(edges), expected["edges"]);
     let ids: Vec<_> = layout.nodes.iter().map(|n| &n.node.session_id).collect();
     assert_eq!(json!(ids), expected["nodeByIdOrder"]);
@@ -217,7 +221,11 @@ fn render(layout: &DagLayout, input: &Value) -> Value {
         "width": coordinate(item.rect.width), "height": coordinate(item.rect.height),
         "minimumDepth": item.minimum_depth, "maximumDepth": item.maximum_depth,
     })).collect();
-    let edges: Vec<_> = model.edges.into_iter().map(edge_object).collect();
+    let edges: Vec<_> = model
+        .edges
+        .into_iter()
+        .map(|edge| edge_object(edge.layout_edge, edge.from, edge.to))
+        .collect();
     json!({"realNodes": real, "aggregates": aggregates, "edges": edges})
 }
 
@@ -882,6 +890,265 @@ fn ids(model: &DagRenderModel<'_>) -> Vec<String> {
         .iter()
         .map(|node| node.node.session_id.clone())
         .collect()
+}
+
+fn branch_layout(sessions: &[(&str, Option<&str>, &str)]) -> DagLayout {
+    let nodes: Vec<_> = sessions
+        .iter()
+        .enumerate()
+        .map(|(index, &(id, parent, title))| {
+            json!({
+                "sessionId": id,
+                "parentSessionId": parent,
+                "siblingCreatedSeq": index,
+                "title": title,
+                "cwd": "/fixture",
+            })
+        })
+        .collect();
+    let edges: Vec<_> = sessions
+        .iter()
+        .filter_map(|&(id, parent, _)| {
+            Some(json!({
+                "parentSessionId": parent?,
+                "childSessionId": id,
+                "relationKind": "forked-from",
+            }))
+        })
+        .collect();
+    DagLayout::new(graph(
+        &json!({"sceneId": "scene", "nodes": nodes, "edges": edges}),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn dag_canvas_aligns_the_seven_session_left_branches() {
+    let layout = branch_layout(&[
+        ("a", None, "灯效主线"),
+        ("b", None, "独立根"),
+        ("a2", Some("a"), "灯效方案"),
+        ("a3", Some("a2"), "联调"),
+        ("a3-side-1", Some("a2"), "暖光"),
+        ("a3-side-2", Some("a2"), "冷光"),
+        ("a4", Some("a3"), "验收"),
+    ]);
+    let mut canvas = DagCanvas::new(layout, "a4", None);
+    assert!(canvas.focus_initial());
+    let model = canvas.render_model();
+    assert_eq!(model.aggregates.len(), 2);
+    let branch = |root| {
+        model
+            .aggregates
+            .iter()
+            .find(|group| group.branch_root_id == root)
+            .unwrap()
+    };
+    let a = branch("a");
+    let b = branch("b");
+    assert_eq!(a.direction, DagDirection::Before);
+    assert_eq!(b.direction, DagDirection::Before);
+    assert_eq!(a.target_session_id, "a2");
+    assert_eq!(b.target_session_id, "b");
+    assert_eq!((a.minimum_depth, a.maximum_depth), (0, 1));
+    assert_eq!((b.minimum_depth, b.maximum_depth), (0, 0));
+    assert_eq!(
+        a.rect,
+        DagRect {
+            x: 420.,
+            y: 150.,
+            width: 260.,
+            height: 174.
+        }
+    );
+    assert_eq!(
+        b.rect,
+        DagRect {
+            x: 420.,
+            y: 350.,
+            width: 260.,
+            height: 174.
+        }
+    );
+    assert_eq!(b.rect.y - (a.rect.y + a.rect.height), 26.);
+
+    let edge_pairs: Vec<_> = model
+        .edges
+        .iter()
+        .map(|edge| {
+            (
+                edge.layout_edge.from_session_id.as_str(),
+                edge.layout_edge.to_session_id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edge_pairs,
+        [
+            ("a2", "a3"),
+            ("a2", "a3-side-1"),
+            ("a2", "a3-side-2"),
+            ("a3", "a4")
+        ]
+    );
+    let edge = &model.edges[0];
+    assert_eq!(edge.layout_edge.from, DagPoint { x: 680., y: 337. });
+    assert_eq!(edge.from, DagPoint { x: 680., y: 237. });
+    assert_eq!(edge.to, DagPoint { x: 790., y: 137. });
+
+    for target_id in [
+        a.target_session_id.to_owned(),
+        b.target_session_id.to_owned(),
+    ] {
+        let rect = canvas.layout.node(&target_id).unwrap().rect;
+        assert!(canvas.focus_node(&target_id));
+        assert_eq!(
+            canvas.render_model().real_nodes[0].node.session_id,
+            target_id
+        );
+        assert_eq!(
+            DagPoint {
+                x: canvas.transform.x + rect.x + rect.width / 2.,
+                y: canvas.transform.y + rect.y + rect.height / 2.,
+            },
+            canvas.viewport.center(),
+        );
+    }
+}
+
+fn branch_render_input(full_depths: &[usize]) -> DagRenderInput<'_> {
+    DagRenderInput {
+        full_depths,
+        world_bounds: DagWorldBounds {
+            left: 0.,
+            right: 2500.,
+            top: 0.,
+            bottom: 1000.,
+        },
+        center_world_y: 337.,
+        preview_session_id: "",
+        max_items: 400,
+        max_edges: 800,
+    }
+}
+
+#[test]
+fn dag_canvas_keeps_three_uneven_branches_on_separate_local_root_rows() {
+    let layout = branch_layout(&[
+        (
+            "a",
+            None,
+            "四层主线的根卡标题比其他卡片更长，折叠后也沿用这张根卡的原高度",
+        ),
+        ("b", Some("outside-scene"), "跨场景父会话"),
+        ("c", None, "两层根"),
+        ("a2", Some("a"), "A2"),
+        ("c2", Some("c"), "C2"),
+        ("a3", Some("a2"), "A3"),
+        ("a4", Some("a3"), "A4"),
+    ]);
+    let model = build_render_model(&layout, branch_render_input(&[2, 3]));
+    let mut groups: Vec<_> = model.aggregates.iter().collect();
+    groups.sort_by(|left, right| left.rect.y.total_cmp(&right.rect.y));
+    assert_eq!(groups.len(), 3);
+    for (group, (root_id, branch_id, target_id)) in groups.iter().zip([
+        ("a", "a", "a2"),
+        ("b", "outside-scene", "b"),
+        ("c", "c", "c2"),
+    ]) {
+        let root = layout.node(root_id).unwrap();
+        assert_eq!(root.depth, 0);
+        assert_eq!(group.branch_root_id, branch_id);
+        assert_eq!(group.target_session_id, target_id);
+        assert_eq!(group.direction, DagDirection::Before);
+        assert_eq!(
+            group.rect,
+            DagRect {
+                x: 420.,
+                ..root.rect
+            }
+        );
+    }
+    assert!(groups[0].rect.height > layout.node("a2").unwrap().rect.height);
+    for pair in groups.windows(2) {
+        assert_eq!(pair[1].rect.y - (pair[0].rect.y + pair[0].rect.height), 26.);
+    }
+}
+
+#[test]
+fn dag_canvas_overflow_inherits_its_representative_side_and_row() {
+    let layout = branch_layout(&[
+        ("a", None, "A"),
+        ("b", None, "B"),
+        ("a2", Some("a"), "A2"),
+        ("a3", Some("a2"), "A3"),
+        ("a4", Some("a3"), "A4"),
+        ("a5", Some("a4"), "A5"),
+        ("a5-side", Some("a4"), "A5 side"),
+    ]);
+    for (center_world_y, direction, target, row, from, to) in [
+        (
+            237.,
+            DagDirection::Before,
+            "a2",
+            "a",
+            DagPoint { x: 680., y: 137. },
+            DagPoint { x: 790., y: 237. },
+        ),
+        (
+            137.,
+            DagDirection::After,
+            "a5",
+            "a5",
+            DagPoint { x: 1420., y: 237. },
+            DagPoint { x: 1530., y: 137. },
+        ),
+    ] {
+        let input = DagRenderInput {
+            center_world_y,
+            max_items: 3,
+            ..branch_render_input(&[2, 3])
+        };
+        let model = build_render_model(&layout, input);
+        let [overflow] = model.aggregates.as_slice() else {
+            panic!("expected one overflow card");
+        };
+        assert_eq!(overflow.kind, DagAggregateKind::LayerOverflow);
+        assert_eq!(overflow.direction, direction);
+        assert_eq!(overflow.target_session_id, target);
+        assert_eq!((overflow.minimum_depth, overflow.maximum_depth), (0, 4));
+        assert_eq!(overflow.session_ids.first().copied(), Some(row));
+        assert_eq!(
+            overflow.rect,
+            DagRect {
+                x: layout.node(target).unwrap().rect.x,
+                ..layout.node(row).unwrap().rect
+            }
+        );
+        assert_eq!(model.edges.len(), 2);
+        let edge = model
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.layout_edge.from_session_id == target
+                    || edge.layout_edge.to_session_id == target
+            })
+            .unwrap();
+        assert_eq!((edge.from, edge.to), (from, to));
+
+        let capped = build_render_model(
+            &layout,
+            DagRenderInput {
+                max_edges: 1,
+                ..input
+            },
+        );
+        assert_eq!(capped.edges.len(), 1);
+        assert!(std::ptr::eq(
+            capped.edges[0].layout_edge,
+            model.edges[0].layout_edge
+        ));
+    }
 }
 
 #[test]
