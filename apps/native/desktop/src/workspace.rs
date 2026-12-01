@@ -14606,26 +14606,7 @@ impl Workspace {
             .and_then(|id| self.graph_node(id))
             .and_then(|node| node["title"].as_str())
             .filter(|title| !title.is_empty());
-        let count = self.order.len();
-        match self.locale {
-            InterfaceLocale::Chinese => {
-                let label =
-                    title.map_or_else(|| "根会话".into(), |title| format!("{title} 的子会话"));
-                (label, format!("· {count} 个会话"))
-            }
-            InterfaceLocale::English => {
-                let label = title.map_or_else(
-                    || "Root sessions".to_owned(),
-                    |title| format!("Child sessions of {title}"),
-                );
-                let sessions = if count == 1 {
-                    "1 session".to_owned()
-                } else {
-                    format!("{count} sessions")
-                };
-                (label, format!("· {sessions}"))
-            }
-        }
+        footer_breadcrumb_labels(title, self.order.len(), self.locale)
     }
 
     #[allow(dead_code)]
@@ -19517,7 +19498,7 @@ impl Workspace {
         let fields = session.and_then(|id| self.footer_fields_for(id));
         let locale = self.locale;
         let dark = self.theme.effective() == AppTheme::Dark;
-        let mut footer_menu = self
+        let footer_menu = self
             .footer_popovers
             .get(&window.window_handle())
             .filter(|popup| self.footer_popover_current(popup, window));
@@ -19536,7 +19517,7 @@ impl Workspace {
                     self.footer_stats(&stats, footer_menu, window, cx),
                 )
             });
-        footer_menu = footer_menu.filter(|popup| match popup.menu {
+        let footer_menu = footer_menu.filter(|popup| match popup.menu {
             FooterMenu::Quota => quota.is_some(),
             FooterMenu::Stats => more.is_some(),
             FooterMenu::Cache => cache.is_some(),
@@ -19554,109 +19535,46 @@ impl Workspace {
             count_width,
             false,
         );
-        // Reserve the count when deciding to show it so removing the count
-        // cannot immediately push the status back past the same threshold.
-        let show_count = fields
+        // Root counts still yield on compact windows. The child count belongs to
+        // the return control and stays visible even when the title runs out of room.
+        let has_provider_details = fields
             .as_ref()
-            .is_none_or(|fields| !codex_hud::supports_details(fields.mode))
-            || sizing.status_estimate - FOOTER_STATUS_PADDING_LEFT - 1. >= FOOTER_COUNT_HIDE_BELOW;
-        let footer_padding = if show_count {
-            PERMISSION_FOOTER_PADDING_X
-        } else {
+            .is_some_and(|fields| codex_hud::supports_details(fields.mode));
+        let compact = (detached || has_provider_details)
+            && sizing.status_estimate - FOOTER_STATUS_PADDING_LEFT - 1. < FOOTER_COUNT_HIDE_BELOW;
+        let show_count = !detached && (child_level || !compact);
+        let footer_padding = if compact {
             FOOTER_COMPACT_PADDING_X
+        } else {
+            PERMISSION_FOOTER_PADDING_X
         };
-        let show_session_health = agents.is_some() && quota.is_some();
         let compact_controls = !detached
-            && show_count
-            && show_session_health
+            && agents.is_some()
+            && quota.is_some()
             && sizing.status_estimate < FOOTER_COMPACT_CONTROLS_WIDTH;
-        let breadcrumb_padding = if show_count { 8. } else { 3. };
-        let status_padding = if show_count && !compact_controls {
-            FOOTER_STATUS_PADDING_LEFT
-        } else {
+        let breadcrumb_padding = if compact { 3. } else { 8. };
+        let status_padding = if compact || compact_controls {
             4.
-        };
-        let mut sizing = if show_count {
-            sizing
         } else {
-            footer_widths(
-                f32::from(viewport_width),
-                detached,
-                child_level,
-                label_width,
-                0.,
-                true,
-            )
+            FOOTER_STATUS_PADDING_LEFT
         };
-        let reserve_status_width =
-            !detached && !show_count && (agents.is_some() || quota.is_some());
-        if reserve_status_width {
-            // Let the breadcrumb shorten before the session indicators hit the viewport edge.
-            let available = (sizing.breadcrumb_width - FOOTER_BREADCRUMB_MIN_WIDTH).max(0.);
-            let required = (sizing.status_estimate + available)
-                .min(FOOTER_STATUS_RESERVE_WIDTH);
-            let reduction = (required - sizing.status_estimate)
-                .max(0.);
-            sizing.breadcrumb_width -= reduction;
-            sizing.status_estimate += reduction;
-            sizing.status_max = sizing.status_max.max(required);
-        }
         let FooterWidths {
             breadcrumb_max,
             breadcrumb_width,
-            status_estimate,
-            status_max,
-        } = sizing;
+            ..
+        } = footer_widths(
+            f32::from(viewport_width),
+            detached,
+            child_level,
+            label_width,
+            if show_count { count_width } else { 0. },
+            compact,
+        );
         let chip = session.and_then(|id| self.permission_chip_for(id));
         let menu_open =
             self.permission_menu_open(window) && chip.as_ref().is_some_and(|chip| !chip.disabled);
-        let status_measure = window.use_keyed_state("footer-status-measure", cx, |_, _| {
-            None::<FooterStatusMeasure>
-        });
-        let measure_key = (viewport_width, label.clone(), count.clone(), px(breadcrumb_width));
-        let status_content_width = status_measure
-            .read(cx)
-            .as_ref()
-            .filter(|measure| measure.key == measure_key)
-            .map(|measure| measure.status_content_width)
-            .unwrap_or_else(|| {
-                (status_estimate - status_padding - if detached { 0. } else { 1. }).max(0.)
-            });
-        let mode = fields.as_ref().map_or("", |fields| fields.mode);
-        let mode = match mode {
-            "claude-code" => "claude-code",
-            "codex" => "codex",
-            "antigravity" => "antigravity",
-            _ => "",
-        };
-        let shows_model = move |status_width| {
-            codex_hud::shows_model(mode, status_width)
-                && (!reserve_status_width || status_width >= FOOTER_STATUS_RESERVE_WIDTH)
-        };
-        let show_model = shows_model(status_content_width);
-        let show_context = status_content_width > codex_hud::CONTEXT_HIDE_BELOW;
-        let cache_width = move |width| {
-            if cache.is_none() || width < codex_hud::CACHE_HIDE_BELOW {
-                0
-            } else if width < codex_hud::CACHE_ICON_BELOW {
-                1
-            } else {
-                2
-            }
-        };
-        let cache_visibility = cache_width(status_content_width);
-        if cache_visibility == 0 {
-            footer_menu = footer_menu.filter(|popup| popup.menu != FooterMenu::Cache);
-        }
-        let compact = !show_count || status_content_width < FOOTER_COMPACT_STATUS_WIDTH;
         let font_size = px(if compact { 10. } else { 10.5 });
-        let status_gap = if !show_count {
-            3.
-        } else if compact || show_session_health {
-            FOOTER_GAP / 2.
-        } else {
-            FOOTER_GAP
-        };
+        let status_gap = px(if compact || compact_controls { 3. } else { 6. });
         let content = div()
             .min_w_0()
             .flex_1()
@@ -19672,11 +19590,9 @@ impl Workspace {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(reserve_status_width && label_width > breadcrumb_width, |title| {
+                    .when(!child_level && label_width > breadcrumb_width, |title| {
                         let label = label.clone();
-                        title.tooltip(move |_, cx| {
-                            cx.new(|_| CardTooltip(label.clone())).into()
-                        })
+                        title.tooltip(move |_, cx| cx.new(|_| CardTooltip(label.clone())).into())
                     })
                     .child(footer_text("label", label.clone())),
             )
@@ -19695,7 +19611,7 @@ impl Workspace {
             .flex_none()
             .min_w_0()
             .when(child_level, |breadcrumb| breadcrumb.w(px(breadcrumb_width)))
-            .max_w(px(if child_level || reserve_status_width {
+            .max_w(px(if child_level {
                 breadcrumb_width
             } else {
                 breadcrumb_max
@@ -19704,6 +19620,12 @@ impl Workspace {
             .items_center()
             .text_size(px(11.))
             .text_color(rgba(palette.breadcrumb));
+        let return_tip: SharedString = format!(
+            "{}{}",
+            locale.text("返回父会话：", "Back to the parent session: "),
+            label
+        )
+        .into();
         let breadcrumb = if child_level {
             breadcrumb.child(
                 self.button(
@@ -19735,16 +19657,7 @@ impl Workspace {
                         this.return_to_parent(window, cx);
                     }
                 }))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| {
-                        CardTooltip(
-                            locale
-                                .text("返回父会话", "Back to the parent session")
-                                .into(),
-                        )
-                    })
-                    .into()
-                }),
+                .tooltip(move |_, cx| cx.new(|_| CardTooltip(return_tip.clone())).into()),
             )
         } else {
             breadcrumb.child(
@@ -19754,7 +19667,9 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .when(
-                        fields.as_ref().is_none_or(|fields| !codex_hud::supports_details(fields.mode)),
+                        fields
+                            .as_ref()
+                            .is_none_or(|fields| !codex_hud::supports_details(fields.mode)),
                         |breadcrumb| breadcrumb.px(px(breadcrumb_padding)),
                     )
                     .child(content),
@@ -19769,7 +19684,7 @@ impl Workspace {
             .when(compact_controls, |footer| {
                 footer.pl(px(FOOTER_COMPACT_PADDING_X))
             })
-            .gap(px(if show_count && !compact_controls {
+            .gap(px(if !compact && !compact_controls {
                 FOOTER_GAP
             } else {
                 FOOTER_GAP / 2.
@@ -19790,27 +19705,58 @@ impl Workspace {
             );
         }
         let mut fixed = div()
+            .id("footer-fixed")
+            .children(footer_bounds_probe("fixed"))
             .flex_none()
             .h_full()
             .flex()
             .items_center()
-            .gap(px(status_gap));
+            .gap(status_gap);
         if let Some(fields) = fields.as_ref() {
             if let Some(git) = fields.git.as_ref() {
                 let tooltip: SharedString = git.title.clone().into();
-                let git_button = div()
-                    .children(footer_bounds_probe("git"))
-                    .id("footer-git")
-                    .flex_shrink()
-                    .min_w_0()
-                    .max_w(px(FOOTER_GIT_MAX_WIDTH))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(rgb(0xff6b35))
-                    .when(!git.available, |element| element.opacity(0.7))
-                    .child(footer_text("git", git.label.clone()))
-                    .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.clone())).into());
+                let label = compact_git_label(&git.label);
+                let branch = if git.dirty {
+                    label.strip_suffix('*').unwrap_or(label)
+                } else {
+                    label
+                };
+                let git_button =
+                    div()
+                        .children(footer_bounds_probe("git"))
+                        .id("footer-git")
+                        .flex_none()
+                        .min_w_0()
+                        .max_w(px(FOOTER_GIT_MAX_WIDTH))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .text_color(rgb(0xff6b35))
+                        .when(!git.available, |element| element.opacity(0.7))
+                        .child(
+                            svg()
+                                .path("icons/git-branch.svg")
+                                .size(px(11.))
+                                .flex_none()
+                                .text_color(rgb(0xff6b35)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(footer_text("git", branch.to_owned())),
+                                )
+                                .children(git.dirty.then(|| {
+                                    div().flex_none().child(footer_text("git-dirty", "*"))
+                                })),
+                        )
+                        .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.clone())).into());
                 fixed = fixed.child(if git.available {
                     self.footer_menu_trigger(git_button, FooterMenu::Git, footer_menu, window, cx)
                 } else {
@@ -19854,26 +19800,19 @@ impl Workspace {
                     cx,
                 ));
             }
-            fixed = fixed.child(self.egress_trigger_for(session, !show_count, window, cx));
+            fixed = fixed.child(self.egress_trigger_for(session, compact, window, cx));
             if footer_shows_account(fields.mode) {
-                fixed = fixed.child(self.footer_account_trigger(
-                    !show_count,
-                    compact_controls,
-                    window,
-                    cx,
-                ));
+                fixed =
+                    fixed.child(self.footer_account_trigger(compact, compact_controls, window, cx));
             }
             fixed = fixed.children(more);
         }
 
-        let measure = status_measure.clone();
         let mut status = div()
             .id("footer-status")
+            .children(footer_bounds_probe("status"))
             .relative()
             .flex_1()
-            .when(child_level, |status| {
-                status.flex_auto().max_w(px(status_max)).ml_auto()
-            })
             .min_w_0()
             .h_full()
             .pl(px(status_padding))
@@ -19892,44 +19831,33 @@ impl Workspace {
             })
             .flex()
             .items_center()
-            // Keep the controls against the right edge while honoring the group gap.
-            .justify_between()
-            .gap(px(status_gap))
+            .gap(status_gap)
             .overflow_hidden()
             .whitespace_nowrap()
             .text_size(font_size)
             .text_color(rgba(palette.text));
-        let mut primary = div()
-            .id("footer-primary")
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(px(status_gap))
-            .flex_shrink()
-            .overflow_x_scroll()
-            .children(footer_bounds_probe("primary"))
-            .when_some(
-                self.project_instructions
-                    .get(&window.window_handle())
-                    .and_then(|state| state.filename_for(session)),
-                |status, filename| {
-                    status.child(
-                        self.button(
-                            project_instructions::entry(
-                                footer_text("instructions", filename),
-                                dark,
-                            )
-                            .children(footer_bounds_probe("instructions")),
-                            &self.control_focus["project-instructions"],
-                            Self::open_project_instructions,
-                            cx,
-                        ),
-                    )
-                },
+        let mut primary = FooterPrimary::new(status_gap);
+        if let Some(filename) = self
+            .project_instructions
+            .get(&window.window_handle())
+            .and_then(|state| state.filename_for(session))
+        {
+            primary.set(
+                FooterSlot::Instructions,
+                self.button(
+                    project_instructions::entry(footer_text("instructions", filename), dark)
+                        .children(footer_bounds_probe("instructions")),
+                    &self.control_focus["project-instructions"],
+                    Self::open_project_instructions,
+                    cx,
+                ),
             );
+        }
         if let Some(chip) = chip.as_ref() {
-            primary = primary.child(self.permission_primary(chip, menu_open, window, cx));
+            primary.set(
+                FooterSlot::Permission,
+                self.permission_primary(chip, menu_open, window, cx),
+            );
         }
         if let Some(fields) = fields.as_ref() {
             if chip.is_none() && !fields.is_shell {
@@ -19961,7 +19889,8 @@ impl Workspace {
                     } else {
                         SharedString::from(permission.to_owned())
                     };
-                    primary = primary.child(
+                    primary.set(
+                        FooterSlot::Permission,
                         div()
                             .id("footer-readonly-permission")
                             .flex_none()
@@ -19974,9 +19903,7 @@ impl Workspace {
                     );
                 }
             }
-            if show_model
-                && let Some(name) = fields.name.as_deref().filter(|name| !name.is_empty())
-            {
+            if let Some(name) = fields.name.as_deref().filter(|name| !name.is_empty()) {
                 let full_label = fields
                     .live_hud
                     .as_ref()
@@ -19989,80 +19916,101 @@ impl Workspace {
                             .map(|model| model.to_owned().into())
                     })
                     .unwrap_or_else(|| name.to_owned().into());
-                primary = primary.child(codex_hud::model_slot(
-                    name.to_owned().into(),
-                    full_label,
-                    locale,
-                    (fields.mode != "codex").then_some(FOOTER_NAME_MAX_WIDTH),
-                    rgba(if fields.is_shell {
-                        palette.text
-                    } else {
-                        palette.model
-                    }),
-                ));
-            }
-            if show_context {
-                let context = fields
-                    .live_hud
-                    .as_ref()
-                    .filter(|hud| hud.context_percent().is_some() || hud.has_context_window())
-                    .or(fields.codex.as_ref());
-                if let Some(percent) = context.and_then(|hud| hud.context_percent()) {
-                    let tokens = live["contextUsedTokens"]
-                        .as_u64()
-                        .zip(live["contextWindowSize"].as_u64());
-                    primary =
-                        primary.child(codex_hud::context_ring(percent, tokens, palette, dark));
-                } else if codex_hud::supports_details(fields.mode)
-                    && context.is_some_and(|hud| hud.has_context_window())
-                {
-                    primary = primary.child(
-                        div()
-                            .flex_none()
-                            .children(footer_bounds_probe("context"))
-                            .child(footer_text(
-                                "context",
-                                locale.text("等待真实用量", "Awaiting usage"),
-                            )),
-                    );
-                }
-            }
-            if let Some(cache) = cache.filter(|_| cache_visibility > 0) {
-                let label = cache.capsule_label(locale);
-                let mark = cache.tone().mark();
-                let text = if cache_visibility == 1 {
-                    mark.to_owned()
-                } else {
-                    format!("{mark} {label}  ▾")
-                };
-                primary = primary.child(
-                    self.footer_menu_trigger(
-                        context_rescue_ui::cache_pill(cache, self.theme_palette(), text)
-                            .id("footer-cache")
-                            .children(footer_bounds_probe("cache"))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| CardTooltip(label.clone().into())).into()
-                            }),
-                        FooterMenu::Cache,
-                        footer_menu,
-                        window,
-                        cx,
+                primary.set(
+                    FooterSlot::Model,
+                    codex_hud::model_slot(
+                        name.to_owned().into(),
+                        full_label,
+                        locale,
+                        FOOTER_NAME_MAX_WIDTH,
+                        rgba(if fields.is_shell {
+                            palette.text
+                        } else {
+                            palette.model
+                        }),
                     ),
                 );
             }
-            primary = primary.children(agents).children(quota);
-            if let Some(guard_view) =
-                matou_native_desktop::context_optimizer_settings::ContextGuardHudView::from_live_hud(
-                    live, locale,
-                )
-            {
-                if let Some(session) = session {
-                    if guard_view.show_handoff_button && self.read_only.is_none() {
-                        primary = primary.child(self.footer_handoff_brief(session, cx));
-                    }
+            let context = fields
+                .live_hud
+                .as_ref()
+                .filter(|hud| hud.context_percent().is_some() || hud.has_context_window())
+                .or(fields.codex.as_ref());
+            if let Some(percent) = context.and_then(|hud| hud.context_percent()) {
+                let tokens = live["contextUsedTokens"]
+                    .as_u64()
+                    .zip(live["contextWindowSize"].as_u64());
+                primary.set(
+                    FooterSlot::Context,
+                    codex_hud::context_ring(percent, tokens, palette, dark),
+                );
+            } else if has_provider_details && context.is_some_and(|hud| hud.has_context_window()) {
+                primary.set(
+                    FooterSlot::Context,
+                    div()
+                        .flex_none()
+                        .children(footer_bounds_probe("context"))
+                        .child(footer_text(
+                            "context",
+                            locale.text("等待真实用量", "Awaiting usage"),
+                        )),
+                );
+            }
+            if let Some(cache) = cache {
+                let tooltip: SharedString = cache.cache_tooltip_label(locale).into();
+                let mark = cache.tone().mark();
+                let label = cache.compact_cache_label(locale);
+                for (slot, text) in [
+                    (FooterSlot::Cache, format!("{mark} {label}")),
+                    (FooterSlot::CacheMark, mark.to_owned()),
+                ] {
+                    let tooltip = tooltip.clone();
+                    primary.set(
+                        slot,
+                        self.footer_menu_trigger(
+                            context_rescue_ui::cache_pill(cache, self.theme_palette(), text)
+                                .id("footer-cache")
+                                .children(footer_bounds_probe("cache"))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| CardTooltip(tooltip.clone())).into()
+                                }),
+                            FooterMenu::Cache,
+                            footer_menu,
+                            window,
+                            cx,
+                        ),
+                    );
                 }
             }
-            status = status.child(primary).child(fixed);
+            if let Some(agents) = agents {
+                primary.set(FooterSlot::Agents, agents);
+            }
+            if let Some(quota) = quota {
+                primary.set(FooterSlot::Quota, quota);
+            }
+            if let Some(session) = session
+                && self.read_only.is_none()
+                && matou_native_desktop::context_optimizer_settings::ContextGuardHudView::from_live_hud(
+                    live, locale,
+                )
+                .is_some_and(|guard| guard.show_handoff_button)
+            {
+                primary.set(FooterSlot::Handoff, self.footer_handoff_brief(session, cx));
+            }
+            primary.open_menu = footer_menu
+                .filter(|popup| matches!(popup.menu, FooterMenu::Cache | FooterMenu::Quota))
+                .map(|popup| (popup.menu, cx.weak_entity()));
+            status = status
+                .child(
+                    div()
+                        .id("footer-primary")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .children(footer_bounds_probe("primary"))
+                        .child(primary),
+                )
+                .child(fixed);
         } else {
             status = status.child(
                 div()
@@ -20080,42 +20028,6 @@ impl Workspace {
         } else if self.footer_popovers.contains_key(&window.window_handle()) {
             cx.defer_in(window, Self::dismiss_footer_popover);
         }
-        status = status.child(
-            // Use the laid-out status width for model and context visibility.
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, cx| {
-                    record_footer_bounds("status", bounds);
-                    let actual_width = f32::from(bounds.size.width);
-                    let actual_content_width =
-                        actual_width - status_padding - if detached { 0. } else { 1. };
-                    measure.update(cx, |state, cx| {
-                        let actual_show_model = shows_model(actual_content_width);
-                        let actual_show_context =
-                            actual_content_width > codex_hud::CONTEXT_HIDE_BELOW;
-                        let changed = state
-                            .as_ref()
-                            .is_none_or(|measure| measure.key != measure_key)
-                            || actual_show_model != show_model
-                            || actual_show_context != show_context
-                            || cache_width(actual_content_width) != cache_visibility
-                            || (actual_content_width < FOOTER_COMPACT_STATUS_WIDTH)
-                                != (status_content_width < FOOTER_COMPACT_STATUS_WIDTH);
-                        *state = Some(FooterStatusMeasure {
-                            key: measure_key.clone(),
-                            status_content_width: actual_content_width,
-                        });
-                        if changed {
-                            cx.notify();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        );
         footer.child(status)
     }
 
@@ -23036,21 +22948,248 @@ const PERMISSION_FOOTER_PADDING_X: f32 = 20.;
 const FOOTER_COMPACT_PADDING_X: f32 = 10.;
 const FOOTER_GAP: f32 = 8.;
 const FOOTER_STATUS_PADDING_LEFT: f32 = 12.;
-const FOOTER_COMPACT_STATUS_WIDTH: f32 = 310.;
 const FOOTER_COUNT_HIDE_BELOW: f32 = 340.;
 const FOOTER_COMPACT_CONTROLS_WIDTH: f32 = 560.;
-const FOOTER_BREADCRUMB_MIN_WIDTH: f32 = 42.;
-const FOOTER_STATUS_RESERVE_WIDTH: f32 = 400.;
-const FOOTER_GIT_MAX_WIDTH: f32 = 150.;
-const FOOTER_NAME_MAX_WIDTH: f32 = 180.;
+const FOOTER_GIT_MAX_WIDTH: f32 = 94.;
+const FOOTER_NAME_MAX_WIDTH: f32 = 120.;
 const FOOTER_ENVIRONMENT_MAX_WIDTH: f32 = 150.;
 const FOOTER_SIDEBAR_WIDTH: f32 = 260.;
 const FOOTER_ACCOUNT_LABEL: &str = "Claude 账户";
 
-/// The laid-out status width after padding and the breadcrumb divider.
-struct FooterStatusMeasure {
-    key: (Pixels, SharedString, SharedString, Pixels),
-    status_content_width: f32,
+fn footer_breadcrumb_labels(
+    parent_title: Option<&str>,
+    count: usize,
+    locale: InterfaceLocale,
+) -> (String, String) {
+    (
+        parent_title
+            .unwrap_or_else(|| locale.text("根会话", "Root sessions"))
+            .to_owned(),
+        format!("· {count}"),
+    )
+}
+
+fn compact_git_label(label: &str) -> &str {
+    // A lone dirty marker after a trailing slash is not a branch name.
+    label
+        .rsplit_once('/')
+        .map(|(_, tail)| tail.trim())
+        .filter(|tail| !tail.is_empty() && *tail != "*")
+        .unwrap_or(label)
+}
+
+// Discriminants follow retention priority. Display order keeps the existing
+// positions and keyboard traversal of the independent controls.
+#[derive(Clone, Copy)]
+enum FooterSlot {
+    Permission,
+    Handoff,
+    Context,
+    Agents,
+    Cache,
+    CacheMark,
+    Model,
+    Quota,
+    Instructions,
+}
+
+impl FooterSlot {
+    const DISPLAY_ORDER: [Self; 9] = [
+        Self::Instructions,
+        Self::Permission,
+        Self::Model,
+        Self::Context,
+        Self::Cache,
+        Self::CacheMark,
+        Self::Agents,
+        Self::Quota,
+        Self::Handoff,
+    ];
+}
+
+type FooterSlotWidths = [Option<Pixels>; FooterSlot::DISPLAY_ORDER.len()];
+
+fn fit_footer_primary(
+    widths: FooterSlotWidths,
+    mut budget: Pixels,
+    gap: Pixels,
+) -> FooterSlotWidths {
+    let mut fitted = FooterSlotWidths::default();
+    let mut has_item = false;
+    for (index, width) in widths.into_iter().enumerate() {
+        let Some(width) = width else { continue };
+        if index == FooterSlot::CacheMark as usize {
+            continue;
+        }
+        let spacing = if has_item { gap } else { px(0.) };
+        let room = budget - spacing;
+        if width > room {
+            if index == FooterSlot::Cache as usize {
+                let mark = FooterSlot::CacheMark as usize;
+                if let Some(mark_width) = widths[mark].filter(|width| *width <= room) {
+                    fitted[mark] = Some(mark_width);
+                    budget -= mark_width + spacing;
+                    has_item = true;
+                    continue;
+                }
+            } else if index == FooterSlot::Model as usize && room >= px(24.) {
+                fitted[index] = Some(room);
+            }
+            break;
+        }
+        fitted[index] = Some(width);
+        budget -= width + spacing;
+        has_item = true;
+    }
+    fitted
+}
+
+/// The flex row lays out the fixed controls at their intrinsic width first.
+/// This element receives the remaining width in the same frame, including
+/// during resize. Selection never feeds back into the measured row width.
+struct FooterPrimary {
+    gap: Pixels,
+    items: [Option<AnyElement>; FooterSlot::DISPLAY_ORDER.len()],
+    open_menu: Option<(FooterMenu, WeakEntity<Workspace>)>,
+}
+
+impl IntoElement for FooterPrimary {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl FooterPrimary {
+    fn new(gap: Pixels) -> Self {
+        Self {
+            gap,
+            items: Default::default(),
+            open_menu: None,
+        }
+    }
+
+    fn set(&mut self, slot: FooterSlot, element: impl IntoElement) {
+        self.items[slot as usize] = Some(element.into_any_element());
+    }
+}
+
+impl Element for FooterPrimary {
+    type RequestLayoutState = ();
+    type PrepaintState = FooterSlotWidths;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            size: size(relative(1.).into(), relative(1.).into()),
+            ..Style::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> FooterSlotWidths {
+        let intrinsic = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let layouts = std::array::from_fn(|index| {
+            let mut layout = self.items[index].as_mut()?.request_layout(window, cx);
+            if index == FooterSlot::Model as usize {
+                let style = Style {
+                    display: Display::Flex,
+                    max_size: size(relative(1.).into(), Length::Auto),
+                    ..Style::default()
+                };
+                layout = window.request_layout(style, [layout], cx);
+            }
+            window.compute_layout(layout, intrinsic, cx);
+            Some((layout, window.layout_bounds(layout).size))
+        });
+        let widths = fit_footer_primary(
+            layouts.map(|layout| layout.map(|(_, size)| size.width)),
+            bounds.size.width,
+            self.gap,
+        );
+        let mut x = bounds.left();
+        for slot in FooterSlot::DISPLAY_ORDER {
+            let index = slot as usize;
+            let (Some(width), Some((layout, natural)), Some(item)) =
+                (widths[index], layouts[index], self.items[index].as_mut())
+            else {
+                continue;
+            };
+            let height = if width < natural.width {
+                // The model is the only slot allowed to shrink. A flex
+                // container of the assigned width lets its existing ellipsis
+                // lay out against that width before painting.
+                window.compute_layout(
+                    layout,
+                    size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
+                    cx,
+                );
+                window.layout_bounds(layout).size.height
+            } else {
+                natural.height
+            };
+            item.prepaint_at(point(x, bounds.center().y - height / 2.), window, cx);
+            x += width + self.gap;
+        }
+        if let Some((menu, owner)) = self.open_menu.take() {
+            let visible = match menu {
+                FooterMenu::Cache => {
+                    widths[FooterSlot::Cache as usize].is_some()
+                        || widths[FooterSlot::CacheMark as usize].is_some()
+                }
+                FooterMenu::Quota => widths[FooterSlot::Quota as usize].is_some(),
+                _ => true,
+            };
+            if !visible {
+                window.defer(cx, move |window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.dismiss_footer_popover(window, cx));
+                });
+            }
+        }
+        widths
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        widths: &mut FooterSlotWidths,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for slot in FooterSlot::DISPLAY_ORDER {
+            let index = slot as usize;
+            if widths[index].is_some()
+                && let Some(item) = self.items[index].as_mut()
+            {
+                item.paint(window, cx);
+            }
+        }
+    }
 }
 
 // Hidden probes install this sink before drawing a frame.
@@ -23092,14 +23231,6 @@ fn footer_text(key: &'static str, text: impl Into<SharedString>) -> UiText {
         Some(geometry) => ui_text(text).track_geometry(geometry),
         None => ui_text(text),
     }
-}
-
-fn record_footer_bounds(key: &'static str, bounds: Bounds<Pixels>) {
-    FOOTER_READINGS.with_borrow(|readings| {
-        if let Some(readings) = readings.as_ref() {
-            readings.bounds.borrow_mut().insert(key, bounds);
-        }
-    });
 }
 
 fn footer_bounds_probe(key: &'static str) -> Option<Canvas<()>> {
@@ -23317,7 +23448,6 @@ struct FooterWidths {
     breadcrumb_max: f32,
     breadcrumb_width: f32,
     status_estimate: f32,
-    status_max: f32,
 }
 
 fn footer_widths(
@@ -23337,10 +23467,10 @@ fn footer_widths(
         (PERMISSION_FOOTER_PADDING_X, FOOTER_GAP, 0.)
     };
     let footer_room = (available - 2. * padding - gap).max(0.);
-    let breadcrumb_max = (available * 0.44).min(520.);
+    let breadcrumb_max = (available * 0.24).min(240.);
     let chrome = if child_level { 39. } else { 20. };
     let count_and_chrome = count_width + chrome - breadcrumb_inset;
-    // The back arrow and count can claim more than 44% when the title's space runs out.
+    // The back arrow and count can claim more than the title limit when the title's space runs out.
     let breadcrumb_limit = if child_level {
         breadcrumb_max.max(count_and_chrome)
     } else {
@@ -23357,11 +23487,6 @@ fn footer_widths(
         breadcrumb_max,
         breadcrumb_width,
         status_estimate: (footer_room - breadcrumb_width).max(0.),
-        status_max: if child_level {
-            (footer_room - count_and_chrome - 34.).max(0.)
-        } else {
-            0.
-        },
     }
 }
 
@@ -23428,16 +23553,14 @@ mod hud_theme_and_footer_tests {
 
     #[::core::prelude::v1::test]
     fn child_footer_uses_stage_width_and_reserves_the_return_controls() {
-        let count_width = footer_text_estimate("· 12 会话");
+        let count_width = footer_text_estimate("· 12");
         let wide = footer_widths(1440., false, true, 1000., count_width, false);
-        assert_eq!(wide.breadcrumb_max, (1440. - FOOTER_SIDEBAR_WIDTH) * 0.44);
+        assert_eq!(wide.breadcrumb_max, 240.);
         assert_eq!(wide.breadcrumb_width, wide.breadcrumb_max);
-        assert!(wide.status_max > 0.);
 
         let narrow = footer_widths(780., false, true, 1000., count_width, false);
         assert!(narrow.breadcrumb_width >= count_width + 39.);
-        assert!(narrow.breadcrumb_width <= (780. - FOOTER_SIDEBAR_WIDTH) * 0.44);
-        assert!(narrow.status_max >= 0.);
+        assert!(narrow.breadcrumb_width <= (780. - FOOTER_SIDEBAR_WIDTH) * 0.24);
         assert!(narrow.status_estimate < wide.status_estimate);
 
         let tight = footer_widths(398., false, true, 1000., count_width, false);
@@ -23449,11 +23572,94 @@ mod hud_theme_and_footer_tests {
     fn detached_footer_keeps_the_full_window_width_for_status() {
         let detached = footer_widths(780., true, false, 1000., 40., false);
         assert_eq!(detached.breadcrumb_width, 0.);
-        assert_eq!(detached.breadcrumb_max, 780. * 0.44);
+        assert_eq!(detached.breadcrumb_max, 780. * 0.24);
         assert_eq!(
             detached.status_estimate,
             780. - 2. * PERMISSION_FOOTER_PADDING_X - FOOTER_GAP,
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn footer_labels_keep_the_parent_title_and_git_dirty_marker() {
+        let title = "修改灯光的每个效果的交互";
+        for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+            assert_eq!(
+                footer_breadcrumb_labels(Some(title), 2, locale),
+                (title.into(), "· 2".into())
+            );
+            assert_eq!(
+                footer_breadcrumb_labels(None, 1, locale),
+                (locale.text("根会话", "Root sessions").into(), "· 1".into())
+            );
+        }
+        for (full, compact) in [
+            (
+                "codex/default-ink-and-cream-theme*",
+                "default-ink-and-cream-theme*",
+            ),
+            ("remotes/origin/main", "main"),
+            ("main", "main"),
+            ("HEAD abc1234*", "HEAD abc1234*"),
+            ("topic/", "topic/"),
+            ("topic/*", "topic/*"),
+        ] {
+            assert_eq!(compact_git_label(full), compact, "{full}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn footer_primary_fits_complete_slots_in_priority_order() {
+        // Permission, handoff, context, agents, cache, mark, model, quota, instructions.
+        let natural = [24., 54., 40., 28., 60., 16., 120., 80., 52.].map(|width| Some(px(width)));
+        let fit = |budget| fit_footer_primary(natural, px(budget), px(6.));
+        let on = |budget| fit(budget).map(|slot| slot.is_some());
+        assert_eq!(
+            on(520.),
+            [true, true, true, true, true, false, true, true, true]
+        );
+        assert_eq!(
+            on(465.),
+            [true, true, true, true, true, false, true, true, false]
+        );
+        assert_eq!(
+            on(430.),
+            [true, true, true, true, true, false, true, false, false]
+        );
+        assert_eq!(
+            on(360.),
+            [true, true, true, true, true, false, true, false, false]
+        );
+        assert_eq!(fit(270.)[FooterSlot::Model as usize], Some(px(34.)));
+        assert_eq!(
+            on(236.),
+            [true, true, true, true, true, false, false, false, false]
+        );
+        let compact_cache = fit(224.);
+        assert_eq!(compact_cache[FooterSlot::Cache as usize], None);
+        assert_eq!(compact_cache[FooterSlot::CacheMark as usize], Some(px(16.)));
+        assert_eq!(compact_cache[FooterSlot::Model as usize], Some(px(32.)));
+        assert_eq!(
+            on(192.),
+            [true, true, true, true, false, true, false, false, false]
+        );
+        assert_eq!(
+            on(164.),
+            [true, true, true, true, false, false, false, false, false]
+        );
+        assert_eq!(
+            on(130.),
+            [true, true, true, false, false, false, false, false, false]
+        );
+        assert_eq!(on(0.), [false; 9]);
+
+        // The same actual bounds yield the same result after a resize in either direction.
+        for budget in [520., 224., 130., 0., 270., 520.] {
+            let fitted = fit(budget);
+            let used = fitted.iter().flatten().copied().map(f32::from).sum::<f32>();
+            let gaps = fitted.iter().flatten().count().saturating_sub(1);
+            assert!(used + 6. * gaps as f32 <= budget);
+            assert_eq!(fitted, fit(budget));
+        }
     }
 }
 

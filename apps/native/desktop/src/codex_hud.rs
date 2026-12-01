@@ -20,13 +20,6 @@ use super::{
 };
 use crate::ui_text::ui_text;
 
-/// `.status-priority-8` hides the model at a status content box of 210pt or less.
-pub(super) const MODEL_HIDE_BELOW: f32 = 210.;
-/// `.status-priority-7` hides the context ring at 250pt or less.
-pub(super) const CONTEXT_HIDE_BELOW: f32 = 250.;
-
-pub(super) const CACHE_ICON_BELOW: f32 = 520.;
-pub(super) const CACHE_HIDE_BELOW: f32 = 400.;
 pub(super) const HANDOFF_ESTIMATED_TOKENS: u64 = 4_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,10 +112,6 @@ impl CacheHeat {
         })
     }
 
-    pub(super) fn large(self) -> bool {
-        self.used >= matou_native_runtime::context_guard::LARGE_CONTEXT_TOKENS
-    }
-
     pub(super) fn tone(self) -> CacheTone {
         if self.cold_since.is_some() {
             CacheTone::Cold
@@ -157,7 +146,22 @@ impl CacheHeat {
         }
     }
 
-    pub(super) fn capsule_label(self, locale: InterfaceLocale) -> String {
+    pub(super) fn compact_cache_label(self, locale: InterfaceLocale) -> String {
+        if self.cold_since.is_some() {
+            return locale.text("已冷", "Cold").to_owned();
+        }
+        let hit = self.hit.map(|percent| format!("{}%", percent.round()));
+        let time = self.remaining.map(cache_time);
+        let time = time.as_deref().map(|time| time.trim_start_matches('~'));
+        match (hit, time) {
+            (Some(hit), Some(time)) => format!("{hit}·{time}"),
+            (Some(hit), None) => hit,
+            (None, Some(time)) => time.to_owned(),
+            (None, None) => locale.text("缓存", "Cache").to_owned(),
+        }
+    }
+
+    pub(super) fn cache_tooltip_label(self, locale: InterfaceLocale) -> String {
         let cache = locale.text("缓存", "Cache");
         if self.cold_since.is_some() {
             return locale.text("缓存已冷", "Cache cold").to_owned();
@@ -166,9 +170,7 @@ impl CacheHeat {
             || cache.to_owned(),
             |hit| format!("{cache} {}", cache_percent(hit)),
         );
-        if self.large()
-            && let Some(remaining) = self.remaining
-        {
+        if let Some(remaining) = self.remaining {
             label.push_str(&format!(" · {}", cache_time(remaining)));
         }
         label
@@ -227,7 +229,6 @@ const AGENT_LIST_GAP: f32 = 6.;
 /// Optional `node["codexHud"]` payload. Every field stands alone; the model
 /// falls back to `node["model"]` only when the payload object is absent.
 pub(super) struct CodexHud {
-    model: Option<SharedString>,
     full_model: Option<SharedString>,
     effort: Option<SharedString>,
     context_percent: Option<f64>,
@@ -250,26 +251,9 @@ impl CodexHud {
     }
 
     fn from_projection(node: &Value, payload: Option<&Value>, mode: &str) -> Self {
-        let mut model = payload
+        let full_model = payload
             .and_then(|hud| clean_text(&hud["model"]))
             .or_else(|| clean_text(&node["model"]));
-        let full_model = model.clone();
-        if mode == "claude-code"
-            && let Some(name) = &model
-            && let Some((prefix, rest)) = name.split_once(char::is_whitespace)
-            && prefix.eq_ignore_ascii_case("claude")
-            && !rest.trim().is_empty()
-        {
-            model = Some(rest.trim().to_owned().into());
-        }
-        if supports_details(mode)
-            && let Some(name) = &model
-        {
-            let stripped = strip_trailing_effort_label(name.as_ref());
-            if stripped.len() != name.len() {
-                model = Some(stripped.to_owned().into());
-            }
-        }
         let effort = payload
             .filter(|_| matches!(mode, "codex" | "dsh"))
             .and_then(|payload| clean_text(&payload["effort"]));
@@ -280,7 +264,6 @@ impl CodexHud {
             .and_then(|payload| payload["contextWindowSize"].as_f64())
             .filter(|window| window.is_finite() && *window > 0.);
         Self {
-            model,
             full_model,
             effort,
             context_percent,
@@ -288,12 +271,9 @@ impl CodexHud {
         }
     }
 
-    pub(super) fn model_label(&self, mode: &str) -> Option<SharedString> {
-        if supports_details(mode) {
-            self.model.clone()
-        } else {
-            self.format_model(self.model.as_ref()?)
-        }
+    pub(super) fn model_label(&self, _mode: &str) -> Option<SharedString> {
+        let model = self.full_model.as_deref()?;
+        Some(short_model_name(model).to_owned().into())
     }
 
     /// Keep the full model label, effort and context window in the tooltip.
@@ -345,15 +325,52 @@ fn strip_trailing_effort_label(model: &str) -> &str {
     }
 }
 
-pub(super) fn shows_model(mode: &str, status_width: f32) -> bool {
-    !supports_details(mode) || status_width > MODEL_HIDE_BELOW
+fn short_model_name(model: &str) -> &str {
+    let mut name = strip_trailing_effort_label(model);
+    if let Some((_, suffix)) = name.rsplit_once('/')
+        && !suffix.trim().is_empty()
+    {
+        name = suffix.trim();
+    }
+    name = model_suffix(name, &["Anthropic ", "OpenAI ", "Google ", "xAI "]).unwrap_or(name);
+    name = model_suffix(name, &["Claude ", "claude-"]).unwrap_or(name);
+    let Some(gemini) = model_suffix(name, &["Gemini ", "gemini-"]) else {
+        return name;
+    };
+    if let Some((version, variant)) = gemini.split_once([' ', '-'])
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && version.bytes().any(|byte| byte.is_ascii_digit())
+    {
+        let variant = variant.trim_start();
+        if let Some(tier) = variant.split([' ', '-']).find(|word| !word.is_empty())
+            && ![
+                "pro", "flash", "ultra", "nano", "lite", "mini", "thinking", "exp", "preview",
+                "latest",
+            ]
+            .iter()
+            .any(|word| tier.eq_ignore_ascii_case(word))
+        {
+            return variant;
+        }
+    }
+    gemini
+}
+
+fn model_suffix<'a>(name: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    prefixes.iter().find_map(|prefix| {
+        let (head, tail) = name.split_at_checked(prefix.len())?;
+        let tail = tail.trim();
+        (head.eq_ignore_ascii_case(prefix) && !tail.is_empty()).then_some(tail)
+    })
 }
 
 pub(super) fn model_slot(
     label: SharedString,
     full_label: SharedString,
     locale: InterfaceLocale,
-    max_width: Option<f32>,
+    max_width: f32,
     color: Rgba,
 ) -> Stateful<Div> {
     let tooltip = SharedString::from(format!(
@@ -366,7 +383,7 @@ pub(super) fn model_slot(
         .id("footer-name")
         .flex_shrink()
         .min_w_0()
-        .when_some(max_width, |view, width| view.max_w(px(width)))
+        .max_w(px(max_width))
         .overflow_hidden()
         .whitespace_nowrap()
         .text_ellipsis()
@@ -1344,14 +1361,8 @@ fn agents_tooltip(
         .map(|row| row.state)
         .max()
         .unwrap_or(AgentState::Other);
-    let warning = if state >= AgentState::Warning {
-        "⚠ "
-    } else {
-        ""
-    };
-    let noun = if count == 1 { "Agent" } else { "Agents" };
     Some((
-        format!("{warning}{count} {noun}"),
+        count.to_string(),
         state.badge_color(dark),
         AgentsTooltip {
             title: locale.text("子代理", "Agents"),
@@ -1372,12 +1383,8 @@ pub(super) fn agents_slot(
     Some(
         div()
             .id("footer-agents")
-            .flex_shrink_0()
-            .min_w_0()
-            .max_w(px(108.))
-            .overflow_hidden()
+            .flex_none()
             .whitespace_nowrap()
-            .text_ellipsis()
             .children(footer_bounds_probe("agents"))
             .px(px(3.))
             .py(px(1.))
@@ -1385,13 +1392,15 @@ pub(super) fn agents_slot(
             .text_color(color)
             .flex()
             .items_center()
+            .gap(px(3.))
             .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(footer_text("agents", label)),
+                svg()
+                    .path("icons/bot.svg")
+                    .size(px(12.5))
+                    .flex_none()
+                    .text_color(color),
             )
+            .child(footer_text("agents", label))
             .hover(move |style| {
                 if dark {
                     style.bg(rgba(0xffffff14))
@@ -1565,8 +1574,6 @@ mod tests {
         for mode in ["claude-code", "antigravity", "codex"] {
             let projection = CodexHud::from_live(&Value::Null, &hud, mode);
             assert!(supports_details(mode));
-            assert!(!shows_model(mode, 210.));
-            assert!(shows_model(mode, 210.01));
             assert_eq!(projection.context_percent(), None);
             assert!(projection.has_context_window());
             assert_eq!(
@@ -1586,7 +1593,7 @@ mod tests {
             }
             let (label, color, tooltip) =
                 agents_tooltip(&hud, InterfaceLocale::English, true).unwrap();
-            assert_eq!(label, "⚠ 4 Agents");
+            assert_eq!(label, "4");
             assert_eq!(color, rgb(0xf47067));
             let rows = &tooltip.rows;
             assert_eq!(rows[0].label.as_ref(), "Reader");
@@ -1767,7 +1774,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn mapped_claude_model_keeps_prefix_in_footer_and_tooltip() {
+    fn mapped_model_is_short_in_footer_and_complete_in_tooltip() {
         let hud = json!({
             "model": "Mt-Fable/sol 6.2",
             "contextWindowSize": 1_000_000
@@ -1775,7 +1782,7 @@ mod tests {
         let projection = CodexHud::from_live(&Value::Null, &hud, "claude-code");
         assert_eq!(
             projection.model_label("claude-code").unwrap().as_ref(),
-            "Mt-Fable/sol 6.2"
+            "sol 6.2"
         );
         assert_eq!(
             projection.full_model_label().unwrap().as_ref(),
@@ -1789,11 +1796,89 @@ mod tests {
         let projection = CodexHud::from_live(&Value::Null, &with_effort, "claude-code");
         assert_eq!(
             projection.model_label("claude-code").unwrap().as_ref(),
-            "Mt-Haiku/Gemini 4 Neon"
+            "Neon"
         );
         assert_eq!(
             projection.full_model_label().unwrap().as_ref(),
             "Mt-Haiku/Gemini 4 Neon (High) (1M context)"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn footer_model_names_trim_only_known_prefixes_and_preserve_gemini_tiers() {
+        for (full, short) in [
+            ("anthropic/claude-opus-5-5 (xhigh)", "opus-5-5"),
+            ("ANTHROPIC Claude Opus 5.5", "Opus 5.5"),
+            ("models/openai GPT-5.4 (High)", "GPT-5.4"),
+            ("xAI Grok", "Grok"),
+            ("Google Gemini 4 Neon", "Neon"),
+            ("gEmInI-3.8-Neon", "Neon"),
+            ("Gemini 4 Hydrogen Sonar", "Hydrogen Sonar"),
+            ("Gemini 3 Flash", "3 Flash"),
+            ("Gemini 2.5 Pro", "2.5 Pro"),
+            ("gemini-2.5-flash-thinking", "2.5-flash-thinking"),
+            ("DeepSeek V3", "DeepSeek V3"),
+            ("GLM 4.7", "GLM 4.7"),
+            ("Kimi K2", "Kimi K2"),
+            ("Claude", "Claude"),
+            ("Gemini", "Gemini"),
+            ("foo/", "foo/"),
+            ("(High)", "(High)"),
+        ] {
+            for mode in ["claude-code", "codex", "antigravity", "dsh"] {
+                let hud = CodexHud::from_live(&Value::Null, &json!({"model": full}), mode);
+                assert_eq!(hud.model_label(mode).unwrap().as_ref(), short, "{full}");
+                assert_eq!(hud.full_model_label().unwrap().as_ref(), full, "{full}");
+            }
+        }
+        let empty = CodexHud::from_node(&json!({"model": " "}));
+        assert!(empty.model_label("codex").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn cache_capsule_keeps_fraction_and_estimated_lifetime_in_tooltip() {
+        let cache = CacheHeat::from_value(&json!({
+            "usedTokens": 100,
+            "warm": true,
+            "timing": "estimate",
+            "hitRatioPercent": 99.3,
+            "remainingSec": 660,
+        }))
+        .unwrap();
+        let zh = InterfaceLocale::Chinese;
+        let en = InterfaceLocale::English;
+        assert_eq!(cache.compact_cache_label(zh), "99%·11m");
+        assert_eq!(cache.cache_tooltip_label(zh), "缓存 99.3% · ~11m");
+        assert_eq!(cache.cache_tooltip_label(en), "Cache 99.3% · ~11m");
+        let hit_only = CacheHeat {
+            hit: Some(99.5),
+            remaining: None,
+            ..cache
+        };
+        assert_eq!(hit_only.compact_cache_label(zh), "100%");
+        let expiring = CacheHeat {
+            hit: None,
+            remaining: Some(42),
+            soon: true,
+            ..cache
+        };
+        assert_eq!(expiring.compact_cache_label(en), "45s");
+        assert_eq!(expiring.cache_tooltip_label(en), "Cache · ~45s");
+        let unknown = CacheHeat {
+            hit: None,
+            remaining: None,
+            ..cache
+        };
+        assert_eq!(unknown.compact_cache_label(zh), "缓存");
+        assert_eq!(unknown.compact_cache_label(en), "Cache");
+        let cold = CacheHeat {
+            cold_since: Some(1),
+            ..cache
+        };
+        assert_eq!(cold.tone().mark(), "❄");
+        assert_eq!(cold.compact_cache_label(zh), "已冷");
+        assert_eq!(cold.compact_cache_label(en), "Cold");
+        assert_eq!(cold.cache_tooltip_label(zh), "缓存已冷");
+        assert_eq!(cold.cache_tooltip_label(en), "Cache cold");
     }
 }

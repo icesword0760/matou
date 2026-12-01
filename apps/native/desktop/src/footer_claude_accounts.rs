@@ -506,18 +506,17 @@ impl Workspace {
                 .id("footer-account")
                 .relative()
                 .flex_none()
-                .ml(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(7.))
-                .px(px(8.))
+                .gap(px(4.))
+                .px(px(4.))
                 .py(px(5.))
                 .rounded(px(5.))
                 .text_color(color)
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(compact || compact_spacing, |trigger| {
-                    trigger.ml_0().gap(px(3.)).px(px(3.))
+                    trigger.gap(px(3.)).px(px(3.))
                 })
                 .when(open, |trigger| trigger.bg(rgba(0x518ef020)))
                 .hover(|style| style.bg(rgba(0x518ef019)).text_color(rgba(0x317bdbff)))
@@ -537,7 +536,7 @@ impl Workspace {
                 .child(footer_user_icon(14., color))
                 .children((!compact).then(|| {
                     div()
-                        .max_w(px(125.))
+                        .max_w(px(92.))
                         .overflow_hidden()
                         .text_ellipsis()
                         .child(footer_text("account", label))
@@ -549,7 +548,6 @@ impl Workspace {
                         .rounded_full()
                         .bg(rgba(0xd79842ff))
                 }))
-                .children((!compact).then(|| ui_text("⌃")))
                 .children(footer_bounds_probe("account"))
                 .children(wiring_probe_bounds("footer-account".into())),
             &self.control_focus["accounts"],

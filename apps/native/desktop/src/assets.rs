@@ -29,6 +29,7 @@ impl AssetSource for NativeAssets {
             "icons/pin.svg" => include_bytes!("../assets/icons/pin.svg"),
             "icons/columns-3.svg" => include_bytes!("../assets/icons/columns-3.svg"),
             "icons/settings-2.svg" => include_bytes!("../assets/icons/settings-2.svg"),
+            "icons/bot.svg" => include_bytes!("../assets/icons/bot.svg"),
             "icons/git-branch.svg" => include_bytes!("../assets/icons/git-branch.svg"),
             "icons/network.svg" => include_bytes!("../assets/icons/network.svg"),
             "icons/git-commit-horizontal.svg" => {
