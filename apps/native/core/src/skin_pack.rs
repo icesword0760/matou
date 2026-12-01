@@ -1,0 +1,3304 @@
+//! Matou's portable skin manifest, validation, and filesystem store.
+//!
+//! Archives are inspected in memory. Entries are never extracted to disk.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Cursor, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize, de};
+use serde_json::{Value, value::RawValue};
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+pub use crate::sessions::InterfaceLocale;
+
+pub const SKIN_SCHEMA: &str = "matou-skin/v2";
+pub const SKIN_EXTENSION: &str = "matouskin";
+pub const SKIN_SPEC_FILE: &str = "SKIN_SPEC.md";
+pub const THEME_PREFERENCE_FILE: &str = "theme.json";
+pub const MAX_COMPRESSED_BYTES: usize = 15 * 1024 * 1024;
+pub const MAX_UNCOMPRESSED_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_FILES: usize = 64;
+pub const MAX_BITMAP_DIMENSION: u32 = 2560;
+pub const MAX_BITMAP_PIXELS: u64 = 12_000_000;
+pub const MIN_CONTRAST: f64 = 4.5;
+pub const REPAIRED_CONTRAST: f64 = 7.0;
+
+const MANIFEST_FILE: &str = "skin.json";
+
+/// Straight-alpha RGBA in the same byte order as the manifest's hex strings.
+#[derive(Clone, Copy)]
+struct Color(u32);
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let input = String::deserialize(deserializer)?;
+        let hex = input
+            .strip_prefix('#')
+            .filter(|hex| matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| de::Error::custom("expected #RRGGBB or #RRGGBBAA"))?;
+        let value = u32::from_str_radix(hex, 16).map_err(de::Error::custom)?;
+        Ok(Self(if hex.len() == 6 {
+            (value << 8) | 255
+        } else {
+            value
+        }))
+    }
+}
+
+impl Serialize for Color {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("#{:08X}", self.0))
+    }
+}
+
+mod optional_color {
+    use super::*;
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        Ok(Option::<Color>::deserialize(deserializer)?.map(|color| color.0))
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Option<u32>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(Color).serialize(serializer)
+    }
+}
+
+mod palette {
+    use super::*;
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u32>, D::Error> {
+        Ok(Vec::<Color>::deserialize(deserializer)?
+            .into_iter()
+            .map(|color| color.0)
+            .collect())
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &[u32],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(value.iter().copied().map(Color))
+    }
+}
+
+mod ansi_colors {
+    use super::*;
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u32; 16]>, D::Error> {
+        Ok(Option::<[Color; 16]>::deserialize(deserializer)?
+            .map(|colors| colors.map(|color| color.0)))
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Option<[u32; 16]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(|colors| colors.map(Color)).serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkinFill {
+    Solid(u32),
+    LinearGradient {
+        angle_deg: f32,
+        stops: Vec<(u32, f32)>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum FillJson {
+    Solid(Color),
+    Linear(LinearFillJson),
+}
+
+#[derive(Serialize, Deserialize)]
+struct LinearFillJson {
+    #[serde(rename = "type")]
+    kind: GradientKind,
+    #[serde(default = "default_gradient_angle")]
+    angle: f32,
+    stops: Vec<(Color, f32)>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GradientKind {
+    Linear,
+}
+
+fn default_gradient_angle() -> f32 {
+    180.0
+}
+
+impl<'de> Deserialize<'de> for SkinFill {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match FillJson::deserialize(deserializer)? {
+            FillJson::Solid(color) => Ok(Self::Solid(color.0)),
+            FillJson::Linear(gradient) => {
+                if !(0.0..=360.0).contains(&gradient.angle)
+                    || !(2..=8).contains(&gradient.stops.len())
+                    || gradient
+                        .stops
+                        .iter()
+                        .any(|(_, pos)| !(0.0..=1.0).contains(pos))
+                    || gradient
+                        .stops
+                        .windows(2)
+                        .any(|stops| stops[0].1 > stops[1].1)
+                {
+                    return Err(de::Error::custom(
+                        "linear gradient requires angle 0..=360 and 2–8 ordered stops at 0..=1",
+                    ));
+                }
+                Ok(Self::LinearGradient {
+                    angle_deg: gradient.angle,
+                    stops: gradient
+                        .stops
+                        .into_iter()
+                        .map(|(color, pos)| (color.0, pos))
+                        .collect(),
+                })
+            }
+        }
+    }
+}
+
+impl Serialize for SkinFill {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Solid(color) => Color(*color).serialize(serializer),
+            Self::LinearGradient { angle_deg, stops } => FillJson::Linear(LinearFillJson {
+                kind: GradientKind::Linear,
+                angle: *angle_deg,
+                stops: stops
+                    .iter()
+                    .map(|&(color, pos)| (Color(color), pos))
+                    .collect(),
+            })
+            .serialize(serializer),
+        }
+    }
+}
+
+// Keep the typed fields, authoring guide, and public override path list in sync.
+macro_rules! skin_zones {
+    ($(
+        $zone:ident: $spec:ident, $label:literal {
+            colors { $($color:ident),* $(,)? }
+            $($(#[$attribute:meta])* $field:ident: $ty:ty => $description:literal),* $(,)?
+        }
+    )*) => {
+        #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct SkinZones {
+            $(pub $zone: $spec,)*
+        }
+
+        impl SkinZones {
+            fn coverage(&self) -> (usize, usize) {
+                ([$(self.$zone != $spec::default()),*].into_iter().filter(|used| *used).count(), ZONE_FIELDS.len())
+            }
+        }
+
+        $(
+            #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+            #[serde(default)]
+            pub struct $spec {
+                $(#[serde(with = "optional_color", skip_serializing_if = "Option::is_none")]
+                pub $color: Option<u32>,)*
+                $($(#[$attribute])*
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub $field: Option<$ty>,)*
+            }
+        )*
+
+        pub const OVERRIDE_PATHS: &[&str] = &[
+            $($(concat!("zones.", stringify!($zone), ".", stringify!($color)),)*
+              $(concat!("zones.", stringify!($zone), ".", stringify!($field)),)*)*
+            "zones.notification_drawer.frame.enabled",
+            "zones.notification_drawer.frame.stroke",
+            "zones.notification_drawer.frame.stroke_width",
+            "zones.notification_drawer.frame.inset",
+            "zones.notification_drawer.frame.cut_size",
+            "zones.notification_drawer.frame.top_left_accent",
+            "zones.notification_drawer.frame.header_divider_notch",
+            "zones.notification_drawer.frame.footer_divider_gap",
+        ];
+
+        const ZONE_FIELDS: &[ZoneFields] = &[
+            $(ZoneFields {
+                name: stringify!($zone),
+                label: $label,
+                colors: &[$(stringify!($color)),*],
+                other: &[$((stringify!($field), $description)),*],
+            },)*
+        ];
+    }
+}
+
+struct ZoneFields {
+    name: &'static str,
+    label: &'static str,
+    colors: &'static [&'static str],
+    other: &'static [(&'static str, &'static str)],
+}
+
+skin_zones! {
+    sidebar: SidebarSpec, "侧栏 / Sidebar" {
+        colors {
+            text, muted, workspace_text, task_text, task_hover_bg, task_active_bg, task_active_text,
+            icon, icon_muted, accent_icon, unread_dot, badge_bg, badge_text, bell_badge_border,
+            divider, footer_text, footer_active_bg, footer_active_text, scrollbar_thumb, scrollbar_track,
+        }
+        backdrop: SidebarBackdrop => "`solid` 实色背板 / `vibrant` 系统材质",
+        background: SkinFill => "填充 / Fill",
+        active_rail: SkinFill => "活动项光条填充 / Active rail fill",
+        active_rail_width: f32 => "光条宽度，逻辑像素 / Logical px",
+    }
+    topbar: TopbarSpec, "顶栏 / Top bar" {
+        colors {
+            background, text, muted, path_text, active_tab_bg, active_tab_text, tab_hover_bg,
+            tab_unread_dot, close_hover_bg, add_bg, add_hover_bg, border, icon, icon_hover_bg,
+            icon_active_bg, icon_active_fg, window_controls_fg, window_controls_hover_bg,
+            window_controls_close_hover_bg, window_controls_close_hover_fg,
+        }
+    }
+    canvas: CanvasSpec, "主画布 / Canvas" {
+        colors { split_divider }
+        background: SkinFill => "填充 / Fill",
+    }
+    card: CardSpec, "任务卡片 / Task card" {
+        colors {
+            header_bg, header_border_bottom, title_text, title_unread_text, provider_mark,
+            header_icon, header_icon_hover_bg, env_pill_bg, env_pill_text, unread_pill_bg,
+            unread_pill_text, body_bg, border_normal, border_focused, border_unread,
+            border_unread_focused, shadow_normal, shadow_unread,
+        }
+        radius: f32 => "圆角，逻辑像素 / Logical px",
+        border_width: f32 => "描边宽度，逻辑像素 / Logical px",
+    }
+    terminal: TerminalSpec, "终端 / Terminal" {
+        colors {
+            background, foreground, cursor, cursor_accent, selection_background,
+            selection_foreground, search_match_bg, search_active_bg, scrollbar_thumb, scrollbar_track,
+        }
+        cursor_style: SkinCursorStyle => "`bar` / `block` / `underline` / `block-hollow`",
+        #[serde(with = "ansi_colors")]
+        ansi: [u32; 16] => "固定 16 个颜色，普通 8 色在前、亮色 8 色在后 / Normal 8 then bright 8",
+    }
+    history: HistorySpec, "历史 / History" {
+        colors {
+            background, text, muted, quote_bg, quote_border, code_bg, code_text, link_text,
+            divider, selection_bg,
+        }
+    }
+    settings: SettingsSpec, "设置 / Settings" {
+        colors {
+            background, nav_bg, nav_text, nav_active_bg, nav_active_text, card_bg, card_muted_bg,
+            text, muted, line, line_strong, primary_text, primary_shadow, secondary_btn_bg,
+            secondary_btn_hover_bg, secondary_btn_border, secondary_btn_text, table_header_bg,
+            table_header_text, badge_warm_bg, badge_warm_text, badge_cool_bg, badge_cool_text,
+            input_bg, input_border, input_focus_border, input_focus_ring, input_text,
+        }
+        primary_fill: SkinFill => "主按钮填充 / Primary button fill",
+        primary_hover_fill: SkinFill => "主按钮悬停填充 / Primary button hover fill",
+        table_header_radius: f32 => "表头圆角，逻辑像素 / Logical px",
+    }
+    notification_drawer: NotificationDrawerSpec, "通知抽屉 / Notification drawer" {
+        colors {
+            shadow, title_text, icon, icon_hover_bg, card_bg, card_border, card_source_text,
+            card_title_text, card_body_text, card_time_text, scrollbar_thumb, scrollbar_track,
+            switch_on_bg, switch_off_bg, switch_knob, footer_text,
+        }
+        background: SkinFill => "抽屉背板填充 / Drawer fill",
+        outer_radius: f32 => "外壳圆角，逻辑像素 / Logical px",
+        card_radius: f32 => "通知卡圆角，逻辑像素 / Logical px",
+        frame: NotificationDrawerFrameSpec => "45° 切角内框 / Chamfered inner frame",
+    }
+    popover: PopoverSpec, "通用浮层 / Popover" {
+        colors {
+            background, border, shadow, text, muted, hover_bg, selected_bg, selected_text,
+            danger_text, danger_hover_bg,
+        }
+    }
+    footer: FooterSpec, "底栏 / Footer" {
+        colors {
+            background, top_line, text, muted, divider, accent, branch_text, cache_pill_bg,
+            cache_pill_border, cache_pill_text, cache_pill_dot,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SidebarBackdrop {
+    Solid,
+    Vibrant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkinCursorStyle {
+    Bar,
+    Block,
+    Underline,
+    BlockHollow,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationDrawerFrameSpec {
+    pub enabled: Option<bool>,
+    #[serde(with = "optional_color", skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<u32>,
+    pub stroke_width: Option<f32>,
+    pub inset: Option<f32>,
+    pub cut_size: Option<f32>,
+    pub top_left_accent: Option<bool>,
+    pub header_divider_notch: Option<bool>,
+    pub footer_divider_gap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecorationAnchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecorationFit {
+    Contain,
+    Cover,
+    Fill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FadeBottomSpec {
+    pub start: f32,
+    pub end: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DecorationTintSpec {
+    #[serde(with = "required_color")]
+    pub color: u32,
+    pub strength: f32,
+}
+
+mod required_color {
+    use super::*;
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        Color::deserialize(d).map(|color| color.0)
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(color: &u32, s: S) -> Result<S::Ok, S::Error> {
+        Color(*color).serialize(s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecorationLayerSpec {
+    pub src: String,
+    pub anchor: Option<DecorationAnchor>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub scale: Option<f32>,
+    pub offset: Option<[f32; 2]>,
+    pub opacity: Option<f32>,
+    pub fit: Option<DecorationFit>,
+    pub fade_bottom: Option<FadeBottomSpec>,
+    pub tint: Option<DecorationTintSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TopbarDecalSlot {
+    TrailingSpace,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopbarDecalSpec {
+    pub src: String,
+    pub slot: Option<TopbarDecalSlot>,
+    pub height: Option<f32>,
+    pub min_free_width: Option<f32>,
+    pub margin_right: Option<f32>,
+    pub opacity: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsDecalSpec {
+    pub src: String,
+    pub anchor: Option<DecorationAnchor>,
+    pub height: Option<f32>,
+    pub min_free_width: Option<f32>,
+    pub margin_right: Option<f32>,
+    pub opacity: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DrawerDecorationKind {
+    HeaderArt,
+    FooterDecal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawerDecorationSpec {
+    pub kind: DrawerDecorationKind,
+    #[serde(flatten)]
+    pub layer: DecorationLayerSpec,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkinDecorations {
+    pub sidebar: Vec<DecorationLayerSpec>,
+    pub topbar: Vec<TopbarDecalSpec>,
+    pub settings_header: Vec<SettingsDecalSpec>,
+    pub notification_drawer: Vec<DrawerDecorationSpec>,
+    pub canvas: Vec<DecorationLayerSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkinManifest {
+    pub schema: String,
+    pub id: Option<String>,
+    pub name: String,
+    pub author: Option<String>,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    #[serde(default, with = "palette")]
+    pub palette_summary: Vec<u32>,
+    /// Contains the effective values of recognized overrides.
+    #[serde(default)]
+    pub zones: SkinZones,
+    #[serde(default)]
+    pub decorations: SkinDecorations,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedSkinPack {
+    pub id: String,
+    pub manifest: SkinManifest,
+    /// Non-manifest entries keyed by normalized, case-sensitive archive path.
+    pub assets: HashMap<String, Vec<u8>>,
+    pub raw_zip_bytes: Vec<u8>,
+    pub audit: SkinAuditReport,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinAuditReport {
+    pub security_ok: bool,
+    pub zone_coverage: (usize, usize),
+    pub contrast_warnings: Vec<ContrastWarning>,
+    pub unknown_override_paths: Vec<String>,
+    pub asset_statuses: Vec<AssetStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetStatus {
+    pub path: String,
+    pub bytes: usize,
+    pub dimensions: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContrastWarning {
+    pub field_path: String,
+    pub ratio: f64,
+    /// Opaque composite background at the worst stop.
+    pub background_color: u32,
+    /// The declared (possibly translucent) foreground.
+    pub foreground_color: u32,
+    pub hint_zh: &'static str,
+    pub hint_en: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkinPackErrorKind {
+    InvalidId,
+    InvalidZip,
+    ResourceLimit,
+    UnsafePath,
+    DuplicateEntry,
+    UnsupportedEntry,
+    MissingManifest,
+    InvalidManifest,
+    InvalidBitmap,
+    UnsafeSvg,
+    InvalidAssetReference,
+    ContrastUnrepairable,
+    Conflict,
+    Io,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinPackError {
+    pub kind: SkinPackErrorKind,
+    pub entry: Option<String>,
+    pub field_path: Option<String>,
+    /// One-based source location when the diagnostic comes from text.
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub best_contrast_ratio: Option<f64>,
+    pub message_zh: String,
+    pub message_en: String,
+}
+
+impl SkinPackError {
+    fn new(kind: SkinPackErrorKind, zh: &str, en: &str) -> Self {
+        Self {
+            kind,
+            entry: None,
+            field_path: None,
+            line: None,
+            column: None,
+            best_contrast_ratio: None,
+            message_zh: zh.into(),
+            message_en: en.into(),
+        }
+    }
+
+    fn entry(mut self, path: &str) -> Self {
+        self.entry = Some(path.into());
+        self
+    }
+
+    fn field(mut self, path: &str) -> Self {
+        self.field_path = Some(path.into());
+        self
+    }
+
+    fn location(mut self, line: usize, column: usize) -> Self {
+        self.line = (line > 0).then_some(line);
+        self.column = (column > 0).then_some(column);
+        self
+    }
+
+    fn offset(self, source: &str, offset: usize) -> Self {
+        let prefix = &source[..offset];
+        self.location(
+            1 + prefix.bytes().filter(|b| *b == b'\n').count(),
+            1 + prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count(),
+        )
+    }
+
+    fn detail(mut self, detail: impl fmt::Display) -> Self {
+        use fmt::Write as _;
+        let _ = write!(self.message_zh, "（{detail}）");
+        let _ = write!(self.message_en, " ({detail})");
+        self
+    }
+
+    fn io(error: io::Error) -> Self {
+        Self::new(
+            SkinPackErrorKind::Io,
+            "无法读写皮肤文件。",
+            "Could not read or write the skin file.",
+        )
+        .detail(error)
+    }
+
+    pub fn diagnostic(&self, locale: InterfaceLocale) -> String {
+        let mut output = match locale {
+            InterfaceLocale::Chinese => self.message_zh.clone(),
+            InterfaceLocale::English => self.message_en.clone(),
+        };
+        if let Some(entry) = &self.entry {
+            output.push_str(&format!(" [{entry}"));
+            if let Some(line) = self.line {
+                output.push_str(&format!(":{line}"));
+                if let Some(column) = self.column {
+                    output.push_str(&format!(":{column}"));
+                }
+            }
+            output.push(']');
+        }
+        if let Some(field) = &self.field_path {
+            output.push_str(&format!(" ({field})"));
+        }
+        output
+    }
+}
+
+impl fmt::Display for SkinPackError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.diagnostic(InterfaceLocale::English))
+    }
+}
+
+impl std::error::Error for SkinPackError {}
+
+fn is_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) || stem
+        .strip_prefix("com")
+        .or_else(|| stem.strip_prefix("lpt"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+pub fn is_valid_skin_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        && !is_reserved_name(id)
+}
+
+fn invalid_id(id: &str) -> SkinPackError {
+    SkinPackError::new(
+        SkinPackErrorKind::InvalidId,
+        "皮肤 ID 须为 1–64 位小写 ASCII 字母、数字、下划线或连字符，且不能以连字符开头或使用系统保留名。",
+        "Use 1–64 lowercase ASCII letters, digits, underscores or hyphens for the skin ID. Avoid leading hyphens and reserved names.",
+    ).detail(id)
+}
+
+fn normalize_archive_path(name: &str) -> Option<String> {
+    if name.starts_with(['/', '\\']) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in name.split(['/', '\\']) {
+        if matches!(part, "" | ".") {
+            continue;
+        }
+        if part == ".."
+            || part.ends_with(['.', ' '])
+            || part.starts_with(' ')
+            || part
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            || is_reserved_name(part)
+        {
+            return None;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn archive_path_key(name: &str) -> String {
+    let folded = name.to_uppercase().to_lowercase();
+    icu_normalizer::ComposingNormalizer::new_nfc()
+        .normalize(&folded)
+        .into_owned()
+}
+
+fn invalid_zip(detail: impl fmt::Display) -> SkinPackError {
+    SkinPackError::new(
+        SkinPackErrorKind::InvalidZip,
+        "皮肤包不是完整、有效的 ZIP 文件，请重新打包。",
+        "The skin pack is not a complete, valid ZIP archive. Repack it.",
+    )
+    .detail(detail)
+}
+
+fn limit(zh: &str, en: &str) -> SkinPackError {
+    SkinPackError::new(SkinPackErrorKind::ResourceLimit, zh, en)
+}
+
+fn unsafe_path(path: &str) -> SkinPackError {
+    SkinPackError::new(
+        SkinPackErrorKind::UnsafePath,
+        "使用包内相对路径与普通文件，移除路径穿越或符号链接。",
+        "Use relative archive paths and regular files. Remove traversal or symbolic links.",
+    )
+    .entry(path)
+}
+
+fn le16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(offset..)?.first_chunk().copied()?,
+    ))
+}
+
+fn le32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..)?.first_chunk().copied()?,
+    ))
+}
+
+fn le64(bytes: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        bytes.get(offset..)?.first_chunk().copied()?,
+    ))
+}
+
+fn zip_end_directory(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    const END_SIZE: usize = 22;
+    let latest = bytes.len().checked_sub(END_SIZE)?;
+    let earliest = latest.saturating_sub(u16::MAX as usize);
+    let end = (earliest..=latest).rev().find(|&pos| {
+        bytes[pos..].starts_with(b"PK\x05\x06")
+            && le16(bytes, pos + 20)
+                .is_some_and(|len| pos + END_SIZE + usize::from(len) == bytes.len())
+    })?;
+    let end_block = &bytes[end..];
+    if le32(end_block, 4)? != 0 || le16(end_block, 8)? != le16(end_block, 10)? {
+        return None;
+    }
+    // Support standard ZIP64 metadata as well as ordinary ZIP and ZIP64 local extra fields.
+    if let Some(locator) = bytes[..end]
+        .len()
+        .checked_sub(20)
+        .filter(|&pos| bytes[pos..].starts_with(b"PK\x06\x07"))
+    {
+        let end64 = usize::try_from(le64(bytes, locator + 8)?).ok()?;
+        let record = bytes.get(end64..locator)?;
+        if le32(bytes, locator + 4)? != 0
+            || le32(bytes, locator + 16)? != 1
+            || !record.starts_with(b"PK\x06\x06")
+            || usize::try_from(le64(record, 4)?).ok()?.checked_add(12)? != record.len()
+            || le64(record, 16)? != 0
+            || le64(record, 24)? != le64(record, 32)?
+        {
+            return None;
+        }
+        let start = usize::try_from(le64(record, 48)?).ok()?;
+        let size = usize::try_from(le64(record, 40)?).ok()?;
+        let count = usize::try_from(le64(record, 32)?).ok()?;
+        return (start.checked_add(size)? == end64).then_some((start, end64, count));
+    }
+    let start = le32(end_block, 16)? as usize;
+    let size = le32(end_block, 12)? as usize;
+    let count = le16(end_block, 10)? as usize;
+    (start.checked_add(size)? == end).then_some((start, end, count))
+}
+
+/// The ZIP reader collapses identical names in its index. Count the actual
+/// records before opening it, including names later collapsed by that index.
+fn preflight_zip_directory(bytes: &[u8]) -> Result<(usize, usize), SkinPackError> {
+    let (start, end, declared_count) =
+        zip_end_directory(bytes).ok_or_else(|| invalid_zip("invalid end of central directory"))?;
+    let mut directory = &bytes[start..end];
+    let mut count = 0;
+    let mut file_count = 0;
+    while !directory.is_empty() {
+        let header = directory
+            .get(..46)
+            .filter(|header| header.starts_with(b"PK\x01\x02"))
+            .ok_or_else(|| invalid_zip("invalid central directory record"))?;
+        let name_len = le16(header, 28).unwrap() as usize;
+        let extra_len = le16(header, 30).unwrap() as usize;
+        let comment_len = le16(header, 32).unwrap() as usize;
+        let name = directory
+            .get(46..46 + name_len)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| invalid_zip("invalid entry name length"))?;
+        count += 1;
+        if !name.ends_with(b"/") && !name.ends_with(b"\\") {
+            file_count += 1;
+        }
+        // Directory records do not consume the file budget. Bound their count
+        // separately before handing the central directory to the ZIP index.
+        if file_count > MAX_FILES || count - file_count > MAX_FILES {
+            return Err(limit(
+                "包内最多允许 64 个文件及 64 条目录记录。",
+                "A skin pack may contain up to 64 files and 64 directory records.",
+            ));
+        }
+        directory = directory
+            .get(46 + name_len + extra_len + comment_len..)
+            .ok_or_else(|| invalid_zip("truncated central directory record"))?;
+    }
+    if count != declared_count {
+        return Err(invalid_zip("incorrect entry count"));
+    }
+    Ok((start, count))
+}
+
+fn open_zip(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, SkinPackError> {
+    if bytes.len() > MAX_COMPRESSED_BYTES {
+        return Err(limit(
+            "压缩包大小超过 15 MiB。",
+            "The compressed pack exceeds 15 MiB.",
+        ));
+    }
+    let (start, count) = preflight_zip_directory(bytes)?;
+    let archive = ZipArchive::new(Cursor::new(bytes)).map_err(invalid_zip)?;
+    if archive.central_directory_start() != start as u64 {
+        return Err(invalid_zip("ambiguous central directory"));
+    }
+    if archive.len() != count {
+        return Err(duplicate_entry(None));
+    }
+    Ok(archive)
+}
+
+fn duplicate_entry(path: Option<&str>) -> SkinPackError {
+    let error = SkinPackError::new(
+        SkinPackErrorKind::DuplicateEntry,
+        "包内存在重名条目。请检查大小写和路径归一化后的名字。",
+        "The pack contains duplicate entries. Check case and normalized paths.",
+    );
+    match path {
+        Some(path) => error.entry(path),
+        None => error,
+    }
+}
+
+fn checked_entry_range(
+    bytes: &[u8],
+    entry: &zip::read::ZipFile<'_, Cursor<&[u8]>>,
+    directory_start: u64,
+) -> Result<std::ops::Range<u64>, SkinPackError> {
+    let inconsistent =
+        || invalid_zip("local header does not match the directory").entry(entry.name());
+    let start = entry.header_start();
+    let local = bytes.get(start as usize..).ok_or_else(inconsistent)?;
+    let name_len = le16(local, 26).ok_or_else(inconsistent)? as usize;
+    let method = if entry.compression() == CompressionMethod::Stored {
+        0
+    } else {
+        8
+    };
+    let local_flags = le16(local, 6).ok_or_else(inconsistent)?;
+    let central = bytes
+        .get(entry.central_header_start() as usize..)
+        .ok_or_else(inconsistent)?;
+    let central_flags = le16(central, 8).ok_or_else(inconsistent)?;
+    let central_name_len = le16(central, 28).ok_or_else(inconsistent)? as usize;
+    let central_name = central
+        .get(46..46 + central_name_len)
+        .ok_or_else(inconsistent)?;
+    if normalize_archive_path(&String::from_utf8_lossy(central_name)).is_none() {
+        return Err(unsafe_path(entry.name()));
+    }
+    if !local.starts_with(b"PK\x03\x04")
+        || le16(local, 8) != Some(method)
+        || local_flags != central_flags
+        || local.get(30..30 + name_len) != Some(central_name)
+        || (central_flags & (1 << 11) != 0 && std::str::from_utf8(central_name).is_err())
+    {
+        return Err(inconsistent());
+    }
+    let end = entry
+        .data_start()
+        .checked_add(entry.compressed_size())
+        .filter(|&end| end <= directory_start)
+        .ok_or_else(inconsistent)?;
+    Ok(start..end)
+}
+
+fn read_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, SkinPackError> {
+    let mut archive = open_zip(bytes)?;
+    let directory_start = archive.central_directory_start();
+    let mut paths = HashSet::new();
+    let mut ranges = Vec::<std::ops::Range<u64>>::new();
+    let mut entries = HashMap::new();
+    let mut remaining = MAX_UNCOMPRESSED_BYTES;
+    let mut file_count = 0;
+    for index in 0..archive.len() {
+        let (name, path, is_dir, len, crc) = {
+            let entry = archive.by_index_raw(index).map_err(invalid_zip)?;
+            let name = entry.name();
+            let path = normalize_archive_path(name).ok_or_else(|| unsafe_path(name))?;
+            if entry.is_symlink()
+                || entry.unix_mode().is_some_and(|mode| {
+                    let kind = mode & 0o170000;
+                    kind != 0 && kind != if entry.is_dir() { 0o040000 } else { 0o100000 }
+                })
+            {
+                return Err(unsafe_path(name));
+            }
+            if !paths.insert(archive_path_key(&path)) {
+                return Err(duplicate_entry(Some(name)));
+            }
+            if !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            ) || entry.encrypted()
+            {
+                return Err(SkinPackError::new(
+                    SkinPackErrorKind::UnsupportedEntry,
+                    "ZIP 条目必须未加密，且仅使用 Stored 或 Deflate 压缩。",
+                    "ZIP entries must be unencrypted and use Stored or Deflate compression.",
+                )
+                .entry(name));
+            }
+            let range = checked_entry_range(bytes, &entry, directory_start)?;
+            if ranges
+                .iter()
+                .any(|previous| range.start < previous.end && previous.start < range.end)
+            {
+                return Err(invalid_zip("overlapping ZIP entries").entry(name));
+            }
+            ranges.push(range);
+            let len = usize::try_from(entry.size())
+                .ok()
+                .filter(|&len| len <= remaining)
+                .ok_or_else(|| {
+                    limit(
+                        "解压后的总大小超过 24 MiB。",
+                        "The total uncompressed size exceeds 24 MiB.",
+                    )
+                    .entry(name)
+                })?;
+            (name.to_owned(), path, entry.is_dir(), len, entry.crc32())
+        };
+        if is_dir {
+            if len != 0 {
+                return Err(invalid_zip("a directory record contains file data").entry(&name));
+            }
+        } else {
+            file_count += 1;
+            if file_count > MAX_FILES {
+                return Err(limit(
+                    "包内最多允许 64 个文件。",
+                    "A skin pack may contain up to 64 files.",
+                ));
+            }
+            if !matches!(
+                extension(&path).as_str(),
+                "json" | "png" | "jpg" | "jpeg" | "webp" | "svg"
+            ) {
+                return Err(SkinPackError::new(
+                    SkinPackErrorKind::UnsupportedEntry,
+                    "仅接受 .json、.png、.webp、.jpg、.jpeg、.svg 文件。",
+                    "Use only .json, .png, .webp, .jpg, .jpeg or .svg files.",
+                )
+                .entry(&name));
+            }
+        }
+        let entry = archive
+            .by_index(index)
+            .map_err(|error| invalid_zip(error).entry(&name))?;
+        let mut contents = Vec::new();
+        entry
+            .take(len as u64 + 1)
+            .read_to_end(&mut contents)
+            .map_err(|error| invalid_zip(error).entry(&name))?;
+        if contents.len() != len || crc32fast::hash(&contents) != crc {
+            return Err(invalid_zip("size or checksum differs from the directory").entry(&name));
+        }
+        remaining -= len;
+        if !is_dir {
+            entries.insert(path, contents);
+        }
+    }
+    Ok(entries)
+}
+
+fn extension(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn manifest_error() -> SkinPackError {
+    SkinPackError::new(
+        SkinPackErrorKind::InvalidManifest,
+        "请修正 skin.json 的字段值或 JSON 格式。",
+        "Correct the field value or JSON syntax in skin.json.",
+    )
+    .entry(MANIFEST_FILE)
+}
+
+fn text_entry<'a>(
+    path: &str,
+    bytes: &'a [u8],
+    kind: SkinPackErrorKind,
+) -> Result<&'a str, SkinPackError> {
+    std::str::from_utf8(bytes).map_err(|error| {
+        let prefix = std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap();
+        SkinPackError::new(kind, "文件必须使用 UTF-8 编码。", "The file must be UTF-8.")
+            .entry(path)
+            .offset(prefix, prefix.len())
+    })
+}
+
+fn json_error(error: serde_json::Error) -> SkinPackError {
+    manifest_error()
+        .location(error.line(), error.column())
+        .detail(error)
+}
+
+fn locate_json_value(error: SkinPackError, source: &str, path: &[&str]) -> SkinPackError {
+    fn find<'a>(source: &'a str, path: &[&str]) -> Option<&'a str> {
+        let mut value: &RawValue = serde_json::from_str(source).ok()?;
+        for segment in path {
+            let json = value.get();
+            value = if json.starts_with('[') {
+                let index: usize = segment.parse().ok()?;
+                *serde_json::from_str::<Vec<&RawValue>>(json)
+                    .ok()?
+                    .get(index)?
+            } else {
+                *serde_json::from_str::<HashMap<String, &RawValue>>(json)
+                    .ok()?
+                    .get(*segment)?
+            };
+        }
+        Some(value.get())
+    }
+
+    match find(source, path) {
+        Some(value) => error.offset(source, value.as_ptr() as usize - source.as_ptr() as usize),
+        None => error,
+    }
+}
+
+fn read_manifest(source: &str) -> Result<SkinManifest, SkinPackError> {
+    let root = source.trim_start();
+    if !root.starts_with('{') {
+        return Err(manifest_error()
+            .detail("the manifest must be a JSON object")
+            .offset(source, source.len() - root.len()));
+    }
+    let mut manifest: SkinManifest = serde_json::from_str(source).map_err(json_error)?;
+    if manifest.schema != SKIN_SCHEMA {
+        return Err(locate_json_value(
+            manifest_error()
+                .field("schema")
+                .detail("expected matou-skin/v2"),
+            source,
+            &["schema"],
+        ));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err(locate_json_value(
+            manifest_error()
+                .field("name")
+                .detail("name must not be blank"),
+            source,
+            &["name"],
+        ));
+    }
+    if let Some(id) = manifest.id.as_deref().filter(|id| !is_valid_skin_id(id)) {
+        return Err(locate_json_value(
+            invalid_id(id).entry(MANIFEST_FILE).field("id"),
+            source,
+            &["id"],
+        ));
+    }
+
+    // Deserialize once more only when a whitelisted override needs validation.
+    // Use the same typed fields for base values and overrides.
+    let mut zones = None;
+    for (path, value) in &manifest.overrides {
+        if let Some(parts) = override_parts(path) {
+            let mut patch = Value::Null;
+            set_json_path(&mut patch, &parts, value.clone());
+            serde_json::from_value::<SkinZones>(patch).map_err(|error| {
+                locate_json_value(
+                    manifest_error().field(path).detail(error),
+                    source,
+                    &["overrides", path],
+                )
+            })?;
+            let zones = zones.get_or_insert_with(|| serde_json::to_value(&manifest.zones).unwrap());
+            set_json_path(zones, &parts, value.clone());
+        }
+    }
+    if let Some(zones) = zones {
+        manifest.zones = serde_json::from_value(zones).map_err(json_error)?;
+    }
+    Ok(manifest)
+}
+
+fn override_parts(path: &str) -> Option<Vec<&str>> {
+    OVERRIDE_PATHS
+        .contains(&path)
+        .then(|| path.split('.').skip(1).collect())
+}
+
+fn set_json_path(value: &mut Value, parts: &[&str], new_value: Value) {
+    let mut target = value;
+    for part in parts {
+        if !target.is_object() {
+            *target = Value::Object(serde_json::Map::new());
+        }
+        target = target
+            .as_object_mut()
+            .unwrap()
+            .entry(*part)
+            .or_insert(Value::Null);
+    }
+    *target = new_value;
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR") {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut remaining = bytes.strip_prefix(b"\xff\xd8")?;
+    loop {
+        remaining = remaining.strip_prefix(b"\xff")?;
+        while let Some(rest) = remaining.strip_prefix(b"\xff") {
+            remaining = rest;
+        }
+        let (marker, rest) = remaining.split_first()?;
+        if matches!(marker, 0x00 | 0xd0..=0xda) {
+            return None;
+        }
+        if *marker == 0x01 {
+            remaining = rest;
+            continue;
+        }
+        let size = u16::from_be_bytes(*rest.first_chunk()?) as usize;
+        let segment = rest.get(2..size)?;
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let components = *segment.get(5)? as usize;
+            if components == 0 || segment.len() != 6 + 3 * components {
+                return None;
+            }
+            let height = u16::from_be_bytes(segment[1..3].try_into().ok()?);
+            let width = u16::from_be_bytes(segment[3..5].try_into().ok()?);
+            return Some((width.into(), height.into()));
+        }
+        remaining = rest.get(size..)?;
+    }
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    let size = (le32(bytes, 4)? as usize).checked_add(8)?;
+    let chunk_size = le32(bytes, 16)? as usize;
+    let end = 20usize
+        .checked_add(chunk_size)?
+        .checked_add(chunk_size % 2)?;
+    if size > bytes.len() || end > size {
+        return None;
+    }
+    let data = bytes.get(20..20 + chunk_size)?;
+    match bytes.get(12..16)? {
+        b"VP8 " if data.first()? & 1 == 0 && data.get(3..6)? == b"\x9d\x01\x2a" => Some((
+            (le16(data, 6)? & 0x3fff).into(),
+            (le16(data, 8)? & 0x3fff).into(),
+        )),
+        b"VP8L" if data.first() == Some(&0x2f) => {
+            let packed = le32(data, 1)?;
+            (packed >> 29 == 0).then_some(((packed & 0x3fff) + 1, ((packed >> 14) & 0x3fff) + 1))
+        }
+        b"VP8X" if data.len() == 10 => {
+            let width = u32::from_le_bytes([data[4], data[5], data[6], 0]) + 1;
+            let height = u32::from_le_bytes([data[7], data[8], data[9], 0]) + 1;
+            Some((width, height))
+        }
+        _ => None,
+    }
+}
+
+fn svg_error() -> SkinPackError {
+    SkinPackError::new(
+        SkinPackErrorKind::UnsafeSvg,
+        "SVG 必须是静态离线图形，使用包内图形文件与 SVG 内部片段引用。",
+        "Use a static, offline SVG with local fragment references and separate image files.",
+    )
+}
+
+fn svg_local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn svg_name_length(input: &str) -> usize {
+    input
+        .bytes()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b':' | b'.'))
+        .count()
+}
+
+fn svg_fragment(value: &str) -> bool {
+    value.trim().strip_prefix('#').is_some_and(|id| {
+        !id.is_empty()
+            && !id.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '\'' | '"' | ')' | '(' | '<' | '>')
+            })
+    })
+}
+
+/// Predefined XML characters and numeric character references are decoded
+/// before examining any attribute or stylesheet for resource references.
+fn decode_xml(value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let Some(first) = value.find('&') else {
+        return Some(value.into());
+    };
+    let mut output = value[..first].to_owned();
+    let mut remaining = &value[first..];
+    while let Some(reference) = remaining.strip_prefix('&') {
+        let (entity, tail) = reference.split_once(';')?;
+        let resolved = match entity {
+            "amp" => '&',
+            "apos" => '\'',
+            "quot" => '"',
+            "lt" => '<',
+            "gt" => '>',
+            _ => {
+                let (digits, radix) = if let Some(hex) = entity.strip_prefix("#x") {
+                    (hex, 16)
+                } else {
+                    (entity.strip_prefix('#')?, 10)
+                };
+                if digits.len() > 16 || !digits.chars().all(|c| c.is_digit(radix)) {
+                    return None;
+                }
+                char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
+            }
+        };
+        if resolved.is_control() && !matches!(resolved, '\t' | '\r' | '\n') {
+            return None;
+        }
+        output.push(resolved);
+        let next = tail.find('&').unwrap_or(tail.len());
+        output.push_str(&tail[..next]);
+        remaining = &tail[next..];
+    }
+    Some(output.into())
+}
+
+fn safe_svg_value(value: &str, css: bool) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if ["http://", "https://", "file://", "javascript:", "data:"]
+        .iter()
+        .any(|scheme| lower.contains(scheme))
+    {
+        return false;
+    }
+    if css && (lower.contains(['\\', '@']) || lower.contains("/*")) {
+        return false;
+    }
+    let mut rest = lower.as_str();
+    while let Some((_, after_url)) = rest.split_once("url") {
+        rest = after_url;
+        if let Some(argument) = after_url.trim_start().strip_prefix('(') {
+            let Some((target, after)) = argument.split_once(')') else {
+                return false;
+            };
+            let target = target.trim();
+            let target = target
+                .strip_prefix('"')
+                .and_then(|target| target.strip_suffix('"'))
+                .or_else(|| {
+                    target
+                        .strip_prefix('\'')
+                        .and_then(|target| target.strip_suffix('\''))
+                })
+                .unwrap_or(target);
+            if !svg_fragment(target) {
+                return false;
+            }
+            rest = after;
+        }
+    }
+    true
+}
+
+fn safe_svg_attribute(name: &str, value: &str) -> bool {
+    if name == "xmlns" || name.starts_with("xmlns:") {
+        return matches!(
+            value,
+            "http://www.w3.org/2000/svg"
+                | "http://www.w3.org/1999/xlink"
+                | "http://www.w3.org/XML/1998/namespace"
+        );
+    }
+    let local = svg_local_name(name).to_ascii_lowercase();
+    if local
+        .strip_prefix("on")
+        .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_alphabetic()))
+        || matches!(local.as_str(), "base" | "src")
+    {
+        return false;
+    }
+    if local == "href" {
+        return svg_fragment(value) && safe_svg_value(value, false);
+    }
+    // Presentation attributes are CSS values too, including fill/stroke/filter.
+    safe_svg_value(value, true)
+}
+
+fn svg_tag_attributes(
+    mut tail: &str,
+    mut check: impl FnMut(&str, &str) -> bool,
+) -> Option<(&str, bool)> {
+    let mut names = HashSet::new();
+    loop {
+        let tag_end = tail.trim_start();
+        if let Some(rest) = tag_end.strip_prefix("/>") {
+            return Some((rest, true));
+        }
+        if let Some(rest) = tag_end.strip_prefix('>') {
+            return Some((rest, false));
+        }
+        if tag_end.len() == tail.len() {
+            return None;
+        }
+        let (name, after_name) = tag_end.split_at(svg_name_length(tag_end));
+        if name.is_empty() || !names.insert(name) {
+            return None;
+        }
+        let value = after_name.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(*c, '\'' | '"'))?;
+        let (value, rest) = value[1..].split_once(quote)?;
+        if value.contains('<') || !check(name, &decode_xml(value)?) {
+            return None;
+        }
+        tail = rest;
+    }
+}
+
+fn validate_svg(path: &str, bytes: &[u8]) -> Result<(), SkinPackError> {
+    const MAX_ELEMENTS: usize = 4096;
+    const MAX_DEPTH: usize = 64;
+    const MAX_GEOMETRY_BYTES: usize = 256 * 1024;
+
+    let source = text_entry(path, bytes, SkinPackErrorKind::UnsafeSvg)?;
+    let mut remaining = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut stack: Vec<&str> = Vec::new();
+    let mut elements = 0;
+    let mut geometry_bytes = 0;
+    let mut stylesheet = String::new();
+    let mut root_seen = false;
+    while !remaining.is_empty() {
+        let (text, markup) = remaining.split_at(remaining.find('<').unwrap_or(remaining.len()));
+        let error_at = |offset| svg_error().entry(path).offset(source, offset);
+        let offset = source.len() - markup.len();
+        let in_style = stack
+            .last()
+            .is_some_and(|name| svg_local_name(name).eq_ignore_ascii_case("style"));
+        if stack.is_empty() && !text.trim().is_empty() {
+            return Err(error_at(source.len() - remaining.len()).detail("misplaced SVG text"));
+        }
+        if in_style {
+            let text = decode_xml(text)
+                .ok_or_else(|| error_at(offset).detail("invalid SVG stylesheet entity"))?;
+            stylesheet.push_str(&text);
+        }
+
+        if markup.is_empty() {
+            break;
+        }
+        if let Some(comment) = markup.strip_prefix("<!--") {
+            let (comment, rest) = comment.split_once("-->").ok_or_else(|| error_at(offset))?;
+            if comment.contains("--") || in_style {
+                return Err(error_at(offset).detail("invalid SVG or stylesheet comment"));
+            }
+            remaining = rest;
+            continue;
+        }
+        if let Some(cdata) = markup.strip_prefix("<![CDATA[") {
+            let (value, rest) = cdata.split_once("]]>").ok_or_else(|| error_at(offset))?;
+            if stack.is_empty() {
+                return Err(error_at(offset).detail("misplaced SVG character data"));
+            }
+            if in_style {
+                stylesheet.push_str(value);
+            }
+            remaining = rest;
+            continue;
+        }
+        if let Some(declaration) = markup
+            .strip_prefix("<?xml")
+            .filter(|s| s.starts_with(char::is_whitespace))
+            && (offset == 0 || &source[..offset] == "\u{feff}")
+        {
+            remaining = declaration
+                .split_once("?>")
+                .ok_or_else(|| error_at(offset))?
+                .1;
+            continue;
+        }
+        if markup.starts_with("<!") || markup.starts_with("<?") {
+            return Err(error_at(offset)
+                .detail("DOCTYPE, entities and processing instructions are prohibited"));
+        }
+        if let Some(closing) = markup.strip_prefix("</") {
+            let (name, tail) = closing.split_at(svg_name_length(closing));
+            if stack.pop() != Some(name) {
+                return Err(error_at(offset).detail("mismatched SVG closing tag"));
+            }
+            if in_style {
+                if !safe_svg_value(&stylesheet, true) {
+                    return Err(error_at(offset).detail("unsafe SVG stylesheet"));
+                }
+                stylesheet.clear();
+            }
+            remaining = tail
+                .trim_start()
+                .strip_prefix('>')
+                .ok_or_else(|| error_at(offset))?;
+            continue;
+        }
+
+        let (name, tail) = markup[1..].split_at(svg_name_length(&markup[1..]));
+        let local = svg_local_name(name).to_ascii_lowercase();
+        if name.is_empty()
+            || in_style
+            || matches!(
+                local.as_str(),
+                "script"
+                    | "foreignobject"
+                    | "animate"
+                    | "animatecolor"
+                    | "animatemotion"
+                    | "animatetransform"
+                    | "set"
+            )
+        {
+            return Err(error_at(offset).detail("unsafe SVG element"));
+        }
+        if stack.is_empty() {
+            if root_seen || local != "svg" {
+                return Err(error_at(offset).detail("expected a single SVG root"));
+            }
+            root_seen = true;
+        }
+        elements += 1;
+        let (rest, closed) = svg_tag_attributes(tail, |name, value| {
+            if matches!(svg_local_name(name), "d" | "points") {
+                geometry_bytes += value.len();
+            }
+            safe_svg_attribute(name, value)
+        })
+        .ok_or_else(|| error_at(offset).detail("unsafe or malformed SVG attribute"))?;
+        if elements > MAX_ELEMENTS
+            || stack.len() >= MAX_DEPTH
+            || geometry_bytes > MAX_GEOMETRY_BYTES
+        {
+            return Err(error_at(offset).detail("SVG geometry is too complex"));
+        }
+        if !closed {
+            stack.push(name);
+        }
+        remaining = rest;
+    }
+    if !root_seen || !stack.is_empty() {
+        return Err(svg_error()
+            .entry(path)
+            .offset(source, source.len())
+            .detail("incomplete SVG"));
+    }
+    Ok(())
+}
+
+fn validate_assets(assets: &HashMap<String, Vec<u8>>) -> Result<Vec<AssetStatus>, SkinPackError> {
+    let mut entries: Vec<_> = assets.iter().collect();
+    entries.sort_unstable_by_key(|(path, _)| *path);
+    let mut total_pixels = 0;
+    let mut statuses = Vec::with_capacity(entries.len());
+    for (path, bytes) in entries {
+        let dimensions = match extension(path).as_str() {
+            "svg" => {
+                validate_svg(path, bytes)?;
+                None
+            }
+            "json" => None,
+            ext => {
+                let size = match ext {
+                    "png" => png_dimensions(bytes),
+                    "jpg" | "jpeg" => jpeg_dimensions(bytes),
+                    "webp" => webp_dimensions(bytes),
+                    _ => None,
+                };
+                let (width, height) = size.filter(|&(w, h)| w > 0 && h > 0).ok_or_else(|| {
+                    SkinPackError::new(
+                        SkinPackErrorKind::InvalidBitmap,
+                        "无法读取位图尺寸，请重新导出原图。",
+                        "Could not read bitmap dimensions. Export the image again.",
+                    )
+                    .entry(path)
+                })?;
+                if width > MAX_BITMAP_DIMENSION || height > MAX_BITMAP_DIMENSION {
+                    return Err(limit(
+                        "单张位图不得超过 2560 × 2560 像素。",
+                        "A single bitmap may not exceed 2560 × 2560 pixels.",
+                    )
+                    .entry(path)
+                    .detail(format!("{width} × {height}")));
+                }
+                total_pixels += u64::from(width) * u64::from(height);
+                if total_pixels > MAX_BITMAP_PIXELS {
+                    return Err(limit(
+                        "整包位图总像素不得超过 12,000,000。",
+                        "The pack exceeds the total bitmap budget of 12,000,000 pixels.",
+                    )
+                    .entry(path)
+                    .detail(total_pixels));
+                }
+                Some((width, height))
+            }
+        };
+        statuses.push(AssetStatus {
+            path: path.clone(),
+            bytes: bytes.len(),
+            dimensions,
+        });
+    }
+    Ok(statuses)
+}
+
+fn validate_decorations(
+    source: &str,
+    decorations: &mut SkinDecorations,
+    assets: &HashMap<String, Vec<u8>>,
+) -> Result<(), SkinPackError> {
+    let check = |zone: &str, index: usize, src: &mut String| -> Result<(), SkinPackError> {
+        let path = normalize_archive_path(src).filter(|path| {
+            assets.contains_key(path)
+                && matches!(
+                    extension(path).as_str(),
+                    "png" | "webp" | "jpg" | "jpeg" | "svg"
+                )
+        });
+        let Some(path) = path else {
+            return Err(locate_json_value(SkinPackError::new(
+                SkinPackErrorKind::InvalidAssetReference,
+                "装饰的 src 必须指向包内存在的位图或 SVG，路径大小写须一致。",
+                "A decoration src must point to a bitmap or SVG in the pack, with matching case.",
+            ).entry(MANIFEST_FILE).field(&format!("decorations.{zone}.{index}.src")).detail(&src), source, &["decorations", zone, &index.to_string(), "src"]));
+        };
+        *src = path;
+        Ok(())
+    };
+    let check_layer = |zone: &str, index: usize, layer: &DecorationLayerSpec| {
+        let valid_ratio = |value: f32| (0.0..=1.0).contains(&value);
+        let field = if layer.opacity.is_some_and(|value| !valid_ratio(value)) {
+            Some("opacity")
+        } else if layer.fade_bottom.is_some_and(|fade| {
+            !valid_ratio(fade.start) || !valid_ratio(fade.end) || fade.start >= fade.end
+        }) {
+            Some("fade_bottom")
+        } else if layer.tint.is_some_and(|tint| !valid_ratio(tint.strength)) {
+            Some("tint")
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            return Err(locate_json_value(manifest_error()
+                .field(&format!("decorations.{zone}.{index}.{field}"))
+                .detail("opacity, tint strength and fade endpoints must be between 0 and 1, with fade start < end"), source, &["decorations", zone, &index.to_string(), field]));
+        }
+        Ok(())
+    };
+    // Source paths are validated with the same normalization as the ZIP keys.
+    for (zone, layers) in [
+        ("sidebar", decorations.sidebar.as_mut_slice()),
+        ("canvas", decorations.canvas.as_mut_slice()),
+    ] {
+        for (index, layer) in layers.iter_mut().enumerate() {
+            check(zone, index, &mut layer.src)?;
+            check_layer(zone, index, layer)?;
+        }
+    }
+    for (index, layer) in decorations.notification_drawer.iter_mut().enumerate() {
+        check("notification_drawer", index, &mut layer.layer.src)?;
+        check_layer("notification_drawer", index, &layer.layer)?;
+    }
+    for (zone, decals) in [
+        (
+            "topbar",
+            decorations
+                .topbar
+                .iter_mut()
+                .map(|d| (&mut d.src, d.opacity))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "settings_header",
+            decorations
+                .settings_header
+                .iter_mut()
+                .map(|d| (&mut d.src, d.opacity))
+                .collect(),
+        ),
+    ] {
+        for (index, (src, opacity)) in decals.into_iter().enumerate() {
+            check(zone, index, src)?;
+            if opacity.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+                return Err(locate_json_value(
+                    manifest_error()
+                        .field(&format!("decorations.{zone}.{index}.opacity"))
+                        .detail("opacity must be between 0 and 1"),
+                    source,
+                    &["decorations", zone, &index.to_string(), "opacity"],
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_and_validate_skin_pack(
+    id_hint: &str,
+    bytes: &[u8],
+) -> Result<ValidatedSkinPack, SkinPackError> {
+    if !is_valid_skin_id(id_hint) {
+        return Err(invalid_id(id_hint));
+    }
+    let mut assets = read_entries(bytes)?;
+    let source_bytes = assets.remove(MANIFEST_FILE).ok_or_else(|| {
+        SkinPackError::new(
+            SkinPackErrorKind::MissingManifest,
+            "请在 ZIP 根目录放置 skin.json。",
+            "Place skin.json at the root of the ZIP archive.",
+        )
+        .entry(MANIFEST_FILE)
+    })?;
+    let source = text_entry(
+        MANIFEST_FILE,
+        &source_bytes,
+        SkinPackErrorKind::InvalidManifest,
+    )?;
+    let mut manifest = read_manifest(source)?;
+    let asset_statuses = validate_assets(&assets)?;
+    validate_decorations(source, &mut manifest.decorations, &assets)?;
+    let audit = SkinAuditReport {
+        security_ok: true,
+        zone_coverage: manifest.zones.coverage(),
+        contrast_warnings: contrast_pairs(&manifest.zones)
+            .iter()
+            .filter_map(ContrastPair::warning)
+            .collect(),
+        unknown_override_paths: manifest
+            .overrides
+            .keys()
+            .filter(|path| !OVERRIDE_PATHS.contains(&path.as_str()))
+            .cloned()
+            .collect(),
+        asset_statuses,
+    };
+    Ok(ValidatedSkinPack {
+        id: id_hint.into(),
+        manifest,
+        assets,
+        raw_zip_bytes: bytes.to_vec(),
+        audit,
+    })
+}
+
+const BLACK: u32 = 0x000000ff;
+const WHITE: u32 = 0xffffffff;
+
+fn interpolate(from: u32, to: u32, fraction: f64) -> u32 {
+    let from = from.to_be_bytes();
+    let to = to.to_be_bytes();
+    u32::from_be_bytes(std::array::from_fn(|i| {
+        (f64::from(from[i]) * (1.0 - fraction) + f64::from(to[i]) * fraction).round() as u8
+    }))
+}
+
+fn composite(foreground: u32, opaque_background: u32) -> u32 {
+    let alpha = f64::from(foreground as u8) / 255.0;
+    interpolate(opaque_background, foreground | 0xff, alpha)
+}
+
+/// WCAG 2 relative luminance of the RGB channels of an opaque sRGB color.
+pub fn relative_luminance(color: u32) -> f64 {
+    let linear = |channel: u8| {
+        let srgb = f64::from(channel) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let [r, g, b, _] = color.to_be_bytes();
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+/// The background must be opaque. Translucent text is composited before measuring.
+pub fn contrast_ratio(foreground: u32, opaque_background: u32) -> f64 {
+    let a = relative_luminance(composite(foreground, opaque_background));
+    let b = relative_luminance(opaque_background);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// An opaque color or the continuous transition between two adjacent stops.
+#[derive(Clone, Copy)]
+struct BackgroundSpan(u32, u32);
+
+type Background = Vec<BackgroundSpan>;
+
+fn stock_background(light: u32, dark: u32) -> Background {
+    vec![BackgroundSpan(light, light), BackgroundSpan(dark, dark)]
+}
+
+fn over_color(color: Option<u32>, below: &[BackgroundSpan]) -> Background {
+    match color {
+        None => below.to_vec(),
+        Some(color) if color as u8 == 255 => vec![BackgroundSpan(color, color)],
+        Some(color) => below
+            .iter()
+            .map(|span| BackgroundSpan(composite(color, span.0), composite(color, span.1)))
+            .collect(),
+    }
+}
+
+fn over_fill(fill: Option<&SkinFill>, below: &[BackgroundSpan]) -> Background {
+    match fill {
+        None => below.to_vec(),
+        Some(SkinFill::Solid(color)) => over_color(Some(*color), below),
+        Some(SkinFill::LinearGradient { stops, .. }) => {
+            let mut spans = Vec::new();
+            for &BackgroundSpan(base, _) in below {
+                for stops in stops.windows(2) {
+                    let [(first, pos0), (last, pos1)] = stops else {
+                        unreachable!()
+                    };
+                    let (first, last) = (composite(*first, base), composite(*last, base));
+                    if pos0 == pos1 {
+                        spans.extend([BackgroundSpan(first, first), BackgroundSpan(last, last)]);
+                    } else {
+                        spans.push(BackgroundSpan(first, last));
+                    }
+                }
+            }
+            spans
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContrastSample {
+    background: u32,
+    ratio: f64,
+}
+
+struct ContrastPair {
+    path: &'static str,
+    foreground: u32,
+    backgrounds: Background,
+}
+
+impl ContrastPair {
+    fn worst(&self, foreground: u32) -> ContrastSample {
+        let mut worst = ContrastSample {
+            background: BLACK,
+            ratio: f64::INFINITY,
+        };
+        for &BackgroundSpan(start, end) in &self.backgrounds {
+            let steps = if start == end { 0 } else { 16 };
+            let mut previous = None;
+            for step in 0..=steps {
+                let t = f64::from(step) / f64::from(steps.max(1));
+                let bg = interpolate(start, end, t);
+                let ratio = contrast_ratio(foreground, bg);
+                if ratio < worst.ratio {
+                    worst = ContrastSample {
+                        background: bg,
+                        ratio,
+                    };
+                }
+                // A continuous gradient crossing the text luminance contains
+                // a low-contrast spot even if both endpoints pass AA.
+                let delta = relative_luminance(composite(foreground, bg)) - relative_luminance(bg);
+                if let Some((before, previous_delta)) = previous
+                    && delta * previous_delta < 0.0
+                {
+                    let mut lo = before;
+                    let mut hi = t;
+                    for _ in 0..10 {
+                        let mid = (lo + hi) / 2.0;
+                        let color = interpolate(start, end, mid);
+                        let diff = relative_luminance(composite(foreground, color))
+                            - relative_luminance(color);
+                        if diff * delta > 0.0 {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                        let ratio = contrast_ratio(foreground, color);
+                        if ratio < worst.ratio {
+                            worst = ContrastSample {
+                                background: color,
+                                ratio,
+                            };
+                        }
+                    }
+                }
+                previous = Some((t, delta));
+            }
+        }
+        worst
+    }
+
+    fn warning(&self) -> Option<ContrastWarning> {
+        let sample = self.worst(self.foreground);
+        (sample.ratio < MIN_CONTRAST).then_some(ContrastWarning {
+            field_path: self.path.into(),
+            ratio: sample.ratio,
+            background_color: sample.background,
+            foreground_color: self.foreground,
+            hint_zh: "调整该文字前景与背景的明暗差，或使用一键提亮。",
+            hint_en: "Increase the difference between the text and its background, or use Auto Brighten.",
+        })
+    }
+}
+
+fn contrast_pairs(zones: &SkinZones) -> Vec<ContrastPair> {
+    let window = stock_background(0xffffffff, 0x151515ff);
+    let canvas = over_fill(zones.canvas.background.as_ref(), &window);
+    let sidebar = over_fill(
+        zones.sidebar.background.as_ref(),
+        &stock_background(0xf2f2f5ff, 0x1b1f26ff),
+    );
+    let card_body = over_color(zones.card.body_bg, &canvas);
+    let drawer = match &zones.notification_drawer.background {
+        Some(fill) => over_fill(Some(fill), &window),
+        None => sidebar.clone(),
+    };
+    let drawer_card = match zones.notification_drawer.card_bg {
+        Some(color) => over_color(Some(color), &drawer),
+        None => over_color(zones.card.body_bg, &drawer),
+    };
+    let settings = over_color(zones.settings.background, &window);
+    let mut pairs = Vec::new();
+    let mut add = |path, foreground, backgrounds: Background| {
+        if let Some(foreground) = foreground {
+            pairs.push(ContrastPair {
+                path,
+                foreground,
+                backgrounds,
+            });
+        }
+    };
+    add(
+        "zones.terminal.foreground",
+        zones.terminal.foreground,
+        over_color(zones.terminal.background, &card_body),
+    );
+    add(
+        "zones.card.title_text",
+        zones.card.title_text,
+        over_color(zones.card.header_bg, &card_body),
+    );
+    add("zones.sidebar.text", zones.sidebar.text, sidebar);
+    add(
+        "zones.topbar.text",
+        zones.topbar.text,
+        over_color(zones.topbar.background, &window),
+    );
+    if let Some(color) = zones.settings.table_header_bg {
+        add(
+            "zones.settings.table_header_text",
+            zones.settings.table_header_text,
+            over_color(Some(color), &over_color(zones.settings.card_bg, &settings)),
+        );
+    }
+    add("zones.settings.text", zones.settings.text, settings);
+    for (path, text) in [
+        (
+            "zones.notification_drawer.card_title_text",
+            zones.notification_drawer.card_title_text,
+        ),
+        (
+            "zones.notification_drawer.card_body_text",
+            zones.notification_drawer.card_body_text,
+        ),
+        (
+            "zones.notification_drawer.card_source_text",
+            zones.notification_drawer.card_source_text,
+        ),
+        (
+            "zones.notification_drawer.card_time_text",
+            zones.notification_drawer.card_time_text,
+        ),
+    ] {
+        add(path, text, drawer_card.clone());
+    }
+    let header = over_color(zones.card.header_bg, &card_body);
+    if let Some(color) = zones.card.env_pill_bg {
+        add(
+            "zones.card.env_pill_text",
+            zones.card.env_pill_text,
+            over_color(Some(color), &header),
+        );
+    }
+    if let Some(color) = zones.card.unread_pill_bg {
+        add(
+            "zones.card.unread_pill_text",
+            zones.card.unread_pill_text,
+            over_color(Some(color), &header),
+        );
+    }
+    pairs
+}
+
+fn repair_color(pair: &ContrastPair) -> Result<u32, SkinPackError> {
+    let extremes = [BLACK, WHITE].map(|color| (color, pair.worst(color).ratio));
+    for step in 1..=255 {
+        for (extreme, ratio) in extremes {
+            if ratio >= REPAIRED_CONTRAST {
+                let candidate = interpolate(pair.foreground, extreme, f64::from(step) / 255.0);
+                if pair.worst(candidate).ratio >= REPAIRED_CONTRAST {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    let best_extreme = extremes
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    if best_extreme.1 >= MIN_CONTRAST {
+        return Ok(best_extreme.0);
+    }
+
+    // Discrete backgrounds (for example, hard stops) may have an intermediate
+    // luminance that works even when black and white both miss the threshold.
+    let best = (1..=254)
+        .map(|value| {
+            let gray = u32::from_be_bytes([value, value, value, 255]);
+            (gray, pair.worst(gray).ratio)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    if best.1 >= MIN_CONTRAST {
+        return Ok(best.0);
+    }
+    let maximum = best.1.max(best_extreme.1);
+    let mut error = SkinPackError::new(
+        SkinPackErrorKind::ContrastUnrepairable,
+        &format!("文字最高可达 {maximum:.2}:1。请让 Agent 调整该区域背景底色，使文字对比度达到 4.5:1。"),
+        &format!("Text can reach at most {maximum:.2}:1. Ask the agent to adjust this area’s background to reach 4.5:1."),
+    ).entry(MANIFEST_FILE).field(pair.path);
+    error.best_contrast_ratio = Some(maximum);
+    Err(error)
+}
+
+fn original_manifest(pack: &ValidatedSkinPack) -> Result<Value, SkinPackError> {
+    let mut archive = open_zip(&pack.raw_zip_bytes)?;
+    for index in 0..archive.len() {
+        let file = archive.by_index(index).map_err(invalid_zip)?;
+        if normalize_archive_path(file.name()).as_deref() == Some(MANIFEST_FILE) {
+            return serde_json::from_reader(file.take(MAX_UNCOMPRESSED_BYTES as u64 + 1))
+                .map_err(json_error);
+        }
+    }
+    Err(invalid_zip("validated manifest entry is missing"))
+}
+
+fn repack(
+    pack: &ValidatedSkinPack,
+    id: &str,
+    manifest: &Value,
+) -> Result<ValidatedSkinPack, SkinPackError> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    writer
+        .start_file(MANIFEST_FILE, options)
+        .map_err(invalid_zip)?;
+    serde_json::to_writer_pretty(&mut writer, manifest).map_err(json_error)?;
+    let mut archive = open_zip(&pack.raw_zip_bytes)?;
+    for index in 0..archive.len() {
+        let file = archive.by_index_raw(index).map_err(invalid_zip)?;
+        if normalize_archive_path(file.name()).as_deref() != Some(MANIFEST_FILE) {
+            writer.raw_copy_file(file).map_err(invalid_zip)?;
+        }
+    }
+    let bytes = writer.finish().map_err(invalid_zip)?.into_inner();
+    parse_and_validate_skin_pack(id, &bytes)
+}
+
+pub fn auto_brighten_skin_pack(
+    pack: &ValidatedSkinPack,
+) -> Result<ValidatedSkinPack, SkinPackError> {
+    let mut changes = Vec::new();
+    for pair in contrast_pairs(&pack.manifest.zones) {
+        if pair.warning().is_some() {
+            changes.push((pair.path, repair_color(&pair)?));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(pack.clone());
+    }
+    let mut manifest = original_manifest(pack)?;
+    for (path, color) in changes {
+        let color = serde_json::to_value(Color(color)).unwrap();
+        if pack.manifest.overrides.contains_key(path) {
+            manifest["overrides"][path] = color;
+        } else {
+            let parts: Vec<_> = path.split('.').collect();
+            set_json_path(&mut manifest, &parts, color);
+        }
+    }
+    repack(pack, &pack.id, &manifest)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallConflictPolicy {
+    Reject,
+    Overwrite,
+    KeepBoth,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledSkinEntry {
+    pub id: String,
+    pub path: PathBuf,
+    pub manifest: Option<SkinManifest>,
+    pub audit: Option<SkinAuditReport>,
+    pub error: Option<SkinPackError>,
+}
+
+pub fn skins_directory(data_root: &Path) -> PathBuf {
+    data_root.join("skins")
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_symlink()
+    }
+}
+
+fn check_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !is_link(&metadata) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skins directory must be a real directory",
+        ))
+    }
+}
+
+fn ensure_skins_directory(data_root: &Path) -> io::Result<PathBuf> {
+    let directory = skins_directory(data_root);
+    fs::create_dir_all(&directory)?;
+    check_directory(&directory)?;
+    Ok(directory)
+}
+
+fn skin_path(directory: &Path, id: &str) -> PathBuf {
+    directory.join(format!("{id}.{SKIN_EXTENSION}"))
+}
+
+fn require_regular_file(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_file() && !is_link(&metadata) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skin must be a regular file",
+        ))
+    }
+}
+
+fn load_skin_file(path: &Path, id: &str) -> Result<ValidatedSkinPack, SkinPackError> {
+    require_regular_file(path).map_err(SkinPackError::io)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(SkinPackError::io)?;
+    let metadata = file.metadata().map_err(SkinPackError::io)?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(unsafe_path(&path.to_string_lossy()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_COMPRESSED_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(SkinPackError::io)?;
+    parse_and_validate_skin_pack(id, &bytes)
+}
+
+pub fn load_installed_skin(data_root: &Path, id: &str) -> Result<ValidatedSkinPack, SkinPackError> {
+    if !is_valid_skin_id(id) {
+        return Err(invalid_id(id));
+    }
+    let directory = skins_directory(data_root);
+    check_directory(&directory).map_err(SkinPackError::io)?;
+    load_skin_file(&skin_path(&directory, id), id)
+}
+
+/// Includes damaged packs with their diagnostics so the host can show a failed
+/// reload and retain the last validated skin it is already displaying.
+pub fn list_installed_skins(data_root: &Path) -> Vec<InstalledSkinEntry> {
+    let directory = skins_directory(data_root);
+    if check_directory(&directory).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut installed: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()?.to_str()? != SKIN_EXTENSION {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?.to_owned();
+            if !is_valid_skin_id(&id) || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let (manifest, audit, error) = match load_skin_file(&path, &id) {
+                Ok(pack) => (Some(pack.manifest), Some(pack.audit), None),
+                Err(error) => (None, None, Some(error)),
+            };
+            Some(InstalledSkinEntry {
+                id,
+                path,
+                manifest,
+                audit,
+                error,
+            })
+        })
+        .collect();
+    installed.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    installed
+}
+
+fn conflict_error(id: &str) -> SkinPackError {
+    SkinPackError::new(
+        SkinPackErrorKind::Conflict,
+        "已存在同名皮肤。请选择覆盖或另存副本。",
+        "A skin already uses this name. Choose Overwrite or Keep Both.",
+    )
+    .detail(id)
+}
+
+pub fn install_skin_pack(
+    data_root: &Path,
+    target_id: &str,
+    raw_bytes: &[u8],
+    conflict: InstallConflictPolicy,
+) -> Result<String, SkinPackError> {
+    let pack = parse_and_validate_skin_pack(target_id, raw_bytes)?;
+    let directory = ensure_skins_directory(data_root).map_err(SkinPackError::io)?;
+
+    // Match names case-insensitively even on case-sensitive volumes.
+    let mut existing_names = HashMap::new();
+    for entry in fs::read_dir(&directory).map_err(SkinPackError::io)? {
+        let entry = entry.map_err(SkinPackError::io)?;
+        if let Ok(name) = entry.file_name().into_string() {
+            existing_names
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(Vec::new)
+                .push(name);
+        }
+    }
+    for number in 1u64.. {
+        let candidate = if number == 1 {
+            target_id.to_owned()
+        } else {
+            let suffix = format!("-{number}");
+            format!(
+                "{}{suffix}",
+                &target_id[..target_id.len().min(64 - suffix.len())]
+            )
+        };
+        let path = skin_path(&directory, &candidate);
+        let filename = path.file_name().unwrap().to_str().unwrap();
+        if let Some(names) = existing_names.get(filename) {
+            match conflict {
+                InstallConflictPolicy::KeepBoth => continue,
+                InstallConflictPolicy::Reject => return Err(conflict_error(&candidate)),
+                InstallConflictPolicy::Overwrite if names.iter().any(|name| name != filename) => {
+                    return Err(conflict_error(&candidate));
+                }
+                InstallConflictPolicy::Overwrite => {
+                    require_regular_file(&path).map_err(SkinPackError::io)?;
+                }
+            }
+        }
+        let rewritten;
+        let bytes = if candidate == target_id {
+            raw_bytes
+        } else {
+            let mut manifest = original_manifest(&pack)?;
+            manifest["id"] = Value::String(candidate.clone());
+            rewritten = repack(&pack, &candidate, &manifest)?;
+            &rewritten.raw_zip_bytes
+        };
+        match atomic_write(&path, bytes, conflict == InstallConflictPolicy::Overwrite) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if conflict != InstallConflictPolicy::KeepBoth {
+                    return Err(conflict_error(&candidate));
+                }
+            }
+            Err(error) => return Err(SkinPackError::io(error)),
+        }
+    }
+    unreachable!("the filesystem cannot hold every copy suffix")
+}
+
+pub fn delete_skin_pack(data_root: &Path, id: &str) -> io::Result<()> {
+    if !is_valid_skin_id(id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, invalid_id(id)));
+    }
+    let directory = skins_directory(data_root);
+    check_directory(&directory)?;
+    let path = skin_path(&directory, id);
+    require_regular_file(&path)?;
+    let _guard = THEME_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut theme = read_theme_config(data_root)?;
+    fs::remove_file(&path)?;
+    if theme.active_skin.as_deref() == Some(id) {
+        theme.active_skin = None;
+        publish_theme_config(data_root, &theme)?;
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no parent"))?;
+    let temporary = parent.join(format!(".matou-skin-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = write_result.and_then(|()| publish_file(&temporary, path, replace));
+    let _ = fs::remove_file(&temporary);
+    result
+}
+
+#[cfg(not(windows))]
+fn publish_file(temporary: &Path, path: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        fs::rename(temporary, path)
+    } else {
+        // Linking the synced temporary file publishes it atomically without
+        // replacing a concurrent install of the same name.
+        fs::hard_link(temporary, path)
+    }
+}
+
+#[cfg(windows)]
+fn publish_file(temporary: &Path, path: &Path, replace: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+    };
+
+    let parent = fs::canonicalize(temporary.parent().unwrap())?;
+    let encode = |name| {
+        parent
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = encode(temporary.file_name().unwrap());
+    let to = encode(path.file_name().unwrap());
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    for attempt in 0..4 {
+        // Both NUL-terminated paths live through the call. The files share a
+        // directory, and the temporary handle has been closed before this call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if attempt == 3
+            || !error.raw_os_error().is_some_and(|code| {
+                matches!(code as u32, ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+            })
+        {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    unreachable!()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreferenceValue {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreferenceValue {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeConfig {
+    pub preference: ThemePreferenceValue,
+    pub active_skin: Option<String>,
+}
+
+static THEME_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn read_theme_config(data_root: &Path) -> io::Result<ThemeConfig> {
+    let config = match fs::read(data_root.join(THEME_PREFERENCE_FILE)) {
+        Ok(bytes) if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') => {
+            let mut config: ThemeConfig = serde_json::from_slice(&bytes).unwrap_or_default();
+            config.active_skin = config.active_skin.filter(|id| is_valid_skin_id(id));
+            config
+        }
+        Ok(_) => ThemeConfig::default(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ThemeConfig::default(),
+        Err(error) => return Err(error),
+    };
+    Ok(config)
+}
+
+pub fn write_theme_config(data_root: &Path, config: &ThemeConfig) -> io::Result<()> {
+    let _guard = THEME_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    publish_theme_config(data_root, config)
+}
+
+fn publish_theme_config(data_root: &Path, config: &ThemeConfig) -> io::Result<()> {
+    if let Some(id) = config
+        .active_skin
+        .as_deref()
+        .filter(|id| !is_valid_skin_id(id))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, invalid_id(id)));
+    }
+    fs::create_dir_all(data_root)?;
+    let bytes = serde_json::to_vec_pretty(config)?;
+    atomic_write(&data_root.join(THEME_PREFERENCE_FILE), &bytes, true)
+}
+
+fn windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'\\' | b'/'))
+        || path.starts_with("\\\\")
+}
+
+fn display_path(data_root: &Path, file: Option<&str>) -> String {
+    let raw_path = data_root.to_string_lossy();
+    if windows_absolute(&raw_path) {
+        let root = raw_path.trim_end_matches(['\\', '/']);
+        return match file {
+            Some(file) => format!("{root}\\skins\\{file}"),
+            None => format!("{root}\\skins"),
+        };
+    }
+    let directory = skins_directory(data_root);
+    let path = file.map_or_else(|| directory.clone(), |file| directory.join(file));
+    std::path::absolute(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn packaging_commands(destination: &str) -> (String, String) {
+    let shell_path = destination.replace('\'', "'\"'\"'");
+    let powershell_path = destination.replace('\'', "''");
+    let posix = format!(
+        r#"dest='{shell_path}'; (tmp=$(mktemp -d "${{dest%/*}}/.matouskin.XXXXXX") && trap 'rm -rf "$tmp"' EXIT && zip -q -X -D -r "$tmp/skin.zip" . && mv -f "$tmp/skin.zip" "$dest")"#
+    );
+    let powershell = format!(
+        r#"$dest='{powershell_path}'; $tmp=Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.matouskin-' + [guid]::NewGuid() + '.zip'); try {{ Compress-Archive -Path .\* -DestinationPath $tmp -ErrorAction Stop; if ([IO.File]::Exists($dest)) {{ [IO.File]::Replace($tmp,$dest,$null) }} else {{ [IO.File]::Move($tmp,$dest) }} }} finally {{ if ([IO.File]::Exists($tmp)) {{ [IO.File]::Delete($tmp) }} }}"#
+    );
+    (posix, powershell)
+}
+
+pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> String {
+    let spec = display_path(data_root, Some(SKIN_SPEC_FILE));
+    let destination = display_path(data_root, Some("<slug>.matouskin"));
+    let (posix, powershell) = packaging_commands(&destination);
+    let command = if windows_absolute(&destination) {
+        powershell
+    } else {
+        posix
+    };
+    match locale {
+        InterfaceLocale::Chinese => format!(
+            "请先读码头的皮肤制作规范。\n{spec}\n\n按我接下来描述的风格制作原创皮肤。把配色、渐变和装饰参数写进 skin.json，使用包内素材，并逐区检查文字对比度。用符合规范的小写 ID 替换 <slug>，把一个经过校验的皮肤包原子写到这里。\n{destination}\n\n在只含皮肤文件的暂存目录运行下面的命令。完成后告诉我真实文件路径和体检结果。\n{command}"
+        ),
+        InterfaceLocale::English => format!(
+            "Read Matou’s skin authoring guide first.\n{spec}\n\nCreate an original skin in the style I describe next. Define colors, gradients, and decoration settings in skin.json, use assets bundled in the pack, and check text contrast in each area. Replace <slug> with a valid lowercase ID and publish one validated pack atomically here.\n{destination}\n\nRun this command from the staging directory containing only the skin files. Report the actual output path and audit results.\n{command}"
+        ),
+    }
+}
+
+pub fn sync_skin_spec_doc(data_root: &Path) -> io::Result<PathBuf> {
+    use fmt::Write as _;
+
+    let directory = ensure_skins_directory(data_root)?;
+    let path = directory.join(SKIN_SPEC_FILE);
+    let display_directory = display_path(data_root, None);
+    let destination = display_path(data_root, Some("<slug>.matouskin"));
+    let mut doc = format!(
+        r##"# 码头自定义皮肤制作规范 / Matou Skin Authoring Guide
+
+Schema `{SKIN_SCHEMA}`
+
+皮肤目录 / Skins directory
+
+```text
+{display_directory}
+```
+
+码头从这个目录读取 `<slug>.matouskin`。每个皮肤是一个 ZIP 文件，根目录放 `skin.json`，素材建议放 `assets/`。视觉参数集中写到 `skin.json`，并使用原创或已获授权的素材。
+Matou reads a single ZIP per skin. Put `skin.json` at the archive root and artwork under `assets/`.
+
+## 清单 / Manifest
+
+| JSON 字段 | 类型和用途 / Type and purpose |
+|---|---|
+| `schema` | 必填，固定 `matou-skin/v2` / Required schema string |
+| `name` | 必填，非空显示名 / Required nonblank display name |
+| `id` | 建议文件名 ID / Optional suggested ID |
+| `author`, `version`, `description` | 可选字符串 / Optional strings |
+| `palette_summary` | 代表性色板，颜色数组 / Array of representative colors |
+| `zones` | 表面字段，见下表 / Surface fields below |
+| `decorations` | 装饰层对象 / Decoration layers |
+| `overrides` | `"zones.<zone>.<field>"` 到对应 JSON 值的对象。仅下表字段可覆盖。已知路径以覆盖值为准，未知路径产生警告 / Optional overrides of known zone fields only |
+
+文件名 stem 是权威 ID。用 1–64 位小写 ASCII 字母、数字、`_`、`-`，首位不能是 `-`。避开 con、prn、aux、nul、com1–com9、lpt1–lpt9 及其他系统保留名。
+The filename stem is the installed ID. Keep Both creates `-2`, `-3`, and so on and updates the copied manifest ID.
+
+颜色可写成 `"#RRGGBB"` 或 `"#RRGGBBAA"`。六位颜色默认完全不透明，八位末尾两位为 alpha。
+填充可写成颜色或 `{{"type":"linear","angle":180,"stops":[["#741714",0],["#7F1C19",0.55],["#550F0D",1]]}}`。
+渐变有 2–8 个色标，位置按非递减顺序落在 0–1，角度为 0–360°，缺省 180°。同位置色标形成硬边。
+A fill is a color or a linear gradient with 2–8 ordered stops. Colors contain optional straight alpha.
+
+## 表面字段 / Surface fields
+
+九个可独立配色的界面区域中，任务卡片的外壳和终端分别使用 `card` 与 `terminal`，因此下表有十个 JSON 键。字段可省略，由码头按区域亮度派生默认值。
+History inherits the terminal. Popover inherits the settings card. The drawer inherits the sidebar shell and the task card body. Footer inherits the card header. Missing ANSI colors follow the terminal background’s light/dark appearance.
+"##
+    );
+    for zone in ZONE_FIELDS {
+        writeln!(
+            doc,
+            "\n### {} · `{}`\n\n| 字段 / Field | 类型和用途 / Type and purpose |\n|---|---|",
+            zone.label, zone.name
+        )
+        .unwrap();
+        for color in zone.colors {
+            writeln!(doc, "| `{color}` | 颜色 / Color |").unwrap();
+        }
+        for (field, description) in zone.other {
+            writeln!(doc, "| `{field}` | {description} |").unwrap();
+        }
+    }
+
+    doc.push_str(r##"
+### 通知抽屉 45° 切角内框 / 45° chamfered drawer frame
+
+`zones.notification_drawer.frame` 位于圆角外壳里面。以下子字段可用完整路径单独覆盖。
+
+| 字段 / Field | 类型和用途 / Type and purpose |
+|---|---|
+| `enabled` | 布尔值，启用内框 / Enable the inner frame |
+| `stroke` | 描边颜色 / Stroke color |
+| `stroke_width` | 线宽，逻辑像素 / Stroke width in logical px |
+| `inset` | 四边内缩，逻辑像素 / Insets in logical px |
+| `cut_size` | 45° 切角两直角边长度，逻辑像素 / Chamfer leg length in logical px |
+| `top_left_accent` | 布尔值，左上加强折线 / Top-left accent |
+| `header_divider_notch` | 布尔值，标题下短折线 / Header notch |
+| `footer_divider_gap` | 布尔值，底部横线缺口 / Footer divider gap |
+
+窗口变窄时，切角限制为 `min(cut_size, width × 0.15, height × 0.15)`。高度变化时延长直边，保留 45° 斜边。通用浮层使用 `zones.popover`。
+
+## 装饰层 / Decorations
+
+| 数组 / Array | 每项字段 / Fields per item |
+|---|---|
+| `decorations.sidebar`, `decorations.canvas` | `src`, `anchor`, `width`, `height`, `scale`, `offset`, `opacity`, `fit`, `fade_bottom`, `tint` |
+| `decorations.topbar` | `src`, `slot`（`trailing-space`）, `height`, `min_free_width`, `margin_right`, `opacity` |
+| `decorations.settings_header` | `src`, `anchor`, `height`, `min_free_width`, `margin_right`, `opacity` |
+| `decorations.notification_drawer` | `kind`（`header-art` 或 `footer-decal`），以及侧栏/画布的装饰字段 / Layer fields above |
+
+| 字段 / Field | 类型和用途 / Type and purpose |
+|---|---|
+| `src` | 必填，大小写完全一致的包内 PNG、WebP、JPEG 或 SVG 路径 / Required exact archive image path |
+| `anchor` | `top-left`, `top-center`, `top-right`, `center-left`, `center`, `center-right`, `bottom-left`, `bottom-center`, `bottom-right` |
+| `width`, `height`, `min_free_width`, `margin_right` | 尺寸、最小可用空间及右边距，逻辑像素 / Logical px |
+| `scale` | 缩放比例 / Scale factor |
+| `offset` | `[x, y]`，逻辑像素，可为负 / Signed logical px |
+| `opacity` | 0–1 的不透明度 / Opacity |
+| `fit` | `contain` / `cover` / `fill` |
+| `fade_bottom` | `{"start":0.5,"end":1}`，0 ≤ start < end ≤ 1，从起点到底部逐渐降低图像 alpha / Normalized alpha fade |
+| `tint` | `{"color":"#7F1C19","strength":0.25}`，强度 0–1 / Tint color and strength |
+
+用带透明底的立绘。淡出直接作用于图像 alpha，适配任意背景。用多色 SVG 绘制铭牌。给顶栏和设置页装饰留出 `min_free_width`，空间不足时装饰隐藏。
+
+## 7/9 区撞色与可读性 / Contrast across seven of nine areas
+
+1. 侧栏用深主色、浅文字和单独的活动光条。顶栏可用浅反色及深文字。
+2. 画布用低饱和过渡色。任务卡片可用深标题栏与浅终端，分别配可读文字、光标和 ANSI。
+3. 设置页使用清楚的主按钮和表头。通知抽屉可用深外壳、浅通知卡，让标题、来源、正文和时间都可读。
+4. 底栏延续卡片标题栏，缓存胶囊保留可辨识文本。历史和通用浮层可沿用邻近表面，或单独配色。
+
+Suggested contrast-bearing areas are sidebar, top bar, canvas, task card and terminal, settings, drawer, and footer. Inspect light and dark surfaces, gradient stops and in-between colors, overlays, and semi-transparent text.
+
+体检低于 4.5:1 会列出字段和实际比值。自动调整文字优先达到 7:1，物理条件受限时允许至少 4.5:1。若文字单独无法过线，按诊断调整背景后再打包。
+
+## ZIP、位图、SVG / Archive and asset limits
+
+- 仅 Stored / Deflate，压缩文件 ≤15 MiB，解压总计 ≤24 MiB，最多 64 个文件和 64 条显式目录记录。
+- 允许后缀 `.json`、`.png`、`.webp`、`.jpg`、`.jpeg`、`.svg`。使用相对路径，避免 `..`、绝对路径、符号链接和大小写重名。
+- 位图长宽各 ≤2560 px，整包位图总像素 ≤12,000,000。
+- SVG 使用 UTF-8 静态图形。可用本地 `#id`、`url(#id)` 和标准 SVG / XLink 命名空间。脚本、事件属性、`foreignObject`、动画、DOCTYPE / ENTITY、外链和嵌入数据资源均不可用。CSS 仅使用静态规则与本地片段。每张 SVG 最多 4096 个元素、64 层嵌套、256 KiB 路径与顶点数据。
+- Use regular archive files and original assets. Keep raster art in separate files and SVG references local to that SVG.
+
+## 原子打包 / Atomic publishing
+
+在只含皮肤文件的暂存目录运行。替换 `<slug>` 为合法 ID。命令先在目标目录创建临时 ZIP，再以同一文件系统的原子方式发布到真实皮肤路径。
+Run from a staging directory containing only the skin files. Replace `<slug>` with the chosen ID.
+"##);
+
+    let (posix, powershell) = packaging_commands(&destination);
+    writeln!(doc, "\nmacOS / Linux\n\n```sh\n{posix}\n```\n\nWindows PowerShell\n\n```powershell\n{powershell}\n```").unwrap();
+    atomic_write(&path, doc.as_bytes(), true)?;
+    Ok(path)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "orbit-engine";
+
+    fn manifest(zones: Value) -> Value {
+        json!({"schema": "matou-skin/v2", "id": ID, "name": "Orbit Engine", "zones": zones})
+    }
+
+    fn archive(manifest: &Value, assets: &[(&str, &[u8])]) -> Vec<u8> {
+        let json = serde_json::to_vec(manifest).unwrap();
+        let mut entries = vec![("skin.json", json.as_slice())];
+        entries.extend_from_slice(assets);
+        zip_entries(&entries)
+    }
+
+    fn zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, data) in entries {
+            writer
+                .start_file(
+                    *path,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    fn png_pixel() -> Vec<u8> {
+        fn append_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            output.extend((data.len() as u32).to_be_bytes());
+            let start = output.len();
+            output.extend(kind);
+            output.extend(data);
+            output.extend(crc32fast::hash(&output[start..]).to_be_bytes());
+        }
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let info = png_header(1, 1);
+        append_chunk(&mut png, b"IHDR", &info[16..29]);
+        let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        pixels.write_all(&[0, 200, 30, 20, 255]).unwrap();
+        append_chunk(&mut png, b"IDAT", &pixels.finish().unwrap());
+        append_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn parses_valid_v2_skin_pack_and_computes_wcag_audit() {
+        let manifest = manifest(json!({
+            "sidebar": {
+                "background": {"type": "linear", "angle": 180, "stops": [["#000000", 0], ["#232323", 0.5], ["#000000", 1]]},
+                "text": "#FFFFFF"
+            }
+        }));
+        let png = png_pixel();
+        let assets: &[(&str, &[u8])] = &[
+            ("assets/art.png", &png),
+            ("assets/badge.svg", br##"<svg xmlns="http://www.w3.org/2000/svg"><path fill="#FF0000"/><path fill="#0000FF"/></svg>"##),
+        ];
+        let pack = parse_and_validate_skin_pack(ID, &archive(&manifest, assets)).unwrap();
+        assert!(pack.audit.security_ok);
+        assert!(pack.audit.contrast_warnings.is_empty());
+        assert_eq!(pack.assets.len(), 2);
+        assert_eq!(pack.audit.asset_statuses.len(), 2);
+    }
+
+    #[test]
+    fn rejects_path_traversal_oversized_zip_bad_ext_and_unsafe_svg() {
+        let manifest = manifest(json!({}));
+        for assets in [
+            vec![("../evil.png", b"".as_slice())],
+            vec![("assets/A.json", b""), ("assets/a.json", b"")],
+            vec![("assets/a.json", b""), ("assets/./a.json", b"")],
+            vec![("evil.js", b"")],
+        ] {
+            assert!(
+                parse_and_validate_skin_pack(ID, &archive(&manifest, &assets)).is_err(),
+                "{assets:?}"
+            );
+        }
+        for svg in [
+            "<svg><script/></svg>",
+            "<svg onclick = 'bad()'/>",
+            "<svg><foreignObject/></svg>",
+            "<svg><image href='http://example.org/a.png'/></svg>",
+            "<!DOCTYPE svg [<!ENTITY a 'boom'>]><svg/>",
+        ] {
+            assert!(
+                parse_and_validate_skin_pack(
+                    ID,
+                    &archive(&manifest, &[("bad.svg", svg.as_bytes())])
+                )
+                .is_err(),
+                "{svg}"
+            );
+        }
+        assert!(parse_and_validate_skin_pack(ID, &vec![0; 15 * 1024 * 1024 + 1]).is_err());
+        let names: Vec<_> = (0..64).map(|n| format!("{n}.json")).collect();
+        let assets: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), b"".as_slice()))
+            .collect();
+        assert!(parse_and_validate_skin_pack(ID, &archive(&manifest, &assets)).is_err());
+    }
+
+    #[test]
+    fn detects_low_contrast_and_auto_brighten_repackages_valid_zip() {
+        let bytes = archive(
+            &manifest(json!({
+                "card": {"header_bg": "#1F1F1F", "title_text": "#555555"}
+            })),
+            &[("assets/sample.json", b"{}")],
+        );
+        let pack = parse_and_validate_skin_pack(ID, &bytes).unwrap();
+        assert_eq!(pack.audit.contrast_warnings.len(), 1);
+        let repaired = auto_brighten_skin_pack(&pack).unwrap();
+        let roundtrip = parse_and_validate_skin_pack(ID, &repaired.raw_zip_bytes).unwrap();
+        assert!(roundtrip.audit.contrast_warnings.is_empty());
+        assert!(
+            contrast_ratio(
+                roundtrip.manifest.zones.card.title_text.unwrap(),
+                0x1f1f1fff
+            ) >= 7.0
+        );
+        assert_eq!(pack.assets, roundtrip.assets);
+    }
+
+    #[test]
+    fn slug_validation_rejects_reserved_names_and_handles_copy_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        for id in ["CON", "NUL", "con", "nul", "com1", "../outside", "-test"] {
+            assert!(!is_valid_skin_id(id), "{id}");
+        }
+        let bytes = archive(&manifest(json!({})), &[]);
+        assert_eq!(
+            install_skin_pack(root.path(), ID, &bytes, InstallConflictPolicy::KeepBoth).unwrap(),
+            ID
+        );
+        let copy =
+            install_skin_pack(root.path(), ID, &bytes, InstallConflictPolicy::KeepBoth).unwrap();
+        assert_eq!(copy, format!("{ID}-2"));
+        assert_eq!(
+            load_installed_skin(root.path(), &copy)
+                .unwrap()
+                .manifest
+                .id
+                .as_deref(),
+            Some(copy.as_str())
+        );
+    }
+
+    #[test]
+    fn theme_config_migrates_legacy_preference_and_persists_active_skin() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("theme.json");
+        fs::write(&path, br#"{"preference":"dark"}"#).unwrap();
+        let mut config = read_theme_config(root.path()).unwrap();
+        assert_eq!(config.preference, ThemePreferenceValue::Dark);
+        assert_eq!(config.active_skin, None);
+        config.active_skin = Some(ID.into());
+        write_theme_config(root.path(), &config).unwrap();
+        assert_eq!(read_theme_config(root.path()).unwrap(), config);
+        for damaged in [b"{broken".as_slice(), br#"["dark",null]"#] {
+            fs::write(&path, damaged).unwrap();
+            assert_eq!(
+                read_theme_config(root.path()).unwrap(),
+                ThemeConfig::default()
+            );
+        }
+    }
+
+    #[test]
+    fn agent_prompt_and_spec_embed_resolved_data_root_not_hardcoded_home() {
+        let root = tempfile::tempdir().unwrap();
+        let custom = root.path().join("custom root");
+        let path = sync_skin_spec_doc(&custom).unwrap();
+        let doc = fs::read_to_string(&path).unwrap();
+        assert!(doc.contains(custom.join("skins").to_str().unwrap()));
+        assert!(doc.contains("Compress-Archive"));
+        for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+            let prompt = build_agent_skin_prompt(&custom, locale);
+            assert!(prompt.contains(path.to_str().unwrap()));
+            assert!(prompt.contains(custom.join("skins/<slug>.matouskin").to_str().unwrap()));
+            let windows = build_agent_skin_prompt(Path::new(r"C:\Matou Data"), locale);
+            assert!(windows.contains(r"C:\Matou Data\skins\SKIN_SPEC.md"));
+        }
+    }
+
+    fn jpeg_header(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = b"\xff\xd8\xff\xe0\x00\x04\x00\x00\xff\xc0\x00\x0b\x08".to_vec();
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(width.to_be_bytes());
+        bytes.extend([1, 1, 0x11, 0]);
+        bytes
+    }
+
+    fn webp_header(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let padding = data.len() % 2;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((12 + data.len() as u32 + padding as u32).to_le_bytes());
+        bytes.extend(b"WEBP");
+        bytes.extend(kind);
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        bytes.extend(std::iter::repeat_n(0, padding));
+        bytes
+    }
+
+    #[test]
+    fn bitmap_dimensions_enforce_each_format_and_total_pixel_budget() {
+        let manifest = manifest(json!({}));
+        let png = png_header(2561, 1);
+        let jpeg = jpeg_header(1, 2561);
+        let mut lossy = b"\0\0\0\x9d\x01\x2a".to_vec();
+        lossy.extend(2561u16.to_le_bytes());
+        lossy.extend(1u16.to_le_bytes());
+        let mut lossless = vec![0x2f];
+        lossless.extend(2560u32.to_le_bytes());
+        let extended = [0, 0, 0, 0, 0, 10, 0, 0, 0, 0];
+        for (name, bytes) in [
+            ("large.png", png),
+            ("large.JPEG", jpeg),
+            ("large.webp", webp_header(b"VP8 ", &lossy)),
+            ("large.webp", webp_header(b"VP8L", &lossless)),
+            ("large.webp", webp_header(b"VP8X", &extended)),
+        ] {
+            let error = parse_and_validate_skin_pack(ID, &archive(&manifest, &[(name, &bytes)]))
+                .unwrap_err();
+            assert_eq!(error.kind, SkinPackErrorKind::ResourceLimit, "{error}");
+            assert_eq!(error.entry.as_deref(), Some(name));
+        }
+        let a = png_header(2560, 2560);
+        let b = jpeg_header(2400, 2400);
+        let error =
+            parse_and_validate_skin_pack(ID, &archive(&manifest, &[("a.png", &a), ("b.jpg", &b)]))
+                .unwrap_err();
+        assert!(error.message_en.contains("12,000,000"), "{error}");
+        assert_eq!(
+            parse_and_validate_skin_pack(ID, &archive(&manifest, &[("bad.png", b"PNG")]))
+                .unwrap_err()
+                .kind,
+            SkinPackErrorKind::InvalidBitmap
+        );
+        let bytes = archive(
+            &manifest,
+            &[
+                ("a.png", &a),
+                ("b.jpg", &jpeg_header(2200, 2400)),
+                ("c.webp", &webp_header(b"VP8L", &[0x2f, 0, 0, 0, 0])),
+            ],
+        );
+        let pack = parse_and_validate_skin_pack(ID, &bytes).unwrap();
+        assert_eq!(pack.audit.asset_statuses[2].dimensions, Some((1, 1)));
+    }
+
+    #[test]
+    fn zip_rejects_truncation_duplicate_central_entries_links_and_expanded_limit() {
+        let skin = manifest(json!({}));
+        let bytes = archive(&skin, &[("first.json", b"A"), ("other.json", b"B")]);
+        assert_eq!(
+            parse_and_validate_skin_pack(ID, &bytes[..bytes.len() - 5])
+                .unwrap_err()
+                .kind,
+            SkinPackErrorKind::InvalidZip
+        );
+        let mut duplicate = bytes.clone();
+        let locations: Vec<_> = duplicate
+            .windows(b"other.json".len())
+            .enumerate()
+            .filter_map(|(pos, name)| (name == b"other.json").then_some(pos))
+            .collect();
+        assert_eq!(locations.len(), 2);
+        for pos in locations {
+            duplicate[pos..pos + b"first.json".len()].copy_from_slice(b"first.json");
+        }
+        assert_eq!(
+            parse_and_validate_skin_pack(ID, &duplicate)
+                .unwrap_err()
+                .kind,
+            SkinPackErrorKind::DuplicateEntry
+        );
+        for unsafe_name in [
+            "/var/bad.json",
+            r"C:\bad.json",
+            r"assets\..\bad.json",
+            "assets/trap.json:stream",
+            "con.json",
+        ] {
+            assert_eq!(
+                parse_and_validate_skin_pack(ID, &archive(&skin, &[(unsafe_name, b"")]))
+                    .unwrap_err()
+                    .kind,
+                SkinPackErrorKind::UnsafePath
+            );
+        }
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file(MANIFEST_FILE, options).unwrap();
+        serde_json::to_writer(&mut writer, &skin).unwrap();
+        writer
+            .add_symlink("asset.png", "../outside.png", options)
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_eq!(
+            parse_and_validate_skin_pack(ID, &bytes).unwrap_err().kind,
+            SkinPackErrorKind::UnsafePath
+        );
+
+        let huge = vec![0; MAX_UNCOMPRESSED_BYTES];
+        let bytes = archive(&skin, &[("large.json", &huge)]);
+        assert_eq!(
+            parse_and_validate_skin_pack(ID, &bytes).unwrap_err().kind,
+            SkinPackErrorKind::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn manifest_errors_are_copyable_and_overrides_are_whitelisted() {
+        for (raw, line) in [
+            (
+                b"{\n\"schema\":\"wrong\",\n\"name\":\"Orbit\"\n}".as_slice(),
+                2,
+            ),
+            (b"{\n\"schema\":\"matou-skin/v2\"\n}", 3),
+            (b"{\n\"schema\":\"matou-skin/v2\", \"name\":\"\xff\"\n}", 2),
+            (
+                br##"{
+"schema": "matou-skin/v2",
+"name": "Orbit",
+"zones": {"terminal": {"background":"#12345G"}}
+}"##
+                .as_slice(),
+                4,
+            ),
+        ] {
+            let bytes = zip_entries(&[(MANIFEST_FILE, raw)]);
+            let error = parse_and_validate_skin_pack(ID, &bytes).unwrap_err();
+            assert_eq!(error.kind, SkinPackErrorKind::InvalidManifest);
+            assert_eq!(error.line, Some(line), "{error}");
+            assert!(
+                error
+                    .diagnostic(InterfaceLocale::Chinese)
+                    .contains(&format!("skin.json:{line}:"))
+            );
+        }
+        let mut skin = manifest(json!({"canvas":{"split_divider":"#AA22Bb"}}));
+        skin["overrides"] = json!({
+            "zones.canvas.split_divider": "#1234AB80",
+            "zones.notification_drawer.frame.stroke_width": 1.25,
+            "zones.popover.typo": true,
+        });
+        let pack = parse_and_validate_skin_pack(ID, &archive(&skin, &[])).unwrap();
+        assert_eq!(pack.manifest.zones.canvas.split_divider, Some(0x1234ab80));
+        assert_eq!(
+            pack.manifest
+                .zones
+                .notification_drawer
+                .frame
+                .unwrap()
+                .stroke_width,
+            Some(1.25)
+        );
+        assert_eq!(pack.audit.unknown_override_paths, ["zones.popover.typo"]);
+        skin["overrides"]["zones.canvas.split_divider"] = json!("blue");
+        let error = parse_and_validate_skin_pack(ID, &archive(&skin, &[])).unwrap_err();
+        assert_eq!(
+            error.field_path.as_deref(),
+            Some("zones.canvas.split_divider")
+        );
+    }
+
+    #[test]
+    fn gradient_and_decorations_validate_and_round_trip_authoring_values() {
+        let fill =
+            json!({"type":"linear","stops":[["#aBcDeF",0],["#10203040",0.5],["#654321",0.5]]});
+        let mut skin = manifest(json!({
+            "sidebar": {"background": fill, "backdrop": "solid"},
+            "terminal": {"ansi": vec!["#fFeEDD"; 16], "cursor_style": "block-hollow"},
+            "notification_drawer": {"frame": {"stroke":"#122334","enabled":true,"cut_size":12}},
+        }));
+        skin["decorations"] = json!({"sidebar":[{
+            "src": "assets/./art.png", "anchor":"top-right", "offset":[12, -5], "opacity":0.34,
+            "fade_bottom":{"start":0.5,"end":1}, "tint":{"color":"#902210","strength":0.25}
+        }]});
+        let png = png_header(150, 200);
+        let pack =
+            parse_and_validate_skin_pack(ID, &archive(&skin, &[("assets/art.png", &png)])).unwrap();
+        assert_eq!(pack.manifest.decorations.sidebar[0].src, "assets/art.png");
+        assert_eq!(pack.manifest.zones.terminal.ansi, Some([0xffeeddff; 16]));
+        assert_eq!(
+            pack.manifest.zones.sidebar.background,
+            Some(SkinFill::LinearGradient {
+                angle_deg: 180.0,
+                stops: vec![(0xabcdefff, 0.0), (0x10203040, 0.5), (0x654321ff, 0.5)]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SkinManifest>(serde_json::to_value(&pack.manifest).unwrap())
+                .unwrap(),
+            pack.manifest
+        );
+        for stops in [
+            json!([["#121212", 0]]),
+            json!([["#121212", 0.7], ["#111111", 0.4]]),
+            json!([["#121212", -0.1], ["#111111", 1.0]]),
+        ] {
+            skin["zones"]["sidebar"]["background"]["stops"] = stops;
+            assert_eq!(
+                parse_and_validate_skin_pack(ID, &archive(&skin, &[]))
+                    .unwrap_err()
+                    .kind,
+                SkinPackErrorKind::InvalidManifest
+            );
+        }
+    }
+
+    #[test]
+    fn svg_references_remain_local_and_diagnostics_have_line_numbers() {
+        let local = br##"<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<defs><linearGradient id="ink"><stop stop-color="#f00"/></linearGradient></defs>
+<style><![CDATA[.label { fill: url(#ink); }]]></style>
+<path id="badge" d="M0 0H20V10Z" fill="url(#ink)"/><use xlink:href="&#35;badge"/>
+</svg>"##;
+        validate_svg("art.svg", local).unwrap();
+        for body in [
+            "<image href='&#x68;ttps://example.org/b.png'/>",
+            "<image href='//example.org/b.png'/>",
+            "<image href='file:///image.png'/>",
+            "<image href='../image.png'/>",
+            "<image href='data:image/png;base64,AAAA'/>",
+            "<g xml:base='relative/'/>",
+            "<svg:script/>",
+            "<g m:onload='noop()'/>",
+            "<g style='fill: url(relative.svg#ink)'/>",
+            "<style>.a {fill: u<![CDATA[rl(//example.org/ink)]]>}</style>",
+            "<animate attributeName='href' to='relative.svg'/>",
+        ] {
+            let svg = format!("<svg>\n{body}\n</svg>");
+            let error = validate_svg("art.svg", svg.as_bytes()).unwrap_err();
+            assert_eq!(error.kind, SkinPackErrorKind::UnsafeSvg);
+            assert_eq!(error.line, Some(2), "{error}");
+        }
+    }
+
+    #[test]
+    fn repair_falls_back_to_aa_on_midtone_and_reports_unrepairable_gradient() {
+        let skin = manifest(json!({"settings":{"background":"#777777","text":"#777777"}}));
+        let pack = parse_and_validate_skin_pack(ID, &archive(&skin, &[])).unwrap();
+        let repaired = auto_brighten_skin_pack(&pack).unwrap();
+        assert!(repaired.audit.contrast_warnings.is_empty());
+        assert_eq!(repaired.manifest.zones.settings.text, Some(BLACK));
+        assert_eq!(
+            repaired.manifest.zones.settings.background,
+            Some(0x777777ff)
+        );
+        assert!((contrast_ratio(BLACK, 0x777777ff) - 4.6895).abs() < 0.001);
+
+        let skin = manifest(json!({"sidebar":{
+            "background":{"type":"linear","stops":[["#000000",0],["#ffffff",1]]},
+            "text":"#777777"
+        }}));
+        let bytes = archive(&skin, &[]);
+        let pack = parse_and_validate_skin_pack(ID, &bytes).unwrap();
+        let error = auto_brighten_skin_pack(&pack).unwrap_err();
+        assert_eq!(error.kind, SkinPackErrorKind::ContrastUnrepairable);
+        assert_eq!(error.field_path.as_deref(), Some("zones.sidebar.text"));
+        assert!(error.message_zh.contains("调整该区域背景"));
+        assert!(error.message_en.contains("1.00:1"), "{error}");
+        assert_eq!(error.best_contrast_ratio, Some(1.0));
+        assert_eq!(pack.raw_zip_bytes, bytes);
+    }
+
+    #[test]
+    fn contrast_uses_drawer_card_composite_and_rewrites_effective_override() {
+        let mut skin = manifest(json!({
+            "notification_drawer": {"background":"#000000","card_bg":"#FFFFFF80","card_body_text":"#888888"},
+            "settings": {"background":"#000000","card_bg":"#FFFFFF","table_header_bg":"#00000080","table_header_text":"#000000"}
+        }));
+        skin["overrides"] = json!({"zones.notification_drawer.card_body_text":"#222222AA"});
+        let pack = parse_and_validate_skin_pack(ID, &archive(&skin, &[])).unwrap();
+        let warning = &pack.audit.contrast_warnings[0];
+        assert_eq!(
+            warning.field_path,
+            "zones.notification_drawer.card_body_text"
+        );
+        assert_eq!(warning.background_color, 0x808080ff);
+        assert_eq!(warning.foreground_color, 0x222222aa);
+        let repaired = auto_brighten_skin_pack(&pack).unwrap();
+        assert!(repaired.audit.contrast_warnings.is_empty());
+        let json = original_manifest(&repaired).unwrap();
+        assert_eq!(
+            json["zones"]["notification_drawer"]["card_body_text"],
+            "#888888"
+        );
+        assert_ne!(
+            json["overrides"]["zones.notification_drawer.card_body_text"],
+            "#222222AA"
+        );
+    }
+
+    #[test]
+    fn storage_reads_overwrites_and_deletes_without_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(list_installed_skins(root.path()).is_empty());
+        let original = archive(&manifest(json!({})), &[]);
+        install_skin_pack(root.path(), ID, &original, InstallConflictPolicy::Reject).unwrap();
+        let directory = skins_directory(root.path());
+        let outside = root.path().join("outside.matouskin");
+        fs::write(&outside, b"untouched").unwrap();
+        for id in [
+            "../outside",
+            "../../outside",
+            ".",
+            "nested/name",
+            r"nested\name",
+        ] {
+            assert_eq!(
+                delete_skin_pack(root.path(), id).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        assert!(
+            install_skin_pack(
+                root.path(),
+                ID,
+                b"incomplete",
+                InstallConflictPolicy::Overwrite
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(skin_path(&directory, ID)).unwrap(), original);
+        let mut modified = manifest(json!({}));
+        modified["name"] = json!("Orbit Updated");
+        install_skin_pack(
+            root.path(),
+            ID,
+            &archive(&modified, &[]),
+            InstallConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        let entries = list_installed_skins(root.path());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].manifest.as_ref().unwrap().name, "Orbit Updated");
+        fs::write(skin_path(&directory, "broken"), b"corrupt").unwrap();
+        assert_eq!(
+            list_installed_skins(root.path())[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .kind,
+            SkinPackErrorKind::InvalidZip
+        );
+
+        write_theme_config(
+            root.path(),
+            &ThemeConfig {
+                preference: ThemePreferenceValue::Light,
+                active_skin: Some(ID.into()),
+            },
+        )
+        .unwrap();
+        delete_skin_pack(root.path(), ID).unwrap();
+        assert!(!skin_path(&directory, ID).exists());
+        assert_eq!(
+            read_theme_config(root.path()).unwrap(),
+            ThemeConfig {
+                preference: ThemePreferenceValue::Light,
+                active_skin: None,
+            }
+        );
+    }
+
+    #[test]
+    fn concurrent_keep_both_publishes_complete_distinct_packs() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "x".repeat(64);
+        let bytes = archive(&manifest(json!({})), &[]);
+        let mut ids = std::thread::scope(|scope| {
+            let install = || {
+                install_skin_pack(root.path(), &id, &bytes, InstallConflictPolicy::KeepBoth)
+                    .unwrap()
+            };
+            let a = scope.spawn(install);
+            let b = scope.spawn(install);
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        ids.sort();
+        let copy = format!("{}-2", "x".repeat(62));
+        assert_eq!(ids, [copy.clone(), id]);
+        let pack = load_installed_skin(root.path(), &copy).unwrap();
+        assert_eq!(pack.manifest.id.as_deref(), Some(copy.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skin_store_rejects_a_symlinked_directory_and_file() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = skin_path(outside.path(), ID);
+        fs::write(&victim, b"untouched").unwrap();
+        let directory = skins_directory(root.path());
+        symlink(outside.path(), &directory).unwrap();
+        assert!(delete_skin_pack(root.path(), ID).is_err());
+        assert!(list_installed_skins(root.path()).is_empty());
+
+        fs::remove_file(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        symlink(&victim, skin_path(&directory, ID)).unwrap();
+        assert!(delete_skin_pack(root.path(), ID).is_err());
+        let bytes = archive(&manifest(json!({})), &[]);
+        assert!(
+            install_skin_pack(root.path(), ID, &bytes, InstallConflictPolicy::Overwrite).is_err()
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn published_shell_command_creates_a_valid_pack_with_real_path_and_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let data_root = root.path().join("Matou's agent data");
+        let stage = root.path().join("stage");
+        fs::create_dir_all(stage.join("assets")).unwrap();
+        fs::write(
+            stage.join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest(json!({}))).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            stage.join("assets/badge.svg"),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
+        )
+        .unwrap();
+        sync_skin_spec_doc(&data_root).unwrap();
+        let destination = display_path(&data_root, Some("orbit-engine.matouskin"));
+        let (sh, _) = packaging_commands(&destination);
+        let result = std::process::Command::new("sh")
+            .args(["-c", &sh])
+            .current_dir(&stage)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pack = load_installed_skin(&data_root, ID).unwrap();
+        assert!(pack.assets.contains_key("assets/badge.svg"));
+    }
+}

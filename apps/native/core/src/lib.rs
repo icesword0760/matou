@@ -20,6 +20,7 @@ pub mod pty;
 pub mod recovery_marker;
 pub mod sessions;
 pub mod shell_history;
+pub mod skin_pack;
 pub mod startup;
 pub mod storage;
 
