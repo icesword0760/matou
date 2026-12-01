@@ -1,5 +1,5 @@
 use anyhow::Result;
-use matou_native_terminal::{Terminal, TerminalOptions};
+use matou_native_terminal::{CursorStyle, Terminal, TerminalOptions, Theme};
 
 #[test]
 fn vt_snapshot_restores_color_scrollback_and_cursor() -> Result<()> {
@@ -87,6 +87,30 @@ fn vt_snapshot_restores_cursor_appearance() -> Result<()> {
             before.cursor_color
         )
     );
+    Ok(())
+}
+
+#[test]
+fn vt_snapshot_restores_hollow_cursor_as_a_theme_default() -> Result<()> {
+    let mut options = TerminalOptions::new(8, 6, 8, 16);
+    options.theme = Theme {
+        default_cursor_style: CursorStyle::BlockHollow,
+        ..Theme::LIGHT
+    };
+    let mut source = Terminal::new(options)?;
+    source.feed(b"hello\x1b[?12l");
+    let before = source.screen()?;
+    assert_eq!(before.cursor_style, CursorStyle::BlockHollow);
+    assert!(!before.cursor_blinking);
+
+    let mut restored = Terminal::new(options)?;
+    restored.feed(&source.format_vt_snapshot()?);
+    assert_eq!(restored.screen()?, before);
+
+    restored.set_theme(Theme::DARK)?;
+    let updated = restored.screen()?;
+    assert_eq!(updated.cursor_style, CursorStyle::Bar);
+    assert!(!updated.cursor_blinking);
     Ok(())
 }
 

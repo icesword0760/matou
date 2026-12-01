@@ -24,7 +24,7 @@ use matou_native_runtime::{
     worker::{SessionWorker, WorkerCommand, WorkerEvent},
 };
 use matou_native_terminal::{
-    GridPoint, SelectionAction, SelectionMode, Terminal, TerminalOptions, Theme,
+    CursorStyle, GridPoint, SelectionAction, SelectionMode, Terminal, TerminalOptions, Theme,
 };
 
 fn shell(root: &Path, id: &str, segment_bytes: u64) -> Result<Session> {
@@ -914,15 +914,17 @@ fn worker_view_scroll_and_theme_remain_available_after_shell_exit() -> Result<()
     let (older, _) = view()?;
     assert_eq!(older.scrollbar.offset + 10, bottom.scrollbar.offset);
     let (reply, result) = mpsc::channel();
-    worker.send(WorkerCommand::SetTheme {
-        theme: Theme::DARK,
-        reply,
-    })?;
+    let theme = Theme {
+        default_cursor_style: CursorStyle::Block,
+        ..Theme::DARK
+    };
+    worker.send(WorkerCommand::SetTheme { theme, reply })?;
     result.recv_timeout(timeout)??;
     let (dark, _) = view()?;
     assert_eq!(dark.scrollbar, older.scrollbar);
     assert_eq!(dark.foreground, Theme::DARK.foreground);
     assert_eq!(dark.background, Theme::DARK.background);
+    assert_eq!(dark.cursor_style, theme.default_cursor_style);
     assert_eq!(stored_frames(root.path(), "view")?, frames);
 
     worker.write(b"\r")?;
@@ -957,6 +959,15 @@ fn an_idle_synchronized_shell_invalidates_its_screen_on_timeout() -> Result<()> 
     collect(&mut session, &mut events, |events, _| {
         output_has(events, "\x1b[?2026hMATOU_SYNC_HELD\r\n")
     })?;
+    session.set_theme(Theme {
+        default_cursor_style: CursorStyle::Block,
+        ..Theme::LIGHT
+    })?;
+    let theme = Theme {
+        default_cursor_style: CursorStyle::BlockHollow,
+        ..Theme::DARK
+    };
+    session.set_theme(theme)?;
     assert_eq!(session.view()?.0, before);
     let sequence = session.last_sequence();
     let frames = stored_frames(root.path(), "sync")?;
@@ -971,6 +982,8 @@ fn an_idle_synchronized_shell_invalidates_its_screen_on_timeout() -> Result<()> 
         [SessionEvent::ScreenInvalidated]
     ));
     let (screen, _) = session.view()?;
+    assert_eq!(screen.background, theme.background);
+    assert_eq!(screen.cursor_style, theme.default_cursor_style);
     assert!(screen.cells.chunks(screen.cols).any(|row| {
         row.iter()
             .map(|cell| cell.text.as_str())

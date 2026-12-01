@@ -429,6 +429,88 @@ fn unsupported_cursor_style_changes_only_blinking() -> Result<()> {
 }
 
 #[test]
+fn set_theme_updates_default_cursor_style_and_preserves_explicit_decscusr() -> Result<()> {
+    let mut terminal = Terminal::new(TerminalOptions::new(12, 3, 10, 19))?;
+    let initial = terminal.screen()?;
+    assert_eq!(initial.cursor_style, CursorStyle::Bar);
+    assert!(initial.cursor_blinking);
+
+    terminal.set_theme(Theme {
+        default_cursor_style: CursorStyle::Block,
+        ..Theme::LIGHT
+    })?;
+    assert_eq!(terminal.screen()?.cursor_style, CursorStyle::Block);
+
+    // An explicit request for even the current default shape must claim it.
+    terminal.feed(b"\x1b[2 q");
+    terminal.set_theme(Theme::DARK)?;
+    let explicit_block = terminal.screen()?;
+    assert_eq!(explicit_block.cursor_style, CursorStyle::Block);
+    assert!(!explicit_block.cursor_blinking);
+
+    terminal.feed(b"\x1b[");
+    terminal.feed(b"3 q\x1b]12;#112233\x07");
+    let hollow = Theme {
+        default_cursor_style: CursorStyle::BlockHollow,
+        ..Theme::LIGHT
+    };
+    terminal.set_theme(hollow)?;
+    let explicit_underline = terminal.screen()?;
+    assert_eq!(explicit_underline.cursor_style, CursorStyle::Underline);
+    assert!(explicit_underline.cursor_blinking);
+    assert_eq!(explicit_underline.background, hollow.background);
+    assert_eq!(explicit_underline.cursor_color, Some(0x112233));
+
+    terminal.feed(b"\x1b[0 q\x1b]112\x07");
+    let reset = terminal.screen()?;
+    assert_eq!(reset.cursor_style, CursorStyle::BlockHollow);
+    assert_eq!(reset.cursor_color, Some(hollow.cursor));
+
+    let underline = Theme {
+        default_cursor_style: CursorStyle::Underline,
+        ..Theme::DARK
+    };
+    terminal.set_theme(underline)?;
+    assert_eq!(terminal.screen()?.cursor_style, CursorStyle::Underline);
+    let mut options = TerminalOptions::new(12, 3, 10, 19);
+    options.theme = hollow;
+    assert_eq!(
+        Terminal::new(options)?.screen()?.cursor_style,
+        CursorStyle::BlockHollow
+    );
+    Ok(())
+}
+
+#[test]
+fn theme_serde_backwards_compatible_with_legacy_json() -> Result<()> {
+    for original in [Theme::LIGHT, Theme::DARK] {
+        let theme: Theme = serde_json::from_value(serde_json::json!({
+            "foreground": original.foreground,
+            "background": original.background,
+            "cursor": original.cursor,
+            "cursor_accent": original.cursor_accent,
+            "selection_background": original.selection_background,
+            "ansi": original.ansi,
+        }))?;
+        assert_eq!(theme, original);
+        assert_eq!(theme.default_cursor_style, CursorStyle::Bar);
+        assert_eq!(theme.selection_background_rgba, None);
+        assert_eq!(theme.selection_foreground, None);
+        assert_eq!(
+            theme.effective_selection_rgba(),
+            (original.selection_background << 8) | 0xff
+        );
+    }
+
+    let translucent = Theme {
+        selection_background_rgba: Some(0xe7c66788),
+        ..Theme::LIGHT
+    };
+    assert_eq!(translucent.effective_selection_rgba(), 0xe7c66788);
+    Ok(())
+}
+
+#[test]
 fn invalid_raw_utf8_is_dropped_at_every_split_without_losing_valid_utf8_or_controls() -> Result<()>
 {
     let bytes = b"A\xff\xc0\xaf\xe2(\xa1\xed\xa0\x80\xf4\x90\x80\x80\xe2\x82\

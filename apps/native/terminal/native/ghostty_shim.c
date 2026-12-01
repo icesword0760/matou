@@ -122,7 +122,7 @@ static uint32_t from_rgb(GhosttyColorRgb color) {
 }
 
 int matou_vt_set_theme(MatouVt *vt, uint32_t foreground, uint32_t background,
-                       uint32_t cursor, const uint32_t *palette) {
+                       uint32_t cursor, const uint32_t *palette, uint8_t default_cursor_style) {
     GhosttyColorRgb fg = to_rgb(foreground);
     GhosttyColorRgb bg = to_rgb(background);
     GhosttyColorRgb cursor_color = to_rgb(cursor);
@@ -133,7 +133,22 @@ int matou_vt_set_theme(MatouVt *vt, uint32_t foreground, uint32_t background,
     TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &bg));
     TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cursor_color));
     TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, colors));
-    return GHOSTTY_SUCCESS;
+
+    GhosttyCursorStyle style;
+    switch (default_cursor_style) {
+        case 1: style = GHOSTTY_CURSOR_STYLE_BLOCK; break;
+        case 2: style = GHOSTTY_CURSOR_STYLE_UNDERLINE; break;
+        case 3: style = GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW; break;
+        default: style = GHOSTTY_CURSOR_STYLE_BAR; break;
+    }
+    // Ghostty tracks whether DECSCUSR selected an explicit shape. Changing the
+    // default updates only a cursor following it, and CSI 0 SP q resumes following.
+    GhosttyTerminalModeConfig blink = { .mode = GHOSTTY_MODE_CURSOR_BLINKING };
+    TRY(ghostty_terminal_get(vt->terminal, GHOSTTY_TERMINAL_DATA_MODE, &blink));
+    TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &style));
+    // Applying a default shape also reloads default blink in Ghostty. Keep the
+    // running program's blink mode (which it can set independently via DEC ?12).
+    return ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_MODE, &blink);
 }
 
 int matou_vt_resize(MatouVt *vt, uint16_t cols, uint16_t rows,
@@ -165,12 +180,8 @@ static GhosttyResult initialize(MatouVt *vt, uint16_t cols, uint16_t rows,
     TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &history_lines));
     TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK, &pull_scrollback));
 
-    GhosttyCursorStyle bar = GHOSTTY_CURSOR_STYLE_BAR;
     bool blink = true;
-    TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &bar));
     TRY(ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blink));
-    const uint8_t initial_cursor[] = "\x1b[5 q";
-    ghostty_terminal_vt_write(vt->terminal, initial_cursor, sizeof(initial_cursor) - 1);
 
     TRY(matou_vt_resize(vt, cols, rows, cell_width_px, cell_height_px));
     TRY(ghostty_render_state_new(NULL, &vt->render));
@@ -219,15 +230,23 @@ static GhosttyResult snapshot_cursor(MatouVt *vt, char suffix[32], size_t *len) 
 
     int style;
     switch (cursor.visual_style) {
+        case GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: style = 0; break;
         case GHOSTTY_CURSOR_STYLE_BAR: style = 5; break;
         case GHOSTTY_CURSOR_STYLE_UNDERLINE: style = 3; break;
         default: style = 1; break;
     }
-    if (!cursor.blinking) style++;
+    if (style != 0 && !cursor.blinking) style++;
     static const char decscusr[] = "\x1b[1 q";
     memcpy(suffix, decscusr, sizeof(decscusr) - 1);
     suffix[2] = (char)('0' + style);
     *len = sizeof(decscusr) - 1;
+    // DECSCUSR has no explicit hollow-block code. Replay the theme default
+    // and restore steady blink separately if needed.
+    if (style == 0 && !cursor.blinking) {
+        static const char steady[] = "\x1b[?12l";
+        memcpy(suffix + *len, steady, sizeof(steady) - 1);
+        *len += sizeof(steady) - 1;
+    }
 
     GhosttyColorRgb current, default_color;
     GhosttyResult status = ghostty_terminal_get(vt->terminal, GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, &current);

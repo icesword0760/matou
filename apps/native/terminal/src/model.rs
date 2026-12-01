@@ -9,13 +9,15 @@ pub enum Color {
     Rgb(u32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[repr(u8)]
 pub enum CursorStyle {
-    Bar,
-    Block,
-    Underline,
-    BlockHollow,
+    #[default]
+    Bar = 0,
+    Block = 1,
+    Underline = 2,
+    BlockHollow = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +27,29 @@ pub struct Theme {
     pub cursor: u32,
     pub cursor_accent: u32,
     pub selection_background: u32,
+    /// Selection fill in 0xRRGGBBAA. None uses the legacy opaque RGB fill.
+    #[serde(default)]
+    pub selection_background_rgba: Option<u32>,
+    /// Selected text color in 0xRRGGBB. None keeps the cell foreground.
+    #[serde(default)]
+    pub selection_foreground: Option<u32>,
+    #[serde(default)]
+    pub default_cursor_style: CursorStyle,
+    /// Search match fill in 0xRRGGBBAA.
+    #[serde(default = "default_search_match_background")]
+    pub search_match_background: u32,
+    /// Active search match fill in 0xRRGGBBAA.
+    #[serde(default = "default_search_active_background")]
+    pub search_active_background: u32,
     pub ansi: [u32; 16],
+}
+
+const fn default_search_match_background() -> u32 {
+    0xffe792ff
+}
+
+const fn default_search_active_background() -> u32 {
+    0xff9632ff
 }
 
 impl Theme {
@@ -35,6 +59,11 @@ impl Theme {
         cursor: 0xff7809,
         cursor_accent: 0xffffff,
         selection_background: 0xbfceff,
+        selection_background_rgba: None,
+        selection_foreground: None,
+        default_cursor_style: CursorStyle::Bar,
+        search_match_background: default_search_match_background(),
+        search_active_background: default_search_active_background(),
         ansi: [
             0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0xa0a1a7,
             0x4f525e, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0x383a42,
@@ -47,11 +76,23 @@ impl Theme {
         cursor: 0xff7809,
         cursor_accent: 0x0d1117,
         selection_background: 0x264f78,
+        selection_background_rgba: None,
+        selection_foreground: None,
+        default_cursor_style: CursorStyle::Bar,
+        search_match_background: default_search_match_background(),
+        search_active_background: default_search_active_background(),
         ansi: [
             0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39d353, 0xb1bac4,
             0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d364, 0xf0f6fc,
         ],
     };
+
+    pub const fn effective_selection_rgba(self) -> u32 {
+        match self.selection_background_rgba {
+            Some(rgba) => rgba,
+            None => (self.selection_background << 8) | 0xff,
+        }
+    }
 
     pub fn palette(self) -> [u32; 256] {
         let mut palette = [0; 256];
