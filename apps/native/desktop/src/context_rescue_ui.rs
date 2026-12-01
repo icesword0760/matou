@@ -1,4 +1,5 @@
 use super::*;
+use matou_native_core::skin_pack::{MIN_CONTRAST, contrast_ratio};
 
 impl Workspace {
     // Keep the existing copy-only shortcut for context pressure in the footer.
@@ -398,6 +399,15 @@ impl Workspace {
         };
         let locale = self.locale;
         let colors = self.popover_workspace_palette();
+        let skin = self.skin();
+        let tone = heat.tone().color(skin);
+        let lifetime_color = if skin.is_custom
+            && contrast_ratio(tone, colors.panel | 0xff) < MIN_CONTRAST
+        {
+            colors.text
+        } else {
+            tone
+        };
         let width = (window.viewport_size().width - px(24.)).clamp(px(180.), px(360.));
         let height = (window.viewport_size().height - px(62.)).clamp(px(120.), px(540.));
         let stat = |label, value: Option<String>| {
@@ -467,7 +477,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_color(rgba(heat.tone().color(self.skin())))
+                            .text_color(rgba(lifetime_color))
                             .child(ui_text(lifetime)),
                     ),
             )

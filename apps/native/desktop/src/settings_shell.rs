@@ -12403,10 +12403,18 @@ impl Render for SettingsShell {
         } else {
             SETTINGS_ANIMATION_MS
         };
+        let custom = self.skin.is_custom;
         let surface = surface.with_animation(
             "settings-surface-in",
             Animation::new(Duration::from_millis(duration_ms)).with_easing(surface_easing),
-            |surface, delta| surface.opacity(delta).top(px(3. * (1. - delta))),
+            move |surface, delta| {
+                let surface = surface.top(px(3. * (1. - delta)));
+                if custom {
+                    surface
+                } else {
+                    surface.opacity(delta)
+                }
+            },
         );
         let dialog = self.render_editor(window, cx);
         let appearance_modal =

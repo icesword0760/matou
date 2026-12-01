@@ -42,7 +42,9 @@ pub fn quick_skin_popover(
                 row.bg(rgba(colors.selected_bg))
                     .text_color(rgba(colors.selected_text))
             })
-            .hover(move |row| row.bg(rgba(colors.hover_bg)))
+            .when(!selected, |row| {
+                row.hover(move |row| row.bg(rgba(colors.hover_bg)))
+            })
             .on_click(move |_, window, cx| on_action(action.clone(), window, cx))
     };
     let defaults = div().flex().gap(px(4.)).children(

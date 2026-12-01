@@ -10,13 +10,14 @@
 // - archived renderer: hierarchy/hierarchy.css:354-419,469-476
 
 use gpui::{prelude::*, *};
-use matou_native_desktop::theme_tokens::FooterPalette;
+use matou_native_desktop::{skin_engine::ResolvedSkin, theme_tokens::FooterPalette};
 use serde_json::Value;
 
 use super::InterfaceLocale;
 use super::{
-    CardTooltip, footer_bounds_probe, footer_text, footer_token_count, popover_colors, shadow,
-    skin_popover_colors, tooltip_box, workspace_popover_colors,
+    CardTooltip, PopoverColors, footer_bounds_probe, footer_text, footer_token_count,
+    popover_colors, shadow, skin_popover_colors, tooltip_box, workspace_popover_colors,
+    workspace_skin,
 };
 use crate::ui_text::ui_text;
 
@@ -665,11 +666,11 @@ fn duration(milliseconds: f64, locale: InterfaceLocale) -> String {
 impl Render for AgentsTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = workspace_popover_colors(cx, self.dark);
-        let tooltip_strong = colors.tooltip_strong;
+        let custom = workspace_skin(cx).is_some_and(|skin| skin.is_custom);
         let title = div()
             .mb(px(5.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(tooltip_strong)
+            .text_color(colors.tooltip_strong)
             .child(ui_text(self.title));
         let AgentTooltipLayout {
             width,
@@ -688,7 +689,7 @@ impl Render for AgentsTooltip {
             })
             .children(
                 rows.iter()
-                    .map(|row| agent_tooltip_row(row, self.dark, tooltip_strong, &duration_font)),
+                    .map(|row| agent_tooltip_row(row, self.dark, colors, custom, &duration_font)),
             );
         tooltip_box(colors)
             .w(px(width))
@@ -897,10 +898,28 @@ fn split_agent_label(
 fn agent_tooltip_row(
     row: &AgentTooltipRow,
     dark: bool,
-    label_color: Rgba,
+    colors: PopoverColors,
+    custom: bool,
     duration_font: &Font,
 ) -> impl IntoElement {
-    let dot = row.state.dot(dark);
+    let mut dot = row.state.dot(dark);
+    let (duration_color, detail_color) = if custom {
+        dot.color = match row.state {
+            AgentState::Running => colors.active_bg,
+            AgentState::Warning => colors.tooltip_strong,
+            AgentState::Error => colors.card_menu_danger_text,
+            AgentState::Waiting | AgentState::Other => colors.tooltip_text,
+        };
+        let detail = if row.state == AgentState::Error {
+            colors.card_menu_danger_text
+        } else {
+            colors.tooltip_text
+        };
+        (colors.tooltip_text, detail)
+    } else {
+        (AgentState::muted_color(dark), row.state.detail_color(dark))
+    };
+    let label_color = colors.tooltip_strong;
     let marker = div().size(px(AGENT_DOT_SIZE)).flex_none().rounded_full();
     let marker = if dot.hollow {
         marker.border_1().border_color(dot.color)
@@ -952,7 +971,7 @@ fn agent_tooltip_row(
                         .flex_none()
                         .whitespace_nowrap()
                         .text_right()
-                        .text_color(AgentState::muted_color(dark))
+                        .text_color(duration_color)
                         .font(duration_font.clone());
                     match &row.duration {
                         Some(text) => duration.child(ui_text(text.clone())),
@@ -967,7 +986,7 @@ fn agent_tooltip_row(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_color(row.state.detail_color(dark))
+                .text_color(detail_color)
                 .child(ui_text(detail))
         }))
 }
@@ -1342,7 +1361,7 @@ fn agents_tooltip(
     hud: &Value,
     locale: InterfaceLocale,
     dark: bool,
-) -> Option<(String, Rgba, AgentsTooltip)> {
+) -> Option<(String, AgentState, AgentsTooltip)> {
     let agents = hud["agents"].as_array();
     let rows: Vec<_> = if let Some(agents) = agents {
         agents
@@ -1382,7 +1401,7 @@ fn agents_tooltip(
     let noun = if count == 1 { "Agent" } else { "Agents" };
     Some((
         format!("{warning}{count} {noun}"),
-        state.badge_color(dark),
+        state,
         AgentsTooltip {
             title: locale.text("子代理", "Agents"),
             rows,
@@ -1396,8 +1415,22 @@ pub(super) fn agents_slot(
     hud: &Value,
     locale: InterfaceLocale,
     dark: bool,
+    skin: &ResolvedSkin,
 ) -> Option<Stateful<Div>> {
-    let (label, color, tooltip) = agents_tooltip(hud, locale, dark)?;
+    let (label, state, tooltip) = agents_tooltip(hud, locale, dark)?;
+    let custom_hover = skin
+        .is_custom
+        .then_some(rgba(skin.palette.footer.breadcrumb_hover));
+    let color = if skin.is_custom {
+        rgba(match state {
+            AgentState::Running => skin.palette.footer.usage_accent,
+            AgentState::Warning => skin.footer_ext.cache_pill_text,
+            AgentState::Error => skin.card_states.border_unread,
+            AgentState::Waiting | AgentState::Other => skin.palette.footer.usage,
+        })
+    } else {
+        state.badge_color(dark)
+    };
     let has_live_duration = tooltip.rows.iter().any(|row| row.started_at.is_some());
     Some(
         div()
@@ -1423,7 +1456,9 @@ pub(super) fn agents_slot(
                     .child(footer_text("agents", label)),
             )
             .hover(move |style| {
-                if dark {
+                if let Some(hover) = custom_hover {
+                    style.bg(hover)
+                } else if dark {
                     style.bg(rgba(0xffffff14))
                 } else {
                     let style = style.bg(rgba(0x1f28370f));
@@ -1614,10 +1649,10 @@ mod tests {
                     }
                 );
             }
-            let (label, color, tooltip) =
+            let (label, state, tooltip) =
                 agents_tooltip(&hud, InterfaceLocale::English, true).unwrap();
             assert_eq!(label, "⚠ 4 Agents");
-            assert_eq!(color, rgb(0xf47067));
+            assert_eq!(state.badge_color(true), rgb(0xf47067));
             let rows = &tooltip.rows;
             assert_eq!(rows[0].label.as_ref(), "Reader");
             assert_eq!(

@@ -34,7 +34,12 @@ fn panel_shadow() -> Vec<BoxShadow> {
 }
 
 /// `.hierarchy-shell[data-theme="light"] .tab-item` (+ `.active` / `:hover`).
-pub fn tab(id: impl Into<ElementId>, active: bool, palette: &TabPalette) -> Stateful<Div> {
+pub fn tab(
+    id: impl Into<ElementId>,
+    active: bool,
+    palette: &TabPalette,
+    custom_hover_background: Option<u32>,
+) -> Stateful<Div> {
     let base = div()
         .id(id)
         .flex()
@@ -53,14 +58,20 @@ pub fn tab(id: impl Into<ElementId>, active: bool, palette: &TabPalette) -> Stat
         base.text_color(rgba(palette.active_text))
             .bg(rgba(palette.active_background))
     } else {
-        let hover_text = if palette == &LIGHT.tabs {
+        let hover_text = if custom_hover_background.is_none() && palette == &LIGHT.tabs {
             color_alpha(0x000000, 0.65)
         } else {
             rgba(palette.hover_text)
         };
         base.text_color(rgba(palette.inactive_text))
             .bg(rgba(0x00000000))
-            .hover(move |style| style.text_color(hover_text))
+            .hover(move |style| {
+                let style = style.text_color(hover_text);
+                match custom_hover_background {
+                    Some(background) => style.bg(rgba(background)),
+                    None => style,
+                }
+            })
     }
 }
 

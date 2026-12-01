@@ -384,6 +384,7 @@ mod ui {
         group: ShortcutGroup,
         model: ShortcutPanelModel,
         colors: PopoverSurfaceStyles,
+        keycap_text: u32,
     ) -> Div {
         let surface = rgba(colors.background).blend(rgba(colors.hover_bg));
         let edge = rgba(colors.border);
@@ -449,7 +450,7 @@ mod ui {
                                     .border_b(px(2.))
                                     .border_color(edge)
                                     .bg(rgba(colors.background))
-                                    .text_color(rgba(colors.selected_text))
+                                    .text_color(rgba(keycap_text))
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(ui_text(key))
@@ -481,6 +482,7 @@ mod ui {
     struct ShortcutDialog {
         model: ShortcutPanelModel,
         colors: PopoverSurfaceStyles,
+        keycap_text: u32,
         focus: FocusHandle,
         on_close: Rc<CloseHandler>,
         scale: f32,
@@ -558,7 +560,7 @@ mod ui {
                         .children(
                             pair.iter()
                                 .copied()
-                                .map(|group| group_card(group, self.model, colors)),
+                                .map(|group| group_card(group, self.model, colors, self.keycap_text)),
                         )
                 }));
 
@@ -613,6 +615,11 @@ mod ui {
         let panel = ShortcutDialog {
             model,
             colors: skin.popover,
+            keycap_text: if skin.is_custom {
+                skin.popover.text
+            } else {
+                skin.popover.selected_text
+            },
             focus: focus.clone(),
             on_close: on_close.clone(),
             scale: 1.0,

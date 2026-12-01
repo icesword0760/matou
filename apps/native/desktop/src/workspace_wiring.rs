@@ -2199,8 +2199,14 @@ impl Workspace {
     }
 
     pub(super) fn quick_skin_trigger(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = self.skin().topbar_ext;
+        let skin = self.skin();
+        let colors = skin.topbar_ext;
         let open = self.wiring.overlay == Some(Overlay::QuickSkin);
+        let hover_bg = if skin.is_custom && open {
+            colors.icon_active_bg
+        } else {
+            colors.icon_hover_bg
+        };
         self.button(
             div()
                 .id("quick-skin")
@@ -2213,7 +2219,7 @@ impl Workspace {
                 .rounded(px(5.))
                 .cursor_pointer()
                 .when(open, |button| button.bg(rgba(colors.icon_active_bg)))
-                .hover(move |button| button.bg(rgba(colors.icon_hover_bg)))
+                .hover(move |button| button.bg(rgba(hover_bg)))
                 .tooltip({
                     let title = self.locale.text("快捷换肤", "Quick skin switcher");
                     move |_, cx| cx.new(|_| CardTooltip(title.into())).into()

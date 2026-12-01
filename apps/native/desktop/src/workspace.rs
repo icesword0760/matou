@@ -16005,14 +16005,8 @@ impl Workspace {
                     SharedString::from(format!("tab-{}", scene.id)),
                     active,
                     &palette.tabs,
+                    skin.is_custom.then_some(top.tab_hover_bg),
                 )
-                .when(skin.is_custom && !active, |tab| {
-                    tab.hover(move |style| {
-                        style
-                            .bg(rgba(top.tab_hover_bg))
-                            .text_color(rgba(palette.tabs.hover_text))
-                    })
-                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
                     this.tab_hover = hover.then(|| hover_id.clone());
@@ -20197,7 +20191,7 @@ impl Workspace {
             .map_or((None, None, None), |fields| {
                 let stats = codex_hud::stats_summary(live, fields.node, locale);
                 (
-                    codex_hud::agents_slot(live, locale, dark),
+                    codex_hud::agents_slot(live, locale, dark, self.skin()),
                     self.footer_quota(fields.mode, live, footer_menu, window, cx),
                     self.footer_stats(&stats, footer_menu, window, cx),
                 )
@@ -23571,14 +23565,22 @@ impl Workspace {
         let panel: AnyElement = if reduced_motion() {
             panel.into_any_element()
         } else {
+            let custom = skin.is_custom;
             panel
                 .with_animation(
                     "notification-panel-drop-in",
                     Animation::new(Duration::from_millis(NOTIFICATION_UI_ANIMATION_MS))
                         .with_easing(notification_ui_easing),
-                    |panel, delta| {
-                        panel.opacity(delta).top(px(NOTIFICATION_UI_PANEL_TOP
-                            - NOTIFICATION_UI_ANIMATION_OFFSET * (1. - delta)))
+                    move |panel, delta| {
+                        let panel = panel.top(px(NOTIFICATION_UI_PANEL_TOP
+                            - NOTIFICATION_UI_ANIMATION_OFFSET * (1. - delta)));
+                        if custom {
+                            // The skin fill owns opacity. Fading the whole panel
+                            // blends the controls and the content below it.
+                            panel
+                        } else {
+                            panel.opacity(delta)
+                        }
                     },
                 )
                 .into_any_element()

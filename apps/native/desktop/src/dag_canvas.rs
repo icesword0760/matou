@@ -1745,6 +1745,7 @@ mod view {
         search_result_text: u32,
         search_result_meta: u32,
         search_result_selected: u32,
+        search_result_selected_text: Option<u32>,
         card_border: u32,
         card_text: u32,
         card_background: u32,
@@ -1759,6 +1760,7 @@ mod view {
         top: u32,
         focus: u32,
         unread: u32,
+        unread_dot: u32,
         hover_border: u32,
         focus_shadow_alpha: f32,
         shared_text: u32,
@@ -1776,6 +1778,10 @@ mod view {
         aggregate_eyebrow: u32,
         aggregate_range: u32,
         aggregate_count: u32,
+        fork_edge: u32,
+        derived_edge: u32,
+        arrow_edge: Option<u32>,
+        root_guide: u32,
         legend_derived: u32,
     }
 
@@ -1790,18 +1796,19 @@ mod view {
                 let cards = skin.card_states;
                 let popover = skin.popover;
                 palette.canvas = base.canvas >> 8;
-                palette.grid = base.line_strong;
+                palette.grid = skin.canvas_ext.split_divider;
                 palette.toolbar_border = chrome.divider >> 8;
                 palette.toolbar_text = top.icon >> 8;
                 palette.toolbar_background = chrome.background;
                 palette.toolbar_hover = top.icon_hover_bg;
                 palette.search_border = popover.border >> 8;
-                palette.search_focus = popover.selected_text >> 8;
+                palette.search_focus = skin.palette.settings.input_focus_line >> 8;
                 palette.search_background = popover.background;
                 palette.search_result_background = popover.background >> 8;
                 palette.search_result_text = popover.text >> 8;
                 palette.search_result_meta = popover.muted >> 8;
                 palette.search_result_selected = popover.selected_bg;
+                palette.search_result_selected_text = Some(popover.selected_text >> 8);
                 palette.card_border = cards.border_normal >> 8;
                 palette.card_text = base.text >> 8;
                 palette.card_background = base.panel >> 8;
@@ -1816,8 +1823,13 @@ mod view {
                 palette.pre_background = history.background >> 8;
                 palette.focus = cards.border_focused >> 8;
                 palette.unread = cards.border_unread >> 8;
+                palette.unread_dot = skin.sidebar_ext.unread_dot >> 8;
                 palette.hover_border = cards.border_focused >> 8;
-                palette.legend_derived = base.muted >> 8;
+                palette.fork_edge = skin.palette.footer.usage_accent >> 8;
+                palette.derived_edge = cards.border_focused >> 8;
+                palette.arrow_edge = None;
+                palette.root_guide = (cards.border_focused & 0xffffff00) | 0x52;
+                palette.legend_derived = palette.derived_edge;
                 palette.shared_text = cards.env_pill_text >> 8;
                 palette.shared_background = cards.env_pill_bg >> 8;
                 palette.stopped_border = base.line >> 8;
@@ -1853,6 +1865,7 @@ mod view {
                     search_result_text: 0xdfe3e9,
                     search_result_meta: 0x818994,
                     search_result_selected: 0x5b9de929,
+                    search_result_selected_text: None,
                     card_border: 0x3a4049,
                     card_text: 0xccd1d9,
                     card_background: 0x22252a,
@@ -1867,6 +1880,7 @@ mod view {
                     top: 0x8d95a0,
                     focus: 0x5b9de9,
                     unread: 0x2588ff,
+                    unread_dot: 0x1677e8,
                     hover_border: 0x596575,
                     focus_shadow_alpha: 0.3,
                     shared_text: 0xe2b35d,
@@ -1884,6 +1898,10 @@ mod view {
                     aggregate_eyebrow: 0x8190a2,
                     aggregate_range: 0x8994a2,
                     aggregate_count: 0xaab2bd,
+                    fork_edge: FORK_EDGE,
+                    derived_edge: DERIVED_EDGE,
+                    arrow_edge: Some(ARROW_EDGE),
+                    root_guide: ROOT_GUIDE,
                     legend_derived: 0x708196,
                 }
             } else {
@@ -1901,6 +1919,7 @@ mod view {
                     search_result_text: 0x303744,
                     search_result_meta: 0x818994,
                     search_result_selected: 0x5b9de929,
+                    search_result_selected_text: None,
                     card_border: 0xd5dae2,
                     card_text: 0x505966,
                     card_background: 0xffffff,
@@ -1915,6 +1934,7 @@ mod view {
                     top: 0x8d95a0,
                     focus: 0x5b9de9,
                     unread: 0x2588ff,
+                    unread_dot: 0x1677e8,
                     hover_border: 0x596575,
                     focus_shadow_alpha: 0.16,
                     shared_text: 0x91620e,
@@ -1932,6 +1952,10 @@ mod view {
                     aggregate_eyebrow: 0x8190a2,
                     aggregate_range: 0x8994a2,
                     aggregate_count: 0xaab2bd,
+                    fork_edge: FORK_EDGE,
+                    derived_edge: DERIVED_EDGE,
+                    arrow_edge: Some(ARROW_EDGE),
+                    root_guide: ROOT_GUIDE,
                     legend_derived: 0x708196,
                 }
             }
@@ -2658,6 +2682,9 @@ mod view {
                                     )
                                 });
                                 let selected_style = index == selected;
+                                let selected_text = p
+                                    .search_result_selected_text
+                                    .filter(|_| selected_style);
                                 div()
                                     .id(SharedString::from(format!("dag-search-result-{index}")))
                                     .flex()
@@ -2686,7 +2713,7 @@ mod view {
                                         div()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(p.search_result_text))
+                                            .text_color(rgb(selected_text.unwrap_or(p.search_result_text)))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
@@ -2695,7 +2722,7 @@ mod view {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .text_color(rgb(p.search_result_meta))
+                                            .text_color(rgb(selected_text.unwrap_or(p.search_result_meta)))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
@@ -2826,7 +2853,7 @@ mod view {
                 .child(legend_item(
                     self.locale
                         .text("Fork：继承对话", "Fork: inherits the conversation"),
-                    FORK_EDGE,
+                    p.fork_edge,
                     false,
                     compact_legend,
                 ))
@@ -3021,10 +3048,11 @@ mod view {
                                 screen(32., root.y),
                             );
                             if let Ok(path) = guide.build() {
-                                window.paint_path(path, rgba(ROOT_GUIDE));
+                                window.paint_path(path, rgba(p.root_guide));
                             }
                         }
                         for (from, to, fork) in &edges {
+                            let color = if *fork { p.fork_edge } else { p.derived_edge };
                             let start = screen(from.x, from.y);
                             let end = screen(to.x, to.y);
                             let mid = (from.x + to.x) / 2.;
@@ -3038,10 +3066,7 @@ mod view {
                             path.move_to(start);
                             path.cubic_bezier_to(end, screen(mid, from.y), screen(mid, to.y));
                             if let Ok(path) = path.build() {
-                                window.paint_path(
-                                    path,
-                                    rgb(if *fork { FORK_EDGE } else { DERIVED_EDGE }),
-                                );
+                                window.paint_path(path, rgb(color));
                             }
                             let arrow_size = (9. * scale).max(3.);
                             let mut arrow = PathBuilder::fill();
@@ -3056,7 +3081,7 @@ mod view {
                             ));
                             arrow.close();
                             if let Ok(path) = arrow.build() {
-                                window.paint_path(path, rgb(ARROW_EDGE));
+                                window.paint_path(path, rgb(p.arrow_edge.unwrap_or(color)));
                             }
                         }
                     });
@@ -3422,7 +3447,7 @@ mod view {
                         .w(px((10. * scale).max(4.)))
                         .h(px((10. * scale).max(4.)))
                         .rounded(px(5.))
-                        .bg(rgb(0x1677e8)),
+                        .bg(rgb(p.unread_dot)),
                 )
             });
 
