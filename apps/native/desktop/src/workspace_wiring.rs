@@ -1717,7 +1717,7 @@ impl Workspace {
                         .snap_to_window()
                         .child(render_egress_panel(
                             view.as_ref(),
-                            dark,
+                            self.skin(),
                             window,
                             bounds,
                             focus,
@@ -2479,7 +2479,7 @@ impl Workspace {
             .children(footer_bounds_probe("egress"))
             .child(render_egress_chip_with_label(
                 view.as_ref(),
-                self.wiring_dark(),
+                self.skin(),
                 label,
                 self.egress_handler(None, cx),
             ))
@@ -2511,7 +2511,7 @@ impl Workspace {
                 .flex_none()
                 .child(render_egress_banner(
                     Some(&view),
-                    self.wiring_dark(),
+                    self.skin(),
                     &self.wiring.confirmation_focus,
                     self.egress_handler(Some(id.to_owned()), cx),
                 ))
@@ -3396,7 +3396,7 @@ impl Workspace {
             SharedString::from(format!("team-member-{id}")),
             &TeamMemberCardModel::new(title, status, lines),
             self.locale,
-            self.theme_palette().terminal,
+            self.skin(),
             &TeamMemberActions::none(),
         )
         .relative()

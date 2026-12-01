@@ -121,7 +121,8 @@ use crate::{
         Event, ReadOnlyNavigation, ReadOnlyQuery, RecoveryState, RuntimeCommands, StartupBlockKind,
     },
     settings_shell::{
-        SettingsShell, SettingsShellEvent, settings_button, system_notification_controls_enabled,
+        SettingsPage, SettingsShell, SettingsShellEvent, settings_button,
+        system_notification_controls_enabled,
     },
     sidebar_scrollbar::{self, SidebarScrollbarState},
     tab_dialog_style as tabs_ui,
@@ -2218,6 +2219,11 @@ pub(crate) fn popover_colors(dark: bool) -> PopoverColors {
 struct WorkspaceThemeGlobal(Arc<ResolvedSkin>);
 
 impl Global for WorkspaceThemeGlobal {}
+
+pub(crate) fn workspace_skin(cx: &App) -> Option<&Arc<ResolvedSkin>> {
+    cx.try_global::<WorkspaceThemeGlobal>()
+        .map(|global| &global.0)
+}
 
 pub(crate) fn workspace_theme_dark(cx: &App) -> bool {
     cx.try_global::<WorkspaceThemeGlobal>()
@@ -4898,12 +4904,6 @@ impl Workspace {
                 if this.theme_config.active_skin.is_none() {
                     this.reload_skin(window, cx);
                 }
-                if let Some((settings, _)) = &this.settings {
-                    settings.update(cx, |settings, cx| {
-                        settings.configure_theme(this.theme, cx);
-                        cx.notify();
-                    });
-                }
             }
         });
         Self {
@@ -5144,10 +5144,14 @@ impl Workspace {
         }
     }
 
-    // Task 6 can route this entry to SettingsPage::Appearance.
     fn open_appearance_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_none() {
             self.toggle_settings(window, cx);
+        }
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                settings.select_page(SettingsPage::Appearance, window, cx);
+            });
         }
     }
 
@@ -5190,7 +5194,12 @@ impl Workspace {
                 self.locale,
                 self.locale_save_pending,
             );
-            settings.configure_theme(self.theme, cx);
+            settings.set_skin(self.skin().clone(), cx);
+            settings.appearance.sync(
+                &self.theme_config,
+                Some(self.skins.installed()),
+                self.skin_reload_diagnostic(),
+            );
             settings.configure_system_notifications(
                 self.notifications.system_enabled,
                 self.notifications.system_always,
@@ -5216,6 +5225,64 @@ impl Workspace {
                     this.save_interface_locale(*preference, window, cx);
                 }
                 SettingsShellEvent::SaveTheme(preference) => this.save_theme(*preference, cx),
+                SettingsShellEvent::SelectSkin(id) => this.select_skin(
+                    ThemeConfig {
+                        preference: this.theme_config.preference,
+                        active_skin: id.clone(),
+                    },
+                    cx,
+                ),
+                SettingsShellEvent::SkinLibraryChanged(id) => {
+                    if let Some(id) = id
+                        && this.theme_config.active_skin.as_ref() != Some(id)
+                    {
+                        this.select_skin(
+                            ThemeConfig {
+                                preference: this.theme_config.preference,
+                                active_skin: Some(id.clone()),
+                            },
+                            cx,
+                        );
+                    } else {
+                        this.reload_skin(window, cx);
+                    }
+                }
+                SettingsShellEvent::DeleteSkin(id) => {
+                    let result = if this.is_read_only() {
+                        Err(this
+                            .locale
+                            .text("当前工作区为只读。", "This workspace is read-only.")
+                            .to_owned())
+                    } else if let Some(root) = &this.data_root {
+                        crate::settings_shell::skin_settings::delete_installed_skin(root, id)
+                            .map_err(|error| {
+                                format!(
+                                    "{} {error}",
+                                    this.locale
+                                        .text("无法删除皮肤。", "Could not delete the skin.",)
+                                )
+                            })
+                    } else {
+                        Err(this
+                            .locale
+                            .text("数据目录不可用。", "Data folder unavailable.")
+                            .to_owned())
+                    };
+                    match result {
+                        Ok(config) => {
+                            this.theme.set_preference(config.preference.into());
+                            this.theme_config = config;
+                            settings.update(cx, |settings, cx| {
+                                settings.appearance.finish_delete(Ok(()), window, cx);
+                            });
+                            this.sync_appearance_settings(false, cx);
+                            this.reload_skin(window, cx);
+                        }
+                        Err(error) => settings.update(cx, |settings, cx| {
+                            settings.appearance.finish_delete(Err(error), window, cx);
+                        }),
+                    }
+                }
                 SettingsShellEvent::SetSystemNotifications(enabled) => {
                     if !this.notification_preferences_read_only() {
                         this.notifications.set_system(*enabled);
@@ -5360,9 +5427,7 @@ impl Workspace {
         }
         self.theme.set_preference(config.preference.into());
         self.theme_config = config;
-        if let Some((settings, _)) = &self.settings {
-            settings.update(cx, |settings, cx| settings.theme_saved(self.theme, cx));
-        }
+        self.sync_appearance_settings(false, cx);
         let handle = self.main_theme_window;
         let owner = cx.weak_entity();
         cx.defer(move |cx| {
@@ -5384,6 +5449,36 @@ impl Workspace {
             .as_deref()
             .ok_or_else(|| std::io::Error::other("Theme data root is unavailable"))
             .and_then(|root| write_theme_config(root, config))
+    }
+
+    fn skin_reload_diagnostic(&self) -> Option<String> {
+        let error = self.skins.last_reload_error()?;
+        let root = self.data_root.as_ref()?;
+        let id = self.theme_config.active_skin.as_deref()?;
+        if self.skin().id.as_deref() != Some(id) {
+            return None;
+        }
+        let path =
+            matou_native_core::skin_pack::skins_directory(root).join(format!("{id}.matouskin"));
+        Some(format!(
+            "{}\n{}",
+            path.display(),
+            error.diagnostic(self.locale)
+        ))
+    }
+
+    fn sync_appearance_settings(&self, library_changed: bool, cx: &mut Context<Self>) {
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                settings.set_skin(self.skin().clone(), cx);
+                settings.appearance.sync(
+                    &self.theme_config,
+                    library_changed.then(|| self.skins.installed()),
+                    self.skin_reload_diagnostic(),
+                );
+                cx.notify();
+            });
+        }
     }
 
     fn reload_skin(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -5434,6 +5529,7 @@ impl Workspace {
                         }
                     }
                 }
+                this.sync_appearance_settings(true, cx);
                 cx.notify();
             });
         })
@@ -20497,9 +20593,9 @@ impl Workspace {
                 |status, filename| {
                     status.child(
                         self.button(
-                            project_instructions::entry(
+                            project_instructions::entry_for_skin(
                                 footer_text("instructions", filename),
-                                dark,
+                                self.skin(),
                             )
                             .children(footer_bounds_probe("instructions")),
                             &self.control_focus["project-instructions"],

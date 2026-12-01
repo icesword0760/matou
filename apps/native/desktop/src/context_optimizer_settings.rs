@@ -1,7 +1,7 @@
 //! Standalone GPUI panel and presentation helpers for per-agent context &
 //! KV-cache optimizer settings (`<data_root>/context-optimizer.json`).
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use gpui::{prelude::*, *};
 use matou_native_core::{
@@ -13,10 +13,7 @@ use matou_native_core::{
 };
 use serde_json::Value;
 
-use crate::{
-    theme_tokens::{AppTheme, ThemePalette},
-    workspace::CardTooltip,
-};
+use crate::{skin_engine::ResolvedSkin, workspace::CardTooltip};
 
 pub use matou_native_core::context_optimizer_config::OptimizerToggle;
 
@@ -413,8 +410,7 @@ fn advanced_copy(field: OptimizerToggle, locale: InterfaceLocale) -> AdvancedCop
 /// GPUI settings panel rendered inside `SettingsPage::ContextOptimizer`.
 pub struct ContextOptimizerSettingsPanel {
     state: ContextOptimizerPanelState,
-    palette: ThemePalette,
-    dark: bool,
+    skin: Arc<ResolvedSkin>,
     advanced_open: bool,
     agent_focus: [FocusHandle; AGENT_TABS.len()],
     toggle_focus: [FocusHandle; OptimizerToggle::BlockSensitiveReads as usize + 1],
@@ -428,15 +424,14 @@ impl ContextOptimizerSettingsPanel {
     pub fn new(
         config: Rc<ContextOptimizerConfig>,
         locale: InterfaceLocale,
-        theme: AppTheme,
+        skin: Arc<ResolvedSkin>,
         scroll: ScrollHandle,
         cx: &App,
     ) -> Result<Self, String> {
         let state = ContextOptimizerPanelState::load(config, locale)?;
         Ok(Self {
             state,
-            palette: *theme.palette(),
-            dark: theme == AppTheme::Dark,
+            skin,
             advanced_open: false,
             agent_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             toggle_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -452,9 +447,8 @@ impl ContextOptimizerSettingsPanel {
         cx.notify();
     }
 
-    pub fn set_theme(&mut self, theme: AppTheme, cx: &mut Context<Self>) {
-        self.palette = *theme.palette();
-        self.dark = theme == AppTheme::Dark;
+    pub fn set_skin(&mut self, skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) {
+        self.skin = skin;
         cx.notify();
     }
 
@@ -491,11 +485,9 @@ impl ContextOptimizerSettingsPanel {
         let interactive = can_toggle(field, entry);
         let checked = interactive && field.checked(&entry.settings);
         let track_color = if checked {
-            self.palette.workspace.accent
-        } else if self.dark {
-            0x3a4048ff
+            self.skin.palette.workspace.accent
         } else {
-            0xcfd4dcff
+            self.skin.palette.settings.switch_off
         };
         let switch = div()
             .id(("ctx-opt-toggle", field as usize))
@@ -516,7 +508,7 @@ impl ContextOptimizerSettingsPanel {
                     .bg(rgb(0xffffff)),
             );
         if interactive {
-            let focus_ring = rgba(self.palette.workspace.accent_line);
+            let focus_ring = rgba(self.skin.palette.workspace.accent_line);
             switch
                 .track_focus(&self.toggle_focus[field as usize])
                 .focus(|style| style.shadow(vec![outline_shadow(focus_ring)]))
@@ -534,7 +526,7 @@ impl ContextOptimizerSettingsPanel {
         div()
             .text_size(px(12.))
             .line_height(px(17.))
-            .text_color(rgba(self.palette.workspace.muted))
+            .text_color(rgba(self.skin.palette.workspace.muted))
             .child(copy.into())
     }
 
@@ -562,8 +554,16 @@ impl ContextOptimizerSettingsPanel {
         let copy = advanced_copy(field, locale);
         let focus = &self.toggle_focus[field as usize];
         let reason = unavailable_reason(field, entry, locale);
-        let palette = self.palette.workspace;
-        let (good, good_bg, warning, warning_bg) = if self.dark {
+        let palette = self.skin.palette.workspace;
+        let ext = self.skin.settings_ext;
+        let (good, good_bg, warning, warning_bg) = if self.skin.is_custom {
+            (
+                ext.badge_cool_text,
+                ext.badge_cool_bg,
+                ext.badge_warm_text,
+                ext.badge_warm_bg,
+            )
+        } else if self.skin.settings_is_dark() {
             (0x4cc596ff, 0x16332aff, 0xe0a34dff, 0x332715ff)
         } else {
             (0x187351ff, 0xe7f5eeff, 0x8c4d00ff, 0xfff4e2ff)
@@ -642,7 +642,7 @@ impl ContextOptimizerSettingsPanel {
 
     fn render_summary(&self, entry: &AgentOptimizerEntry) -> Div {
         let locale = self.state.locale;
-        let palette = self.palette.workspace;
+        let palette = self.skin.palette.workspace;
         let name = agent_display_name(&entry.agent_id);
         let (label, note) = if entry.settings.enabled {
             let label = if entry.agent_id == "dsh" {
@@ -679,7 +679,13 @@ impl ContextOptimizerSettingsPanel {
             )
         };
         let status_dot = if entry.settings.enabled {
-            if self.dark { 0x4cc596ff } else { 0x18805bff }
+            if self.skin.is_custom {
+                self.skin.settings_ext.badge_cool_text
+            } else if self.skin.settings_is_dark() {
+                0x4cc596ff
+            } else {
+                0x18805bff
+            }
         } else {
             palette.muted
         };
@@ -789,7 +795,7 @@ fn reveal_on_focus(element: Div, scroll: &ScrollHandle, newly_focused: bool) -> 
 impl Render for ContextOptimizerSettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = self.state.locale;
-        let palette = self.palette.workspace;
+        let palette = self.skin.palette.workspace;
         let focus_ring = rgba(palette.accent_line);
         let previous_focus = std::mem::replace(&mut self.last_focus, window.focused(cx));
         let reveal_focus = self
@@ -813,14 +819,22 @@ impl Render for ContextOptimizerSettingsPanel {
                     .font_weight(FontWeight(600.))
                     .bg(rgba(if !active {
                         palette.panel
-                    } else if self.dark {
+                    } else if self.skin.is_custom {
+                        self.skin.settings_ext.nav_active_bg
+                    } else if self.skin.settings_is_dark() {
                         0x1b2e47ff
                     } else {
                         0xe8f1fcff
                     }))
                     .border_1()
                     .border_color(rgba(if active { palette.accent } else { palette.line }))
-                    .text_color(rgba(if active { palette.accent } else { palette.text }))
+                    .text_color(rgba(if active && self.skin.is_custom {
+                        self.skin.settings_ext.nav_active_text
+                    } else if active {
+                        palette.accent
+                    } else {
+                        palette.text
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.select_agent(id);
                         cx.notify();
@@ -925,11 +939,10 @@ impl Render for ContextOptimizerSettingsPanel {
                     "Changes take effect immediately, without restarting the session.",
                 )))
                 .when_some(self.state.error_message(), |text, error| {
-                    text.child(self.label(error.to_owned()).text_color(rgb(if self.dark {
-                        0xff9b94
-                    } else {
-                        0xb34d47
-                    })))
+                    text.child(
+                        self.label(error.to_owned())
+                            .text_color(rgba(self.skin.palette.settings.language_error)),
+                    )
                 })
                 .when_some(self.state.status_message(), |text, status| {
                     text.child(self.label(status.to_owned()))
@@ -1005,7 +1018,7 @@ mod tests {
                 ContextOptimizerSettingsPanel::new(
                     config,
                     InterfaceLocale::Chinese,
-                    AppTheme::Light,
+                    crate::skin_engine::resolve_builtin_skin(AppTheme::Light, 0),
                     ScrollHandle::new(),
                     cx,
                 )

@@ -1,6 +1,9 @@
 //! Provider context-window form and controls. The host supplies the saved
 //! value and owns persistence, including the meaning of a cleared override.
 
+use std::sync::Arc;
+
+use crate::{skin_engine::ResolvedSkin, settings_shell::skin_settings::primary_surface};
 use gpui::prelude::*;
 use gpui::{
     App, BoxShadow, Context, Div, Entity, FocusHandle, FontWeight, HighlightStyle, StyledText,
@@ -379,7 +382,7 @@ pub fn context_multi_model_hint(locale: InterfaceLocale) -> &'static str {
 pub struct ProviderContextEditorRow {
     form: ContextWindowForm,
     input: Entity<RenameInput>,
-    dark: bool,
+    skin: Arc<ResolvedSkin>,
     locale: InterfaceLocale,
     on_save: Box<dyn FnMut(Option<u64>, &mut Window, &mut App) -> Result<(), String>>,
     confirm_write: bool,
@@ -394,7 +397,7 @@ impl ProviderContextEditorRow {
     /// focus/blur events and to the input's `RenameInputEvent` stream.
     pub fn new(
         saved: Option<u64>,
-        dark: bool,
+        skin: Arc<ResolvedSkin>,
         locale: InterfaceLocale,
         on_save: impl FnMut(Option<u64>, &mut Window, &mut App) -> Result<(), String> + 'static,
         window: &mut Window,
@@ -402,8 +405,9 @@ impl ProviderContextEditorRow {
     ) -> Self {
         let form = ContextWindowForm::new(saved);
         let draft = form.draft().to_owned();
+        let input_skin = skin.clone();
         let input = cx.new(move |cx| {
-            let mut input = if dark {
+            let mut input = if input_skin.settings_is_dark() {
                 let mut input = RenameInput::session_loader_search("", cx);
                 input.text = draft;
                 input
@@ -412,6 +416,11 @@ impl ProviderContextEditorRow {
                 input.search_style = true;
                 input
             };
+            if input_skin.is_custom {
+                input.set_dialog_skin(&input_skin);
+                input.text_color = Some(rgba(input_skin.palette.settings.input_text));
+                input.placeholder_color = Some(rgba(input_skin.palette.workspace.muted));
+            }
             input.placeholder.clear();
             input
         });
@@ -439,7 +448,7 @@ impl ProviderContextEditorRow {
         Self {
             form,
             input,
-            dark,
+            skin,
             locale,
             on_save: Box::new(on_save),
             confirm_write: false,
@@ -529,7 +538,7 @@ impl ProviderContextEditorRow {
 
 impl Render for ProviderContextEditorRow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = ContextRowColors::new(self.dark);
+        let colors = ContextRowColors::new(&self.skin);
         let locale = self.locale;
         let error = self.form.error(locale).map(str::to_owned);
 
@@ -548,7 +557,10 @@ impl Render for ProviderContextEditorRow {
             .items_center()
             .gap(px(5.))
             .child(title)
-            .child(provider_context_window_badge(self.form.saved(), locale));
+            .child(context_window_badge_view(
+                context_window_badge(self.form.saved(), locale),
+                &self.skin,
+            ));
 
         let input_line = if self.input_focused {
             colors.input_focus_line
@@ -575,6 +587,7 @@ impl Render for ProviderContextEditorRow {
         let save_pending = self.save_pending;
         let save = div()
             .id(("provider-context-save", self.input.entity_id()))
+            .relative()
             .flex_none()
             .h(px(31.))
             .flex()
@@ -587,7 +600,12 @@ impl Render for ProviderContextEditorRow {
             .px(px(12.))
             .text_size(px(10.))
             .font_weight(FontWeight(650.))
-            .text_color(rgb(0xffffff))
+            .text_color(rgba(self.skin.settings_ext.primary_text))
+            .when(self.skin.is_custom, |button| {
+                button
+                    .group("settings-primary")
+                    .child(primary_surface(&self.skin, 7.))
+            })
             .when(save_pending, |button| button.opacity(0.55))
             .when(!save_pending, |button| button.cursor_pointer())
             .track_focus(&save_focus)
@@ -612,11 +630,15 @@ impl Render for ProviderContextEditorRow {
                 }
                 this.commit(window, cx);
             }))
-            .child(crate::ui_text::ui_text(if save_pending {
-                locale.text("正在保存…", "Saving…")
-            } else {
-                locale.text("保存", "Save")
-            }));
+            .child(
+                div()
+                    .relative()
+                    .child(crate::ui_text::ui_text(if save_pending {
+                        locale.text("正在保存…", "Saving…")
+                    } else {
+                        locale.text("保存", "Save")
+                    })),
+            );
 
         let mut row = div().flex().flex_col().gap(px(6.)).w_full().child(
             div()
@@ -642,26 +664,33 @@ impl Render for ProviderContextEditorRow {
     }
 }
 
-/// Badge shared by the editor and provider cards. Frozen `provider-setup.css:159`
-/// applies the same colors in both themes.
-pub fn provider_context_window_badge(tokens: Option<u64>, locale: InterfaceLocale) -> Div {
-    context_window_badge_view(context_window_badge(tokens, locale))
-}
-
-pub fn context_window_badge_view(label: String) -> Div {
+/// Context-window badge shared by the editor and provider cards.
+pub fn context_window_badge_view(label: String, skin: &ResolvedSkin) -> Div {
+    let (background, text, border) = if skin.is_custom {
+        (
+            skin.settings_ext.badge_warm_bg,
+            skin.settings_ext.badge_warm_text,
+            skin.settings_ext.badge_warm_bg,
+        )
+    } else if skin.settings_is_dark() {
+        let palette = skin.palette.workspace;
+        (palette.accent_soft, palette.accent, palette.accent_line)
+    } else {
+        (0x347fd617, 0x276cc0ff, 0x347fd638)
+    };
     div()
         .flex_none()
         .h(px(18.))
         .flex()
         .items_center()
-        .rounded(px(6.))
+        .rounded_full()
         .border_1()
-        .border_color(rgba(0x347fd638))
-        .bg(rgba(0x347fd617))
+        .border_color(rgba(border))
+        .bg(rgba(background))
         .px(px(6.))
         .text_size(px(10.))
         .font_weight(FontWeight(600.))
-        .text_color(rgb(0x276cc0))
+        .text_color(rgba(text))
         .whitespace_nowrap()
         .child(crate::ui_text::ui_text(label))
 }
@@ -689,8 +718,22 @@ struct ContextRowColors {
 }
 
 impl ContextRowColors {
-    const fn new(dark: bool) -> Self {
-        if dark {
+    fn new(skin: &ResolvedSkin) -> Self {
+        let palette = &skin.palette;
+        if skin.is_custom {
+            return Self {
+                title: palette.workspace.text >> 8,
+                muted: palette.workspace.muted >> 8,
+                input_border: skin.settings_ext.input_border,
+                input_background: palette.settings.input_background,
+                input_focus_line: palette.settings.input_focus_line,
+                input_focus_ring: palette.settings.input_focus_ring,
+                error: palette.settings.language_error >> 8,
+                save: palette.settings.language_primary >> 8,
+                save_hover: palette.settings.language_primary_hover >> 8,
+            };
+        }
+        if skin.settings_is_dark() {
             Self {
                 title: 0xdde2e8,
                 muted: 0x8d96a2,

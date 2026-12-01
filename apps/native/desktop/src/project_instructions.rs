@@ -52,11 +52,33 @@ struct Colors {
     section: Rgba,
     body: Rgba,
     hover: Rgba,
+    error_text: Rgba,
+    error_border: Rgba,
+    error_bg: Rgba,
+    shadow: Rgba,
 }
 
 impl Colors {
-    fn for_theme(dark: bool) -> Self {
-        let (panel, border, text, muted, section, body, hover) = if dark {
+    fn for_skin(skin: &ResolvedSkin) -> Self {
+        if skin.is_custom {
+            let ws = skin.palette.workspace;
+            let settings = skin.palette.settings;
+            let ext = skin.settings_ext;
+            return Self {
+                panel: rgba(settings.dialog),
+                border: rgba(ext.input_border),
+                text: rgba(settings.input_text),
+                muted: rgba(ws.muted),
+                section: rgba(ws.line),
+                body: rgba(settings.input_background),
+                hover: rgba(ext.secondary_btn_hover_bg),
+                error_text: rgba(settings.language_error),
+                error_border: rgba(ws.line_strong),
+                error_bg: rgba(skin.popover.danger_hover_bg),
+                shadow: rgba(skin.popover.shadow),
+            };
+        }
+        let (panel, border, text, muted, section, body, hover) = if skin.settings_is_dark() {
             (
                 0x1c2128, 0x30363d, 0xe6edf3, 0x8b949e, 0x30363d, 0x0d1117, 0x30363d,
             )
@@ -79,6 +101,10 @@ impl Colors {
             section: rgb(section),
             body: rgb(body),
             hover: rgb(hover),
+            error_text: rgb(ERROR_TEXT),
+            error_border: rgba(ERROR_BORDER),
+            error_bg: rgba(ERROR_BG),
+            shadow: rgba(0x1f232842),
         }
     }
 }
@@ -86,7 +112,40 @@ impl Colors {
 /// Frozen `.status-field.status-instructions.is-clickable` entry. The caller
 /// supplies the label element and wires `Workspace::button` around it, which
 /// owns the shared focus outline and activation.
+#[cfg(debug_assertions)]
+#[allow(dead_code)]
 pub(super) fn entry(label: impl IntoElement, dark: bool) -> Stateful<Div> {
+    let theme = if dark {
+        AppTheme::Dark
+    } else {
+        AppTheme::Light
+    };
+    entry_for_skin(
+        label,
+        &matou_native_desktop::skin_engine::resolve_builtin_skin(theme, 0),
+    )
+}
+
+pub(super) fn entry_for_skin(label: impl IntoElement, skin: &ResolvedSkin) -> Stateful<Div> {
+    let dark = skin.settings_is_dark();
+    let (background, foreground, hover, hover_text) = if skin.is_custom {
+        let footer = skin.palette.footer;
+        (
+            footer.breadcrumb_hover,
+            footer.breadcrumb,
+            footer.breadcrumb_hover,
+            footer.breadcrumb_hover_text,
+        )
+    } else if dark {
+        (0xffffff15, 0xc9d1d9ff, 0xffffff24, 0xe6edf3ff)
+    } else {
+        (
+            ENTRY_BG,
+            (ENTRY_COLOR << 8) | 0xff,
+            ENTRY_HOVER_BG,
+            (ENTRY_HOVER_COLOR << 8) | 0xff,
+        )
+    };
     div()
         .id("footer-instructions")
         .flex_none()
@@ -95,16 +154,12 @@ pub(super) fn entry(label: impl IntoElement, dark: bool) -> Stateful<Div> {
         .px(px(ENTRY_PADDING_X))
         .py(px(ENTRY_PADDING_Y))
         .rounded(px(ENTRY_RADIUS))
-        .bg(rgba(if dark { 0xffffff15 } else { ENTRY_BG }))
-        .text_color(rgb(if dark { 0xc9d1d9 } else { ENTRY_COLOR }))
+        .bg(rgba(background))
+        .text_color(rgba(foreground))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(move |style| {
-            style
-                .text_color(rgb(if dark { 0xe6edf3 } else { ENTRY_HOVER_COLOR }))
-                .bg(rgba(if dark { 0xffffff24 } else { ENTRY_HOVER_BG }))
-        })
+        .hover(move |style| style.text_color(rgba(hover_text)).bg(rgba(hover)))
         .child(label)
 }
 
@@ -131,6 +186,7 @@ fn action_button(
     primary: bool,
     disabled: bool,
     colors: Colors,
+    skin: &ResolvedSkin,
 ) -> Stateful<Div> {
     let background = if primary { rgb(0x347fd6) } else { colors.body };
     let hover = if primary { rgb(0x2f72c1) } else { colors.hover };
@@ -147,8 +203,24 @@ fn action_button(
         .border_1()
         .border_color(if primary { background } else { colors.border })
         .text_size(px(11.))
-        .text_color(if primary { rgb(0xffffff) } else { colors.text })
-        .bg(background)
+        .text_color(if primary {
+            rgba(skin.settings_ext.primary_text)
+        } else {
+            colors.text
+        })
+        .bg(if primary && skin.is_custom {
+            rgba(0)
+        } else {
+            background
+        })
+        .when(primary && skin.is_custom, |button| {
+            button
+                .group("settings-primary")
+                .border_color(rgba(skin.settings_ext.secondary_btn_border))
+                .child(crate::settings_shell::skin_settings::primary_surface(
+                    skin, 6.,
+                ))
+        })
         .when(disabled, |button| {
             button
                 .opacity(0.55)
@@ -157,7 +229,7 @@ fn action_button(
         .when(!disabled, |button| {
             button.cursor_pointer().hover(move |style| style.bg(hover))
         })
-        .child(ui_text(label).normal_line_height())
+        .child(div().relative().child(ui_text(label).normal_line_height()))
 }
 
 fn editor_surface(
@@ -267,9 +339,9 @@ fn panel(viewport: Size<Pixels>, dialog: Dialog) -> Stateful<Div> {
             .px(px(18.))
             .py(px(8.))
             .border_t_1()
-            .border_color(rgba(ERROR_BORDER))
-            .bg(rgba(ERROR_BG))
-            .text_color(rgb(ERROR_TEXT))
+            .border_color(colors.error_border)
+            .bg(colors.error_bg)
+            .text_color(colors.error_text)
             .text_size(px(12.))
             .child(ui_text(error.to_owned()))
     });
@@ -303,7 +375,7 @@ fn panel(viewport: Size<Pixels>, dialog: Dialog) -> Stateful<Div> {
         .bg(colors.panel)
         .text_color(colors.text)
         .shadow(vec![BoxShadow {
-            color: rgba(0x1f232842).into(),
+            color: colors.shadow.into(),
             offset: point(px(0.), px(24.)),
             blur_radius: px(70.),
             spread_radius: px(0.),
@@ -780,7 +852,20 @@ impl Workspace {
         let state = self.project_instructions.get(&window.window_handle())?;
         let preview = state.preview.as_ref()?;
         let path = state.path.clone()?;
-        let colors = Colors::for_theme(self.theme.effective() == AppTheme::Dark);
+        let skin = self.skin();
+        let colors = Colors::for_skin(skin);
+        if let Some(input) = &preview.input {
+            let foreground = skin
+                .is_custom
+                .then(|| rgba(skin.palette.settings.input_text));
+            if input.read(cx).text_color != foreground {
+                input.update(cx, |input, cx| {
+                    input.set_dialog_skin(skin);
+                    input.text_color = foreground;
+                    cx.notify();
+                });
+            }
+        }
         let locale = self.locale;
         let body = editor_surface(
             preview.input.as_ref(),
@@ -795,6 +880,7 @@ impl Workspace {
             false,
             preview.saving,
             colors,
+            skin,
         )
         .children(footer_bounds_probe("instructions-cancel"));
         let close = close_button(colors).children(footer_bounds_probe("instructions-close"));
@@ -815,6 +901,7 @@ impl Workspace {
             true,
             disabled,
             colors,
+            skin,
         )
         .children(footer_bounds_probe("instructions-save"));
         let close = if preview.saving {
@@ -980,8 +1067,14 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn instruction_dialog_uses_distinct_light_and_dark_surfaces() {
-        let light = Colors::for_theme(false);
-        let dark = Colors::for_theme(true);
+        let light = Colors::for_skin(&matou_native_desktop::skin_engine::resolve_builtin_skin(
+            AppTheme::Light,
+            0,
+        ));
+        let dark = Colors::for_skin(&matou_native_desktop::skin_engine::resolve_builtin_skin(
+            AppTheme::Dark,
+            0,
+        ));
         assert_eq!(light.panel, rgb(0xffffff));
         assert_eq!(light.body, rgb(0xf6f8fa));
         assert_eq!(dark.panel, rgb(0x1c2128));

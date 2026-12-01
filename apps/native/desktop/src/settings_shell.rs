@@ -19,7 +19,10 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -40,9 +43,7 @@ use matou_native_desktop::provider_context_editor::{
     resolve_context_tokens,
 };
 use matou_native_desktop::system_notifications::{self, AlertStyle, Authorization};
-use matou_native_desktop::theme_tokens::{
-    AppTheme, ThemePalette, ThemePreference, ThemeState, theme_preference_picker,
-};
+use matou_native_desktop::theme_tokens::{AppTheme, ThemePalette, ThemePreference};
 use matou_native_runtime::agent_readiness::{self, AgentReadiness, AgentStatus};
 use matou_native_runtime::protocol::{
     ClaudeModelCatalogReply, ClaudeModelPreferencesReply, ClaudeRoleAssignmentsReply,
@@ -51,6 +52,8 @@ use matou_native_runtime::protocol::{
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
+use matou_native_desktop::skin_engine::{ResolvedSkin, resolve_builtin_skin};
+use self::skin_settings::{SkinSettings, primary_shadow, primary_surface, settings_header_decal};
 use crate::provider_settings::{DELETE_FAILED, ProviderDraft, ProviderSettings, ProviderUpdate};
 use crate::rename_input::{RenameInput, RenameInputEvent};
 use crate::runtime_bridge::{Command, ConnectionPhase, RuntimeCommands};
@@ -61,6 +64,8 @@ use crate::terminal_input::read_clipboard_text;
 pub mod claude_role_assignments;
 #[path = "compaction_settings.rs"]
 pub mod compaction_settings;
+#[path = "skin_settings.rs"]
+pub(crate) mod skin_settings;
 #[path = "subscription_settings.rs"]
 pub mod subscription_settings;
 #[cfg(any(test, debug_assertions))]
@@ -77,26 +82,6 @@ use self::subscription_settings::{
     normalize_subscription_draft, quota_text, quota_title, subscription_kind,
 };
 
-// Frozen light palette (`hierarchy.css` / `provider-setup.css`).
-pub(super) const PANEL: u32 = 0xffffff;
-pub(super) const PANEL_MUTED: u32 = 0xfbfcfd;
-pub(super) const TEXT: u32 = 0x303744;
-pub(super) const MUTED: u32 = 0x7e8794;
-const FAINT: u32 = 0xa3aab4;
-pub(super) const ACCENT: u32 = 0x347fd6;
-const ACCENT_LINE: u32 = 0x347fd647; // rgba(52,127,214,.28)
-pub(super) const LINE: u32 = 0x424b581a; // rgba(66,75,88,.1)
-pub(super) const LINE_STRONG: u32 = 0x424b5829; // rgba(66,75,88,.16)
-pub(super) const DANGER_TEXT: u32 = 0xa13d39;
-pub(super) const DANGER_BG: u32 = 0xfff2f1;
-const DANGER_LINE: u32 = 0xf4d4d1;
-const NOTICE_BG: u32 = 0xeaf4ff;
-const NOTICE_LINE: u32 = 0xd1e6fc;
-const NOTICE_SUCCESS_ICON: u32 = 0x3284ed;
-const NOTICE_ERROR_ICON: u32 = 0xbc5550;
-const NOTICE_ERROR_ICON_DARK: u32 = 0x5a2a28;
-const NOTICE_ERROR_BG: u32 = 0xfff2f1;
-const NOTICE_ERROR_LINE: u32 = 0xf1d3cf;
 const NOTICE_PADDING: f32 = 17.;
 const NOTICE_GAP: f32 = 12.;
 const NOTICE_MARGIN_Y: f32 = 16.;
@@ -106,21 +91,6 @@ const NOTICE_TITLE_SIZE: f32 = 13.;
 const NOTICE_TITLE_WEIGHT: f32 = 700.;
 const NOTICE_BODY_SIZE: f32 = 12.;
 const NOTICE_BODY_LINE_HEIGHT: f32 = 19.2;
-const CONFIRM_BG: u32 = 0xfff7e8;
-const CONFIRM_LINE: u32 = 0xebd6af;
-const DIALOG_BORDER: u32 = 0xe0e6ee;
-const DIALOG_LABEL: u32 = 0x344257;
-const DIALOG_MUTED: u32 = 0x78879b;
-const DIALOG_INPUT_LINE: u32 = 0xd8dfe8;
-const DIALOG_FOCUS: u32 = 0x5c9ced;
-const DIALOG_FOCUS_RING: u32 = 0xe8f1ff;
-const DIALOG_PRIMARY: u32 = 0x3284ed;
-const DIALOG_PRIMARY_HOVER: u32 = 0x2274df;
-const DIALOG_HEADER_LINE: u32 = 0xedf0f4;
-const DIALOG_FOOTER_LINE: u32 = 0xe7ecf3;
-const PRESET_ICON_BG: u32 = 0xedf1f6;
-const PRESET_ICON_FG: u32 = 0x52647d;
-const SEARCH_PLACEHOLDER: u32 = 0x8c99aa;
 const SETTINGS_NAV_WIDTH: f32 = 176.;
 const SETTINGS_NAV_WIDTH_NARROW: f32 = 146.;
 const WORKSPACE_SIDEBAR_WIDTH: f32 = 260.;
@@ -191,8 +161,61 @@ struct EditorColors {
 }
 
 impl EditorColors {
-    fn new(palette: &ThemePalette, dark: bool) -> Self {
-        if dark {
+    fn new(skin: &ResolvedSkin) -> Self {
+        let palette = &skin.palette;
+        if skin.is_custom {
+            let ws = palette.workspace;
+            let settings = palette.settings;
+            let ext = skin.settings_ext;
+            return Self {
+                dialog: settings.dialog,
+                panel: ext.card_bg,
+                panel_muted: ext.card_muted_bg,
+                label: settings.dialog_label,
+                muted: ws.muted,
+                subtitle: ws.muted,
+                section_title: ws.muted,
+                header_icon: ws.muted,
+                header_icon_hover: ext.secondary_btn_hover_bg,
+                secondary_text: ext.secondary_btn_text,
+                role_text: ws.muted,
+                hint_text: ws.muted,
+                notice_body: ws.text,
+                line: ws.line,
+                line_strong: ext.input_border,
+                header_line: ws.line,
+                footer_line: ws.line,
+                focus: settings.input_focus_line,
+                focus_ring: settings.input_focus_ring,
+                input_background: settings.input_background,
+                input_line: ext.input_border,
+                input_text: Some(settings.input_text),
+                input_placeholder: Some(ws.muted),
+                primary: settings.language_primary,
+                primary_hover: settings.language_primary_hover,
+                link: ws.accent,
+                link_hover: ext.nav_active_text,
+                card_line: ws.line,
+                card_selected_line: ws.accent,
+                card_hover_line: ws.accent_line,
+                card_selected_bg: settings.provider_selected,
+                card_hover_bg: ext.secondary_btn_hover_bg,
+                card_marker: ws.muted,
+                check: ws.accent,
+                icon_bg: ext.card_muted_bg,
+                icon_fg: ws.text,
+                info_bg: ext.card_muted_bg,
+                info_line: ws.line,
+                menu_selected_bg: ext.nav_active_bg,
+                error_text: settings.language_error,
+                error_border: settings.language_error,
+                error_bg: skin.popover.danger_hover_bg,
+                error_line: ws.line_strong,
+                confirm_bg: ext.badge_warm_bg,
+                confirm_line: ws.line_strong,
+            };
+        }
+        if skin.settings_is_dark() {
             Self {
                 dialog: palette.settings.dialog,
                 panel: palette.workspace.panel,
@@ -248,7 +271,7 @@ impl EditorColors {
                 panel: 0xffffffff,
                 panel_muted: 0xf2f5f9ff,
                 label: 0x344257ff,
-                muted: opaque(DIALOG_MUTED),
+                muted: opaque(0x78879b),
                 subtitle: 0x7c899cff,
                 section_title: 0x6f7d91ff,
                 header_icon: 0x8694a7ff,
@@ -257,18 +280,18 @@ impl EditorColors {
                 role_text: 0x667991ff,
                 hint_text: 0x8190a4ff,
                 notice_body: 0x596575ff,
-                line: opaque(DIALOG_BORDER),
+                line: opaque(0xe0e6ee),
                 line_strong: 0xd8dfe8ff,
-                header_line: opaque(DIALOG_HEADER_LINE),
-                footer_line: opaque(DIALOG_FOOTER_LINE),
-                focus: opaque(DIALOG_FOCUS),
-                focus_ring: opaque(DIALOG_FOCUS_RING),
+                header_line: opaque(0xedf0f4),
+                footer_line: opaque(0xe7ecf3),
+                focus: opaque(0x5c9ced),
+                focus_ring: opaque(0xe8f1ff),
                 input_background: 0xffffffff,
-                input_line: opaque(DIALOG_INPUT_LINE),
+                input_line: opaque(0xd8dfe8),
                 input_text: None,
                 input_placeholder: None,
-                primary: opaque(DIALOG_PRIMARY),
-                primary_hover: opaque(DIALOG_PRIMARY_HOVER),
+                primary: opaque(0x3284ed),
+                primary_hover: opaque(0x2274df),
                 link: 0x2679d8ff,
                 link_hover: 0x1f6dc4ff,
                 card_line: 0xdde4edff,
@@ -286,9 +309,9 @@ impl EditorColors {
                 error_text: 0xa13d39ff,
                 error_border: 0xb34d47ff,
                 error_bg: 0xfff2f1ff,
-                error_line: (DANGER_LINE << 8) | 0xff,
-                confirm_bg: opaque(CONFIRM_BG),
-                confirm_line: opaque(CONFIRM_LINE),
+                error_line: (0xf4d4d1 << 8) | 0xff,
+                confirm_bg: opaque(0xfff7e8),
+                confirm_line: opaque(0xebd6af),
             }
         }
     }
@@ -319,6 +342,15 @@ pub(super) fn shadow(color: u32, alpha: f32, y: f32, blur: f32) -> BoxShadow {
         offset: point(px(0.), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.),
+    }
+}
+
+fn settings_menu_shadow(skin: &ResolvedSkin) -> BoxShadow {
+    if skin.is_custom {
+        let color = skin.popover.shadow;
+        shadow(color >> 8, f32::from(color as u8) / 255., 8., 24.)
+    } else {
+        shadow(0x1a304b, 0.16, 8., 24.)
     }
 }
 
@@ -379,7 +411,12 @@ fn reduced_motion() -> bool {
 }
 
 fn light_success_notice_colors() -> (Rgba, Rgba) {
-    (rgb(NOTICE_BG), rgb(NOTICE_LINE))
+    (rgb(0xeaf4ff), rgb(0xd1e6fc))
+}
+
+fn settings_background(skin: &ResolvedSkin) -> Rgba {
+    let workspace = skin.palette.workspace;
+    rgba(if skin.is_custom { workspace.panel } else { workspace.canvas })
 }
 
 fn settings_columns(viewport_width: f32) -> (f32, f32, f32) {
@@ -406,7 +443,7 @@ fn provider_actions_below(container_width: f32, action_width: f32) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum FocusRingStyle {
+pub(crate) enum FocusRingStyle {
     /// `.model-settings__heading > button:focus-visible` etc.: 2px accent-line,
     /// 1px outside the control.
     Shell,
@@ -422,7 +459,7 @@ pub(super) fn focus_ring_with(
     style: FocusRingStyle,
 ) -> AnyElement {
     let (color, width, offset) = match style {
-        FocusRingStyle::Shell => (rgb(ACCENT_LINE), 2., 1.),
+        FocusRingStyle::Shell => (rgb(0x347fd647), 2., 1.),
         FocusRingStyle::Themed(color) => (rgba(color), 2., 1.),
         FocusRingStyle::Dialog => (rgb(0xb9d8ff), 3., 2.),
     };
@@ -485,6 +522,7 @@ struct SecretInput {
     /// the frozen light values.
     text_color: Option<Rgba>,
     placeholder_color: Option<Rgba>,
+    selection_color: Rgba,
     selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -506,6 +544,7 @@ impl SecretInput {
             revealed: false,
             text_color: None,
             placeholder_color: None,
+            selection_color: rgba(0x347fd64d),
             selection: 0..0,
             reversed: false,
             marked: None,
@@ -727,11 +766,7 @@ impl SecretInput {
     ) {
         let display = self.display();
         let empty = self.text.is_empty();
-        let default_color = if empty {
-            rgb(SEARCH_PLACEHOLDER)
-        } else {
-            rgb(DIALOG_LABEL)
-        };
+        let default_color = if empty { rgb(0x8c99aa) } else { rgb(0x344257) };
         let color = if empty {
             self.placeholder_color.unwrap_or(default_color)
         } else {
@@ -773,7 +808,7 @@ impl SecretInput {
                         point(origin.x + line.x_for_index(start), bounds.top()),
                         point(origin.x + line.x_for_index(end), bounds.bottom()),
                     ),
-                    rgba(0x347fd64d),
+                    self.selection_color,
                 ));
             }
             let _ = line.paint(origin, bounds.size.height, window, cx);
@@ -783,7 +818,9 @@ impl SecretInput {
                         point(origin.x + cursor_x, bounds.top() + px(2.)),
                         size(px(1.), bounds.size.height - px(4.)),
                     ),
-                    self.text_color.unwrap_or_else(|| rgb(TEXT)),
+                    self.text_color.unwrap_or_else(|| {
+                        rgba(matou_native_desktop::theme_tokens::LIGHT.workspace.text)
+                    }),
                 ));
             }
         });
@@ -1073,6 +1110,7 @@ fn preset_by_endpoint(endpoint: &str) -> Option<&'static ProviderPreset> {
 pub(crate) enum SettingsPage {
     ClaudeCode,
     Language,
+    Appearance,
     Dispatch,
     Diagnostics,
     ContextOptimizer,
@@ -1084,6 +1122,7 @@ impl SettingsPage {
     fn title(self, locale: InterfaceLocale) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude Code",
+            Self::Appearance => locale.text("外观与皮肤", "Appearance & Skins"),
             Self::Language => locale.text("语言与时区", "Language & time zone"),
             Self::Dispatch => locale.text("派活", "Dispatch"),
             Self::SessionCards => locale.text("会话卡片", "Session cards"),
@@ -1096,6 +1135,10 @@ impl SettingsPage {
     fn subtitle(self, locale: InterfaceLocale) -> &'static str {
         match self {
             Self::ClaudeCode => locale.text("管理已接入通道、模型分配和对话压缩。", "Manage connected providers, model allocation, and conversation compaction."),
+            Self::Appearance => locale.text(
+                "皮肤同时接管界面外壳与终端 16 色；选中自定义皮肤后直接锁定，不随系统明暗切换。",
+                "Skins style the interface and the 16 terminal colors. A custom skin stays in use when the system switches between light and dark.",
+            ),
             Self::Language => locale.text("选择界面语言，并设置码头启动 CLI 进程的运行环境时区。", "Choose the interface language and the time zone for CLI processes launched by Matou."),
             // The dispatch panel already renders its own heading and copy; this
             // subtitle is only a fallback for non-rendered metadata.
@@ -1131,6 +1174,7 @@ impl SettingsPage {
             Self::ContextOptimizer => 4,
             Self::SessionCards => 5,
             Self::Notifications => 6,
+            Self::Appearance => 7,
         }
     }
 }
@@ -1140,6 +1184,7 @@ fn visible_settings_pages() -> &'static [SettingsPage] {
         SettingsPage::ClaudeCode,
         SettingsPage::Dispatch,
         SettingsPage::ContextOptimizer,
+        SettingsPage::Appearance,
         SettingsPage::Language,
         SettingsPage::SessionCards,
         #[cfg(any(target_os = "macos", windows))]
@@ -1553,6 +1598,60 @@ mod navigation_tests {
     }
 
     #[test]
+    fn appearance_page_is_registered_and_language_page_no_longer_renders_theme_picker() {
+        use super::InterfaceLocale;
+        assert_eq!(
+            SettingsPage::Appearance.title(InterfaceLocale::Chinese),
+            "外观与皮肤"
+        );
+        assert_eq!(
+            SettingsPage::Appearance.title(InterfaceLocale::English),
+            "Appearance & Skins"
+        );
+        assert!(
+            visible_settings_pages()
+                .windows(2)
+                .any(|pages| { pages == [SettingsPage::Appearance, SettingsPage::Language] })
+        );
+        use super::{RuntimeCommands, SettingsShell};
+        let mut app = gpui::TestAppContext::single();
+        let handle = app
+            .add_window(|window, cx| SettingsShell::new(RuntimeCommands::for_test(), window, cx));
+        let window_handle = gpui::AnyWindowHandle::from(handle);
+        let mut visual = gpui::VisualTestContext::from_window(window_handle, &app);
+        let mut display = |page| {
+            handle
+                .update(&mut app, |shell, window, cx| {
+                    shell.select_page(page, window, cx)
+                })
+                .unwrap();
+            window_handle
+                .update(&mut app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            visual.debug_bounds("skin-official-appearance").is_some()
+        };
+        assert!(!display(SettingsPage::Language));
+        assert!(display(SettingsPage::Appearance));
+    }
+
+    #[test]
+    fn custom_settings_background_is_independent_of_the_workbench() {
+        use super::{AppTheme, resolve_builtin_skin, settings_background};
+        use std::sync::Arc;
+
+        let mut skin = resolve_builtin_skin(AppTheme::Dark, 0);
+        assert_eq!(settings_background(&skin), gpui::rgba(skin.palette.workspace.canvas));
+        let custom = Arc::get_mut(&mut skin).unwrap();
+        custom.is_custom = true;
+        custom.palette.workspace.canvas = 0x351f2aff;
+        custom.palette.workspace.panel = 0xf7eee1ff;
+        assert_eq!(settings_background(&skin), gpui::rgba(0xf7eee1ff));
+    }
+
+    #[test]
     fn visible_settings_pages_have_expected_order_and_unique_focus_indices() {
         let pages = visible_settings_pages();
         assert_eq!(
@@ -1561,6 +1660,7 @@ mod navigation_tests {
                 SettingsPage::ClaudeCode,
                 SettingsPage::Dispatch,
                 SettingsPage::ContextOptimizer,
+                SettingsPage::Appearance,
                 SettingsPage::Language,
                 SettingsPage::SessionCards,
                 #[cfg(any(target_os = "macos", windows))]
@@ -2352,8 +2452,8 @@ fn short_endpoint(value: &str) -> String {
     value.strip_suffix('/').unwrap_or(value).to_owned()
 }
 
-fn provider_row_logo(provider: &Value, dark: bool) -> Div {
-    ProviderLogo::new(provider).render(PROVIDER_LOGO_SIZE, dark)
+fn provider_row_logo(provider: &Value, skin: &ResolvedSkin) -> Div {
+    ProviderLogo::new(provider).render(PROVIDER_LOGO_SIZE, skin)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2376,10 +2476,11 @@ impl ProviderLogo {
         Self { brand, name }
     }
 
-    fn render(&self, size: f32, dark: bool) -> Div {
+    fn render(&self, size: f32, skin: &ResolvedSkin) -> Div {
+        let dark = skin.settings_is_dark();
         if let Some(brand) = self.brand {
             if size == PROVIDER_LOGO_SIZE {
-                return brand.tile(ProviderLogoSize::Row, dark);
+                return provider_brand_tile(brand, ProviderLogoSize::Row, skin);
             }
             return div()
                 .size(px(size))
@@ -2389,8 +2490,20 @@ impl ProviderLogo {
                 .justify_center()
                 .rounded(px(5.))
                 .border_1()
-                .border_color(rgba(if dark { 0xffffff1a } else { 0x0f172a18 }))
-                .bg(rgba(if dark { 0x262a31ff } else { 0xffffffff }))
+                .border_color(rgba(if skin.is_custom {
+                    skin.palette.workspace.line
+                } else if dark {
+                    0xffffff1a
+                } else {
+                    0x0f172a18
+                }))
+                .bg(rgba(if skin.is_custom {
+                    skin.settings_ext.card_muted_bg
+                } else if dark {
+                    0x262a31ff
+                } else {
+                    0xffffffff
+                }))
                 .child(brand.mark(size * 0.64, dark));
         }
 
@@ -2422,14 +2535,26 @@ impl ProviderLogo {
     }
 }
 
-fn provider_editor_logo(work: &ProviderDraft, dark: bool) -> Div {
+fn provider_brand_tile(brand: ProviderBrand, size: ProviderLogoSize, skin: &ResolvedSkin) -> Div {
+    brand
+        .tile(size, skin.settings_is_dark())
+        .when(skin.is_custom, |tile| {
+            tile.bg(rgba(skin.settings_ext.card_muted_bg))
+                .border_color(rgba(skin.palette.workspace.line))
+        })
+}
+
+fn provider_editor_logo(work: &ProviderDraft, skin: &ResolvedSkin) -> Div {
     let built_in_id = work.id.as_deref().filter(|_| work.built_in);
-    if let Some(brand) =
-        ProviderBrand::identify(work.subscription_kind.as_deref(), built_in_id, &work.endpoint)
-    {
-        return brand.tile(ProviderLogoSize::Dialog, dark);
+    if let Some(brand) = ProviderBrand::identify(
+        work.subscription_kind.as_deref(),
+        built_in_id,
+        &work.endpoint,
+    ) {
+        return provider_brand_tile(brand, ProviderLogoSize::Dialog, skin);
     }
 
+    let colors = EditorColors::new(skin);
     let initial = work.name.trim().chars().next().unwrap_or('＋');
     div()
         .size(px(38.))
@@ -2438,10 +2563,10 @@ fn provider_editor_logo(work: &ProviderDraft, dark: bool) -> Div {
         .items_center()
         .justify_center()
         .rounded(px(9.))
-        .bg(rgb(PRESET_ICON_BG))
+        .bg(rgba(colors.icon_bg))
         .text_size(px(24.))
         .font_weight(FontWeight(650.))
-        .text_color(rgb(PRESET_ICON_FG))
+        .text_color(rgba(colors.icon_fg))
         .child(initial.to_string())
 }
 
@@ -2453,6 +2578,9 @@ pub enum SettingsShellEvent {
     Close,
     SaveLocale(LocalePreference),
     SaveTheme(ThemePreference),
+    SelectSkin(Option<String>),
+    SkinLibraryChanged(Option<String>),
+    DeleteSkin(String),
     SetSystemNotifications(bool),
     SetSystemNotificationsAlways(bool),
     SendTestNotification,
@@ -2480,7 +2608,7 @@ struct RuntimeDiagnostic {
 
 pub struct SettingsShell {
     commands: RuntimeCommands,
-    locale: InterfaceLocale,
+    pub(crate) locale: InterfaceLocale,
     language: LocalePreference,
     language_block: LanguageZoneBlock,
     forced_locale: Option<InterfaceLocale>,
@@ -2502,11 +2630,11 @@ pub struct SettingsShell {
     dispatch_roles_store: Option<Rc<DispatchRolesStore>>,
     context_optimizer_config: Option<Rc<ContextOptimizerConfig>>,
     context_optimizer_panel: Option<Result<Entity<ContextOptimizerSettingsPanel>, String>>,
-    theme: ThemeState,
-    theme_error: Option<String>,
+    skin: Arc<ResolvedSkin>,
+    pub(crate) appearance: SkinSettings,
     keyboard_focus: bool,
     scroll: ScrollHandle,
-    nav_focus: [FocusHandle; 7],
+    nav_focus: [FocusHandle; 8],
     card_dynamic_sort: bool,
     card_dynamic_sort_focus: FocusHandle,
     system_notifications_enabled: bool,
@@ -2580,8 +2708,8 @@ impl SettingsShell {
                 .map(std::path::PathBuf::from)
                 .map(|root| Rc::new(ContextOptimizerConfig::for_data_root(root))),
             context_optimizer_panel: None,
-            theme: ThemeState::new(ThemePreference::Light, window.appearance()),
-            theme_error: None,
+            skin: resolve_builtin_skin(AppTheme::Light, 0),
+            appearance: SkinSettings::new(cx),
             keyboard_focus: false,
             scroll: ScrollHandle::new(),
             nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -2622,7 +2750,10 @@ impl SettingsShell {
     }
 
     pub fn can_close(&self) -> bool {
-        self.editor.is_none() && !self.allocation_saving()
+        self.editor.is_none()
+            && !self.appearance.modal_open()
+            && !self.appearance.is_busy()
+            && !self.allocation_saving()
     }
 
     pub(crate) fn allocation_saving(&self) -> bool {
@@ -3435,8 +3566,12 @@ impl SettingsShell {
     }
 
     fn render_compaction(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let palette = *self.theme.effective().palette();
-        let colors = EditorColors::new(&palette, self.is_dark());
+        let colors = EditorColors::new(&self.skin);
+        let success_text = if self.skin.is_custom {
+            self.skin.settings_ext.badge_cool_text
+        } else {
+            0x16794bff
+        };
         let saving = self.providers.saving_compaction();
         let error = self.providers.compaction_error().map(str::to_owned);
         let persisted = self.providers.compaction().is_some();
@@ -3563,7 +3698,7 @@ impl SettingsShell {
                                     .flex_none()
                                     .text_size(px(10.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(rgb(0x16794b))
+                                    .text_color(rgba(success_text))
                                     .child(self.locale.text(
                                         "已保存，新会话生效",
                                         "Saved · applies to new sessions",
@@ -3833,6 +3968,7 @@ impl SettingsShell {
                 .mt(px(2.));
             let mut save = div()
                 .id("compaction-save")
+                .relative()
                 .flex_none()
                 .h(px(32.))
                 .flex()
@@ -3842,15 +3978,19 @@ impl SettingsShell {
                 .rounded(px(7.))
                 .border_1()
                 .border_color(rgba(colors.primary))
-                .bg(rgba(colors.primary))
+                .when(self.skin.is_custom, |save| {
+                    save.group("settings-primary")
+                        .child(primary_surface(&self.skin, 7.))
+                })
+                .when(!self.skin.is_custom, |save| save.bg(rgba(colors.primary)))
                 .text_size(px(11.))
                 .font_weight(FontWeight(650.))
-                .text_color(rgb(0xffffff))
-                .child(if saving {
+                .text_color(rgba(self.skin.settings_ext.primary_text))
+                .child(div().relative().child(if saving {
                     self.locale.text("保存中…", "Saving…")
                 } else {
                     self.locale.text("保存", "Save")
-                });
+                }));
             if can_save || (draft.mode == "follow" && dirty && !saving) {
                 save = save
                     .cursor_pointer()
@@ -3876,7 +4016,7 @@ impl SettingsShell {
                         .text_align(TextAlign::Right)
                         .text_size(px(10.))
                         .line_height(relative(1.5))
-                        .text_color(rgb(0x16794b))
+                        .text_color(rgba(success_text))
                         .whitespace_normal()
                         .child(self.locale.text(
                             "已保存，下次启动或恢复会话时生效；正在运行的会话不会被打断。",
@@ -4016,8 +4156,7 @@ impl SettingsShell {
         let Some(bounds) = (*self.compaction.bounds.borrow())[menu.select.index()] else {
             return Vec::new();
         };
-        let palette = *self.theme.effective().palette();
-        let colors = EditorColors::new(&palette, self.is_dark());
+        let colors = EditorColors::new(&self.skin);
         let viewport = window.viewport_size();
         let backdrop = deferred(
             anchored().position(point(px(0.), px(0.))).child(
@@ -4057,7 +4196,7 @@ impl SettingsShell {
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel))
-            .shadow(vec![shadow(0x1a304b, 0.16, 8., 24.)])
+            .shadow(vec![settings_menu_shadow(&self.skin)])
             .overflow_y_scroll()
             .track_scroll(&self.compaction.scroll)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4130,7 +4269,7 @@ impl SettingsShell {
 
     fn load_dispatch(&mut self, cx: &mut Context<Self>) {
         let locale = self.locale;
-        let theme = self.theme.effective();
+        let skin = self.skin.clone();
         self.dispatch_panel = Some(
             self.dispatch_roles_store
                 .clone()
@@ -4141,13 +4280,14 @@ impl SettingsShell {
                 })
                 .and_then(|store| {
                     let snapshot = store.snapshot().map_err(|error| error.to_string())?;
-                    Ok(cx.new(|cx| DispatchRolesPanel::new(store, snapshot, locale, theme, cx)))
+                    Ok(cx.new(|cx| DispatchRolesPanel::new(store, snapshot, locale, skin, cx)))
                 }),
         );
         cx.notify();
     }
 
     pub(crate) fn configure_data_root(&mut self, data_root: Option<std::path::PathBuf>) {
+        self.appearance.root = data_root.clone();
         let dispatch_store = data_root
             .as_ref()
             .map(|root| Rc::new(DispatchRolesStore::for_data_root(root)));
@@ -4164,7 +4304,7 @@ impl SettingsShell {
 
     fn load_context_optimizer(&mut self, cx: &mut Context<Self>) {
         let locale = self.locale;
-        let theme = self.theme.effective();
+        let skin = self.skin.clone();
         self.context_optimizer_panel = Some(
             self.context_optimizer_config
                 .clone()
@@ -4177,7 +4317,7 @@ impl SettingsShell {
                     let panel = ContextOptimizerSettingsPanel::new(
                         config,
                         locale,
-                        theme,
+                        skin,
                         self.scroll.clone(),
                         cx,
                     )?;
@@ -4224,40 +4364,46 @@ impl SettingsShell {
                 .w_full()
                 .py(px(12.))
                 .text_size(px(11.5))
-                .text_color(rgb(if self.theme.effective() == AppTheme::Dark {
-                    0xff9b94
-                } else {
-                    0xb34d47
-                }))
+                .text_color(rgba(self.skin.palette.settings.language_error))
                 .child(err.clone()),
             None => div(),
         }
     }
 
-    pub(crate) fn configure_theme(&mut self, theme: ThemeState, cx: &mut Context<Self>) {
-        let theme_changed = self.theme.effective() != theme.effective();
-        self.theme = theme;
-        if theme_changed && let Some(Ok(panel)) = &self.context_optimizer_panel {
-            panel.update(cx, |panel, cx| panel.set_theme(theme.effective(), cx));
+    pub(crate) fn set_skin(&mut self, skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) {
+        if Arc::ptr_eq(&self.skin, &skin) {
+            return;
         }
+        self.skin = skin;
+        if let Some(Ok(panel)) = &self.context_optimizer_panel {
+            panel.update(cx, |panel, cx| panel.set_skin(self.skin.clone(), cx));
+        }
+        cx.notify();
     }
 
-    pub(crate) fn theme_saved(&mut self, theme: ThemeState, cx: &mut Context<Self>) {
-        self.configure_theme(theme, cx);
-        self.theme_error = None;
-        cx.notify();
+    // Existing native workspace probes set an official theme synchronously.
+    #[cfg(debug_assertions)]
+    #[allow(dead_code)]
+    pub(crate) fn theme_saved(
+        &mut self,
+        theme: matou_native_desktop::theme_tokens::ThemeState,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_skin(
+            resolve_builtin_skin(theme.effective(), self.skin.revision),
+            cx,
+        );
     }
 
     pub(crate) fn theme_save_failed(&mut self, cx: &mut Context<Self>) {
-        self.theme_error = Some(
-            self.locale
-                .text(
-                    "主题保存失败，请重试。",
-                    "The theme couldn’t be saved. Try again.",
-                )
-                .into(),
+        self.appearance.report(
+            self.locale.text(
+                "外观选择保存失败，请重试。",
+                "The appearance selection could not be saved. Try again.",
+            ),
+            true,
+            cx,
         );
-        cx.notify();
     }
 
     pub(crate) fn configure_card_dynamic_sort(&mut self, enabled: bool) {
@@ -4569,8 +4715,7 @@ impl SettingsShell {
             .and_then(|_| format_time_zone_preview(view.effective_time_zone(), view.english));
         view.preview = preview.as_deref();
         let shell = cx.weak_entity();
-        let palette = self.theme.effective().palette();
-        let surface = rgba(palette.workspace.canvas);
+        let surface = settings_background(&self.skin);
         language_zone_content(
             view,
             window,
@@ -4579,7 +4724,7 @@ impl SettingsShell {
                     shell.language_zone_action(action, window, cx)
                 });
             }),
-            palette,
+            &self.skin,
             surface,
         )
     }
@@ -4587,10 +4732,13 @@ impl SettingsShell {
     /// Workspace consults this before moving focus with Tab so focus cannot
     /// escape the dialog. The dialog registers its own Tab/Escape path.
     pub fn modal_open(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.appearance.modal_open()
     }
 
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.appearance.close_modal(window, cx) {
+            return;
+        }
         if self.dismiss_dispatch_menu(window, cx) {
             return;
         }
@@ -5297,7 +5445,11 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.assignments.saving() || self.editor.is_some() {
+        if self.assignments.saving()
+            || self.editor.is_some()
+            || self.appearance.modal_open()
+            || self.appearance.is_busy()
+        {
             return;
         }
         if self.page == page {
@@ -5343,7 +5495,7 @@ impl SettingsShell {
                     self.load_dispatch(cx);
                 }
             }
-            SettingsPage::SessionCards => {}
+            SettingsPage::Appearance | SettingsPage::SessionCards => {}
             SettingsPage::Notifications => system_notifications::refresh_authorization(),
             SettingsPage::Diagnostics => {
                 // Entering the page asks the host for fresh read-only
@@ -5696,7 +5848,7 @@ pub fn settings_button(pressed: bool, locale: InterfaceLocale) -> Stateful<Div> 
         .child(locale.text("设置", "Settings"))
 }
 
-fn wire_button_with_ring<E: StatefulInteractiveElement + ParentElement + Styled>(
+pub(crate) fn wire_button_with_ring<E: StatefulInteractiveElement + ParentElement + Styled>(
     element: E,
     focus: &FocusHandle,
     radius: f32,
@@ -5741,15 +5893,12 @@ fn wire_button<E: StatefulInteractiveElement + ParentElement + Styled>(
     activate: impl Fn(&mut SettingsShell, &mut Window, &mut Context<SettingsShell>) + 'static,
     cx: &mut Context<SettingsShell>,
 ) -> E {
-    wire_button_with_ring(
-        element,
-        focus,
-        radius,
-        keyboard_focus,
-        FocusRingStyle::Shell,
-        activate,
-        cx,
-    )
+    let ring = crate::workspace::workspace_skin(cx)
+        .filter(|skin| skin.is_custom)
+        .map_or(FocusRingStyle::Shell, |skin| {
+            FocusRingStyle::Themed(skin.palette.settings.input_focus_line)
+        });
+    wire_button_with_ring(element, focus, radius, keyboard_focus, ring, activate, cx)
 }
 
 fn wire_dialog_button<E: StatefulInteractiveElement + ParentElement + Styled>(
@@ -5760,15 +5909,12 @@ fn wire_dialog_button<E: StatefulInteractiveElement + ParentElement + Styled>(
     activate: impl Fn(&mut SettingsShell, &mut Window, &mut Context<SettingsShell>) + 'static,
     cx: &mut Context<SettingsShell>,
 ) -> E {
-    wire_button_with_ring(
-        element,
-        focus,
-        radius,
-        keyboard_focus,
-        FocusRingStyle::Dialog,
-        activate,
-        cx,
-    )
+    let ring = crate::workspace::workspace_skin(cx)
+        .filter(|skin| skin.is_custom)
+        .map_or(FocusRingStyle::Dialog, |skin| {
+            FocusRingStyle::Themed(skin.palette.settings.input_focus_line)
+        });
+    wire_button_with_ring(element, focus, radius, keyboard_focus, ring, activate, cx)
 }
 
 fn rename_field(
@@ -5781,7 +5927,11 @@ fn rename_field(
 ) -> Div {
     let text_color = colors.input_text.map(rgba);
     let placeholder_color = colors.input_placeholder.map(rgba);
+    let skin = crate::workspace::workspace_skin(cx).cloned();
     input.update(cx, |input, _| {
+        if let Some(skin) = skin {
+            input.set_popover_skin(&skin);
+        }
         input.text_color = text_color;
         input.placeholder_color = placeholder_color;
     });
@@ -5827,10 +5977,14 @@ fn secret_field(
 ) -> Div {
     let text_color = colors.input_text.map(rgba);
     let placeholder_color = colors.input_placeholder.map(rgba);
+    let selection = crate::workspace::workspace_skin(cx)
+        .filter(|skin| skin.is_custom)
+        .map_or(0x347fd64d, |skin| skin.palette.settings.input_focus_ring);
     input.update(cx, |input, _| {
         input.text_color = text_color;
         input.placeholder_color = placeholder_color;
         input.revealed = revealed;
+        input.selection_color = rgba(selection);
     });
     let focus = input.read(cx).focus.clone();
     let focused = focus.is_focused(window);
@@ -5926,9 +6080,10 @@ fn nav_section_label(text: &'static str, color: u32) -> Div {
 impl SettingsShell {
     fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let _ = window;
-        let saving_allocation = self.assignments.saving();
-        let palette = *self.theme.effective().palette();
-        let dark = self.theme.effective() == AppTheme::Dark;
+        let saving_allocation =
+            self.assignments.saving() || self.appearance.modal_open() || self.appearance.is_busy();
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
         let mut nav = div()
             .flex_none()
             .h_full()
@@ -5948,7 +6103,7 @@ impl SettingsShell {
             let active = self.page == page;
             let focus = self.nav_focus[page.index()].clone();
             let icon_color = if active {
-                palette.workspace.accent >> 8
+                self.skin.settings_ext.nav_active_text >> 8
             } else {
                 palette.settings.nav_text
             };
@@ -5965,12 +6120,18 @@ impl SettingsShell {
                 .font_weight(FontWeight(650.))
                 .text_color(rgb(icon_color))
                 .bg(if active {
-                    rgba(palette.workspace.accent_soft)
+                    rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.nav_active_bg
+                    } else {
+                        palette.workspace.accent_soft
+                    })
                 } else {
                     rgba(0x00000000)
                 });
             if !active {
-                let hover = if dark {
+                let hover = if self.skin.is_custom {
+                    self.skin.settings_ext.secondary_btn_hover_bg
+                } else if dark {
                     palette.workspace.line
                 } else {
                     0x5a67780a
@@ -5984,7 +6145,7 @@ impl SettingsShell {
                         FocusRingStyle::Themed(palette.workspace.accent),
                     )
                 } else {
-                    (true, FocusRingStyle::Shell)
+                    (true, FocusRingStyle::Themed(palette.workspace.accent_line))
                 };
                 row = wire_button_with_ring(
                     row,
@@ -6008,6 +6169,13 @@ impl SettingsShell {
                 SettingsPage::ContextOptimizer => row
                     .child(icon("layers", 15., icon_color))
                     .child(page.title(self.locale)),
+                SettingsPage::Appearance => row.child(icon("palette", 15., icon_color)).child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .line_height(px(13.))
+                        .child(page.title(self.locale)),
+                ),
                 SettingsPage::Language => row.child(globe_icon(15., icon_color)).child(
                     // At 720 the frozen English label wraps onto two lines
                     // inside the same 33pt row; the Chinese label stays on
@@ -6041,10 +6209,11 @@ impl SettingsShell {
         nav
     }
 
-    fn page_header(&self, page: SettingsPage, cx: &mut Context<Self>) -> Div {
-        let palette = *self.theme.effective().palette();
-        let dark = self.theme.effective() == AppTheme::Dark;
-        let saving_allocation = self.assignments.saving();
+    fn page_header(&self, page: SettingsPage, width: f32, cx: &mut Context<Self>) -> Div {
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let saving_allocation =
+            self.assignments.saving() || self.appearance.modal_open() || self.appearance.is_busy();
         let mut close = div()
             .id("settings-close")
             .flex()
@@ -6056,7 +6225,9 @@ impl SettingsShell {
             .text_size(px(16.))
             .line_height(relative(1.))
             .text_color(rgba(palette.workspace.muted))
-            .bg(rgba(if dark {
+            .bg(rgba(if self.skin.is_custom {
+                self.skin.settings_ext.secondary_btn_hover_bg
+            } else if dark {
                 palette.workspace.line
             } else {
                 0x5a67780e
@@ -6081,13 +6252,27 @@ impl SettingsShell {
                 cx,
             );
         }
+        let heading_reserve = match page {
+            SettingsPage::Appearance => 210.,
+            SettingsPage::Dispatch => 345.,
+            _ => 205.,
+        };
+        let decal_width = (width - heading_reserve - 40.).clamp(0., 360.);
+        let decal = settings_header_decal(&self.skin, decal_width, 28.);
+        let controls = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .children(decal)
+            .child(close);
         if page == SettingsPage::Dispatch && matches!(self.dispatch_panel, Some(Ok(_))) {
-            return div().absolute().top_0().right_0().child(close);
+            return div().absolute().top_0().right_0().child(controls);
         }
         let mut heading = div().flex().flex_col().min_w_0().child(
             div()
-                .text_size(px(19.))
-                .line_height(px(23.))
+                .text_size(px(if self.skin.is_custom { 23. } else { 19. }))
+                .line_height(px(if self.skin.is_custom { 28. } else { 23. }))
                 .font_weight(FontWeight(680.))
                 .text_color(rgba(palette.workspace.text))
                 .child(language_zone_label(page.title(self.locale))),
@@ -6100,13 +6285,24 @@ impl SettingsShell {
                 .text_color(rgba(palette.workspace.muted))
                 .child(language_zone_label(page.subtitle(self.locale))),
         );
-        div()
+        let top = div()
             .flex()
             .items_start()
             .justify_between()
+            .gap(px(8.))
             .w_full()
-            .child(heading)
-            .child(close)
+            .child(heading.flex_1())
+            .child(controls);
+        if page == SettingsPage::Appearance {
+            div().flex().flex_col().gap(px(10.)).child(top).child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(self.appearance.header_actions(&self.skin, self.locale, cx)),
+            )
+        } else {
+            top
+        }
     }
 
     fn render_page(
@@ -6115,15 +6311,16 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let width = provider_container_width(f32::from(window.viewport_size().width));
         if page == SettingsPage::Dispatch {
             if self.dispatch_panel.is_none() {
                 self.load_dispatch(cx);
             }
-            let header = self.page_header(page, cx);
+            let header = self.page_header(page, width, cx);
             return match self.dispatch_panel.clone() {
                 Some(Ok(panel)) => {
                     panel.update(cx, |panel, cx| {
-                        panel.configure(self.locale, self.theme.effective(), cx)
+                        panel.configure(self.locale, self.skin.clone(), cx)
                     });
                     div()
                         .relative()
@@ -6140,7 +6337,7 @@ impl SettingsShell {
                     .child(self.dispatch_error_block(cx)),
             };
         }
-        let header = self.page_header(page, cx);
+        let header = self.page_header(page, width, cx);
         let mut body = div().flex().flex_col().w_full();
         match page {
             SettingsPage::ClaudeCode => {
@@ -6149,9 +6346,10 @@ impl SettingsShell {
             }
             SettingsPage::Language => {
                 let content = self.render_language_zone(window, cx);
-                body = body
-                    .child(self.legacy_surface(content))
-                    .child(self.render_theme_section(cx));
+                body = body.child(self.legacy_surface(content));
+            }
+            SettingsPage::Appearance => {
+                body = body.child(self.appearance.render(&self.skin, self.locale, width, cx));
             }
             SettingsPage::Dispatch => unreachable!("dispatch renders its own page"),
             SettingsPage::SessionCards => body = body.child(self.session_cards_content(cx)),
@@ -6169,7 +6367,7 @@ impl SettingsShell {
     }
 
     fn session_cards_content(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.theme.effective().palette().workspace;
+        let palette = self.skin.palette.workspace;
         let checked = self.card_dynamic_sort;
         let switch = self.settings_switch("settings-card-dynamic-sort-toggle", checked);
         let switch = if matches!(
@@ -6226,7 +6424,7 @@ impl SettingsShell {
     }
 
     fn settings_switch(&self, id: &'static str, checked: bool) -> Stateful<Div> {
-        let palette = self.theme.effective().palette();
+        let palette = &self.skin.palette;
         let track_color = if checked {
             palette.workspace.accent
         } else {
@@ -6253,7 +6451,7 @@ impl SettingsShell {
     }
 
     fn notifications_content(&self, cx: &mut Context<Self>) -> Div {
-        let palette = &self.theme.effective().palette().workspace;
+        let palette = &self.skin.palette.workspace;
         let read_only = self.notification_settings_read_only();
         let main_interactive = self.system_notifications_available && !read_only;
         let checked = system_notification_controls_enabled(
@@ -6399,7 +6597,7 @@ impl SettingsShell {
     }
 
     fn system_notification_actions(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.theme.effective().palette();
+        let palette = &self.skin.palette;
         let (warning, hint) = system_notification_hint(
             self.locale,
             cfg!(windows),
@@ -6470,7 +6668,7 @@ impl SettingsShell {
     }
 
     fn notification_section(&self, title: &'static str) -> Div {
-        let palette = &self.theme.effective().palette().workspace;
+        let palette = &self.skin.palette.workspace;
         div()
             .w_full()
             .mt(px(21.))
@@ -6497,7 +6695,7 @@ impl SettingsShell {
     }
 
     fn notification_setting_label(&self, title: &'static str, detail: &'static str) -> Div {
-        let palette = &self.theme.effective().palette().workspace;
+        let palette = &self.skin.palette.workspace;
         div()
             .flex()
             .flex_col()
@@ -6521,7 +6719,7 @@ impl SettingsShell {
     }
 
     fn notification_sound_section(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.theme.effective().palette();
+        let palette = &self.skin.palette;
         let colors = &palette.workspace;
         let read_only = self.notification_settings_read_only();
         let enabled = self.can_edit_notification_sounds();
@@ -6685,7 +6883,7 @@ impl SettingsShell {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.effective().palette();
+        let palette = &self.skin.palette;
         let colors = &palette.workspace;
         let selected = self.notification_sounds.selected == id;
         let radio = div()
@@ -6829,7 +7027,7 @@ impl SettingsShell {
     }
 
     fn notification_button(&self, id: ElementId, label: &'static str) -> Stateful<Div> {
-        let palette = &self.theme.effective().palette().workspace;
+        let palette = &self.skin.palette.workspace;
         div()
             .id(id)
             .flex_none()
@@ -6859,7 +7057,7 @@ impl SettingsShell {
         if !enabled {
             return button;
         }
-        let palette = self.theme.effective().palette();
+        let palette = &self.skin.palette;
         let focus_line = palette.workspace.accent;
         let event = Rc::new(event);
         let key_event = event.clone();
@@ -6943,10 +7141,16 @@ impl SettingsShell {
 
     fn agent_diagnostics_section(&self, cx: &mut Context<Self>) -> Div {
         let locale = self.locale;
-        let palette = self.theme.effective().palette();
-        let refresh = div().id("settings-agent-status-refresh")
-            .px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.))
-            .text_size(px(12.)).child(if self.agent_diagnostics_running {
+        let palette = &self.skin.palette;
+        let refresh = div()
+            .id("settings-agent-status-refresh")
+            .px(px(6.))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .text_size(px(12.))
+            .child(if self.agent_diagnostics_running {
                 locale.text("检查中…", "Checking…")
             } else {
                 locale.text("刷新", "Refresh")
@@ -6998,16 +7202,40 @@ impl SettingsShell {
         else { return div() };
         let root = root.to_owned();
         let enabled = browser_integration::prefers_controlled_browser(&root);
-        let installed = std::path::Path::new(browser_integration::DEFAULT_BROWSER_EXECUTABLE).is_file();
-        let palette = self.theme.effective().palette().workspace;
-        let label = self.locale.text("使用 Mantle 打开网页和订阅登录", "Use Mantle for links and subscription sign-in");
-        let track = div().id("settings-controlled-browser")
-            .w(px(44.)).h(px(26.)).flex_none().rounded_full().p(px(3.))
-            .flex().items_center()
-            .bg(rgba(if enabled { palette.accent } else if self.is_dark() { 0x3a4048ff } else { 0xcfd4dcff }))
-            .child(div().size(px(20.)).rounded_full().ml(px(if enabled { 18. } else { 0. })).bg(rgb(0xffffff)));
+        let installed =
+            std::path::Path::new(browser_integration::DEFAULT_BROWSER_EXECUTABLE).is_file();
+        let palette = self.skin.palette.workspace;
+        let label = self.locale.text(
+            "使用 Mantle 打开网页和订阅登录",
+            "Use Mantle for links and subscription sign-in",
+        );
+        let track = div()
+            .id("settings-controlled-browser")
+            .w(px(44.))
+            .h(px(26.))
+            .flex_none()
+            .rounded_full()
+            .p(px(3.))
+            .flex()
+            .items_center()
+            .bg(rgba(if enabled {
+                palette.accent
+            } else {
+                self.skin.palette.settings.switch_off
+            }))
+            .child(
+                div()
+                    .size(px(20.))
+                    .rounded_full()
+                    .ml(px(if enabled { 18. } else { 0. }))
+                    .bg(rgba(self.skin.palette.settings.switch_thumb)),
+            );
         let switch = if enabled || installed {
-            wire_button(track.cursor_pointer(), &self.browser_preference_focus, 13., true,
+            wire_button(
+                track.cursor_pointer(),
+                &self.browser_preference_focus,
+                13.,
+                true,
                 move |this, _, cx| {
                     this.browser_preference_failed =
                         browser_integration::set_controlled_browser_preference(&root, !enabled).is_err();
@@ -7032,7 +7260,7 @@ impl SettingsShell {
     }
 
     fn diagnostic_section_frame(&self, title: &str, first: bool) -> Div {
-        let palette = *self.theme.effective().palette();
+        let palette = self.skin.palette;
         let mut section = div().flex().flex_col().w_full();
         if first {
             section = section.mt(px(20.));
@@ -7053,7 +7281,7 @@ impl SettingsShell {
     }
 
     fn diagnostic_status_panel(&self, key: &str) -> Div {
-        let palette = *self.theme.effective().palette();
+        let palette = self.skin.palette;
         div()
             .mt(px(9.))
             .w_full()
@@ -7077,7 +7305,7 @@ impl SettingsShell {
     }
 
     fn retention_cleanup_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let palette = *self.theme.effective().palette();
+        let palette = self.skin.palette;
         let can_run = self.can_run_runtime_retention_cleanup();
         let mut button = div()
             .id("settings-run-retention-cleanup")
@@ -7402,16 +7630,12 @@ impl SettingsShell {
         self.run_runtime_retention_cleanup(cx);
     }
 
-    fn is_dark(&self) -> bool {
-        self.theme.effective() == AppTheme::Dark
-    }
-
     /// Older sections still use the frozen light palette. In dark mode the
     /// surrounding surface follows the active palette; the inline cards below
     /// are themed individually where they live in this module.
     fn legacy_surface(&self, content: Div) -> Div {
-        if self.is_dark() {
-            let palette = self.theme.effective().palette();
+        if !self.skin.is_custom && self.skin.settings_is_dark() {
+            let palette = &self.skin.palette;
             div()
                 .mt(px(14.))
                 .w_full()
@@ -7428,15 +7652,15 @@ impl SettingsShell {
     }
 
     fn dispatch_error_block(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.theme.effective().palette();
-        let dark = self.is_dark();
-        let colors = EditorColors::new(palette, dark);
-        let retry_border = if dark {
+        let palette = &self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let colors = EditorColors::new(&self.skin);
+        let retry_border = if self.skin.is_custom || dark {
             palette.workspace.line_strong
         } else {
             0xa34a4433
         };
-        let retry_hover = if dark {
+        let retry_hover = if self.skin.is_custom || dark {
             colors.card_hover_bg
         } else {
             0xfff7f6ff
@@ -7489,65 +7713,14 @@ impl SettingsShell {
             .child(retry)
     }
 
-    fn render_theme_section(&self, cx: &mut Context<Self>) -> Div {
-        let palette = *self.theme.effective().palette();
-        let dark = self.theme.effective() == AppTheme::Dark;
-        let weak = cx.weak_entity();
-        let picker = theme_preference_picker(
-            "settings-theme-picker",
-            self.theme.preference(),
-            &palette,
-            self.locale,
-            move |preference, _window, cx| {
-                let _ = weak.update(cx, |_shell, cx| {
-                    cx.emit(SettingsShellEvent::SaveTheme(preference));
-                    cx.notify();
-                });
-            },
-        );
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .mt(px(24.))
-            .pt(px(18.))
-            .border_t_1()
-            .border_color(rgba(palette.workspace.line))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(650.))
-                    .text_color(rgba(palette.workspace.text))
-                    .child(self.locale.text("主题", "Theme")),
-            )
-            .child(div().mt(px(10.)).w_full().child(picker));
-        if let Some(error) = self
-            .theme_error
-            .as_deref()
-            .filter(|error| !error.is_empty())
-        {
-            section = section.child(
-                div()
-                    .mt(px(9.))
-                    .text_size(px(11.))
-                    .line_height(relative(1.7))
-                    .text_color(rgb(if dark { 0xff9b94 } else { DANGER_TEXT }))
-                    .whitespace_normal()
-                    .child(error.to_owned()),
-            );
-        }
-        section
-    }
-
     fn claude_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let palette = *self.theme.effective().palette();
-        let dark = self.is_dark();
+        let palette = self.skin.palette;
         let mut content = div().flex().flex_col().w_full();
         let panel = self
             .assignments
             .panel_localized(&self.providers, self.locale);
         let assignments = self.assignment_view.update(cx, |view, cx| {
-            view.render_panel(panel, self.keyboard_focus, &palette, dark, window, cx)
+            view.render_panel(panel, self.keyboard_focus, self.skin.clone(), window, cx)
         });
         if self.providers.loading() {
             return content
@@ -7588,24 +7761,26 @@ impl SettingsShell {
     }
 
     fn notice_block(&self, title: &str, body: &str, error: bool, cx: &mut Context<Self>) -> Div {
-        let palette = *self.theme.effective().palette();
-        let dark = self.is_dark();
-        let colors = EditorColors::new(&palette, dark);
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let colors = EditorColors::new(&self.skin);
         let accent = if error {
             colors.error_text
         } else {
             colors.link
         };
-        let icon_bg = if error {
-            if dark {
-                rgb(NOTICE_ERROR_ICON_DARK)
+        let icon_bg = if self.skin.is_custom {
+            rgba(if error {
+                colors.error_bg
             } else {
-                rgb(NOTICE_ERROR_ICON)
-            }
+                self.skin.settings_ext.badge_cool_bg
+            })
+        } else if error {
+            if dark { rgb(0x5a2a28) } else { rgb(0xbc5550) }
         } else if dark {
             rgba(colors.primary)
         } else {
-            rgb(NOTICE_SUCCESS_ICON)
+            rgb(0x3284ed)
         };
         let dismiss_hover = if dark {
             palette.workspace.line
@@ -7662,14 +7837,19 @@ impl SettingsShell {
                     .child(body.to_owned()),
             );
         }
-        let (background, border) = match (dark, error) {
-            (false, false) => light_success_notice_colors(),
-            (false, true) => (rgb(NOTICE_ERROR_BG), rgb(NOTICE_ERROR_LINE)),
-            (true, false) => (
+        let (background, border) = match (self.skin.is_custom, dark, error) {
+            (true, _, false) => (
+                rgba(self.skin.settings_ext.card_muted_bg),
+                rgba(colors.line),
+            ),
+            (true, _, true) => (rgba(colors.error_bg), rgba(colors.error_line)),
+            (false, false, false) => light_success_notice_colors(),
+            (false, false, true) => (rgb(0xfff2f1), rgb(0xf1d3cf)),
+            (false, true, false) => (
                 rgba(palette.settings.language_selected),
                 rgba(palette.workspace.line),
             ),
-            (true, true) => (rgba(colors.error_bg), rgba(colors.error_line)),
+            (false, true, true) => (rgba(colors.error_bg), rgba(colors.error_line)),
         };
         div()
             .flex()
@@ -7693,7 +7873,15 @@ impl SettingsShell {
                     .bg(icon_bg)
                     .text_size(px(13.))
                     .font_weight(FontWeight(700.))
-                    .text_color(rgb(0xffffff))
+                    .text_color(rgba(if self.skin.is_custom {
+                        if error {
+                            colors.error_text
+                        } else {
+                            self.skin.settings_ext.badge_cool_text
+                        }
+                    } else {
+                        0xffffffff
+                    }))
                     .child(if error { "!" } else { "✓" }),
             )
             .child(text)
@@ -7701,8 +7889,8 @@ impl SettingsShell {
     }
 
     fn provider_toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let palette = *self.theme.effective().palette();
-        let dark = self.is_dark();
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
         let add_bg = if dark {
             0x2f79dfff
         } else {
@@ -7732,14 +7920,26 @@ impl SettingsShell {
             .border_color(rgba(add_border))
             .text_size(px(12.))
             .font_weight(FontWeight(650.))
-            .text_color(rgb(0xffffff))
-            .bg(rgba(add_bg))
-            .shadow(vec![shadow(0x357bcc, 0.13, 4., 11.)])
-            .child(self.locale.text("＋ 新增供应商", "+ New provider"));
+            .relative()
+            .group("settings-primary")
+            .text_color(rgba(self.skin.settings_ext.primary_text))
+            .shadow(vec![primary_shadow(&self.skin)])
+            .when(self.skin.is_custom, |add| {
+                add.border_color(rgba(self.skin.settings_ext.secondary_btn_border))
+                    .child(primary_surface(&self.skin, 7.))
+            })
+            .when(!self.skin.is_custom, |add| add.bg(rgba(add_bg)))
+            .child(
+                div()
+                    .relative()
+                    .child(self.locale.text("＋ 新增供应商", "+ New provider")),
+            );
         if busy {
             add = add.opacity(0.55).cursor(CursorStyle::OperationNotAllowed);
         } else {
-            add = add.hover(move |style| style.bg(rgba(add_hover)));
+            if !self.skin.is_custom {
+                add = add.hover(move |style| style.bg(rgba(add_hover)));
+            }
             add = wire_button(
                 add,
                 &self.new_provider_focus,
@@ -7801,16 +8001,16 @@ impl SettingsShell {
     }
 
     fn load_error_block(&self, error: &str, cx: &mut Context<Self>) -> Div {
-        let palette = *self.theme.effective().palette();
-        let dark = self.is_dark();
-        let colors = EditorColors::new(&palette, dark);
-        let retry_bg = if dark { colors.panel } else { 0xffffffff };
-        let retry_border = if dark {
+        let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let colors = EditorColors::new(&self.skin);
+        let retry_bg = colors.panel;
+        let retry_border = if self.skin.is_custom || dark {
             palette.workspace.line_strong
         } else {
             0xa34a4433
         };
-        let retry_hover = if dark {
+        let retry_hover = if self.skin.is_custom || dark {
             colors.card_hover_bg
         } else {
             0xfff7f6ff
@@ -7860,7 +8060,7 @@ impl SettingsShell {
     fn provider_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let providers = self.providers.providers().to_vec();
         let container_width = provider_container_width(f32::from(window.viewport_size().width));
-        let palette = *self.theme.effective().palette();
+        let palette = self.skin.palette;
         let mut list = div()
             .id("provider-list")
             .flex()
@@ -7897,8 +8097,8 @@ impl SettingsShell {
         controls: &[FocusHandle; 3],
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme.effective().palette();
-        let dark = self.is_dark();
+        let palette = &self.skin.palette;
+        let dark = self.skin.settings_is_dark();
         let id = provider["id"].as_str().unwrap_or_default();
         let subscription = &provider["subscription"];
         let is_subscription = provider["kind"] == "subscription" && subscription.is_object();
@@ -7975,8 +8175,20 @@ impl SettingsShell {
                     .line_height(px(12.))
                     .max_w_full()
                     .truncate()
-                    .bg(rgba(if dark { 0x35b87925 } else { 0x22965a1f }))
-                    .text_color(rgb(if dark { 0x8ce3b3 } else { 0x16794b }))
+                    .bg(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_bg
+                    } else if dark {
+                        0x35b87925
+                    } else {
+                        0x22965a1f
+                    }))
+                    .text_color(rgba(if self.skin.is_custom {
+                        self.skin.settings_ext.badge_cool_text
+                    } else if dark {
+                        0x8ce3b3ff
+                    } else {
+                        0x16794bff
+                    }))
                     .child(label.clone()),
                 format!("provider-tiers-{id}"),
                 label,
@@ -7984,7 +8196,7 @@ impl SettingsShell {
             ));
         }
         if !status_label.is_empty() {
-            let colors = EditorColors::new(palette, dark);
+            let colors = EditorColors::new(&self.skin);
             identity = identity.child(mark_provider(
                 div()
                     .flex_none()
@@ -8063,7 +8275,7 @@ impl SettingsShell {
             .gap(px(PROVIDER_ROW_GAP))
             .flex_1()
             .min_w_0()
-            .child(provider_row_logo(provider, dark))
+            .child(provider_row_logo(provider, &self.skin))
             .child(description);
         let actions = mark_provider(
             self.provider_actions(provider, is_subscription, status, controls, cx),
@@ -8101,7 +8313,7 @@ impl SettingsShell {
         controls: &[FocusHandle; 3],
         cx: &mut Context<Self>,
     ) -> Div {
-        let palette = self.theme.effective().palette();
+        let palette = &self.skin.palette;
         let id = provider["id"].as_str().unwrap_or_default();
         let busy = self.busy();
         let button = |action: &str, label: &'static str| {
@@ -8475,8 +8687,7 @@ impl SettingsShell {
     }
 
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let palette = *self.theme.effective().palette();
-        let colors = EditorColors::new(&palette, self.is_dark());
+        let colors = EditorColors::new(&self.skin);
         let Some(editor) = self.editor.as_ref() else {
             return None;
         };
@@ -8668,6 +8879,7 @@ impl SettingsShell {
             self.render_subscription_footer(editor, &colors, connected, window, cx)
         } else if pick {
             let cancel = dialog_button(
+                &self.skin,
                 "provider-setup-cancel",
                 self.locale.text("取消", "Cancel"),
                 false,
@@ -8679,6 +8891,7 @@ impl SettingsShell {
                 |this, window, cx| this.editor_request_close(window, cx),
             );
             let next = dialog_button(
+                &self.skin,
                 "provider-setup-next",
                 self.locale.text("下一步", "Next"),
                 true,
@@ -8879,7 +9092,7 @@ impl SettingsShell {
                             colors.panel
                         }))
                         .text_size(px(12.))
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgba(self.skin.settings_ext.primary_text))
                         .child(if risk_checked { "✓" } else { "" }),
                 )
                 .child(div().flex_1().min_w_0().child(label));
@@ -8932,7 +9145,11 @@ impl SettingsShell {
                     .border_1()
                     .border_color(rgba(colors.line))
                     .bg(rgba(colors.panel_muted))
-                    .child(brand.tile(ProviderLogoSize::Dialog, self.is_dark()))
+                    .child(provider_brand_tile(
+                        brand,
+                        ProviderLogoSize::Dialog,
+                        &self.skin,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -8968,7 +9185,7 @@ impl SettingsShell {
                         .size(px(8.))
                         .flex_none()
                         .rounded_full()
-                        .bg(rgba(0x3284edff));
+                        .bg(rgba(colors.primary));
                     let dot = if reduced_motion() {
                         dot.into_any_element()
                     } else {
@@ -9180,6 +9397,7 @@ impl SettingsShell {
             .bg(rgba(colors.dialog));
         if phase == "waiting" {
             return footer.child(dialog_button(
+                &self.skin,
                 "subscription-cancel",
                 self.locale.text("取消", "Cancel"),
                 false,
@@ -9192,6 +9410,7 @@ impl SettingsShell {
             ));
         }
         let cancel = dialog_button(
+            &self.skin,
             "subscription-cancel",
             self.locale.text("取消", "Cancel"),
             false,
@@ -9212,6 +9431,7 @@ impl SettingsShell {
                     .is_some_and(|flow| flow.risk_checked);
             footer = footer.child(mark_provider(
                 div().child(dialog_button(
+                    &self.skin,
                     "subscription-continue",
                     if busy {
                         self.locale.text("处理中…", "Working…")
@@ -9234,6 +9454,7 @@ impl SettingsShell {
             let enabled = !busy && connected;
             footer = footer.child(mark_provider(
                 div().child(dialog_button(
+                    &self.skin,
                     "subscription-retry",
                     if busy {
                         self.locale.text("处理中…", "Working…")
@@ -9256,6 +9477,7 @@ impl SettingsShell {
             let enabled = !busy && connected;
             footer = footer.child(mark_provider(
                 div().child(dialog_button(
+                    &self.skin,
                     "subscription-login",
                     self.locale.text("在浏览器中登录", "Sign in with browser"),
                     true,
@@ -9324,6 +9546,7 @@ impl SettingsShell {
             self.locale.text("仅保存", "Save only")
         };
         let save = dialog_button(
+            &self.skin,
             "provider-setup-save",
             save_label,
             editing,
@@ -9340,6 +9563,7 @@ impl SettingsShell {
                 .text("添加并全部使用", "Add and use for all tiers");
             mark_provider(
                 div().child(dialog_button(
+                    &self.skin,
                     "provider-setup-add-all",
                     label,
                     true,
@@ -9396,8 +9620,7 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let palette = *self.theme.effective().palette();
-        let colors = EditorColors::new(&palette, self.is_dark());
+        let colors = EditorColors::new(&self.skin);
         let busy = self.providers.saving();
         let query = editor.query.read(cx).text.clone();
         let body_width = (panel_width - 2. - 52.).max(0.);
@@ -9469,7 +9692,11 @@ impl SettingsShell {
                         .border_color(rgba(colors.card_hover_line))
                         .bg(rgba(colors.card_hover_bg))
                 })
-                .child(brand.tile(ProviderLogoSize::Dialog, self.is_dark()))
+                .child(provider_brand_tile(
+                    brand,
+                    ProviderLogoSize::Dialog,
+                    &self.skin,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -9586,7 +9813,11 @@ impl SettingsShell {
                         .border_color(rgba(colors.card_hover_line))
                         .bg(rgba(colors.card_hover_bg))
                 })
-                .child(preset.brand.tile(ProviderLogoSize::Dialog, self.is_dark()))
+                .child(provider_brand_tile(
+                    preset.brand,
+                    ProviderLogoSize::Dialog,
+                    &self.skin,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -9768,8 +9999,7 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let palette = *self.theme.effective().palette();
-        let colors = EditorColors::new(&palette, self.is_dark());
+        let colors = EditorColors::new(&self.skin);
         let busy = self.editor_busy();
         let editing = work.id.is_some();
         let subscription = work.subscription_kind.is_some();
@@ -10107,7 +10337,7 @@ impl SettingsShell {
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel_muted))
-            .child(provider_editor_logo(work, self.is_dark()))
+            .child(provider_editor_logo(work, &self.skin))
             .child(
                 div()
                     .flex_1()
@@ -10706,11 +10936,7 @@ impl SettingsShell {
             self.locale,
         );
         mark_provider(
-            context_window_badge_view(label.clone()).when(self.is_dark(), |badge| {
-                let workspace = self.theme.effective().palette().workspace;
-                badge.text_color(rgba(workspace.accent)).border_color(rgba(workspace.accent_line))
-                    .bg(rgba(workspace.accent_soft))
-            }),
+            context_window_badge_view(label.clone(), &self.skin),
             format!(
                 "provider-window-badge-{}",
                 provider["id"].as_str().unwrap_or_default()
@@ -11204,8 +11430,7 @@ impl SettingsShell {
     }
 
     fn render_provider_select(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let palette = *self.theme.effective().palette();
-        let colors = EditorColors::new(&palette, self.is_dark());
+        let colors = EditorColors::new(&self.skin);
         let editor = self.editor.as_ref()?;
         let (select, cursor) = editor.select_open?;
         let bounds = (*editor.select_bounds.borrow())[select.slot()]?;
@@ -11221,7 +11446,7 @@ impl SettingsShell {
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel))
-            .shadow(vec![shadow(0x1a304b, 0.16, 8., 24.)])
+            .shadow(vec![settings_menu_shadow(&self.skin)])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         for (index, option) in options.into_iter().enumerate() {
@@ -11567,13 +11792,10 @@ mod provider_row_layout_tests {
         let (background, line) = light_success_notice_colors();
         assert_eq!(packed(background), 0xeaf4ffff);
         assert_eq!(packed(line), 0xd1e6fcff);
-        assert_eq!(packed(rgb(SEARCH_PLACEHOLDER)), 0x8c99aaff);
-        assert_eq!(packed(rgb(DIALOG_LABEL)), 0x344257ff);
-        assert_eq!(packed(rgb(NOTICE_SUCCESS_ICON)), 0x3284edff);
-        assert_eq!(packed(rgb(NOTICE_ERROR_ICON)), 0xbc5550ff);
-        assert_eq!(packed(rgb(NOTICE_ERROR_ICON_DARK)), 0x5a2a28ff);
-        assert_eq!(packed(rgb(NOTICE_ERROR_BG)), 0xfff2f1ff);
-        assert_eq!(packed(rgb(NOTICE_ERROR_LINE)), 0xf1d3cfff);
+        let editor = EditorColors::new(&resolve_builtin_skin(AppTheme::Light, 0));
+        assert_eq!(editor.label, 0x344257ff);
+        assert_eq!(editor.primary, 0x3284edff);
+        assert_eq!(editor.error_bg, 0xfff2f1ff);
 
         assert_eq!(NOTICE_PADDING, 17.);
         assert_eq!(NOTICE_GAP, 12.);
@@ -11597,23 +11819,52 @@ mod provider_row_layout_tests {
         for dark in [false, true] {
             let tile = Some(Fill::from(rgba(if dark { 0x262a31ff } else { 0xffffffff })));
             assert_eq!(
-                provider_row_logo(&row, dark).style().background,
+                provider_row_logo(
+                    &row,
+                    &resolve_builtin_skin(
+                        if dark {
+                            AppTheme::Dark
+                        } else {
+                            AppTheme::Light
+                        },
+                        0
+                    )
+                )
+                .style()
+                .background,
                 tile
             );
             assert_eq!(
-                provider_editor_logo(&draft, dark).style().background,
+                provider_editor_logo(
+                    &draft,
+                    &resolve_builtin_skin(
+                        if dark {
+                            AppTheme::Dark
+                        } else {
+                            AppTheme::Light
+                        },
+                        0
+                    )
+                )
+                .style()
+                .background,
                 tile
             );
         }
         row["endpoint"] = json!("https://relay.example.org/anthropic/");
         draft.endpoint = row["endpoint"].as_str().unwrap().to_owned();
         assert_eq!(
-            provider_row_logo(&row, false).style().border_widths.left,
+            provider_row_logo(&row, &resolve_builtin_skin(AppTheme::Light, 0))
+                .style()
+                .border_widths
+                .left,
             None
         );
         assert_eq!(
-            provider_editor_logo(&draft, false).style().background,
-            Some(rgb(PRESET_ICON_BG).into())
+            provider_editor_logo(&draft, &resolve_builtin_skin(AppTheme::Light, 0))
+                .style()
+                .background,
+            Some(rgb(0xedf1f6).into())
         );
     }
 
@@ -11984,6 +12235,7 @@ fn help_text(text: impl Into<SharedString>, colors: &EditorColors) -> Div {
 }
 
 fn dialog_button(
+    skin: &ResolvedSkin,
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     primary: bool,
@@ -11996,6 +12248,7 @@ fn dialog_button(
 ) -> AnyElement {
     let base = div()
         .id(id)
+        .relative()
         .min_h(px(42.))
         .flex()
         .items_center()
@@ -12006,22 +12259,26 @@ fn dialog_button(
         .border_1()
         .text_size(px(13.))
         .font_weight(FontWeight(600.))
-        .whitespace_nowrap()
-        .child(label.into());
+        .whitespace_nowrap();
     let button = if primary {
         base.border_color(rgba(colors.primary))
-            .text_color(rgb(0xffffff))
-            .bg(rgba(colors.primary))
+            .text_color(rgba(skin.settings_ext.primary_text))
+            .when(skin.is_custom, |base| {
+                base.group("settings-primary")
+                    .child(primary_surface(skin, 9.))
+            })
+            .when(!skin.is_custom, |base| base.bg(rgba(colors.primary)))
     } else {
         base.border_color(rgba(colors.line_strong))
             .text_color(rgba(colors.secondary_text))
             .bg(rgba(colors.panel))
     };
+    let button = button.child(div().relative().child(label.into()));
     let button = if !enabled {
         button
             .opacity(0.55)
             .cursor(CursorStyle::OperationNotAllowed)
-    } else if primary {
+    } else if primary && !skin.is_custom {
         button
             .hover(move |style| style.bg(rgba(colors.primary_hover)))
             .cursor_pointer()
@@ -12101,8 +12358,8 @@ fn confirm_button(
 impl Render for SettingsShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_width = f32::from(window.viewport_size().width);
-        let palette = self.theme.effective().palette();
-        let background = rgba(palette.workspace.canvas);
+        let palette = self.skin.palette;
+        let background = settings_background(&self.skin);
         #[cfg(debug_assertions)]
         LANGUAGE_ZONE_PROBE.with_borrow_mut(|probe| {
             if let Some(probe) = probe {
@@ -12116,7 +12373,7 @@ impl Render for SettingsShell {
             Some(self.render_nav(window, cx).w(px(nav_width)))
         };
         let page = self.render_page(self.page, window, cx);
-        let main = div()
+        let mut main = div()
             .id("settings-main-scroll")
             .flex_1()
             .min_w_0()
@@ -12128,6 +12385,9 @@ impl Render for SettingsShell {
                 main.overflow_y_scroll().track_scroll(&self.scroll)
             })
             .child(page);
+        if self.page == SettingsPage::Appearance {
+            main = self.appearance.drop_target(main, cx);
+        }
         let mut surface = div().relative().w_full().h_full().flex().bg(background);
         if let Some(nav) = nav {
             surface = surface.child(nav);
@@ -12149,6 +12409,9 @@ impl Render for SettingsShell {
             |surface, delta| surface.opacity(delta).top(px(3. * (1. - delta))),
         );
         let dialog = self.render_editor(window, cx);
+        let appearance_modal =
+            self.appearance
+                .render_modal(&self.skin, self.locale, window.viewport_size(), cx);
         let compaction_menu = self.render_compaction_menu(window, cx);
         let menu = self.render_provider_select(cx);
         let root = div()
@@ -12185,7 +12448,8 @@ impl Render for SettingsShell {
                 .window_control_area(WindowControlArea::Drag)
                 .occlude(),
         );
-        root.children(dialog)
+        root.children(appearance_modal)
+            .children(dialog)
             .children(menu)
             .children(compaction_menu)
     }
@@ -12693,7 +12957,7 @@ fn language_zone_action_button(
     keyboard_focus: bool,
     on_action: Rc<dyn Fn(LanguageZoneAction, &mut Window, &mut App)>,
     action: LanguageZoneAction,
-    palette: &ThemePalette,
+    skin: &ResolvedSkin,
 ) -> AnyElement {
     #[cfg(debug_assertions)]
     LANGUAGE_ZONE_PROBE.with_borrow_mut(|probe| {
@@ -12701,9 +12965,10 @@ fn language_zone_action_button(
             probe.enabled.insert(id, enabled);
         }
     });
-    let palette = *palette;
+    let palette = skin.palette;
     let base = div()
         .id(id)
+        .relative()
         .h(px(32.))
         .flex()
         .items_center()
@@ -12713,24 +12978,30 @@ fn language_zone_action_button(
         .border_1()
         .text_size(px(11.))
         .font_weight(FontWeight(650.))
-        .whitespace_nowrap()
-        .child(language_zone_label(label));
+        .whitespace_nowrap();
     let button = if primary {
         base.border_color(rgba(palette.settings.language_primary))
-            .text_color(rgb(0xffffff))
-            .bg(rgba(palette.settings.language_primary))
+            .text_color(rgba(skin.settings_ext.primary_text))
+            .when(skin.is_custom, |base| {
+                base.group("settings-primary")
+                    .child(primary_surface(skin, 7.))
+            })
+            .when(!skin.is_custom, |base| {
+                base.bg(rgba(palette.settings.language_primary))
+            })
     } else {
         base.border_color(rgba(palette.workspace.line_strong))
             .text_color(rgba(palette.workspace.text))
             .bg(rgba(palette.workspace.panel))
     };
+    let button = button.child(div().relative().child(language_zone_label(label)));
     if !enabled {
         return button
             .opacity(0.5)
             .cursor(CursorStyle::Arrow)
             .into_any_element();
     }
-    let button = if primary {
+    let button = if primary && !skin.is_custom {
         button
             .hover(move |style| style.bg(rgba(palette.settings.language_primary_hover)))
             .cursor_pointer()
@@ -12775,7 +13046,7 @@ fn language_zone_action_button(
             focus,
             7.,
             keyboard_focus,
-            FocusRingStyle::Shell,
+            FocusRingStyle::Themed(palette.workspace.accent_line),
         ))
         .into_any_element()
 }
@@ -12789,8 +13060,9 @@ fn language_zone_error_line(
     retry_enabled: bool,
     keyboard_focus: bool,
     on_action: Rc<dyn Fn(LanguageZoneAction, &mut Window, &mut App)>,
-    palette: &ThemePalette,
+    skin: &ResolvedSkin,
 ) -> Div {
+    let palette = &skin.palette;
     let mut line = div()
         .flex()
         .items_center()
@@ -12817,7 +13089,7 @@ fn language_zone_error_line(
             keyboard_focus,
             on_action,
             action,
-            palette,
+            skin,
         ));
     }
     language_zone_id(line, id)
@@ -12884,8 +13156,9 @@ fn language_zone_trigger_label(view: &LanguageZoneView<'_>, choices: &[TimeZoneC
 fn language_zone_language_section(
     view: LanguageZoneView<'_>,
     on_action: Rc<dyn Fn(LanguageZoneAction, &mut Window, &mut App)>,
-    palette: &ThemePalette,
+    skin: &ResolvedSkin,
 ) -> Div {
+    let palette = &skin.palette;
     let english = view.english;
     let block = view.language_block;
     let enabled = block.available && !block.busy;
@@ -12982,7 +13255,7 @@ fn language_zone_language_section(
             !block.busy,
             view.keyboard_focus,
             on_action,
-            palette,
+            skin,
         ));
     }
     section
@@ -12993,8 +13266,9 @@ fn language_zone_time_zone_section(
     choices: &[TimeZoneChoice],
     menu_open: bool,
     on_action: Rc<dyn Fn(LanguageZoneAction, &mut Window, &mut App)>,
-    palette: &ThemePalette,
+    skin: &ResolvedSkin,
 ) -> Div {
+    let palette = &skin.palette;
     let english = view.english;
     let block = view.time_zone_block;
     // Read-only recovery has a saved zone to show but no writable preference
@@ -13184,7 +13458,7 @@ fn language_zone_time_zone_section(
                 trigger_focus,
                 7.,
                 view.keyboard_focus,
-                FocusRingStyle::Shell,
+                FocusRingStyle::Themed(palette.workspace.accent_line),
             ));
     } else {
         trigger = trigger.opacity(0.55).cursor(CursorStyle::Arrow);
@@ -13252,7 +13526,7 @@ fn language_zone_time_zone_section(
             view.keyboard_focus,
             on_action.clone(),
             LanguageZoneAction::ResetTimeZone,
-            palette,
+            skin,
         ))
         .child(language_zone_action_button(
             "settings-time-zone-cancel",
@@ -13263,7 +13537,7 @@ fn language_zone_time_zone_section(
             view.keyboard_focus,
             on_action.clone(),
             LanguageZoneAction::CancelTimeZone,
-            palette,
+            skin,
         ))
         .child(language_zone_action_button(
             "settings-time-zone-save",
@@ -13278,7 +13552,7 @@ fn language_zone_time_zone_section(
             view.keyboard_focus,
             on_action.clone(),
             LanguageZoneAction::SaveTimeZone,
-            palette,
+            skin,
         ));
     if block.available && block.saved && !dirty && !block.busy {
         actions = actions.child(language_zone_status(
@@ -13328,7 +13602,7 @@ fn language_zone_time_zone_section(
             !block.busy,
             view.keyboard_focus,
             on_action,
-            palette,
+            skin,
         ));
     }
     section
@@ -13367,9 +13641,9 @@ fn language_zone_menu(
     menu_scroll: &ScrollHandle,
     trigger_focus: FocusHandle,
     on_action: Rc<dyn Fn(LanguageZoneAction, &mut Window, &mut App)>,
-    palette: &ThemePalette,
+    skin: &ResolvedSkin,
 ) -> AnyElement {
-    let palette = *palette;
+    let palette = skin.palette;
     let width = f32::from(bounds.size.width)
         .max(VIEW_MENU_MIN_WIDTH)
         .min((f32::from(viewport.width) - 16.).max(160.));
@@ -13386,8 +13660,8 @@ fn language_zone_menu(
         .rounded(px(8.))
         .border_1()
         .border_color(rgba(palette.workspace.line))
-        .bg(rgba(palette.workspace.panel))
-        .shadow(vec![shadow(0x1a304b, 0.16, 8., 24.)])
+        .bg(rgba(palette.settings.dialog))
+        .shadow(vec![settings_menu_shadow(skin)])
         .overflow_y_scroll()
         .track_scroll(menu_scroll)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -13396,12 +13670,14 @@ fn language_zone_menu(
     for (index, choice) in choices.iter().enumerate() {
         let selected = choice.value.as_str() == selected_value;
         let is_active = index == active;
-        let background = if selected {
+        let background = if selected && skin.is_custom {
+            skin.settings_ext.nav_active_bg
+        } else if selected {
             palette.settings.language_menu_background
         } else if is_active {
             palette.settings.language_menu_active_background
         } else {
-            palette.workspace.panel
+            palette.settings.dialog
         };
         let text_color = if selected {
             palette.settings.language_menu_text
@@ -13467,9 +13743,10 @@ pub fn language_zone_content(
     view: LanguageZoneView<'_>,
     window: &Window,
     on_action: Rc<dyn Fn(LanguageZoneAction, &mut Window, &mut App)>,
-    palette: &ThemePalette,
+    skin: &ResolvedSkin,
     surface: Rgba,
 ) -> Div {
+    let palette = &skin.palette;
     #[cfg(debug_assertions)]
     LANGUAGE_ZONE_PROBE.with_borrow_mut(|probe| {
         if let Some(probe) = probe {
@@ -13501,7 +13778,7 @@ pub fn language_zone_content(
         0
     };
 
-    let language = language_zone_language_section(view, on_action.clone(), palette);
+    let language = language_zone_language_section(view, on_action.clone(), skin);
     let divider = div()
         .w_full()
         .mt(px(24.))
@@ -13509,7 +13786,7 @@ pub fn language_zone_content(
         .border_t_1()
         .border_color(rgba(palette.workspace.line));
     let time_zone =
-        language_zone_time_zone_section(view, &choices, menu_open, on_action.clone(), palette);
+        language_zone_time_zone_section(view, &choices, menu_open, on_action.clone(), skin);
 
     let mut root = div().flex().flex_col().w_full();
     root = language_zone_id(root, "settings-language-zone");
@@ -13541,7 +13818,7 @@ pub fn language_zone_content(
                 &view.focus.menu_scroll,
                 view.focus.time_zone_trigger.clone(),
                 on_action,
-                palette,
+                skin,
             ));
         }
     }

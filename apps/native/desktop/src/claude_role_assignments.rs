@@ -28,13 +28,12 @@ use matou_native_core::{
     sessions::InterfaceLocale,
 };
 
-use super::{
-    ACCENT, DANGER_BG, DANGER_TEXT, FocusRingStyle, LINE, LINE_STRONG, MUTED, PANEL, PANEL_MUTED,
-    ProviderLogo, TEXT, focus_ring_with, icon, shadow,
-};
+use super::{FocusRingStyle, ProviderLogo, focus_ring_with, icon, shadow};
 use crate::rename_input::{RenameInput, RenameInputEvent};
 use matou_native_desktop::provider_context_editor::{compact_tokens, provider_context_mode};
-use matou_native_desktop::theme_tokens::{LIGHT, ThemePalette};
+use matou_native_desktop::skin_engine::{ResolvedSkin, resolve_builtin_skin};
+use matou_native_desktop::theme_tokens::AppTheme;
+use std::sync::Arc;
 
 /// Model select value that switches the row to the manual model-id field.
 pub(crate) const MANUAL_MODEL_SENTINEL: &str = "__manual__";
@@ -99,6 +98,9 @@ const VIEW_NARROW_BREAKPOINT: f32 = 640.;
 struct AssignmentColors {
     panel: u32,
     panel_muted: u32,
+    input: u32,
+    menu: u32,
+    focus_ring: u32,
     text: u32,
     muted: u32,
     line: u32,
@@ -127,11 +129,44 @@ const fn packed(hex: u32) -> u32 {
 }
 
 impl AssignmentColors {
-    fn new(palette: &ThemePalette, dark: bool) -> Self {
-        if dark {
+    fn new(skin: &ResolvedSkin) -> Self {
+        let palette = &skin.palette;
+        if skin.is_custom {
+            let ext = skin.settings_ext;
+            return Self {
+                panel: ext.card_bg,
+                panel_muted: ext.card_muted_bg,
+                input: palette.settings.input_background,
+                menu: palette.settings.dialog,
+                focus_ring: palette.settings.input_focus_line,
+                text: palette.workspace.text,
+                muted: palette.workspace.muted,
+                line: palette.workspace.line,
+                line_strong: ext.input_border,
+                accent: palette.workspace.accent,
+                accent_hover: palette.settings.language_primary_hover,
+                primary_bg: palette.settings.language_primary,
+                primary_text: ext.primary_text,
+                primary_hover: palette.settings.language_primary_hover,
+                link_hover: ext.nav_active_text,
+                role_error: palette.settings.language_error,
+                view_error: palette.settings.language_error,
+                danger_bg: skin.popover.danger_hover_bg,
+                success_text: ext.badge_cool_text,
+                success_bg: ext.badge_cool_bg,
+                menu_selected_text: ext.nav_active_text,
+                menu_selected_bg: ext.nav_active_bg,
+                menu_active_bg: ext.secondary_btn_hover_bg,
+                secondary_hover_bg: ext.secondary_btn_hover_bg,
+            };
+        }
+        if skin.settings_is_dark() {
             Self {
                 panel: palette.workspace.panel,
                 panel_muted: palette.workspace.panel_muted,
+                input: palette.workspace.panel,
+                menu: palette.workspace.panel,
+                focus_ring: palette.workspace.accent_line,
                 text: palette.workspace.text,
                 muted: palette.workspace.muted,
                 line: palette.workspace.line,
@@ -156,21 +191,24 @@ impl AssignmentColors {
             }
         } else {
             Self {
-                panel: packed(PANEL),
-                panel_muted: packed(PANEL_MUTED),
-                text: packed(TEXT),
-                muted: packed(MUTED),
-                line: LINE,
-                line_strong: LINE_STRONG,
-                accent: packed(ACCENT),
+                panel: palette.workspace.panel,
+                panel_muted: palette.workspace.panel_muted,
+                input: palette.workspace.panel,
+                menu: palette.workspace.panel,
+                focus_ring: palette.workspace.accent_line,
+                text: palette.workspace.text,
+                muted: palette.workspace.muted,
+                line: palette.workspace.line,
+                line_strong: palette.workspace.line_strong,
+                accent: palette.workspace.accent,
                 accent_hover: packed(0x2f79df),
-                primary_bg: packed(ACCENT),
+                primary_bg: palette.workspace.accent,
                 primary_text: 0xffffffff,
                 primary_hover: packed(0x2f79df),
                 link_hover: packed(0x1f6dc4),
-                role_error: packed(DANGER_TEXT),
+                role_error: 0xa13d39ff,
                 view_error: packed(VIEW_ERROR),
-                danger_bg: packed(DANGER_BG),
+                danger_bg: 0xfff2f1ff,
                 success_text: packed(VIEW_SUCCESS_TEXT),
                 success_bg: VIEW_SUCCESS_BG,
                 menu_selected_text: packed(VIEW_MENU_SELECTED_TEXT),
@@ -179,6 +217,56 @@ impl AssignmentColors {
                 secondary_hover_bg: packed(0xf7faff),
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct TableHeaderStyle {
+    background: u32,
+    text: u32,
+    radius: f32,
+}
+
+fn table_header_style(
+    skin: &ResolvedSkin,
+    narrow: bool,
+    collapsed: bool,
+) -> Option<TableHeaderStyle> {
+    let ext = skin.settings_ext;
+    (!narrow && !collapsed).then_some(TableHeaderStyle {
+        background: ext.table_header_bg,
+        text: if skin.is_custom {
+            ext.table_header_text
+        } else {
+            skin.palette.workspace.muted
+        },
+        radius: ext.table_header_radius,
+    })
+}
+
+#[cfg(test)]
+mod table_header_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn claude_role_assignments_header_consumes_settings_table_header_tokens_and_handles_narrow_layout()
+     {
+        let mut skin = resolve_builtin_skin(AppTheme::Light, 0);
+        let custom = Arc::get_mut(&mut skin).unwrap();
+        custom.is_custom = true;
+        custom.settings_ext.table_header_bg = 0x482034ff;
+        custom.settings_ext.table_header_text = 0xfff1dfff;
+        custom.settings_ext.table_header_radius = 7.;
+        assert_eq!(
+            table_header_style(&skin, false, false),
+            Some(TableHeaderStyle {
+                background: 0x482034ff,
+                text: 0xfff1dfff,
+                radius: 7.,
+            })
+        );
+        assert!(table_header_style(&skin, true, false).is_none());
+        assert!(table_header_style(&skin, false, true).is_none());
     }
 }
 
@@ -326,7 +414,7 @@ pub(crate) struct AssignmentView {
     collapse_focus: FocusHandle,
     expand_focus: FocusHandle,
     expanded: bool,
-    dark: bool,
+    skin: Arc<ResolvedSkin>,
     save_focus: FocusHandle,
     manual_inputs: [Entity<RenameInput>; ASSIGNMENT_ROWS],
     _manual_subscriptions: Vec<Subscription>,
@@ -379,9 +467,10 @@ impl AssignmentView {
             }));
         }
 
+        let skin = resolve_builtin_skin(AppTheme::Light, 0);
         Self {
             locale: InterfaceLocale::default(),
-            colors: AssignmentColors::new(&LIGHT, false),
+            colors: AssignmentColors::new(&skin),
             controls,
             retry_focus,
             relogin_focus,
@@ -389,7 +478,7 @@ impl AssignmentView {
             collapse_focus: cx.focus_handle().tab_stop(true),
             expand_focus: cx.focus_handle().tab_stop(true),
             expanded: false,
-            dark: false,
+            skin,
             save_focus,
             manual_inputs,
             _manual_subscriptions: subscriptions,
@@ -446,16 +535,17 @@ impl AssignmentView {
         &mut self,
         panel: AssignmentPanel,
         keyboard_focus: bool,
-        palette: &ThemePalette,
-        dark: bool,
+        skin: Arc<ResolvedSkin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.colors = AssignmentColors::new(palette, dark);
-        self.dark = dark;
+        self.colors = AssignmentColors::new(&skin);
+        self.skin = skin;
         let colors = self.colors;
-        let manual_text = dark.then(|| rgba(palette.settings.input_text));
-        let manual_placeholder = dark.then(|| rgba(palette.workspace.muted));
+        let palette = &self.skin.palette;
+        let themed_input = self.skin.is_custom || self.skin.settings_is_dark();
+        let manual_text = themed_input.then(|| rgba(palette.settings.input_text));
+        let manual_placeholder = themed_input.then(|| rgba(palette.workspace.muted));
         for input in &self.manual_inputs {
             input.update(cx, |input, _| {
                 input.text_color = manual_text;
@@ -558,19 +648,29 @@ impl AssignmentView {
                 true,
             ));
         }
-        if !narrow && !collapsed {
+        if let Some(header) = table_header_style(&self.skin, narrow, collapsed) {
             card = card.child(
                 div()
                     .flex()
                     .items_start()
                     .gap(px(VIEW_GRID_GAP))
-                    .pt(px(10.))
-                    .pb(px(8.))
-                    .border_b_1()
-                    .border_color(rgba(colors.line))
+                    .when(self.skin.is_custom, |bar| {
+                        bar.mx(px(-7.))
+                            .mt(px(2.))
+                            .px(px(7.))
+                            .py(px(7.))
+                            .rounded(px(header.radius))
+                            .bg(rgba(header.background))
+                    })
+                    .when(!self.skin.is_custom, |bar| {
+                        bar.pt(px(10.))
+                            .pb(px(8.))
+                            .border_b_1()
+                            .border_color(rgba(colors.line))
+                    })
                     .text_size(px(10.))
                     .font_weight(FontWeight(650.))
-                    .text_color(rgba(colors.muted))
+                    .text_color(rgba(header.text))
                     .child(
                         div()
                             .w(px(VIEW_ROLE_WIDTH))
@@ -646,6 +746,7 @@ impl AssignmentView {
                     self.restore_focus.clone(),
                     keyboard_focus,
                     &colors,
+                    &self.skin,
                     cx,
                     |this, _, cx| {
                         this.manual_edit = [false; ASSIGNMENT_ROWS];
@@ -666,6 +767,7 @@ impl AssignmentView {
                     self.save_focus.clone(),
                     keyboard_focus,
                     &colors,
+                    &self.skin,
                     cx,
                     |_, _, cx| {
                         cx.emit(AssignmentAction::Save);
@@ -797,8 +899,16 @@ impl AssignmentView {
                     .text("当前为多通道混搭", "Mixed across providers")
                     .to_owned(),
                 self.locale.text("4 档独立生效", "4 tiers assigned"),
-                colors.menu_selected_text,
-                colors.menu_selected_bg,
+                if self.skin.is_custom {
+                    self.skin.settings_ext.badge_warm_text
+                } else {
+                    colors.menu_selected_text
+                },
+                if self.skin.is_custom {
+                    self.skin.settings_ext.badge_warm_bg
+                } else {
+                    colors.menu_selected_bg
+                },
             )
         };
         let controls = div()
@@ -835,6 +945,7 @@ impl AssignmentView {
                     self.collapse_focus.clone(),
                     keyboard_focus,
                     &colors,
+                    &self.skin,
                     cx,
                     |this, window, cx| {
                         this.collapse_tiers();
@@ -860,7 +971,7 @@ impl AssignmentView {
                     .flex_wrap()
                     .gap(px(7.))
                     .min_w_0()
-                    .children(provider.map(|row| ProviderLogo::new(row).render(22., self.dark)))
+                    .children(provider.map(|row| ProviderLogo::new(row).render(22., &self.skin)))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -917,7 +1028,7 @@ impl AssignmentView {
                     .items_center()
                     .gap(px(9.))
                     .min_w_0()
-                    .child(super::provider_row_logo(provider, self.dark))
+                    .child(super::provider_row_logo(provider, &self.skin))
                     .child(
                         div()
                             .flex()
@@ -948,6 +1059,7 @@ impl AssignmentView {
                 self.expand_focus.clone(),
                 keyboard_focus,
                 &colors,
+                &self.skin,
                 cx,
                 |this, window, cx| {
                     this.expanded = true;
@@ -1115,7 +1227,7 @@ impl AssignmentView {
             .children(
                 row.provider_logo
                     .as_ref()
-                    .map(|provider| provider.render(18., self.dark)),
+                    .map(|provider| provider.render(18., &self.skin)),
             )
             .child(row.tier);
         let top = if narrow {
@@ -1290,7 +1402,7 @@ impl AssignmentView {
             .rounded(px(7.))
             .border_1()
             .border_color(border)
-            .bg(rgba(colors.panel))
+            .bg(rgba(colors.input))
             .text_size(px(12.))
             .text_color(rgba(colors.text))
             .child(
@@ -1347,7 +1459,7 @@ impl AssignmentView {
                 focus,
                 7.,
                 keyboard_focus,
-                FocusRingStyle::Shell,
+                FocusRingStyle::Themed(colors.focus_ring),
             ));
         trigger.into_any_element()
     }
@@ -1379,7 +1491,7 @@ impl AssignmentView {
                 .rounded(px(7.))
                 .border_1()
                 .border_color(field_border(invalid, false, &colors))
-                .bg(rgba(colors.panel))
+                .bg(rgba(colors.input))
                 .text_size(px(12.))
                 .text_color(rgba(colors.text))
                 .opacity(0.55)
@@ -1397,7 +1509,7 @@ impl AssignmentView {
             .rounded(px(7.))
             .border_1()
             .border_color(field_border(invalid, focused, &colors))
-            .bg(rgba(colors.panel))
+            .bg(rgba(colors.input))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, {
                 let focus = focus.clone();
@@ -1750,7 +1862,7 @@ impl AssignmentView {
             .rounded(px(8.))
             .border_1()
             .border_color(rgba(colors.line))
-            .bg(rgba(colors.panel))
+            .bg(rgba(colors.menu))
             .shadow(vec![shadow(0x1a304b, 0.16, 8., 24.)])
             .overflow_y_scroll()
             .track_scroll(&self.menu_scroll)
@@ -1810,7 +1922,7 @@ impl AssignmentView {
                     option
                         .provider_logo
                         .as_ref()
-                        .map(|row| row.render(18., self.dark)),
+                        .map(|row| row.render(18., &self.skin)),
                 )
                 .child(
                     div()
@@ -1898,6 +2010,7 @@ fn assignment_action_button<F>(
     focus: FocusHandle,
     keyboard_focus: bool,
     colors: &AssignmentColors,
+    skin: &ResolvedSkin,
     cx: &mut Context<AssignmentView>,
     activate: F,
 ) -> AnyElement
@@ -1906,6 +2019,7 @@ where
 {
     let base = div()
         .id(id)
+        .relative()
         .h(px(32.))
         .flex()
         .items_center()
@@ -1915,19 +2029,24 @@ where
         .border_1()
         .text_size(px(11.))
         .font_weight(FontWeight(650.))
-        .whitespace_nowrap()
-        .child(label);
+        .whitespace_nowrap();
 
     let button = if primary {
         base.border_color(rgba(colors.primary_bg))
             .text_color(rgba(colors.primary_text))
-            .bg(rgba(colors.primary_bg))
+            .when(skin.is_custom, |button| {
+                button.group("settings-primary").child(
+                    crate::settings_shell::skin_settings::primary_surface(skin, 7.),
+                )
+            })
+            .when(!skin.is_custom, |button| button.bg(rgba(colors.primary_bg)))
     } else {
         base.border_color(rgba(colors.line_strong))
             .text_color(rgba(colors.text))
             .bg(rgba(colors.panel))
     };
 
+    let button = button.child(div().relative().child(label));
     if !enabled {
         return button
             .opacity(0.5)
@@ -1935,7 +2054,7 @@ where
             .into_any_element();
     }
 
-    let button = if primary {
+    let button = if primary && !skin.is_custom {
         button
             .hover(move |style| style.bg(rgba(colors.primary_hover)))
             .cursor_pointer()
@@ -1981,7 +2100,7 @@ where
             focus,
             7.,
             keyboard_focus,
-            FocusRingStyle::Shell,
+            FocusRingStyle::Themed(colors.focus_ring),
         ))
         .into_any_element()
 }
@@ -2040,7 +2159,7 @@ where
             focus,
             4.,
             keyboard_focus,
-            FocusRingStyle::Shell,
+            FocusRingStyle::Themed(colors.focus_ring),
         ))
         .into_any_element()
 }

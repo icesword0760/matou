@@ -1327,6 +1327,7 @@ mod egress_ui {
     use super::*;
     use gpui::{prelude::*, *};
     use std::rc::Rc;
+    use crate::skin_engine::ResolvedSkin;
 
     #[derive(Clone, Copy)]
     struct EgressPalette {
@@ -1341,11 +1342,30 @@ mod egress_ui {
         warn_bg: Rgba,
         danger: Rgba,
         danger_bg: Rgba,
+        button_text: Rgba,
     }
 
     impl EgressPalette {
-        fn new(dark: bool) -> Self {
-            if dark {
+        fn new(skin: &ResolvedSkin) -> Self {
+            if skin.is_custom {
+                let ws = skin.palette.workspace;
+                let ext = skin.settings_ext;
+                return Self {
+                    bg: rgba(skin.palette.settings.dialog),
+                    surface: rgba(ext.card_muted_bg),
+                    border: rgba(ws.line_strong),
+                    text: rgba(ws.text),
+                    muted: rgba(ws.muted),
+                    accent: rgba(ws.accent),
+                    pass: rgba(ext.badge_cool_text),
+                    warn: rgba(ext.badge_warm_text),
+                    warn_bg: rgba(ext.badge_warm_bg),
+                    danger: rgba(skin.palette.settings.language_error),
+                    danger_bg: rgba(skin.popover.danger_hover_bg),
+                    button_text: rgba(ext.primary_text),
+                };
+            }
+            if skin.popover_is_dark() {
                 Self {
                     bg: rgb(0x1e242d),
                     surface: rgb(0x252c37),
@@ -1358,6 +1378,7 @@ mod egress_ui {
                     warn_bg: rgba(0xd299221f),
                     danger: rgb(0xf47067),
                     danger_bg: rgba(0xe45d5524),
+                    button_text: rgb(0xffffff),
                 }
             } else {
                 Self {
@@ -1372,6 +1393,7 @@ mod egress_ui {
                     warn_bg: rgb(0xfff8e8),
                     danger: rgb(0xc53929),
                     danger_bg: rgb(0xfff2f0),
+                    button_text: rgb(0xffffff),
                 }
             }
         }
@@ -1388,7 +1410,22 @@ mod egress_ui {
         }
     }
 
-    fn egress_chip_colors(tone: EgressTone, dark: bool) -> (Rgba, Rgba, Rgba, bool) {
+    fn egress_chip_colors(tone: EgressTone, skin: &ResolvedSkin) -> (Rgba, Rgba, Rgba, bool) {
+        if skin.is_custom {
+            let palette = EgressPalette::new(skin);
+            return match tone {
+                EgressTone::Neutral | EgressTone::Ok => (
+                    rgba(skin.palette.footer.text),
+                    rgba(0),
+                    rgba(0),
+                    tone == EgressTone::Ok,
+                ),
+                EgressTone::Warn => (palette.warn, palette.warn_bg, rgba(0), false),
+                EgressTone::Danger => (palette.danger, palette.danger_bg, rgba(0), false),
+                EgressTone::DangerOutline => (palette.danger, rgba(0), palette.danger, false),
+            };
+        }
+        let dark = skin.popover_is_dark();
         match tone {
             EgressTone::Neutral => (
                 if dark { rgb(0x8b949e) } else { rgb(0x606572) },
@@ -1439,25 +1476,29 @@ mod egress_ui {
     /// component renders nothing instead of inventing a placeholder.
     pub fn render_egress_chip(
         view: Option<&EgressChipView>,
-        dark: bool,
+        skin: &ResolvedSkin,
         on_action: Rc<dyn Fn(EgressAction, &mut Window, &mut App)>,
     ) -> AnyElement {
-        render_egress_chip_with_label(view, dark, view.map(|view| view.label.clone()), on_action)
+        render_egress_chip_with_label(view, skin, view.map(|view| view.label.clone()), on_action)
     }
 
     pub fn render_egress_chip_with_label(
         view: Option<&EgressChipView>,
-        dark: bool,
+        skin: &ResolvedSkin,
         label: Option<impl IntoElement>,
         on_action: Rc<dyn Fn(EgressAction, &mut Window, &mut App)>,
     ) -> AnyElement {
         let Some(view) = view else {
             return Empty.into_any_element();
         };
-        let (text, background, border, ok_dot) = egress_chip_colors(view.tone, dark);
+        let (text, background, border, ok_dot) = egress_chip_colors(view.tone, skin);
         let dot = || {
             div().size(px(5.)).flex_none().rounded_full().bg(if ok_dot {
-                rgb(0x22c55e)
+                if skin.is_custom {
+                    rgba(skin.settings_ext.badge_cool_text)
+                } else {
+                    rgb(0x22c55e)
+                }
             } else {
                 text
             })
@@ -1494,7 +1535,7 @@ mod egress_ui {
     /// The owner supplies the trigger bounds and focus handle for dismissal.
     pub fn render_egress_panel(
         view: Option<&EgressPanelView>,
-        dark: bool,
+        skin: &ResolvedSkin,
         window: &Window,
         trigger_bounds: Option<Bounds<Pixels>>,
         focus: &FocusHandle,
@@ -1506,7 +1547,8 @@ mod egress_ui {
         let viewport = window.viewport_size();
         let width = (f32::from(viewport.width) - 24.).clamp(120., 440.);
         let max_height = (f32::from(viewport.height) - 70.).max(120.);
-        let palette = EgressPalette::new(dark);
+        let palette = EgressPalette::new(skin);
+        let dark = skin.popover_is_dark();
 
         let header = div()
             .flex_none()
@@ -1689,10 +1731,20 @@ mod egress_ui {
             .text_color(palette.text)
             .text_size(px(12.))
             .line_height(px(18.))
-            .shadow(vec![
-                egress_shadow(0x263d61, if dark { 0.4 } else { 0.15 }, 16., 42.),
-                egress_shadow(0x263d61, if dark { 0.1 } else { 0.05 }, 3., 10.),
-            ])
+            .shadow(if skin.is_custom {
+                let shadow = skin.popover.shadow;
+                vec![egress_shadow(
+                    shadow >> 8,
+                    f32::from(shadow as u8) / 255.,
+                    8.,
+                    24.,
+                )]
+            } else {
+                vec![
+                    egress_shadow(0x263d61, if dark { 0.4 } else { 0.15 }, 16., 42.),
+                    egress_shadow(0x263d61, if dark { 0.1 } else { 0.05 }, 3., 10.),
+                ]
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(scroll)
@@ -1993,7 +2045,7 @@ mod egress_ui {
                     .justify_center()
                     .text_size(px(9.))
                     .font_weight(FontWeight(700.))
-                    .text_color(rgb(0xffffff))
+                    .text_color(palette.button_text)
                     .when(checked, |checkbox| checkbox.child("✓")),
             )
             .child(div().flex_1().min_w(px(0.)).child(button.label));
@@ -2089,7 +2141,7 @@ mod egress_ui {
     /// The owner focuses `confirmation_focus` on opening the confirmation.
     pub fn render_egress_banner(
         view: Option<&EgressBannerView>,
-        dark: bool,
+        skin: &ResolvedSkin,
         confirmation_focus: &FocusHandle,
         on_action: Rc<dyn Fn(EgressAction, &mut Window, &mut App)>,
     ) -> AnyElement {
@@ -2097,7 +2149,29 @@ mod egress_ui {
             return Empty.into_any_element();
         };
 
-        let (text, background, border, button_bg, button_text, button_border) = if dark {
+        let palette = EgressPalette::new(skin);
+        let dark = skin.popover_is_dark();
+        let (text, background, border, button_bg, button_text, button_border) = if skin.is_custom {
+            if view.resumed {
+                (
+                    palette.pass,
+                    rgba(skin.settings_ext.badge_cool_bg),
+                    palette.border,
+                    palette.surface,
+                    palette.pass,
+                    palette.border,
+                )
+            } else {
+                (
+                    palette.danger,
+                    palette.danger_bg,
+                    palette.border,
+                    palette.surface,
+                    palette.danger,
+                    palette.border,
+                )
+            }
+        } else if dark {
             if view.resumed {
                 (
                     rgb(0x9be9a8),
@@ -2202,6 +2276,7 @@ mod egress_ui {
                     confirm_enabled: confirm.confirm.enabled,
                     confirm_action: confirm.confirm.action.clone(),
                     dark,
+                    custom_palette: skin.is_custom.then_some(palette),
                     on_action,
                 }
                 .into_any_element(),
@@ -2259,6 +2334,7 @@ mod egress_ui {
         confirm_enabled: bool,
         confirm_action: EgressAction,
         dark: bool,
+        custom_palette: Option<EgressPalette>,
         on_action: Rc<dyn Fn(EgressAction, &mut Window, &mut App)>,
     }
 
@@ -2266,32 +2342,44 @@ mod egress_ui {
         fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
             let viewport = window.viewport_size();
             let dialog_width = (f32::from(viewport.width) - 40.).min(420.).max(120.);
-            let dialog_bg = if self.dark {
+            let dialog_bg = if let Some(palette) = self.custom_palette {
+                palette.bg
+            } else if self.dark {
                 rgb(0x292929)
             } else {
                 rgb(0xffffff)
             };
-            let dialog_text = if self.dark {
+            let dialog_text = if let Some(palette) = self.custom_palette {
+                palette.text
+            } else if self.dark {
                 rgb(0xf4f4f4)
             } else {
                 rgb(0x2f3547)
             };
-            let body_text = if self.dark {
+            let body_text = if let Some(palette) = self.custom_palette {
+                palette.muted
+            } else if self.dark {
                 rgba(0xffffffb3)
             } else {
                 rgba(0x000000a6)
             };
-            let footer_border = if self.dark {
+            let footer_border = if let Some(palette) = self.custom_palette {
+                palette.border
+            } else if self.dark {
                 rgb(0x383838)
             } else {
                 rgba(0x0000001f)
             };
-            let footer_text = if self.dark {
+            let footer_text = if let Some(palette) = self.custom_palette {
+                palette.text
+            } else if self.dark {
                 rgb(0xf2f2f2)
             } else {
                 rgba(0x000000b3)
             };
-            let close_color = if self.dark {
+            let close_color = if let Some(palette) = self.custom_palette {
+                palette.muted
+            } else if self.dark {
                 rgba(0xffffff57)
             } else {
                 rgb(0x8790a0)
@@ -2420,12 +2508,17 @@ mod egress_ui {
                                 .h(px(32.))
                                 .px(px(16.))
                                 .rounded(px(8.))
-                                .bg(rgb(0xc5443e))
+                                .bg(self
+                                    .custom_palette
+                                    .map_or(rgb(0xc5443e), |palette| palette.danger_bg))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(14.))
-                                .text_color(rgb(0xffffff))
+                                .text_color(
+                                    self.custom_palette
+                                        .map_or(rgb(0xffffff), |palette| palette.danger),
+                                )
                                 .when(!confirm_enabled, |button| {
                                     button.opacity(0.55).cursor_default()
                                 })

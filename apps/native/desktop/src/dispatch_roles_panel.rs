@@ -1,6 +1,7 @@
 //! Unified Matou-local dispatch settings and the live Foreman instruction preview.
 
 use std::{
+    sync::Arc,
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
@@ -22,7 +23,8 @@ use matou_native_core::{
 use crate::{
     rename_input::{RenameInput, RenameInputEvent},
     settings_shell::{FocusRingStyle, focus_ring_with, icon, shadow},
-    theme_tokens::{AppTheme, WorkspacePalette},
+    skin_engine::ResolvedSkin,
+    theme_tokens::WorkspacePalette,
     workspace::CardTooltip,
 };
 
@@ -134,16 +136,32 @@ struct Colors {
     card: u32,
     control: u32,
     popup: u32,
+    primary_text: u32,
+    input_text: u32,
     error: u32,
     success: u32,
 }
 
 impl Colors {
-    fn new(theme: AppTheme) -> Self {
-        let palette = theme.palette().workspace;
-        if theme == AppTheme::Dark {
+    fn new(skin: &ResolvedSkin) -> Self {
+        let palette = skin.palette.workspace;
+        if skin.is_custom {
+            return Self {
+                palette,
+                card: skin.settings_ext.card_bg,
+                control: skin.palette.settings.input_background,
+                popup: skin.palette.settings.dialog,
+                primary_text: skin.settings_ext.primary_text,
+                input_text: skin.palette.settings.input_text,
+                error: skin.palette.settings.language_error,
+                success: skin.settings_ext.badge_cool_text,
+            };
+        }
+        if skin.settings_is_dark() {
             Self {
                 palette,
+                primary_text: skin.settings_ext.primary_text,
+                input_text: palette.text,
                 card: 0x171b22ff,
                 control: 0x232936ff,
                 popup: 0x171b22ff,
@@ -153,6 +171,8 @@ impl Colors {
         } else {
             Self {
                 palette,
+                primary_text: skin.settings_ext.primary_text,
+                input_text: palette.text,
                 card: 0xffffffff,
                 control: 0xffffffff,
                 popup: 0xffffffff,
@@ -203,7 +223,7 @@ pub struct DispatchRolesPanel {
     roles: [Entity<RenameInput>; 3],
     search: Entity<RenameInput>,
     locale: InterfaceLocale,
-    theme: AppTheme,
+    skin: Arc<ResolvedSkin>,
     choice_focus: [FocusHandle; CHOICES],
     anchor_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; CHOICES]>>,
     menu: Option<Menu>,
@@ -230,7 +250,7 @@ impl DispatchRolesPanel {
         store: Rc<DispatchRolesStore>,
         snapshot: DispatchRolesSnapshot,
         locale: InterfaceLocale,
-        theme: AppTheme,
+        skin: Arc<ResolvedSkin>,
         cx: &mut Context<Self>,
     ) -> Self {
         let data_root = snapshot
@@ -291,7 +311,7 @@ impl DispatchRolesPanel {
             roles,
             search,
             locale,
-            theme,
+            skin: skin.clone(),
             choice_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             anchor_bounds: Rc::default(),
             menu: None,
@@ -312,18 +332,25 @@ impl DispatchRolesPanel {
             save_status: None,
             _subscriptions: subscriptions,
         };
-        panel.configure(locale, theme, cx);
+        panel.configure(locale, skin, cx);
         if panel.catalog.is_stale() {
             panel.refresh(false, cx);
         }
         panel
     }
 
-    pub fn configure(&mut self, locale: InterfaceLocale, theme: AppTheme, cx: &mut Context<Self>) {
-        let changed = self.locale != locale || self.theme != theme;
+    pub fn configure(
+        &mut self,
+        locale: InterfaceLocale,
+        skin: Arc<ResolvedSkin>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.locale != locale || !Arc::ptr_eq(&self.skin, &skin);
         self.locale = locale;
-        self.theme = theme;
-        let colors = Colors::new(theme).palette;
+        self.skin = skin;
+        let colors = Colors::new(&self.skin);
+        let input_text = rgba(colors.input_text);
+        let muted = rgba(colors.palette.muted);
         for input in self.numbers.iter().chain(&self.roles).chain([&self.search]) {
             let placeholder = if *input == self.search {
                 self.text("搜索模型…", "Search models…")
@@ -331,13 +358,13 @@ impl DispatchRolesPanel {
                 ""
             };
             let current = input.read(cx);
-            if current.text_color != Some(rgba(colors.text))
-                || current.placeholder_color != Some(rgba(colors.muted))
+            if current.text_color != Some(input_text)
+                || current.placeholder_color != Some(muted)
                 || current.placeholder != placeholder
             {
                 input.update(cx, |input, cx| {
-                    input.text_color = Some(rgba(colors.text));
-                    input.placeholder_color = Some(rgba(colors.muted));
+                    input.text_color = Some(input_text);
+                    input.placeholder_color = Some(muted);
                     input.placeholder = placeholder.into();
                     cx.notify();
                 });
@@ -921,8 +948,9 @@ impl DispatchRolesPanel {
             .when(checked, |el| el.child("✓"))
     }
 
-    fn action(colors: Colors, label: &'static str, primary: bool) -> Div {
+    fn action(&self, colors: Colors, label: &'static str, primary: bool) -> Div {
         div()
+            .relative()
             .h(px(28.))
             .flex()
             .flex_none()
@@ -939,7 +967,7 @@ impl DispatchRolesPanel {
                 colors.palette.line_strong
             }))
             .text_color(rgba(if primary {
-                0xffffffff
+                colors.primary_text
             } else {
                 colors.palette.text
             }))
@@ -948,7 +976,12 @@ impl DispatchRolesPanel {
             } else {
                 colors.control
             }))
-            .child(label)
+            .when(primary && self.skin.is_custom, |button| {
+                button.group("settings-primary").child(
+                    crate::settings_shell::skin_settings::primary_surface(&self.skin, 6.),
+                )
+            })
+            .child(div().relative().child(label))
     }
 
     fn label(colors: Colors, label: impl Into<SharedString>) -> Div {
@@ -1148,7 +1181,12 @@ impl DispatchRolesPanel {
             .border_color(rgba(colors.palette.line_strong))
             .bg(rgba(colors.popup))
             .text_color(rgba(colors.palette.text))
-            .shadow(vec![shadow(0x0e1627, 0.25, 8., 24.)])
+            .shadow(vec![if self.skin.is_custom {
+                let color = self.skin.popover.shadow;
+                shadow(color >> 8, f32::from(color as u8) / 255., 8., 24.)
+            } else {
+                shadow(0x0e1627, 0.25, 8., 24.)
+            }])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(search, |el| {
                 el.child(colors.field().flex_none().child(self.search.clone()))
@@ -1225,7 +1263,7 @@ impl DispatchRolesPanel {
         };
         let refresh = Self::button(
             "dispatch-refresh",
-            Self::action(colors, label, false),
+            self.action(colors, label, false),
             &self.refresh_focus,
             !self.refreshing,
             |this, _, cx| this.refresh(true, cx),
@@ -1819,7 +1857,7 @@ impl DispatchRolesPanel {
                     .when(compact, |el| el.w_full().justify_end())
                     .child(Self::button(
                         "dispatch-restore",
-                        Self::action(
+                        self.action(
                             colors,
                             self.text("恢复全部默认", "Restore all defaults"),
                             false,
@@ -1831,7 +1869,7 @@ impl DispatchRolesPanel {
                     ))
                     .child(Self::button(
                         "dispatch-save",
-                        Self::action(colors, self.text("保存", "Save"), true),
+                        self.action(colors, self.text("保存", "Save"), true),
                         &self.save_focus,
                         self.can_save(cx),
                         Self::save,
@@ -1877,7 +1915,7 @@ impl Render for DispatchRolesPanel {
             narrow
         };
         let width = self.pane_width.clone();
-        let colors = Colors::new(self.theme);
+        let colors = Colors::new(&self.skin);
         // Previous-frame anchors are read by the menu. Each enabled trigger
         // publishes its new bounds in the current frame.
         let menu = self.render_menu(viewport, colors, cx);
@@ -1938,12 +1976,13 @@ impl Render for DispatchRolesPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppTheme, Colors};
+    use super::Colors;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
 
     #[test]
     fn dark_dispatch_surfaces_are_opaque_and_themed() {
-        let light = Colors::new(AppTheme::Light);
-        let dark = Colors::new(AppTheme::Dark);
+        let light = Colors::new(&resolve_builtin_skin(AppTheme::Light, 0));
+        let dark = Colors::new(&resolve_builtin_skin(AppTheme::Dark, 0));
         assert_eq!(light.card, 0xffffffff);
         assert_eq!(light.popup, 0xffffffff);
         for surface in [dark.card, dark.control, dark.popup] {

@@ -23,7 +23,8 @@ use matou_native_core::sessions::InterfaceLocale;
 use matou_native_terminal::Theme;
 
 use crate::ui_text::ui_text;
-use crate::workspace::{card_tooltip_box, workspace_theme_dark};
+use crate::skin_engine::ResolvedSkin;
+use crate::workspace::{card_tooltip_box, tooltip_box, workspace_popover_colors, workspace_skin};
 
 /// Frozen `SessionGraphNodeView['workStatus']`
 /// (`hierarchy-types.ts:39`) in declaration order.
@@ -340,13 +341,26 @@ struct TeamMemberColors {
 }
 
 impl TeamMemberColors {
-    fn for_theme(theme: Theme) -> Self {
+    fn for_skin(skin: &ResolvedSkin) -> Self {
+        let theme = skin.palette.terminal;
+        if skin.is_custom {
+            let styles = skin.settings_ext;
+            return Self {
+                surface: theme.background,
+                chrome: skin.palette.cards.header,
+                text: theme.foreground,
+                title: skin.card_states.title_text,
+                hint: skin.history.muted >> 8,
+                lines_border: skin.card_states.border_normal,
+                lines_background: styles.card_muted_bg,
+            };
+        }
         if theme.background == Theme::LIGHT.background {
             // `hierarchy.css:718-720` light overrides. The heading badge is
             // intentionally not overridden by the frozen light theme.
             Self {
                 surface: 0xf7f8fa,
-                chrome: 0xffffff,
+                chrome: 0xffffffff,
                 text: 0x303746,
                 title: 0x303744ff,
                 hint: 0x78808c,
@@ -357,7 +371,7 @@ impl TeamMemberColors {
             // Frozen dark summary and session-card header.
             Self {
                 surface: theme.background,
-                chrome: 0x1d2025,
+                chrome: 0x1d2025ff,
                 text: 0xd9dce2,
                 title: 0xffffffdb,
                 hint: 0x7f8793,
@@ -403,7 +417,14 @@ impl TeamMemberTitleTooltip {
 
 impl Render for TeamMemberTitleTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.element(workspace_theme_dark(cx))
+        if workspace_skin(cx).is_some_and(|skin| skin.is_custom) {
+            tooltip_box(workspace_popover_colors(cx, false))
+                .max_w(px(460.))
+                .whitespace_normal()
+                .child(ui_text(self.0.clone()))
+        } else {
+            self.element(workspace_skin(cx).is_some_and(|skin| skin.popover_is_dark()))
+        }
     }
 }
 
@@ -435,13 +456,23 @@ pub fn team_member_card(
     id: impl Into<SharedString>,
     model: &TeamMemberCardModel,
     locale: InterfaceLocale,
-    theme: Theme,
+    skin: &ResolvedSkin,
     actions: &TeamMemberActions,
 ) -> Stateful<Div> {
     let id = id.into();
     let resolved = model.resolve(locale);
-    let colors = TeamMemberColors::for_theme(theme);
-    let (badge_text, badge_background) = badge_colors(resolved.tone);
+    let colors = TeamMemberColors::for_skin(skin);
+    let ext = skin.settings_ext;
+    let (badge_text, badge_background) = if skin.is_custom {
+        match resolved.tone {
+            TeamMemberStatusTone::Neutral => (ext.nav_active_text, ext.nav_active_bg),
+            TeamMemberStatusTone::Active => (ext.badge_cool_text, ext.badge_cool_bg),
+            TeamMemberStatusTone::Error => (skin.popover.danger_text, skin.popover.danger_hover_bg),
+        }
+    } else {
+        let (text, background) = badge_colors(resolved.tone);
+        ((text << 8) | 0xff, background)
+    };
 
     // The session canvas overrides the pane header (`session-canvas.css:35-37,86-87`).
     let header = div()
@@ -452,7 +483,7 @@ pub fn team_member_card(
         .px(px(12.))
         .flex()
         .items_center()
-        .bg(rgb(colors.chrome))
+        .bg(rgba(colors.chrome))
         .child(
             div()
                 .flex_1()
@@ -483,7 +514,7 @@ pub fn team_member_card(
                 .py(px(3.))
                 .rounded(px(999.))
                 .bg(rgba(badge_background))
-                .text_color(rgb(badge_text))
+                .text_color(rgba(badge_text))
                 .text_size(px(11.))
                 .line_height(relative(1.2))
                 .whitespace_nowrap()
@@ -504,7 +535,11 @@ pub fn team_member_card(
         .border_color(rgba(colors.lines_border))
         .rounded(px(8.))
         .bg(rgba(colors.lines_background))
-        .text_color(rgb(colors.text))
+        .text_color(rgba(if skin.is_custom {
+            skin.palette.workspace.text
+        } else {
+            (colors.text << 8) | 0xff
+        }))
         .text_size(px(12.))
         .font_family("SFMono-Regular")
         .line_height(relative(1.55))

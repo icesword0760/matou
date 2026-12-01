@@ -19,12 +19,11 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     rename_input::{RenameInput, RenameInputEvent},
-    settings_shell::{
-        ACCENT, FocusRingStyle, LINE, LINE_STRONG, MUTED, PANEL, PANEL_MUTED, TEXT,
-        focus_ring_with, icon, shadow,
-    },
+    settings_shell::{FocusRingStyle, focus_ring_with, icon, shadow},
+    skin_engine::{ResolvedSkin, resolve_builtin_skin},
+    settings_shell::skin_settings::primary_surface,
     theme_tokens::AppTheme,
-    workspace::{popover_colors, workspace_theme_dark},
+    workspace::{popover_colors, workspace_skin},
 };
 use gpui::{prelude::*, *};
 use matou_native_core::dispatch_config::{
@@ -76,6 +75,7 @@ struct PanelColors {
     accent: u32,
     /// Primary save button, matching `settings.language_primary`.
     primary: u32,
+    primary_text: u32,
     primary_hover: u32,
     /// Secondary button hover wash, matching `settings.language_button_hover`.
     secondary_hover: u32,
@@ -87,9 +87,32 @@ struct PanelColors {
 }
 
 impl PanelColors {
-    fn for_dark(dark: bool) -> Self {
-        if dark {
-            let palette = AppTheme::Dark.palette();
+    fn for_skin(skin: &ResolvedSkin) -> Self {
+        let palette = &skin.palette;
+        if skin.is_custom {
+            let ext = skin.settings_ext;
+            return Self {
+                card: ext.card_bg,
+                line: palette.workspace.line,
+                text: palette.workspace.text,
+                muted: palette.workspace.muted,
+                control: palette.settings.input_background,
+                control_line: ext.input_border,
+                readonly: ext.card_muted_bg,
+                chip: ext.card_muted_bg,
+                accent: palette.workspace.accent,
+                primary: palette.settings.language_primary,
+                primary_text: ext.primary_text,
+                primary_hover: palette.settings.language_primary_hover,
+                secondary_hover: ext.secondary_btn_hover_bg,
+                input_text: palette.settings.input_text,
+                input_placeholder: palette.workspace.muted,
+                error: palette.settings.language_error,
+                success: ext.badge_cool_text,
+                success_bg: ext.badge_cool_bg,
+            };
+        }
+        if skin.settings_is_dark() {
             let workspace = palette.workspace;
             let settings = palette.settings;
             Self {
@@ -104,6 +127,7 @@ impl PanelColors {
                 chip: workspace.panel_muted,
                 accent: workspace.accent,
                 primary: settings.language_primary,
+                primary_text: skin.settings_ext.primary_text,
                 primary_hover: settings.language_primary_hover,
                 secondary_hover: settings.language_button_hover,
                 input_text: workspace.text,
@@ -114,16 +138,17 @@ impl PanelColors {
             }
         } else {
             Self {
-                card: solid(PANEL_MUTED),
-                line: LINE,
-                text: solid(TEXT),
-                muted: solid(MUTED),
-                control: solid(PANEL),
-                control_line: LINE_STRONG,
-                readonly: solid(PANEL_MUTED),
-                chip: solid(PANEL_MUTED),
-                accent: solid(ACCENT),
-                primary: solid(ACCENT),
+                card: palette.workspace.panel_muted,
+                line: palette.workspace.line,
+                text: palette.workspace.text,
+                muted: palette.workspace.muted,
+                control: palette.workspace.panel,
+                control_line: palette.workspace.line_strong,
+                readonly: palette.workspace.panel_muted,
+                chip: palette.workspace.panel_muted,
+                accent: palette.workspace.accent,
+                primary: palette.workspace.accent,
+                primary_text: skin.settings_ext.primary_text,
                 primary_hover: solid(0x2f79df),
                 secondary_hover: solid(0xf7faff),
                 // `RenameInput::search_style` defaults; kept identical so the
@@ -170,9 +195,27 @@ struct MenuColors {
 }
 
 impl MenuColors {
-    fn for_dark(dark: bool) -> Self {
-        if dark {
-            let palette = AppTheme::Dark.palette();
+    fn for_skin(skin: &ResolvedSkin) -> Self {
+        let palette = &skin.palette;
+        if skin.is_custom {
+            let ext = skin.settings_ext;
+            return Self {
+                panel: palette.settings.dialog,
+                border: ext.secondary_btn_border,
+                text: palette.workspace.text,
+                selected_text: ext.nav_active_text,
+                selected_bg: ext.nav_active_bg,
+                active_bg: ext.secondary_btn_hover_bg,
+                hover_bg: ext.secondary_btn_hover_bg,
+                shadow: shadow(
+                    skin.popover.shadow >> 8,
+                    f32::from(skin.popover.shadow as u8) / 255.,
+                    8.,
+                    24.,
+                ),
+            };
+        }
+        if skin.settings_is_dark() {
             Self {
                 panel: palette.workspace.panel,
                 border: palette.workspace.line_strong,
@@ -185,7 +228,6 @@ impl MenuColors {
                 shadow: popover_colors(true).menu_shadow(),
             }
         } else {
-            let palette = AppTheme::Light.palette();
             Self {
                 panel: palette.workspace.panel,
                 border: palette.workspace.line,
@@ -628,7 +670,12 @@ impl DispatchSettingsPanel {
                     window.focus(&mouse_focus);
                     cx.stop_propagation();
                 })
-                .child(focus_ring_with(focus, 7., true, FocusRingStyle::Shell))
+                .child(focus_ring_with(
+                    focus,
+                    7.,
+                    true,
+                    FocusRingStyle::Themed(colors.accent),
+                ))
                 .into_any_element();
         }
 
@@ -698,7 +745,12 @@ impl DispatchSettingsPanel {
             .on_key_down(cx.listener(move |this, event, window, cx| {
                 this.choice_key(field, event, window, cx);
             }))
-            .child(focus_ring_with(focus, 7., true, FocusRingStyle::Shell));
+            .child(focus_ring_with(
+                focus,
+                7.,
+                true,
+                FocusRingStyle::Themed(colors.accent),
+            ));
         trigger.into_any_element()
     }
 
@@ -774,7 +826,12 @@ impl DispatchSettingsPanel {
                     cx.stop_propagation();
                 })
                 .child(input)
-                .child(focus_ring_with(focus, 7., true, FocusRingStyle::Shell)),
+                .child(focus_ring_with(
+                    focus,
+                    7.,
+                    true,
+                    FocusRingStyle::Themed(colors.accent),
+                )),
         );
         if !unit.is_empty() {
             number = number.child(
@@ -904,19 +961,25 @@ impl DispatchSettingsPanel {
             .border_1()
             .text_size(px(11.))
             .font_weight(FontWeight(650.))
-            .whitespace_nowrap()
-            .child(label);
+            .whitespace_nowrap();
 
+        let skin = workspace_skin(cx).filter(|skin| skin.is_custom);
         let styled = if primary {
             base.border_color(rgba(colors.primary))
-                .text_color(rgb(0xffffff))
+                .text_color(rgba(colors.primary_text))
                 .bg(rgba(colors.primary))
+                .when_some(skin, |button, skin| {
+                    button
+                        .group("settings-primary")
+                        .child(primary_surface(skin, 7.))
+                })
         } else {
             base.border_color(rgba(colors.control_line))
                 .text_color(rgba(colors.text))
                 .bg(rgba(colors.control))
         };
 
+        let styled = styled.child(div().relative().child(label));
         let styled = if !focusable {
             return styled
                 .opacity(0.5)
@@ -967,7 +1030,12 @@ impl DispatchSettingsPanel {
                 cx.stop_propagation();
                 click_activate(this, window, cx);
             }))
-            .child(focus_ring_with(focus, 7., true, FocusRingStyle::Shell))
+            .child(focus_ring_with(
+                focus,
+                7.,
+                true,
+                FocusRingStyle::Themed(colors.accent),
+            ))
             .into_any_element()
     }
 
@@ -1005,7 +1073,10 @@ impl DispatchSettingsPanel {
             .max(menu_min_width(menu.field))
             .min((f32::from(viewport.width) - 16.).max(120.));
         let max_height = (f32::from(viewport.height) - 16.).min(300.).max(96.);
-        let colors = MenuColors::for_dark(workspace_theme_dark(cx));
+        let skin = workspace_skin(cx)
+            .cloned()
+            .unwrap_or_else(|| resolve_builtin_skin(AppTheme::Light, 0));
+        let colors = MenuColors::for_skin(&skin);
 
         let mut popup = div()
             .id("dispatch-settings-menu")
@@ -1089,7 +1160,10 @@ impl Render for DispatchSettingsPanel {
         }
 
         let narrow = f32::from(window.viewport_size().width) <= NARROW_BREAKPOINT;
-        let colors = PanelColors::for_dark(workspace_theme_dark(cx));
+        let skin = workspace_skin(cx)
+            .cloned()
+            .unwrap_or_else(|| resolve_builtin_skin(AppTheme::Light, 0));
+        let colors = PanelColors::for_skin(&skin);
         self.sync_number_colors(&colors, cx);
 
         let header = div()
@@ -1261,12 +1335,12 @@ mod tests {
         ChoiceField, DispatchConfigSnapshot, DispatchDefaults, DispatchForm, MenuColors,
         NumberField, PanelColors,
     };
-    use crate::theme_tokens::AppTheme;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
     use gpui::rgba;
 
     #[test]
     fn dispatch_choice_menu_uses_light_and_dark_surfaces_and_item_states() {
-        let light = MenuColors::for_dark(false);
+        let light = MenuColors::for_skin(&resolve_builtin_skin(AppTheme::Light, 0));
         assert_eq!(light.panel, 0xffffffff);
         assert_eq!(light.border, 0x424b581a);
         assert_eq!(light.text, 0x303744ff);
@@ -1276,7 +1350,7 @@ mod tests {
         assert_eq!(light.item_hover(false), rgba(0xe4efffff));
         assert_eq!(light.shadow.color.a, 0.16);
 
-        let dark = MenuColors::for_dark(true);
+        let dark = MenuColors::for_skin(&resolve_builtin_skin(AppTheme::Dark, 0));
         assert_eq!(dark.panel, 0x2c2f35f5);
         assert_eq!(dark.border, 0xffffff26);
         assert_eq!(dark.text, 0xe1e5ebff);
@@ -1319,7 +1393,7 @@ mod tests {
 
     #[test]
     fn dispatch_panel_colors_keep_light_values_and_readable_dark_surfaces() {
-        let light = PanelColors::for_dark(false);
+        let light = PanelColors::for_skin(&resolve_builtin_skin(AppTheme::Light, 0));
         assert_eq!(light.card, 0xfbfcfdff);
         assert_eq!(light.line, 0x424b581a);
         assert_eq!(light.text, 0x303744ff);
@@ -1338,7 +1412,7 @@ mod tests {
         assert_eq!(light.success, 0x16794bff);
         assert_eq!(light.success_bg, 0x22965a1f);
 
-        let dark = PanelColors::for_dark(true);
+        let dark = PanelColors::for_skin(&resolve_builtin_skin(AppTheme::Dark, 0));
         // The main card and controls must leave the white light surfaces.
         assert_eq!(dark.card, 0x25282dc7);
         assert_eq!(dark.control, 0xffffff0b);
