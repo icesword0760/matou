@@ -9210,12 +9210,11 @@ mod provider_tests {
                 .as_str()
                 .unwrap(),
         )?;
-        let post = |event: &str, message: &str| -> Result<()> {
+        let post_payload = |mut payload: Value| -> Result<()> {
             let mut socket = TcpStream::connect(("127.0.0.1", url.port().unwrap()))?;
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-            let body =
-                json!({"hook_event_name": event, "session_id": "first-id", "message": message})
-                    .to_string();
+            payload["session_id"] = json!("first-id");
+            let body = payload.to_string();
             write!(
                 socket,
                 "POST {} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
@@ -9226,6 +9225,9 @@ mod provider_tests {
             socket.read_to_string(&mut response)?;
             assert!(response.starts_with("HTTP/1.1 200"));
             Ok(())
+        };
+        let post = |event: &str, message: &str| {
+            post_payload(json!({"hook_event_name": event, "message": message}))
         };
         thread::scope(|threads| -> Result<()> {
             let first = threads.spawn(|| post("UserPromptSubmit", ""));
@@ -9345,6 +9347,79 @@ mod provider_tests {
         assert_eq!(card.provider_title.as_deref(), Some("New provider title"));
 
         assert_claude_waiting_recovery(&mut owner, session, post, append)?;
+
+        // An idle notification must stay silent on the same HTTP path as the
+        // preceding completion. Explicit prompts must still reach the card.
+        let waiting_since = |owner: &ShellOwner| {
+            owner.shells[session]
+                .hook
+                .as_ref()
+                .unwrap()
+                .claude_waiting_since_ms
+        };
+        let before_stop = notification_count(&owner)?;
+        post("Stop", "Finished")?;
+        owner.poll_provider_hooks(&mut events);
+        let idle = work_state(&owner, session)?;
+        assert_eq!(idle.0, "idle");
+        assert_eq!(waiting_since(&owner), None);
+        let completed_notices = notification_count(&owner)?;
+        assert_eq!(completed_notices, before_stop + 1);
+        for mut payload in [
+            json!({"notification_type": " Idle_Prompt ", "message": "Claude is waiting for your input"}),
+            json!({"notificationType": "auth_success", "message": "Login successful"}),
+            json!({"message": "Claude is waiting for your input"}),
+        ] {
+            payload["hook_event_name"] = json!("Notification");
+            post_payload(payload)?;
+            owner.poll_provider_hooks(&mut events);
+            assert_eq!(work_state(&owner, session)?, idle);
+            assert_eq!(waiting_since(&owner), None);
+            assert_eq!(notification_count(&owner)?, completed_notices);
+            assert_eq!(
+                owner.agent_hud(session, root.path())?["hud"]["taskStatus"],
+                "idle"
+            );
+        }
+        for (notification_type, message, kind, body) in [
+            (
+                "elicitation_dialog",
+                "请选择一个选项",
+                "waiting",
+                "请选择一个选项",
+            ),
+            (
+                "permission_prompt",
+                "",
+                "permission",
+                "Claude requires approval",
+            ),
+        ] {
+            let before_prompt = notification_count(&owner)?;
+            post_payload(json!({
+                "hook_event_name": "Notification", "notification_type": notification_type,
+                "message": message,
+            }))?;
+            owner.poll_provider_hooks(&mut events);
+            assert_eq!(work_state(&owner, session)?.0, "needs-input");
+            assert_eq!(
+                owner.agent_hud(session, root.path())?["hud"]["taskStatus"],
+                "needs-input"
+            );
+            assert!(waiting_since(&owner).is_some());
+            assert_eq!(notification_count(&owner)?, before_prompt + 1);
+            let event: String = owner.connection.query_row(
+                "SELECT payload_json FROM domain_events WHERE event_type='agent.notification' ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let event: Value = serde_json::from_str(&event)?;
+            assert_eq!(event["event"]["eventType"], kind);
+            assert_eq!(event["event"]["body"], body);
+            post("Stop", "Finished")?;
+            owner.poll_provider_hooks(&mut events);
+        }
+
         assert_provider_work_status(&mut owner, &scope)?;
         owner.retire_sessions(&[session.into()]);
         let deadline = Instant::now() + Duration::from_secs(5);

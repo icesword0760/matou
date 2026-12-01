@@ -11,7 +11,7 @@ use crate::{
     antigravity_events,
     antigravity_launch::PermissionMode as AntigravityPermission,
     context_guard::ContextGuardHudSummary,
-    provider_hook::{nonempty, one_line},
+    provider_hook::{HookNotification, nonempty, one_line},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -769,20 +769,23 @@ impl AgentHudProjection {
             }
             "PermissionRequest" => self.hud.task_status = TaskStatus::NeedsInput,
             "Notification" => {
-                let has_error = ["message", "body", "text", "error"]
-                    .iter()
-                    .filter_map(|key| nonempty(&payload[*key]))
-                    .any(|value| {
-                        let value = value.to_lowercase();
-                        ["error", "failed", "exception"]
+                if let Some(notification) = payload.as_object().and_then(HookNotification::parse) {
+                    let has_error = !notification.is_interaction
+                        && ["message", "body", "text", "error"]
                             .iter()
-                            .any(|keyword| value.contains(keyword))
-                    });
-                self.hud.task_status = if has_error {
-                    TaskStatus::Error
-                } else {
-                    TaskStatus::NeedsInput
-                };
+                            .filter_map(|key| nonempty(&payload[*key]))
+                            .any(|value| {
+                                let value = value.to_lowercase();
+                                ["error", "failed", "exception"]
+                                    .iter()
+                                    .any(|keyword| value.contains(keyword))
+                            });
+                    self.hud.task_status = if has_error {
+                        TaskStatus::Error
+                    } else {
+                        TaskStatus::NeedsInput
+                    };
+                }
             }
             "Stop" => {
                 let failed = self.hud.provider == HudProvider::Antigravity
@@ -2355,6 +2358,43 @@ pub fn project_teammates(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn agent_hud_projection_notification_hooks_preserve_idle_until_an_interaction() {
+        for provider in [HudProvider::ClaudeCode, HudProvider::Antigravity] {
+            let mut projection = AgentHudProjection::new("session", provider, 1.);
+            projection.ingest_provider(&json!({"hook_event_name": "UserPromptSubmit"}), 2.);
+            projection.ingest_provider(&json!({"hook_event_name": "Stop"}), 3.);
+
+            for mut payload in [
+                json!({"notification_type": " Idle_Prompt "}),
+                json!({"notificationType": "AUTH_SUCCESS", "message": "authentication failed"}),
+                json!({"notification": {"message": " Claude is waiting for your input "}}),
+            ] {
+                payload["hook_event_name"] = json!("Notification");
+                projection.ingest_provider(&payload, 4.);
+                assert_eq!(projection.snapshot(4.).task_status, TaskStatus::Idle);
+            }
+
+            for mut payload in [
+                json!({"notificationType": "elicitation_dialog", "message": "请选择一个选项"}),
+                json!({"notification_type": "permission_prompt", "message": ""}),
+                json!({"notification_type": "elicitation_dialog", "message": "Continue after the error?"}),
+                json!({"description": "IDLE"}),
+            ] {
+                projection.ingest_provider(&json!({"hook_event_name": "Stop"}), 5.);
+                payload["hook_event_name"] = json!("Notification");
+                projection.ingest_provider(&payload, 6.);
+                assert_eq!(projection.snapshot(6.).task_status, TaskStatus::NeedsInput);
+            }
+
+            projection.ingest_provider(
+                &json!({"hook_event_name": "Notification", "message": "Request failed"}),
+                7.,
+            );
+            assert_eq!(projection.snapshot(7.).task_status, TaskStatus::Error);
+        }
+    }
 
     #[test]
     fn claude_live_counts_move_tools_from_running_to_completed_once() {

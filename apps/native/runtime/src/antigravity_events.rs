@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     antigravity_launch::{LaunchMode, PermissionMode, valid_conversation_id},
     dsh_events::js_whitespace,
+    provider_hook::HookNotification,
 };
 
 pub const FORK_COMMAND: &str = "/fork\r";
@@ -297,7 +298,17 @@ impl Run {
         });
 
         let previous_state = self.last_agent_state.as_deref();
-        let notification = notification(payload, event_name, previous_state);
+        let hook_notification = if event_name == Some("Notification") {
+            HookNotification::parse(payload)
+        } else {
+            None
+        };
+        let notification = notification(
+            payload,
+            event_name,
+            previous_state,
+            hook_notification.as_ref(),
+        );
         let stopped_with_error = stop_error(payload);
         let work_status = if is_statusline {
             let work_status = match agent_state.filter(|state| Some(*state) != previous_state) {
@@ -329,6 +340,12 @@ impl Run {
                     } else {
                         WorkStatus::Idle
                     })
+                }
+                Some("Notification")
+                    if !self.error_latched
+                        && hook_notification.is_some_and(|notice| notice.is_interaction) =>
+                {
+                    Some(WorkStatus::NeedsInput)
                 }
                 _ => None,
             }
@@ -561,6 +578,7 @@ fn notification(
     payload: &Map<String, Value>,
     event_name: Option<&str>,
     previous_state: Option<&str>,
+    hook_notification: Option<&HookNotification<'_>>,
 ) -> Option<Notification> {
     let path = first_text(payload, &["cwd"]).unwrap_or_default();
     let project = path.rsplit(['/', '\\']).find(|part| !part.is_empty());
@@ -629,36 +647,15 @@ fn notification(
             ))
         }
         Some("Notification") => {
-            let body = first_text(
-                payload,
-                &["message", "body", "text", "prompt", "error", "description"],
-            )
-            .or_else(|| {
-                ["notification", "data"]
-                    .into_iter()
-                    .find_map(|key| text(payload.get(key).and_then(|data| data.get("message"))))
-            })
-            .unwrap_or("Antigravity needs your attention");
-            let lower = body.to_lowercase();
-            let (kind, subtitle) = if ["permission", "approve", "approval"]
-                .iter()
-                .any(|word| lower.contains(word))
-            {
-                ("permission", "Permission")
-            } else if ["complet", "finish", "done", "success"]
-                .iter()
-                .any(|word| lower.contains(word))
-            {
-                ("completed", "Completed")
-            } else if ["idle", "wait", "input"]
-                .iter()
-                .any(|word| lower.contains(word))
-            {
-                ("waiting", "Waiting")
-            } else {
-                ("attention", "Attention")
-            };
-            Some(notice(kind, subtitle.into(), body, 180, "Notification"))
+            let notification = hook_notification?;
+            let (kind, subtitle) = notification.kind.labels();
+            Some(notice(
+                kind,
+                subtitle.into(),
+                &notification.body("Antigravity"),
+                180,
+                "Notification",
+            ))
         }
         None if previous_state != Some("tool_use")
             && first_text(payload, &["agent_state", "agentState"]) == Some("tool_use") =>
@@ -694,4 +691,67 @@ pub(crate) fn compact(value: &str, limit: usize) -> String {
         .collect();
     result.push('…');
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_hooks_use_explicit_types_and_preserve_custom_notices() {
+        let mut run = Run::new("run", LaunchMode::Fresh, PermissionMode::Default);
+        let stop = json!({"hookEventName": "Stop"});
+        for (payload, notice, status) in [
+            (json!({"notification_type": " IDLE_PROMPT "}), None, None),
+            (json!({"notificationType": " Auth_Success "}), None, None),
+            (
+                json!({"message": " Claude is waiting for your input "}),
+                None,
+                None,
+            ),
+            (
+                json!({"notificationType": "Permission_Prompt", "message": ""}),
+                Some(("permission", "Permission", "Antigravity requires approval")),
+                Some(WorkStatus::NeedsInput),
+            ),
+            (
+                json!({"notification_type": "elicitation_dialog", "message": "请选择一个选项"}),
+                Some(("waiting", "Waiting", "请选择一个选项")),
+                Some(WorkStatus::NeedsInput),
+            ),
+            (
+                json!({"notification_type": "elicitation_dialog"}),
+                Some(("waiting", "Waiting", "Antigravity needs your input")),
+                Some(WorkStatus::NeedsInput),
+            ),
+            (
+                json!({"notification_type": "custom", "message": "Claude is waiting for your input"}),
+                Some(("waiting", "Waiting", "Claude is waiting for your input")),
+                None,
+            ),
+            (
+                json!({"notification_type": 123, "notification": {"message": "Awaiting"}}),
+                Some(("waiting", "Waiting", "Awaiting")),
+                None,
+            ),
+        ] {
+            run.ingest("run", Source::Hook, &stop, 1);
+            assert_eq!(run.work_status(), WorkStatus::Idle);
+            let raw = json!({"event": "Notification", "data": payload});
+            let Outcome::Observed(update) = run.ingest("run", Source::Hook, &raw, 2) else {
+                panic!("expected a hook observation for {raw}");
+            };
+            assert_eq!(update.work_status, status, "{raw}");
+            assert_eq!(
+                update.notification.as_ref().map(|notice| (
+                    notice.event_type,
+                    notice.subtitle.as_str(),
+                    notice.body.as_str(),
+                )),
+                notice,
+                "{raw}"
+            );
+            assert_eq!(run.work_status(), status.unwrap_or(WorkStatus::Idle));
+        }
+    }
 }

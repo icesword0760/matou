@@ -1,5 +1,6 @@
 //! Private HTTP ingress for a provider run. SQLite remains owned by the host thread.
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -149,6 +150,61 @@ pub(crate) enum NotificationKind {
     Attention,
 }
 
+pub(crate) struct HookNotification<'a> {
+    pub kind: NotificationKind,
+    pub is_interaction: bool,
+    message: Option<&'a str>,
+}
+
+impl<'a> HookNotification<'a> {
+    pub(crate) fn parse(payload: &'a Map<String, Value>) -> Option<Self> {
+        let notification_type = ["notification_type", "notificationType"]
+            .into_iter()
+            .find_map(|key| payload.get(key)?.as_str())
+            .map(|value| value.trim_matches(js_whitespace).to_ascii_lowercase());
+        let message = ["message", "body", "text", "prompt", "error", "description"]
+            .into_iter()
+            .find_map(|key| payload.get(key).and_then(nonempty))
+            .or_else(|| {
+                ["notification", "data"]
+                    .into_iter()
+                    .find_map(|key| payload.get(key)?.get("message").and_then(nonempty))
+            });
+        let (kind, is_interaction) = match notification_type.as_deref() {
+            Some("idle_prompt" | "auth_success") => return None,
+            Some("permission_prompt") => (NotificationKind::Permission, true),
+            Some("elicitation_dialog") => (NotificationKind::Waiting, true),
+            None if message.is_some_and(|message| {
+                message.eq_ignore_ascii_case("Claude is waiting for your input")
+            }) =>
+            {
+                return None;
+            }
+            _ => (
+                NotificationKind::classify(message.unwrap_or_default()),
+                false,
+            ),
+        };
+        Some(Self {
+            kind,
+            is_interaction,
+            message,
+        })
+    }
+
+    pub(crate) fn body(&self, provider: &str) -> Cow<'a, str> {
+        if let Some(message) = self.message {
+            return Cow::Borrowed(message);
+        }
+        let fallback = match self.kind {
+            NotificationKind::Permission => "requires approval",
+            NotificationKind::Waiting => "needs your input",
+            _ => "needs your attention",
+        };
+        Cow::Owned(format!("{provider} {fallback}"))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct Notification {
     pub kind: NotificationKind,
@@ -214,24 +270,11 @@ impl Notification {
                 )
             }
             "Notification" => {
-                let raw = [
-                    text("message"),
-                    text("body"),
-                    text("text"),
-                    text("prompt"),
-                    text("error"),
-                    text("description"),
-                    nested("notification", "message"),
-                    nested("data", "message"),
-                ]
-                .into_iter()
-                .flatten()
-                .next();
-                let kind = NotificationKind::classify(raw.unwrap_or_default());
+                let notification = HookNotification::parse(payload)?;
                 (
-                    kind,
-                    kind.labels().1.into(),
-                    raw.unwrap_or("Claude needs your attention").into(),
+                    notification.kind,
+                    notification.kind.labels().1.into(),
+                    notification.body("Claude").into_owned(),
                     180,
                     "Notification",
                 )
@@ -261,7 +304,7 @@ impl Notification {
 }
 
 impl NotificationKind {
-    fn labels(self) -> (&'static str, &'static str) {
+    pub(crate) fn labels(self) -> (&'static str, &'static str) {
         match self {
             Self::Completed => ("completed", "Completed"),
             Self::Permission => ("permission", "Permission"),
@@ -2917,7 +2960,7 @@ mod tests {
             ),
             (
                 json!({"message": "", "notification_type": "permission_prompt"}),
-                Attention,
+                Permission,
             ),
         ] {
             payload["hookEventName"] = json!("Notification");
@@ -2934,6 +2977,75 @@ mod tests {
             .notification
             .unwrap()
             .payload()
+    }
+
+    #[test]
+    fn notification_hooks_ignore_idle_and_login_success() {
+        for mut payload in [
+            json!({"notification_type": " Idle_Prompt ", "message": "Approve"}),
+            json!({"notificationType": " AuTh_SuCcEsS ", "message": "Awaiting input"}),
+            json!({"message": "  CLAUDE IS waiting for your input\n"}),
+            json!({"notification_type": null, "notification": {"message": "Claude is waiting for your input"}}),
+        ] {
+            payload["hook_event_name"] = json!("Notification");
+            assert!(
+                Observation::parse(payload.as_object().unwrap())
+                    .notification
+                    .is_none(),
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_hooks_prioritize_explicit_interactions_and_keep_custom_notices() {
+        for (mut payload, kind, body) in [
+            (
+                json!({"notification_type": " Permission_Prompt ", "message": " "}),
+                "permission",
+                "Claude requires approval",
+            ),
+            (
+                json!({"notification_type": {}, "notificationType": "permission_prompt", "message": "是否允许执行？"}),
+                "permission",
+                "是否允许执行？",
+            ),
+            (
+                json!({"notificationType": " Elicitation_Dialog ", "message": "请选择一个选项"}),
+                "waiting",
+                "请选择一个选项",
+            ),
+            (
+                json!({"notification_type": "elicitation_dialog"}),
+                "waiting",
+                "Claude needs your input",
+            ),
+            (
+                json!({"notification_type": "elicitation_dialog", "message": "Claude is waiting for your input"}),
+                "waiting",
+                "Claude is waiting for your input",
+            ),
+            (
+                json!({"notification_type": "custom", "message": "Claude is waiting for your input"}),
+                "waiting",
+                "Claude is waiting for your input",
+            ),
+            (
+                json!({"notification_type": 42, "message": "Done"}),
+                "completed",
+                "Done",
+            ),
+            (
+                json!({"message": "Claude is waiting for your input: choose a file"}),
+                "waiting",
+                "Claude is waiting for your input: choose a file",
+            ),
+        ] {
+            payload["hook_event_name"] = json!("Notification");
+            let notice = notification(payload);
+            assert_eq!(notice["eventType"], kind);
+            assert_eq!(notice["body"], body);
+        }
     }
 
     #[test]
