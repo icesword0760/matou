@@ -21,6 +21,7 @@ pub mod runtime_bridge;
 mod settings_shell;
 pub mod skin_decorations;
 pub mod skin_engine;
+pub mod skin_poster;
 pub use settings_shell::claude_role_assignments;
 pub mod system_notifications;
 pub mod team_member_card;
