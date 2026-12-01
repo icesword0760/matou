@@ -2771,8 +2771,16 @@ impl SettingsShell {
         match select {
             CompactionSelect::Provider => draft.provider_id.clone().unwrap_or_default(),
             CompactionSelect::Model if self.compaction.manual_model => "__manual__".into(),
-            CompactionSelect::Model => draft.model.clone(),
-            CompactionSelect::Effort => draft.effort.clone(),
+            CompactionSelect::Model => selected_provider(draft, self.providers.providers())
+                .map_or_else(
+                    || draft.model.clone(),
+                    |provider| draft.model_selection(provider),
+                ),
+            CompactionSelect::Effort => selected_provider(draft, self.providers.providers())
+                .map_or(draft.effort.as_str(), |provider| {
+                    draft.selected_effort(provider)
+                })
+                .to_owned(),
         }
     }
 
@@ -2790,8 +2798,13 @@ impl SettingsShell {
                     return Vec::new();
                 }
                 let mut options = model_options(provider);
+                let selection = draft.model_selection(provider);
                 let current = draft.model.trim();
-                if !current.is_empty() && !options.iter().any(|option| option.value == current) {
+                if !current.is_empty()
+                    && !options
+                        .iter()
+                        .any(|option| option.value == selection.trim())
+                {
                     let label = if self.locale == InterfaceLocale::Chinese {
                         format!("{current}（不在当前列表中）")
                     } else {
@@ -3030,17 +3043,8 @@ impl SettingsShell {
         if let Some(draft) = &mut self.compaction.draft {
             match select {
                 CompactionSelect::Provider => {
-                    draft.provider_id = Some(value.clone());
+                    draft.choose_provider(&value, self.providers.providers());
                     self.compaction.manual_model = false;
-                    let first = self
-                        .providers
-                        .providers()
-                        .iter()
-                        .find(|provider| provider["id"].as_str() == Some(value.as_str()))
-                        .and_then(|provider| model_options(provider).into_iter().next())
-                        .map(|option| option.value)
-                        .unwrap_or_default();
-                    draft.model = first;
                 }
                 CompactionSelect::Model if value == "__manual__" => {
                     self.compaction.manual_model = true;
@@ -3050,11 +3054,15 @@ impl SettingsShell {
                     window.focus(&focus);
                 }
                 CompactionSelect::Model => {
-                    draft.model = value;
+                    let provider =
+                        selected_provider(draft, self.providers.providers()).unwrap_or(&Value::Null);
+                    draft.choose_model(provider, &value);
                     self.compaction.manual_model = false;
                 }
                 CompactionSelect::Effort => {
-                    draft.effort = value;
+                    let provider =
+                        selected_provider(draft, self.providers.providers()).unwrap_or(&Value::Null);
+                    draft.choose_effort(provider, &value);
                 }
             }
         }
@@ -3113,7 +3121,8 @@ impl SettingsShell {
         self.compaction.saved = false;
         self.compaction.was_saving = true;
         self.compaction.open = None;
-        self.providers.save_compaction(&draft.input());
+        let input = draft.save_input(self.providers.providers());
+        self.providers.save_compaction(&input);
         cx.notify();
     }
 
@@ -3722,6 +3731,13 @@ impl SettingsShell {
         .with_priority(100)
         .into_any_element();
         let width = f32::from(bounds.size.width).max(menu.select.menu_min_width());
+        let antigravity_models = menu.select == CompactionSelect::Model
+            && self
+                .compaction
+                .draft
+                .as_ref()
+                .and_then(|draft| selected_provider(draft, self.providers.providers()))
+                .is_some_and(crate::provider_settings::antigravity_model_groups::is_antigravity);
         let mut items = div()
             .id("compaction-menu")
             .w(px(width))
@@ -3769,11 +3785,13 @@ impl SettingsShell {
                     colors.menu_selected_bg
                 } else {
                     colors.panel
-                }))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label);
+                }));
+            item = if antigravity_models {
+                // Keep the series name readable when it distinguishes two choices.
+                item.child(div().flex_1().min_w_0().whitespace_normal().child(label))
+            } else {
+                item.truncate().child(label)
+            };
             if enabled {
                 item = item
                     .cursor_pointer()
@@ -8987,7 +9005,7 @@ impl SettingsShell {
                             index,
                             &colors,
                         ));
-                    } else if !work.effort_supported(index, &work.effort_mapping[index]) {
+                    } else if !work.effort_supported(index, work.selected_effort(index)) {
                         column = column.child(self.provider_effort_error(
                             self.locale.text(
                                 "该模型不支持当前推理强度。",
@@ -9000,15 +9018,8 @@ impl SettingsShell {
                     roles = roles.child(column);
                 }
                 let effort_models = work.available_models();
-                let known_efforts = work
-                    .model_mapping
-                    .iter()
-                    .filter(|id| {
-                        !work.ignore_model_efforts
-                            && effort_models
-                                .iter()
-                                .any(|row| row["id"] == id.trim() && row["supportedEfforts"].is_array())
-                    })
+                let known_efforts = (0..ROLES.len())
+                    .filter(|&index| work.effort_metadata_known(index, &effort_models))
                     .count();
                 if known_efforts < ROLES.len() {
                     let hint = if known_efforts > 0 && !subscription {
@@ -10026,11 +10037,7 @@ impl SettingsShell {
                 mapping_select_options(self.locale, work, index, self.effective_editor_models(work))
             }
             ProviderSelect::Effort(index) => {
-                let current = if work.is_codex() {
-                    &work.reasoning_effort
-                } else {
-                    &work.effort_mapping[index]
-                };
+                let current = work.selected_effort(index);
                 work.effort_choices(index)
                     .into_iter()
                     .map(|effort| {
@@ -10045,7 +10052,7 @@ impl SettingsShell {
                                     self.locale.text("（不支持）", "(unsupported)")
                                 )
                             },
-                            selected: current == &effort,
+                            selected: current == effort,
                             choice: ProviderChoice::Effort(effort),
                             detail: None,
                             enabled,
@@ -10075,11 +10082,7 @@ impl SettingsShell {
                 (format!("mapping-{index}"), label, valid, None)
             }
             ProviderSelect::Effort(index) => {
-                let current = if work.is_codex() {
-                    &work.reasoning_effort
-                } else {
-                    &work.effort_mapping[index]
-                };
+                let current = work.selected_effort(index);
                 let valid = work.effort_supported(index, current);
                 let label = editor_effort_name(current, self.locale);
                 let label = if valid {
@@ -10257,14 +10260,32 @@ impl SettingsShell {
                 return;
             }
             (ProviderSelect::Mapping(index), ProviderChoice::Model(id)) => {
+                let model = if editor.draft.is_antigravity() {
+                    let mut work = editor.working_draft(cx);
+                    work.choose_mapping_model(index, id);
+                    editor.efforts[index].clone_from(&work.effort_mapping[index]);
+                    std::mem::take(&mut work.model_mapping[index])
+                } else {
+                    id.clone()
+                };
                 editor.mappings[index].update(cx, |input, cx| {
-                    input.text.clone_from(id);
+                    input.text = model;
                     cx.notify();
                 });
             }
             (ProviderSelect::Effort(index), ProviderChoice::Effort(effort)) => {
                 if editor.draft.is_codex() {
                     editor.draft.reasoning_effort.clone_from(effort);
+                } else if editor.draft.is_antigravity() {
+                    let mut work = editor.working_draft(cx);
+                    work.choose_effort(index, effort);
+                    editor.efforts[index].clone_from(&work.effort_mapping[index]);
+                    editor.mappings[index].update(cx, |input, cx| {
+                        if input.text != work.model_mapping[index] {
+                            input.text.clone_from(&work.model_mapping[index]);
+                            cx.notify();
+                        }
+                    });
                 } else {
                     editor.efforts[index].clone_from(effort);
                 }
@@ -10382,6 +10403,11 @@ fn mapping_label(
     models: &[&Value],
 ) -> (String, bool) {
     let id = work.model_mapping[index].trim();
+    if let Some(groups) = work.model_groups()
+        && let Some(choice) = groups.for_model(id)
+    {
+        return (choice.label.clone(), true);
+    }
     if id.is_empty() {
         (locale.text("请选择模型", "Select a model").into(), true)
     } else if !work.ignore_model_efforts
@@ -10422,17 +10448,38 @@ fn mapping_select_options(
     }
     let known = models.iter().any(|row| row["id"] == id);
     let mut options = Vec::with_capacity(models.len() + 2);
-    options.extend(models.iter().map(|row| {
-        let model_id = row["id"].as_str().unwrap_or_default();
-        let window = window_text(row, locale);
-        SelectOption {
-            choice: ProviderChoice::Model(model_id.into()),
-            label: row["displayName"].as_str().unwrap_or(model_id).into(),
-            detail: Some(format!("{model_id} · {window}")),
-            selected: model_id == id,
-            enabled: true,
-        }
-    }));
+    if let Some(groups) = work.model_groups() {
+        let selected = groups.for_model(id);
+        let effort = work.selected_effort(index);
+        options.extend(groups.choices.iter().map(|choice| {
+            let detail = if let Some(variant) = choice.resolve_variant(effort) {
+                let metadata = models.iter().find(|row| row["id"] == variant.id);
+                window_text(metadata.copied().unwrap_or(choice.metadata), locale)
+            } else {
+                let window = window_text(choice.metadata, locale);
+                format!("{} · {window}", choice.value)
+            };
+            SelectOption {
+                choice: ProviderChoice::Model(choice.value.clone()),
+                label: choice.label.clone(),
+                detail: Some(detail),
+                selected: selected.is_some_and(|selected| selected.value == choice.value),
+                enabled: true,
+            }
+        }));
+    } else {
+        options.extend(models.iter().map(|row| {
+            let model_id = row["id"].as_str().unwrap_or_default();
+            let window = window_text(row, locale);
+            SelectOption {
+                choice: ProviderChoice::Model(model_id.into()),
+                label: row["displayName"].as_str().unwrap_or(model_id).into(),
+                detail: Some(format!("{model_id} · {window}")),
+                selected: model_id == id,
+                enabled: true,
+            }
+        }));
+    }
     if !known && !id.is_empty() {
         let (label, enabled) = mapping_label(locale, work, index, &models);
         options.push(SelectOption {
@@ -10492,6 +10539,49 @@ mod official_context_picker_tests {
         native_editor_models, official_context_picker_models,
     };
     use serde_json::json;
+
+    #[test]
+    fn antigravity_details_picker_marks_the_series_and_preserves_other_catalogs() {
+        use super::{mapping_label, provider_editor_can_save};
+        use crate::provider_settings::antigravity_model_groups::antigravity_provider_fixture;
+
+        let mut provider = antigravity_provider_fixture();
+        let draft = ProviderDraft::from_provider(&provider);
+        let models = draft.available_models();
+        assert!(provider_editor_can_save(&draft));
+        let options = mapping_select_options(InterfaceLocale::English, &draft, 2, models.clone());
+        let selected = options.iter().find(|option| option.selected).unwrap();
+        assert_eq!(selected.label, "Gemini 4 Hydrogen");
+        assert!(
+            matches!(&selected.choice, ProviderChoice::Model(key) if key == "gemini-4-hydrogen")
+        );
+        assert_eq!(
+            mapping_label(InterfaceLocale::Chinese, &draft, 2, &models),
+            ("Gemini 4 Hydrogen".into(), true)
+        );
+        assert!(
+            options
+                .iter()
+                .any(|option| option.label == "Gemini 4 Hydrogen (Tiered)")
+        );
+        assert!(
+            options
+                .iter()
+                .all(|option| !option.label.ends_with("(XHigh)"))
+        );
+
+        provider["subscription"]["provider"] = json!("codex");
+        let draft = ProviderDraft::from_provider(&provider);
+        let options = mapping_select_options(
+            InterfaceLocale::English,
+            &draft,
+            2,
+            draft.available_models(),
+        );
+        let selected = options.iter().find(|option| option.selected).unwrap();
+        assert_eq!(selected.label, "Gemini 4 Hydrogen (XHigh)");
+        assert!(!provider_editor_can_save(&draft));
+    }
 
     #[test]
     fn official_editor_uses_native_catalog_until_endpoint_or_metadata_overrides_it() {
@@ -10650,7 +10740,7 @@ fn provider_editor_can_save(draft: &ProviderDraft) -> bool {
             .effort_mapping
             .iter()
             .enumerate()
-            .all(|(index, effort)| draft.effort_supported(index, effort))
+            .all(|(index, _)| draft.effort_supported(index, draft.selected_effort(index)))
     };
     efforts_valid && draft.subscription_models_valid()
 }
@@ -10873,17 +10963,8 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = &mut self.compaction.draft {
-            draft.provider_id = Some(provider_id.to_owned());
+            draft.choose_provider(provider_id, self.providers.providers());
             self.compaction.manual_model = false;
-            let first = self
-                .providers
-                .providers()
-                .iter()
-                .find(|provider| provider["id"].as_str() == Some(provider_id))
-                .and_then(|provider| model_options(provider).into_iter().next())
-                .map(|option| option.value)
-                .unwrap_or_default();
-            draft.model = first;
             cx.notify();
         }
     }
@@ -10891,7 +10972,11 @@ impl SettingsShell {
     #[allow(dead_code)]
     pub(crate) fn probe_compaction_set_model(&mut self, model: &str, cx: &mut Context<Self>) {
         if let Some(draft) = &mut self.compaction.draft {
-            draft.model = model.to_owned();
+            if let Some(provider) = selected_provider(draft, self.providers.providers()) {
+                draft.choose_model(provider, model);
+            } else {
+                draft.model = model.to_owned();
+            }
             self.compaction.manual_model = false;
             cx.notify();
         }
@@ -10900,7 +10985,11 @@ impl SettingsShell {
     #[allow(dead_code)]
     pub(crate) fn probe_compaction_set_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
         if let Some(draft) = &mut self.compaction.draft {
-            draft.effort = effort.to_owned();
+            if let Some(provider) = selected_provider(draft, self.providers.providers()) {
+                draft.choose_effort(provider, effort);
+            } else {
+                draft.effort = effort.to_owned();
+            }
             cx.notify();
         }
     }

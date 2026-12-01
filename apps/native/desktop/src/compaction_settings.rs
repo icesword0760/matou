@@ -4,6 +4,9 @@
 //! helpers only interpret the redacted provider rows and the persisted
 //! `{mode, effort, providerId, model}` preference, mirroring the frozen
 //! AgentModelSettings form.
+use crate::provider_settings::antigravity_model_groups::{
+    ModelGroups, concrete_effort, is_antigravity,
+};
 use matou_native_core::provider_launch::EFFORTS;
 use matou_native_core::sessions::InterfaceLocale;
 use serde_json::{Map, Value, json};
@@ -42,6 +45,76 @@ impl CompactionDraft {
             value.insert("model".into(), json!(self.model.trim()));
         }
         Value::Object(value)
+    }
+
+    pub(crate) fn model_selection(&self, provider: &Value) -> String {
+        antigravity_groups(provider)
+            .and_then(|groups| {
+                groups
+                    .for_model(self.model.trim())
+                    .map(|choice| choice.value.clone())
+            })
+            .unwrap_or_else(|| self.model.clone())
+    }
+
+    pub(crate) fn selected_effort(&self, provider: &Value) -> &str {
+        antigravity_effort(provider, self.model.trim()).unwrap_or(&self.effort)
+    }
+
+    pub(crate) fn choose_provider(&mut self, id: &str, providers: &[Value]) {
+        let preferred = selected_provider(self, providers)
+            .map_or(self.effort.as_str(), |provider| {
+                self.selected_effort(provider)
+            })
+            .to_owned();
+        self.provider_id = Some(id.to_owned());
+        self.model.clear();
+        if let Some(provider) = selected_provider(self, providers)
+            && let Some(first) = model_options(provider).into_iter().next()
+        {
+            self.choose_model_with_effort(provider, &first.value, &preferred);
+        }
+    }
+
+    pub(crate) fn choose_model(&mut self, provider: &Value, value: &str) {
+        let preferred = self.selected_effort(provider).to_owned();
+        self.choose_model_with_effort(provider, value, &preferred);
+    }
+
+    fn choose_model_with_effort(&mut self, provider: &Value, value: &str, preferred: &str) {
+        if let Some(groups) = antigravity_groups(provider)
+            && let Some(choice) = groups.for_selection(value)
+            && let Some(variant) = choice.resolve_variant(preferred)
+        {
+            self.model = variant.id.into();
+            self.effort = variant.effort.into();
+        } else {
+            self.model = value.to_owned();
+        }
+    }
+
+    pub(crate) fn choose_effort(&mut self, provider: &Value, effort: &str) {
+        let groups = antigravity_groups(provider);
+        if let Some(choice) = groups
+            .as_ref()
+            .and_then(|groups| groups.for_model(self.model.trim()))
+            .filter(|choice| choice.is_series())
+        {
+            if let Some(variant) = choice.variant(effort) {
+                self.model = variant.id.into();
+                self.effort = variant.effort.into();
+            }
+        } else {
+            self.effort = effort.to_owned();
+        }
+    }
+
+    pub(crate) fn save_input(&self, providers: &[Value]) -> Value {
+        let mut input = self.input();
+        if let Some(provider) = selected_provider(self, providers) {
+            input["effort"] = json!(self.selected_effort(provider));
+        }
+        input
     }
 
     pub(crate) fn is_dirty(&self, persisted: &Value) -> bool {
@@ -118,6 +191,24 @@ fn model_rows(provider: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
+fn antigravity_rows(provider: &Value) -> impl Iterator<Item = &Value> {
+    model_rows(provider).into_iter().flatten().filter(|row| {
+        row["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && usable_model(id))
+    })
+}
+
+fn antigravity_groups(provider: &Value) -> Option<ModelGroups<'_>> {
+    is_antigravity(provider).then(|| ModelGroups::new(antigravity_rows(provider)))
+}
+
+fn antigravity_effort(provider: &Value, id: &str) -> Option<&'static str> {
+    is_antigravity(provider)
+        .then(|| concrete_effort(antigravity_rows(provider), id))
+        .flatten()
+}
+
 pub(crate) fn usable_model(id: &str) -> bool {
     !["image", "video", "codex-auto-review"]
         .iter()
@@ -128,6 +219,21 @@ pub(crate) fn usable_model(id: &str) -> bool {
 /// cannot be selected. Without a directory the provider's saved tier models are
 /// offered as suggestions, matching the assignment rows' fallback.
 pub(crate) fn model_options(provider: &Value) -> Vec<CompactionOption> {
+    if let Some(groups) = antigravity_groups(provider) {
+        return groups
+            .choices
+            .into_iter()
+            .map(|choice| CompactionOption {
+                label: if choice.label.is_empty() {
+                    choice.value.clone()
+                } else {
+                    choice.label
+                },
+                value: choice.value,
+                enabled: true,
+            })
+            .collect();
+    }
     if let Some(rows) = model_rows(provider) {
         let mut seen = Vec::new();
         return rows
@@ -177,6 +283,14 @@ pub(crate) fn model_options(provider: &Value) -> Vec<CompactionOption> {
 }
 
 pub(crate) fn model_name(provider: &Value, id: &str) -> String {
+    if let Some(groups) = antigravity_groups(provider)
+        && let Some(choice) = groups
+            .for_model(id.trim())
+            .or_else(|| groups.for_selection(id))
+        && !choice.label.is_empty()
+    {
+        return choice.label.clone();
+    }
     model_rows(provider)
         .into_iter()
         .flatten()
@@ -227,6 +341,11 @@ fn fallback_efforts(provider: &Value, model: &str) -> Vec<String> {
 }
 
 pub(crate) fn effort_values(provider: &Value, model: &str, current: &str) -> Vec<String> {
+    if let Some(groups) = antigravity_groups(provider)
+        && let Some(choice) = groups.for_model(model).filter(|choice| choice.is_series())
+    {
+        return choice.efforts().map(str::to_owned).collect();
+    }
     let mut choices = vec!["follow".to_owned()];
     choices.extend(
         metadata_efforts(provider, model).unwrap_or_else(|| fallback_efforts(provider, model)),
@@ -240,10 +359,17 @@ pub(crate) fn effort_values(provider: &Value, model: &str, current: &str) -> Vec
 /// True when the selected model has no explicit supported-effort metadata, so
 /// the picker is showing candidate levels from the model family.
 pub(crate) fn effort_fallback(provider: &Value, model: &str) -> bool {
-    !model.trim().is_empty() && metadata_efforts(provider, model).is_none()
+    !model.trim().is_empty()
+        && antigravity_effort(provider, model).is_none()
+        && metadata_efforts(provider, model).is_none()
 }
 
 pub(crate) fn effort_supported(provider: &Value, model: &str, effort: &str) -> bool {
+    if let Some(groups) = antigravity_groups(provider)
+        && let Some(choice) = groups.for_model(model).filter(|choice| choice.is_series())
+    {
+        return choice.variant(effort).is_some();
+    }
     effort == "follow"
         || metadata_efforts(provider, model)
             .unwrap_or_else(|| fallback_efforts(provider, model))
@@ -293,7 +419,22 @@ pub(crate) fn validation(
             "Choose or enter a compaction model.",
         ));
     }
-    if !effort_supported(provider, draft.model.trim(), &draft.effort) {
+    if is_antigravity(provider)
+        && !model_rows(provider)
+            .unwrap_or_default()
+            .iter()
+            .any(|row| row["id"] == draft.model.trim())
+    {
+        return Some(locale.text(
+            "压缩模型已不可用；原选择已保留，请重新选择。",
+            "The compaction model is unavailable. Its selection was kept; choose another model.",
+        ));
+    }
+    if !effort_supported(
+        provider,
+        draft.model.trim(),
+        draft.selected_effort(provider),
+    ) {
         return Some(locale.text(
             "当前推理强度不受该模型支持；原选择已保留，请重新选择。",
             "The selected reasoning effort is not supported by this model. Its value was kept; choose another effort.",
@@ -337,6 +478,84 @@ mod tests {
             "id": "api", "name": "API", "hasApiKey": true,
             "modelMetadata": [{"id": "claude-sonnet", "displayName": "Sonnet", "supportedEfforts": ["medium"]}]
         })
+    }
+
+    #[test]
+    fn antigravity_compaction_keeps_legacy_draft_clean_and_saves_exact_variants() {
+        use crate::provider_settings::antigravity_model_groups::antigravity_provider_fixture;
+
+        let mut provider = antigravity_provider_fixture();
+        let saved = json!({
+            "mode":"custom", "providerId":"antigravity",
+            "model":"gemini-4-hydrogen-xhigh", "effort":"medium",
+        });
+        let mut draft = CompactionDraft::from_value(&saved);
+        assert_eq!(draft.model_selection(&provider), "gemini-4-hydrogen");
+        assert_eq!(model_name(&provider, &draft.model), "Gemini 4 Hydrogen");
+        assert_eq!(draft.selected_effort(&provider), "xhigh");
+        assert_eq!(
+            validation(&draft, std::slice::from_ref(&provider), Chinese),
+            None
+        );
+        assert!(!draft.is_dirty(&saved));
+        let input = draft.save_input(std::slice::from_ref(&provider));
+        assert_eq!(input["model"], "gemini-4-hydrogen-xhigh");
+        assert_eq!(input["effort"], "xhigh");
+        assert_eq!(draft.effort, "medium");
+        assert!(!effort_fallback(&provider, &draft.model));
+        assert_eq!(
+            effort_values(&provider, &draft.model, "follow"),
+            ["low", "medium", "high", "xhigh"]
+        );
+
+        draft.choose_effort(&provider, "medium");
+        assert_eq!(draft.model, "gemini-4-hydrogen-medium");
+        assert_eq!(draft.effort, "medium");
+        draft.choose_model(&provider, "gemini-4-neon");
+        assert_eq!(draft.model, "gemini-4-neon-medium");
+        draft.choose_model(&provider, "gemini-4-hydrogen-tiered");
+        assert_eq!(draft.model, "gemini-4-hydrogen-tiered-high");
+        assert_eq!(draft.effort, "high");
+        draft.choose_model(&provider, "gpt-oss-120b");
+        assert_eq!(draft.model, "gpt-oss-120b-medium");
+        assert_eq!(effort_values(&provider, &draft.model, "follow"), ["medium"]);
+        assert_eq!(
+            effort_values(&provider, "gemini-3.8-flash-tiered", "follow"),
+            ["follow", "low"]
+        );
+
+        draft.choose_provider("antigravity", std::slice::from_ref(&provider));
+        assert_eq!(draft.model, "gemini-4-neon-medium");
+
+        provider["subscription"]["modelMetadata"] = json!([]);
+        assert!(model_options(&provider).is_empty());
+        assert!(
+            validation(&draft, &[provider], English)
+                .unwrap()
+                .contains("unavailable")
+        );
+        assert_eq!(draft.model, "gemini-4-neon-medium");
+    }
+
+    #[test]
+    fn compaction_keeps_suffixes_and_effort_independent_for_other_providers() {
+        use crate::provider_settings::antigravity_model_groups::antigravity_provider_fixture;
+
+        let mut provider = antigravity_provider_fixture();
+        provider["subscription"]["provider"] = json!("codex");
+        let mut draft = CompactionDraft::from_value(&json!({
+            "mode":"custom", "providerId":"antigravity", "model":"gemini-4-neon-high", "effort":"xhigh"
+        }));
+        assert_eq!(draft.model_selection(&provider), "gemini-4-neon-high");
+        assert_eq!(model_name(&provider, &draft.model), "Gemini 4 Neon (High)");
+        assert_eq!(
+            effort_values(&provider, &draft.model, &draft.effort),
+            ["follow", "high", "xhigh"]
+        );
+        assert!(validation(&draft, std::slice::from_ref(&provider), English).is_some());
+        draft.choose_effort(&provider, "follow");
+        assert_eq!(draft.model, "gemini-4-neon-high");
+        assert_eq!(draft.save_input(&[provider])["effort"], "follow");
     }
 
     #[test]

@@ -13,6 +13,9 @@
 //! clipboard, and native key handling match the provider editor. Its search
 //! presentation is used because a model id is not capped at the editor's
 //! 20-character label limit and the frozen manual field has no counter.
+use crate::provider_settings::antigravity_model_groups::{
+    ModelGroups, concrete_effort, is_antigravity,
+};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use gpui::{prelude::*, *};
@@ -2125,11 +2128,15 @@ pub(crate) fn catalog<'a>(provider: &'a Value, native: &'a [Value]) -> Option<&'
     if official(provider) {
         return Some(native);
     }
-    provider["subscription"]
+    let models = provider["subscription"]
         .get("modelMetadata")
         .or_else(|| provider.get("modelMetadata"))
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
+        .map(Vec::as_slice);
+    if is_antigravity(provider) {
+        return Some(models.unwrap_or_default());
+    }
+    models
 }
 
 fn model_metadata<'a>(models: &'a [Value], id: &str) -> Option<&'a Value> {
@@ -2140,6 +2147,87 @@ fn model_name<'a>(models: &'a [Value], id: &'a str) -> &'a str {
     model_metadata(models, id)
         .and_then(|model| model["displayName"].as_str())
         .unwrap_or(id)
+}
+
+fn antigravity_groups<'a>(provider: &'a Value, native: &'a [Value]) -> Option<ModelGroups<'a>> {
+    is_antigravity(provider)
+        .then(|| ModelGroups::new(catalog(provider, native).unwrap_or_default()))
+}
+
+fn model_display_name(provider: &Value, native: &[Value], id: &str) -> String {
+    antigravity_groups(provider, native)
+        .and_then(|groups| groups.for_model(id).map(|choice| choice.label.clone()))
+        .unwrap_or_else(|| model_name(catalog(provider, native).unwrap_or_default(), id).to_owned())
+}
+
+fn resolved_effort<'a>(
+    provider: &Value,
+    model: &str,
+    effort: &'a str,
+    native: &[Value],
+) -> &'a str {
+    if is_antigravity(provider)
+        && let Some(level) = concrete_effort(catalog(provider, native).unwrap_or_default(), model)
+    {
+        return level;
+    }
+    effort
+}
+
+fn choose_row_model(
+    row: &mut ClaudeRoleAssignment,
+    model: &str,
+    provider: Option<&Value>,
+    inherited: &str,
+    native: &[Value],
+) {
+    if let Some(provider) = provider
+        && let Some(groups) = antigravity_groups(provider, native)
+        && let Some(choice) = groups.for_selection(model)
+        && let Some(variant) = choice.resolve_variant(resolved_effort(
+            provider,
+            &row.model,
+            row.effort.as_deref().unwrap_or(inherited),
+            native,
+        ))
+    {
+        row.model = variant.id.into();
+        row.effort = Some(variant.effort.into());
+    } else {
+        row.model = model.to_owned();
+    }
+}
+
+fn choose_row_variant(
+    row: &mut ClaudeRoleAssignment,
+    effort: &str,
+    provider: Option<&Value>,
+    native: &[Value],
+) -> bool {
+    let Some(groups) = provider.and_then(|provider| antigravity_groups(provider, native)) else {
+        return false;
+    };
+    let Some(choice) = groups
+        .for_model(&row.model)
+        .filter(|choice| choice.is_series())
+    else {
+        return false;
+    };
+    if let Some(variant) = choice.variant(effort) {
+        row.model = variant.id.into();
+        row.effort = Some(variant.effort.into());
+    }
+    true
+}
+
+fn normalize_target(target: &mut ClaudeRoleAssignment, providers: &[Value], native: &[Value]) {
+    let original = target.effort.as_deref().unwrap_or("follow");
+    if let Some(provider) = assignment_provider(providers, &target.provider_id) {
+        let effort = resolved_effort(provider, &target.model, original, native);
+        if effort != original {
+            target.effort = Some(effort.into());
+        }
+    }
 }
 
 fn inherited_effort<'a>(provider: &'a Value, role: &str) -> &'a str {
@@ -2168,6 +2256,11 @@ fn search_models(provider: &Value, native: &[Value]) -> Vec<AssignmentOption> {
 }
 
 fn effort_choices(provider: &Value, model: &str, native: &[Value]) -> Vec<&'static str> {
+    if let Some(groups) = antigravity_groups(provider, native)
+        && let Some(choice) = groups.for_model(model).filter(|choice| choice.is_series())
+    {
+        return choice.efforts().collect();
+    }
     let mut choices = vec!["follow"];
     if let Some(supported) = model_metadata(catalog(provider, native).unwrap_or_default(), model)
         .and_then(|metadata| metadata["supportedEfforts"].as_array())
@@ -2247,6 +2340,7 @@ fn row_problem(
     {
         return Some(Problem::Model);
     }
+    let effort = resolved_effort(provider, id, effort, native);
     (!effort_choices(provider, id, native).contains(&effort)).then_some(Problem::Effort)
 }
 
@@ -2299,6 +2393,7 @@ fn search_problem(
     {
         return Some(Problem::Model);
     }
+    let effort = resolved_effort(provider, id, effort, native);
     (!effort_choices(provider, id, native).contains(&effort)).then_some(Problem::Effort)
 }
 
@@ -2365,6 +2460,13 @@ fn provider_option(provider: &Value) -> Option<AssignmentOption> {
 }
 
 fn available_models(provider: &Value, native: &[Value]) -> Vec<AssignmentOption> {
+    if let Some(groups) = antigravity_groups(provider, native) {
+        return groups
+            .choices
+            .into_iter()
+            .map(|choice| option(choice.value, choice.label))
+            .collect();
+    }
     if let Some(models) = catalog(provider, native) {
         return models
             .iter()
@@ -2907,7 +3009,12 @@ impl ClaudeAssignments {
         } else {
             role
         };
-        let effort = inherited_effort(provider, effort_role);
+        let effort = resolved_effort(
+            provider,
+            model,
+            inherited_effort(provider, effort_role),
+            native,
+        );
         ClaudeRoleAssignment {
             provider_id: provider["id"].as_str().unwrap_or_default().into(),
             model: model.into(),
@@ -2969,6 +3076,10 @@ impl ClaudeAssignments {
             .as_ref()
             .and_then(|target| target.effort.as_deref())
             .unwrap_or_else(|| inherited_effort(provider_value, role));
+        let effort = resolved_effort(provider_value, model, effort, native);
+        let groups = antigravity_groups(provider_value, native);
+        let choice = groups.as_ref().and_then(|groups| groups.for_model(model));
+        let model_selection = choice.map_or(model, |choice| choice.value.as_str());
         let assigned = self.draft.contains_key(role);
         let problem = row_problem(provider, model, effort, assigned, native)
             .filter(|problem| assigned || *problem != Problem::Catalog);
@@ -2977,7 +3088,8 @@ impl ClaudeAssignments {
                 .is_some_and(|provider| !subscription(provider) || subscription_ready(provider));
         let manual_allowed = provider.is_some_and(allows_manual);
         let mut models = available_models(provider_value, native);
-        let unavailable_model = !model.is_empty() && !models.iter().any(|item| item.value == model);
+        let unavailable_model =
+            !model.is_empty() && !models.iter().any(|item| item.value == model_selection);
         let manual = manual_allowed && (self.manual[index] || unavailable_model);
         let model_summary = if model.is_empty() {
             if assigned {
@@ -2986,7 +3098,13 @@ impl ClaudeAssignments {
                 locale.text("CLI 默认", "CLI default").to_owned()
             }
         } else {
-            model_name(catalog(provider_value, native).unwrap_or_default(), model).to_owned()
+            choice.map_or_else(
+                || {
+                    model_name(catalog(provider_value, native).unwrap_or_default(), model)
+                        .to_owned()
+                },
+                |choice| choice.label.clone(),
+            )
         };
         if model.is_empty() || unavailable_model && !manual {
             models.insert(0, option(model, &model_summary));
@@ -3030,7 +3148,11 @@ impl ClaudeAssignments {
             account: account_caption(provider, locale),
             model: select(
                 models,
-                if manual { MANUAL_MODEL_SENTINEL } else { model },
+                if manual {
+                    MANUAL_MODEL_SENTINEL
+                } else {
+                    model_selection
+                },
                 can_edit
                     && (manual_allowed
                         || !model.is_empty()
@@ -3074,12 +3196,18 @@ impl ClaudeAssignments {
         let effort = assigned
             .and_then(|row| row.effort.as_deref())
             .unwrap_or_else(|| global_effort(provider_value));
+        let effort = resolved_effort(provider_value, selected, effort, native);
+        let groups = antigravity_groups(provider_value, native);
+        let choice = groups
+            .as_ref()
+            .and_then(|groups| groups.for_model(selected));
+        let model_value = choice.map_or(selected, |choice| choice.value.as_str());
         // With no authoritative directory the startup/tier models stay as
         // suggestions and a manual id is allowed; validation only trusts an
         // existing authoritative or native directory.
         let manual_allowed = provider.is_some_and(allows_manual_search);
         let unavailable_model =
-            !selected.is_empty() && !choices.iter().any(|model| model.value == selected);
+            !selected.is_empty() && !choices.iter().any(|model| model.value == model_value);
         let manual = manual_allowed && (self.manual[SEARCH_INDEX] || unavailable_model);
         let problem = assigned.and_then(|_| search_problem(provider, selected, effort, native));
         let selectable = enabled
@@ -3126,7 +3254,7 @@ impl ClaudeAssignments {
             if manual {
                 MANUAL_MODEL_SENTINEL
             } else {
-                selected
+                model_value
             }
         };
 
@@ -3162,9 +3290,14 @@ impl ClaudeAssignments {
                 )
                 .into()
         } else {
-            let target_model = model_name(
-                catalog(provider_value, native).unwrap_or_default(),
-                selected,
+            let target_model = choice.map_or_else(
+                || {
+                    model_name(
+                        catalog(provider_value, native).unwrap_or_default(),
+                        selected,
+                    )
+                },
+                |choice| choice.label.as_str(),
             );
             let mut target = format!(
                 "{}{provider_name} · {target_model}",
@@ -3288,7 +3421,14 @@ impl ClaudeAssignments {
                         if manual || row.model == *model {
                             return;
                         }
-                        row.model.clone_from(model);
+                        let provider = assignment_provider(providers.providers(), &row.provider_id);
+                        choose_row_model(
+                            row,
+                            model,
+                            provider,
+                            provider.map_or("follow", global_effort),
+                            self.native_catalog.models(),
+                        );
                     } else {
                         let Some(role) = ROLES.get(index).copied() else {
                             return;
@@ -3308,7 +3448,16 @@ impl ClaudeAssignments {
                             if self.manual[index] || row.model == *model {
                                 return;
                             }
-                            row.model.clone_from(model);
+                            let provider =
+                                assignment_provider(providers.providers(), &row.provider_id);
+                            choose_row_model(
+                                row,
+                                model,
+                                provider,
+                                provider
+                                    .map_or("follow", |provider| inherited_effort(provider, role)),
+                                self.native_catalog.models(),
+                            );
                         }
                     }
                 }
@@ -3344,13 +3493,17 @@ impl ClaudeAssignments {
                 AssignmentAction::Effort(index, effort) => {
                     let index = *index;
                     if index == SEARCH_INDEX {
-                        if self.search_draft.is_none() {
+                        let Some(row) = &mut self.search_draft else {
                             return;
+                        };
+                        let provider = assignment_provider(providers.providers(), &row.provider_id);
+                        if !choose_row_variant(row, effort, provider, self.native_catalog.models())
+                        {
+                            // Keep an explicit follow even when the provider's
+                            // current global effort is also follow, so a later
+                            // global change cannot make this row inherit again.
+                            store_search_effort(&mut self.search_draft, effort);
                         }
-                        // Keep an explicit follow even when the provider's
-                        // current global effort is also follow, so a later
-                        // global change cannot make this row inherit again.
-                        store_search_effort(&mut self.search_draft, effort);
                     } else {
                         let Some(role) = ROLES.get(index).copied() else {
                             return;
@@ -3361,16 +3514,22 @@ impl ClaudeAssignments {
                             self.draft.insert(role.into(), target);
                         }
                         if let Some(row) = self.draft.get_mut(role) {
-                            let inherited = providers
-                                .providers()
-                                .iter()
-                                .find(|provider| provider["id"] == row.provider_id)
-                                .map_or("follow", |provider| inherited_effort(provider, role));
-                            row.effort = if effort == "follow" && inherited == "follow" {
-                                None
-                            } else {
-                                Some(effort.clone())
-                            };
+                            let provider =
+                                assignment_provider(providers.providers(), &row.provider_id);
+                            if !choose_row_variant(
+                                row,
+                                effort,
+                                provider,
+                                self.native_catalog.models(),
+                            ) {
+                                let inherited = provider
+                                    .map_or("follow", |provider| inherited_effort(provider, role));
+                                row.effort = if effort == "follow" && inherited == "follow" {
+                                    None
+                                } else {
+                                    Some(effort.clone())
+                                };
+                            }
                         }
                     }
                 }
@@ -3397,9 +3556,19 @@ impl ClaudeAssignments {
                 assignments.insert(role.into(), target);
             }
         }
-        let search = (self.search_draft != self.search_baseline)
-            .then(|| search_patch(self.search_draft.as_ref()))
-            .flatten();
+        let native = self.native_catalog.models();
+        for target in assignments.values_mut() {
+            normalize_target(target, providers.providers(), native);
+        }
+        let search = if self.search_draft != self.search_baseline {
+            let mut target = self.search_draft.clone();
+            if let Some(target) = &mut target {
+                normalize_target(target, providers.providers(), native);
+            }
+            search_patch(target.as_ref())
+        } else {
+            None
+        };
         self.save_allocation(assignments, search, None)
     }
 
@@ -3699,7 +3868,15 @@ fn effective_session_window_note(
         let display_model = if effective_model.trim().is_empty() {
             provider_name.to_owned()
         } else {
-            model_name(models, effective_model).to_owned()
+            model_display_name(
+                provider,
+                native,
+                if is_antigravity(provider) {
+                    lookup_id
+                } else {
+                    effective_model
+                },
+            )
         };
         match resolve_target_window(role, target, &context_windows) {
             Ok(Some(window)) => resolved.push(ResolvedWindowTarget {
@@ -3753,7 +3930,15 @@ fn effective_session_window_note(
         let display_model = if model.trim().is_empty() {
             provider_name.to_owned()
         } else {
-            model_name(models, model).to_owned()
+            model_display_name(
+                provider,
+                native,
+                if is_antigravity(provider) {
+                    lookup_id
+                } else {
+                    model
+                },
+            )
         };
         match resolve_target_window("compaction", target, &context_windows) {
             Ok(Some(window)) => resolved.push(ResolvedWindowTarget {
@@ -3853,6 +4038,139 @@ mod assignment_validation_tests {
         sessions::InterfaceLocale,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn antigravity_allocation_projects_legacy_tiers_and_search_and_edits_concrete_ids() {
+        use super::{AssignmentAction, ROLES, SEARCH_INDEX, normalize_target};
+        use crate::provider_settings::{
+            ProviderSettings, antigravity_model_groups::antigravity_provider_fixture,
+        };
+
+        let provider = antigravity_provider_fixture();
+        let providers =
+            ProviderSettings::with_test_providers(vec![provider.clone()], "antigravity");
+        let mut allocation = ClaudeAssignments::new(RuntimeCommands::for_test());
+        let legacy: ClaudeRoleAssignments = ROLES
+            .into_iter()
+            .map(|role| {
+                (
+                    role.into(),
+                    ClaudeRoleAssignment {
+                        provider_id: "antigravity".into(),
+                        model: provider["modelMapping"][role].as_str().unwrap().into(),
+                        effort: provider["effortMapping"][role].as_str().map(str::to_owned),
+                    },
+                )
+            })
+            .collect();
+        let search = legacy["sonnet"].clone();
+        allocation.draft = legacy.clone();
+        allocation.baseline = Some(legacy);
+        allocation.search_draft = Some(search.clone());
+        allocation.search_baseline = Some(search);
+
+        for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+            let panel = allocation.panel_localized(&providers, locale);
+            assert!(!panel.can_save);
+            assert!(!panel.can_restore);
+            assert!(panel.rows.iter().all(|row| row.problem.is_none()));
+            for (index, name, level) in [
+                (0, "Claude Opus 5.5", "high"),
+                (1, "Gemini 4 Neon", "xhigh"),
+                (2, "Gemini 4 Hydrogen", "xhigh"),
+                (3, "Gemini 3 Flash", "low"),
+                (SEARCH_INDEX, "Gemini 4 Hydrogen", "xhigh"),
+            ] {
+                let row = &panel.rows[index];
+                assert_eq!(row.model.label, name);
+                assert_eq!(row.effort.selected, level);
+                assert_eq!(
+                    row.effort.items.iter().any(|item| item.value == "follow"),
+                    index == 3
+                );
+            }
+            let target = &panel.rows[SEARCH_INDEX].target;
+            assert!(target.contains("Antigravity · Gemini 4 Hydrogen · "));
+            assert!(target.ends_with(locale.text("极高", "XHigh")));
+            let note = panel.session_window_note.unwrap().text;
+            assert!(note.contains("Sonnet · Gemini 4 Hydrogen"));
+            assert!(!note.contains("(XHigh)"));
+        }
+
+        for index in 0..=SEARCH_INDEX {
+            allocation.change(
+                &AssignmentAction::Model(index, "gemini-4-hydrogen-tiered".into()),
+                &providers,
+            );
+            let row = allocation.row(index, &providers, true, InterfaceLocale::English);
+            assert_eq!(row.model.label, "Gemini 4 Hydrogen (Tiered)");
+            assert_eq!(
+                row.effort.selected,
+                if [1, 2, SEARCH_INDEX].contains(&index) {
+                    "xhigh"
+                } else {
+                    "high"
+                }
+            );
+            allocation.change(&AssignmentAction::Effort(index, "high".into()), &providers);
+            allocation.change(
+                &AssignmentAction::Model(index, "gemini-4-carbon".into()),
+                &providers,
+            );
+            let target = if index == SEARCH_INDEX {
+                allocation.search_draft.as_ref().unwrap()
+            } else {
+                &allocation.draft[ROLES[index]]
+            };
+            assert_eq!(target.model, "gemini-4-carbon-high");
+            assert_eq!(target.effort.as_deref(), Some("high"));
+        }
+        assert!(allocation.panel(&providers).can_save);
+        let mut untouched = allocation.baseline.as_ref().unwrap()["sonnet"].clone();
+        normalize_target(&mut untouched, providers.providers(), &[]);
+        assert_eq!(untouched.model, "gemini-4-hydrogen-xhigh");
+        assert_eq!(untouched.effort.as_deref(), Some("xhigh"));
+        let recommendations = allocation.recommended_all(&provider);
+        assert_eq!(recommendations.len(), 4);
+        assert_eq!(recommendations["opus"].effort.as_deref(), Some("high"));
+        assert_eq!(recommendations["fable"].effort.as_deref(), Some("xhigh"));
+        assert_eq!(recommendations["sonnet"].effort.as_deref(), Some("xhigh"));
+
+        assert_eq!(
+            row_problem(Some(&provider), "gemini-3.5-neon-high", "high", true, &[]),
+            Some(Problem::Model)
+        );
+    }
+
+    #[test]
+    fn other_subscription_keeps_flat_catalog_and_independent_validation() {
+        use crate::provider_settings::antigravity_model_groups::antigravity_provider_fixture;
+
+        let mut provider = antigravity_provider_fixture();
+        provider["subscription"]["provider"] = json!("codex");
+        let choices = available_models(&provider, &[]);
+        assert!(choices.iter().any(|choice| {
+            choice.value == "gemini-4-hydrogen-xhigh" && choice.label == "Gemini 4 Hydrogen (XHigh)"
+        }));
+        assert_eq!(
+            effort_choices(&provider, "gemini-4-hydrogen-xhigh", &[]),
+            ["follow", "xhigh"]
+        );
+        assert_eq!(
+            row_problem(
+                Some(&provider),
+                "gemini-4-hydrogen-xhigh",
+                "medium",
+                true,
+                &[]
+            ),
+            Some(Problem::Effort)
+        );
+        assert_eq!(
+            search_problem(Some(&provider), "gemini-4-hydrogen-xhigh", "medium", &[]),
+            Some(Problem::Effort)
+        );
+    }
 
     #[test]
     fn manual_model_requires_a_concrete_id_and_keeps_frozen_validation_order() {

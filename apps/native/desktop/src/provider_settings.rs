@@ -1,4 +1,8 @@
 //! Provider settings use the runtime's redacted Graph replies.
+#[path = "antigravity_model_groups.rs"]
+pub(crate) mod antigravity_model_groups;
+
+use antigravity_model_groups::{ModelGroups, Variant, concrete_effort};
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -140,6 +144,69 @@ impl ProviderDraft {
             .collect()
     }
 
+    pub(crate) fn is_antigravity(&self) -> bool {
+        self.subscription_kind.as_deref() == Some("antigravity")
+    }
+
+    pub(crate) fn model_groups(&self) -> Option<ModelGroups<'_>> {
+        self.is_antigravity()
+            .then(|| ModelGroups::new(self.available_models()))
+    }
+
+    fn folded_effort(&self, index: usize) -> Option<&'static str> {
+        self.is_antigravity()
+            .then(|| concrete_effort(self.available_models(), self.model_mapping[index].trim()))
+            .flatten()
+    }
+
+    pub(crate) fn selected_effort(&self, index: usize) -> &str {
+        if self.is_codex() {
+            &self.reasoning_effort
+        } else {
+            self.folded_effort(index)
+                .unwrap_or(&self.effort_mapping[index])
+        }
+    }
+
+    pub(crate) fn choose_mapping_model(&mut self, index: usize, id: &str) {
+        if let Some(groups) = self.model_groups()
+            && let Some(choice) = groups.for_selection(id)
+            && let Some(variant) = choice.resolve_variant(self.selected_effort(index))
+        {
+            let Variant { id, effort } = variant;
+            (self.model_mapping[index], self.effort_mapping[index]) = (id.into(), effort.into());
+        } else {
+            self.model_mapping[index] = id.to_owned();
+        }
+    }
+
+    pub(crate) fn choose_effort(&mut self, index: usize, effort: &str) {
+        if self.is_codex() {
+            self.reasoning_effort = effort.to_owned();
+        } else if self.folded_effort(index).is_some() {
+            let groups = ModelGroups::new(self.available_models());
+            if let Some(variant) = groups
+                .for_model(self.model_mapping[index].trim())
+                .and_then(|choice| choice.variant(effort))
+            {
+                let Variant { id, effort } = variant;
+                (self.model_mapping[index], self.effort_mapping[index]) =
+                    (id.into(), effort.into());
+            }
+        } else {
+            self.effort_mapping[index] = effort.to_owned();
+        }
+    }
+
+    pub(crate) fn effort_metadata_known(&self, index: usize, models: &[&Value]) -> bool {
+        self.folded_effort(index).is_some()
+            || (!self.ignore_model_efforts
+                && models.iter().any(|row| {
+                    row["id"] == self.model_mapping[index].trim()
+                        && row["supportedEfforts"].is_array()
+                }))
+    }
+
     pub(crate) fn subscription_models_valid(&self) -> bool {
         self.subscription_kind.is_none() || {
             let models = self.available_models();
@@ -194,7 +261,7 @@ impl ProviderDraft {
         self.effort_mapping
             .iter()
             .enumerate()
-            .find(|(index, effort)| !self.effort_supported(*index, effort))
+            .find(|(index, _)| !self.effort_supported(*index, self.selected_effort(*index)))
             .map(|(index, _)| format!("{} 的推理强度不受当前模型支持，请重新选择。", ROLES[index]))
     }
 
@@ -259,19 +326,28 @@ impl ProviderDraft {
     }
 
     pub(crate) fn effort_choices(&self, index: usize) -> Vec<String> {
+        if self.folded_effort(index).is_some() {
+            let groups = ModelGroups::new(self.available_models());
+            if let Some(choice) = groups.for_model(self.model_mapping[index].trim()) {
+                return choice.efforts().map(str::to_owned).collect();
+            }
+        }
         let mut choices = self.base_efforts(index);
-        let current = if self.is_codex() {
-            &self.reasoning_effort
-        } else {
-            &self.effort_mapping[index]
-        };
-        if !current.is_empty() && !choices.contains(current) {
-            choices.push(current.clone());
+        let current = self.selected_effort(index);
+        if !current.is_empty() && !choices.iter().any(|choice| choice == current) {
+            choices.push(current.to_owned());
         }
         choices
     }
 
     pub(crate) fn effort_supported(&self, index: usize, effort: &str) -> bool {
+        if let Some(current) = self.folded_effort(index) {
+            return effort == current
+                || self
+                    .effort_choices(index)
+                    .iter()
+                    .any(|level| level == effort);
+        }
         (!self.is_codex() && ROLES[index] == "fable" && self.model_mapping[index].trim().is_empty())
             || effort.is_empty()
             || self
@@ -301,7 +377,7 @@ impl ProviderDraft {
                 continue;
             }
             model_mapping.insert(role.into(), json!(mapping));
-            let effort = self.effort_mapping[index].as_str();
+            let effort = self.selected_effort(index);
             effort_mapping.insert(
                 role.into(),
                 json!(if effort.is_empty() { "follow" } else { effort }),
@@ -471,6 +547,16 @@ impl ProviderSettings {
             compaction_request: None,
             compaction_error: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_providers(providers: Vec<Value>, active_id: &str) -> Self {
+        let mut settings = Self::new(RuntimeCommands::for_test());
+        assert!(settings.accept_snapshot(json!({
+            "providers": { (CLI): providers },
+            "activeProviderIds": { (CLI): active_id },
+        })));
+        settings
     }
 
     pub(crate) fn reset_for_page(&mut self) {
@@ -659,6 +745,9 @@ impl ProviderSettings {
             .is_none_or(str::is_empty)
         {
             input["modelMapping"]["fable"] = input["modelMapping"]["opus"].clone();
+            if let Some(effort) = draft.folded_effort(0) {
+                input["effortMapping"]["fable"] = json!(effort);
+            }
         }
         self.send_subscription(
             SubscriptionOperation::Commit { use_for_all },
@@ -1300,6 +1389,65 @@ impl Drop for ProviderSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_details_edit_and_save_concrete_variants() {
+        use super::antigravity_model_groups::antigravity_provider_fixture;
+
+        let provider = antigravity_provider_fixture();
+        let mut draft = ProviderDraft::from_provider(&provider);
+        let baseline = draft.clone();
+        assert_eq!(draft.selected_effort(2), "xhigh");
+        assert_eq!(draft.effort_choices(2), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(draft.effort_choices(3), ["follow", "low", "high"]);
+        assert_eq!(draft.validation_error(), None);
+        assert_eq!(draft.input()["effortMapping"]["sonnet"], "xhigh");
+        assert_eq!(draft.input()["effortMapping"]["opus"], "high");
+        assert_eq!(
+            draft.input()["modelMapping"]["sonnet"],
+            "gemini-4-hydrogen-xhigh"
+        );
+        assert!(draft == baseline);
+        draft.choose_effort(2, "medium");
+        assert_eq!(draft.model_mapping[2], "gemini-4-hydrogen-medium");
+        assert_eq!(draft.effort_mapping[2], "medium");
+        draft.choose_mapping_model(2, "gemini-4-neon");
+        assert_eq!(draft.model_mapping[2], "gemini-4-neon-medium");
+        draft.choose_mapping_model(2, "gemini-4-hydrogen-tiered");
+        assert_eq!(draft.model_mapping[2], "gemini-4-hydrogen-tiered-high");
+        assert_eq!(draft.effort_mapping[2], "high");
+        assert!(!draft.effort_supported(2, "follow"));
+        draft.choose_effort(2, "xhigh");
+        assert_eq!(
+            draft.input()["modelMapping"]["sonnet"],
+            "gemini-4-hydrogen-tiered-xhigh"
+        );
+        assert_eq!(draft.input()["effortMapping"]["sonnet"], "xhigh");
+
+        draft.model_mapping[2] = "gemini-3.5-neon-high".into();
+        assert!(!draft.subscription_models_valid());
+        assert_eq!(draft.model_mapping[2], "gemini-3.5-neon-high");
+    }
+
+    #[test]
+    fn another_subscription_keeps_concrete_labels_and_independent_effort() {
+        use super::antigravity_model_groups::antigravity_provider_fixture;
+
+        let mut provider = antigravity_provider_fixture();
+        provider["subscription"]["provider"] = json!("codex");
+        let mut draft = ProviderDraft::from_provider(&provider);
+        assert!(draft.model_groups().is_none());
+        assert_eq!(draft.effort_choices(2), ["follow", "xhigh", "medium"]);
+        assert!(draft.validation_error().is_some());
+        draft.choose_effort(2, "follow");
+        assert_eq!(draft.model_mapping[2], "gemini-4-hydrogen-xhigh");
+        draft.choose_mapping_model(2, "gemini-4-neon-high");
+        assert_eq!(
+            draft.input()["modelMapping"]["sonnet"],
+            "gemini-4-neon-high"
+        );
+        assert_eq!(draft.input()["effortMapping"]["sonnet"], "follow");
+    }
 
     #[test]
     fn subscription_refresh_title_matches_the_count_and_locale() {
