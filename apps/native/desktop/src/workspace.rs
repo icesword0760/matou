@@ -70,6 +70,10 @@ use dag_window::DagWindow;
 mod workspace_wiring;
 use workspace_wiring::WorkspaceWiring;
 
+#[path = "session_loader_text.rs"]
+mod session_loader_text;
+use session_loader_text::{CachedEventText, EventHighlight, EventTextCache};
+
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "../tests/support/dag_window_probe.rs"]
 mod dag_window_probe;
@@ -1001,8 +1005,9 @@ impl LoaderSession {
 struct LoaderEvent {
     index: usize,
     kind: String,
-    text: String,
+    text: SharedString,
     tool_name: Option<String>,
+    local_match: Cell<Option<(u64, bool)>>,
 }
 
 impl LoaderEvent {
@@ -1013,9 +1018,24 @@ impl LoaderEvent {
         Some(Self {
             index: value["index"].as_u64()?.try_into().ok()?,
             kind: value["kind"].as_str()?.into(),
-            text: value["text"].as_str()?.into(),
+            text: SharedString::new(value["text"].as_str()?),
             tool_name: value["toolName"].as_str().map(str::to_owned),
+            local_match: Cell::new(None),
         })
+    }
+
+    fn matches_preview_query(&self, query: &str, revision: u64) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        if let Some((version, matches)) = self.local_match.get()
+            && version == revision
+        {
+            return matches;
+        }
+        let matches = self.text.to_lowercase().contains(query);
+        self.local_match.set(Some((revision, matches)));
+        matches
     }
 }
 
@@ -1134,6 +1154,7 @@ struct SessionLoader {
     search_next: usize,
     history_matches: Vec<HistoryMatch>,
     active_history_match: usize,
+    search_revision: u64,
     detail_model: Option<String>,
     detail_permission: Option<String>,
     scene_id: String,
@@ -1153,8 +1174,30 @@ struct SessionLoader {
     has_earlier: bool,
     error: Option<String>,
     list_scroll: ScrollHandle,
-    preview_scroll: ScrollHandle,
+    preview_list: ListState,
+    preview_slots: Cell<PreviewSlots>,
+    preview_scale: Cell<Option<u32>>,
+    preview_text_cache: Rc<std::cell::RefCell<EventTextCache>>,
     list_focus: FocusHandle,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PreviewSlots {
+    status: bool,
+    earlier: Option<EarlierPreviewSlot>,
+    trailing_message: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EarlierPreviewSlot {
+    Ready,
+    Loading,
+}
+
+impl PreviewSlots {
+    fn prefix_count(self) -> usize {
+        usize::from(self.status) + usize::from(self.earlier.is_some())
+    }
 }
 
 impl SessionLoader {
@@ -1203,6 +1246,7 @@ impl SessionLoader {
     }
 
     fn rebuild_history_matches(&mut self, keep_active: bool) {
+        self.search_revision += 1;
         let previous = self
             .history_matches
             .get(self.active_history_match)
@@ -1223,7 +1267,7 @@ impl SessionLoader {
                 self.history_matches.push(HistoryMatch {
                     event_index: event.index,
                     position,
-                    ranges,
+                    ranges: ranges.into(),
                 });
             }
         }
@@ -1231,12 +1275,106 @@ impl SessionLoader {
 
     fn reveal_history_match(&self) {
         if let Some(hit) = self.history_matches.get(self.active_history_match) {
-            // The loaded count and earlier-page action precede the messages.
-            let prefix = usize::from(self.first_event.is_some())
-                + usize::from(self.has_earlier || self.loading_earlier);
-            self.preview_scroll
-                .scroll_to_top_of_item(prefix + hit.position);
+            self.scroll_preview_to_event(hit.position);
         }
+    }
+
+    fn current_preview_slots(&self) -> PreviewSlots {
+        PreviewSlots {
+            status: self.first_event.is_some(),
+            earlier: if self.loading_earlier {
+                Some(EarlierPreviewSlot::Loading)
+            } else {
+                self.has_earlier.then_some(EarlierPreviewSlot::Ready)
+            },
+            trailing_message: self
+                .preview_empty_message(InterfaceLocale::English)
+                .is_some(),
+        }
+    }
+
+    fn preview_prefix_count(&self) -> usize {
+        self.current_preview_slots().prefix_count()
+    }
+
+    fn preview_item_count(&self) -> usize {
+        let slots = self.current_preview_slots();
+        slots.prefix_count() + self.events.len() + usize::from(slots.trailing_message)
+    }
+
+    fn preview_empty_message(&self, locale: InterfaceLocale) -> Option<&'static str> {
+        if self.loading_detail {
+            Some(locale.text(SESSION_LOADER_LOADING_PREVIEW, "Loading the preview…"))
+        } else if self.history && self.error.is_none() && self.events.is_empty() {
+            Some(locale.text(
+                "当前会话还没有可显示的历史内容",
+                "This session has no history to show yet",
+            ))
+        } else {
+            (self.first_event.is_some() && self.events.is_empty()).then_some(locale.text(
+                SESSION_LOADER_NO_HISTORY,
+                "This session has no history to show yet",
+            ))
+        }
+    }
+
+    fn replace_preview_prefix(
+        &self,
+        old_prefix: usize,
+        slots: PreviewSlots,
+        earlier: &FocusHandle,
+    ) {
+        self.preview_list.splice_focusable(
+            0..old_prefix,
+            slots.status.then_some(None).into_iter().chain(
+                slots
+                    .earlier
+                    .map(|slot| (slot == EarlierPreviewSlot::Ready).then(|| earlier.clone())),
+            ),
+        );
+    }
+
+    fn reset_preview(&self, earlier: &FocusHandle) {
+        self.preview_text_cache.borrow_mut().clear();
+        self.preview_list.reset(self.preview_item_count());
+        let slots = self.current_preview_slots();
+        self.replace_preview_prefix(slots.prefix_count(), slots, earlier);
+        self.preview_slots.set(slots);
+    }
+
+    fn sync_preview_slots(&self, earlier: &FocusHandle) {
+        let slots = self.current_preview_slots();
+        let previous = self.preview_slots.replace(slots);
+        if previous.status != slots.status || previous.earlier != slots.earlier {
+            let top = self.preview_list.logical_scroll_top();
+            self.replace_preview_prefix(previous.prefix_count(), slots, earlier);
+            if previous.prefix_count() == slots.prefix_count() {
+                self.preview_list.scroll_to(top);
+            }
+        }
+        if previous.trailing_message != slots.trailing_message {
+            let tail = slots.prefix_count() + self.events.len();
+            self.preview_list.splice(
+                tail..tail + usize::from(previous.trailing_message),
+                usize::from(slots.trailing_message),
+            );
+        }
+        debug_assert_eq!(self.preview_list.item_count(), self.preview_item_count());
+    }
+
+    fn scroll_preview_to_event(&self, position: usize) {
+        let item_ix = self.preview_prefix_count() + position;
+        self.preview_list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: if item_ix == 0 { px(16.) } else { px(0.) },
+        });
+    }
+
+    fn scroll_preview_to_end(&self) {
+        self.preview_list.scroll_to(ListOffset {
+            item_ix: self.preview_item_count(),
+            offset_in_item: px(0.),
+        });
     }
 
     fn visible_sessions<'a>(
@@ -1276,7 +1414,7 @@ struct LoaderConfirmation {
 struct HistoryMatch {
     event_index: usize,
     position: usize,
-    ranges: Vec<Range<usize>>,
+    ranges: Arc<[Range<usize>]>,
 }
 
 fn lowercase_history_text(text: &str) -> String {
@@ -9500,7 +9638,7 @@ impl Workspace {
                 }
             },
             false,
-            cx,
+            &cx.weak_entity(),
         );
 
         let add_btn = div()
@@ -12067,6 +12205,7 @@ impl Workspace {
             search_next: 0,
             history_matches: Vec::new(),
             active_history_match: 0,
+            search_revision: 0,
             detail_model: None,
             detail_permission: None,
             scene_id,
@@ -12086,7 +12225,10 @@ impl Workspace {
             has_earlier: false,
             error: None,
             list_scroll: ScrollHandle::new(),
-            preview_scroll: ScrollHandle::new(),
+            preview_list: ListState::new(0, ListAlignment::Top, px(400.)),
+            preview_slots: Cell::new(PreviewSlots::default()),
+            preview_scale: Cell::new(None),
+            preview_text_cache: Rc::default(),
             list_focus,
         }));
         if history {
@@ -12344,13 +12486,15 @@ impl Workspace {
             state.search_query = state.content_input.read(cx).text.trim().to_owned();
         }
         state.events.clear();
+        state.history_matches.clear();
+        state.active_history_match = 0;
         state.first_event = None;
         state.total_events = 0;
         state.has_earlier = false;
         state.loading_earlier = false;
         state.loading_detail = state.selected.is_some();
         state.error = None;
-        state.preview_scroll.set_offset(Point::default());
+        state.reset_preview(&self.dialog_controls[1]);
         if state.loading_detail {
             self.request_loader_detail(None);
             self.request_loader_search(0);
@@ -12453,6 +12597,7 @@ impl Workspace {
                 state.error = Some(error.to_string());
             }
         }
+        state.sync_preview_slots(&self.dialog_controls[1]);
     }
 
     fn loader_search_changed(&mut self, cx: &mut Context<Self>) {
@@ -12470,6 +12615,7 @@ impl Workspace {
             cx.notify();
             return;
         }
+        state.search_revision += 1;
         state.search_hits.clear();
         state.has_more_hits = false;
         state.search_next = 0;
@@ -12833,6 +12979,7 @@ impl Workspace {
         if state.selected.as_ref() != Some(&request.id)
             || request.start.is_some() && state.first_event.is_none()
         {
+            state.sync_preview_slots(&self.dialog_controls[1]);
             self.request_loader_detail(None);
             cx.notify();
             return;
@@ -12852,36 +12999,38 @@ impl Workspace {
             if request.start.is_some() && page["hasLater"] == true {
                 let first = previous_first.unwrap_or_default() as usize;
                 let mut previous: Vec<_> = events.filter(|event| event.index < first).collect();
-                let anchor =
-                    previous.len() + usize::from(state.has_earlier) + usize::from(state.history);
+                let added = previous.len();
+                let old_prefix = state.preview_slots.get().prefix_count();
+                state.preview_list.splice(old_prefix..old_prefix, added);
                 previous.append(&mut state.events);
                 state.events = previous;
-                state.preview_scroll.scroll_to_top_of_item(anchor);
+                state.sync_preview_slots(&self.dialog_controls[1]);
+                state.scroll_preview_to_event(added);
             } else {
                 state.events = events.collect();
+                state.reset_preview(&self.dialog_controls[1]);
                 if let Some(index) = request.around
                     && let Some(position) = state
                         .events
                         .iter()
                         .position(|event| event.index as i64 == index)
                 {
-                    state
-                        .preview_scroll
-                        .scroll_to_top_of_item(position + usize::from(state.has_earlier));
+                    state.scroll_preview_to_event(position);
                 } else if !state.history {
-                    state.preview_scroll.scroll_to_bottom();
+                    state.scroll_preview_to_end();
                 }
             }
             if state.history {
                 let had_match = !state.history_matches.is_empty();
                 state.rebuild_history_matches(true);
                 if state.history_matches.is_empty() && request.start.is_none() {
-                    state.preview_scroll.scroll_to_bottom();
+                    state.scroll_preview_to_end();
                 } else if !had_match || request.start.is_none() {
                     state.reveal_history_match();
                 }
             }
         }
+        state.sync_preview_slots(&self.dialog_controls[1]);
         cx.notify();
     }
 
@@ -13053,6 +13202,7 @@ impl Workspace {
             state.pending_detail = None;
             state.pending_search = None;
             state.error = Some(message);
+            state.sync_preview_slots(&self.dialog_controls[1]);
         }
         self.pending_loader_loads.clear();
     }
@@ -14313,6 +14463,11 @@ impl Workspace {
                     (None, true) => controls.len() - 1,
                     (None, false) => 0,
                 };
+                if controls[next] == &self.dialog_controls[1] {
+                    state
+                        .preview_list
+                        .scroll_to_reveal_item(usize::from(state.first_event.is_some()));
+                }
                 window.focus(controls[next]);
                 self.keyboard_focus = true;
                 cx.stop_propagation();
@@ -14458,7 +14613,7 @@ impl Workspace {
         activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> E {
-        self.button_inner(element, focus, activate, true, cx)
+        self.button_inner(element, focus, activate, true, &cx.weak_entity())
     }
 
     // Workspace titles must let mouse-down reach their draggable group.
@@ -14468,10 +14623,12 @@ impl Workspace {
         focus: &FocusHandle,
         activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         stop_mouse_down: bool,
-        cx: &mut Context<Self>,
+        view: &WeakEntity<Self>,
     ) -> E {
         let activate = Rc::new(activate);
         let key_activate = activate.clone();
+        let key_view = view.clone();
+        let click_view = view.clone();
         let mouse_focus = focus.clone();
         self.focus_control(element, focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -14480,22 +14637,26 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             })
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified() {
-                    cx.stop_propagation();
-                    key_activate(this, window, cx);
+                    let _ = key_view.update(cx, |this, cx| {
+                        cx.stop_propagation();
+                        key_activate(this, window, cx);
+                    });
                 }
-            }))
-            .on_click(cx.listener(move |this, event, window, cx| {
-                // GPUI synthesizes both clicks on keyup. Match button Enter on keydown.
-                if !stop_mouse_down && matches!(event, ClickEvent::Mouse(_)) && this.workspace_drag_gesture {
-                    return;
-                }
-                if !matches!(event, ClickEvent::Keyboard(event) if event.button == KeyboardButton::Enter) {
-                    cx.stop_propagation();
-                    activate(this, window, cx);
-                }
-            }))
+            })
+            .on_click(move |event, window, cx| {
+                let _ = click_view.update(cx, |this, cx| {
+                    // GPUI synthesizes both clicks on keyup. Match button Enter on keydown.
+                    if !stop_mouse_down && matches!(event, ClickEvent::Mouse(_)) && this.workspace_drag_gesture {
+                        return;
+                    }
+                    if !matches!(event, ClickEvent::Keyboard(event) if event.button == KeyboardButton::Enter) {
+                        cx.stop_propagation();
+                        activate(this, window, cx);
+                    }
+                });
+            })
     }
 
     fn read_only_disabled<E: StatefulInteractiveElement + Styled>(&self, element: E) -> E {
@@ -16101,6 +16262,205 @@ impl Workspace {
             )
     }
 
+    fn render_loader_preview_item(
+        &self,
+        state: &SessionLoader,
+        item: usize,
+        provider_name: &'static str,
+        local_content_query: &str,
+        view: &WeakEntity<Self>,
+    ) -> Div {
+        let dark = self.wiring_dark();
+        let tone = |dark_color, light_color| rgb(if dark { dark_color } else { light_color });
+        let wash = |dark_color, light_color| rgba(if dark { dark_color } else { light_color });
+        let slots = state.current_preview_slots();
+        if slots.status && item == 0 {
+            let label = match self.locale {
+                InterfaceLocale::Chinese => {
+                    format!("已加载 {} / {} 条", state.events.len(), state.total_events)
+                }
+                InterfaceLocale::English => {
+                    format!("Loaded {} / {}", state.events.len(), state.total_events)
+                }
+            };
+            return div().flex().justify_center().mb(px(10.)).child(
+                div()
+                    .id("session-loader-history-status")
+                    .rounded_full()
+                    .border_1()
+                    .border_color(wash(0x5b9de926, 0x347bc82b))
+                    .bg(wash(0x181b20eb, 0xffffffeb))
+                    .px(px(9.))
+                    .py(px(5.))
+                    .text_size(px(9.))
+                    .text_color(tone(0x8490a0, 0x748091))
+                    .child(label),
+            );
+        }
+        if slots.earlier.is_some() && item == usize::from(slots.status) {
+            let pill = div()
+                .id("session-loader-earlier")
+                .h(px(22.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(999.))
+                .border_1()
+                .border_color(rgba(0x5b9de926))
+                .bg(wash(0x181b20eb, 0xffffffeb))
+                .text_size(px(9.))
+                .text_color(tone(0x8490a0, 0x748091))
+                .child(
+                    ui_text(if state.history && !state.loading_earlier {
+                        self.locale.text("载入更早内容", "Load earlier content")
+                    } else {
+                        self.locale
+                            .text(SESSION_LOADER_LOADING_EARLIER, "Loading earlier content…")
+                    })
+                    .normal_line_height(),
+                );
+            let pill = if state.loading_earlier {
+                pill.opacity(0.6)
+            } else {
+                self.button_inner(
+                    pill.cursor_pointer().hover(move |style| {
+                        style
+                            .border_color(tone(0x3c4653, 0xcbd2dc))
+                            .text_color(tone(0xb5c0cd, 0x2d3542))
+                            .bg(wash(0xffffff0a, 0x3041570a))
+                    }),
+                    &self.dialog_controls[1],
+                    |this, _, cx| this.load_earlier_session_events(cx),
+                    true,
+                    view,
+                )
+            };
+            return div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .mb(px(10.))
+                .child(pill);
+        }
+        let position = item - slots.prefix_count();
+        if let Some(event) = state.events.get(position) {
+            let mono = if cfg!(target_os = "macos") {
+                "SF Mono"
+            } else {
+                "Consolas"
+            };
+            let (border, background) = match event.kind.as_str() {
+                "tool" => (tone(0x4c3d5a, 0xd8cae4), tone(0x241f2a, 0xf7f2fb)),
+                "user" => (tone(0x343b46, 0xd8dee6), tone(0x252b32, 0xeef2f6)),
+                _ => (tone(0x343b46, 0xd8dee6), tone(0x20242a, 0xf7f9fb)),
+            };
+            let history_hit = state
+                .history_matches
+                .binary_search_by_key(&position, |hit| hit.position)
+                .ok();
+            let active = history_hit == Some(state.active_history_match);
+            let matches = active
+                || !state.history
+                    && !state.remote_catalog()
+                    && event.matches_preview_query(local_content_query, state.search_revision);
+            let text = CachedEventText {
+                index: event.index,
+                text: event.text.clone(),
+                highlight: history_hit.map(|hit| {
+                    EventHighlight::new(
+                        state.search_revision,
+                        active,
+                        wash(
+                            if active { 0xb57821aa } else { 0xb578215c },
+                            if active { 0xffc262db } else { 0xffd888a8 },
+                        )
+                        .into(),
+                        state.history_matches[hit].ranges.clone(),
+                    )
+                }),
+                cache: state.preview_text_cache.clone(),
+            };
+            let label = loader_event_label(
+                &event.kind,
+                event.tool_name.as_deref(),
+                provider_name,
+                self.locale,
+            );
+            let is_user = event.kind == "user";
+            return div()
+                .w_full()
+                .flex()
+                .mb(px(12.))
+                .when(is_user, |row| row.justify_end())
+                .when(!is_user, |row| row.justify_center())
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.))
+                        .border_1()
+                        .border_color(if matches { rgb(0x5b9de9) } else { border })
+                        .rounded(px(11.))
+                        .bg(background)
+                        .px(px(13.))
+                        .py(px(11.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(tone(0xb9c1cc, 0x475569))
+                                        .child(ui_text(label.to_owned()).normal_line_height()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(9.))
+                                        .text_color(tone(0x8e98a5, 0x687587))
+                                        .child(format!("#{}", event.index)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .mt(px(7.))
+                                .font_family(mono)
+                                .text_size(px(10.))
+                                .line_height(px(16.))
+                                .text_color(tone(0xd9dde3, 0x394250))
+                                .whitespace_normal()
+                                .child(text),
+                        ),
+                );
+        }
+        if let Some(message) = state.preview_empty_message(self.locale) {
+            div()
+                .min_h(px(120.))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(18.))
+                .text_center()
+                .text_size(px(11.))
+                .text_color(tone(0x77818e, 0x687587))
+                .child(ui_text(message))
+        } else {
+            unreachable!("session loader preview slot out of bounds")
+        }
+    }
+
     fn render_session_loader(
         &self,
         state: &SessionLoader,
@@ -16775,223 +17135,66 @@ impl Workspace {
             )
             .child(preview_search);
 
-        let mut events = div()
+        // The outer element retains the existing viewport ID. Padding belongs to
+        // the first/last slots so it scrolls with the content and jump targets
+        // line up with the top edge of the viewport.
+        state.sync_preview_slots(&self.dialog_controls[1]);
+        let scale = window.scale_factor().to_bits();
+        if state
+            .preview_scale
+            .replace(Some(scale))
+            .is_some_and(|previous| previous != scale)
+        {
+            let top = state.preview_list.logical_scroll_top();
+            state.reset_preview(&self.dialog_controls[1]);
+            state.preview_list.scroll_to(top);
+        }
+        let view = cx.weak_entity();
+        let preview_provider_name = if remote_catalog {
+            provider_name
+        } else {
+            "Claude"
+        };
+        let events = div()
             .id("session-loader-events")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&state.preview_scroll)
-            .px(px(events_padding))
-            .pt(px(16.))
-            .pb(px(28.));
-        if state.first_event.is_some() {
-            let label = match self.locale {
-                InterfaceLocale::Chinese => {
-                    format!("已加载 {} / {} 条", state.events.len(), state.total_events)
-                }
-                InterfaceLocale::English => {
-                    format!("Loaded {} / {}", state.events.len(), state.total_events)
-                }
-            };
-            events = events.child(
-                div().flex().justify_center().mb(px(10.)).child(
-                    div()
-                        .id("session-loader-history-status")
-                        .rounded_full()
-                        .border_1()
-                        .border_color(wash(0x5b9de926, 0x347bc82b))
-                        .bg(wash(0x181b20eb, 0xffffffeb))
-                        .px(px(9.))
-                        .py(px(5.))
-                        .text_size(px(9.))
-                        .text_color(tone(0x8490a0, 0x748091))
-                        .child(label),
-                ),
-            );
-        }
-        if state.has_earlier || state.loading_earlier {
-            let pill = div()
-                .id("session-loader-earlier")
-                .h(px(22.))
-                .px(px(9.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(999.))
-                .border_1()
-                .border_color(rgba(0x5b9de926))
-                .bg(wash(0x181b20eb, 0xffffffeb))
-                .text_size(px(9.))
-                .text_color(tone(0x8490a0, 0x748091))
-                .child(
-                    ui_text(if state.history && !state.loading_earlier {
-                        self.locale.text("载入更早内容", "Load earlier content")
-                    } else {
-                        self.locale
-                            .text(SESSION_LOADER_LOADING_EARLIER, "Loading earlier content…")
-                    })
-                    .normal_line_height(),
-                );
-            let pill = if state.loading_earlier {
-                pill.opacity(0.6)
-            } else {
-                self.button(
-                    pill.cursor_pointer().hover(move |style| {
-                        style
-                            .border_color(tone(0x3c4653, 0xcbd2dc))
-                            .text_color(tone(0xb5c0cd, 0x2d3542))
-                            .bg(wash(0xffffff0a, 0x3041570a))
-                    }),
-                    &self.dialog_controls[1],
-                    |this, _, cx| this.load_earlier_session_events(cx),
-                    cx,
-                )
-            };
-            events = events.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .mb(px(10.))
-                    .child(pill),
-            );
-        }
-        let mono = if cfg!(target_os = "macos") {
-            "SF Mono"
-        } else {
-            "Consolas"
-        };
-        let mut history_matches = state.history_matches.iter().enumerate().peekable();
-        for (position, event) in state.events.iter().enumerate() {
-            let (border, background) = match event.kind.as_str() {
-                "tool" => (tone(0x4c3d5a, 0xd8cae4), tone(0x241f2a, 0xf7f2fb)),
-                "user" => (tone(0x343b46, 0xd8dee6), tone(0x252b32, 0xeef2f6)),
-                _ => (tone(0x343b46, 0xd8dee6), tone(0x20242a, 0xf7f9fb)),
-            };
-            let history_hit = history_matches.next_if(|(_, hit)| hit.position == position);
-            let active = history_hit.is_some_and(|(index, _)| index == state.active_history_match);
-            let matches = active
-                || !state.history
-                    && !remote_catalog
-                    && !local_content_query.is_empty()
-                    && event.text.to_lowercase().contains(&local_content_query);
-            let text = if let Some((_, hit)) = history_hit {
-                let highlight = HighlightStyle {
-                    background_color: Some(
-                        wash(
-                            if active { 0xb57821aa } else { 0xb578215c },
-                            if active { 0xffc262db } else { 0xffd888a8 },
+            .flex()
+            .flex_col()
+            .child(
+                gpui::list(state.preview_list.clone(), move |item, _, cx| {
+                    let Some(entity) = view.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    let workspace = entity.read(cx);
+                    let Some(TabDialog::SessionLoader(state)) = &workspace.dialog else {
+                        return div().into_any_element();
+                    };
+                    let last = item + 1 == state.preview_item_count();
+                    let content = workspace
+                        .render_loader_preview_item(
+                            state,
+                            item,
+                            preview_provider_name,
+                            &local_content_query,
+                            &view,
                         )
-                        .into(),
-                    ),
-                    ..Default::default()
-                };
-                StyledText::new(event.text.clone())
-                    .with_highlights(hit.ranges.iter().cloned().map(|range| (range, highlight)))
-                    .into_any_element()
-            } else {
-                ui_text(event.text.clone()).into_any_element()
-            };
-            let assistant = if remote_catalog {
-                provider_name
-            } else {
-                "Claude"
-            };
-            let label = loader_event_label(
-                &event.kind,
-                event.tool_name.as_deref(),
-                assistant,
-                self.locale,
+                        // The old scroll bounds ended at the last child's border,
+                        // before its margin. Only gaps between items count.
+                        .when(last, |row| row.mb(px(0.)));
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .px(px(events_padding))
+                        .when(item == 0, |row| row.pt(px(16.)))
+                        .when(last, |row| row.pb(px(28.)))
+                        .child(content)
+                        .into_any_element()
+                })
+                .flex_1()
+                .min_h_0(),
             );
-            let is_user = event.kind == "user";
-            events = events.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .mb(px(12.))
-                    .when(is_user, |row| row.justify_end())
-                    .when(!is_user, |row| row.justify_center())
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(760.))
-                            .border_1()
-                            .border_color(if matches { rgb(0x5b9de9) } else { border })
-                            .rounded(px(11.))
-                            .bg(background)
-                            .px(px(13.))
-                            .py(px(11.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(9.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(tone(0xb9c1cc, 0x475569))
-                                            .child(ui_text(label.to_owned()).normal_line_height()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(9.))
-                                            .text_color(tone(0x8e98a5, 0x687587))
-                                            .child(format!("#{}", event.index)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .mt(px(7.))
-                                    .font_family(mono)
-                                    .text_size(px(10.))
-                                    .line_height(px(16.))
-                                    .text_color(tone(0xd9dde3, 0x394250))
-                                    .whitespace_normal()
-                                    .child(text),
-                            ),
-                    ),
-            );
-        }
-        if let Some(message) = if state.loading_detail {
-            Some(
-                self.locale
-                    .text(SESSION_LOADER_LOADING_PREVIEW, "Loading the preview…"),
-            )
-        } else if state.history && state.error.is_none() && state.events.is_empty() {
-            Some(self.locale.text(
-                "当前会话还没有可显示的历史内容",
-                "This session has no history to show yet",
-            ))
-        } else {
-            (state.first_event.is_some() && state.events.is_empty()).then_some(self.locale.text(
-                SESSION_LOADER_NO_HISTORY,
-                "This session has no history to show yet",
-            ))
-        } {
-            events = events.child(
-                div()
-                    .min_h(px(120.))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(px(18.))
-                    .text_center()
-                    .text_size(px(11.))
-                    .text_color(tone(0x77818e, 0x687587))
-                    .child(ui_text(message)),
-            );
-        }
 
         let mut hit_rows = Vec::with_capacity(state.search_hits.len());
         for hit in &state.search_hits {

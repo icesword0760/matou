@@ -1182,7 +1182,7 @@ mod workspace {
             assert!(input.search_style);
             assert!(state.loading_list);
             assert!(state.list_scroll.bounds().size.width >= px(220.));
-            assert!(state.preview_scroll.bounds().size.width > px(250.));
+            assert!(state.preview_list.viewport_bounds().size.width > px(250.));
             assert_eq!(SESSION_LOADER_TITLE, "载入 Claude Code 会话");
             assert_eq!(SESSION_LOADER_LOADING_MORE, "正在载入更多会话…");
         }
@@ -1229,7 +1229,7 @@ mod workspace {
             assert_eq!(SESSION_LOADER_LOADING_EARLIER, "正在载入更早内容…");
             if !indices.is_empty() {
                 assert_eq!(
-                    state.preview_scroll.children_count(),
+                    state.preview_list.item_count(),
                     indices.len() + usize::from(earlier) + usize::from(state.first_event.is_some())
                 );
             }
@@ -1320,13 +1320,112 @@ mod workspace {
             assert_eq!(hit.event_index, event_index);
             let event = &state.events[hit.position];
             assert_eq!(&event.text[hit.ranges[0].clone()], "祖先");
-            let scroll = &state.preview_scroll;
-            let position = hit.position
-                + usize::from(state.first_event.is_some())
-                + usize::from(state.has_earlier);
-            let row = scroll.bounds_for_item(position).unwrap();
-            assert!(row.top() + scroll.offset().y < scroll.bounds().bottom());
-            assert!(row.bottom() + scroll.offset().y > scroll.bounds().top());
+            let list = &state.preview_list;
+            let row = list
+                .bounds_for_item(state.preview_prefix_count() + hit.position)
+                .unwrap();
+            assert!(row.top() < list.viewport_bounds().bottom());
+            assert!(row.bottom() > list.viewport_bounds().top());
+        }
+
+        pub(super) fn scroll_perf_viewport(&self) -> Bounds<Pixels> {
+            self.loader().preview_list.viewport_bounds()
+        }
+
+        pub(super) fn scroll_perf_position(&self) -> ListOffset {
+            self.loader().preview_list.logical_scroll_top()
+        }
+
+        pub(super) fn assert_history_window(
+            &self,
+            count: usize,
+            first_visible: Option<usize>,
+            at_end: bool,
+        ) {
+            let state = self.loader();
+            let list = &state.preview_list;
+            assert_eq!(state.events.len(), count);
+            assert_eq!(list.item_count(), state.preview_item_count());
+            let measured = (0..list.item_count())
+                .filter(|ix| list.bounds_for_item(*ix).is_some())
+                .count();
+            assert!(
+                measured < 30,
+                "{measured} items measured at once for {count} events"
+            );
+            if let Some(index) = first_visible {
+                let position = state
+                    .events
+                    .iter()
+                    .position(|event| event.index == index)
+                    .unwrap();
+                let bounds = list
+                    .bounds_for_item(state.preview_prefix_count() + position)
+                    .unwrap();
+                assert_eq!(bounds.top(), list.viewport_bounds().top(), "event {index}");
+            }
+            if at_end {
+                let last = list.bounds_for_item(list.item_count() - 1).unwrap();
+                assert_eq!(
+                    last.bottom(),
+                    list.viewport_bounds().bottom(),
+                    "initial bottom"
+                );
+                assert!(list.logical_scroll_top().item_ix > 0);
+            } else if count < 4 {
+                assert_eq!(
+                    list.logical_scroll_top().item_ix,
+                    0,
+                    "short preview starts at the top"
+                );
+                assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
+            }
+            println!("history preview | {count} events, {measured} measured at/after current top");
+        }
+
+        pub(super) fn assert_earlier_visible(&self, window: &Window) {
+            let state = self.loader();
+            let list = &state.preview_list;
+            let bounds = list
+                .bounds_for_item(usize::from(state.first_event.is_some()))
+                .unwrap();
+            assert!(self.dialog_controls[1].is_focused(window));
+            assert!(bounds.top() >= list.viewport_bounds().top());
+            assert!(bounds.bottom() <= list.viewport_bounds().bottom());
+        }
+
+        #[cfg(debug_assertions)]
+        pub(super) fn begin_preview_paint_probe(&self) {
+            self.loader().preview_text_cache.borrow_mut().probe = Some(Default::default());
+        }
+
+        #[cfg(debug_assertions)]
+        pub(super) fn read_preview_paint_probe(&self) -> (usize, usize, usize) {
+            let work = self
+                .loader()
+                .preview_text_cache
+                .borrow_mut()
+                .probe
+                .take()
+                .unwrap();
+            (work.shapes, work.hits, work.rows)
+        }
+
+        #[cfg(debug_assertions)]
+        pub(super) fn assert_history_highlight(&self, event: usize, active: bool) {
+            let rgba_value = match (self.wiring_dark(), active) {
+                (true, true) => 0xb57821aa,
+                (true, false) => 0xb578215c,
+                (false, true) => 0xffc262db,
+                (false, false) => 0xffd888a8,
+            };
+            assert_eq!(
+                self.loader()
+                    .preview_text_cache
+                    .borrow()
+                    .last_highlight_color(event),
+                Some(rgba(rgba_value).into()),
+            );
         }
 
         pub(super) fn loader_probe_list_range(&self) -> (usize, Pixels, Pixels, Point<Pixels>) {
@@ -1394,7 +1493,7 @@ mod workspace {
             assert!(!state.loading_detail);
             assert!(state.events.is_empty() && state.error.is_none());
             assert_eq!(
-                state.preview_scroll.children_count(),
+                state.preview_list.item_count(),
                 1 + usize::from(state.first_event.is_some())
             );
         }
@@ -2635,6 +2734,16 @@ mod probe {
         position: Point<Pixels>,
         kind: NSEventType,
     ) {
+        send_probe_mouse(window, cx, position, kind, (-130, -100, true));
+    }
+
+    fn send_probe_mouse<V: Render>(
+        window: WindowHandle<V>,
+        cx: &mut AsyncApp,
+        position: Point<Pixels>,
+        kind: NSEventType,
+        (wheel_y, wheel_x, precise): (i32, i32, bool),
+    ) {
         use cocoa::{
             appkit::{NSEvent, NSEventModifierFlags},
             base::{id, nil},
@@ -2692,10 +2801,14 @@ mod probe {
             if kind == NSEventType::NSScrollWheel {
                 let event = CGEventCreateScrollWheelEvent2(
                     std::ptr::null(),
-                    ScrollEventUnit::PIXEL,
+                    if precise {
+                        ScrollEventUnit::PIXEL
+                    } else {
+                        ScrollEventUnit::LINE
+                    },
                     2,
-                    -130,
-                    -100,
+                    wheel_y,
+                    wheel_x,
                     0,
                 );
                 assert!(!event.is_null());
@@ -8666,7 +8779,290 @@ mod probe {
         // The app's runloop paints and handles real input for the visible probe.
     }
 
+    fn history_scroll_event(index: usize) -> serde_json::Value {
+        use serde_json::json;
+
+        let text = if index == 1 {
+            String::new()
+        } else if index == 2 {
+            "\n\n".into()
+        } else if index == 3 {
+            "组合字素 e\u{301} 和 emoji 👩‍💻".into()
+        } else if index == 598 {
+            let mixed = "### 执行结果 / Build summary\n- 状态正常 · checked 12 files\n- 路径 **src/main.rs**\n";
+            let mut text = mixed.repeat(800);
+            // Keep one long logical line to exercise clipping of soft wraps.
+            text.push_str(&"aZ3比对".repeat((102_400 - text.len()) / "aZ3比对".len()));
+            assert!((100_000..=102_400).contains(&text.len()));
+            text
+        } else {
+            let mut text =
+                format!("消息 {index} · Workspace check: 检查修改、读取日志和保存结果。\n");
+            if matches!(index, 450 | 452 | 530) {
+                text.push_str("历史探针命中 祖先");
+            }
+            text.push_str(&"计划 / Plan: 完成检查后继续下一步。  status: OK\n".repeat(index % 6));
+            text
+        };
+        json!({
+            "index": index,
+            "kind": if index == 598 || index % 5 == 0 { "tool" } else if index % 2 == 0 { "assistant" } else { "user" },
+            "toolName": (index == 598).then_some("Read"),
+            "text": text
+        })
+    }
+
+    fn history_scroll_graph(fixture: &Fixture) -> serde_json::Value {
+        use serde_json::json;
+
+        let Event::Graph(mut graph) = fixture.graph_event() else {
+            unreachable!();
+        };
+        let card = graph["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| node["sessionId"] == PEER)
+            .unwrap();
+        card["currentMode"] = json!("claude-code");
+        card["historyProviderSessionId"] = json!("scroll-preview");
+        graph
+    }
+
+    fn deliver_history_scroll_page(
+        window: WindowHandle<Workspace>,
+        cx: &mut AsyncApp,
+        fixture: &Fixture,
+        start: usize,
+        end: usize,
+        total: usize,
+    ) {
+        use serde_json::json;
+
+        let mut graph = history_scroll_graph(fixture);
+        let cwd = window.update(cx, |view, _, _| view.loader_cwd()).unwrap();
+        graph["providerSessionDetailResults"] = json!([{
+            "cwd": cwd,
+            "providerSessionId": "scroll-preview",
+            "events": (start..=end).map(history_scroll_event).collect::<Vec<_>>(),
+            "page": {
+                "startEventIndex": start,
+                "endEventIndex": end + 1,
+                "total": total,
+                "hasEarlier": start > 1,
+                "hasLater": end < total,
+            },
+        }]);
+        deliver(window, cx, Event::Graph(graph));
+        draw(window, cx);
+    }
+
+    fn open_history_scroll_fixture(
+        cx: &mut AsyncApp,
+        fixture: &Fixture,
+        history: bool,
+    ) -> (WindowHandle<Workspace>, ProbeReceiver) {
+        use serde_json::json;
+
+        let (window, sink) = open_hidden(cx, 1200.);
+        deliver(window, cx, fixture.event(true));
+        let mut graph = history_scroll_graph(fixture);
+        deliver(window, cx, Event::Graph(graph.clone()));
+        draw(window, cx);
+        window
+            .update(cx, |view, window, cx| {
+                view.open_visible_loader(history, false, window, cx);
+            })
+            .unwrap();
+        if !history {
+            let cwd = window.update(cx, |view, _, _| view.loader_cwd()).unwrap();
+            graph["providerSessionCatalogResults"] = json!([{
+                "cwd": cwd,
+                "sessions": [{
+                    "providerSessionId": "scroll-preview", "title": "滚动验收 / Scroll preview",
+                    "permissionMode": "default", "messageCount": 600, "updatedAt": 0,
+                }],
+            }]);
+            deliver(window, cx, Event::Graph(graph));
+        }
+        (window, sink)
+    }
+
+    fn history_scroll_frame(
+        window: WindowHandle<Workspace>,
+        cx: &mut AsyncApp,
+        wheel_y: i32,
+        precise: bool,
+    ) -> f64 {
+        let position = window
+            .update(cx, |view, _, _| view.scroll_perf_viewport().center())
+            .unwrap();
+        let start = std::time::Instant::now();
+        send_probe_mouse(
+            window,
+            cx,
+            position,
+            NSEventType::NSScrollWheel,
+            (wheel_y, 0, precise),
+        );
+        // This example has GPUI test-support enabled. Dispatch flushes effects
+        // and synchronously draws the dirty window before returning.
+        start.elapsed().as_secs_f64() * 1000.
+    }
+
+    fn measure_history_scroll_frames(window: WindowHandle<Workspace>, cx: &mut AsyncApp) {
+        for _ in 0..8 {
+            history_scroll_frame(window, cx, 80, true);
+        }
+        let mut samples: Vec<_> = (0..48)
+            .map(|_| history_scroll_frame(window, cx, 80, true))
+            .collect();
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "history scroll | debug assertions={} | 1200x780 pt, 200 events, 102 KB tool output, 48 frames | p50={:.2} ms p95={:.2} ms max={:.2} ms",
+            cfg!(debug_assertions),
+            samples[24],
+            samples[45],
+            samples[47],
+        );
+    }
+
+    fn verify_history_scroll_performance(cx: &mut AsyncApp) {
+        let fixture = Fixture::new();
+        let (window, _sink) = open_history_scroll_fixture(cx, &fixture, true);
+        deliver_history_scroll_page(window, cx, &fixture, 401, 600, 600);
+        let before = window
+            .update(cx, |view, _, _| {
+                view.assert_history_window(200, None, true);
+                #[cfg(debug_assertions)]
+                view.begin_preview_paint_probe();
+                view.scroll_perf_position()
+            })
+            .unwrap();
+        measure_history_scroll_frames(window, cx);
+        let after = window
+            .update(cx, |view, _, _| view.scroll_perf_position())
+            .unwrap();
+        assert_eq!(
+            after.item_ix, before.item_ix,
+            "all sampled frames traverse one event"
+        );
+        assert_eq!(before.offset_in_item - after.offset_in_item, px(80. * 56.));
+        #[cfg(debug_assertions)]
+        {
+            let (shapes, hits, rows) = window
+                .update(cx, |view, _, _| view.read_preview_paint_probe())
+                .unwrap();
+            assert!(
+                shapes <= 2 && hits >= 56,
+                "expected warm layouts: {shapes} shapes, {hits} hits"
+            );
+            assert!(
+                (56..=56 * 46).contains(&rows),
+                "painted {rows} rows in 56 frames"
+            );
+            println!(
+                "history scroll | {shapes} shapes, {hits} cache hits, {:.1} visible rows/frame",
+                rows as f64 / 56.
+            );
+        }
+
+        // Exercise both Enter and Space on a button that starts far above the viewport.
+        for (key, start, end, anchor, count) in
+            [("enter", 201, 400, 401, 400), ("space", 1, 200, 201, 600)]
+        {
+            window
+                .update(cx, |view, window, _| view.focus_loader_control(0, window))
+                .unwrap();
+            draw(window, cx);
+            press(window, cx, "tab");
+            press(window, cx, "tab");
+            draw(window, cx);
+            window
+                .update(cx, |view, window, _| view.assert_earlier_visible(window))
+                .unwrap();
+            if key == "space" {
+                // The native helper dispatches both key-down and key-up.
+                press_native_key(window, cx, " ", 49);
+            } else {
+                press(window, cx, key);
+            }
+            deliver_history_scroll_page(window, cx, &fixture, start, end, 600);
+            window
+                .update(cx, |view, _, _| {
+                    view.assert_history_window(count, Some(anchor), false)
+                })
+                .unwrap();
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                view.history_search("历史探针命中", window, cx)
+            })
+            .unwrap();
+        draw(window, cx);
+        window
+            .update(cx, |view, _, _| {
+                view.assert_history_window(600, Some(450), false);
+                #[cfg(debug_assertions)]
+                {
+                    view.assert_history_highlight(450, true);
+                    view.assert_history_highlight(452, false);
+                }
+            })
+            .unwrap();
+        press(window, cx, "tab");
+        press(window, cx, "tab");
+        press(window, cx, "enter"); // Down
+        draw(window, cx);
+        window
+            .update(cx, |view, _, _| {
+                view.assert_history_window(600, Some(452), false);
+                #[cfg(debug_assertions)]
+                view.assert_history_highlight(452, true);
+            })
+            .unwrap();
+        press(window, cx, "shift-tab");
+        press(window, cx, "enter"); // Up
+        draw(window, cx);
+        window
+            .update(cx, |view, _, _| {
+                view.assert_history_window(600, Some(450), false);
+                #[cfg(debug_assertions)]
+                view.assert_history_highlight(452, false);
+            })
+            .unwrap();
+        #[cfg(debug_assertions)]
+        {
+            window
+                .update(cx, |view, _, _| view.begin_preview_paint_probe())
+                .unwrap();
+            history_scroll_frame(window, cx, -1, false);
+            let (shapes, hits, rows) = window
+                .update(cx, |view, _, _| view.read_preview_paint_probe())
+                .unwrap();
+            assert!(
+                (1..40).contains(&(shapes + hits)),
+                "{shapes} shapes, {hits} hits"
+            );
+            println!(
+                "history preview | 600 events, {} layout requests and {rows} rows for one wheel frame",
+                shapes + hits
+            );
+        }
+
+        let (preview, _sink) = open_history_scroll_fixture(cx, &fixture, false);
+        deliver_history_scroll_page(preview, cx, &fixture, 1, 3, 3);
+        preview
+            .update(cx, |view, _, _| view.assert_history_window(3, None, false))
+            .unwrap();
+        println!(
+            "history preview | earlier button Enter/Space, both prepend anchors, search and load-session preview passed"
+        );
+    }
+
     pub(super) fn run() {
+        let history_scroll_perf = std::env::args().any(|arg| arg == "--history-scroll-perf");
         let locale_only = std::env::args().any(|arg| arg == "--locale-layout");
         let footer_only = std::env::args().any(|arg| arg == "--footer-base");
         let instructions_only = std::env::args().any(|arg| arg == "--project-instructions");
@@ -8696,6 +9092,13 @@ mod probe {
             .unwrap_or(900.);
         let show_english = std::env::args().any(|arg| arg == "--english");
         Application::new().with_assets(NativeAssets).run(move |cx| {
+            if history_scroll_perf {
+                cx.spawn(async |cx| {
+                    verify_history_scroll_performance(cx);
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+                return;
+            }
             if feedback_only {
                 cx.spawn(async |cx| {
                     verify_terminal_recovery_feedback(cx);

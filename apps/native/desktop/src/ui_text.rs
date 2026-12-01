@@ -2,6 +2,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use gpui::{prelude::*, *};
 #[cfg(target_os = "macos")]
+use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(IntoElement)]
@@ -189,7 +191,7 @@ impl Element for TrackedStyledText {
 }
 
 #[cfg(target_os = "macos")]
-struct UiFonts {
+pub(crate) struct UiFonts {
     style: TextStyle,
     size: Pixels,
     primary: Font,
@@ -200,8 +202,11 @@ struct UiFonts {
 
 #[cfg(target_os = "macos")]
 impl UiFonts {
-    fn new(window: &Window) -> Self {
-        let style = window.text_style();
+    pub(crate) fn new(window: &Window) -> Self {
+        Self::from_style(window.text_style(), window)
+    }
+
+    pub(crate) fn from_style(style: TextStyle, window: &Window) -> Self {
         let mut primary = style.font();
         // font-kit maps Apple's Medium trait (0.23) to 530, so requesting CSS
         // 500 otherwise selects Regular. Match the frozen browser's Medium face.
@@ -223,16 +228,24 @@ impl UiFonts {
         }
     }
 
-    fn runs(&self, text: &str, window: &Window) -> Vec<TextRun> {
+    pub(crate) fn runs(&self, text: &str, window: &Window) -> Vec<TextRun> {
         let system = window.text_system();
         let mut runs: Vec<TextRun> = Vec::new();
+        let mut primary = GlyphCoverage::default();
+        let mut fallback = GlyphCoverage::default();
         for grapheme in text.graphemes(true) {
             let missing = grapheme.chars().any(|ch| {
-                !ch.is_control() && system.advance(self.primary_id, self.size, ch).is_err()
+                !ch.is_control()
+                    && !primary.supports(ch, || {
+                        system.advance(self.primary_id, self.size, ch).is_ok()
+                    })
             });
             let covered = missing
                 && grapheme.chars().all(|ch| {
-                    ch.is_control() || system.advance(self.fallback_id, self.size, ch).is_ok()
+                    ch.is_control()
+                        || fallback.supports(ch, || {
+                            system.advance(self.fallback_id, self.size, ch).is_ok()
+                        })
                 });
             let face = if covered {
                 &self.fallback
@@ -262,6 +275,38 @@ impl UiFonts {
         let ascent = (system.ascent(id, self.size) * scale).round();
         let descent = px((f32::from(system.descent(id, self.size)).abs() * scale).round());
         (ascent, descent)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct GlyphCoverage {
+    // Zero is unknown, one is missing, and two is covered.
+    ascii: [u8; 128],
+    other: HashMap<char, bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for GlyphCoverage {
+    fn default() -> Self {
+        Self {
+            ascii: [0; 128],
+            other: HashMap::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl GlyphCoverage {
+    fn supports(&mut self, ch: char, probe: impl FnOnce() -> bool) -> bool {
+        if ch.is_ascii() {
+            let entry = &mut self.ascii[ch as usize];
+            if *entry == 0 {
+                *entry = 1 + u8::from(probe());
+            }
+            *entry == 2
+        } else {
+            *self.other.entry(ch).or_insert_with(probe)
+        }
     }
 }
 
