@@ -1,3 +1,4 @@
+use matou_native_core::fork_source::{ForkDisabledReason, RestoreFailure};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -847,6 +848,7 @@ struct BranchDialog {
     scene_id: String,
     session_id: String,
     source_title: String,
+    binding_id: Option<String>,
     placement: ForkPlacement,
     worktree_mode: ForkWorktreeMode,
     input: Entity<RenameInput>,
@@ -857,26 +859,60 @@ struct BranchDialog {
 }
 
 impl BranchDialog {
-    fn copy(&self) -> (&'static str, String, &'static str) {
+    fn copy(&self, locale: InterfaceLocale) -> (&'static str, String, &'static str) {
         let title = match self.placement {
-            ForkPlacement::Child => "创建子会话分支",
-            ForkPlacement::Sibling => "创建同级分支",
-            ForkPlacement::Peer => "Fork 会话",
+            ForkPlacement::Child => locale.text("创建子会话分支", "Create child branch"),
+            ForkPlacement::Sibling => locale.text("创建同级分支", "Create sibling branch"),
+            ForkPlacement::Peer => locale.text("Fork 会话", "Fork session"),
         };
-        if self.placement == ForkPlacement::Peer {
-            (
-                title,
-                format!("复制“{}”的当前对话并加入当前列表", self.source_title),
+        let source = &self.source_title;
+        let peer = self.placement == ForkPlacement::Peer;
+        let description = match (locale, peer) {
+            (InterfaceLocale::Chinese, true) => format!("复制“{source}”的当前对话并加入当前列表"),
+            (InterfaceLocale::Chinese, false) => format!("从“{source}”继续一条独立工作路径"),
+            (InterfaceLocale::English, true) => format!("Copy the conversation from \"{source}\" into this list"),
+            (InterfaceLocale::English, false) => format!("Start a separate branch from \"{source}\""),
+        };
+        let hint = if peer {
+            locale.text(
                 "和当前会话使用同一目录，适合连续处理同一份改动",
+                "Continue working on the same files in this session's directory",
             )
         } else {
-            (
-                title,
-                format!("从“{}”继续一条独立工作路径", self.source_title),
+            locale.text(
                 "和父会话使用同一目录，适合连续处理同一份改动",
+                "Continue working on the same files in the source session's directory",
             )
-        }
+        };
+        (title, description, hint)
     }
+}
+
+fn fork_source_unavailable(node: &Value) -> bool {
+    !node["archivedAt"].is_null()
+        || !node["detachedWindowId"].is_null()
+        || node["forkSourceMounted"] == false
+}
+
+fn fork_node_readiness(node: &Value) -> Option<ForkDisabledReason> {
+    ForkDisabledReason::from_value(&node["forkDisabledReason"]).or_else(|| {
+        use ForkDisabledReason::*;
+        (node["canFork"] != true).then(|| match node["providerRestoreState"].as_str() {
+            Some("restoring") => Restoring,
+            Some("failed") => match RestoreFailure::classify(
+                node["providerRestoreError"].as_str().unwrap_or_default(),
+            ) {
+                RestoreFailure::HistoryMissing => HistoryMissing,
+                _ => HistoryUnverified,
+            },
+            _ if card_history_provider(node).is_none() => UnsupportedType,
+            _ => match node["workStatus"].as_str() {
+                Some("running") => ReplyInProgress,
+                Some("needs-input") => NeedsInput,
+                _ => NeedsFirstReply,
+            },
+        })
+    })
 }
 
 struct ForkAccess {
@@ -908,29 +944,26 @@ fn fork_failure_copy(node: &Value) -> Option<(&'static str, Option<&str>)> {
     let error = progress["error"]
         .as_str()
         .or_else(|| node["forkError"].as_str());
-    if error.is_some_and(|error| {
-        error
-            .split(['\n', '\r', '\u{2028}', '\u{2029}'])
-            .any(|line| {
-                let line = line.to_ascii_lowercase();
-                line.contains("provider session not found")
-                    || line.contains("no conversation found")
-                    || line
-                        .split_once("conversation")
-                        .is_some_and(|(_, rest)| rest.contains("not found"))
+    Some(("分支创建失败", error))
+}
+
+fn localized_fork_failure(
+    node: &Value,
+    locale: InterfaceLocale,
+) -> Option<(&'static str, Option<&str>)> {
+    let (_, detail) = fork_failure_copy(node)?;
+    let title = locale.text("分支创建失败", "Could not create branch");
+    let reason = ForkDisabledReason::from_value(&node["forkFailureReason"])
+        .or_else(|| {
+            detail.and_then(|error| match RestoreFailure::classify(error) {
+                RestoreFailure::HistoryMissing => Some(ForkDisabledReason::HistoryMissing),
+                RestoreFailure::IdentityMismatch => Some(ForkDisabledReason::HistoryUnverified),
+                _ => None,
             })
-    }) {
-        Some((
-            "父会话已失效",
-            Some(if node["currentMode"] == "antigravity" {
-                "原 Antigravity 对话身份已失效，本次分支没有创建成功。请返回父会话继续，或移除此失败节点后新建空会话。"
-            } else {
-                "原 Claude Code 对话身份已失效，本次分支没有创建成功。请返回父会话继续，或移除此失败节点后新建空会话。"
-            }),
-        ))
-    } else {
-        Some(("分支创建失败", error))
-    }
+        })
+        .map(|reason| reason.message(locale, false))
+        .or_else(|| detail.map(|error| fork_error_text(error, locale)));
+    Some((title, reason))
 }
 
 struct ForkProgressCopy {
@@ -5869,7 +5902,14 @@ impl Workspace {
             }
         });
         if invalid {
+            let fork = matches!(self.dialog, Some(TabDialog::Branch(_)));
             self.close_dialog(window, cx);
+            if fork {
+                self.show_fork_readiness(
+                    ForkDisabledReason::SourceUnavailable.message(self.locale, false),
+                    cx,
+                );
+            }
         }
     }
     fn apply_workspaces(&mut self, workspaces: Vec<HierarchyWorkspace>, cx: &mut Context<Self>) {
@@ -11730,54 +11770,53 @@ impl Workspace {
         }
     }
 
+    fn fork_source_node(&self, id: &str, placement: ForkPlacement) -> Option<&Value> {
+        let node = self.graph_node(id)?;
+        if placement == ForkPlacement::Sibling {
+            self.graph_node(session_levels::parent_id(node)?)
+        } else {
+            Some(node)
+        }
+    }
+
     fn fork_access(&self, id: &str, placement: ForkPlacement) -> Option<ForkAccess> {
         let node = self.graph_node(id)?;
         if !node["archivedAt"].is_null() || !node["detachedWindowId"].is_null() {
             return None;
         }
-        let source = if placement == ForkPlacement::Sibling {
-            self.graph_node(session_levels::parent_id(node)?)?
-        } else {
-            node
-        };
-        if !source["archivedAt"].is_null()
-            || (placement != ForkPlacement::Sibling && card_history_provider(source).is_none())
-            || (placement == ForkPlacement::Peer
-                && source["currentMode"] == "antigravity"
-                && fork_failure_copy(source).is_some())
+        let parent = placement == ForkPlacement::Sibling;
+        if (parent && session_levels::parent_id(node).is_none())
+            || (!parent && card_history_provider(node).is_none())
         {
             return None;
         }
-        let readiness = (source["canFork"] != true).then(|| {
-            if placement == ForkPlacement::Sibling {
-                self.locale.text(
-                    "父会话完成首轮回复后即可创建兄弟分支",
-                    "Wait for the parent session to finish its first reply before forking.",
-                )
-            } else if matches!(
-                source["workStatus"].as_str(),
-                Some("running" | "starting" | "needs-input")
-            ) {
-                "当前回复完成后即可 Fork"
+        let reason = match self.fork_source_node(id, placement) {
+            Some(source) if fork_source_unavailable(source) => Some(if parent {
+                ForkDisabledReason::ParentUnavailable
             } else {
-                match source["currentMode"].as_str() {
-                    Some("codex") => self.locale.text(
-                        "在当前会话输入一次，并等待 Codex 完成回复后，即可创建分支",
-                        "Send a message and wait for Codex to finish replying before forking.",
-                    ),
-                    Some("antigravity") => self.locale.text(
-                        "在当前会话输入一次，并等待 Antigravity 完成回复后，即可创建分支",
-                        "Send a message and wait for Antigravity to finish replying before forking.",
-                    ),
-                    _ => "在当前会话输入一次，并等待 Claude Code 完成回复后，即可创建分支",
+                ForkDisabledReason::SourceUnavailable
+            }),
+            Some(source) => {
+                let source_id = source["sessionId"].as_str().unwrap_or(id);
+                let recovery = self.recovery.get(source_id);
+                // The initial terminal attachment can say Restoring before its
+                // first frame, even when the binding is already parked as failed.
+                if matches!(recovery, Some(RecoveryState::Restarting(_)))
+                    || source["providerRestoreState"] != "failed"
+                        && matches!(recovery, Some(RecoveryState::Restoring))
+                {
+                    Some(ForkDisabledReason::Restoring)
+                } else {
+                    fork_node_readiness(source)
                 }
             }
-        });
+            None => Some(ForkDisabledReason::ParentUnavailable),
+        };
         Some(ForkAccess {
             blocked: self
                 .fork_connection_blocked_reason()
-                .or_else(|| self.card_action_blocked_reason(id, node)),
-            readiness,
+                .or_else(|| self.card_mutation_blocked_reason(id, node)),
+            readiness: reason.map(|reason| reason.message(self.locale, parent)),
         })
     }
 
@@ -11840,32 +11879,27 @@ impl Workspace {
         let Some(access) = self.fork_access(id, placement) else {
             return;
         };
-        if access.blocked.is_some() {
-            return;
-        }
-        if let Some(reason) = access.readiness {
+        if let Some(reason) = access.blocked.or(access.readiness) {
             self.show_fork_readiness(reason, cx);
             return;
         }
-        let Some((scene_id, node)) = self.active_scene_id().zip(self.graph_node(id)) else {
+        let Some((scene_id, source)) = self
+            .active_scene_id()
+            .zip(self.fork_source_node(id, placement))
+        else {
             return;
         };
-        let source = if placement == ForkPlacement::Sibling {
-            session_levels::parent_id(node)
-                .and_then(|parent| self.graph_node(parent))
-                .unwrap_or(node)
-        } else {
-            node
-        };
         let input_dark = self.wiring_dark();
+        let placeholder = self.locale.text("例如：修复登录流程", "For example, fix login");
         let state = BranchDialog {
             scene_id: scene_id.into(),
             session_id: id.into(),
             source_title: source["title"].as_str().unwrap_or_default().into(),
+            binding_id: source["forkBindingId"].as_str().map(str::to_owned),
             placement,
             worktree_mode,
             input: cx.new(|cx| {
-                let mut input = RenameInput::session_loader_search("例如：修复登录流程", cx);
+                let mut input = RenameInput::session_loader_search(placeholder, cx);
                 set_branch_input_colors(&mut input, input_dark);
                 input
             }),
@@ -11914,18 +11948,38 @@ impl Workspace {
             return;
         }
         let name = trim_name(&input.text);
+        let parent = state.placement == ForkPlacement::Sibling;
         let error = if name.is_empty() {
-            Some("请输入分支名称")
+            Some(self.locale.text("请输入分支名称", "Enter a branch name."))
         } else if name.chars().count() > FORK_NAME_LIMIT {
-            Some("分支名称最多 64 个字符")
+            Some(self.locale.text(
+                "分支名称最多 64 个字符",
+                "The branch name can have up to 64 characters.",
+            ))
+        } else if self.active_scene_id() != Some(state.scene_id.as_str()) {
+            Some(ForkDisabledReason::SourceUnavailable.message(self.locale, parent))
         } else {
             match self.fork_access(&state.session_id, state.placement) {
-                Some(access) => access.blocked.or(access.readiness),
-                None => Some(if state.placement == ForkPlacement::Sibling {
-                    "完成首轮 AI 对话后可创建分支"
-                } else {
-                    "当前终端仍在恢复"
+                Some(access) => access.blocked.or(access.readiness).or_else(|| {
+                    let current_id = self
+                        .fork_source_node(&state.session_id, state.placement)
+                        .and_then(|source| source["forkBindingId"].as_str());
+                    (state.binding_id.as_deref() != current_id)
+                        .then_some(ForkDisabledReason::SourceChanged.message(self.locale, parent))
                 }),
+                None => Some(
+                    if self
+                        .graph_node(&state.session_id)
+                        .is_none_or(fork_source_unavailable)
+                    {
+                        ForkDisabledReason::SourceUnavailable
+                    } else if parent {
+                        ForkDisabledReason::ParentUnavailable
+                    } else {
+                        ForkDisabledReason::UnsupportedType
+                    }
+                    .message(self.locale, parent),
+                ),
             }
         };
         let result = if let Some(error) = error {
@@ -11937,6 +11991,7 @@ impl Workspace {
                     Command::ForkSession {
                         scene_id: state.scene_id.clone(),
                         source_session_id: state.session_id.clone(),
+                        expected_binding_id: state.binding_id.clone(),
                         placement: state.placement,
                         name: name.to_owned(),
                         worktree_mode: state.worktree_mode,
@@ -12063,7 +12118,15 @@ impl Workspace {
                 && result["submissionKey"] == state.submission_key
             {
                 if let Some(error) = error {
-                    state.error = Some(fork_error_text(error, self.locale).into());
+                    state.error = Some(
+                        ForkDisabledReason::from_value(&result["forkDisabledReason"])
+                            .map(|reason| {
+                                reason
+                                    .message(self.locale, state.placement == ForkPlacement::Sibling)
+                            })
+                            .unwrap_or_else(|| fork_error_text(error, self.locale))
+                            .into(),
+                    );
                     state.submitting = false;
                     window.focus(&state.input.read(cx).focus);
                 } else if let Some(id) = result["sessionId"].as_str() {
@@ -17901,9 +17964,18 @@ impl Workspace {
         let sibling = placement == ForkPlacement::Sibling;
         let access = self.fork_access(id, placement)?;
         let (role, title) = if sibling {
-            ("sibling", "从共同父会话 Fork 兄弟分支")
+            (
+                "sibling",
+                self.locale.text(
+                    "从共同父会话 Fork 兄弟分支",
+                    "Fork a sibling from the parent session",
+                ),
+            )
         } else {
-            ("child", "创建子分支")
+            (
+                "child",
+                self.locale.text("创建子分支", "Create a child branch"),
+            )
         };
         let tooltip = access.blocked.or(access.readiness).unwrap_or(title);
         let button = fork_header_button(
@@ -17917,8 +17989,14 @@ impl Workspace {
         .children(workspace_wiring::wiring_probe_bounds(format!(
             "fork-{role}-{id}"
         )));
-        Some(if access.blocked.is_some() {
-            button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        Some(if let Some(reason) = access.blocked {
+            button.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.show_fork_readiness(reason, cx);
+                    cx.stop_propagation();
+                }),
+            )
         } else {
             let id = id.to_owned();
             self.button(
@@ -17940,8 +18018,7 @@ impl Workspace {
         action_bounds: &CardActionBounds,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let (title, reason) = fork_failure_copy(node)?;
-        let reason = reason.map(|error| fork_error_text(error, self.locale));
+        let (title, reason) = localized_fork_failure(node, self.locale)?;
         let retry = self.fork_retries.get(id);
         let pending = matches!(retry, Some(ForkRetry::Pending));
         let error = match retry {
@@ -17999,7 +18076,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dark = self.wiring_dark();
-        let (title, description, hint) = state.copy();
+        let (title, description, hint) = state.copy(self.locale);
         let input = state.input.read(cx);
         let focused = input.focus.is_focused(window);
         let count = trim_name(&input.text).chars().count();
@@ -18041,11 +18118,12 @@ impl Workspace {
                 |field| field.child(state.input.clone()),
             );
         let close = fork_dialog_close(dark);
-        let cancel =
-            fork_dialog_button("fork-dialog-cancel", "取消", false, state.submitting, dark);
+        let cancel = fork_dialog_button(
+            "fork-dialog-cancel", self.locale.text("取消", "Cancel"), false, state.submitting, dark,
+        );
         let confirm = fork_dialog_button(
             "fork-dialog-confirm",
-            "创建分支",
+            self.locale.text("创建分支", "Create branch"),
             true,
             state.submitting,
             dark,
@@ -18061,10 +18139,16 @@ impl Workspace {
         };
         let panel = fork_dialog_panel(
             window.viewport_size().width,
+            self.locale,
             title,
             &description,
             hint,
             state.worktree_mode == ForkWorktreeMode::New,
+            fork_worktree_disabled_copy(
+                self.fork_source_node(&state.session_id, state.placement)
+                    .is_some_and(|source| !source["git"].is_null()),
+                self.locale,
+            ),
             count,
             state.submitting,
             state.error.as_deref(),
@@ -24017,8 +24101,16 @@ const FORK_USE_CURRENT_WORKTREE: &str = "使用当前工作树";
 const FORK_USE_NEW_WORKTREE: &str = "从新工作树创建";
 /// `sessionCanvas.branchDialog.newWorktreeHint`.
 const FORK_NEW_WORKTREE_HINT: &str = "创建隔离的 Git worktree，适合多个功能并行开发";
-const FORK_NEEDS_GIT_REPOSITORY: &str = "需要 Git 仓库";
-/// `sessionCanvas.branchDialog.needsGitRepository`.
+fn fork_worktree_disabled_copy(has_git: bool, locale: InterfaceLocale) -> &'static str {
+    if has_git {
+        locale.text(
+            "当前暂仅支持使用当前工作树",
+            "Only the current worktree is supported here for now",
+        )
+    } else {
+        locale.text("需要 Git 仓库", "Requires a Git repository")
+    }
+}
 /// `sessionCanvas.branchDialog.name`.
 const FORK_DIALOG_NAME: &str = "分支名称";
 /// `sessionCanvas.branchDialog.creating`.
@@ -24148,31 +24240,30 @@ fn fork_worktree_card(
         .border_color(rgb(border))
         .rounded(px(10.))
         .bg(background)
-        .child(fork_worktree_radio(selected, dark))
+        .child(fork_worktree_radio(selected, dark).when(disabled, |radio| radio.opacity(0.55)))
         .child(
             div()
                 .flex()
                 .flex_col()
+                .min_w_0()
                 .gap(px(4.))
-                .child(div().text_size(px(13.)).child(title))
+                .child(div().text_size(px(13.)).child(title).when(disabled, |title| title.opacity(0.55)))
                 .child(
                     div()
                         .text_color(if dark { rgb(0x8f96a1) } else { rgb(0x737b89) })
                         .text_size(px(11.))
-                        .child(ui_text(hint.to_owned())),
+                        .child(ui_text(hint.to_owned()))
+                        .when(disabled, |hint| hint.opacity(0.55)),
                 )
                 .children(note.map(|note| {
                     div()
-                        .text_color(if dark { rgb(0xe6a44a) } else { rgb(0xc77c1e) })
+                        .text_color(if dark { rgb(0xe6a44a) } else { rgb(0x95591d) })
                         .text_size(px(11.))
-                        .child(note)
+                        .whitespace_normal()
+                        .child(ui_text(note))
                 })),
         );
-    if disabled {
-        card.opacity(0.55)
-    } else {
-        card.cursor_pointer()
-    }
+    card.when(!disabled, |card| card.cursor_pointer())
 }
 
 /// `.branch-dialog` panel, excluding the overlay/backdrop owned by the host.
@@ -24181,10 +24272,12 @@ fn fork_worktree_card(
 #[allow(clippy::too_many_arguments)]
 fn fork_dialog_panel(
     viewport_width: Pixels,
+    locale: InterfaceLocale,
     title: &str,
     description: &str,
     current_hint: &str,
     new_worktree: bool,
+    new_worktree_disabled: &'static str,
     count: usize,
     submitting: bool,
     error: Option<&str>,
@@ -24232,7 +24325,7 @@ fn fork_dialog_panel(
         .mt(px(20.))
         .text_color(rgb(label))
         .text_size(px(12.))
-        .child(div().child(FORK_DIALOG_NAME))
+        .child(div().child(locale.text(FORK_DIALOG_NAME, "Branch name")))
         .child(
             div()
                 .relative()
@@ -24250,12 +24343,12 @@ fn fork_dialog_panel(
                 .mb(px(8.))
                 .text_color(rgb(label))
                 .text_size(px(12.))
-                .child(FORK_WORKTREE_SECTION),
+                .child(locale.text(FORK_WORKTREE_SECTION, "Working directory")),
         )
         .child(fork_worktree_card(
             !new_worktree,
             new_worktree,
-            FORK_USE_CURRENT_WORKTREE,
+            locale.text(FORK_USE_CURRENT_WORKTREE, "Use current worktree"),
             current_hint,
             None,
             dark,
@@ -24263,9 +24356,9 @@ fn fork_dialog_panel(
         .child(fork_worktree_card(
             new_worktree,
             !new_worktree,
-            FORK_USE_NEW_WORKTREE,
-            FORK_NEW_WORKTREE_HINT,
-            (!new_worktree).then_some(FORK_NEEDS_GIT_REPOSITORY),
+            locale.text(FORK_USE_NEW_WORKTREE, "Create from a new worktree"),
+            locale.text(FORK_NEW_WORKTREE_HINT, "Create an isolated Git worktree for parallel work"),
+            (!new_worktree).then_some(new_worktree_disabled),
             dark,
         ));
     let mut panel = div()
@@ -24301,7 +24394,7 @@ fn fork_dialog_panel(
                 .mt(px(12.))
                 .text_color(if dark { rgb(0x8ebcf4) } else { rgb(0x2b6cb8) })
                 .text_size(px(12.))
-                .child(FORK_DIALOG_CREATING),
+                .child(locale.text(FORK_DIALOG_CREATING, "Creating branch…")),
         );
     }
     panel.child(
@@ -24619,9 +24712,40 @@ mod fork_surface_tests {
     use super::{
         CARD_HEADER_SHADOW_INSET, CARD_HEADER_SHADOW_TOP, ForkProgressCopy,
         card_header_shadow_bands, fork_dialog_name_counter, fork_dialog_panel, fork_failure_button,
-        fork_progress_body, fork_progress_panel, fork_worktree_card,
+        fork_progress_body, fork_progress_panel, fork_worktree_card, fork_worktree_disabled_copy,
     };
     use gpui::{IntoElement, Styled, div, px, rgb, rgba};
+    use matou_native_core::sessions::InterfaceLocale;
+
+    #[test]
+    fn structured_fork_reason_takes_priority_over_terminal_status() {
+        use matou_native_core::fork_source::ForkDisabledReason;
+        use serde_json::json;
+
+        let node = json!({
+            "currentMode": "codex", "canFork": false, "workStatus": "needs-input",
+            "forkDisabledReason": "history-missing"
+        });
+        let reason = super::fork_node_readiness(&node).unwrap();
+        assert_eq!(reason, ForkDisabledReason::HistoryMissing);
+        assert_eq!(
+            reason.message(InterfaceLocale::Chinese, false),
+            "找不到原会话历史，无法创建分支"
+        );
+        assert_eq!(
+            reason.message(InterfaceLocale::English, true),
+            "The parent session's conversation history could not be found."
+        );
+        let failure =
+            json!({"forkProgress":{"stage":"failed"}, "forkFailureReason":"no-available-model"});
+        assert_eq!(
+            super::localized_fork_failure(&failure, InterfaceLocale::Chinese),
+            Some((
+                "分支创建失败",
+                Some("原会话历史仍可用，请先选择可用模型后重试")
+            ))
+        );
+    }
 
     #[test]
     fn failure_action_text_fits_the_thirty_point_button() {
@@ -24646,10 +24770,12 @@ mod fork_surface_tests {
             let slot = || div().into_any_element();
             let mut panel = fork_dialog_panel(
                 px(900.),
+                InterfaceLocale::Chinese,
                 "",
                 "",
                 "",
                 false,
+                fork_worktree_disabled_copy(true, InterfaceLocale::Chinese),
                 0,
                 false,
                 None,

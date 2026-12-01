@@ -9,7 +9,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use matou_native_core::{git_repo::BranchReservation, pty::ShellLaunch, sessions::ProviderBinding};
+use matou_native_core::{
+    fork_source::{self, ForkBinding, ForkDisabledReason},
+    git_repo::BranchReservation,
+    pty::ShellLaunch,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -25,7 +29,7 @@ pub struct CodexForkSource<'a> {
     pub provider: &'a str,
     pub cwd: &'a Path,
     pub codex_home: &'a Path,
-    pub binding: &'a ProviderBinding,
+    pub binding: &'a ForkBinding,
 }
 
 pub enum CodexForkTarget {
@@ -60,6 +64,7 @@ pub struct CodexForkBinding {
     pub cwd: PathBuf,
     pub provider_config_id: String,
     pub model: String,
+    pub reasoning_effort: Option<String>,
     pub permission_mode: &'static str,
     pub inherited_conversation: bool,
 }
@@ -89,7 +94,7 @@ pub struct CodexForks {
 pub struct CodexForkIntent {
     identity: ForkIdentity,
     source_cwd: PathBuf,
-    source_binding: ProviderBinding,
+    source_binding: ForkBinding,
     parent: Uuid,
     worktree: Option<ForkWorktreePlan>,
     worktree_binding: Option<WorktreeBinding>,
@@ -107,6 +112,7 @@ struct ActiveAttempt {
     cwd: PathBuf,
     provider_config_id: String,
     model: String,
+    reasoning_effort: Option<String>,
     permission_mode: &'static str,
 }
 
@@ -133,15 +139,14 @@ impl CodexForks {
                 "Fork operation or child session already exists"
             );
             let binding = source.binding;
-            let parent =
-                provider_id(&binding.provider_session_id).context("Invalid Codex source UUID")?;
-            ensure!(
-                source.provider == "codex"
-                    && binding.resumable
-                    && binding.restore_state == "none"
-                    && binding.metadata["canFork"].as_bool() == Some(true),
-                "Codex Fork source is not ready"
-            );
+            if let Some(reason) =
+                fork_source::disabled_reason(source.provider, "idle", Some(binding))
+            {
+                return Err(reason.into());
+            }
+            ensure!(source.provider == "codex", "Invalid Codex Fork provider");
+            let parent = provider_id(&binding.provider_session_id)
+                .ok_or(ForkDisabledReason::HistoryUnverified)?;
             let source_cwd = ready_cwd(source.cwd)?;
             Catalog::new(Some(source.codex_home.to_owned()))
                 .load(
@@ -150,7 +155,15 @@ impl CodexForks {
                         .context("Invalid Codex source directory")?,
                     &parent.to_string(),
                 )
-                .map_err(|error| anyhow!("Codex Fork source: {error}"))?;
+                .map_err(|error| {
+                    let reason =
+                        if error == "Provider session was not found in this working directory" {
+                            ForkDisabledReason::HistoryMissing
+                        } else {
+                            ForkDisabledReason::HistoryUnverified
+                        };
+                    anyhow::Error::new(reason).context(format!("Codex Fork source: {error}"))
+                })?;
             let worktree = match target {
                 CodexForkTarget::Current => None,
                 CodexForkTarget::NewWorktree(target) => {
@@ -174,13 +187,7 @@ impl CodexForks {
             let intent = CodexForkIntent {
                 identity,
                 source_cwd,
-                source_binding: ProviderBinding {
-                    id: binding.id.clone(),
-                    provider_session_id: parent.to_string(),
-                    metadata: binding.metadata.clone(),
-                    resumable: binding.resumable,
-                    restore_state: binding.restore_state.clone(),
-                },
+                source_binding: binding.clone(),
                 parent,
                 worktree,
                 worktree_binding: None,
@@ -294,11 +301,10 @@ impl CodexForkIntent {
                 checkpoint(ForkStage::RestoringProvider, lease)?;
                 self.stage = ForkStage::RestoringProvider;
             }
-            let (mut plan, _) = codex_resume::prepare(
+            let mut plan = codex_resume::prepare_fork(
                 settings.data_root,
                 &cwd,
-                Some(&self.source_binding),
-                true,
+                &self.source_binding,
                 settings.environment,
                 settings.cols,
                 settings.rows,
@@ -307,7 +313,7 @@ impl CodexForkIntent {
                 "-c".into(),
                 "tui.resume_cwd=\"current\"".into(),
                 "fork".into(),
-                self.source_binding.provider_session_id.clone(),
+                self.parent.to_string(),
             ]);
             checkpoint(ForkStage::StartingWindow, lease)?;
             let started_at_ms = SystemTime::now()
@@ -322,6 +328,7 @@ impl CodexForkIntent {
                 cwd,
                 provider_config_id: plan.provider_config_id,
                 model: plan.model,
+                reasoning_effort: plan.reasoning_effort,
                 permission_mode: plan.permission_mode,
             });
             Ok(CodexForkLaunch {
@@ -399,6 +406,7 @@ impl CodexForkIntent {
                 cwd: active.cwd.clone(),
                 provider_config_id: active.provider_config_id.clone(),
                 model: active.model.clone(),
+                reasoning_effort: active.reasoning_effort.clone(),
                 permission_mode: active.permission_mode,
                 inherited_conversation: true,
             };

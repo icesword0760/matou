@@ -609,6 +609,7 @@ exec /bin/sleep 60
     runtime.send(Command::ForkSession {
         scene_id: runtime.scene.clone(),
         source_session_id: parent_session.clone(),
+        expected_binding_id: None,
         placement: ForkPlacement::Child,
         name: "Gateway child fixture".into(),
         worktree_mode: ForkWorktreeMode::Current,

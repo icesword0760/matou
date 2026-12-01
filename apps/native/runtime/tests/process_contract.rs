@@ -1840,6 +1840,7 @@ exec /bin/sleep 60
             child.send(Command::ForkSession {
                 scene_id: child.scene.clone(),
                 source_session_id: session.clone(),
+                expected_binding_id: None,
                 placement: ForkPlacement::Child,
                 name: "Fork the promoted conversation".into(),
                 worktree_mode: ForkWorktreeMode::Current,
@@ -3976,7 +3977,8 @@ exec /bin/sleep 60
                     node["sessionId"] == child.session && node["providerRestoreState"] == "none"
                 })
         {
-            assert_eq!(node["canFork"], true);
+            assert_eq!(node["canFork"], false);
+            assert_eq!(node["forkDisabledReason"], "source-ended");
             break;
         }
     }
@@ -5019,6 +5021,7 @@ exec /bin/sleep 60
     child.send(Command::ForkSession {
         scene_id: child.scene.clone(),
         source_session_id: child.session.clone(),
+        expected_binding_id: None,
         placement: ForkPlacement::Child,
         name: "Fork fixture".into(),
         worktree_mode: ForkWorktreeMode::Current,
@@ -6765,5 +6768,196 @@ exec /bin/sleep 60
     });
     assert_eq!(Value::Object(settings_env), expected);
     assert_eq!(Value::Object(process_env), expected);
+    Ok(())
+}
+
+#[test]
+fn claude_forks_verified_failed_history_with_current_assignments() -> Result<()> {
+    use matou_native_runtime::host::{ForkPlacement, ForkWorktreeMode};
+    use serde_json::json;
+
+    let root = tempfile::tempdir()?;
+    let stub = root.path().join("claude-failed-fork-stub");
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+case "$*" in
+  *--fork-session*)
+    printf '%s\n' "$@" > "$0.fork"
+    printf 'failed-source fork ready\n'
+    ;;
+  *) printf '%s' "$2" > "$0.settings"; printf 'source ready\n';;
+esac
+exec /bin/sleep 60
+"#,
+    )?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700))?;
+    let mut child = spawn_fresh_permission_card(root.path(), &stub, None, None)?;
+    child.frame(|_, screen, _| screen_has_line(screen, "source ready"))
+        .context("initial source PTY")?;
+    let settings = fs::read_to_string(stub.with_extension("settings"))?;
+    let source_id = "failed-fork-source";
+    post_permission_identity(Path::new(&settings), source_id, "plan")?;
+    wait_permission_identity(&mut child).context("initial source identity")?;
+
+    let history = seed_catalog(root.path(), &child.workspace, source_id)?;
+    let rows = ["user", "assistant"].map(|role| {
+        json!({
+            "type": role, "cwd": child.workspace, "sessionId": source_id,
+            "message": {"role": role, "content": "fixture"}
+        })
+        .to_string()
+    });
+    fs::write(&history, rows.join("\n") + "\n")?;
+
+    let configuration = json!({
+        "version": 1,
+        "providers": {"claude-code": [{
+            "id": "default-fork-config", "model": "opus",
+            "endpoint": "https://fork-default.example.invalid", "apiKey": "fixture",
+            "modelMapping": {"opus":"fork-default-model","sonnet":"fork-default-sonnet","haiku":"fork-default-haiku"},
+            "modelMetadata": [
+                {"id":"fork-default-model"}, {"id":"fork-default-sonnet"}, {"id":"fork-default-haiku"}
+            ]
+        }]},
+        "activeProviderIds": {"claude-code": "default-fork-config"}
+    });
+    fs::write(
+        child.data.join("provider-config.json"),
+        configuration.to_string(),
+    )?;
+    let db = Connection::open(child.data.join("matou.sqlite"))?;
+    let set_assignment = |sonnet: &str| -> Result<()> {
+        let prefs = json!({
+            "contextWindows": {},
+            "compaction": {"mode": "follow", "effort": "follow"},
+            "claudeRoleAssignments": {
+                "opus": {"providerId": "default-fork-config", "model": "fork-default-model"},
+                "sonnet": {"providerId": "default-fork-config", "model": sonnet}
+            }
+        });
+        db.execute(
+            "UPDATE preferences SET value_json=? WHERE key='agent.modelPreferences'",
+            [prefs.to_string()],
+        )?;
+        Ok(())
+    };
+    set_assignment("unavailable-sonnet")?;
+    let failure = "provider process could not start: sonnet · ChatGPT: 模型已不可用";
+    db.execute(
+        "UPDATE provider_bindings SET resume_state='failed', restore_state='failed', invalidated_at=updated_at,
+           restore_error=?1, metadata_json=json_set(metadata_json, '$.canFork',json('true'),
+             '$.providerConfigId','removed-source-config','$.model','matou-role/haiku',
+             '$.permissionMode','plan') WHERE session_id=?2",
+        (failure, &child.session),
+    )?;
+    let source_before = db.query_row(
+        "SELECT metadata_json, restore_error, updated_at FROM provider_bindings WHERE session_id=?",
+        [&child.session],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
+    let submit = |host: &mut RuntimeChild, name: &str| {
+        host.send(Command::ForkSession {
+            scene_id: host.scene.clone(),
+            source_session_id: host.session.clone(),
+            expected_binding_id: None,
+            placement: ForkPlacement::Child,
+            name: name.into(),
+            worktree_mode: ForkWorktreeMode::Current,
+            submission_key: name.into(),
+        })
+    };
+
+    submit(&mut child, "Invalid default")?;
+    let deadline = Instant::now() + TIMEOUT;
+    let failed_child = loop {
+        match child.event(deadline, true).context("failed default launch receipt")? {
+            Event::Graph(graph) => {
+                if let Some(error) = graph["forkSessionResult"]["error"].as_str() {
+                    bail!("failed source should be accepted: {error}");
+                }
+                if let Some(node) = graph["nodes"].as_array().into_iter().flatten()
+                    .find(|node| node["title"] == "Invalid default" && node["forkProgress"]["stage"] == "failed")
+                {
+                    assert_eq!(node["forkFailureReason"], "no-available-model", "{node}");
+                    break node["sessionId"].as_str().unwrap().to_owned();
+                }
+            }
+            Event::Frame { session_id, screen, .. } if screen_has_line(&screen, "failed-source fork ready") => {
+                bail!("child {session_id} started with an invalid default role");
+            }
+            _ => {}
+        }
+    };
+    assert!(!stub.with_extension("fork").exists());
+    assert!(matou_native_core::sessions::list_runs(&db, &failed_child)?.is_empty());
+
+    set_assignment("fork-default-sonnet")?;
+    child.send(Command::RetryFork {
+        session_id: failed_child.clone(),
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Frame {
+            session_id, screen, ..
+        } = child.event(deadline, true).context("retry launch with corrected defaults")?
+            && session_id == failed_child
+            && screen_has_line(&screen, "failed-source fork ready")
+        {
+            break;
+        }
+    }
+    let argv = fs::read_to_string(stub.with_extension("fork"))?;
+    let argv = argv.lines().collect::<Vec<_>>();
+    assert!(
+        argv.windows(3)
+            .any(|args| args == ["--resume", source_id, "--fork-session"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|args| args == ["--model", "matou-role/opus"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|args| args == ["--permission-mode", "plan"]),
+        "{argv:?}"
+    );
+    post_claude_identity(Path::new(argv[1]), "failed-fork-child", "plan", "fork-default-model")?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Graph(graph) = child.event(deadline, true)?
+            && graph["providerIdentityEvents"].as_array().into_iter().flatten().any(|event| {
+                event["sessionId"] == failed_child && event["result"] == "confirmed"
+            })
+        {
+            break;
+        }
+    }
+    let saved = matou_native_core::sessions::claude_binding(&db, &failed_child)?
+        .context("confirmed child binding")?;
+    assert_eq!(saved.provider_session_id, "failed-fork-child");
+    assert_eq!(saved.metadata["providerConfigId"], "default-fork-config");
+    assert_eq!(saved.metadata["permissionMode"], "plan");
+    assert_eq!(db.query_row(
+        "SELECT metadata_json, restore_error, updated_at FROM provider_bindings WHERE session_id=?",
+        [&child.session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+    )?, source_before);
+    assert_eq!(
+        matou_native_core::sessions::list_runs(&db, &child.session)?.len(),
+        1
+    );
+
+    child.send(Command::Shutdown)?;
+    child.closed()?;
+    let (status, stderr) = child.wait()?;
+    ensure!(status.success(), "runtime shutdown: {stderr}");
     Ok(())
 }

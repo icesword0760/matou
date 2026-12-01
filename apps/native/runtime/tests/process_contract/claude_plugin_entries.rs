@@ -329,6 +329,7 @@ fn packaged_argv_for_create_restore_permission_restart_and_fork() -> Result<()> 
     runtime.send(Command::ForkSession {
         scene_id: runtime.scene.clone(),
         source_session_id: fresh.session.clone(),
+        expected_binding_id: None,
         placement: ForkPlacement::Child,
         name: "Plugin fork fixture".into(),
         worktree_mode: ForkWorktreeMode::Current,

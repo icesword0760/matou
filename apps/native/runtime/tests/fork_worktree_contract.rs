@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use matou_native_core::{
+    fork_source::{ForkBinding, RestoreFailure},
     git_repo::{BranchReservation, ForkClaim, Repository},
-    sessions::ProviderBinding,
 };
 use matou_native_runtime::{
     codex_fork::{
@@ -30,7 +30,7 @@ struct Fixture {
     repo: PathBuf,
     codex_home: PathBuf,
     executable: PathBuf,
-    binding: ProviderBinding,
+    binding: ForkBinding,
 }
 
 impl Fixture {
@@ -67,11 +67,15 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let binding = ProviderBinding {
+        let binding = ForkBinding {
             id: "validated-codex-binding".into(),
             provider_session_id: PARENT.into(),
             metadata: json!({"canFork": true, "permissionMode": "plan", "model": "source-model"}),
-            resumable: true,
+            resume_state: "available".into(),
+            history_verified: true,
+            invalidated: false,
+            user_exited: false,
+            failure: RestoreFailure::Unknown,
             restore_state: "none".into(),
         };
         Self {
@@ -825,5 +829,73 @@ fn codex_candidate_validation_and_provider_cleanup_gate_the_retry() -> Result<()
             )
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn codex_fork_uses_the_current_channel_when_the_source_model_or_channel_disappears() -> Result<()> {
+    let mut fixture = Fixture::new();
+    let configuration = json!({
+        "version": 1,
+        "activeProviderIds": {"codex": "current"},
+        "providers": {"codex": [
+            {"id": "current", "endpoint": "https://current.example.invalid",
+             "model": "default-model", "reasoningEffort": "medium",
+             "modelMetadata": [{"id":"default-model"}]},
+            {"id": "old", "modelMetadata": [{"id":"new-model-on-old-channel"}]}
+        ]}
+    });
+    fs::write(
+        fixture.root.path().join("provider-config.json"),
+        configuration.to_string(),
+    )?;
+    for (attempt, provider, restore) in [("model", "old", "none"), ("channel", "removed", "failed")]
+    {
+        fixture.binding.metadata = json!({
+            "providerConfigId": provider, "model": "retired-model", "permissionMode": "plan",
+            "observedUserPrompt": true, "observedNormalStop": true,
+        });
+        fixture.binding.restore_state = restore.into();
+        if restore == "failed" {
+            fixture.binding.failure = RestoreFailure::Startup;
+            fixture.binding.resume_state = "failed".into();
+            fixture.binding.invalidated = true;
+        }
+        let mut forks = CodexForks::default();
+        let intent = forks.accept(
+            identity(attempt),
+            fixture.source(),
+            CodexForkTarget::Current,
+            &[],
+        )?;
+        let run = intent.begin(
+            false,
+            fixture.settings(),
+            |_, _| Ok(()),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        )?;
+        let args = &run.launch.argv;
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["--model", "default-model"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["--ask-for-approval", "on-request"])
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == r#"model_reasoning_effort="medium""#)
+        );
+        assert!(args.ends_with(&["fork".to_owned(), PARENT.into()]));
+        assert_eq!(
+            run.launch
+                .env
+                .get(std::ffi::OsStr::new("OPENAI_BASE_URL"))
+                .unwrap(),
+            "https://current.example.invalid"
+        );
+    }
     Ok(())
 }

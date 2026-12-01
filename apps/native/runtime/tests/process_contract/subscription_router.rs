@@ -618,6 +618,25 @@ fn subscription_start_resume_and_handoff_reply_on_the_bound_account_after_switch
     let fixture = Fixture::new()?;
     let mut seed = fixture.spawn_with_shell(None, &fixture.root.path().join("missing-shell"))?;
     seed.ready()?;
+    // The seed deliberately has no executable. Consume its expected launch
+    // diagnostic before checking that shutdown itself reports no errors.
+    let deadline = Instant::now() + TIMEOUT;
+    let launch_error = loop {
+        if let Event::Recovery {
+            state: RecoveryState::StartFailed(error) | RecoveryState::Failed(error),
+            ..
+        } = seed.event(deadline, true)?
+        {
+            break error;
+        }
+    };
+    loop {
+        if let Event::Diagnostic(message) = seed.event(deadline, true)?
+            && message == launch_error
+        {
+            break;
+        }
+    }
     stop(&mut seed)?;
     let codex = codex(false);
     let agy = antigravity();
@@ -1150,6 +1169,7 @@ fn claude_model_switch_persists_exact_target_through_resume_permission_and_fork(
     host.send(Command::ForkSession {
         scene_id: host.scene.clone(),
         source_session_id: permission.session.clone(),
+        expected_binding_id: None,
         placement: ForkPlacement::Child,
         name: "Selected model fork".into(),
         worktree_mode: ForkWorktreeMode::Current,
@@ -1399,6 +1419,7 @@ fn codex_subscription_preflight_promotion_resume_permission_restart_and_fork() -
     resumed_host.send(Command::ForkSession {
         scene_id: resumed_host.scene.clone(),
         source_session_id: resumed.session.clone(),
+        expected_binding_id: None,
         placement: ForkPlacement::Child,
         name: "Subscription fork".into(),
         worktree_mode: ForkWorktreeMode::Current,

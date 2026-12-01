@@ -1,3 +1,4 @@
+use crate::fork_source::{self, ForkDisabledReason};
 use std::{collections::HashSet, error::Error, fmt};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -80,6 +81,8 @@ pub struct ForkSessionInput {
     pub window_id: String,
     pub scene_id: String,
     pub source_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_binding_id: Option<String>,
     pub placement: ForkPlacement,
     pub name: String,
     pub worktree_mode: ForkWorktreeMode,
@@ -98,6 +101,7 @@ pub struct CanvasMessages<'a> {
 pub struct CanvasError {
     pub code: &'static str,
     pub message: String,
+    pub fork_reason: Option<ForkDisabledReason>,
 }
 
 impl fmt::Display for CanvasError {
@@ -148,6 +152,7 @@ pub fn create_canvas(
                     .is_some();
                 if duplicate {
                     return Err(CanvasError {
+                        fork_reason: None,
                         code: "DUPLICATE_SCENE_NAME",
                         message: messages.duplicate_scene_name.into(),
                     }
@@ -486,6 +491,7 @@ pub fn create_fork_in_environment(
             window_id,
             scene_id,
             source_session_id,
+            expected_binding_id,
             placement,
             name,
             worktree_mode,
@@ -545,20 +551,13 @@ pub fn create_fork_in_environment(
             )
             .optional()?;
         let parent_id = parent.as_ref().map(|(id, _)| id.as_str());
-        let not_ready = || fork_error("FORK_SOURCE_NOT_READY", "完成首轮 AI 对话后可创建分支");
+        let not_ready = |reason| fork_not_ready(reason, *placement);
         let (fork_source_id, execution_context, kind, cwd) = if *placement == ForkPlacement::Sibling
         {
             let parent_id = parent_id
                 .ok_or_else(|| fork_error("ROOT_HAS_NO_FORK_PARENT", "根层会话可创建子分支"))?;
-            let (execution_context, kind, cwd) = tx
-                .query_row(
-                    "SELECT execution_context_id, kind, cwd FROM sessions
-                     WHERE id = ? AND archived_at IS NULL",
-                    [parent_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?
-                .ok_or_else(not_ready)?;
+            let (execution_context, kind, cwd) = mounted_fork_parent(tx, parent_id, scene_id)?
+                .ok_or_else(|| not_ready(ForkDisabledReason::ParentUnavailable))?;
             (parent_id, execution_context, kind, cwd)
         } else {
             (source_session_id.as_str(), execution_context, kind, cwd)
@@ -571,7 +570,7 @@ pub fn create_fork_in_environment(
                 .map(|(id, _)| (id.as_str(), "derived-from")),
         };
         if !matches!(kind.as_str(), "claude-code" | "codex" | "antigravity") {
-            return Err(not_ready());
+            return Err(not_ready(ForkDisabledReason::UnsupportedType));
         }
         if *worktree_mode == ForkWorktreeMode::New
             && kind != "codex"
@@ -587,30 +586,25 @@ pub fn create_fork_in_environment(
         } else {
             "current"
         };
-        let (provider_id, metadata, restore_state): (String, String, String) = tx
-            .query_row(
-                "SELECT provider_session_id, metadata_json, restore_state FROM provider_bindings
-             WHERE session_id = ? AND provider = ? AND resume_state IN ('available', 'resumed')
-               AND validated_at IS NOT NULL AND invalidated_at IS NULL
-             ORDER BY updated_at DESC, id DESC LIMIT 1",
-                params![fork_source_id, kind],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(not_ready)?;
-        let binding: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
-        if provider_id.trim().is_empty()
-            || restore_state != "none"
-            || !crate::session_graph::binding_can_fork(&binding)
-            || (*placement != ForkPlacement::Sibling
-                && !project_scene_graph(tx, scene_id, Some(window_id))?["nodes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|node| node["sessionId"] == fork_source_id && node["canFork"] == true))
+        let (_, _, status, binding) = fork_source::current(tx, fork_source_id)?
+            .ok_or_else(|| not_ready(ForkDisabledReason::SourceUnavailable))?;
+        if binding.is_none()
+            && let Some(previous) = fork_source::unbound_restore(tx, fork_source_id, &kind, &status)?
         {
-            return Err(not_ready());
+            return Err(not_ready(fork_source::unbound_restore_reason(&previous)));
         }
+        if let Some(reason) = fork_source::disabled_reason(&kind, &status, binding.as_ref()) {
+            return Err(not_ready(reason));
+        }
+        let binding = binding.expect("Fork readiness requires a binding");
+        if expected_binding_id
+            .as_ref()
+            .is_some_and(|expected| expected != &binding.id)
+        {
+            return Err(not_ready(ForkDisabledReason::SourceChanged));
+        }
+        let provider_id = binding.provider_session_id;
+        let binding = binding.metadata;
         let (execution_context, cwd, existing_worktree, branch_name) = match environment {
             ForkEnvironment::Current => (execution_context, cwd, None, None),
             ForkEnvironment::New { branch } => (execution_context, cwd, None, Some(*branch)),
@@ -1060,10 +1054,45 @@ pub fn retry_fork_with_navigation(
     Ok(result)
 }
 
+pub fn mounted_fork_parent(
+    db: &Connection,
+    parent_id: &str,
+    scene_id: &str,
+) -> Result<Option<(String, String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT execution_context_id, kind, cwd FROM sessions
+         WHERE id = ? AND archived_at IS NULL
+           AND EXISTS (SELECT 1 FROM session_canvas_memberships AS membership
+               JOIN session_mounts AS mount USING(session_id, scene_id)
+               WHERE membership.session_id = sessions.id AND membership.scene_id = ?
+                 AND mount.scene_node_id IS NOT NULL AND mount.scene_window_id IS NULL)",
+            params![parent_id, scene_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?)
+}
+
+pub fn fork_not_ready(reason: ForkDisabledReason, placement: ForkPlacement) -> anyhow::Error {
+    CanvasError {
+        code: "FORK_SOURCE_NOT_READY",
+        message: reason
+            .message(
+                crate::sessions::InterfaceLocale::Chinese,
+                placement == ForkPlacement::Sibling,
+            )
+            .into(),
+        fork_reason: Some(reason),
+    }
+    .into()
+}
+
 fn fork_error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
     CanvasError {
         code,
         message: message.into(),
+        fork_reason: matches!(code, "SESSION_NOT_IN_CANVAS" | "DETACHED_SOURCE")
+            .then_some(ForkDisabledReason::SourceUnavailable),
     }
     .into()
 }
@@ -1090,6 +1119,7 @@ fn assert_workspace_path_available(
         .optional()?;
     if status.as_deref() == Some("invalid") {
         return Err(CanvasError {
+            fork_reason: None,
             code: "WORKSPACE_PATH_INVALID",
             message: message.into(),
         }

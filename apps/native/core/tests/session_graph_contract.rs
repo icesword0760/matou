@@ -409,8 +409,8 @@ fn permission_and_model_come_from_the_latest_valid_binding() -> Result<()> {
     assert!(graph["nodes"][0].get("model").is_none());
     db.execute("DELETE FROM provider_bindings WHERE id <> 'expired'", [])?;
     for (state, invalidated_at, restore_state, can_fork) in [
-        ("expired", Some(5), "none", true),
-        ("failed", Some(5), "none", true),
+        ("expired", Some(5), "none", false),
+        ("failed", Some(5), "none", false),
         ("available", None, "none", true),
         ("available", None, "failed", false),
     ] {
@@ -444,7 +444,9 @@ fn graph_with_frozen_fields(
         // Existing desktop title metadata is additive to the frozen graph.
         let projected_source = node.as_object_mut().unwrap().remove("titleSource");
         assert_eq!(projected_source, stored_source.map(Value::String));
+
     }
+    apply_graph_defaults(&mut graph);
     Ok(graph)
 }
 
@@ -457,6 +459,7 @@ fn compare_result(
     match (actual, result, error) {
         (Ok(mut actual), Some(mut expected), None) => {
             omit_embedded_graph_title_source(&mut actual);
+            apply_graph_defaults(&mut actual);
             apply_graph_defaults(&mut expected);
             assert_eq!(actual, expected, "{label}");
         }
@@ -501,7 +504,14 @@ fn omit_embedded_graph_title_source(value: &mut Value) {
         .and_then(|graph| graph["nodes"].as_array_mut())
     {
         for node in nodes.iter_mut().filter_map(Value::as_object_mut) {
-            node.remove("titleSource");
+            for field in [
+                "titleSource",
+                "forkDisabledReason",
+                "forkBindingId",
+                "forkSourceMounted",
+            ] {
+                node.remove(field);
+            }
         }
     }
 }

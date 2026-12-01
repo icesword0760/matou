@@ -1362,21 +1362,15 @@ impl Workspace {
         let archived = !node["archivedAt"].is_null();
         let has_terminal = self.terminals.contains_key(id);
         let can_mutate = self.card_action_available(id);
-        let fork = self
-            .fork_access(id, ForkPlacement::Peer)
-            .filter(|access| access.blocked.is_none())
-            .map(|access| {
-                if access.readiness.is_none() {
-                    ForkReadiness::Ready
-                } else if matches!(
-                    node["workStatus"].as_str(),
-                    Some("running" | "starting" | "needs-input")
-                ) {
-                    ForkReadiness::WaitingForReply
-                } else {
-                    ForkReadiness::NeedsFirstReply
-                }
-            });
+        let fork = self.fork_access(id, ForkPlacement::Peer).map(|access| {
+            if let Some(reason) = access.blocked {
+                ForkReadiness::Blocked(reason)
+            } else if let Some(reason) = access.readiness {
+                ForkReadiness::Disabled(reason)
+            } else {
+                ForkReadiness::Ready
+            }
+        });
         let presentation = if self.wiring.is_detached(id) {
             CardPresentation::Detached
         } else if archived {
@@ -1391,9 +1385,7 @@ impl Workspace {
                 can_rename: can_mutate,
                 has_custom_width: !in_split && self.custom_card_widths.contains_key(id),
                 fork,
-                // For Codex, Runtime validates both the repository and the
-                // trusted isolation root when the New worktree action is sent.
-                git_available: kind == "codex" || !node["git"].is_null(),
+                git_available: !node["git"].is_null(),
                 can_detach: can_mutate && self.terminals.contains_key(id),
                 can_remove_node: self.remove_session_available(id),
                 read_only: self.read_only.is_some(),
@@ -1442,21 +1434,14 @@ impl Workspace {
                 danger: true,
             });
         }
-        if kind != "codex"
+        if (kind != "codex" || self.graph["codexForkWorktreeAvailable"] != true)
             && let Some(item) = menu
                 .items
                 .iter_mut()
                 .find(|item| item.action == CardMenuAction::ForkWorktree)
             && item.disabled_reason.is_none()
         {
-            item.disabled_reason = Some(
-                self.locale
-                    .text(
-                        "当前仅支持在原工作树 Fork",
-                        "Forking currently supports the original worktree only",
-                    )
-                    .into(),
-            );
+            item.disabled_reason = Some(fork_worktree_disabled_copy(true, self.locale).into());
         }
         if presentation == CardPresentation::Detached
             && self

@@ -469,6 +469,63 @@ pub(crate) fn system_path_alias(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Verify a failed Fork source against its actual project and conversation ID.
+pub(crate) fn verify_fork_history(root: Option<&Path>, cwd: &Path, id: &str) -> anyhow::Result<()> {
+    use matou_native_core::fork_source::ForkDisabledReason::{HistoryMissing, HistoryUnverified};
+
+    if !valid_id(id) {
+        return Err(HistoryUnverified.into());
+    }
+    let root = root.ok_or(HistoryMissing)?;
+    let root = root.canonicalize().map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => HistoryMissing,
+        _ => HistoryUnverified,
+    })?;
+    let canonical_cwd = cwd.canonicalize().map_err(|_| HistoryUnverified)?;
+    for project in project_names(cwd, &canonical_cwd).into_iter().rev() {
+        let candidate = root.join(project).join(format!("{id}.jsonl"));
+        let mut skipped = Skipped::default();
+        let Some((file, _)) =
+            open_transcript(&root, &candidate, &mut skipped).map_err(|_| HistoryMissing)?
+        else {
+            continue;
+        };
+        let length = file.metadata().map_err(|_| HistoryMissing)?.len();
+        let mut reader = BufReader::new(file.take(length));
+        let mut line = Vec::new();
+        let mut origin = None;
+        let (mut user, mut assistant) = (false, false);
+        let mut last_session_matches = false;
+        while let Some(row) =
+            read_row(&mut reader, &mut line, &mut skipped, false).map_err(|_| HistoryMissing)?
+        {
+            if matches!(row["type"].as_str(), Some("user" | "assistant")) {
+                if let Some(observed) = row["sessionId"].as_str() {
+                    // A Fork transcript can contain the copied prefix of an ancestor.
+                    last_session_matches = observed == id;
+                }
+                if row["sessionId"] == id {
+                    user |= row["type"] == "user";
+                    assistant |= row["type"] == "assistant";
+                }
+            }
+            observe_workspace_origin(&mut origin, &row);
+        }
+        return if user
+            && assistant
+            && last_session_matches
+            && origin
+                .as_deref()
+                .is_some_and(|origin| matches_workspace(origin, &canonical_cwd).unwrap_or(false))
+        {
+            Ok(())
+        } else {
+            Err(HistoryUnverified.into())
+        };
+    }
+    Err(HistoryMissing.into())
+}
+
 pub(crate) fn resume_transcript(root: &Path, cwd: &Path, id: &str) -> Option<PathBuf> {
     if !valid_id(id) {
         return None;

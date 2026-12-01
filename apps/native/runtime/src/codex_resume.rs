@@ -2,7 +2,11 @@
 use std::{collections::BTreeMap, ffi::OsString, fs, io, path::Path, sync::LazyLock};
 
 use anyhow::{Context, Result, ensure};
-use matou_native_core::{provider_launch::EFFORTS, sessions::ProviderBinding};
+use matou_native_core::{
+    fork_source::{ForkBinding, ForkDisabledReason},
+    provider_launch::EFFORTS,
+    sessions::ProviderBinding,
+};
 use regex::Regex;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -115,6 +119,80 @@ pub(crate) fn prepare(
     } else {
         Some(Resume::from_binding(binding.context(MISSING)?)?)
     };
+    let plan = prepare_with_binding(
+        data_root,
+        cwd,
+        binding.map(|binding| &binding.metadata),
+        environment,
+        cols,
+        rows,
+    )?;
+    Ok((plan, resume))
+}
+
+pub(crate) fn prepare_fork(
+    data_root: &Path,
+    cwd: &Path,
+    binding: &ForkBinding,
+    environment: BTreeMap<OsString, OsString>,
+    cols: u16,
+    rows: u16,
+) -> Result<CodexLaunch> {
+    let default = codex_launch::active_provider(data_root)?;
+    let metadata = &binding.metadata;
+    let source_id = metadata["providerConfigId"]
+        .as_str()
+        .filter(|id| !id.is_empty());
+    let inherited = match source_id {
+        Some(id) if default["id"] != id => bound_provider(data_root, id).ok(),
+        _ => Some(default.clone()),
+    };
+    let model_unavailable = |config: &Value, model: &Value| {
+        model.as_str().is_some_and(|model| {
+            !model.is_empty()
+                && config["modelMetadata"].as_array().is_some_and(|models| {
+                    !models
+                        .iter()
+                        .any(|entry| entry["id"] == model || entry["slug"] == model)
+                })
+        })
+    };
+    if binding.restore_state != "failed"
+        && inherited.as_ref().is_some_and(|config| {
+            config["kind"] != "subscription" && !model_unavailable(config, &metadata["model"])
+        })
+    {
+        let mut plan =
+            prepare_with_binding(data_root, cwd, Some(metadata), environment, cols, rows)?;
+        if let Some(effort) = metadata["reasoningEffort"]
+            .as_str()
+            .filter(|effort| EFFORTS.contains(effort))
+        {
+            replace_effort(&mut plan, effort);
+        }
+        return Ok(plan);
+    }
+    if default["kind"] == "subscription" || model_unavailable(&default, &default["model"]) {
+        return Err(ForkDisabledReason::NoAvailableModel.into());
+    }
+    codex_launch::prepare(
+        data_root,
+        cwd,
+        metadata.get("permissionMode"),
+        environment,
+        cols,
+        rows,
+    )
+}
+
+fn prepare_with_binding(
+    data_root: &Path,
+    cwd: &Path,
+    metadata: Option<&Value>,
+    environment: BTreeMap<OsString, OsString>,
+    cols: u16,
+    rows: u16,
+) -> Result<CodexLaunch> {
     let inherited_api = ["OPENAI_API_KEY", "OPENAI_BASE_URL"].map(|key| {
         let key = OsString::from(key);
         let value = environment.get(&key).cloned();
@@ -123,13 +201,13 @@ pub(crate) fn prepare(
     let mut plan = codex_launch::prepare(
         data_root,
         cwd,
-        binding.and_then(|binding| binding.metadata.get("permissionMode")),
+        metadata.and_then(|metadata| metadata.get("permissionMode")),
         environment,
         cols,
         rows,
     )?;
-    if let Some(binding) = binding {
-        if let Some(id) = binding.metadata["providerConfigId"]
+    if let Some(metadata) = metadata {
+        if let Some(id) = metadata["providerConfigId"]
             .as_str()
             .filter(|id| !id.trim().is_empty() && *id != plan.provider_config_id)
         {
@@ -141,23 +219,7 @@ pub(crate) fn prepare(
             let field = |key: &str| provider[key].as_str().unwrap_or_default().trim();
             plan.provider_config_id = id.to_owned();
             replace_model(&mut plan, field("model"));
-            let argv = &mut plan.launch.argv;
-            if let Some(index) = argv
-                .windows(2)
-                .position(|args| args[0] == "-c" && args[1].starts_with("model_reasoning_effort="))
-            {
-                argv.drain(index..index + 2);
-            }
-            let effort = field("reasoningEffort");
-            if effort != "follow" && EFFORTS.contains(&effort) {
-                argv.splice(
-                    2..2,
-                    [
-                        "-c".into(),
-                        format!("model_reasoning_effort={}", json!(effort)),
-                    ],
-                );
-            }
+            replace_effort(&mut plan, field("reasoningEffort"));
             for ((key, inherited), value) in inherited_api
                 .into_iter()
                 .zip([field("apiKey"), field("endpoint").trim_end_matches('/')])
@@ -171,11 +233,11 @@ pub(crate) fn prepare(
                 }
             }
         }
-        if let Some(model) = binding.metadata["model"].as_str() {
+        if let Some(model) = metadata["model"].as_str() {
             replace_model(&mut plan, model.trim());
         }
     }
-    Ok((plan, resume))
+    Ok(plan)
 }
 
 fn bound_provider(data_root: &Path, id: &str) -> Result<Value> {
@@ -198,6 +260,28 @@ fn bound_provider(data_root: &Path, id: &str) -> Result<Value> {
                 "会话绑定的供应商配置不存在"
             }
         })
+}
+
+fn replace_effort(plan: &mut CodexLaunch, effort: &str) {
+    let argv = &mut plan.launch.argv;
+    if let Some(index) = argv
+        .windows(2)
+        .position(|args| args[0] == "-c" && args[1].starts_with("model_reasoning_effort="))
+    {
+        argv.drain(index..index + 2);
+    }
+    plan.reasoning_effort = Some(effort)
+        .filter(|effort| *effort != "follow" && EFFORTS.contains(effort))
+        .map(str::to_owned);
+    if let Some(effort) = &plan.reasoning_effort {
+        argv.splice(
+            2..2,
+            [
+                "-c".into(),
+                format!("model_reasoning_effort={}", json!(effort)),
+            ],
+        );
+    }
 }
 
 fn replace_model(plan: &mut CodexLaunch, model: &str) {

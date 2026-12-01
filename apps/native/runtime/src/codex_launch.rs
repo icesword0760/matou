@@ -25,6 +25,7 @@ pub(crate) struct CodexLaunch {
     pub launch: ShellLaunch,
     pub provider_config_id: String,
     pub model: String,
+    pub reasoning_effort: Option<String>,
     pub permission_mode: &'static str,
     pub permission_warning: Option<&'static str>,
 }
@@ -127,8 +128,9 @@ pub(crate) fn prepare(
     if let Some(status_line) = status_line_arg(&cwd, &environment) {
         argv.extend(["-c".into(), status_line]);
     }
-    let effort = field("reasoningEffort");
-    if effort != "follow" && EFFORTS.contains(&effort) {
+    let reasoning_effort = Some(field("reasoningEffort"))
+        .filter(|effort| *effort != "follow" && EFFORTS.contains(effort));
+    if let Some(effort) = reasoning_effort {
         argv.extend([
             "-c".into(),
             format!("model_reasoning_effort={}", json!(effort)),
@@ -162,6 +164,7 @@ pub(crate) fn prepare(
         },
         provider_config_id: field("id").to_owned(),
         model: model.to_owned(),
+        reasoning_effort: reasoning_effort.map(str::to_owned),
         permission_mode,
         permission_warning,
     })
@@ -261,7 +264,7 @@ fn status_line_arg(cwd: &Path, environment: &BTreeMap<OsString, OsString>) -> Op
     Some(format!("tui.status_line={}", json!(items)))
 }
 
-fn active_provider(data_root: &Path) -> Result<Value> {
+pub(crate) fn active_provider(data_root: &Path) -> Result<Value> {
     let state: Value = match fs::read(data_root.join("provider-config.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("Invalid provider configuration JSON"))?,

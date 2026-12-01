@@ -1180,38 +1180,18 @@ pub(super) async fn verify(cx: &mut AsyncApp, root: PathBuf) {
         })
         .await;
     assert_ne!(forked, source);
-    submit_fork(
-        &fixture,
-        cx,
-        &source,
-        CardMenuAction::ForkWorktree,
-        "Isolated probe fork",
-    );
-    let failed = fixture
-        .state(cx, "missing isolation root", |view, _| {
-            session_levels::nodes(&view.graph)
-                .iter()
-                .find(|node| {
-                    node["forkProgress"]["error"].as_str().is_some_and(|error| {
-                        error.contains("An isolated worktree root is required")
-                    })
-                })
-                .and_then(|node| node["sessionId"].as_str().map(str::to_owned))
-        })
-        .await;
-    fixture.update(cx, |view, _, cx| {
-        assert!(
-            view.fork_repair_blocked_reason(&failed, view.graph_node(&failed).unwrap())
-                .is_none()
-        );
-        view.retry_fork(&failed, cx);
+    fixture.update(cx, |view, _, _| {
+        let node = view.graph_node(&source).unwrap();
+        let expected = fork_worktree_disabled_copy(!node["git"].is_null(), view.locale);
+        let menu = view.wiring_card_menu(&source);
+        let worktree = menu
+            .items
+            .iter()
+            .find(|item| item.action == CardMenuAction::ForkWorktree)
+            .unwrap();
+        assert_eq!(worktree.disabled_reason.as_deref(), Some(expected));
     });
-    fixture
-        .state(cx, "failed fork retry reply", |view, _| {
-            (!matches!(view.fork_retries.get(&failed), Some(ForkRetry::Pending))).then_some(())
-        })
-        .await;
-    println!("live Codex menu: current fork confirmed, new worktree root error, and retry reply");
+    println!("live Codex menu: current fork confirmed and unavailable new worktree explained");
 
     let shell = fixture.new_shell(cx, &source).await;
     fixture.update(cx, |view, window, cx| {

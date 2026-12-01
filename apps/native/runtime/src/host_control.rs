@@ -2734,7 +2734,14 @@ fn write_error(error: anyhow::Error) -> Fault {
         eprintln!("[host-control] write failed: {error:#}");
         return Fault::new("INTERNAL_ERROR", "could not commit host action");
     };
-    Fault::new(code, text)
+    let mut fault = Fault::new(code, text);
+    if let Some(reason) = error
+        .downcast_ref::<canvas::CanvasError>()
+        .and_then(|error| error.fork_reason)
+    {
+        fault.details = Some(json!({"forkDisabledReason": reason}));
+    }
+    fault
 }
 
 fn sql_error(error: rusqlite::Error) -> Fault {
@@ -3644,14 +3651,43 @@ fn preflight_fork_environment(
     owner: &mut ShellOwner,
     source: &StructureTarget<'_>,
     item: &ForkItem<'_>,
+    placement: canvas::ForkPlacement,
 ) -> WireResult<()> {
-    use matou_native_core::git_repo::{ForkBranchError, Repository, WorktreeScope};
+    use matou_native_core::{
+        fork_source::ForkDisabledReason,
+        git_repo::{ForkBranchError, Repository, WorktreeScope},
+    };
     let environment = item.environment()?;
     if matches!(environment, canvas::ForkEnvironment::Current) {
         return Ok(());
     }
     let unavailable = || Fault::new("WORKTREE_CONFLICT", "当前分叉缺少可用 Git 工作树");
-    let repository = Repository::discover(Path::new(&source.target.cwd))
+    let cwd = if placement == canvas::ForkPlacement::Sibling {
+        let unavailable = || {
+            write_error(canvas::fork_not_ready(
+                ForkDisabledReason::ParentUnavailable,
+                placement,
+            ))
+        };
+        let parent = source
+            .target
+            .dag
+            .parent_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("session:"))
+            .ok_or_else(unavailable)?;
+        canvas::mounted_fork_parent(
+            owner.control_storage(),
+            parent,
+            EntityLevel::Canvas.id(source.target),
+        )
+        .map_err(write_error)?
+        .ok_or_else(unavailable)?
+        .2
+    } else {
+        source.target.cwd.clone()
+    };
+    let repository = Repository::discover(Path::new(&cwd))
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
     match environment {
@@ -3751,12 +3787,12 @@ fn fork_structure(
         (session, window)
     } else {
         let source = fork_source(targets, caller, &params["source"])?;
-        preflight_fork_environment(owner, &source, &item)?;
         let placement = if method.ends_with(".sibling") {
             canvas::ForkPlacement::Sibling
         } else {
             canvas::ForkPlacement::Child
         };
+        preflight_fork_environment(owner, &source, &item, placement)?;
         let (session, window) = create_fork(owner, &source, placement, &item, &command, now)?;
         launches.push(ForkLaunch::new(&session, &item, true));
         (session, window)
@@ -3796,6 +3832,7 @@ fn create_fork(
             window_id: window.clone(),
             scene_id: EntityLevel::Canvas.id(source.target).into(),
             source_session_id: source.target.session_id.clone(),
+            expected_binding_id: None,
             placement,
             name: item.title.into(),
             worktree_mode: if matches!(environment, canvas::ForkEnvironment::New { .. }) {
@@ -3847,7 +3884,20 @@ fn fork_state(
                         "failed" => "failed",
                         _ => "created",
                     },
-                    row.get(1)?,
+                    row.get::<_, Option<String>>(1)?.map(|message| {
+                        matou_native_core::fork_source::read_stored_failure(&message)
+                            .map(|(reason, _)| {
+                                reason
+                                    .message(
+                                        matou_native_core::sessions::current_interface_locale(
+                                            Default::default(),
+                                        ),
+                                        false,
+                                    )
+                                    .to_owned()
+                            })
+                            .unwrap_or(message)
+                    }),
                 ))
             },
         )
@@ -3965,7 +4015,7 @@ fn fork_batch(
             return Err(Fault::new("PATH_CONFLICT", "工作区目录不可用"));
         }
         for item in &items {
-            preflight_fork_environment(owner, &source, item)?;
+            preflight_fork_environment(owner, &source, item, canvas::ForkPlacement::Child)?;
         }
         let tx = owner.control_storage().transaction().map_err(sql_error)?;
         tx.execute(

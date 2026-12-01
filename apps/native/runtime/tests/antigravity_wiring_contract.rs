@@ -1000,6 +1000,7 @@ fn fork_waits_for_parent_idle_and_retry_uses_a_new_run() -> Result<()> {
         Command::ForkSession {
             scene_id: scene,
             source_session_id: source,
+            expected_binding_id: None,
             placement: ForkPlacement::Child,
             name: "Fixture fork".into(),
             worktree_mode: ForkWorktreeMode::Current,
@@ -1078,5 +1079,65 @@ fn fork_waits_for_parent_idle_and_retry_uses_a_new_run() -> Result<()> {
     restored.status(CHILD, "idle")?;
     let restored = identity(&host, &child, "confirmed")?;
     assert_eq!(restored["metadata"]["permissionMode"], "turbo");
+    host.shutdown()
+}
+
+#[test]
+fn antigravity_forks_failed_history_using_the_cli_default_model() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_history("Fork source")?;
+    let mut host = fixture.start()?;
+    let (scene, source) = ready(&host)?;
+    fixture.promote(&host, &source)?;
+    let parent = fixture.run(1)?;
+    parent.hook("SessionStart", SOURCE)?;
+    identity(&host, &source, "confirmed")?;
+    parent.hook("PreInvocation", SOURCE)?;
+    parent.hook("Stop", SOURCE)?;
+    graph(&host, |graph| node(graph, &source)["canFork"] == true)?;
+
+    let db = rusqlite::Connection::open(fixture.data.join("matou.sqlite"))?;
+    db.execute(
+        "UPDATE provider_bindings SET resume_state='failed', restore_state='failed',
+          restore_error='模型已不可用', invalidated_at=updated_at,
+          metadata_json=json_set(metadata_json, '$.model','retired-model','$.permissionMode','plan')
+          WHERE session_id=?",
+        [&source],
+    )?;
+    send(
+        &host,
+        Command::ForkSession {
+            scene_id: scene,
+            source_session_id: source.clone(),
+            expected_binding_id: None,
+            placement: ForkPlacement::Child,
+            name: "Failed source fork".into(),
+            worktree_mode: ForkWorktreeMode::Current,
+            submission_key: "failed-agy-fork".into(),
+        },
+    )?;
+    let response = graph(&host, |graph| {
+        graph["forkSessionResult"]["submissionKey"] == "failed-agy-fork"
+    })?;
+    let child = response["forkSessionResult"]["sessionId"]
+        .as_str()
+        .with_context(|| response.to_string())?;
+    let fork = fixture.run(2)?;
+    assert_eq!(fork.resume_arg(), Some(SOURCE));
+    assert!(!fork.args.iter().any(|arg| arg == "--model"));
+    fork.status(SOURCE, "idle")?;
+    wait(|| Ok(fork.input_log().contains("/fork").then_some(())))?;
+    fork.status(CHILD, "idle")?;
+    let bound = identity(&host, child, "confirmed")?;
+    assert_eq!(bound["providerSessionId"], CHILD);
+    assert_eq!(bound["metadata"]["permissionMode"], "plan");
+    assert_eq!(
+        db.query_row(
+            "SELECT restore_state FROM provider_bindings WHERE session_id=?",
+            [&source],
+            |row| row.get::<_, String>(0)
+        )?,
+        "failed"
+    );
     host.shutdown()
 }

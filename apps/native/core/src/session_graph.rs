@@ -1,3 +1,4 @@
+use crate::fork_source;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
@@ -323,6 +324,8 @@ fn node_query(
         "NULL AS fixed_order_seq, NULL AS custom_width"
     };
     let order = card_order_sql(dynamic_sort);
+    let current_binding = fork_source::CURRENT_BINDING;
+    let binding_columns = fork_source::BINDING_COLUMNS;
     format!(
         r#"SELECT
          membership.session_id,
@@ -345,9 +348,10 @@ fn node_query(
          structural.to_session_id AS parent_session_id,
          structural.relation_kind,
          structural.created_at AS relation_created_at,
-         provider.restore_state,
-         provider.restore_error,
-         provider.metadata_json AS provider_metadata_json,
+         {binding_columns},
+         EXISTS (SELECT 1 FROM session_mounts AS mount
+                 WHERE mount.scene_id = membership.scene_id AND mount.session_id = sessions.id
+                   AND mount.scene_node_id IS NOT NULL AND mount.scene_window_id IS NULL) AS fork_mounted,
          (SELECT binding.metadata_json FROM provider_bindings AS binding
           WHERE binding.session_id = sessions.id
             AND binding.invalidated_at IS NULL AND binding.user_exited_at IS NULL
@@ -371,20 +375,7 @@ fn node_query(
        JOIN sessions ON sessions.id = membership.session_id
        {STRUCTURAL_PARENT_JOIN}
        LEFT JOIN provider_bindings AS provider
-         ON provider.id = (
-           SELECT binding.id FROM provider_bindings AS binding
-           WHERE binding.session_id = sessions.id
-           ORDER BY
-             CASE
-               WHEN binding.restore_state IN ('restoring', 'failed') THEN 0
-               WHEN binding.invalidated_at IS NULL
-                 AND binding.resume_state NOT IN ('failed', 'expired') THEN 1
-               ELSE 2
-             END,
-             binding.updated_at DESC,
-             binding.id DESC
-           LIMIT 1
-         )
+         ON provider.id = ({current_binding})
        LEFT JOIN session_fork_intents AS fork ON fork.session_id = sessions.id
        LEFT JOIN worktrees ON worktrees.execution_context_id = sessions.execution_context_id
        {environment_joins}
@@ -457,11 +448,28 @@ pub fn project_scene_graph(
         dynamic_sort,
     );
     let mut statement = connection.prepare(&sql)?;
-    let nodes = statement
+    let mut nodes = statement
         .query_map([scene_id], |row| {
             map_node(row, &children, &directory_counts)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    for node in &mut nodes {
+        if node["forkBindingId"].is_null()
+            && let Some(previous) = fork_source::unbound_restore(
+                connection,
+                node["sessionId"].as_str().unwrap_or_default(),
+                node["currentMode"].as_str().unwrap_or_default(),
+                node["workStatus"].as_str().unwrap_or_default(),
+            )?
+        {
+            node["providerRestoreState"] = previous["restoreState"].clone();
+            node["providerRestoreError"] = previous["restoreError"].clone();
+            node["providerSpawnRevision"] = previous["spawnRevision"].clone();
+            if node["forkSourceMounted"] == true && node["archivedAt"].is_null() {
+                node["forkDisabledReason"] = json!(fork_source::unbound_restore_reason(&previous));
+            }
+        }
+    }
     let mut statement = connection.prepare(EDGES_SQL)?;
     let edges = statement
         .query_map([scene_id], |row| {
@@ -508,13 +516,6 @@ struct ChildCount {
     claude_code: i64,
 }
 
-pub(crate) fn binding_can_fork(metadata: &Value) -> bool {
-    match metadata.get("canFork") {
-        Some(value) => value == true,
-        None => metadata["observedUserPrompt"] == true && metadata["observedNormalStop"] == true,
-    }
-}
-
 fn map_node(
     row: &Row<'_>,
     children: &HashMap<String, ChildCount>,
@@ -540,13 +541,15 @@ fn map_node(
     } else {
         &status
     };
-    let provider: Option<String> = row.get("provider_metadata_json")?;
-    let metadata: Option<Value> = provider
-        .as_deref()
-        .and_then(|serialized| serde_json::from_str(serialized).ok());
-    let can_fork = matches!(kind.as_str(), "claude-code" | "codex" | "antigravity")
-        && restore_state.as_deref() == Some("none")
-        && metadata.as_ref().is_some_and(binding_can_fork);
+    let binding = fork_source::read_binding(row)?;
+    let metadata = binding.as_ref().map(|binding| &binding.metadata);
+    let mounted: bool = row.get("fork_mounted")?;
+    let archived: Option<i64> = row.get("archived_at")?;
+    let reason = if !mounted || archived.is_some() {
+        Some(fork_source::ForkDisabledReason::SourceUnavailable)
+    } else {
+        fork_source::disabled_reason(&kind, work_status, binding.as_ref())
+    };
     let cwd: String = row.get("cwd")?;
     let shared_session_count = directory_counts.get(&cwd).copied().unwrap_or(0).max(1);
     let shared = shared_session_count > 1;
@@ -597,7 +600,18 @@ fn map_node(
             .and_then(|value| value.get("spawnRevision"))
             .and_then(safe_integer),
     );
-    node["canFork"] = json!(can_fork);
+    node["canFork"] = json!(reason.is_none());
+    node["forkSourceMounted"] = json!(mounted);
+    insert_optional(
+        &mut node,
+        "forkDisabledReason",
+        reason.map(|reason| json!(reason)),
+    );
+    insert_optional(
+        &mut node,
+        "forkBindingId",
+        binding.as_ref().map(|binding| binding.id.as_str()),
+    );
     node["title"] = json!(row.get::<_, String>("title")?);
     insert_optional(
         &mut node,
@@ -663,7 +677,11 @@ fn map_fork(
     let completed: Option<i64> = row.get("fork_completed_steps")?;
     let total: Option<i64> = row.get("fork_total_steps")?;
     let attempt: Option<i64> = row.get("fork_operation_attempt")?;
-    let error: Option<String> = row.get("fork_error")?;
+    let mut error: Option<String> = row.get("fork_error")?;
+    if let Some((reason, detail)) = error.as_deref().and_then(fork_source::read_stored_failure) {
+        node["forkFailureReason"] = json!(reason);
+        error = Some(detail.to_owned());
+    }
     if let (
         Some(operation),
         Some(submission),

@@ -1304,6 +1304,7 @@ fn fork(
         Command::ForkSession {
             scene_id: scene.to_owned(),
             source_session_id: source.to_owned(),
+            expected_binding_id: None,
             placement: ForkPlacement::Child,
             name: submission.to_owned(),
             worktree_mode: mode,

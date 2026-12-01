@@ -479,34 +479,53 @@ fn parse_codex(output: &str) -> Option<Vec<DispatchModel>> {
     Some(aliases)
 }
 
+/// Read only this CLI's available models. An unavailable catalog does not
+/// establish that a saved model was removed.
+pub fn antigravity_model_available(
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    model: &str,
+) -> Option<bool> {
+    let output = run_cli(
+        "MATOU_ANTIGRAVITY_COMMAND",
+        "agy",
+        &["models"],
+        cwd,
+        environment,
+    )
+    .ok()?;
+    let mut models = output.lines().filter_map(agy_model_line).peekable();
+    models.peek()?;
+    Some(models.any(|(slug, _)| slug == model))
+}
+
+fn agy_model_line(line: &str) -> Option<(&str, &str)> {
+    // Accept standalone IDs, tabular output, and list display labels.
+    let line = line.trim().trim_start_matches(['-', '*', '•']).trim_start();
+    let (slug, label) = line
+        .split_once('\t')
+        .or_else(|| line.split_once("  "))
+        .or_else(|| line.split_once(" - "))
+        .unwrap_or((line, ""));
+    let slug = slug.trim_end();
+    (slug.contains('-')
+        && slug.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && slug.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
+        }))
+    .then_some((slug, label.trim()))
+}
+
 fn parse_agy(output: &str) -> Option<Vec<DispatchModel>> {
     let mut orchestrators = Vec::new();
     let mut gemini = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut families = BTreeMap::<&str, Vec<(&str, &str, &str)>>::new();
     let mut fixed = Vec::new();
     let mut seen = BTreeSet::new();
-    for line in output.lines() {
-        // Accept standalone IDs, tabular output, and list display labels.
-        // Validate the whole leading token so progress and errors stay out.
-        let line = line.trim().trim_start_matches(['-', '*', '•']).trim_start();
-        let (slug, label) = line
-            .split_once('\t')
-            .or_else(|| line.split_once("  "))
-            .or_else(|| line.split_once(" - "))
-            .unwrap_or((line, ""));
-        let slug = slug.trim_end();
-        if !slug.contains('-')
-            || !slug.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-            || !slug.bytes().all(|byte| {
-                byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'.' | b'-' | b'_')
-            })
-            || !seen.insert(slug)
-        {
+    for (slug, label) in output.lines().filter_map(agy_model_line) {
+        if !seen.insert(slug) {
             continue;
         }
-        let label = label.trim();
         let label = if label.is_empty() {
             agy_label(slug)
         } else {

@@ -515,6 +515,34 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn verify_fork_history(&mut self, cwd: &Path, id: &str) -> Result<()> {
+        use matou_native_core::fork_source::ForkDisabledReason::{
+            HistoryMissing, HistoryUnverified,
+        };
+
+        if !valid_conversation_id(id) {
+            return Err(HistoryUnverified.into());
+        }
+        let cwd = canonical_path(cwd).map_err(|_| HistoryUnverified)?;
+        let metadata = self.metadata().map_err(|_| HistoryMissing)?;
+        if let Some(entry) = metadata.iter().find(|entry| entry.id == id)
+            && !entry.workspace_uris.is_empty()
+            && !entry.matches_workspace(&cwd)
+        {
+            return Err(HistoryUnverified.into());
+        }
+        // A workspace index can be missing while the bound transcript is intact.
+        if self
+            .transcript(id)
+            .map_err(|_| HistoryMissing)?
+            .is_some_and(|(_, index)| !index.events.is_empty())
+        {
+            Ok(())
+        } else {
+            Err(HistoryMissing.into())
+        }
+    }
+
     /// Observe a live title without requiring the workspace index to exist yet.
     pub fn latest_auto_title(&self, id: &str) -> Result<Option<String>> {
         if !valid_conversation_id(id) {

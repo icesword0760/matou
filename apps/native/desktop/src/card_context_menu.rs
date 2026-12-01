@@ -34,10 +34,10 @@ pub enum CardPresentation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForkReadiness {
+pub enum ForkReadiness<'a> {
     Ready,
-    WaitingForReply,
-    NeedsFirstReply,
+    Disabled(&'a str),
+    Blocked(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -48,7 +48,7 @@ pub struct CardMenuContext<'a> {
     pub can_rename: bool,
     pub has_custom_width: bool,
     /// Readiness is present when the caller supplies the peer Fork action.
-    pub fork: Option<ForkReadiness>,
+    pub fork: Option<ForkReadiness<'a>>,
     pub git_available: bool,
     pub can_detach: bool,
     /// The hierarchy has approved removal for this node and its descendants.
@@ -117,11 +117,16 @@ pub fn resolve_card_menu(context: CardMenuContext<'_>, locale: InterfaceLocale) 
     };
     let mut items = Vec::new();
     let mut add = |action, label: String, reason: Option<String>, show_readiness_hint| {
+        let item_blocked = if matches!(action, Fork | ForkWorktree) {
+            None
+        } else {
+            blocked
+        };
         items.push(CardMenuItem {
             action,
             label,
-            disabled_reason: blocked.map(str::to_owned).or(reason),
-            show_readiness_hint: blocked.is_none() && show_readiness_hint,
+            disabled_reason: item_blocked.map(str::to_owned).or(reason),
+            show_readiness_hint: item_blocked.is_none() && show_readiness_hint,
             danger: action == RemoveNode,
         });
     };
@@ -145,21 +150,20 @@ pub fn resolve_card_menu(context: CardMenuContext<'_>, locale: InterfaceLocale) 
             }
         }
         CardPresentation::Attached => {
-            let fork = context.fork.and_then(|readiness| {
-                let agent = match context.kind {
-                    "claude-code" => "Claude Code",
-                    "codex" => "Codex",
-                    "antigravity" => "Antigravity",
-                    _ => return None,
-                };
-                Some(fork_disabled_reason(readiness, agent, locale))
-            });
-            if let Some(reason) = &fork {
+            let fork = context
+                .fork
+                .filter(|_| matches!(context.kind, "claude-code" | "codex" | "antigravity"))
+                .map(|readiness| match readiness {
+                    ForkReadiness::Ready => (None, false),
+                    ForkReadiness::Disabled(reason) => (Some(reason.to_owned()), true),
+                    ForkReadiness::Blocked(reason) => (Some(reason.to_owned()), false),
+                });
+            if let Some((reason, hint)) = &fork {
                 add(
                     Fork,
                     locale.text("⑂ Fork 会话", "⑂ Fork session").into(),
                     reason.clone(),
-                    reason.is_some(),
+                    *hint,
                 );
             }
             if context.can_rename {
@@ -178,8 +182,7 @@ pub fn resolve_card_menu(context: CardMenuContext<'_>, locale: InterfaceLocale) 
                     false,
                 );
             }
-            if let Some(reason) = fork {
-                let hint = reason.is_some();
+            if let Some((reason, hint)) = fork {
                 let worktree_reason = reason.or_else(|| {
                     (!context.git_available).then(|| {
                         locale
@@ -214,33 +217,12 @@ pub fn resolve_card_menu(context: CardMenuContext<'_>, locale: InterfaceLocale) 
     CardMenu {
         items,
         // Stopped cards expose removal on their own header button.
-        opens_on_header: context.presentation != CardPresentation::Archived && blocked.is_none(),
-    }
-}
-
-fn fork_disabled_reason(
-    readiness: ForkReadiness,
-    agent: &str,
-    locale: InterfaceLocale,
-) -> Option<String> {
-    match readiness {
-        ForkReadiness::Ready => None,
-        ForkReadiness::WaitingForReply => Some(
-            locale
-                .text(
-                    "当前回复完成后即可 Fork",
-                    "You can fork once the current reply finishes",
-                )
-                .into(),
-        ),
-        ForkReadiness::NeedsFirstReply => Some(match locale {
-            InterfaceLocale::Chinese => {
-                format!("在当前会话输入一次，并等待 {agent} 完成回复后，即可创建分支")
-            }
-            InterfaceLocale::English => format!(
-                "Send one message in this session and wait for {agent} to finish replying, then you can fork"
-            ),
-        }),
+        opens_on_header: context.presentation != CardPresentation::Archived
+            && (blocked.is_none()
+                || matches!(
+                    context.fork,
+                    Some(ForkReadiness::Ready | ForkReadiness::Disabled(_))
+                )),
     }
 }
 
@@ -508,7 +490,9 @@ mod tests {
     fn codex_forks_use_provider_readiness() {
         let menu = resolve_card_menu(
             CardMenuContext {
-                fork: Some(ForkReadiness::NeedsFirstReply),
+                fork: Some(ForkReadiness::Disabled(
+                    "Send a message and wait for the first reply to finish before forking.",
+                )),
                 ..context("codex")
             },
             InterfaceLocale::English,
@@ -518,9 +502,7 @@ mod tests {
             assert!(item.show_readiness_hint);
             assert_eq!(
                 item.disabled_reason.as_deref(),
-                Some(
-                    "Send one message in this session and wait for Codex to finish replying, then you can fork"
-                ),
+                Some("Send a message and wait for the first reply to finish before forking."),
             );
         }
     }
@@ -564,6 +546,9 @@ mod tests {
         let menu = resolve_card_menu(
             CardMenuContext {
                 read_only: true,
+                fork: Some(ForkReadiness::Blocked(
+                    "The database is in read-only recovery mode",
+                )),
                 storage_fault: true,
                 ..context("claude-code")
             },
@@ -585,7 +570,7 @@ mod tests {
         let menu = resolve_card_menu(
             CardMenuContext {
                 recovering: true,
-                fork: Some(ForkReadiness::WaitingForReply),
+                fork: Some(ForkReadiness::Blocked("当前终端仍在恢复")),
                 ..context("claude-code")
             },
             InterfaceLocale::Chinese,
@@ -632,14 +617,14 @@ mod tests {
         assert!(!menu.items[3].show_readiness_hint);
         let menu = resolve_card_menu(
             CardMenuContext {
-                fork: Some(ForkReadiness::WaitingForReply),
+                fork: Some(ForkReadiness::Disabled("等当前回复完成后即可创建分支")),
                 ..no_git
             },
             InterfaceLocale::Chinese,
         );
         assert_eq!(
             menu.items[3].disabled_reason.as_deref(),
-            Some("当前回复完成后即可 Fork")
+            Some("等当前回复完成后即可创建分支")
         );
         assert!(menu.items[3].show_readiness_hint);
     }

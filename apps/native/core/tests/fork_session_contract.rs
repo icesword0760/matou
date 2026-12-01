@@ -74,6 +74,7 @@ fn request() -> ForkSessionInput {
         window_id: "window".into(),
         scene_id: "scene".into(),
         source_session_id: "source".into(),
+        expected_binding_id: None,
         placement: ForkPlacement::Child,
         name: "  子分支  ".into(),
         worktree_mode: ForkWorktreeMode::Current,
@@ -305,23 +306,24 @@ fn fork_validation_rejects_before_writing_any_card() -> Result<()> {
             (1, 0, 1, 0)
         );
     };
-    for sql in [
-        "DELETE FROM provider_bindings",
-        "UPDATE provider_bindings SET resume_state='unknown'",
-        "UPDATE provider_bindings SET validated_at=NULL",
-        "UPDATE provider_bindings SET invalidated_at=3",
-        "UPDATE provider_bindings SET restore_state='restoring'",
-        r#"UPDATE provider_bindings SET metadata_json='{"canFork":false}'"#,
-        r#"UPDATE provider_bindings SET metadata_json='{"observedUserPrompt":true}'"#,
-        r#"UPDATE provider_bindings SET metadata_json='{"observedNormalStop":true}'"#,
-        "UPDATE sessions SET kind='shell'",
-        "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, resume_state,
+    use matou_native_core::{fork_source::ForkDisabledReason::*, sessions::InterfaceLocale};
+    for (sql, reason) in [
+        ("DELETE FROM provider_bindings", ReplyInProgress),
+        ("UPDATE provider_bindings SET resume_state='unknown'", HistoryUnverified),
+        ("UPDATE provider_bindings SET validated_at=NULL", HistoryUnverified),
+        ("UPDATE provider_bindings SET invalidated_at=3", HistoryUnverified),
+        ("UPDATE provider_bindings SET restore_state='restoring'", Restoring),
+        (r#"UPDATE provider_bindings SET metadata_json='{"canFork":false}'"#, ReplyInProgress),
+        (r#"UPDATE provider_bindings SET metadata_json='{"observedUserPrompt":true}'"#, ReplyInProgress),
+        (r#"UPDATE provider_bindings SET metadata_json='{"observedNormalStop":true}'"#, ReplyInProgress),
+        ("UPDATE sessions SET kind='shell'", UnsupportedType),
+        ("INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, resume_state,
                                         metadata_json, created_at, updated_at, restore_state)
-         VALUES ('restore', 'source', 'claude-code', 'other', 'failed', '{}', 3, 3, 'failed')",
+         VALUES ('restore', 'source', 'claude-code', 'other', 'failed', '{}', 3, 3, 'failed')", HistoryUnverified),
     ] {
         let db = fixture(cwd)?;
         db.execute_batch(sql)?;
-        reject(db, request(), "FORK_SOURCE_NOT_READY", "完成首轮 AI 对话后可创建分支");
+        reject(db, request(), "FORK_SOURCE_NOT_READY", reason.message(InterfaceLocale::Chinese, false));
     }
 
     let db = fixture(cwd)?;
@@ -400,6 +402,11 @@ fn add_parent(db: &Connection) -> Result<()> {
            SELECT 'parent', task_id, 'parent-context', kind, 'running', 'Parent', cwd || '/parent',
                   'running', created_at, updated_at, last_activity_at
            FROM sessions WHERE id='source';
+         INSERT INTO scene_nodes (id, scene_id, parent_node_id, kind, ordinal, created_at)
+           SELECT 'parent-node', scene_id, parent_node_id, kind, ordinal + 1, created_at
+           FROM scene_nodes WHERE id = (SELECT scene_node_id FROM session_mounts WHERE session_id='source');
+         INSERT INTO session_mounts (id, scene_id, scene_node_id, session_id, created_at)
+         VALUES ('parent-mount', 'scene', 'parent-node', 'parent', 2);
          INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, resume_state,
                                         metadata_json, created_at, updated_at, validated_at)
          VALUES ('parent-binding', 'parent', 'claude-code', 'parent-provider-id', 'available',
@@ -540,6 +547,10 @@ fn sibling_rejects_an_unusable_parent_without_creating_a_card() -> Result<()> {
         None,
         Some("UPDATE sessions SET status='archived', archived_at=3 WHERE id='parent'"),
         Some("DELETE FROM provider_bindings WHERE session_id='parent'"),
+        Some("DELETE FROM session_mounts WHERE session_id='parent'"),
+        Some("INSERT INTO scene_windows (id, scene_id, native_window_key, state, created_at, updated_at)
+              VALUES ('detached', 'scene', 'detached', 'detached', 3, 3);
+              UPDATE session_mounts SET scene_node_id=NULL, scene_window_id='detached' WHERE session_id='parent'"),
         Some(
             r#"UPDATE provider_bindings SET metadata_json='{"canFork":false}' WHERE session_id='parent'"#,
         ),
@@ -668,6 +679,122 @@ fn fork_is_atomic_and_reuses_the_submission_even_after_source_is_removed() -> Re
             0
         ),)?,
         1
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_sources_use_the_current_binding_for_child_peer_and_sibling() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    for (provider, placement) in [
+        ("claude-code", ForkPlacement::Sibling),
+        ("codex", ForkPlacement::Child),
+        ("antigravity", ForkPlacement::Peer),
+    ] {
+        let mut db = fixture(directory.path().to_str().unwrap())?;
+        let source = if placement == ForkPlacement::Sibling {
+            add_parent(&db)?;
+            "parent"
+        } else {
+            "source"
+        };
+        db.execute(
+            "UPDATE sessions SET kind=?1 WHERE id=?2",
+            (provider, source),
+        )?;
+        db.execute(
+            "UPDATE provider_bindings SET provider=?1 WHERE session_id=?2",
+            (provider, source),
+        )?;
+        db.execute(
+            r#"INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, resume_state,
+                metadata_json, created_at, updated_at, validated_at, invalidated_at, restore_state, restore_error)
+             VALUES ('current-failed', ?1, ?2, 'current-history', 'failed',
+                '{"observedUserPrompt":true,"observedNormalStop":true,"permissionMode":"plan"}',
+                3, 4, 3, 4, 'failed', ?3)"#,
+            (source, provider, "provider process could not start: sonnet · ChatGPT: 模型已不可用"),
+        )?;
+        let graph = project_scene_graph(&db, "scene", Some("window"))?;
+        let node = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["sessionId"] == source)
+            .unwrap();
+        assert_eq!(node["forkBindingId"], "current-failed");
+        assert_eq!(node["canFork"], true);
+        let result = create(
+            &mut db,
+            "accepted",
+            &ForkSessionInput {
+                placement,
+                expected_binding_id: Some("current-failed".into()),
+                ..request()
+            },
+        )?;
+        assert_eq!(result["sessionId"], "child");
+        assert_eq!(db.query_row(
+            "SELECT source_provider_session_id, permission_mode FROM session_fork_intents WHERE session_id='child'",
+            [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        )?, ("current-history".into(), "plan".into()));
+        assert_eq!(
+            db.query_row(
+                "SELECT restore_state FROM provider_bindings WHERE id='current-failed'",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            "failed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fork_rejects_a_replaced_binding_and_keeps_missing_and_unknown_history_distinct() -> Result<()> {
+    use matou_native_core::fork_source::ForkDisabledReason::{self, *};
+    let directory = tempfile::tempdir()?;
+    for (error, reason) in [
+        ("SESSION_NOT_FOUND", HistoryMissing),
+        ("IDENTITY_MISMATCH", HistoryUnverified),
+        (
+            "provider fork rebuild failed: exited before confirming identity",
+            HistoryUnverified,
+        ),
+    ] {
+        let mut db = fixture(directory.path().to_str().unwrap())?;
+        db.execute(
+            "UPDATE provider_bindings SET restore_state='failed', restore_error=?",
+            [error],
+        )?;
+        let node = &project_scene_graph(&db, "scene", None)?["nodes"][0];
+        assert_eq!(node["canFork"], false);
+        assert_eq!(
+            ForkDisabledReason::from_value(&node["forkDisabledReason"]),
+            Some(reason)
+        );
+        let error = create(&mut db, "blocked", &request()).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CanvasError>().unwrap().fork_reason,
+            Some(reason)
+        );
+    }
+    let mut db = fixture(directory.path().to_str().unwrap())?;
+    db.execute(
+        "UPDATE provider_bindings SET id='replacement', provider_session_id='new-history'",
+        [],
+    )?;
+    let error = create(
+        &mut db,
+        "stale",
+        &ForkSessionInput {
+            expected_binding_id: Some("source-binding".into()),
+            ..request()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<CanvasError>().unwrap().fork_reason,
+        Some(SourceChanged)
     );
     Ok(())
 }

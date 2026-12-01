@@ -143,7 +143,8 @@ fn replay_interactions(reference: Reference, capture: bool) -> Result<Vec<Value>
             continue;
         }
         match (result, step.result, step.error) {
-            (Ok(actual), Some(mut expected), None) => {
+            (Ok(mut actual), Some(mut expected), None) => {
+                apply_graph_defaults(&mut actual);
                 apply_graph_defaults(&mut expected);
                 assert_eq!(actual, expected, "{label}: result");
             }

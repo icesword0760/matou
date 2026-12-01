@@ -70,6 +70,7 @@ pub fn rename_scene(
             .is_some();
         if duplicate {
             return Err(CanvasError {
+                fork_reason: None,
                 code: "DUPLICATE_SCENE_NAME",
                 message: duplicate_scene_name.to_owned(),
             }
@@ -289,6 +290,7 @@ fn require_scene(connection: &Connection, scene_id: &str) -> Result<Scene> {
 
 fn missing(label: &str) -> CanvasError {
     CanvasError {
+        fork_reason: None,
         code: "ENTITY_NOT_FOUND",
         message: format!("{label} does not exist"),
     }

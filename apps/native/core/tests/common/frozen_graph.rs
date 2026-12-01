@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
-/// The frozen fixtures predate card sorting and permission projection in graphs and receipts.
+/// Compare the fields recorded in the frozen graph and receipt exports.
+/// The current Fork fields are tested against live Core projections separately.
 pub fn apply_graph_defaults(value: &mut Value) {
     let graph = if value.get("graph").is_some() {
         &mut value["graph"]
@@ -15,10 +16,11 @@ pub fn apply_graph_defaults(value: &mut Value) {
     }
     if let Some(nodes) = graph.get_mut("nodes").and_then(Value::as_array_mut) {
         for node in nodes {
-            node.as_object_mut()
-                .expect("session graph node")
-                .entry("permissionMode")
-                .or_insert_with(|| json!("default"));
+            let node = node.as_object_mut().expect("session graph node");
+            node.entry("permissionMode").or_insert_with(|| json!("default"));
+            for field in ["forkDisabledReason", "forkBindingId", "forkSourceMounted"] {
+                node.remove(field);
+            }
         }
     }
 }

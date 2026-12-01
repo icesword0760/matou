@@ -905,26 +905,19 @@ impl ShellOwner {
             session_id: session_id.to_owned(),
         };
         let continuing = self.codex_forks.get_mut(&record.submission_key).is_some();
+        let (source_cwd, mut binding) = matou_native_core::fork_source::accepted_binding(
+            &self.connection,
+            &record.source_session_id,
+            "codex",
+            &record.source_provider_session_id,
+            record.lease_fence > 0,
+        )?;
         if !continuing {
-            let source = self
-                .session(&record.source_session_id)?
-                .context("Codex Fork source unavailable")?;
             let home = self
                 .codex_session_root()
-                .context("Codex history directory unavailable")?;
-            let mut binding = self
-                .codex_binding(&source.id)?
-                .filter(|binding| binding.provider_session_id == record.source_provider_session_id)
-                .context("Codex Fork source identity changed")?;
+                .ok_or(matou_native_core::fork_source::ForkDisabledReason::HistoryMissing)?;
             // Permission belongs to the accepted Fork, including after an owner restart.
-            if let Some(metadata) = binding.metadata.as_object_mut() {
-                metadata.insert("permissionMode".into(), json!(record.permission_mode));
-            }
-            // A restored lease already accepted this exact saved source. Its
-            // separate foreground PTY can be restoring the same identity.
-            if record.lease_fence > 0 && binding.resumable && binding.restore_state == "restoring" {
-                binding.restore_state = "none".into();
-            }
+            binding.metadata["permissionMode"] = json!(record.permission_mode);
             let bound = record.worktree.map(|binding| WorktreeBinding {
                 identity: identity.clone(),
                 worktree_id: binding.id,
@@ -958,8 +951,8 @@ impl ShellOwner {
                 .accept(
                     identity,
                     CodexForkSource {
-                        provider: &source.kind,
-                        cwd: Path::new(&source.cwd),
+                        provider: "codex",
+                        cwd: Path::new(&source_cwd),
                         codex_home: &home,
                         binding: &binding,
                     },
@@ -1085,6 +1078,11 @@ impl ShellOwner {
         sessions::antigravity_binding(&self.connection, session_id)
     }
 
+    pub(crate) fn verify_fork_source(&self, fork: &ClaudeFork) -> Result<(String, bool)> {
+        fork.verify_source(&self.connection)
+            .map(|(cwd, binding)| (cwd, binding.restore_state == "failed"))
+    }
+
     pub(crate) fn pending_antigravity_fork(&self, session_id: &str) -> Result<Option<ClaudeFork>> {
         sessions::pending_provider_fork(&self.connection, session_id, "antigravity")
     }
@@ -1124,7 +1122,7 @@ impl ShellOwner {
             ClaudeRestore::Begin(_) => "restoring",
             ClaudeRestore::Retry => "retrying",
             ClaudeRestore::Fresh => "starting-fresh",
-            ClaudeRestore::Fail { .. } => "restore-failed",
+            ClaudeRestore::Fail { .. } | ClaudeRestore::FailToStart { .. } => "restore-failed",
             ClaudeRestore::PermissionFresh | ClaudeRestore::Ready { .. } => unreachable!(),
         });
         if let Some(run_id) = run_id {
@@ -1596,6 +1594,8 @@ impl ShellOwner {
 
     pub fn graph(&self, scene_id: &str, window_id: Option<&str>) -> Result<Value> {
         let mut graph = session_graph::project_scene_graph(&self.connection, scene_id, window_id)?;
+        graph["codexForkWorktreeAvailable"] =
+            json!(self.fork_worktree_root.as_deref().is_some_and(Path::is_dir));
         let focused = graph["focusedSessionId"].as_str().map(str::to_owned);
         if let Some(nodes) = graph["nodes"].as_array_mut() {
             for node in nodes {
@@ -1688,20 +1688,7 @@ impl ShellOwner {
                         }
                     }
                 }
-                if node["currentMode"] == "codex"
-                    && node["providerRestoreState"] == "none"
-                    && matches!(node["workStatus"].as_str(), Some("error" | "starting"))
-                    && let Some(id) = node["sessionId"].as_str()
-                    && let Some(previous) = sessions::unbound_codex_restore(&self.connection, id)?
-                    && matches!(
-                        previous["restoreState"].as_str(),
-                        Some("failed" | "restoring")
-                    )
-                {
-                    node["providerRestoreState"] = previous["restoreState"].clone();
-                    node["providerRestoreError"] = previous["restoreError"].clone();
-                    node["providerSpawnRevision"] = previous["spawnRevision"].clone();
-                }
+
             }
         }
         Ok(graph)
@@ -2159,6 +2146,7 @@ impl ShellOwner {
                     .is_some_and(|session| session.kind == "antigravity"))
         {
             return Err(canvas::CanvasError {
+                fork_reason: None,
                 code: "FORK_NOT_FAILED",
                 message: "当前分支无需重试".into(),
             }
@@ -2606,7 +2594,7 @@ impl ShellOwner {
     ) -> Result<bool> {
         let (result, mismatch) = match change {
             ClaudeRestore::Begin(_) => ("restoring", false),
-            ClaudeRestore::Fail { error, .. } => (
+            ClaudeRestore::Fail { error, .. } | ClaudeRestore::FailToStart { error, .. } => (
                 "restore-failed",
                 error.strip_prefix(FORK_REBUILD_FAILED).unwrap_or(error) == IDENTITY_MISMATCH,
             ),
@@ -2722,7 +2710,7 @@ impl ShellOwner {
         let result = match change {
             ClaudeRestore::Begin(_) => "restoring",
             ClaudeRestore::Ready { .. } => "timed-out",
-            ClaudeRestore::Fail { .. } => "restore-failed",
+            ClaudeRestore::Fail { .. } | ClaudeRestore::FailToStart { .. } => "restore-failed",
             ClaudeRestore::Retry => "retrying",
             ClaudeRestore::Fresh => "starting-fresh",
             ClaudeRestore::PermissionFresh => unreachable!("Codex uses its own permission restart"),
@@ -3497,6 +3485,7 @@ impl ShellOwner {
             "provider": "codex",
             "providerConfigId": plan.provider_config_id,
             "model": plan.model,
+            "reasoningEffort": plan.reasoning_effort,
             "permissionMode": plan.permission_mode,
             "cwd": launch.cwd,
         });
@@ -3539,11 +3528,11 @@ impl ShellOwner {
         plan: impl Into<PreparedClaudeLaunch>,
         source_id: String,
     ) -> Result<()> {
-        ensure!(
-            self.pending_claude_fork(&session_id)?
-                .is_some_and(|fork| fork.source_id == source_id),
-            "Fork launch no longer owns its pending operation"
-        );
+        let fork = self
+            .pending_claude_fork(&session_id)?
+            .filter(|fork| fork.source_id == source_id)
+            .context("Fork launch no longer owns its pending operation")?;
+        self.verify_fork_source(&fork)?;
         let monitor = ResumeMonitor::for_id(source_id);
         self.launch_claude_with_monitor(session_id, terminal, plan.into(), Some(monitor), None)
     }
@@ -3724,11 +3713,11 @@ impl ShellOwner {
                 Some(binding)
             }
             AntigravityMode::Fork(parent) => {
-                ensure!(
-                    self.pending_antigravity_fork(session_id)?
-                        .is_some_and(|fork| &fork.source_id == parent),
-                    "Antigravity fork intent changed"
-                );
+                let fork = self
+                    .pending_antigravity_fork(session_id)?
+                    .filter(|fork| &fork.source_id == parent)
+                    .context("Antigravity fork intent changed")?;
+                self.verify_fork_source(&fork)?;
                 None
             }
             AntigravityMode::Fresh => None,
@@ -6449,7 +6438,7 @@ impl ShellOwner {
                     let lease = native_fork_lease(&authority.lease, &token, &scope.generation)?;
                     let metadata = json!({
                         "providerConfigId": binding.provider_config_id, "model": binding.model,
-                        "permissionMode": binding.permission_mode, "cwd": binding.cwd,
+                        "reasoningEffort": binding.reasoning_effort, "permissionMode": binding.permission_mode, "cwd": binding.cwd,
                     });
                     commit = Some(sessions::record_codex_fork_identity(
                         &mut self.connection,
@@ -7808,15 +7797,22 @@ fn tracks_egress(profile: LaunchProfile) -> bool {
 }
 
 fn claude_projects(launch: &ShellLaunch) -> Option<PathBuf> {
-    get_var(&launch.env, "CLAUDE_CONFIG_DIR")
+    claude_projects_for(&launch.cwd, &launch.env)
+}
+
+pub(crate) fn claude_projects_for(
+    cwd: &Path,
+    environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> Option<PathBuf> {
+    get_var(environment, "CLAUDE_CONFIG_DIR")
         .filter(|path| !path.is_empty())
-        .map(|path| launch.cwd.join(path).join("projects"))
+        .map(|path| cwd.join(path).join("projects"))
         .or_else(|| {
-            let home = get_var(&launch.env, "HOME").filter(|path| !path.is_empty());
+            let home = get_var(environment, "HOME").filter(|path| !path.is_empty());
             #[cfg(windows)]
             let home = home
-                .or_else(|| get_var(&launch.env, "USERPROFILE").filter(|path| !path.is_empty()));
-            home.map(|home| launch.cwd.join(home).join(".claude/projects"))
+                .or_else(|| get_var(environment, "USERPROFILE").filter(|path| !path.is_empty()));
+            home.map(|home| cwd.join(home).join(".claude/projects"))
         })
         .or_else(crate::provider_catalog::projects_root)
 }
@@ -8524,6 +8520,11 @@ mod provider_tests {
                                    work_status, created_at, updated_at, last_activity_at)
                SELECT 'parent', task_id, execution_context_id, kind, 'running', 'Parent', cwd,
                       'running', created_at, updated_at, last_activity_at FROM sessions WHERE id='source';
+             INSERT INTO scene_nodes (id, scene_id, parent_node_id, kind, ordinal, created_at)
+               SELECT 'parent-node', scene_id, parent_node_id, kind, ordinal + 1, created_at
+               FROM scene_nodes WHERE id = (SELECT scene_node_id FROM session_mounts WHERE session_id = 'source');
+             INSERT INTO session_mounts (id, scene_id, scene_node_id, session_id, created_at)
+             VALUES ('parent-mount', 'scene', 'parent-node', 'parent', 2);
              INSERT INTO provider_bindings (id, session_id, provider, provider_session_id, resume_state,
                                             metadata_json, created_at, updated_at, validated_at)
              VALUES ('parent-binding', 'parent', 'claude-code', 'parent-id', 'available',
@@ -8549,6 +8550,7 @@ mod provider_tests {
                     window_id: "window".into(),
                     scene_id: "scene".into(),
                     source_session_id: "source".into(),
+                    expected_binding_id: None,
                     placement,
                     name: label.into(),
                     worktree_mode: canvas::ForkWorktreeMode::Current,

@@ -1872,6 +1872,60 @@ fn validate_fork_rebuild_ids(parent: &str, child: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_claude_fork_roles(
+    data_root: &Path,
+    preferences: &ClaudeRoleLaunchPreferences,
+    native_catalog: &dyn Fn() -> Vec<Value>,
+) -> Result<()> {
+    if preferences.assignments.is_empty() {
+        return Ok(());
+    }
+    let config = read_provider_config(data_root)?;
+    let source = read_provider(data_root, &config, &Value::Null)?;
+    let catalog = std::cell::OnceCell::new();
+    snapshot_api_roles(
+        &config,
+        &source,
+        &preferences.assignments,
+        &|| catalog.get_or_init(native_catalog),
+        None,
+    )?;
+    Ok(())
+}
+
+pub fn validate_claude_fork_model(
+    launch: &ClaudeLaunch,
+    binding: &Value,
+    native_catalog: &dyn Fn() -> Vec<Value>,
+) -> Result<()> {
+    let config = read_provider_config(&launch.launch.data_root)?;
+    if let Some(id) = binding["providerConfigId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        ensure!(
+            id == launch.provider_config_id,
+            "The saved Claude model route is unavailable"
+        );
+    }
+    let model = without_context_suffix(&launch.model);
+    let model = model
+        .strip_prefix("matou-chatgpt/")
+        .or_else(|| model.strip_prefix("matou-antigravity/"))
+        .unwrap_or(model);
+    if let Some(entry) = routing_provider_entry(&config, &launch.provider_config_id)
+        && !model.is_empty()
+        && (launch.exact_model
+            || (startup_role_alias(model).is_none()
+                && model != "default"
+                && (entry.get("modelMetadata").is_some() || entry["kind"] == "subscription")))
+    {
+        let catalog = native_catalog();
+        exact_model_metadata(entry, model, &|| &catalog)?;
+    }
+    Ok(())
+}
+
 pub fn prepare_managed_claude_launch(
     data_root: &Path,
     cwd: &Path,

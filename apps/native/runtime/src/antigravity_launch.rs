@@ -337,6 +337,11 @@ fn set_env(environment: &mut BTreeMap<OsString, OsString>, key: OsString, value:
 }
 
 /// Prepare the launch, probing the login-shell PATH if the CLI is missing.
+pub(crate) fn valid_model_override(model: &str) -> bool {
+    let model = model.trim_matches(js_whitespace);
+    !model.starts_with('-') && !model.contains('\0')
+}
+
 pub fn prepare(input: LaunchInput<'_>) -> Result<LaunchPlan> {
     let mut mode = input.mode;
     if let LaunchMode::Resume(id) | LaunchMode::Fork(id) = &mut mode {
@@ -391,10 +396,7 @@ pub fn prepare(input: LaunchInput<'_>) -> Result<LaunchPlan> {
         .map(|model| model.trim_matches(js_whitespace))
         .filter(|model| !model.is_empty())
     {
-        ensure!(
-            !model.starts_with('-') && !model.contains('\0'),
-            "Invalid Antigravity model"
-        );
+        ensure!(valid_model_override(model), "Invalid Antigravity model");
         argv.extend([OsString::from("--model"), model.into()]);
     }
     if let Some(id) = mode.conversation_id() {

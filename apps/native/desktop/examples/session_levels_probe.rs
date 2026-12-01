@@ -694,7 +694,7 @@ mod workspace {
                 panic!("expected branch dialog");
             };
             assert_eq!(state.placement, placement);
-            assert_eq!(state.copy(), (title, description.to_owned(), hint));
+            assert_eq!(state.copy(self.locale), (title, description.to_owned(), hint));
             assert_eq!(state.input.read(cx).placeholder, "例如：修复登录流程");
             assert_eq!(state.error.as_deref(), error);
             assert_eq!(state.submitting, submitting);
@@ -725,8 +725,8 @@ mod workspace {
             );
         }
 
-        pub(super) fn assert_fork_menu_closed(&self) {
-            assert!(self.wiring_card_menu_target().is_none());
+        pub(super) fn fork_menu_target_for_probe(&self) -> Option<&str> {
+            self.wiring_card_menu_target()
         }
 
         pub(super) fn focus_fork_dialog_control(&self, control: usize, window: &mut Window) {
@@ -768,7 +768,7 @@ mod workspace {
             error: Option<&str>,
         ) {
             let node = self.graph_node(id).unwrap();
-            assert_eq!(fork_failure_copy(node), Some(failure));
+            assert_eq!(localized_fork_failure(node, self.locale), Some(failure));
             assert_eq!(self.fork_repair_blocked_reason(id, node), blocked);
             assert_eq!(
                 self.fork_retries.get(id).and_then(|retry| match retry {
@@ -793,6 +793,20 @@ mod workspace {
             }
         }
 
+        pub(super) fn show_fork_probe(
+            &mut self,
+            english: bool,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            self.locale = if english {
+                InterfaceLocale::English
+            } else {
+                InterfaceLocale::Chinese
+            };
+            self.open_fork(super::probe::PARENT, ForkPlacement::Child, window, cx);
+        }
+
         pub(super) fn assert_fork_worktree_copy(&self) {
             assert_eq!(FORK_WORKTREE_SECTION, "工作目录");
             assert_eq!(FORK_USE_CURRENT_WORKTREE, "使用当前工作树");
@@ -801,7 +815,22 @@ mod workspace {
                 FORK_NEW_WORKTREE_HINT,
                 "创建隔离的 Git worktree，适合多个功能并行开发"
             );
-            assert_eq!(FORK_NEEDS_GIT_REPOSITORY, "需要 Git 仓库");
+            assert_eq!(
+                fork_worktree_disabled_copy(false, InterfaceLocale::Chinese),
+                "需要 Git 仓库"
+            );
+            assert_eq!(
+                fork_worktree_disabled_copy(true, InterfaceLocale::Chinese),
+                "当前暂仅支持使用当前工作树"
+            );
+            assert_eq!(
+                fork_worktree_disabled_copy(false, InterfaceLocale::English),
+                "Requires a Git repository"
+            );
+            assert_eq!(
+                fork_worktree_disabled_copy(true, InterfaceLocale::English),
+                "Only the current worktree is supported here for now"
+            );
             assert_eq!(FORK_DIALOG_CREATING, "正在创建分支…");
         }
 
@@ -2222,10 +2251,12 @@ mod probe {
             let Command::ForkSession {
                 scene_id,
                 source_session_id,
+                expected_binding_id,
                 placement,
                 name,
                 worktree_mode,
                 submission_key,
+                ..
             } = request
             else {
                 panic!("expected ForkSession");
@@ -2240,6 +2271,7 @@ mod probe {
                     window_id: WINDOW.into(),
                     scene_id,
                     source_session_id,
+                    expected_binding_id,
                     placement,
                     name,
                     worktree_mode,
@@ -3004,7 +3036,7 @@ mod probe {
 
         const BRANCH_HINT: &str = "和父会话使用同一目录，适合连续处理同一份改动";
         const PEER_HINT: &str = "和当前会话使用同一目录，适合连续处理同一份改动";
-        const EXPIRED_REASON: &str = "原 Claude Code 对话身份已失效，本次分支没有创建成功。请返回父会话继续，或移除此失败节点后新建空会话。";
+        const EXPIRED_REASON: &str = "找不到原会话历史，无法创建分支";
         const FAILED: &str = "probe-created-peer";
         let mut fixture = Fixture::new();
         fixture.fork_source(false, "needs-input");
@@ -3083,12 +3115,12 @@ mod probe {
         window
             .update(cx, |view, _, _| {
                 view.assert_fork_access(PARENT, Sibling, None);
-                view.assert_fork_access(CHILD, Sibling, None);
+                view.assert_fork_access(
+                    CHILD, Sibling, Some((None, Some("父会话正在恢复，完成后即可创建兄弟分支"))),
+                );
                 view.assert_fork_access(PEER, Child, None);
                 view.assert_fork_access(
-                    PARENT,
-                    Child,
-                    Some((Some("当前终端仍在恢复"), Some("当前回复完成后即可 Fork"))),
+                    PARENT, Child, Some((None, Some("当前会话正在恢复，完成后即可创建分支"))),
                 );
             })
             .unwrap();
@@ -3100,17 +3132,18 @@ mod probe {
         fork_click(window, cx, MouseButton::Right, header);
         window
             .update(cx, |view, _, _| {
-                view.assert_fork_readiness(None);
-                view.assert_fork_menu_closed();
+                view.assert_fork_readiness(Some("当前会话正在恢复，完成后即可创建分支"));
+                assert_eq!(view.fork_menu_target_for_probe(), Some(PARENT));
             })
             .unwrap();
+        press(window, cx, "escape");
         assert!(commands().is_empty());
         qualify(cx, PARENT);
         control(cx, PARENT, 0);
         assert_closed(cx);
         window
             .update(cx, |view, _, _| {
-                view.assert_fork_readiness(Some("当前回复完成后即可 Fork"))
+                view.assert_fork_readiness(Some("请先处理当前会话中的确认请求，再等回复完成"))
             })
             .unwrap();
         let until = Instant::now() + Duration::from_secs(5);
@@ -3129,9 +3162,7 @@ mod probe {
         assert_closed(cx);
         window
             .update(cx, |view, _, _| {
-                view.assert_fork_readiness(Some(
-                    "在当前会话输入一次，并等待 Claude Code 完成回复后，即可创建分支",
-                ));
+                view.assert_fork_readiness(Some("发送一条消息并等待首轮回复完成，即可创建分支"));
             })
             .unwrap();
         assert!(commands().is_empty());
@@ -3229,7 +3260,8 @@ mod probe {
                 assert_eq!(sent.len(), 1);
                 let request = sent.pop().unwrap();
                 assert!(matches!(&request, Command::ForkSession {
-                    scene_id, source_session_id, placement: actual, name, worktree_mode, submission_key
+                    scene_id, source_session_id, placement: actual, name, worktree_mode, submission_key,
+                ..
                 } if scene_id == SCENE && source_session_id == source && actual == &placement
                     && name == new && *worktree_mode == ForkWorktreeMode::Current && submission_key == &key));
                 request
@@ -3297,7 +3329,7 @@ mod probe {
                 })
                 .unwrap();
         };
-        failed(cx, "父会话已失效", EXPIRED_REASON, None, None);
+        failed(cx, "分支创建失败", EXPIRED_REASON, None, None);
         deliver(
             window,
             cx,
@@ -3309,7 +3341,7 @@ mod probe {
         );
         failed(
             cx,
-            "父会话已失效",
+            "分支创建失败",
             EXPIRED_REASON,
             Some("当前终端仍在恢复"),
             None,
@@ -3334,7 +3366,7 @@ mod probe {
         );
         failed(
             cx,
-            "父会话已失效",
+            "分支创建失败",
             EXPIRED_REASON,
             Some("终端存储异常，请先恢复或结束当前会话"),
             None,
@@ -3349,7 +3381,7 @@ mod probe {
         sink.read_only();
         failed(
             cx,
-            "父会话已失效",
+            "分支创建失败",
             EXPIRED_REASON,
             Some("数据库处于只读恢复模式"),
             None,
@@ -3372,7 +3404,7 @@ mod probe {
         );
         failed(
             cx,
-            "父会话已失效",
+            "分支创建失败",
             EXPIRED_REASON,
             None,
             Some("当前分支无需重试"),
@@ -8669,6 +8701,49 @@ mod probe {
         );
     }
 
+    fn show_fork_worktree(cx: &mut AsyncApp, width: f32, has_git: bool, english: bool) {
+        let mut fixture = Fixture::new();
+        fixture.fork_source(true, "idle");
+        fixture.focus(SCENE, PARENT);
+        let (window, _sink) = open_probe_window(cx, width, true);
+        deliver(window, cx, fixture.event(true));
+        let Event::Graph(mut graph) = fixture.graph_event() else {
+            unreachable!()
+        };
+        let node = graph["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| node["sessionId"] == PARENT)
+            .unwrap();
+        node["title"] = serde_json::json!("灯效方案");
+        node["providerRestoreState"] = serde_json::json!("failed");
+        node["git"] = if has_git {
+            serde_json::json!({"branch":"main"})
+        } else {
+            serde_json::Value::Null
+        };
+        deliver(window, cx, Event::Graph(graph));
+        window
+            .update(cx, |view, window, cx| {
+                window.set_window_title("Matou · Fork worktree copy");
+                view.show_fork_probe(english, window, cx);
+            })
+            .unwrap();
+        let copy = crate::ui_text::capture(|| draw(window, cx));
+        let expected = match (has_git, english) {
+            (true, false) => "当前暂仅支持使用当前工作树",
+            (true, true) => "Only the current worktree is supported here for now",
+            (false, false) => "需要 Git 仓库",
+            (false, true) => "Requires a Git repository",
+        };
+        assert!(
+            copy.iter().any(|text| text == expected),
+            "missing {expected}: {copy:?}"
+        );
+        println!("Fork dialog rendered: {expected}");
+    }
+
     fn show_session_loader(cx: &mut AsyncApp, width: f32, scenario: &str, english: bool) {
         use serde_json::json;
 
@@ -9076,6 +9151,8 @@ mod probe {
         let loader_only = std::env::args().any(|arg| arg == "--session-loader");
         let provider_restore_only = std::env::args().any(|arg| arg == "--provider-restore");
         let fork_only = std::env::args().any(|arg| arg == "--fork");
+        let show_fork = std::env::args()
+            .find_map(|arg| arg.strip_prefix("--show-fork=").map(|value| value == "git"));
         let permission_only = std::env::args().any(|arg| arg == "--permission");
         let codex_permission_only = std::env::args().any(|arg| arg == "--codex-permission");
         let codex_loader_only = std::env::args().any(|arg| arg == "--codex-loader");
@@ -9092,6 +9169,12 @@ mod probe {
             .unwrap_or(900.);
         let show_english = std::env::args().any(|arg| arg == "--english");
         Application::new().with_assets(NativeAssets).run(move |cx| {
+            if let Some(has_git) = show_fork {
+                cx.spawn(async move |cx| {
+                    show_fork_worktree(cx, loader_width, has_git, show_english);
+                }).detach();
+                return;
+            }
             if history_scroll_perf {
                 cx.spawn(async |cx| {
                     verify_history_scroll_performance(cx);

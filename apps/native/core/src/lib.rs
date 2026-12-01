@@ -7,6 +7,7 @@ pub mod dispatch_config;
 pub mod dispatch_model_catalog;
 pub mod dispatch_roles;
 pub mod durability;
+pub mod fork_source;
 pub mod geometry;
 pub mod git_repo;
 pub mod hierarchy;

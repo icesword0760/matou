@@ -10,6 +10,8 @@ mod provider_model_discovery;
 use project_session_catalog::{ProjectCatalogRequest, project_scope};
 pub use project_session_catalog::{ProjectSessionCatalogOperation, ProjectSessionProvider};
 
+use matou_native_core::fork_source::{ForkDisabledReason, read_stored_failure, stored_failure};
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ffi::OsString,
@@ -1058,6 +1060,8 @@ pub enum Command {
     ForkSession {
         scene_id: String,
         source_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_binding_id: Option<String>,
         placement: ForkPlacement,
         name: String,
         worktree_mode: ForkWorktreeMode,
@@ -5506,7 +5510,7 @@ fn run_writable(
                         if fresh_codex {
                             codex_launch::failure_message(&error)
                         } else {
-                            format!("{error:#}")
+                            fork_launch_error(&error)
                         },
                     )?;
                     failed_launches.insert(session_id, failure);
@@ -5829,9 +5833,11 @@ fn run_writable(
                     _ => None,
                 };
                 let (fork_submission, fork_retry) = match &command {
-                    Command::ForkSession { submission_key, .. } => {
-                        (Some(submission_key.clone()), None)
-                    }
+                    Command::ForkSession {
+                        submission_key,
+                        placement,
+                        ..
+                    } => (Some((submission_key.clone(), *placement)), None),
                     Command::RetryFork { session_id } => (None, Some(session_id.clone())),
                     _ => (None, None),
                 };
@@ -5862,7 +5868,7 @@ fn run_writable(
                         let (card_action, fork_result) = match action {
                             Some(NavigationAction::Card(action)) => (Some(action), None),
                             Some(NavigationAction::Fork(mut result)) => {
-                                if let Some(submission_key) = &fork_submission {
+                                if let Some((submission_key, _)) = &fork_submission {
                                     result["submissionKey"] = json!(submission_key);
                                 }
                                 if result["replayed"] == true {
@@ -6101,8 +6107,25 @@ fn run_writable(
                                 "code": error.downcast_ref::<CanvasError>().map_or("FORK_CREATE_FAILED", |error| error.code),
                                 "error": format!("{error:#}"),
                             });
-                            if let Some(submission_key) = fork_submission {
+                            if let Some(reason) = error
+                                .downcast_ref::<CanvasError>()
+                                .and_then(|error| error.fork_reason)
+                            {
+                                result["forkDisabledReason"] = json!(reason);
+                            }
+                            if let Some((submission_key, placement)) = fork_submission {
                                 result["submissionKey"] = json!(submission_key);
+                                if let Some(reason) = error
+                                    .downcast_ref::<CanvasError>()
+                                    .and_then(|error| error.fork_reason)
+                                {
+                                    let locale = current_interface_locale(read_locale_preference(
+                                        &options.data_root,
+                                    ));
+                                    result["error"] = json!(
+                                        reason.message(locale, placement == ForkPlacement::Sibling)
+                                    );
+                                }
                             }
                             if let Some(session_id) = fork_retry {
                                 result["sessionId"] = json!(session_id);
@@ -9951,6 +9974,13 @@ fn catalog_load_error(session_id: &str, provider_session_id: &str, error: &anyho
     json!({"sessionId": session_id, "providerSessionId": provider_session_id, "error": error.to_string()})
 }
 
+fn fork_launch_error(error: &anyhow::Error) -> String {
+    let detail = format!("{error:#}");
+    error
+        .downcast_ref::<ForkDisabledReason>()
+        .map_or_else(|| detail.clone(), |reason| stored_failure(*reason, &detail))
+}
+
 fn report_session_launch_failure(
     owner: &mut ShellOwner,
     send: &async_channel::Sender<Event>,
@@ -9960,9 +9990,20 @@ fn report_session_launch_failure(
     message: String,
 ) -> Result<RecoveryState> {
     if owner.pending_codex_fork(session_id)?.is_some() {
-        let reason = format!("Fork CLI could not start: {message}");
+        let reason = if read_stored_failure(&message).is_some() {
+            message
+        } else {
+            format!("Fork CLI could not start: {message}")
+        };
         owner.fail_claude_fork(session_id, &reason)?;
-        return report_launch_failure(send, session_id, true, reason);
+        let message = read_stored_failure(&reason)
+            .map(|(reason, _)| {
+                reason
+                    .message(current_interface_locale(Default::default()), false)
+                    .to_owned()
+            })
+            .unwrap_or(reason);
+        return report_launch_failure(send, session_id, true, message);
     }
     if let Some(binding) = owner
         .antigravity_binding(session_id)?
@@ -9973,7 +10014,7 @@ fn report_session_launch_failure(
     {
         owner.change_antigravity_restore(
             session_id,
-            ClaudeRestore::Fail {
+            ClaudeRestore::FailToStart {
                 binding_id: &binding.id,
                 error: &message,
             },
@@ -9986,7 +10027,7 @@ fn report_session_launch_failure(
     {
         owner.change_dsh_restore(
             session_id,
-            ClaudeRestore::Fail {
+            ClaudeRestore::FailToStart {
                 binding_id: &binding.id,
                 error: &message,
             },
@@ -10009,7 +10050,7 @@ fn report_session_launch_failure(
         };
         owner.change_codex_restore(
             session_id,
-            ClaudeRestore::Fail {
+            ClaudeRestore::FailToStart {
                 binding_id,
                 error: &reason,
             },
@@ -10019,9 +10060,20 @@ fn report_session_launch_failure(
     if owner.pending_claude_fork(session_id)?.is_some()
         || owner.pending_antigravity_fork(session_id)?.is_some()
     {
-        let reason = format!("Fork CLI could not start: {message}");
+        let reason = if read_stored_failure(&message).is_some() {
+            message
+        } else {
+            format!("Fork CLI could not start: {message}")
+        };
         owner.fail_claude_fork(session_id, &reason)?;
-        return report_launch_failure(send, session_id, true, reason);
+        let message = read_stored_failure(&reason)
+            .map(|(reason, _)| {
+                reason
+                    .message(current_interface_locale(Default::default()), false)
+                    .to_owned()
+            })
+            .unwrap_or(reason);
+        return report_launch_failure(send, session_id, true, message);
     }
     if let Some(binding) = owner
         .claude_binding(session_id)?
@@ -10033,7 +10085,7 @@ fn report_session_launch_failure(
         let reason = format!("provider process could not start: {message}");
         if owner.change_claude_restore(
             session_id,
-            ClaudeRestore::Fail {
+            ClaudeRestore::FailToStart {
                 binding_id: &binding.id,
                 error: &reason,
             },
@@ -10592,6 +10644,10 @@ fn prepare_launch(
                     owner.pending_claude_fork(session_id)?,
                 )
             };
+            let fork_source = fork
+                .as_ref()
+                .map(|fork| owner.verify_fork_source(fork))
+                .transpose()?;
             let mut metadata = binding
                 .as_ref()
                 .map_or(Value::Null, |binding| binding.metadata.clone());
@@ -10659,45 +10715,11 @@ fn prepare_launch(
                     let cwd = Path::new(&session.cwd);
                     let result = (|| {
                         let preferences = role_preferences.recv()?;
-                        let (binding, target) = if let Some(fork) = &fork {
-                            (&fork.metadata, Some(ClaudeTarget::Fork(&fork.source_id)))
-                        } else if fresh_launch {
-                            (
-                                &metadata,
-                                Some(ClaudeTarget::New {
-                                    assignments: Some(&preferences.assignments),
-                                    budget_preferences: Some((&preferences, &native_role_catalog)),
-                                }),
-                            )
-                        } else if permission_fresh {
-                            (
-                                &metadata,
-                                Some(ClaudeTarget::PermissionRestart { remembered }),
-                            )
-                        } else {
-                            (&metadata, resume_id.as_deref().map(ClaudeTarget::Resume))
-                        };
-                        let mut launch = prepare_managed_claude_launch(
-                            &data_root,
-                            cwd,
-                            binding,
-                            target,
-                            environment,
-                            terminal.cols,
-                            terminal.rows,
-                        )?;
-                        if let Some(environment) = &restart_environment {
-                            launch.capture_restart_gateway(
-                                &preferences,
-                                &native_role_catalog,
-                                environment,
-                            )?;
-                        }
-                        let zone = startup::open_read_only(&data_root.join("matou.sqlite"))
-                            .and_then(|db| read_claude_time_zone(&db))
-                            .unwrap_or_else(|_| "auto".into());
-                        let mut launch = match &subscriptions {
-                            Some(service) => service.prepare_session(launch, &preferences)?,
+                        let prepare_routes = |launch| match &subscriptions {
+                            Some(service) if fork.is_some() => {
+                                service.prepare_fork_session(launch, &preferences)
+                            }
+                            Some(service) => service.prepare_session(launch, &preferences),
                             None => {
                                 ensure!(
                                     launch.gateway.as_ref().is_none_or(|gateway| {
@@ -10709,9 +10731,122 @@ fn prepare_launch(
                                         ))
                                     )
                                 );
-                                launch.into()
+                                Ok(launch.into())
                             }
                         };
+                        let prepare = |binding, target| {
+                            prepare_managed_claude_launch(
+                                &data_root,
+                                cwd,
+                                binding,
+                                target,
+                                environment.clone(),
+                                terminal.cols,
+                                terminal.rows,
+                            )
+                        };
+                        let mut launch = if let Some((fork, (source_cwd, source_failed))) =
+                            fork.as_ref().zip(fork_source)
+                        {
+                            let source_id = fork.source_id.as_str();
+                            if source_failed {
+                                let source_cwd = Path::new(&source_cwd);
+                                provider_catalog::verify_fork_history(
+                                    crate::owner::claude_projects_for(source_cwd, &environment)
+                                        .as_deref(),
+                                    source_cwd,
+                                    source_id,
+                                )?;
+                            }
+                            // An inherited plan must pass the same gateway and subscription
+                            // preparation as the actual launch. A failed source uses defaults.
+                            let inherited = (!source_failed)
+                                .then(|| -> Result<_> {
+                                    let mut launch = prepare(
+                                        &fork.metadata,
+                                        Some(ClaudeTarget::Fork(source_id)),
+                                    )?;
+                                    matou_native_core::provider_launch::validate_claude_fork_model(
+                                        &launch,
+                                        &fork.metadata,
+                                        &native_role_catalog,
+                                    )?;
+                                    launch.capture_restart_gateway(
+                                        &preferences,
+                                        &native_role_catalog,
+                                        &environment,
+                                    )?;
+                                    prepare_routes(launch)
+                                })
+                                .transpose();
+                            if let Ok(Some(launch)) = inherited {
+                                launch
+                            } else {
+                                let permission =
+                                    json!({"permissionMode": fork.metadata["permissionMode"]});
+                                let prepare_default = || -> Result<_> {
+                                    matou_native_core::provider_launch::validate_claude_fork_roles(
+                                        &data_root, &preferences, &native_role_catalog,
+                                    )?;
+                                    let mut launch = prepare(
+                                        &permission,
+                                        Some(ClaudeTarget::New {
+                                            assignments: Some(&preferences.assignments),
+                                            budget_preferences: Some((
+                                                &preferences,
+                                                &native_role_catalog,
+                                            )),
+                                        }),
+                                    )?;
+                                    matou_native_core::provider_launch::validate_claude_fork_model(
+                                        &launch,
+                                        &permission,
+                                        &native_role_catalog,
+                                    )?;
+                                    launch.launch.argv.extend([
+                                        "--resume".into(),
+                                        source_id.into(),
+                                        "--fork-session".into(),
+                                    ]);
+                                    prepare_routes(launch)
+                                };
+                                prepare_default().map_err(|error| {
+                                    if error.is::<ForkDisabledReason>()
+                                        || error.is::<std::io::Error>()
+                                        || error
+                                            .to_string()
+                                            .starts_with("未检测到 Claude Code（命令：")
+                                    {
+                                        error
+                                    } else {
+                                        error.context(ForkDisabledReason::NoAvailableModel)
+                                    }
+                                })?
+                            }
+                        } else {
+                            let target = if fresh_launch {
+                                Some(ClaudeTarget::New {
+                                    assignments: Some(&preferences.assignments),
+                                    budget_preferences: Some((&preferences, &native_role_catalog)),
+                                })
+                            } else if permission_fresh {
+                                Some(ClaudeTarget::PermissionRestart { remembered })
+                            } else {
+                                resume_id.as_deref().map(ClaudeTarget::Resume)
+                            };
+                            let mut launch = prepare(&metadata, target)?;
+                            if let Some(environment) = &restart_environment {
+                                launch.capture_restart_gateway(
+                                    &preferences,
+                                    &native_role_catalog,
+                                    environment,
+                                )?;
+                            }
+                            prepare_routes(launch)?
+                        };
+                        let zone = startup::open_read_only(&data_root.join("matou.sqlite"))
+                            .and_then(|db| read_claude_time_zone(&db))
+                            .unwrap_or_else(|_| "auto".into());
                         launch.launch.project_time_zone_with_exit(
                             &zone,
                             &system_time_zone(),
@@ -10730,6 +10865,11 @@ fn prepare_launch(
             let mut environment = owner.launch_environment();
             let shell_home = options.shell_home.clone();
             let catalog_root = antigravity_catalog::catalog_root(&shell_home, &environment);
+            let fork = owner.pending_antigravity_fork(session_id)?;
+            let fork_source = fork
+                .as_ref()
+                .map(|fork| owner.verify_fork_source(fork))
+                .transpose()?;
             let (mode, metadata) = if let LaunchIntent::ShellPromotion(launch) = intent {
                 (
                     AntigravityMode::Fresh,
@@ -10747,7 +10887,7 @@ fn prepare_launch(
                     AntigravityMode::Fresh,
                     json!({"permissionMode": mode, "model": model}),
                 )
-            } else if let Some(fork) = owner.pending_antigravity_fork(session_id)? {
+            } else if let Some(fork) = fork {
                 (AntigravityMode::Fork(fork.source_id), fork.metadata)
             } else {
                 match owner.antigravity_binding(session_id)? {
@@ -10766,16 +10906,32 @@ fn prepare_launch(
                 let result = (|| {
                     let cwd = Path::new(&session.cwd);
                     if !environment_handoff && let AntigravityMode::Resume(id) = &mode {
-                        let mut catalog = AntigravityCatalog::new(catalog_root);
+                        let mut catalog = AntigravityCatalog::new(&catalog_root);
                         ensure!(
                             matches!(catalog.recovery_candidate(cwd, id), Ok(RecoveryCandidate::AwaitingIdentity(_))),
                             "Antigravity session history is unavailable in this working directory"
                         );
                     }
                     antigravity_launch::prepare_environment(&shell_home, &mut environment)?;
+                    let model = metadata["model"].as_str();
+                    let model = if let AntigravityMode::Fork(id) = &mode
+                        && let Some((source_cwd, source_failed)) = fork_source
+                    {
+                        if source_failed {
+                            AntigravityCatalog::new(catalog_root)
+                                .verify_fork_history(Path::new(&source_cwd), id)?;
+                        }
+                        model.filter(|model| !source_failed
+                            && antigravity_launch::valid_model_override(model)
+                            && matou_native_core::dispatch_model_catalog::antigravity_model_available(
+                                cwd, &environment, model,
+                            ) != Some(false))
+                    } else {
+                        model
+                    };
                     let permission = AntigravityPermission::from_saved(metadata["permissionMode"].as_str().unwrap_or_default());
                     let launch = antigravity_launch::prepare(antigravity_launch::LaunchInput {
-                        cwd, settings_path: None, model: metadata["model"].as_str(), permission, mode,
+                        cwd, settings_path: None, model, permission, mode,
                         inherited_environment: environment, run_environment: Default::default(),
                     })?;
                     Ok(PreparedLaunch::Antigravity(launch, permission))
@@ -11423,6 +11579,7 @@ fn navigate(
         Command::ForkSession {
             scene_id,
             source_session_id,
+            expected_binding_id,
             placement,
             name,
             worktree_mode,
@@ -11432,6 +11589,7 @@ fn navigate(
                 window_id: window_id.into(),
                 scene_id,
                 source_session_id,
+                expected_binding_id,
                 placement,
                 name,
                 worktree_mode,

@@ -1,4 +1,5 @@
 //! Persistent lifecycle of sessions and their process runs.
+use crate::fork_source::{self, ForkBinding, RestoreFailure};
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -750,6 +751,20 @@ pub(crate) const NATIVE_FORK_PREFIX: &str = "native-fork:";
 pub struct ClaudeFork {
     pub source_id: String,
     pub metadata: Value,
+    source_session: String,
+    provider: String,
+}
+
+impl ClaudeFork {
+    pub fn verify_source(&self, db: &Connection) -> Result<(String, ForkBinding)> {
+        fork_source::accepted_binding(
+            db,
+            &self.source_session,
+            &self.provider,
+            &self.source_id,
+            false,
+        )
+    }
 }
 
 pub fn pending_claude_fork(db: &Connection, session_id: &str) -> Result<Option<ClaudeFork>> {
@@ -763,13 +778,18 @@ pub fn pending_provider_fork(
 ) -> Result<Option<ClaudeFork>> {
     Ok(db
         .query_row(
-            "SELECT fork.source_provider_session_id, fork.permission_mode, binding.metadata_json
+            &format!(
+                "SELECT fork.source_provider_session_id, fork.permission_mode,
+                         provider.metadata_json, fork.source_session_id
          FROM session_fork_intents AS fork
-         LEFT JOIN provider_bindings AS binding ON binding.session_id = fork.source_session_id
-           AND binding.provider = fork.source_provider
-           AND binding.provider_session_id = fork.source_provider_session_id
+         JOIN sessions ON sessions.id = fork.source_session_id
+         LEFT JOIN provider_bindings AS provider
+           ON provider.id = ({}) AND provider.provider = fork.source_provider
+           AND provider.provider_session_id = fork.source_provider_session_id
          WHERE fork.session_id = ? AND fork.operation_id = ? || fork.session_id
            AND fork.state = 'pending' AND fork.source_provider = ?",
+                fork_source::CURRENT_BINDING
+            ),
             params![session_id, NATIVE_FORK_PREFIX, provider],
             |row| {
                 let permission: String = row.get(1)?;
@@ -779,6 +799,8 @@ pub fn pending_provider_fork(
                     .unwrap_or(Value::Null);
                 Ok(ClaudeFork {
                     source_id: row.get(0)?,
+                    source_session: row.get(3)?,
+                    provider: provider.to_owned(),
                     metadata: {
                         let mut metadata = json!({
                         "providerConfigId": binding["providerConfigId"],
@@ -1015,9 +1037,30 @@ pub enum ClaudeRestore<'a> {
         binding_id: &'a str,
         error: &'a str,
     },
+    FailToStart {
+        binding_id: &'a str,
+        error: &'a str,
+    },
     Retry,
     Fresh,
     PermissionFresh,
+}
+
+fn record_restore_failure(
+    metadata: &mut serde_json::Map<String, Value>,
+    change: ClaudeRestore<'_>,
+    error: Option<&str>,
+) {
+    if let Some(error) = error {
+        let mut reason = RestoreFailure::classify(error);
+        if reason == RestoreFailure::Unknown && matches!(change, ClaudeRestore::FailToStart { .. })
+        {
+            reason = RestoreFailure::Startup;
+        }
+        metadata.insert("restoreFailure".into(), json!(reason));
+    } else {
+        metadata.remove("restoreFailure");
+    }
 }
 
 pub struct ClaudeCatalogLoad<'a> {
@@ -1281,6 +1324,7 @@ pub fn load_provider_catalog_binding_with_rollback(
             .and_then(|(_, metadata)| serde_json::from_str(metadata).ok())
             .unwrap_or_default();
         metadata.remove("invalidationReason");
+        metadata.remove("restoreFailure");
         metadata.remove("provisional");
         metadata.remove("lastHookEvent");
         if provider != "claude-code" || metadata.get("modelSelection") != Some(&json!("exact")) {
@@ -1742,6 +1786,7 @@ pub fn change_claude_restore(
             ("available", "restoring", None, None)
         }
         ClaudeRestore::Fail { binding_id, error }
+        | ClaudeRestore::FailToStart { binding_id, error }
             if binding.id == binding_id && binding.resumable =>
         {
             ("failed", "failed", Some(error), Some("error"))
@@ -1762,6 +1807,7 @@ pub fn change_claude_restore(
         }
         _ => return Ok(None),
     };
+    record_restore_failure(&mut metadata, change, error);
     execute(db, command, now, |tx, events| {
         let session = require_session(tx, session_id)?;
         let rollback = error.and_then(|_| metadata.remove("catalogRollback"));
@@ -1908,6 +1954,7 @@ fn change_runtime_provider_restore(
             ("available", "none", None, None)
         }
         ClaudeRestore::Fail { binding_id, error }
+        | ClaudeRestore::FailToStart { binding_id, error }
             if target.unwrap_or_default() == binding_id && previous != Some("failed") =>
         {
             ("failed", "failed", Some(error), Some("error"))
@@ -1920,6 +1967,7 @@ fn change_runtime_provider_restore(
         }
         _ => return Ok(None),
     };
+    record_restore_failure(&mut metadata, change, error);
     let revision = match change {
         ClaudeRestore::Retry | ClaudeRestore::Fresh => {
             let revision = metadata
@@ -2006,7 +2054,7 @@ fn change_runtime_provider_restore(
         ));
         let replacement_key = format!("provider-restore:{session_id}");
         let notification = match change {
-            ClaudeRestore::Fail { error, .. } => Some(json!({
+            ClaudeRestore::Fail { error, .. } | ClaudeRestore::FailToStart { error, .. } => Some(json!({
                 "operation": "upsert", "replacementKey": replacement_key, "eventType": "error",
                 "title": failure_title, "body": error, "sound": true,
             })),
@@ -2446,6 +2494,7 @@ fn record_provider_identity(
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
         metadata.remove("invalidationReason");
+        metadata.remove("restoreFailure");
         metadata.remove("provisional");
         metadata.insert("lastHookEvent".into(), json!(input.event_name));
         if matches!(provider, "claude-code" | "codex") {

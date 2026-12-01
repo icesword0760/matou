@@ -242,7 +242,7 @@ impl SubscriptionService {
             provider: provider(&row)?.router_provider(),
             model: None,
         };
-        let request = self.prepare_account(&target, row)?;
+        let request = self.prepare_account(&target, row, true)?;
         self.prepare_launch(&request, ModelRole::Opus, None, &[])?;
         self.store
             .set_active_checked("claude-code", id, Some(&request.row.identity))
@@ -325,7 +325,19 @@ impl SubscriptionService {
         launch: ClaudeLaunch,
         preferences: &ClaudeRoleLaunchPreferences,
     ) -> Result<PreparedClaudeLaunch> {
-        self.prepare_session_routes(launch, preferences)
+        self.prepare_session_routes(launch, preferences, true)
+            .map_err(|error| {
+                let locale = current_interface_locale(read_locale_preference(&self.root));
+                LaunchMessage(launch_issue_message(locale, &error)).into()
+            })
+    }
+
+    pub fn prepare_fork_session(
+        self: &Arc<Self>,
+        launch: ClaudeLaunch,
+        preferences: &ClaudeRoleLaunchPreferences,
+    ) -> Result<PreparedClaudeLaunch> {
+        self.prepare_session_routes(launch, preferences, false)
             .map_err(|error| {
                 let locale = current_interface_locale(read_locale_preference(&self.root));
                 LaunchMessage(launch_issue_message(locale, &error)).into()
@@ -336,6 +348,7 @@ impl SubscriptionService {
         self: &Arc<Self>,
         mut launch: ClaudeLaunch,
         preferences: &ClaudeRoleLaunchPreferences,
+        record_sign_in_status: bool,
     ) -> Result<PreparedClaudeLaunch> {
         let mut targets = HashMap::new();
         let required: Vec<_> = launch
@@ -353,7 +366,7 @@ impl SubscriptionService {
                 .store
                 .subscription(&target.provider_id)?
                 .context(LaunchIssue::AccountUnavailable)?;
-            let account = self.prepare_account(&target, row)?;
+            let account = self.prepare_account(&target, row, record_sign_in_status)?;
             if let Some(model) = target.model.as_deref() {
                 self.prepare_exact_model(&account, model)?;
             } else {
@@ -414,7 +427,7 @@ impl SubscriptionService {
             .store
             .subscription(&target.provider_id)?
             .context(LaunchIssue::AccountUnavailable)?;
-        let account = self.prepare_account(target, row)?;
+        let account = self.prepare_account(target, row, true)?;
         self.prepare_exact_model(
             &account,
             target
@@ -429,6 +442,7 @@ impl SubscriptionService {
         &self,
         target: &PreparedSubscriptionTarget,
         row: StoredSubscription,
+        record_sign_in_status: bool,
     ) -> Result<PreparedAccount> {
         let major = model_router::macos_version()
             .and_then(|version| version.split('.').next()?.parse().ok());
@@ -446,8 +460,10 @@ impl SubscriptionService {
             LaunchIssue::AccountUnavailable
         );
         if model_router::credential_path(&self.root, &row.identity.credential_name).is_err() {
-            self.store
-                .mark_subscription_needs_sign_in(&target.provider_id, &row.identity)?;
+            if record_sign_in_status {
+                self.store
+                    .mark_subscription_needs_sign_in(&target.provider_id, &row.identity)?;
+            }
             return Err(LaunchIssue::CredentialInvalid.into());
         }
         let (connection, lease) = self.manager.acquire()?;
@@ -460,8 +476,10 @@ impl SubscriptionService {
                 if !credential_identity_matches(file, &row.identity, expected_index.as_deref())
                     || needs_sign_in(file)
                 {
-                    self.store
-                        .mark_subscription_needs_sign_in(&target.provider_id, &row.identity)?;
+                    if record_sign_in_status {
+                        self.store
+                            .mark_subscription_needs_sign_in(&target.provider_id, &row.identity)?;
+                    }
                     return Err(LaunchIssue::CredentialInvalid.into());
                 }
                 if let Some(index) = file["auth_index"]
@@ -478,8 +496,10 @@ impl SubscriptionService {
                     expected_index = Some(index.to_owned());
                 }
             } else if Instant::now() >= deadline {
-                self.store
-                    .mark_subscription_needs_sign_in(&target.provider_id, &row.identity)?;
+                if record_sign_in_status {
+                    self.store
+                        .mark_subscription_needs_sign_in(&target.provider_id, &row.identity)?;
+                }
                 return Err(LaunchIssue::CredentialInvalid.into());
             }
             ensure!(

@@ -108,7 +108,8 @@ fn canvas_navigation_matches_frozen_reference() -> Result<()> {
                 .and_then(|result| Ok(serde_json::to_value(result)?)),
         };
         match (actual, step.result, step.error) {
-            (Ok(actual), Some(mut expected), None) => {
+            (Ok(mut actual), Some(mut expected), None) => {
+                apply_graph_defaults(&mut actual);
                 apply_graph_defaults(&mut expected);
                 assert_eq!(actual, expected, "{label}");
             }
