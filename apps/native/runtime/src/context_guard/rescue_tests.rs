@@ -573,7 +573,7 @@ fn rescue_timeout_after_paste_fences_enter_and_replay() -> Result<()> {
 }
 
 #[test]
-fn dsh_context_readings_raise_water_reminders_and_clear_on_compaction() -> Result<()> {
+fn dsh_context_readings_stay_in_the_hud_without_context_reminders() -> Result<()> {
     let mut fixture = Fixture::new(LaunchProfile::Dsh)?;
     fixture.launch(SOURCE, LaunchProfile::Dsh)?;
     let scope = fixture.scope(SOURCE);
@@ -593,35 +593,35 @@ fn dsh_context_readings_raise_water_reminders_and_clear_on_compaction() -> Resul
         owner.apply_dsh_hook(scope.clone(), &payload, &mut Vec::new())
     };
     let scene = fixture.owner.notification_scene_id(WINDOW, SOURCE)?.unwrap();
-    let water_reminders = |owner: &mut ShellOwner| {
+    let has_notification = |owner: &mut ShellOwner| {
         owner.next_context_reminder_poll = Instant::now();
         let mut events = Vec::new();
         owner.poll_context_reminders(&mut events);
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                OwnerEvent::Domain(commit) => {
-                    commit.result["agentNotification"]["eventType"].as_str().map(str::to_owned)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+        events.iter().any(|event| {
+            matches!(event, OwnerEvent::Domain(commit) if commit.result["agentNotification"].is_object())
+        })
     };
 
     apply(&mut fixture.owner, event(1, "ready", json!({}), 75));
-    assert_eq!(water_reminders(&mut fixture.owner), ["context-water-warning"]);
+    assert!(!has_notification(&mut fixture.owner));
+    let hud = fixture.owner.agent_hud(SOURCE, &fixture.data)?;
+    assert_eq!(hud["hud"]["contextPercent"], 75.0);
+    assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "warning");
     assert!(
         fixture.owner.graph(&scene, Some(WINDOW))?["nodes"][0]
             .get("contextCardAlert")
             .is_none()
     );
     apply(&mut fixture.owner, event(2, "ready", json!({}), 90));
-    assert_eq!(water_reminders(&mut fixture.owner), ["context-water-critical"]);
+    assert!(!has_notification(&mut fixture.owner));
+    let hud = fixture.owner.agent_hud(SOURCE, &fixture.data)?;
+    assert_eq!(hud["hud"]["contextPercent"], 90.0);
+    assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "critical");
+    assert_eq!(hud["hud"]["contextGuard"]["handoffReady"], true);
     assert_eq!(
         fixture.owner.graph(&scene, Some(WINDOW))?["nodes"][0]["contextCardAlert"],
         "critical"
     );
-    assert!(water_reminders(&mut fixture.owner).is_empty());
 
     apply(
         &mut fixture.owner,
@@ -636,8 +636,10 @@ fn dsh_context_readings_raise_water_reminders_and_clear_on_compaction() -> Resul
         event(4, "compaction/end", json!({"completed":true}), 90),
     );
     apply(&mut fixture.owner, event(5, "ready", json!({}), 90));
-    assert!(fixture.owner.agent_hud(SOURCE, &fixture.data)?["hud"]["contextPercent"].is_null());
-    assert!(water_reminders(&mut fixture.owner).is_empty());
+    let hud = fixture.owner.agent_hud(SOURCE, &fixture.data)?;
+    assert!(hud["hud"]["contextPercent"].is_null());
+    assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "normal");
+    assert!(!has_notification(&mut fixture.owner));
     assert!(
         fixture.owner.graph(&scene, Some(WINDOW))?["nodes"][0]
             .get("contextCardAlert")

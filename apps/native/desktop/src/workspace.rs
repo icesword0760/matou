@@ -2510,14 +2510,7 @@ impl Notifications {
         let scene_id = text("sceneId");
         let task_id = text("taskId");
         let workspace_id = text("workspaceId");
-        let context_reminder = matches!(
-            text("eventType"),
-            Some(
-                "context-water-warning"
-                    | "context-water-critical"
-                    | "context-cache-expiry"
-            )
-        );
+        let context_reminder = text("eventType") == Some("context-cache-expiry");
         let read = !context_reminder && session_id.is_some() && session_id == focused;
         let (id, cooldown_key) = if let Some(index) = replacement {
             // A replacement takes precedence over cooldown and keeps the row's identity.

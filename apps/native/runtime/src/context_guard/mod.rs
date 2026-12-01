@@ -187,7 +187,6 @@ pub struct SessionContextGuard {
     drop_reason: CacheDropReason,
     manual_warm_supported: bool,
     manual_warm_used_this_turn: u8,
-    warned_pressure: ContextPressure,
     warned_cache_deadline_ms: Option<f64>,
     has_active_tool: bool,
     context_percent: Option<f64>,
@@ -212,7 +211,6 @@ impl SessionContextGuard {
             drop_reason: CacheDropReason::None,
             manual_warm_supported: false,
             manual_warm_used_this_turn: 0,
-            warned_pressure: ContextPressure::Normal,
             warned_cache_deadline_ms: None,
             has_active_tool: false,
             context_percent: None,
@@ -355,7 +353,6 @@ impl SessionContextGuard {
         self.prior_low_hits = 0;
         self.consecutive_low_hits = 0;
         self.drop_reason = CacheDropReason::None;
-        self.warned_pressure = ContextPressure::Normal;
         self.warned_cache_deadline_ms = None;
     }
 
@@ -364,15 +361,7 @@ impl SessionContextGuard {
         now_ms: f64,
         settings: &AgentOptimizerSettings,
     ) -> impl Iterator<Item = ContextReminder> {
-        let pressure = classify_context_pressure(self.context_percent);
-        let water = settings.enabled
-            && settings.cache_monitor
-            && match pressure {
-                ContextPressure::Normal => false,
-                ContextPressure::Warning => self.warned_pressure == ContextPressure::Normal,
-                ContextPressure::Critical => self.warned_pressure != ContextPressure::Critical,
-            };
-        let cache = (settings.enabled && settings.cache_monitor && settings.cache_expiry_notify)
+        (settings.enabled && settings.cache_monitor && settings.cache_expiry_notify)
             .then(|| self.cache_deadline())
             .flatten()
             .filter(|(deadline, _, _)| {
@@ -380,25 +369,17 @@ impl SessionContextGuard {
                 remaining > 0.0
                     && remaining <= CACHE_EXPIRING_SOON_SEC as f64 * 1000.0
                     && self.warned_cache_deadline_ms != Some(*deadline)
-            });
-        water
-            .then_some(ContextReminder::Pressure(pressure))
+            })
+            .map(|(deadline_ms, timing, _)| ContextReminder::CacheExpiry {
+                deadline_ms,
+                timing,
+            })
             .into_iter()
-            .chain(
-                cache.map(|(deadline_ms, timing, _)| ContextReminder::CacheExpiry {
-                    deadline_ms,
-                    timing,
-                }),
-            )
     }
 
     pub(crate) fn mark_reminded(&mut self, reminder: ContextReminder) {
-        match reminder {
-            ContextReminder::Pressure(pressure) => self.warned_pressure = pressure,
-            ContextReminder::CacheExpiry { deadline_ms, .. } => {
-                self.warned_cache_deadline_ms = Some(deadline_ms);
-            }
-        }
+        let ContextReminder::CacheExpiry { deadline_ms, .. } = reminder;
+        self.warned_cache_deadline_ms = Some(deadline_ms);
     }
 
     pub(crate) fn record_tool_result(
@@ -716,7 +697,6 @@ pub fn redact_secrets(input: &str) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ContextReminder {
-    Pressure(ContextPressure),
     CacheExpiry {
         deadline_ms: f64,
         timing: CacheTiming,
@@ -725,40 +705,24 @@ pub(crate) enum ContextReminder {
 
 impl ContextReminder {
     pub(crate) fn notification(self, locale: InterfaceLocale) -> Value {
-        let open = locale.text("点击查看这张卡片。", "Click to open the card.");
-        let (kind, title, body, sound) = match self {
-            Self::Pressure(ContextPressure::Warning) => (
-                "context-water-warning",
-                locale.text("上下文占用达到 75%", "Context usage reached 75%"),
-                open,
-                false,
-            ),
-            Self::Pressure(_) => (
-                "context-water-critical",
-                locale.text("上下文占用达到 85%", "Context usage reached 85%"),
-                open,
-                false,
-            ),
-            Self::CacheExpiry { timing: CacheTiming::Estimate, .. } => (
-                "context-cache-expiry",
+        let Self::CacheExpiry { timing, .. } = self;
+        let (title, body) = match timing {
+            CacheTiming::Estimate => (
                 locale.text("缓存预计即将过期", "Cache estimated to expire soon"),
                 locale.text(
                     "按该路由的默认时长估算，剩余不超过 60 秒。点击查看这张卡片。",
                     "About 60 seconds or less based on the route’s default lifetime. Click to open the card.",
                 ),
-                true,
             ),
-            Self::CacheExpiry { .. } => (
-                "context-cache-expiry",
+            _ => (
                 locale.text("缓存即将过期", "Cache expiring soon"),
                 locale.text(
                     "路由报告的到期时间距现在不超过 60 秒。点击查看这张卡片。",
                     "The route reports an expiry within 60 seconds. Click to open the card.",
                 ),
-                true,
             ),
         };
-        json!({"eventType": kind, "title": title, "body": body, "sound": sound})
+        json!({"eventType": "context-cache-expiry", "title": title, "body": body, "sound": true})
     }
 }
 
@@ -1014,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn reminders_fire_once_per_water_level_and_deadline_until_compaction() {
+    fn context_reminders_only_fire_for_opted_in_cache_deadlines() {
         let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
         let at = 1_000_000.;
         let settings = AgentOptimizerSettings {
@@ -1026,28 +990,20 @@ mod tests {
         guard.on_context_percent(Some(74.99));
         assert_eq!(guard.pending_reminders(due - 1., &settings).count(), 0);
         guard.on_context_percent(Some(75.));
+        assert_eq!(guard.pending_reminders(due - 1., &settings).count(), 0);
+        let cache_expiry = ContextReminder::CacheExpiry {
+            deadline_ms: at + 300_000.,
+            timing: CacheTiming::Estimate,
+        };
         let reminders: Vec<_> = guard.pending_reminders(due, &settings).collect();
-        assert_eq!(
-            reminders,
-            [
-                ContextReminder::Pressure(ContextPressure::Warning),
-                ContextReminder::CacheExpiry {
-                    deadline_ms: at + 300_000.,
-                    timing: CacheTiming::Estimate,
-                }
-            ]
-        );
-        for reminder in reminders {
-            guard.mark_reminded(reminder);
-        }
+        assert_eq!(reminders, [cache_expiry]);
+        guard.mark_reminded(cache_expiry);
         assert_eq!(guard.pending_reminders(due + 1., &settings).count(), 0);
         guard.on_context_percent(Some(85.));
-        let critical = ContextReminder::Pressure(ContextPressure::Critical);
-        assert_eq!(
-            guard.pending_reminders(due, &settings).collect::<Vec<_>>(),
-            [critical]
-        );
-        guard.mark_reminded(critical);
+        assert_eq!(guard.pending_reminders(due, &settings).count(), 0);
+        let hud = guard.project_hud(due, &settings).unwrap();
+        assert_eq!(hud.context_pressure, ContextPressure::Critical);
+        assert!(hud.handoff_ready);
         guard.on_context_percent(Some(80.));
         assert_eq!(guard.pending_reminders(due, &settings).count(), 0);
 
@@ -1064,16 +1020,20 @@ mod tests {
                 cache_monitor: false,
                 ..settings.clone()
             },
+            AgentOptimizerSettings::default(),
         ] {
             assert_eq!(guard.pending_reminders(due, &disabled).count(), 0);
         }
         assert_eq!(
-            guard
-                .pending_reminders(due, &AgentOptimizerSettings::default())
-                .collect::<Vec<_>>(),
-            [critical]
+            guard.pending_reminders(due, &settings).collect::<Vec<_>>(),
+            [cache_expiry]
         );
-        assert_eq!(guard.pending_reminders(due, &settings).count(), 2);
+
+        guard.on_context_percent(Some(22.));
+        guard.record_modified_file("src/main.rs");
+        let hud = guard.project_hud(due, &settings).unwrap();
+        assert_eq!(hud.context_pressure, ContextPressure::Normal);
+        assert!(hud.handoff_ready);
     }
 
     #[test]

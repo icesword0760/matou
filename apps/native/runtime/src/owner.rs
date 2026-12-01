@@ -4841,8 +4841,8 @@ impl ShellOwner {
             for reminder in reminders {
                 let id = (self.next_id)();
                 let mut notification = reminder.notification(locale);
-                // The guard already deduplicates threshold crossings and cache
-                // deadlines. Distinct cycles can occur inside the UI cooldown.
+                // The guard deduplicates cache deadlines. Distinct cache cycles
+                // can occur inside the UI cooldown.
                 notification["cooldownKey"] = json!(id);
                 match sessions::publish_provider_notification(
                     &mut self.connection,
@@ -9478,20 +9478,29 @@ mod provider_tests {
         assert!(owner.agent_hud(session, root.path())?["hud"]["contextGuard"].is_null());
         config.set_agent_settings(
             "claude-code",
+            matou_native_core::context_optimizer_config::AgentOptimizerSettings::default(),
+        )?;
+        assert!(poll_reminders(&mut owner).is_empty());
+        assert_eq!(notification_count(&owner)?, previous_notifications + 1);
+        let hud = owner.agent_hud(session, root.path())?;
+        assert_eq!(hud["hud"]["contextPercent"], 88.0);
+        assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "critical");
+        assert_eq!(hud["hud"]["contextGuard"]["handoffReady"], true);
+
+        config.set_agent_settings(
+            "claude-code",
             matou_native_core::context_optimizer_config::AgentOptimizerSettings {
                 cache_expiry_notify: true,
                 ..Default::default()
             },
         )?;
         let notices = poll_reminders(&mut owner);
-        assert_eq!(notices.len(), 2);
-        assert_eq!(notices[0]["eventType"], "context-water-critical");
-        assert_eq!(notices[1]["eventType"], "context-cache-expiry");
-        for notice in notices {
-            assert_eq!(notice["sessionId"], session);
-            assert_eq!(notice["taskId"], "task");
-            assert_eq!(notice["workspaceId"], "workspace");
-        }
+        assert_eq!(notices.len(), 1);
+        let notice = &notices[0];
+        assert_eq!(notice["eventType"], "context-cache-expiry");
+        assert_eq!(notice["sessionId"], session);
+        assert_eq!(notice["taskId"], "task");
+        assert_eq!(notice["workspaceId"], "workspace");
         let hud = owner.agent_hud(session, root.path())?;
         assert_eq!(hud["hud"]["contextUsedTokens"], 175000);
         assert_eq!(hud["hud"]["contextGuard"]["cache"]["timing"], "estimate");
@@ -9513,7 +9522,7 @@ mod provider_tests {
         assert!(hud["hud"]["contextGuard"]["cache"].is_null());
         assert!(poll_reminders(&mut owner).is_empty());
         let after_context_reminders = notification_count(&owner)?;
-        assert_eq!(after_context_reminders, previous_notifications + 3);
+        assert_eq!(after_context_reminders, previous_notifications + 2);
 
         owner.retire_sessions(&[session.into()]);
         owner.apply_hook(current, stop("current-id"), &mut events);
