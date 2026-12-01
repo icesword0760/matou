@@ -4,7 +4,7 @@
 
 use super::*;
 use cocoa::{
-    appkit::{NSEvent, NSEventModifierFlags, NSEventType},
+    appkit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow, NSWindowButton},
     base::{id, nil},
     foundation::{NSInteger, NSPoint},
 };
@@ -759,25 +759,15 @@ async fn run(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
     key(child.into(), cx, "ctrl-=");
     let changed_b = read_canvas(child, cx, |canvas| canvas.transform);
     assert_ne!(changed_b, saved_b);
-    close_system(child, cx);
+    close_native_button(child, cx);
     assert_closed(main, child, cx);
-    wait_graph(main, cx, |view| {
-        view.geometry
-            .get(&owner_b)
-            .filter(|row| {
-                row.geometry
-                    == json!({"panX": changed_b.x, "panY": changed_b.y, "zoom": changed_b.scale})
-                    && !view.geometry_dirty.contains(&owner_b)
-            })
-            .map(|_| ())
-    })
-    .await;
+    assert_saved_viewport(main, cx, &owner_b, changed_b).await;
     report(
         cx,
         "close-system",
         main,
         None,
-        "AppKit performClose, main-focus=graph",
+        "AppKit red close button saved the viewport, main-focus=graph",
     );
 
     click_graph(main, cx);
@@ -796,30 +786,29 @@ async fn run(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
         Some(reopened),
         "new-child main-focus=graph child-focus=content nodes=1 edges=0",
     );
+    key(reopened.into(), cx, "ctrl--");
+    let escape_viewport = read_canvas(reopened, cx, |canvas| canvas.transform);
+    assert_ne!(escape_viewport, changed_b);
     key(reopened.into(), cx, "escape");
     assert_closed(main, reopened, cx);
+    assert_saved_viewport(main, cx, &owner_b, escape_viewport).await;
     report(
         cx,
         "close-escape",
         main,
         None,
-        "child Escape, main-focus=graph",
+        "child Escape saved the viewport, main-focus=graph",
     );
 
     click_graph(main, cx);
     let child = child_window(main, cx);
-    click(child.into(), cx, 30., 28.);
-    assert_closed(main, child, cx);
-    report(
-        cx,
-        "close-button",
-        main,
-        None,
-        "child Close button click, main-focus=graph",
+    assert_eq!(
+        read_canvas(child, cx, |canvas| canvas.transform),
+        escape_viewport
     );
-
-    click_graph(main, cx);
-    let child = child_window(main, cx);
+    key(child.into(), cx, "ctrl-=");
+    let shortcut_viewport = read_canvas(child, cx, |canvas| canvas.transform);
+    assert_ne!(shortcut_viewport, escape_viewport);
     key(child.into(), cx, "ctrl-f");
     child
         .update(cx, |view, window, cx| {
@@ -836,12 +825,13 @@ async fn run(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
     );
     key(child.into(), cx, "cmd-w");
     assert_closed(main, child, cx);
+    assert_saved_viewport(main, cx, &owner_b, shortcut_viewport).await;
     report(
         cx,
         "close-cmd-w",
         main,
         None,
-        "Cmd+W closed only the DAG, main-focus=graph",
+        "Cmd+W saved the viewport and closed only the DAG, main-focus=graph",
     );
 
     fail_next_open(main, cx);
@@ -864,6 +854,10 @@ async fn run(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
     activate_control(main, cx, "dag-open-retry");
     let child = child_window(main, cx);
     assert_graph(main, child, cx, &scene_b, None);
+    assert_eq!(
+        read_canvas(child, cx, |canvas| canvas.transform),
+        shortcut_viewport
+    );
     assert_main_focus(main, cx, "graph");
     assert!(!main.read_with(cx, |view, _| view.dag_open_error).unwrap());
     report(
@@ -877,6 +871,32 @@ async fn run(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
     assert_closed(main, child, cx);
 
     exercise_canvas(main, cx, &scene_a, &scene_b, &root).await;
+    if std::env::var_os("MATOU_SPLIT_DAG_I18N_CAPTURE").is_some() {
+        capture_dag_toolbar(main, cx).await;
+    }
+}
+
+async fn capture_dag_toolbar(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
+    main.update(cx, |view, window, cx| view.open_dag_window(window, cx))
+        .unwrap();
+    let child = child_window(main, cx);
+    for (locale, width, name) in [
+        (InterfaceLocale::Chinese, 1065., "dag-toolbar-zh-default"),
+        (InterfaceLocale::Chinese, 820., "dag-toolbar-zh-narrow"),
+        (InterfaceLocale::English, 1065., "dag-toolbar-en-default"),
+    ] {
+        child
+            .update(cx, |view, window, cx| {
+                view.set_dark(false, window, cx);
+                view.set_locale(locale, window, cx);
+            })
+            .unwrap();
+        resize_probe(child.into(), width, cx).await;
+        frame(child, cx);
+        capture_probe(child.into(), name, cx).await;
+    }
+    key(child.into(), cx, "escape");
+    assert_child_closed(child, cx);
 }
 
 async fn exercise_canvas(
@@ -1340,8 +1360,15 @@ fn navigate(main: WindowHandle<Workspace>, cx: &mut AsyncApp, command: Command) 
 }
 
 fn click_graph(main: WindowHandle<Workspace>, cx: &mut AsyncApp) {
-    // Right inset 8 + update 30 + split 28 + half the icon's 28 px.
-    click(main.into(), cx, 80., 24.);
+    let (size, bounds) = render_bounds(main.into(), cx);
+    let split = bounds["create-shell"];
+    // The DAG button is the 28 pt control immediately to the left of Split.
+    click(
+        main.into(),
+        cx,
+        f64::from(size.width - split.left() + px(14.)),
+        f64::from(split.center().y),
+    );
 }
 
 fn click(handle: AnyWindowHandle, cx: &mut AsyncApp, right: f64, top: f64) {
@@ -1478,7 +1505,7 @@ fn assert_main_focus(main: WindowHandle<Workspace>, cx: &mut AsyncApp, control: 
     .unwrap();
 }
 
-fn close_system(child: WindowHandle<DagWindow>, cx: &mut AsyncApp) {
+fn close_native_button(child: WindowHandle<DagWindow>, cx: &mut AsyncApp) {
     let native: id = child
         .update(cx, |_, window, _| {
             let view = appkit_view(window);
@@ -1487,8 +1514,26 @@ fn close_system(child: WindowHandle<DagWindow>, cx: &mut AsyncApp) {
         .unwrap();
     // Invoke AppKit outside the GPUI borrow because its close callback enters GPUI.
     unsafe {
-        let _: () = msg_send![native, performClose: nil];
+        let button = native.standardWindowButton_(NSWindowButton::NSWindowCloseButton);
+        assert_ne!(button, nil);
+        let _: () = msg_send![button, performClick: nil];
     }
+}
+
+async fn assert_saved_viewport(
+    main: WindowHandle<Workspace>,
+    cx: &mut AsyncApp,
+    owner: &str,
+    transform: DagTransform,
+) {
+    let expected = json!({"panX": transform.x, "panY": transform.y, "zoom": transform.scale});
+    wait_graph(main, cx, |view| {
+        view.geometry
+            .get(owner)
+            .filter(|row| row.geometry == expected && !view.geometry_dirty.contains(owner))
+            .map(|_| ())
+    })
+    .await;
 }
 
 fn appkit_view(window: &Window) -> id {

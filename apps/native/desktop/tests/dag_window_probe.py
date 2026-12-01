@@ -80,7 +80,7 @@ def run(binary, log_path, root, stage=None, capture_dir=None):
              if line.startswith(prefix)]
     assert cases == [
         'open-icon', 'repeat', 'live-update', 'main-switch', 'main-switch-back',
-        'retarget', 'close-system', 'reopen', 'close-escape', 'close-button',
+        'retarget', 'close-system', 'reopen', 'close-escape',
         'keep-open-cmd-shift-w', 'close-cmd-w',
         'open-failure', 'dismiss-error', 'open-failure-before-retry', 'retry-success',
         'canvas-zoom', 'canvas-pan', 'canvas-search-refresh', 'canvas-search-output',
@@ -99,12 +99,12 @@ def main():
     tmp.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='dw', dir=tmp) as root:
         binary, log = args.binary.resolve(strict=True), args.log.resolve()
+        capture = args.capture_dir.resolve(strict=True) if args.capture_dir else None
         if args.split_dag_i18n:
-            capture = args.capture_dir.resolve(strict=True) if args.capture_dir else None
             run(binary, log.with_stem(f'{log.stem}-record'), Path(root), 'record')
             run(binary, log.with_stem(f'{log.stem}-restore'), Path(root), 'restore', capture)
         else:
-            run(binary, log, Path(root))
+            run(binary, log, Path(root), capture_dir=capture)
 
 
 if __name__ == '__main__':

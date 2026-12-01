@@ -19,10 +19,6 @@ const DAG_FAILURE_TEXT: u32 = 0x9b342f;
 const DAG_FAILURE_BORDER: u32 = 0xefcaca;
 const DAG_FAILURE_BACKGROUND: u32 = 0xfff2f1;
 const VIEWPORT_SAVE_DELAY: Duration = Duration::from_millis(250);
-#[cfg(not(target_os = "windows"))]
-const CLOSE_WIDTH: f32 = 28.;
-#[cfg(not(target_os = "windows"))]
-const CLOSE_INSET: f32 = 16.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GraphRefresh {
@@ -49,8 +45,6 @@ pub(super) struct DagWindow {
     refresh_timeout: Option<Task<()>>,
     retry_focus: FocusHandle,
     dismiss_focus: FocusHandle,
-    #[cfg(not(target_os = "windows"))]
-    close_focus: FocusHandle,
 }
 
 impl DagWindow {
@@ -138,8 +132,6 @@ impl DagWindow {
                         refresh_timeout: None,
                         retry_focus: cx.focus_handle().tab_stop(true),
                         dismiss_focus: cx.focus_handle().tab_stop(true),
-                        #[cfg(not(target_os = "windows"))]
-                        close_focus: cx.focus_handle().tab_stop(true),
                     }
                 })
             },
@@ -653,15 +645,6 @@ impl Render for DagWindow {
                     .top_0()
                     .right_0(),
             );
-        #[cfg(not(target_os = "windows"))]
-        let root = root.child(
-            close_button(self.locale, !self.dark)
-                .track_focus(&self.close_focus)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.close(window, cx);
-                })),
-        );
         root
     }
 }
@@ -744,7 +727,7 @@ mod viewport_tests {
 
     #[::core::prelude::v1::test]
     fn dag_window_tooltip_uses_light_and_dark_surfaces() {
-        let tooltip = DagTooltip("Close session DAG".into());
+        let tooltip = DagTooltip("Dismiss the DAG error".into());
         for (dark, background, border, text) in [
             (false, 0xfffffffa, 0xd0d7de, 0x57606a),
             (true, 0x1c2128ff, 0x30363d, 0xc9d1d9),
@@ -798,10 +781,7 @@ mod viewport_tests {
     }
 }
 
-/// Right edge reserved for the DAG window's own top-right control.
-///
-/// Windows reserves the full 138px caption cluster plus 12px; macOS keeps the
-/// floating close button's 16 + 28 + 12pt inset.
+/// Windows reserves the full 138px caption cluster plus 12px.
 #[cfg(target_os = "windows")]
 fn dag_toolbar_right_inset() -> f32 {
     crate::dag_canvas::DAG_WINDOWS_TOOLBAR_RIGHT_INSET
@@ -809,7 +789,7 @@ fn dag_toolbar_right_inset() -> f32 {
 
 #[cfg(not(target_os = "windows"))]
 fn dag_toolbar_right_inset() -> f32 {
-    CLOSE_INSET + CLOSE_WIDTH + 12.
+    16.
 }
 
 #[cfg(target_os = "macos")]
@@ -850,42 +830,6 @@ fn macos_work_area(owner: &Window) -> Option<Bounds<Pixels>> {
             ),
         ))
     }
-}
-
-/// The content-area close control, separate from the native system close.
-/// The parent adds the focus/click wiring; this owns the visual and the tooltip.
-/// It is already absolutely positioned in the content corner. If the parent
-/// uses a helper that sets `relative` for a focus ring, attach focus directly
-/// instead, otherwise that helper would replace this placement.
-#[cfg(not(target_os = "windows"))]
-pub(super) fn close_button(locale: InterfaceLocale, light: bool) -> Stateful<Div> {
-    let tooltip = locale.text("关闭会话 DAG", "Close session DAG");
-    div()
-        .id("dag-window-close")
-        .debug_selector(|| "dag-window-close".to_owned())
-        .absolute()
-        .top(px(14.))
-        .right(px(CLOSE_INSET))
-        .size(px(CLOSE_WIDTH))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(px(7.))
-        .border_1()
-        .border_color(rgb(if light { 0xd5dae2 } else { 0x363c45 }))
-        .bg(rgba(if light { 0xfffffff5 } else { 0x1e2126eb }))
-        .text_color(rgb(if light { 0x596270 } else { 0xb8bec8 }))
-        .cursor_pointer()
-        .hover(move |style| style.bg(rgba(if light { 0x0000000d } else { 0xffffff14 })))
-        .tooltip(move |_, cx| cx.new(|_| DagTooltip(tooltip.into())).into())
-        .child(
-            svg()
-                .path("icons/x.svg")
-                .size(px(14.))
-                .flex_none()
-                .text_color(rgb(if light { 0x596270 } else { 0xb8bec8 })),
-        )
 }
 
 pub(super) fn open_failure_text(locale: InterfaceLocale) -> &'static str {

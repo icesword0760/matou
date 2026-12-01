@@ -79,11 +79,11 @@ fn mac_toolbar_widths(viewport: f32, right_inset: f32) -> (f32, f32) {
 
 #[cfg(test)]
 #[test]
-fn mac_toolbar_reserves_search_space_at_narrow_viewports() {
-    assert_eq!(mac_toolbar_widths(680., 56.).0, 222.);
-    assert_eq!(mac_toolbar_widths(720., 56.), (262., 134.));
-    assert_eq!(mac_toolbar_widths(900., 56.).0, 380.);
-    assert_eq!(mac_toolbar_widths(1200., 56.).0, 380.);
+fn dag_canvas_mac_toolbar_reserves_space_with_normal_window_inset() {
+    assert_eq!(mac_toolbar_widths(680., 16.), (262., 134.));
+    assert_eq!(mac_toolbar_widths(720., 16.), (302., 134.));
+    assert_eq!(mac_toolbar_widths(1000., 16.), (380., 336.));
+    assert_eq!(mac_toolbar_widths(1065., 16.), (380., 401.));
 }
 
 const NODE_WIDTH: f64 = 260.;
@@ -2449,15 +2449,12 @@ mod view {
                 windows_toolbar_widths(f32::from(window.viewport_size().width));
             #[cfg(target_os = "windows")]
             self.set_search_placeholder(windows_search_placeholder(self.locale, search_width), cx);
-            #[cfg(target_os = "windows")]
-            let compact_legend = legend_max_width < 320.;
             #[cfg(target_os = "macos")]
             let (search_width, legend_max_width) = mac_toolbar_widths(
                 f32::from(window.viewport_size().width),
                 f32::from(self.toolbar_right_inset),
             );
-            #[cfg(target_os = "macos")]
-            let compact_legend = legend_max_width < 395.;
+            let compact_legend = legend_needs_wrapping(self.locale, legend_max_width);
             let search_focused = self.search_input.read(cx).focus.is_focused(window);
             let query = self.canvas.search.query.clone();
             let selected = self.canvas.search.selected;
@@ -2471,6 +2468,7 @@ mod view {
                 .w(px(search_width))
                 .child(
                     div()
+                        .debug_selector(|| "dag-search-box".to_owned())
                         .flex()
                         .items_center()
                         .w_full()
@@ -2604,6 +2602,7 @@ mod view {
             let tooltip_zoom_in = self.locale.text("放大", "Zoom in");
             let tooltip_focus = self.locale.text("聚焦当前节点", "Focus the current node");
             let zoom = div()
+                .debug_selector(|| "dag-zoom-bar".to_owned())
                 .flex()
                 .flex_none()
                 .items_center()
@@ -2688,6 +2687,7 @@ mod view {
                 );
 
             let legend = div()
+                .debug_selector(|| "dag-legend".to_owned())
                 .flex()
                 .flex_none()
                 .items_center()
@@ -2718,6 +2718,7 @@ mod view {
                 ));
             let legend = legend
                 .max_w(px(legend_max_width))
+                .when(!compact_legend, |legend| legend.min_h(px(38.)))
                 .when(compact_legend, |legend| {
                     // Stack the full labels when there is too little room for a horizontal legend.
                     legend
@@ -2742,7 +2743,7 @@ mod view {
             let right = div()
                 .flex()
                 .flex_none()
-                .items_center()
+                .items_start()
                 .gap(px(12.))
                 .child(zoom)
                 .child(legend);
@@ -3420,6 +3421,14 @@ mod view {
             .bg(rgb(color))
     }
 
+    fn legend_needs_wrapping(locale: InterfaceLocale, available_width: f32) -> bool {
+        let single_line_width = match locale {
+            InterfaceLocale::Chinese => 275.,
+            InterfaceLocale::English => 395.,
+        };
+        available_width < single_line_width
+    }
+
     fn legend_item(label: &'static str, color: u32, dashed: bool, compact: bool) -> Div {
         let item = div().flex().items_center().gap(px(5.)).child(
             canvas(
@@ -3680,6 +3689,45 @@ mod view {
             assert_eq!(style.background, Some(rgba(background).into()));
             assert_eq!(style.border_color, Some(rgb(border).into()));
             assert_eq!(style.text.as_ref().unwrap().color, Some(rgb(text).into()));
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[::core::prelude::v1::test]
+    fn dag_canvas_mac_toolbar_aligns_single_and_wrapped_legends() {
+        use gpui::TestAppContext;
+
+        let graph = DagGraph::from_snapshot(&serde_json::json!({
+            "sceneId": "scene",
+            "nodes": [],
+            "edges": [],
+        }))
+        .unwrap();
+        let state = DagCanvas::new(DagLayout::new(graph).unwrap(), "", None);
+        let mut cx = TestAppContext::single();
+        let (view, cx) = cx
+            .add_window_view(|_, cx| DagCanvasView::new_light(state, InterfaceLocale::Chinese, cx));
+
+        for (locale, width, legend_height) in [
+            (InterfaceLocale::Chinese, 1000., 38.),
+            (InterfaceLocale::Chinese, 820., 68.),
+            (InterfaceLocale::English, 1065., 38.),
+            (InterfaceLocale::English, 1000., 68.),
+        ] {
+            cx.simulate_resize(size(px(width), px(600.)));
+            view.update(cx, |view, cx| view.set_locale(locale, cx));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+
+            let search = cx.debug_bounds("dag-search-box").unwrap();
+            let zoom = cx.debug_bounds("dag-zoom-bar").unwrap();
+            let legend = cx.debug_bounds("dag-legend").unwrap();
+            assert_eq!([search.top(), zoom.top(), legend.top()], [px(14.); 3]);
+            assert_eq!(search.size.height, px(38.));
+            assert_eq!(zoom.size.height, px(38.));
+            assert_eq!(legend.size.height, px(legend_height));
+            assert!(search.right() < zoom.left() && zoom.right() < legend.left());
+            assert_eq!(legend.right(), px(width - 16.));
         }
     }
 
