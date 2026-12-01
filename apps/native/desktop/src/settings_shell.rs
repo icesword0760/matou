@@ -6430,6 +6430,7 @@ impl SettingsShell {
         let import = self.wire_sound_action(
             import,
             enabled,
+            Some(palette.settings.language_button_hover),
             || SettingsShellEvent::ImportNotificationSound,
             cx,
         );
@@ -6574,9 +6575,11 @@ impl SettingsShell {
         let select_id = id.to_owned();
         let preview_id = id.to_owned();
         let delete_id = id.to_owned();
+        let button_hover = Some(palette.settings.language_button_hover);
         let label = self.wire_sound_action(
             label,
             enabled,
+            None,
             move || SettingsShellEvent::SelectNotificationSound(select_id.clone()),
             cx,
         );
@@ -6587,6 +6590,7 @@ impl SettingsShell {
         let preview = self.wire_sound_action(
             preview,
             enabled,
+            button_hover,
             move || SettingsShellEvent::PreviewNotificationSound(preview_id.clone()),
             cx,
         );
@@ -6612,11 +6616,12 @@ impl SettingsShell {
             actions = actions.child(self.wire_sound_action(
                 delete,
                 enabled,
+                button_hover,
                 move || SettingsShellEvent::DeleteNotificationSound(delete_id.clone()),
                 cx,
             ));
         }
-        let hover = palette.settings.language_hover;
+        let hover = palette.sidebar.action_hover;
         div()
             .id(SharedString::from(format!("notification-sound-row-{id}")))
             .h(px(46.))
@@ -6663,6 +6668,7 @@ impl SettingsShell {
         &self,
         button: Stateful<Div>,
         enabled: bool,
+        hover_bg: Option<u32>,
         event: impl Fn() -> SettingsShellEvent + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -6671,14 +6677,15 @@ impl SettingsShell {
         }
         let palette = self.theme.effective().palette();
         let focus_line = palette.workspace.accent;
-        let hover = palette.settings.language_hover;
         let event = Rc::new(event);
         let key_event = event.clone();
         button
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
-            .hover(move |style| style.bg(rgba(hover)))
+            .when_some(hover_bg, |button, hover| {
+                button.hover(move |style| style.bg(rgba(hover)))
+            })
             .when(self.keyboard_focus, |button| {
                 button.focus(move |style| style.border_color(rgba(focus_line)))
             })
