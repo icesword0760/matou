@@ -1,11 +1,12 @@
-//! One recovery's native animation owner. Windows deliberately has no raster fallback.
+//! Platform-independent animation owner for one recovering session.
+use crate::recovery_water::Fluid;
 #[cfg(target_os = "macos")]
-use crate::{recovery_water::Fluid, recovery_water_macos as cg};
+use crate::recovery_water_macos as raster;
+#[cfg(not(target_os = "macos"))]
+use crate::recovery_water_skia as raster;
 use gpui::{prelude::*, *};
-#[cfg(target_os = "macos")]
 use matou_native_desktop::{skin_engine::ResolvedSkin, theme_tokens::RecoveryWaterPalette};
 use matou_native_terminal::Theme;
-#[cfg(target_os = "macos")]
 use std::{sync::Arc, time::Instant};
 
 impl RecoveryWater {
@@ -25,23 +26,22 @@ impl RecoveryWater {
 }
 
 // Gate arguments as well as collection: release builds construct no diagnostic JSON.
-#[cfg(target_os = "macos")]
 macro_rules! trace {
     ($($argument:tt)*) => {
-        #[cfg(debug_assertions)]
-        trace($($argument)*);
+        if cfg!(debug_assertions) {
+            trace($($argument)*);
+        }
     };
 }
-#[cfg(all(target_os = "macos", debug_assertions))]
+#[cfg(debug_assertions)]
 #[derive(Default)]
 struct DiagnosticBuffer {
     rows: Vec<serde_json::Value>,
     dropped: usize,
 }
-#[cfg(all(target_os = "macos", debug_assertions))]
+#[cfg(debug_assertions)]
 static DIAGNOSTICS: std::sync::OnceLock<std::sync::Mutex<DiagnosticBuffer>> =
     std::sync::OnceLock::new();
-#[cfg(target_os = "macos")]
 fn trace(id: u64, event: &str, fields: serde_json::Value) {
     #[cfg(debug_assertions)]
     {
@@ -61,26 +61,23 @@ fn trace(id: u64, event: &str, fields: serde_json::Value) {
     let _ = (id, event, fields);
 }
 /// Read-only debug observation for the independent diagnostic example. No I/O in frame callbacks.
-#[cfg(all(target_os = "macos", debug_assertions))]
+#[cfg(debug_assertions)]
 pub fn debug_diagnostics() -> serde_json::Value {
     let buffer = DIAGNOSTICS.get_or_init(Default::default).lock().unwrap();
     serde_json::json!({"limit":65_536,"dropped":buffer.dropped,"rows":buffer.rows})
 }
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq)]
 struct Spec {
     width: f64,
     height: f64,
     dpr: f64,
 }
-#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct Images {
     background: Option<Arc<RenderImage>>,
     dynamic: Option<Arc<RenderImage>>,
     edges: Option<Arc<RenderImage>>,
 }
-#[cfg(target_os = "macos")]
 impl Images {
     fn drain(&mut self) -> impl Iterator<Item = Arc<RenderImage>> {
         [
@@ -92,7 +89,6 @@ impl Images {
         .flatten()
     }
 }
-#[cfg(target_os = "macos")]
 struct Output {
     fluid: Fluid,
     images: Images,
@@ -102,17 +98,13 @@ struct Output {
 pub struct RecoveryWater {
     generation: u64,
     theme: Theme,
-    #[cfg(target_os = "macos")]
     skin_colors: Option<RecoveryWaterPalette>,
     reduced_motion: bool,
     requested_visible: bool,
-    #[cfg(target_os = "macos")]
     bottom_radius: Pixels,
-    #[cfg(target_os = "macos")]
-    state: MacState,
+    state: WaterState,
 }
-#[cfg(target_os = "macos")]
-struct MacState {
+struct WaterState {
     id: u64,
     origin: Instant,
     fluid: Option<Fluid>,
@@ -129,8 +121,7 @@ struct MacState {
     error: Option<String>,
     observers: Vec<Subscription>,
 }
-#[cfg(target_os = "macos")]
-impl MacState {
+impl WaterState {
     fn new(id: u64) -> Self {
         Self {
             id,
@@ -168,7 +159,6 @@ impl RecoveryWater {
         reduced_motion: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        #[cfg(target_os = "macos")]
         cx.on_release(|this, cx| {
             let state = &mut this.state;
             trace!(state.id, "release", serde_json::json!({"inflight":state.inflight,"generation":this.generation}));
@@ -180,29 +170,22 @@ impl RecoveryWater {
                 cx.drop_image(image, None);
             });
         }).detach();
-        #[cfg(not(target_os = "macos"))]
-        let _ = cx;
         Self {
             generation,
             theme,
-            #[cfg(target_os = "macos")]
             skin_colors: None,
             reduced_motion,
             requested_visible: true,
-            #[cfg(target_os = "macos")]
             bottom_radius: Pixels::ZERO,
-            #[cfg(target_os = "macos")]
-            state: MacState::new(cx.entity_id().as_u64()),
+            state: WaterState::new(cx.entity_id().as_u64()),
         }
     }
-    #[cfg(target_os = "macos")]
     pub fn with_skin(mut self, skin: &ResolvedSkin, radius: Pixels) -> Self {
         self.skin_colors = skin.is_custom.then_some(skin.palette.recovery_water);
         self.bottom_radius = radius;
         self
     }
 
-    #[cfg(target_os = "macos")]
     pub fn set_skin(&mut self, skin: &ResolvedSkin, radius: Pixels, cx: &mut Context<Self>) {
         let theme = skin.palette.terminal;
         let styles = skin.is_custom.then_some(skin.palette.recovery_water);
@@ -215,7 +198,6 @@ impl RecoveryWater {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub fn with_bottom_radius(mut self, radius: Pixels) -> Self {
         self.bottom_radius = radius;
         self
@@ -225,11 +207,9 @@ impl RecoveryWater {
             return;
         }
         self.requested_visible = visible;
-        #[cfg(target_os = "macos")]
         self.invalidate(false, cx);
         cx.notify();
     }
-    #[cfg(target_os = "macos")]
     pub fn unmount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_visible(false, cx);
         let state = &mut self.state;
@@ -249,7 +229,6 @@ impl RecoveryWater {
             return;
         }
         self.theme = theme;
-        #[cfg(target_os = "macos")]
         self.invalidate(true, cx);
         cx.notify();
     }
@@ -258,13 +237,11 @@ impl RecoveryWater {
             return;
         }
         self.generation = generation;
-        #[cfg(target_os = "macos")]
         // Reconnecting and starting the replacement are one visible recovery.
         // Drop stale jobs, keeping the last painted water and its running clock.
         self.invalidate(false, cx);
         cx.notify();
     }
-    #[cfg(target_os = "macos")]
     fn invalidate(&mut self, clear: bool, cx: &mut Context<Self>) {
         let s = &mut self.state;
         s.revision += 1;
@@ -291,7 +268,6 @@ impl RecoveryWater {
             });
         }
     }
-    #[cfg(target_os = "macos")]
     fn visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.state.effective_visible == visible {
             return;
@@ -309,22 +285,26 @@ impl RecoveryWater {
             serde_json::json!({"elapsed_ms":self.state.origin.elapsed().as_secs_f64()*1000.}),
         );
     }
-    #[cfg(target_os = "macos")]
     fn native_visible(&mut self, window: &Window) -> bool {
-        match crate::macos::is_window_visible(window) {
-            Ok(value) => value,
-            Err(error) => {
-                self.fail(format!("Window visibility: {error:#}"));
-                false
+        #[cfg(target_os = "macos")]
+        {
+            match crate::macos::is_window_visible(window) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail(format!("Window visibility: {error:#}"));
+                    false
+                }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows_theme::is_window_visible(window)
+        }
     }
-    #[cfg(target_os = "macos")]
     fn fail(&mut self, error: String) {
         eprintln!("Recovery water failed: {error}");
         self.state.error = Some(error);
     }
-    #[cfg(target_os = "macos")]
     fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let mask = bounds.intersect(&window.content_mask().bounds);
         let spec = Spec {
@@ -335,8 +315,8 @@ impl RecoveryWater {
         let in_mask = self.requested_visible
             && mask.size.width > px(0.)
             && mask.size.height > px(0.)
-            && spec.width > 0.
-            && spec.height > 0.;
+            && spec.width.round() > 0.
+            && spec.height.round() > 0.;
         if self.state.spec != Some(spec) {
             // Card activation can change the bounds every display frame.
             // Paint results at the current bounds while the next size renders.
@@ -351,14 +331,12 @@ impl RecoveryWater {
         let visible = in_mask && self.native_visible(window);
         self.visibility(visible, cx);
     }
-    #[cfg(target_os = "macos")]
     fn background_color(&self) -> u32 {
         self.skin_colors.map_or_else(
-            || cg::water_base_color(self.theme),
+            || raster::water_base_color(self.theme),
             |colors| colors.native_base >> 8,
         )
     }
-    #[cfg(target_os = "macos")]
     fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible =
             self.requested_visible && self.state.effective_visible && self.native_visible(window);
@@ -374,7 +352,6 @@ impl RecoveryWater {
         // next-frame callback would add an unnecessary idle interval per result.
         self.start(window, cx);
     }
-    #[cfg(target_os = "macos")]
     fn start(&mut self, window: &Window, cx: &mut Context<Self>) {
         let s = &mut self.state;
         if s.inflight || s.error.is_some() {
@@ -404,27 +381,30 @@ impl RecoveryWater {
             if let Some(previous_ms) = reset_previous { fluid.reset_previous_frame(previous_ms); }
             let frame = fluid.sample(sampled_ms,spec.width,spec.height,spec.dpr,reduced);
             let math_ms = start.elapsed().as_secs_f64()*1000.;
-            let dynamic = cg::draw_fluid_with_tint(&frame, skin_colors.map(|colors| colors.tint_rgb)).map(|bitmap| bitmap.render_image());
+            let tint = skin_colors.map(|colors| colors.tint_rgb);
+            let dynamic = raster::draw_fluid_with_tint(&frame, tint);
+            #[cfg(target_os = "macos")]
+            let dynamic = dynamic.map(|bitmap| bitmap.render_image());
             let draw_ms = start.elapsed().as_secs_f64()*1000. - math_ms;
             let static_start = Instant::now();
-            let mut images = Images::default();
-            if let Ok(dynamic) = dynamic.as_ref() { images.dynamic = Some(dynamic.clone()); }
-            if dynamic.is_ok() && statics {
-                let (background, edges) = if let Some(colors) = skin_colors {
-                    (cg::draw_skinned_background(spec.width, spec.height, spec.dpr, colors),
-                     cg::draw_skinned_edges(spec.width, spec.height, spec.dpr, colors))
-                } else {
-                    (cg::draw_background(spec.width, spec.height, spec.dpr, theme),
-                     cg::draw_edges(spec.width, spec.height, spec.dpr))
-                };
-                images.background = Some(background.render_image());
-                images.edges = Some(edges.render_image());
-            }
+            let result = dynamic.and_then(|dynamic| {
+                let mut images = Images { dynamic: Some(dynamic), ..Images::default() };
+                if statics {
+                    let (background, edges) = draw_static_layers(spec, theme, skin_colors)?;
+                    images.background = Some(background);
+                    images.edges = Some(edges);
+                }
+                Ok(images)
+            });
+            let (images, error) = match result {
+                Ok(images) => (images, None),
+                Err(error) => (Images::default(), Some(format!("{error:#}"))),
+            };
             for image in [&images.background,&images.dynamic,&images.edges].into_iter().flatten() {
                 trace!(id,"image_create",serde_json::json!({"sequence":sequence,"image":format!("{:?}",image.id)}));
             }
             trace!(id,"finish",serde_json::json!({"sequence":sequence,"revision":revision,"sampled_ms":sampled_ms,"previous_reset_ms":reset_previous,"frame_scale":frame["frameScale"],"math_ms":math_ms,"dynamic_ms":draw_ms,"static_ms":static_start.elapsed().as_secs_f64()*1000.,"total_ms":start.elapsed().as_secs_f64()*1000.}));
-            (Output {fluid,images,sampled_ms}, dynamic.err().map(|error|format!("{error:#}")))
+            (Output {fluid,images,sampled_ms}, error)
         });
         // Detached continuation owns the real job until it finishes, even if Entity is removed.
         cx.spawn_in(window, async move |weak, cx| {
@@ -453,7 +433,7 @@ impl RecoveryWater {
                         this.state.painted_sequence = sequence;
                         trace!(id,"accept",serde_json::json!({"sequence":sequence,"sampled_ms":output.sampled_ms}));
                     }
-                } else { trace(id,"stale",serde_json::json!({"sequence":sequence,"revision":revision,"current_revision":this.state.revision})); }
+                } else { trace!(id,"stale",serde_json::json!({"sequence":sequence,"revision":revision,"current_revision":this.state.revision})); }
                 for image in output.images.drain() {
                     trace!(id,"image_drop",serde_json::json!({"image":format!("{:?}",image.id),"reason":"unuploaded_stale"}));
                 }
@@ -464,14 +444,39 @@ impl RecoveryWater {
                     trace!(id,"image_drop",serde_json::json!({"image":format!("{:?}",image.id),"reason":"unuploaded_released"}));
                 }
             }
-            if !matches!(updated,Ok(Ok(()))) { trace(id,"orphan_finish",serde_json::json!({"sequence":sequence})); }
+            if !matches!(updated,Ok(Ok(()))) { trace!(id,"orphan_finish",serde_json::json!({"sequence":sequence})); }
         }).detach();
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+fn draw_static_layers(
+    spec: Spec,
+    theme: Theme,
+    colors: Option<RecoveryWaterPalette>,
+) -> anyhow::Result<(Arc<RenderImage>, Arc<RenderImage>)> {
+    let Spec { width, height, dpr } = spec;
+    #[cfg(target_os = "macos")]
+    {
+        let (background, edges) = if let Some(colors) = colors {
+            (
+                raster::draw_skinned_background(width, height, dpr, colors),
+                raster::draw_skinned_edges(width, height, dpr, colors),
+            )
+        } else {
+            (
+                raster::draw_background(width, height, dpr, theme),
+                raster::draw_edges(width, height, dpr),
+            )
+        };
+        Ok((background.render_image(), edges.render_image()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    raster::draw_static_layers(width, height, dpr, theme, colors)
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{MacState, Spec};
+    use super::{Spec, WaterState};
     use std::time::Duration;
 
     #[test]
@@ -489,7 +494,7 @@ mod tests {
         for (reduced, expected_reset, expected_scale) in
             [(true, Some(4000.), 0.35), (false, None, 1.5)]
         {
-            let mut state = MacState::new(0);
+            let mut state = WaterState::new(0);
             state.resize(initial, reduced, state.origin);
             let mut fluid = state.fluid.take().unwrap();
             fluid.reset_previous_frame(state.reset_previous.take().unwrap());
@@ -507,43 +512,33 @@ mod tests {
 }
 impl Render for RecoveryWater {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "macos")]
-        {
-            if self.state.observers.is_empty() {
-                self.state
-                    .observers
-                    .push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
-                self.state
-                    .observers
-                    .push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
-            }
-            let pre = cx.weak_entity();
-            let paint = pre.clone();
-            let corners = Corners {
-                bottom_left: self.bottom_radius,
-                bottom_right: self.bottom_radius,
-                ..Corners::default()
-            };
-            div().size_full().relative().rounded_b(self.bottom_radius).bg(rgb(self.background_color())).child(canvas(
-                move |bounds,window,cx| { let _ = pre.update(cx,|this,cx| this.layout(bounds,window,cx)); },
-                move |bounds,_,window,cx| { let _ = paint.update(cx,|this,cx| {
-                    if this.state.effective_visible {
-                        let paint_started = Instant::now();
-                        for image in [this.state.images.background.clone(),this.state.images.dynamic.clone(),this.state.images.edges.clone()].into_iter().flatten() {
-                            if let Err(error) = window.paint_image(bounds,corners.clone(),image,0,false) { this.fail(format!("Image upload: {error:#}")); break; }
-                        }
-                        trace!(this.state.id,"paint",serde_json::json!({"sequence":this.state.painted_sequence,"paint_ok":this.state.error.is_none(),"callback_ms":paint_started.elapsed().as_secs_f64()*1000.,"images":[this.state.images.background.as_ref().map(|x|format!("{:?}",x.id)),this.state.images.dynamic.as_ref().map(|x|format!("{:?}",x.id)),this.state.images.edges.as_ref().map(|x|format!("{:?}",x.id))]}));
-                        this.schedule(window,cx);
+        if self.state.observers.is_empty() {
+            self.state
+                .observers
+                .push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+            self.state
+                .observers
+                .push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+        }
+        let pre = cx.weak_entity();
+        let paint = pre.clone();
+        let corners = Corners {
+            bottom_left: self.bottom_radius,
+            bottom_right: self.bottom_radius,
+            ..Corners::default()
+        };
+        div().size_full().relative().rounded_b(self.bottom_radius).bg(rgb(self.background_color())).child(canvas(
+            move |bounds,window,cx| { let _ = pre.update(cx,|this,cx| this.layout(bounds,window,cx)); },
+            move |bounds,_,window,cx| { let _ = paint.update(cx,|this,cx| {
+                if this.state.effective_visible {
+                    let paint_started = Instant::now();
+                    for image in [this.state.images.background.clone(),this.state.images.dynamic.clone(),this.state.images.edges.clone()].into_iter().flatten() {
+                        if let Err(error) = window.paint_image(bounds,corners.clone(),image,0,false) { this.fail(format!("Image upload: {error:#}")); break; }
                     }
-                }); },
-            ).size_full()).when_some(self.state.error.clone(),|el,error| el.child(div().absolute().top_0().left_0().text_color(rgb(0xa82222)).child(error))).into_any_element()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (window, cx, self.reduced_motion);
-            div()
-                .child("Native recovery rendering is not implemented on this platform")
-                .into_any_element()
-        }
+                    trace!(this.state.id,"paint",serde_json::json!({"sequence":this.state.painted_sequence,"paint_ok":this.state.error.is_none(),"callback_ms":paint_started.elapsed().as_secs_f64()*1000.,"images":[this.state.images.background.as_ref().map(|x|format!("{:?}",x.id)),this.state.images.dynamic.as_ref().map(|x|format!("{:?}",x.id)),this.state.images.edges.as_ref().map(|x|format!("{:?}",x.id))]}));
+                    this.schedule(window,cx);
+                }
+            }); },
+        ).size_full()).when_some(self.state.error.clone(),|el,error| el.child(div().absolute().top_0().left_0().text_color(rgb(0xa82222)).child(error))).into_any_element()
     }
 }

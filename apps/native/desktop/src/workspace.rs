@@ -11,7 +11,6 @@ use std::{
 };
 
 use crate::history_view::{HistoryView, HistoryViewEvent, HistoryViewState};
-#[cfg(target_os = "macos")]
 use crate::recovery_water_view::RecoveryWater;
 use crate::terminal_surface::session_history_seam::local_time::local_date_time;
 #[cfg(target_os = "windows")]
@@ -3831,11 +3830,9 @@ pub struct Workspace {
     pending_loader_loads: HashMap<String, LoaderLoad>,
     loader_remembered: HashMap<String, LoaderRemembered>,
     loader_request_id: u64,
-    #[cfg(target_os = "macos")]
     recovery_water: HashMap<String, Entity<RecoveryWater>>,
     startup_logo: Option<Entity<StartupLogoLoader>>,
     first_frame_content: HashSet<String>,
-    #[cfg(target_os = "macos")]
     recovery_water_visibility: Option<gpui::Task<()>>,
     storage_fault_sessions: HashSet<String>,
     storage_fault_feedback: HashMap<String, StorageFaultFeedback>,
@@ -5082,11 +5079,9 @@ impl Workspace {
             pending_loader_loads: HashMap::new(),
             loader_remembered: HashMap::new(),
             loader_request_id: 0,
-            #[cfg(target_os = "macos")]
             recovery_water: HashMap::new(),
             startup_logo: None,
             first_frame_content: HashSet::new(),
-            #[cfg(target_os = "macos")]
             recovery_water_visibility: None,
             storage_fault_sessions: HashSet::new(),
             storage_fault_feedback: HashMap::new(),
@@ -5561,10 +5556,16 @@ impl Workspace {
 
     pub fn apply_window_skin(&self, window: &Window) {
         #[cfg(target_os = "windows")]
-        matou_native_desktop::windows_theme::apply_window_skin_chrome(
-            window,
-            self.skin().topbar_is_dark(),
-        );
+        {
+            let skin = self.skin();
+            matou_native_desktop::windows_theme::apply_window_skin_chrome(
+                window,
+                skin.topbar_is_dark(),
+            );
+            window.set_background_appearance(
+                matou_native_desktop::windows_theme::sidebar_background(skin),
+            );
+        }
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::macos::apply_window_skin_backdrop(
             window,
@@ -5638,7 +5639,6 @@ impl Workspace {
             }
             _ => {}
         }
-        #[cfg(target_os = "macos")]
         for water in self.recovery_water.values() {
             water.update(cx, |water, cx| {
                 water.set_skin(self.skin(), session_card_radius(self.skin()), cx)
@@ -6684,7 +6684,6 @@ impl Workspace {
                 terminal.begin_transport_generation(generation, cx)
             });
         }
-        #[cfg(target_os = "macos")]
         for water in self.recovery_water.values() {
             water.update(cx, |water, cx| water.set_generation(generation, cx));
         }
@@ -7038,7 +7037,6 @@ impl Workspace {
                     self.sync_terminal_input(window, cx);
                 }
                 self.reconcile_permission_overlay(window, cx);
-                #[cfg(target_os = "macos")]
                 self.prune_recovery_water(window, cx);
                 cx.notify();
                 return;
@@ -7433,7 +7431,6 @@ impl Workspace {
                     window.blur();
                 }
                 if scene_changed {
-                    #[cfg(target_os = "macos")]
                     self.retain_recovery_water(window, cx, |_, _| false);
                     // A newly mounted source carousel starts at its current styles.
                     for saved in &geometry {
@@ -7986,7 +7983,7 @@ impl Workspace {
                         &mut self.restoring_sessions,
                     );
                     workspace_changed |= frame_state_changed;
-                    #[cfg(all(target_os = "macos", debug_assertions))]
+                    #[cfg(debug_assertions)]
                     if _first_content && let Some(trace) = &self.motion_trace {
                         record_motion(
                             trace,
@@ -8248,7 +8245,6 @@ impl Workspace {
             Event::StartupBlocked(_) | Event::Closed => {}
         }
         self.reconcile_permission_overlay(window, cx);
-        #[cfg(target_os = "macos")]
         self.prune_recovery_water(window, cx);
         cx.notify();
     }
@@ -8764,10 +8760,7 @@ impl Workspace {
         if activated_from_preview && self.active_split_tree().is_none() {
             self.capture_geometry(Some(session_id.to_owned()), false, window, cx);
         }
-        #[cfg(target_os = "macos")]
         let can_defer = self.read_only.is_none() && self.recovery_water.contains_key(session_id);
-        #[cfg(not(target_os = "macos"))]
-        let can_defer = false;
         let wait_for_ready = can_defer
             && (!self.domain_ready
                 || !self.transport_connected
@@ -9753,7 +9746,6 @@ impl Workspace {
         }
         for (id, terminal) in &self.terminals {
             let blocked = self.recovery_blocked(id);
-            #[cfg(target_os = "macos")]
             let blocked = blocked || self.recovery_water_covers_terminal(id);
             let restore_hidden = self.provider_restore_hides_terminal(id);
             if restore_hidden && terminal.read(cx).focus.is_focused(window) {
@@ -10317,25 +10309,28 @@ impl Workspace {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn recovery_water_needed(&self, id: &str, node: &Value) -> bool {
         self.loading_badge(id, node, true).is_some()
     }
 
-    #[cfg(target_os = "macos")]
     fn recovery_water_covers_terminal(&self, id: &str) -> bool {
         self.recovery_water.contains_key(id) && !self.first_frame_content.contains(id)
     }
 
-    #[cfg(target_os = "macos")]
     fn recovery_water_window_visible(window: &Window) -> bool {
-        crate::macos::is_window_visible(window).unwrap_or_else(|error| {
-            eprintln!("Recovery water window visibility: {error:#}");
-            false
-        })
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::is_window_visible(window).unwrap_or_else(|error| {
+                eprintln!("Recovery water window visibility: {error:#}");
+                false
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            matou_native_desktop::windows_theme::is_window_visible(window)
+        }
     }
 
-    #[cfg(target_os = "macos")]
     fn recovery_water_available(&self) -> bool {
         self.active_path_valid()
             && self.hierarchy.as_ref().is_some_and(|h| h.scene.is_some())
@@ -10345,7 +10340,6 @@ impl Workspace {
             )
     }
 
-    #[cfg(target_os = "macos")]
     fn prune_recovery_water(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.recovery_water.is_empty() {
             return;
@@ -10362,7 +10356,6 @@ impl Workspace {
         });
     }
 
-    #[cfg(target_os = "macos")]
     fn retain_recovery_water(
         &mut self,
         window: &mut Window,
@@ -10384,7 +10377,6 @@ impl Workspace {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn watch_recovery_water_visibility(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.recovery_water.is_empty() || self.recovery_water_visibility.is_some() {
             return;
@@ -21171,6 +21163,18 @@ impl Render for Workspace {
             (waiting || connection_message.is_some() && self.read_only.is_none())
                 .then(connection_status)
         };
+        // The window-level Acrylic shows through the sidebar. An opaque backing
+        // also covers gaps and translucent authored fills on the right.
+        let stage_background = palette.workspace.canvas;
+        #[cfg(target_os = "windows")]
+        let stage_background = if matou_native_desktop::windows_theme::sidebar_background(&skin)
+            == WindowBackgroundAppearance::Blurred
+        {
+            stage_background | 0xff
+        } else {
+            stage_background
+        };
+        let stage_background = rgba(stage_background);
         if self.hierarchy.is_none()
             && let Some(status) = connection_status
         {
@@ -21183,7 +21187,7 @@ impl Render for Workspace {
                     .justify_center()
                     .p(px(16.))
                     .relative()
-                    .bg(rgba(palette.workspace.canvas))
+                    .bg(stage_background)
                     .when(skin.is_custom, |stage| {
                         stage.child(
                             div()
@@ -21570,12 +21574,10 @@ impl Render for Workspace {
                 cx.notify();
             }));
         let path_valid = self.active_path_valid();
-        #[cfg(target_os = "macos")]
         let recovery_water_available =
             !self.wiring.board_open && self.read_only.is_none() && self.recovery_water_available();
         let carousel_left =
             f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
-        #[cfg(target_os = "macos")]
         let mut mounted_water = HashSet::new();
         let visible_deferred: Vec<_> = self
             .order
@@ -21870,7 +21872,6 @@ impl Render for Workspace {
             let measure_bounds = card_bounds.clone();
             let action_bounds = CardActionBounds::default();
             let capture_actions = action_bounds.clone();
-            #[cfg(target_os = "macos")]
             let water = if recovery_water_available
                 && (!narrow || selected)
                 && positions[id] < carousel_left + viewport_width
@@ -21905,10 +21906,7 @@ impl Render for Workspace {
             } else {
                 None
             };
-            #[cfg(target_os = "macos")]
             let has_water = water.is_some();
-            #[cfg(not(target_os = "macos"))]
-            let has_water = false;
             let loading_badge = node
                 .filter(|_| has_water || terminal.is_some())
                 .and_then(|node| {
@@ -21920,13 +21918,14 @@ impl Render for Workspace {
                     self.loading_badge(id, node, awaiting_first_frame)
                 })
                 .map(|badge| {
-                    Self::loading_badge_element(
-                        badge.label(&self.locale),
-                        rgba(palette.workspace.text),
+                    let text = if has_water && skin.is_custom {
+                        skin.card_states.title_text
+                    } else {
+                        palette.workspace.text
+                    };
+                    Self::loading_badge_element(badge.label(&self.locale), rgba(text)).children(
+                        workspace_wiring::wiring_probe_bounds(format!("session-loading-badge-{id}")),
                     )
-                    .children(workspace_wiring::wiring_probe_bounds(format!(
-                        "session-loading-badge-{id}"
-                    )))
                 });
             let (header_loading, body_loading) = if has_water {
                 (loading_badge.map(|badge| badge.ml(px(8.))), None)
@@ -22355,12 +22354,10 @@ impl Render for Workspace {
                         }))
                         .children(self.render_storage_fault(id, &action_bounds, window, cx))
                         .children(environment_overlay);
-                    #[cfg(target_os = "macos")]
                     let body = body.when(water.is_some(), |body| body.opacity(0.));
                     body
                 })
             };
-            #[cfg(target_os = "macos")]
             let card = card.children(water);
             let card = card.when(!compact && !skin.is_custom, |card| {
                 card.child(Self::session_card_header_shadow(self.wiring_dark()))
@@ -22436,11 +22433,8 @@ impl Render for Workspace {
             };
             carousel = carousel.child(self.canvas_empty_message(id, label));
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.retain_recovery_water(window, cx, |_, id| mounted_water.contains(id));
-            self.watch_recovery_water_visibility(window, cx);
-        }
+        self.retain_recovery_water(window, cx, |_, id| mounted_water.contains(id));
+        self.watch_recovery_water_visibility(window, cx);
         let view = cx.entity().downgrade();
         let direction = self.edge_direction;
         let cruising = self.edge_cruising;
@@ -22672,7 +22666,6 @@ impl Render for Workspace {
                 )
         });
         let geometry_view = cx.entity().downgrade();
-        let stage_background = rgba(palette.workspace.canvas);
         #[cfg(debug_assertions)]
         crate::settings_shell::probe_workspace_canvas(stage_background);
         let root = div()

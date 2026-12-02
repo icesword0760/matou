@@ -48,6 +48,7 @@ pub mod recovery_water;
 
 #[cfg(target_os = "macos")]
 pub mod recovery_water_macos;
+pub mod recovery_water_skia;
 
 pub mod egress_panel;
 pub mod recovery_water_view;
@@ -57,6 +58,6 @@ pub mod startup_logo_loader;
 pub mod update_popover;
 pub mod workspace_board;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub mod windows_theme;
 pub mod windows_titlebar;
