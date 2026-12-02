@@ -59,11 +59,10 @@ pub fn quick_skin_popover(
         selected_text: safety_colors::SELECTED_INK,
         ..colors
     };
-    // Keep the official segmented strip styled with the active skin when readable,
-    // and fall back to the fixed high-contrast palette only if the skin itself is unreadable.
-    let official_colors = if contrast_ratio(colors.text, colors.background) >= 4.5
-        && contrast_ratio(colors.selected_text, colors.selected_bg) >= 4.5
-    {
+    // Keep the official segmented strip styled with the active theme/skin whenever
+    // its popover text is readable; only fall back to the fixed high-contrast
+    // safety palette when the popover itself is severely unreadable.
+    let official_colors = if contrast_ratio(colors.text, colors.background) >= 2.5 {
         colors
     } else {
         safe
@@ -314,5 +313,17 @@ mod tests {
             .expect("bad packages stay visible");
         view.simulate_click(row.center(), Modifiers::none());
         assert!(clicked.get());
+
+        // Built-in Light/Dark themes must never trip the safety fallback.
+        for theme in [
+            crate::theme_tokens::AppTheme::Light,
+            crate::theme_tokens::AppTheme::Dark,
+        ] {
+            let builtin = crate::skin_engine::resolve_builtin_skin(theme, 1).popover;
+            assert!(
+                contrast_ratio(builtin.text, builtin.background) >= 2.5,
+                "builtin {theme:?} popover must stay themed"
+            );
+        }
     }
 }
