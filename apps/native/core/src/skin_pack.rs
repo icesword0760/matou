@@ -3507,6 +3507,7 @@ pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> Str
 如果我还没说清，先用 2~3 个简短问题确认我的喜好（想要的主题/作品风格、工作台和终端偏好浅纸面还是深沉浸、是否准备了参考图或由你生成配套插画）；如果我已经给了参考图或明确描述，直接出简短的配色与构图方案让我确认后就开干。
 
 第 2 步 · 制作与防翻车检查
+- 给皮肤起一个简短有氛围的 name（建议 4～14 字，避免版本号或测试字样）——它会直接用作皮肤列表名称和晒图海报大标题；同时在 palette_summary 填好 5 个代表色，用于快捷色点与海报底栏色卡；
 - 用 tokens 定好这套皮肤真正的全局主色，不要把某个点缀按钮色传染给全站弹窗和选中框；
 - 区分卡片的普通聚焦边和未读提醒边，逐区确认文字与按钮对比度达到 4.5:1 以上；
 - 如果包含人物、枝叶、海浪、纹理等插画，请做好干净透明边缘（无白边、无文字残影），严禁对具象插画使用 fit: "fill"（改用单边尺寸、contain 或 cover + focal_point）；
@@ -3530,6 +3531,7 @@ Step 1 · Agree on a style
 If I haven’t already given you a direction, ask two or three short questions about the theme or art style, whether I prefer a light paper-like workspace and terminal or a dark immersive one, and whether I have references or want you to generate matching artwork. If I have given you references or a clear description, propose a short color and composition plan for me to approve before you start.
 
 Step 2 · Build and check the skin
+- Pick a short, evocative name (avoid version numbers or test labels) — it is displayed in the skin list and rendered as the large headline on the showcase poster. Also provide 5 representative colors in palette_summary for the switcher swatches and poster footer bar.
 - Define the true global accent in tokens. Keep any one-off button accent local so it never colors every popover and selection outline.
 - Give focused cards and unread cards distinct borders. Check every area for at least 4.5:1 contrast for text and button labels.
 - If you include characters, foliage, waves, or textures, use clean transparent edges with no white halos or leftover lettering. Avoid fit: "fill" on recognizable artwork. Set one dimension, use contain, or use cover with focal_point.
@@ -3576,10 +3578,10 @@ Matou reads a single ZIP per skin. Put `skin.json` at the archive root and artwo
 | JSON 字段 | 类型和用途 / Type and purpose |
 |---|---|
 | `schema` | 必填，固定 `matou-skin/v2` / Required schema string |
-| `name` | 必填，非空显示名 / Required nonblank display name |
+| `name` | 必填，非空显示名（同时作为设置列表、顶栏和晒图海报大标题，建议简短有氛围） / Required nonblank display name (used in lists and as the large showcase poster headline) |
 | `id` | 建议文件名 ID / Optional suggested ID |
 | `author`, `version`, `description` | 可选字符串 / Optional strings |
-| `palette_summary` | 代表性色板，颜色数组 / Array of representative colors |
+| `palette_summary` | 代表性色板，建议 5 个颜色，用于快捷色点与海报底栏色卡 / Representative colors (5 recommended) for switcher swatches and the poster footer |
 | `zones` | 表面字段，见下表 / Surface fields below |
 | `decorations` | 装饰层对象 / Legacy decoration layers |
 | `tokens` | 可选品牌色、语义色、圆角 / Optional brand and surface tokens |
