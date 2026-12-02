@@ -16633,26 +16633,7 @@ impl Workspace {
         let bar = bar.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
         #[cfg(target_os = "windows")]
         let bar = bar.pr(px(WINDOWS_CAPTION_CONTROLS_WIDTH + 8.));
-        let path = skin
-            .is_custom
-            .then(|| self.active_level_focus().and_then(|id| self.graph_node(id)))
-            .flatten()
-            .and_then(|node| node["cwd"].as_str())
-            .filter(|path| !path.is_empty() && window.viewport_size().width >= px(970.));
         let bar = bar
-            .children(path.map(|path| {
-                div()
-                    .max_w(px(190.))
-                    .flex_none()
-                    .min_w_0()
-                    .px(px(10.))
-                    .text_size(px(12.))
-                    .text_color(rgba(top.path_text))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(path.to_owned())
-            }))
             .child(tabs)
             .when(self.tab_overflow, |bar| bar.child(overflow_actions));
         #[cfg(target_os = "windows")]
