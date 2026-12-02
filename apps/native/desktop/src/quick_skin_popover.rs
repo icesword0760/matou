@@ -1,7 +1,7 @@
 use gpui::{prelude::*, *};
 use matou_native_core::{
     sessions::InterfaceLocale,
-    skin_pack::{InstalledSkinEntry, ThemeConfig},
+    skin_pack::{InstalledSkinEntry, ThemeConfig, contrast_ratio},
 };
 
 use crate::{
@@ -59,26 +59,49 @@ pub fn quick_skin_popover(
         selected_text: safety_colors::SELECTED_INK,
         ..colors
     };
-    let defaults = div().flex().gap(px(4.)).children(
-        [
-            (ThemePreference::System, locale.text("跟随系统", "System")),
-            (ThemePreference::Light, locale.text("浅色", "Light")),
-            (ThemePreference::Dark, locale.text("深色", "Dark")),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (preference, label))| {
-            option(
-                ElementId::Name(SharedString::from(format!("official-skin-{index}"))),
-                QuickSkinAction::Official(preference),
-                config.active_skin.is_none() && config.preference == preference.into(),
-                safe,
-            )
-            .flex_1()
-            .justify_center()
-            .child(label)
-        }),
-    );
+    // Keep the official segmented strip styled with the active skin when readable,
+    // and fall back to the fixed high-contrast palette only if the skin itself is unreadable.
+    let official_colors = if contrast_ratio(colors.text, colors.background) >= 4.5
+        && contrast_ratio(colors.selected_text, colors.selected_bg) >= 4.5
+    {
+        colors
+    } else {
+        safe
+    };
+    let defaults = div()
+        .flex()
+        .gap(px(3.))
+        .p(px(3.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgba(official_colors.border))
+        .bg(rgba(official_colors.hover_bg))
+        .text_color(rgba(official_colors.text))
+        .children(
+            [
+                (ThemePreference::System, locale.text("跟随系统", "System")),
+                (ThemePreference::Light, locale.text("浅色", "Light")),
+                (ThemePreference::Dark, locale.text("深色", "Dark")),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (preference, label))| {
+                let selected = config.active_skin.is_none() && config.preference == preference.into();
+                let item_colors = PopoverSurfaceStyles {
+                    hover_bg: official_colors.background,
+                    ..official_colors
+                };
+                option(
+                    ElementId::Name(SharedString::from(format!("official-skin-{index}"))),
+                    QuickSkinAction::Official(preference),
+                    selected,
+                    item_colors,
+                )
+                .flex_1()
+                .justify_center()
+                .child(label)
+            }),
+        );
     let skins = installed
         .iter()
         .filter_map(|entry| {
@@ -176,24 +199,7 @@ pub fn quick_skin_popover(
             blur_radius: px(20.),
             spread_radius: px(0.),
         }])
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .p(px(5.))
-                .rounded(px(6.))
-                .bg(rgba(safe.background))
-                .text_color(rgba(safe.text))
-                .child(
-                    div()
-                        .px(px(5.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(locale.text("恢复官方外观", "Restore official appearance")),
-                )
-                .child(defaults),
-        )
+        .child(defaults)
         .when(!skins.is_empty(), |panel| {
             panel.child(
                 div()
