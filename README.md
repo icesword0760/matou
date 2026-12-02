@@ -7,7 +7,7 @@
 <p align="center">
   <strong>A native multi-agent desktop workbench for AI coding</strong><br>
   Built in Rust + GPUI + <code>libghostty-vt</code> for macOS and Windows. Run Claude Code, Codex, Antigravity and DSH side by side —<br>
-  with a unified HUD across every agent, multi-provider &amp; account hot-swap, built-in agent dispatch, zero-MCP context optimization, fork DAG, kanban and Git worktrees.
+  with a unified HUD across every agent, multi-provider &amp; account hot-swap, built-in agent dispatch, zero-MCP cache optimization, custom skins &amp; sounds, fork DAG, kanban and Git worktrees.
 </p>
 
 <p align="center">
@@ -19,9 +19,10 @@
 </p>
 
 <p align="center">
+  <a href="#custom-skins--voice-alerts">Custom Skins</a> ·
   <a href="#multi-provider-routing-account-switching--live-model-hot-swap">Providers &amp; Accounts</a> ·
   <a href="#built-in-zero-config-multi-agent-dispatch">Agent Dispatch</a> ·
-  <a href="#zero-mcp-context--kv-cache-optimizer">Context Optimizer</a> ·
+  <a href="#zero-mcp-context--kv-cache-optimizer">Context &amp; Cache</a> ·
   <a href="#multi-session-workbench--cross-card-collaboration">Workbench &amp; DAG</a> ·
   <a href="#download">Download</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -34,6 +35,8 @@
 Matou is a native desktop workbench for AI coding on macOS and Windows with zero Node.js runtime dependency. It brings **Claude Code, Codex, Antigravity, DSH**, and regular shell sessions into a single recoverable workspace hierarchy — **Workspace → Task → Canvas → Session Card** — so you can run many agents in parallel, switch accounts and providers in place, dispatch subtasks to the right specialist agent, and always see what every session is doing, how much context it has used, and where it branched from.
 
 > **Status**: Native release in active development. Published downloads are on [Releases](https://github.com/icesword0760/matou/releases/latest).
+>
+> **What's new in v0.3.3**: [Custom Skins & Voice Alerts](#custom-skins--voice-alerts) (pre-seeds a ready-to-try **Van Gogh Starry Night** custom skin on first launch, full-surface + terminal theming, local agent `.matouskin` creation prompt, redacted showcase poster export, and custom notification audio), per-card width dragging & fixed ordering, focused-card KV-cache capsule & manual warming, unified provider pool & persistent `/model` switches, always-on OS notifications, Windows Acrylic sidebar & recovery water animation, and self-healing for hung Antigravity / `model-router` sessions.
 >
 > **Video walkthrough**: [YouTube (Chinese, 5 min)](https://youtu.be/B95aYXkY6iU) · [Bilibili (Chinese, 5 min)](https://www.bilibili.com/video/BV1ZC1WzFEZC)
 >
@@ -59,7 +62,26 @@ Matou has fully moved off Electron to a single native stack:
 
 - **GPU-accelerated UI & terminal**: Rust + GPUI for crisp native rendering paired with `libghostty-vt` for fast terminal emulation under heavy multi-card output.
 - **Zero Node.js runtime**: The session host, platform PTYs, `mt` control plane, agent hooks, and built-in `mt-foreman` dispatch engine all ship inside `matou-native-runtime`.
-- **macOS & Windows native**: Supports Apple Silicon / Intel macOS and x64 / ARM64 Windows, including native titlebars, CJK IME composition, OS notifications, and external file drag-and-drop.
+- **macOS & Windows native**: Supports Apple Silicon / Intel macOS and x64 / ARM64 Windows, including native titlebars, Windows Acrylic sidebar & recovery water animation, ferrofluid startup loader, CJK IME composition, OS notifications, and external file drag-and-drop.
+
+---
+
+## Custom Skins & Voice Alerts
+
+Beyond official Light / Dark / System themes, Matou ships a **full-surface native skin engine** paired with **custom notification sounds** — so you can bring your favorite art, game, or anime aesthetics into your daily coding workbench and co-create new packs with your local coding agents.
+
+![Matou custom skin showcase poster: Van Gogh Starry Night (pre-installed starter pack)](assets/shots/custom-skin-starry.png)
+
+![Matou custom skin showcase poster: Crimson Unit-02 (original geometric art)](assets/shots/custom-skin-crimson.png)
+
+> Both showcase posters above were rendered directly by Matou's built-in offline poster generator — automatically redacted, complete with zone palette swatches and the bound 16-color ANSI terminal strip. Starting in **v0.3.3**, Matou automatically pre-imports the **Van Gogh Starry Night** pack into your custom skin library on first launch so you can try full-surface theming in one click (and rename, export, or delete it anytime like any user-imported pack).
+
+![Switch custom skins live in Settings and the topbar quick switcher, copy the AI creation prompt, and preview showcase posters](assets/shots/en/custom-skin-demo.gif)
+
+- **Pair custom skins with custom voice alerts**: Match a custom theme with a local audio file in **Settings → Notifications** — e.g. let your favorite character voice call you back whenever a background agent finishes a test run or waits for approval.
+- **Shell + terminal themed as one**: Supports cross-tone zone palettes (e.g. dark sidebar paired with light paper terminal), multi-stop linear gradients, alpha-faded character/scene art, multi-color SVG badges, and parametric 45° chamfered notification drawer frames — covering every popover, settings page, DAG view, and bound 16-color terminal palette, with instant fallback to official themes from the topbar.
+- **Let your local AI build `.matouskin` packs**: Copy the ready-to-use creation prompt from **Settings → Appearance & Skins** or the topbar quick skin switcher and hand your idea or reference artwork to Claude Code, Codex, or Antigravity. Guided by the bundled `SKIN_SPEC.md`, the agent writes a `.matouskin` pack into your chosen folder (default Desktop) for import inspection.
+- **Single `.matouskin` format, safe hot-reload & poster export**: Validates contrast and asset safety on import, supports inline renaming, export/share, `mt skin check` CLI verification, and instant hot-reload (broken packs keep the last good frame and copy diagnostics for quick agent fixes). Built-in pure-Rust offline renderer exports clean 16:9 and 3:4 PNG showcase posters ready to share without leaking real project names or paths.
 
 ---
 
@@ -73,9 +95,8 @@ Real daily coding rarely stays on one subscription or one model. Matou manages b
 
 Open **Settings → Providers** to wire up all your model sources:
 
-- **Flexible supply options**: Supports **Official Anthropic OAuth**, **DeepSeek**, **Zhipu GLM**, **Kimi**, **MiniMax**, custom compatible endpoints, and routing **subscription accounts directly into Claude Code** via the bundled model router.
-- **Per-role model & effort assignment**: Assign target models and reasoning effort independently for `Opus`, `Sonnet`, `Haiku` (and `Fable`) — keep flagship reasoning on hard problems and fast models on routine work, with live model discovery before saving.
-- **Live hot-swap without restarting sessions**: Update a role's model mapping and save; **the very next message uses the new model immediately without restarting running sessions**, keeping your full conversation and terminal state intact.
+- **Unified provider pool & per-role assignment**: Bring **Official Anthropic OAuth**, routed **subscription accounts**, **DeepSeek**, **Zhipu GLM**, **Kimi**, **MiniMax**, and custom compatible endpoints into one provider pool, assigning target models and reasoning effort independently for `Opus`, `Sonnet`, `Haiku`, and `Fable` with live model discovery and folded Antigravity effort series.
+- **Live hot-swap & `/model` persistence**: Update a role's mapping and save — **the very next message uses the new model without restarting running sessions**. Mid-session `/model` switches are also persisted across cold resume, allocation edits, permission restarts, and forks.
 - **Safe global switching**: Switching providers reports exact per-session status; rejected keys or timeouts keep your form intact for immediate retry, and editing a provider without changing its endpoint preserves the stored key.
 
 API keys stay strictly on your machine and are sent only to the configured endpoint. Built-in presets are derived from [cc-switch](https://github.com/farion1231/cc-switch) (MIT).
@@ -117,8 +138,8 @@ Matou builds native dispatch (`mt-foreman`) directly into the runtime with zero 
 Long coding sessions lose speed and budget when huge command outputs flood the context window or KV-cache expires. Matou includes a **zero-MCP native context & cache optimizer** (no MCP servers to install; supported for **Claude Code** and **Antigravity**):
 
 - **Oversized log compression & dedup guards**: Compresses bulky test/build output while keeping raw logs locally searchable, warns on repeated reads of unchanged files, and blocks direct `.env` secret reads (while allowing `.env.example`).
-- **Context & cache-expiry alerts**: Displays live context usage and cache countdown in the footer, alerting before prompt cache expires or context fills up.
-- **One-click handoff summary & fresh session**: When context crosses the threshold, jump straight into a new session with a **complete, untruncated handoff summary** or copy it in one click.
+- **Focused-card KV-cache capsule & manual warming**: A priority-fitted compact footer HUD hosts the active card's cache capsule; open its popover to inspect Prompt Cache reuse, tokens saved, and remaining TTL, trigger **manual cache warming**, and track estimated TTL on restored gateway sessions — without noisy card-top banners.
+- **One-click handoff summary & fresh session**: When context crosses the threshold, jump straight from the footer into a new session with a **complete, untruncated handoff summary** or copy it in one click.
 - **Live session details popover**: Inspect tool calls, hooks, MCP servers, and todos directly from the footer without scrolling back through terminal history.
 
 ---
@@ -131,7 +152,9 @@ Organize work by **Workspace → Task → Canvas → Session Card**, mixing **Cl
 
 ![Three parallel agent cards with distinct icons and unified footer HUD](assets/shots/en/workspace-demo.png)
 
-- **Instant agent recognition**: Every card header shows its agent icon; the focused card expands automatically while sibling cards stay visible on either side.
+![Drag any session card edge to resize its width while keeping card order fixed](assets/shots/en/card-width-drag-demo.gif)
+
+- **Instant agent recognition & per-card width dragging**: Every card header displays its official agent brand logo; the focused card expands automatically, and you can **drag individual card edges to custom widths** (with a live pixel readout and stable fixed ordering) while sibling cards stay visible on either side.
 - **Flexible splits & detached windows**: Use tabs plus horizontal/vertical splits, or detach any card into its own window and re-dock it anytime — both windows share the same live runtime session.
 
 ### 2. Natural-language cross-card control (`mt`)
@@ -169,7 +192,9 @@ Press `Option + Tab` to open the DAG view and see how every session relates:
 
 - **One consistent HUD for every agent**: Whether the focused card is **Claude Code, Codex, Antigravity, or DSH**, the footer uses the same unified layout and shows each agent's live metrics — active model (including mapped target model) and reasoning effort, one-click permission mode switching, context usage & alerts, 5h / weekly quotas (for Claude Code, Codex, and Antigravity), MCP / hooks / tools / todos / agents details, directory & Git branch actions, and quick `CLAUDE.md` / instructions editing. Switching agents never forces you to re-learn where status lives.
 - **Four-tier in-app notifications**: When a background agent finishes, waits for confirmation, needs input, or hits an error, unread and status indicators bubble up across all four levels — **Session Card → Canvas Tab → Task → Workspace** — so you can trace attention from anywhere in the app while the card you are already watching stays quiet. The notification center lists summaries, source paths, and sound controls, jumping straight to the source card on click.
-- **Native OS-level notifications**: Even when Matou is minimized or behind other apps, important agent events deliver native **macOS Notification Center** and **Windows Toast** alerts (configurable under **Settings → Notifications**). Clicking an OS notification brings Matou forward and focuses the exact session card that fired it.
+![Enable always-on OS notifications, pick a custom audio file, and test notifications in Settings](assets/shots/en/notification-settings-demo.gif)
+
+- **Always-on native OS notifications & custom sounds**: Important agent events deliver native **macOS Notification Center** and **Windows Toast** alerts reliably whether Matou is focused or in the background (suppressing idle/auth noise). Under **Settings → Notifications**, import custom local audio files (MP3 / WAV / M4A, etc.), verify macOS alert style with a built-in **Send test notification** button, and click any OS alert to bring Matou forward to the exact session card.
 - **Network egress status**: Live footer indicator checks network egress posture without blocking terminal responsiveness.
 
 ### 5. Workspace kanban board
@@ -184,15 +209,15 @@ Track tasks across **Ready, Running, Blocked, and Done** with compact cards show
 
 - **Automatic session recovery**: Persists workspaces, tasks, tabs, splits, working directories, Git worktrees, segmented terminal journals, and every agent's session binding. After a restart or unexpected exit, Matou automatically restores your full working state instead of making you rebuild terminals by hand.
 - **Session content search**: Press `Cmd + F` (`Ctrl + F` on Windows) inside any card to search across live output and long terminal history with match navigation; search by title, path, branch, or conversation content in the DAG view and project session browser to find where any decision happened.
-- **One-click session loading & seamless Markdown history**: Skip copying session IDs or typing `--resume` flags — browse existing local Claude Code, Codex, Antigravity, and DSH conversations grouped by project and load any of them straight into a card in one click. Inside a card, scroll up seamlessly into full **Markdown-rendered** conversation history above the live terminal.
+- **One-click session loading & seamless Markdown history**: Skip copying session IDs or typing `--resume` flags — browse existing local Claude Code, Codex, Antigravity, and DSH conversations grouped by project (with virtualized fast history scrolling and synced renamed titles) and load any of them straight into a card in one click. Inside a card, scroll up seamlessly into full **Markdown-rendered** conversation history above the live terminal.
 - **External file drag-and-drop**: Drag files from Finder or Windows Explorer directly into a card to insert quoted paths and focus the terminal immediately.
 
 ---
 
 ## Download
 
-1. Download the latest release for your platform from [Releases](https://github.com/icesword0760/matou/releases/latest) (macOS Apple Silicon: `Matou-<version>-mac-arm64.dmg`; published targets are listed on the Releases page).
-2. On macOS, open the DMG and drag **码头** into **Applications**. If macOS blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**.
+1. Download the latest release for your platform from [Releases](https://github.com/icesword0760/matou/releases/latest) (macOS Apple Silicon: `Matou-<version>-mac-arm64.dmg`; Windows x64: `Matou-<version>-win-x64.exe`).
+2. On macOS, open the DMG and drag **码头** into **Applications** (if macOS blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**). On Windows, run the installer (if SmartScreen warns on first launch, choose **More info → Run anyway**).
 3. Install and sign in to whichever agent CLIs you plan to use (Claude Code, Codex, Antigravity, DSH). In-app update notifications alert you when newer builds are available.
 
 ---
