@@ -345,14 +345,20 @@ impl ResumeMonitor {
                 return Some(REBUILD_CHILD_IN_USE);
             }
         }
-        if id.len() == 36
-            && uuid::Uuid::parse_str(&id).is_ok()
-            && compact.contains(&format!(
-                "thatsessionisrunninginthebackground({}).",
-                &id[..8]
-            ))
-        {
-            return Some("provider session running in background");
+        if id.len() == 36 && uuid::Uuid::parse_str(&id).is_ok() {
+            let job = &id[..8];
+            let background = format!("isrunninginthebackground({job}).");
+            let stop = format!("claudestop{job}firsttoresumeithere.");
+            if compact.contains(&format!("thatsession{background}"))
+                || compact.match_indices(&background).any(|(at, _)| {
+                    // The titled warning can add a handoff hint and an attach command.
+                    let tail = &compact[at + background.len()..];
+                    let end = tail.floor_char_boundary(tail.len().min(256));
+                    tail[..end].replace('`', "").contains(&stop)
+                })
+            {
+                return Some("provider session running in background");
+            }
         }
         let at = compact.rfind(&id)?;
         let start = compact.floor_char_boundary(at.saturating_sub(320));
@@ -688,6 +694,59 @@ mod tests {
 
         let mut monitor = ResumeMonitor::for_id("7ec4132a-not-a-uuid".into());
         assert_eq!(monitor.ingest(background).0, None);
+    }
+
+    #[test]
+    fn titled_background_session_requires_the_matching_stop_instruction() {
+        for output in [
+            "My project is running in the background (7EC4132A). Claude stop 7ec4132a first to resume it here.",
+            "\"My project\" is running in the background (7ec4132a). \
+             Run claude attach 7ec4132a to open it, or claude stop 7ec4132a first to resume it here.",
+            "\"My project\" is running in the background (7ec4132a). \
+             Run `claude attach 7ec4132a` to open it, or `claude stop 7ec4132a` first to resume it here.",
+        ] {
+            assert_eq!(
+                ResumeMonitor::for_id(SESSION_ID.into()).ingest(output).0,
+                Some("provider session running in background"),
+                "{output:?}",
+            );
+            for separator in ["\n", "\x1b[2G"] {
+                for at in 1..output.len() {
+                    let (before, after) = output.split_at(at);
+                    let mut monitor = ResumeMonitor::for_id(SESSION_ID.into());
+                    assert_eq!(
+                        monitor.ingest(&format!("{before}{separator}{after}")).0,
+                        Some("provider session running in background"),
+                        "custom title split at {at} by {separator:?}: {output}",
+                    );
+                }
+            }
+        }
+        let handoff = format!(
+            "\"My project\" is running in the background (7ec4132a). {}. \
+             Run `claude attach 7ec4132a` to open it, or `claude stop 7ec4132a` first to resume it here.",
+            "x".repeat(159),
+        );
+        assert_eq!(
+            ResumeMonitor::for_id(SESSION_ID.into()).ingest(&handoff).0,
+            Some("provider session running in background"),
+        );
+
+        let distant_stop = format!(
+            "My project is running in the background (7ec4132a). {}. Claude stop 7ec4132a first to resume it here.",
+            "界".repeat(90),
+        );
+        for unrelated in [
+            "My project is running in the background (7ec4132a).",
+            "My project is running in the background (7ec4132b). Claude stop 7ec4132b first to resume it here.",
+            "My project is running in the background (7ec4132a). Claude stop 7ec4132b first to resume it here.",
+            &distant_stop,
+        ] {
+            assert_eq!(
+                ResumeMonitor::for_id(SESSION_ID.into()).ingest(unrelated).0,
+                None
+            );
+        }
     }
 
     #[test]

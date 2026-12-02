@@ -1524,6 +1524,49 @@ mod workspace {
             );
         }
 
+        pub(super) fn probe_pending_failed_retry(&mut self, id: &str, pending: bool) {
+            if pending {
+                self.pending_provider_restores.insert(
+                    id.to_owned(),
+                    PendingProviderRestore {
+                        revision: Some(0),
+                        _watchdog: gpui::Task::ready(()),
+                    },
+                );
+            } else {
+                self.pending_provider_restores.remove(id);
+            }
+        }
+
+        pub(super) fn probe_failed_loader_frame(
+            &mut self,
+            id: &str,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            let (cols, rows, cell_width, cell_height) =
+                self.terminals[id].read(cx).target_dimensions().unwrap();
+            let mut terminal =
+                Terminal::new(TerminalOptions::new(cols, rows, cell_width, cell_height)).unwrap();
+            terminal.feed(b"first frame from the loaded conversation");
+            self.deliver(
+                Event::Frame {
+                    session_id: id.into(),
+                    screen: terminal.screen().unwrap(),
+                    modes: terminal.input_modes().unwrap(),
+                    selection: None,
+                    sequence: 1,
+                    scroll_request_id: 0,
+                },
+                window,
+                cx,
+            );
+        }
+
+        pub(super) fn probe_focus_another_control(&self, window: &mut Window) {
+            window.focus(&self.control_focus["graph"]);
+        }
+
         pub(super) fn focus_loader_control(&self, index: usize, window: &mut Window) {
             window.focus(&self.dialog_controls[index]);
         }
@@ -6675,6 +6718,210 @@ mod probe {
         );
     }
 
+    fn verify_failed_restore_session_loader(cx: &mut AsyncApp) {
+        use serde_json::{Value, json};
+
+        // The current projection normalizes failed cards to "error", so also
+        // exercise a desktop receiving the stale status from an older projection.
+        let with_stale_work_status = |graph: &mut Value| {
+            let node = graph["nodes"].as_array_mut().unwrap().iter_mut()
+                .find(|node| node["sessionId"] == PEER).unwrap();
+            assert_eq!(node["providerRestoreState"], "failed");
+            node["workStatus"] = json!("starting");
+        };
+
+        for (ready_first, user_moved_focus) in [(true, false), (false, false), (false, true)] {
+            let mut fixture = Fixture::new();
+            fixture.focus(SCENE, PEER);
+            fixture.set_provider_restore(
+                "failed",
+                Some("provider session running in background"),
+                0,
+            );
+            let Some(BootstrapResult::Writable { connection, .. }) = &fixture.db else {
+                unreachable!()
+            };
+            connection
+                .execute(
+                    "UPDATE sessions SET work_status = 'starting' WHERE id = ?1",
+                    [PEER],
+                )
+                .unwrap();
+            let (window, sink) = open_hidden(cx, 900.);
+            let mut ready_event = fixture.event(true);
+            let Event::Ready { graph, .. } = &mut ready_event else { unreachable!() };
+            with_stale_work_status(graph);
+            deliver(window, cx, ready_event);
+            deliver(
+                window,
+                cx,
+                Event::Recovery {
+                    session_id: PEER.into(),
+                    state: if ready_first {
+                        RecoveryState::Failed("old restore failure".into())
+                    } else {
+                        RecoveryState::StartFailed("old startup failure".into())
+                    },
+                    history_gap: None,
+                },
+            );
+            draw(window, cx);
+            let entry = AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    assert!(!matou_native_desktop::macos::is_window_visible(window).unwrap());
+                    Workspace::header_action_position(
+                        &format!("session-loader-open-{PEER}"),
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            window
+                .update(cx, |view, _, _| {
+                    assert_eq!(view.loader_blocked(), None);
+                    view.probe_pending_failed_retry(PEER, true);
+                    assert!(view.loader_blocked().is_some());
+                })
+                .unwrap();
+            draw(window, cx);
+            click(window, cx, entry);
+            window
+                .update(cx, |view, _, _| {
+                    view.assert_no_dialog();
+                    view.probe_pending_failed_retry(PEER, false);
+                })
+                .unwrap();
+            draw(window, cx);
+            click(window, cx, entry);
+            draw(window, cx);
+            let cwd = window
+                .update(cx, |view, window, cx| {
+                    view.assert_loader_open(window, cx);
+                    view.loader_cwd()
+                })
+                .unwrap();
+            assert!(std::iter::from_fn(|| sink.try_recv().ok())
+                .any(|command| matches!(command, Command::ListProviderSessions { cwd: path, .. } if path == cwd)));
+            let Event::Graph(mut graph) = fixture.graph_event() else {
+                unreachable!()
+            };
+            with_stale_work_status(&mut graph);
+            graph["providerSessionCatalogResults"] = json!([{"cwd":cwd,"sessions":[
+                {"providerSessionId":"history-b","title":"Beta draft","messageCount":1,
+                 "permissionMode":"default","updatedAt":0}
+            ]}]);
+            deliver(window, cx, Event::Graph(graph));
+            window
+                .update(cx, |view, window, _| {
+                    view.assert_loader_submit(false, true, None);
+                    view.probe_pending_failed_retry(PEER, true);
+                    assert!(view.loader_blocked().is_some());
+                    view.assert_loader_submit(true, false, None);
+                    view.focus_loader_control(2, window);
+                })
+                .unwrap();
+            draw(window, cx);
+            dispatch_key(window, cx, "enter");
+            assert!(
+                std::iter::from_fn(|| sink.try_recv().ok())
+                    .all(|command| !matches!(command, Command::LoadProviderSession { .. }))
+            );
+            window
+                .update(cx, |view, window, _| {
+                    view.probe_pending_failed_retry(PEER, false);
+                    view.focus_loader_control(2, window);
+                })
+                .unwrap();
+            draw(window, cx);
+            press(window, cx, "enter");
+            window
+                .update(cx, |view, window, _| {
+                    view.assert_loader_confirmation(false, window);
+                })
+                .unwrap();
+            let calls = std::iter::from_fn(|| sink.try_recv().ok())
+                .filter(|command| matches!(command, Command::LoadProviderSession { .. }))
+                .collect::<Vec<_>>();
+            assert!(matches!(calls.as_slice(), [Command::LoadProviderSession {
+                session_id, provider_session_id, takeover_from: None,
+            }] if session_id == PEER && provider_session_id == "history-b"));
+
+            crate::macos::MOUNT_HIDDEN_WATER.set(true);
+            fixture.commit_catalog_load(&cwd);
+            deliver(window, cx, fixture.graph_event());
+            draw(window, cx);
+            window
+                .update(cx, |view, window, cx| {
+                    view.assert_no_dialog();
+                    view.assert_loading_badge(PEER, true, Some("正在恢复会话…"));
+                    view.assert_terminal_focus(PEER, false, window, cx);
+                    if user_moved_focus {
+                        view.probe_focus_another_control(window);
+                    }
+                })
+                .unwrap();
+            let ready = |cx: &mut AsyncApp| {
+                deliver(
+                    window,
+                    cx,
+                    Event::Recovery {
+                        session_id: PEER.into(),
+                        state: RecoveryState::Ready,
+                        history_gap: None,
+                    },
+                )
+            };
+            let frame = |cx: &mut AsyncApp| {
+                window
+                    .update(cx, |view, window, cx| {
+                        view.probe_failed_loader_frame(PEER, window, cx);
+                    })
+                    .unwrap()
+            };
+            if ready_first {
+                ready(cx)
+            } else {
+                frame(cx)
+            }
+            window
+                .update(cx, |view, window, cx| {
+                    view.assert_terminal_focus(PEER, false, window, cx);
+                })
+                .unwrap();
+            if ready_first {
+                frame(cx)
+            } else {
+                ready(cx)
+            }
+            draw(window, cx);
+            window
+                .update(cx, |view, window, cx| {
+                    view.assert_loading_badge(PEER, true, None);
+                    view.assert_terminal_focus(PEER, !user_moved_focus, window, cx);
+                })
+                .unwrap();
+            dispatch_key(window, cx, "a");
+            let input = std::iter::from_fn(|| sink.try_recv().ok())
+                .filter(|command| matches!(command, Command::Input { .. }))
+                .collect::<Vec<_>>();
+            if user_moved_focus {
+                assert!(input.is_empty());
+            } else {
+                assert!(
+                    matches!(input.as_slice(), [Command::Input { session_id, bytes, .. }]
+                    if session_id == PEER && bytes == b"a")
+                );
+            }
+            crate::macos::MOUNT_HIDDEN_WATER.set(false);
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        println!(
+            "Failed restore loader | clickable, retry disables entry and submit, no running confirmation, water and keyboard handoff in either event order, user focus preserved"
+        );
+    }
+
     fn footer_bounds(
         window: WindowHandle<Workspace>,
         cx: &mut AsyncApp,
@@ -9275,6 +9522,7 @@ mod probe {
                     for width in [720., 900., 1200.] {
                         verify_session_loader(cx, width);
                     }
+                    verify_failed_restore_session_loader(cx);
                     cx.update(|cx| cx.quit()).unwrap();
                 })
                 .detach();
@@ -9312,6 +9560,7 @@ mod probe {
                 verify_start_failure_card(cx);
                 verify_provider_restore_banner(cx).await;
                 verify_session_loader(cx, 1200.);
+                verify_failed_restore_session_loader(cx);
                 verify_deferred_recovery(cx, false);
                 verify_card_actions(cx);
                 verify_stopped_cards(cx);

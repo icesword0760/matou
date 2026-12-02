@@ -2473,6 +2473,47 @@ impl ShellOwner {
         sessions::provider_session_manual_titles(&self.connection, provider)
     }
 
+    pub(crate) fn other_claude_binding_owner(
+        &self,
+        session_id: &str,
+        target: &str,
+    ) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM provider_bindings AS binding
+                 JOIN sessions AS session ON session.id = binding.session_id
+                 JOIN tasks AS task ON task.id = session.task_id
+                 JOIN workspaces AS workspace ON workspace.id = task.workspace_id
+                 WHERE binding.provider = 'claude-code' AND session.kind = 'claude-code'
+                   AND binding.resume_state = 'available' AND binding.invalidated_at IS NULL
+                   AND binding.user_exited_at IS NULL AND session.id != ?1
+                   AND session.archived_at IS NULL AND task.archived_at IS NULL
+                   AND workspace.archived_at IS NULL
+                   AND binding.provider_session_id = ?2 COLLATE NOCASE
+             )",
+            rusqlite::params![session_id, target],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn claude_restore_will_rebuild(
+        &self,
+        session_id: &str,
+        binding: &ClaudeBinding,
+        launch: &ShellLaunch,
+    ) -> Result<bool> {
+        Ok(self
+            .empty_claude_fork_parent(session_id, binding)?
+            .is_some_and(|parent| {
+                provider_resume::fork_rebuild_blocker(
+                    claude_projects(launch).as_deref(),
+                    &parent,
+                    &binding.provider_session_id,
+                )
+                .is_none()
+            }))
+    }
+
     pub(crate) fn catalog_binding_owners(
         &self,
         provider: &str,
@@ -8000,17 +8041,28 @@ pub(crate) fn claude_projects_for(
     cwd: &Path,
     environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Option<PathBuf> {
+    claude_config_dir_for(cwd, environment).map(|config| config.join("projects"))
+}
+
+pub(crate) fn claude_config_dir_for(
+    cwd: &Path,
+    environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> Option<PathBuf> {
     get_var(environment, "CLAUDE_CONFIG_DIR")
         .filter(|path| !path.is_empty())
-        .map(|path| cwd.join(path).join("projects"))
+        .map(|path| cwd.join(path))
         .or_else(|| {
             let home = get_var(environment, "HOME").filter(|path| !path.is_empty());
             #[cfg(windows)]
             let home = home
                 .or_else(|| get_var(environment, "USERPROFILE").filter(|path| !path.is_empty()));
-            home.map(|home| cwd.join(home).join(".claude/projects"))
+            home.map(|home| cwd.join(home).join(".claude"))
         })
-        .or_else(crate::provider_catalog::projects_root)
+        .or_else(|| {
+            crate::provider_catalog::projects_root()?
+                .parent()
+                .map(Path::to_owned)
+        })
 }
 
 fn launch_egress_families(

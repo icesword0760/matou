@@ -1177,6 +1177,13 @@ struct LoaderLoad {
     previous_revision: u64,
     request_id: Option<u64>,
     wait_for_identity: bool,
+    from_failed_restore: bool,
+}
+
+struct LoaderTerminalFocus {
+    session_id: String,
+    revision: u64,
+    return_focus: Option<FocusHandle>,
 }
 
 struct DeferredRecoveryCard {
@@ -4106,6 +4113,7 @@ pub struct Workspace {
     provider_restore_controls: HashMap<String, [FocusHandle; 2]>,
     pending_provider_restores: HashMap<String, PendingProviderRestore>,
     pending_loader_loads: HashMap<String, LoaderLoad>,
+    loader_terminal_focus: Option<LoaderTerminalFocus>,
     loader_remembered: HashMap<String, LoaderRemembered>,
     loader_request_id: u64,
     recovery_water: HashMap<String, Entity<RecoveryWater>>,
@@ -5360,6 +5368,7 @@ impl Workspace {
             provider_restore_controls: HashMap::new(),
             pending_provider_restores: HashMap::new(),
             pending_loader_loads: HashMap::new(),
+            loader_terminal_focus: None,
             loader_remembered: HashMap::new(),
             loader_request_id: 0,
             recovery_water: HashMap::new(),
@@ -8404,6 +8413,7 @@ impl Workspace {
                         Some(
                             RecoveryState::Deferred
                                 | RecoveryState::Failed(_)
+                                | RecoveryState::StartFailed(_)
                                 | RecoveryState::Ready
                         )
                     )
@@ -8567,6 +8577,7 @@ impl Workspace {
         }
         self.reconcile_permission_overlay(window, cx);
         self.prune_recovery_water(window, cx);
+        self.finish_loader_terminal_focus(window, cx);
         cx.notify();
     }
 
@@ -13059,9 +13070,21 @@ impl Workspace {
         }
     }
 
+    fn settled_failed_provider_restore(&self, id: &str, node: &Value) -> bool {
+        Self::provider_restore_state(node) == Some("failed")
+            && !self.pending_provider_restores.contains_key(id)
+            && !matches!(
+                self.recovery.get(id),
+                Some(RecoveryState::Restoring | RecoveryState::Restarting(_))
+            )
+            && fork_progress_copy(node).is_none()
+    }
+
     fn session_loader_blocked_reason(&self, id: &str, node: &Value) -> Option<&'static str> {
         self.launch_action_blocked_reason(id, node).or_else(|| {
-            self.recovery_blocked(id).then_some(
+            (!self.settled_failed_provider_restore(id, node)
+                && (self.recovery_blocked(id) || Self::provider_restore_state(node) == Some("failed")))
+            .then_some(
                 self.locale
                     .text("当前终端仍在恢复", "This terminal is still recovering."),
             )
@@ -13525,12 +13548,13 @@ impl Workspace {
 
     fn session_loader_running(&self, id: &str) -> bool {
         self.graph_node(id).is_some_and(|node| {
-            matches!(
-                node["workStatus"].as_str(),
-                Some("running" | "starting" | "needs-input")
-            ) || node["currentMode"] == "claude-code"
-                && node["workStatus"] == "idle"
-                && self.recovery.get(id) == Some(&RecoveryState::Ready)
+            !self.settled_failed_provider_restore(id, node)
+                && (matches!(
+                    node["workStatus"].as_str(),
+                    Some("running" | "starting" | "needs-input")
+                ) || node["currentMode"] == "claude-code"
+                    && node["workStatus"] == "idle"
+                    && self.recovery.get(id) == Some(&RecoveryState::Ready))
         })
     }
 
@@ -13542,7 +13566,7 @@ impl Workspace {
             && self.graph_node(&state.session_id).is_some_and(|node| {
                 node["archivedAt"].is_null()
                     && self
-                        .launch_action_blocked_reason(&state.session_id, node)
+                        .session_loader_blocked_reason(&state.session_id, node)
                         .is_none()
             })
     }
@@ -14363,6 +14387,9 @@ impl Workspace {
             self.loader_request_id
         });
         let load = LoaderLoad {
+            from_failed_restore: self
+                .graph_node(&session_id)
+                .is_some_and(|node| self.settled_failed_provider_restore(&session_id, node)),
             provider: state.provider,
             id: session.id.clone(),
             title: session.title.clone(),
@@ -14641,6 +14668,9 @@ impl Workspace {
             _ => None,
         };
         let mut outcome = None;
+        let mut recovering_failed_cards = Vec::new();
+        let focused_card = self.active_level_focus().map(str::to_owned);
+        let mut focus_after_load = None;
         // The runtime request can still finish after the user dismisses the modal.
         self.pending_loader_loads.retain(|session_id, load| {
             let error = errors.iter().find_map(|result| {
@@ -14680,22 +14710,46 @@ impl Workspace {
                     .and_then(|result| result["restoreError"].as_str())
             });
             // The committed binding hands off subsequent recovery to the card.
-            let committed = session_levels::node(nodes, session_id).is_some_and(|node| {
+            let committed = session_levels::node(nodes, session_id).filter(|node| {
                 node["currentMode"] == load.provider
                     && newer_revision(&node["providerSpawnRevision"])
                     && node["title"] == load.title
             });
+            let replacing_failed = committed.filter(|node| {
+                load.from_failed_restore && Self::provider_restore_state(node) != Some("failed")
+            });
+            if error.is_none() && replacing_failed.is_some() {
+                recovering_failed_cards.push(session_id.clone());
+            }
             if error.is_none()
-                && (load.wait_for_identity || !committed)
+                && (load.wait_for_identity || committed.is_none())
                 && !identity.is_some_and(|result| result["result"] == "confirmed")
             {
                 return true;
+            }
+            if error.is_none()
+                && focused_card.as_ref() == Some(session_id)
+                && let Some(revision) =
+                    replacing_failed.and_then(|node| node["providerSpawnRevision"].as_u64())
+            {
+                focus_after_load = Some((session_id.clone(), revision));
             }
             if visible_target == Some(session_id.as_str()) {
                 outcome = Some(error.map_or(Ok(()), |error| Err(error.to_owned())));
             }
             false
         });
+        for id in recovering_failed_cards {
+            if matches!(
+                self.recovery.get(&id),
+                Some(RecoveryState::Failed(_) | RecoveryState::StartFailed(_))
+            ) {
+                self.recovery.insert(id.clone(), RecoveryState::Restoring);
+                self.session_frames.remove(&id);
+                self.first_frame_content.remove(&id);
+                self.restoring_sessions.insert(id);
+            }
+        }
         match outcome {
             Some(Ok(())) => self.close_dialog(window, cx),
             Some(Err(error)) => {
@@ -14705,6 +14759,56 @@ impl Workspace {
                 }
             }
             None => {}
+        }
+        if let Some((session_id, revision)) = focus_after_load
+            && self.active_level_focus() == Some(&session_id)
+            && self.dialog.is_none()
+            && self.settings.is_none()
+            && (window.focused(cx).is_none()
+                || self
+                    .card_controls
+                    .get(&session_id)
+                    .is_some_and(|focus| focus.is_focused(window)))
+        {
+            self.loader_terminal_focus = Some(LoaderTerminalFocus {
+                session_id,
+                revision,
+                return_focus: window.focused(cx),
+            });
+        }
+    }
+
+    fn finish_loader_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = &self.loader_terminal_focus else {
+            return;
+        };
+        let id = &pending.session_id;
+        if self.active_level_focus() != Some(id)
+            || self.dialog.is_some()
+            || self.settings.is_some()
+            || self.search.is_some()
+            || self.wiring.board_open
+            || self.wiring.is_detached(id)
+            || window.focused(cx) != pending.return_focus
+            || self.graph_node(id).is_none_or(|node| {
+                node["providerSpawnRevision"].as_u64() != Some(pending.revision)
+                    || !node["archivedAt"].is_null()
+                    || self.launch_action_blocked_reason(id, node).is_some()
+            })
+            || self.provider_restore_hides_terminal(id)
+            || matches!(
+                self.recovery.get(id),
+                Some(RecoveryState::Failed(_) | RecoveryState::StartFailed(_))
+            )
+        {
+            self.loader_terminal_focus = None;
+        } else if !self.recovery_blocked(id)
+            && self.first_frame_content.contains(id)
+            && !self.recovery_water_covers_terminal(id)
+            && let Some(terminal) = self.terminals.get(id)
+        {
+            window.focus(&terminal.read(cx).focus);
+            self.loader_terminal_focus = None;
         }
     }
 
@@ -14726,6 +14830,7 @@ impl Workspace {
             state.sync_preview_slots(&self.dialog_controls[1]);
         }
         self.pending_loader_loads.clear();
+        self.loader_terminal_focus = None;
     }
 
     fn launch_action_blocked_reason(&self, id: &str, node: &Value) -> Option<&'static str> {

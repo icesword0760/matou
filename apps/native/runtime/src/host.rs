@@ -31,7 +31,9 @@ use crate::{
     antigravity_launch::{
         self, LaunchMode as AntigravityMode, PermissionMode as AntigravityPermission,
     },
-    browser_integration, claude_model_catalog, codex_catalog,
+    browser_integration,
+    claude_background::{self, BackgroundStop},
+    claude_model_catalog, codex_catalog,
     codex_launch::{self, CodexLaunch},
     codex_permissions,
     codex_resume::{self, Resume as CodexResume},
@@ -3379,6 +3381,7 @@ impl EnvironmentChangeRequest {
                 operation,
                 profile,
                 resume_binding,
+                claude_background_stop_attempted: false,
                 phase: EnvironmentPhase::Checking(EnvironmentCheck(Some(worker))),
             })),
             Err(error) => {
@@ -3400,6 +3403,7 @@ struct EnvironmentChange {
     operation: Transition,
     profile: String,
     resume_binding: Option<String>,
+    claude_background_stop_attempted: bool,
     phase: EnvironmentPhase,
 }
 
@@ -4823,6 +4827,7 @@ fn run_writable(
     let mut deferred_recovery = HashSet::new();
     let mut environment_changes = HashMap::<String, EnvironmentChange>::new();
     let mut launch_preparations = HashMap::<String, Receiver<Result<PreparedLaunch>>>::new();
+    let mut pending_background_stops = HashMap::<String, PendingClaudeBackgroundStop>::new();
     let mut skip_claude_continuation = HashSet::new();
     let mut antigravity_stagger =
         antigravity_launch::LaunchStagger::from_environment(&owner.launch_environment());
@@ -5324,6 +5329,7 @@ fn run_writable(
             .then(|| id.clone())
         }));
         launch_preparations.retain(|id, _| launch_candidates.contains(id));
+        pending_background_stops.retain(|id, _| launch_candidates.contains(id));
         skip_claude_continuation.retain(|id| launch_candidates.contains(id));
         antigravity_stagger.retain_active(|id| {
             owner.environment_worker_active(id) || launch_preparations.contains_key(id)
@@ -5375,7 +5381,8 @@ fn run_writable(
         let mut eligible = HashSet::new();
         let mut completed_launches = Vec::new();
         for session_id in launch_candidates {
-            let needs_preparation = !launch_preparations.contains_key(&session_id);
+            let needs_preparation = !launch_preparations.contains_key(&session_id)
+                && !pending_background_stops.contains_key(&session_id);
             let prepares_antigravity = needs_preparation
                 && owner
                     .session(&session_id)?
@@ -5417,11 +5424,12 @@ fn run_writable(
                             continuation: None,
                             catalog_revision: None,
                         }),
+                        None,
                     ));
                     continue;
                 }
                 if let Err(error) = owner.prepare_control_fork_worktree(&session_id) {
-                    completed_launches.push((session_id, Err(error)));
+                    completed_launches.push((session_id, Err(error), None));
                     continue;
                 }
                 match prepare_launch(
@@ -5450,14 +5458,14 @@ fn run_writable(
                         launch_preparations.insert(session_id, result);
                         preparing_antigravity |= prepares_antigravity;
                     }
-                    Err(error) => completed_launches.push((session_id, Err(error))),
+                    Err(error) => completed_launches.push((session_id, Err(error), None)),
                 }
             }
         }
         launch_preparations.retain(|id, _| eligible.contains(id));
         launch_preparations.retain(|id, result| match result.try_recv() {
             Ok(launch) => {
-                completed_launches.push((id.clone(), launch));
+                completed_launches.push((id.clone(), launch, None));
                 false
             }
             Err(mpsc::TryRecvError::Empty) => true,
@@ -5465,17 +5473,42 @@ fn run_writable(
                 completed_launches.push((
                     id.clone(),
                     Err(anyhow!("session launch preparation disconnected")),
+                    None,
                 ));
                 false
             }
         });
+        for id in &eligible {
+            if pending_background_stops
+                .get(id)
+                .is_some_and(|pending| pending.stop.is_finished())
+            {
+                let pending = pending_background_stops
+                    .remove(id)
+                    .expect("finished background stop");
+                completed_launches.push((id.clone(), Ok(pending.launch), Some(pending.approval)));
+            }
+        }
         let mut started_shell = false;
-        for (session_id, launch) in completed_launches {
+        for (session_id, launch, approval) in completed_launches {
+            if let Some(approval) = &approval
+                && !approval.is_current(
+                    &owner,
+                    &session_id,
+                    &catalog_loads,
+                    &environment_changes,
+                )?
+            {
+                // Leave the launch queued so preparation can use the current card state.
+                continue;
+            }
+            let after_background_stop = approval.is_some();
             let mut continued_binding = None;
-            if let Ok(PreparedLaunch::ClaudeCode {
-                continuation: Some(plan),
-                ..
-            }) = &launch
+            if !after_background_stop
+                && let Ok(PreparedLaunch::ClaudeCode {
+                    continuation: Some(plan),
+                    ..
+                }) = &launch
             {
                 let advance = (|| {
                     ensure!(
@@ -5510,6 +5543,55 @@ fn run_writable(
                         skip_claude_continuation.insert(session_id);
                         continue;
                     }
+                }
+            }
+            if !after_background_stop
+                && let Ok(PreparedLaunch::ClaudeCode {
+                    launch: plan,
+                    fork_source: None,
+                    rebuild: None,
+                    catalog_revision,
+                    ..
+                }) = &launch
+                && let Some(target) = claude_background::resume_target(&plan.launch.launch)
+                && let Some(binding) = owner.claude_binding(&session_id)?
+                && environment_changes
+                    .get(&session_id)
+                    .is_none_or(|change| !change.claude_background_stop_attempted)
+            {
+                let approval = ClaudeResumeApproval {
+                    binding_id: binding.id.clone(),
+                    binding_revision: binding.metadata["spawnRevision"].as_i64(),
+                    target: target.to_owned(),
+                    cwd: plan.launch.launch.cwd.clone(),
+                    catalog_revision: *catalog_revision,
+                    environment_operation: environment_changes
+                        .get(&session_id)
+                        .map(|change| change.operation.operation_id.clone()),
+                };
+                if approval.is_current(&owner, &session_id, &catalog_loads, &environment_changes)?
+                    && let Some(job) = claude_background::job_for_resume(&plan.launch.launch, target)
+                    && (approval.catalog_revision.is_some()
+                        || approval.environment_operation.is_some()
+                        || !owner.claude_restore_will_rebuild(
+                            &session_id,
+                            &binding,
+                            &plan.launch.launch,
+                        )?)
+                    && let Ok(stop) = BackgroundStop::start(&plan.launch.launch, &job)
+                {
+                    if let Some(change) = environment_changes.get_mut(&session_id) {
+                        change.claude_background_stop_attempted = true;
+                    }
+                    pending_background_stops.insert(
+                        session_id,
+                        PendingClaudeBackgroundStop {
+                            stop,
+                            approval,
+                            launch: launch.expect("approved Claude resume"),
+                        },
+                    );
+                    continue;
                 }
             }
             skip_claude_continuation.remove(&session_id);
@@ -6158,6 +6240,7 @@ fn run_writable(
                                 failed_launches.remove(id);
                                 launch_retries.remove(id);
                                 launch_preparations.remove(id);
+                                pending_background_stops.remove(id);
                                 antigravity_stagger.remove(id);
                                 claude_launch_targets.remove(id);
                             }
@@ -8557,6 +8640,7 @@ fn run_writable(
                 terminal,
                 &role_requests,
                 &mut claude_launch_targets,
+                &catalog_loads,
             ) {
                 Ok(PermissionProgress::Pending) => {}
                 Ok(PermissionProgress::Launched) => {
@@ -8975,6 +9059,7 @@ fn run_writable(
                         failed_launches.remove(id);
                         launch_retries.remove(id);
                         launch_preparations.remove(id);
+                        pending_background_stops.remove(id);
                         antigravity_stagger.remove(id);
                         claude_launch_targets.remove(id);
                     }
@@ -9169,6 +9254,7 @@ fn run_writable(
             dirty.remove(&session_id);
         }
     };
+    drop(pending_background_stops);
     drop(environment_changes);
     drop(wiring.live_egress.take());
     drop(control);
@@ -9501,6 +9587,10 @@ struct PermissionChange {
 enum PermissionPhase {
     Stopping(Option<Receiver<Result<()>>>),
     Preparing(Option<Receiver<Result<PreparedLaunch>>>),
+    StoppingClaudeBackground {
+        stop: BackgroundStop,
+        plan: Box<PreparedClaudeLaunch>,
+    },
     AwaitingIdentity {
         run_id: String,
         startup_until: Option<Instant>,
@@ -9526,6 +9616,7 @@ impl PermissionChange {
         terminal: TerminalOptions,
         role_requests: &Sender<RoleAssignmentsRequest>,
         claude_launch_targets: &mut HashMap<String, Value>,
+        catalog_loads: &HashMap<String, CatalogLoad>,
     ) -> Result<PermissionProgress> {
         match &mut self.phase {
             PermissionPhase::Stopping(stopped) => {
@@ -9655,33 +9746,65 @@ impl PermissionChange {
                 else {
                     bail!("AI Session permission respawn lost its binding");
                 };
-                let binding = if let Some(previous) = &self.binding {
-                    Some(
-                        owner
-                            .claude_binding(session_id)?
-                            .filter(|binding| {
-                                binding.id == previous.id
-                                    && binding.resumable
-                                    && binding.provider_session_id == previous.provider_session_id
-                                    && binding.metadata["permissionMode"] == self.mode
-                                    && plan.launch.permission_mode == self.mode
-                            })
-                            .context("AI Session permission respawn lost its binding")?,
-                    )
-                } else {
-                    None
+                let binding = self.claude_restart_binding(owner, session_id, &plan)?;
+                if let Some(binding) = &binding
+                    && let Some(target) = claude_background::resume_target(&plan.launch.launch)
+                    && binding.provider_session_id == target
+                    && claude_stop_has_no_other_owner(
+                        owner,
+                        catalog_loads,
+                        session_id,
+                        target,
+                        &plan.launch.launch.cwd,
+                    )?
+                    && let Some(job) = claude_background::job_for_resume(&plan.launch.launch, target)
+                    && let Ok(stop) = BackgroundStop::start(&plan.launch.launch, &job)
+                {
+                    self.phase = PermissionPhase::StoppingClaudeBackground {
+                        stop,
+                        plan: Box::new(plan),
+                    };
+                    return Ok(PermissionProgress::Pending);
+                }
+                self.launch_claude(
+                    owner,
+                    session_id,
+                    terminal,
+                    plan,
+                    binding,
+                    claude_launch_targets,
+                )
+            }
+            PermissionPhase::StoppingClaudeBackground { stop, .. } if !stop.is_finished() => {
+                Ok(PermissionProgress::Pending)
+            }
+            PermissionPhase::StoppingClaudeBackground { .. } => {
+                let PermissionPhase::StoppingClaudeBackground { plan, .. } =
+                    std::mem::replace(&mut self.phase, PermissionPhase::Preparing(None))
+                else {
+                    unreachable!();
                 };
-                claude_launch_targets
-                    .insert(session_id.to_owned(), claude_target_metadata(&plan.launch));
-                let run_id =
-                    owner.launch_claude_permission(session_id, terminal, plan, binding.as_ref())?;
-                self.phase = PermissionPhase::AwaitingIdentity {
-                    run_id,
-                    startup_until: Some(Instant::now() + *PERMISSION_STARTUP_WINDOW),
-                    consent_shown: false,
-                    outcome: None,
-                };
-                Ok(PermissionProgress::Launched)
+                let target = claude_background::resume_target(&plan.launch.launch)
+                    .expect("approved Claude permission resume");
+                ensure!(
+                    claude_stop_has_no_other_owner(
+                        owner,
+                        catalog_loads,
+                        session_id,
+                        target,
+                        &plan.launch.launch.cwd,
+                    )?,
+                    "AI Session permission respawn lost its binding"
+                );
+                let binding = self.claude_restart_binding(owner, session_id, &plan)?;
+                self.launch_claude(
+                    owner,
+                    session_id,
+                    terminal,
+                    *plan,
+                    binding,
+                    claude_launch_targets,
+                )
             }
             PermissionPhase::AwaitingIdentity {
                 run_id,
@@ -9765,10 +9888,55 @@ impl PermissionChange {
         }
     }
 
+    fn claude_restart_binding(
+        &self,
+        owner: &ShellOwner,
+        session_id: &str,
+        plan: &PreparedClaudeLaunch,
+    ) -> Result<Option<ProviderBinding>> {
+        self.binding
+            .as_ref()
+            .map(|previous| {
+                owner
+                    .claude_binding(session_id)?
+                    .filter(|binding| {
+                        binding.id == previous.id
+                            && binding.resumable
+                            && binding.provider_session_id == previous.provider_session_id
+                            && binding.metadata["permissionMode"] == self.mode
+                            && plan.launch.permission_mode == self.mode
+                    })
+                    .context("AI Session permission respawn lost its binding")
+            })
+            .transpose()
+    }
+
+    fn launch_claude(
+        &mut self,
+        owner: &mut ShellOwner,
+        session_id: &str,
+        terminal: TerminalOptions,
+        plan: PreparedClaudeLaunch,
+        binding: Option<ProviderBinding>,
+        targets: &mut HashMap<String, Value>,
+    ) -> Result<PermissionProgress> {
+        targets.insert(session_id.to_owned(), claude_target_metadata(&plan.launch));
+        let run_id =
+            owner.launch_claude_permission(session_id, terminal, plan, binding.as_ref())?;
+        self.phase = PermissionPhase::AwaitingIdentity {
+            run_id,
+            startup_until: Some(Instant::now() + *PERMISSION_STARTUP_WINDOW),
+            consent_shown: false,
+            outcome: None,
+        };
+        Ok(PermissionProgress::Launched)
+    }
+
     fn rollback_if_pending(&self, owner: &mut ShellOwner, session_id: &str) -> Result<()> {
         let pending = matches!(
             self.phase,
             PermissionPhase::Preparing(_)
+                | PermissionPhase::StoppingClaudeBackground { .. }
                 | PermissionPhase::AwaitingIdentity {
                     outcome: None | Some(Ok(())),
                     ..
@@ -9830,6 +9998,82 @@ struct CatalogLoad {
     target_stopped: bool,
     failed_target_retiring: bool,
     antigravity_requests: Vec<u64>,
+}
+
+struct PendingClaudeBackgroundStop {
+    stop: BackgroundStop,
+    approval: ClaudeResumeApproval,
+    launch: PreparedLaunch,
+}
+
+struct ClaudeResumeApproval {
+    binding_id: String,
+    binding_revision: Option<i64>,
+    target: String,
+    cwd: PathBuf,
+    catalog_revision: Option<i64>,
+    environment_operation: Option<String>,
+}
+
+impl ClaudeResumeApproval {
+    fn is_current(
+        &self,
+        owner: &ShellOwner,
+        id: &str,
+        loads: &HashMap<String, CatalogLoad>,
+        changes: &HashMap<String, EnvironmentChange>,
+    ) -> Result<bool> {
+        let same_environment = match (changes.get(id), &self.environment_operation) {
+            (None, None) => true,
+            (Some(change), Some(operation)) => {
+                change.operation.operation_id == *operation
+                    && matches!(change.phase, EnvironmentPhase::Launching { .. })
+            }
+            _ => false,
+        };
+        let same_catalog = match self.catalog_revision {
+            Some(revision) => loads.get(id).is_some_and(|load| {
+                load.provider == "claude-code"
+                    && load.spawn_revision == Some(revision)
+                    && load.provider_session_id == self.target
+                    && load.stopping.is_none()
+            }),
+            None => !catalog_card_busy(loads, id),
+        };
+        Ok(same_environment
+            && same_catalog
+            && claude_stop_has_no_other_owner(owner, loads, id, &self.target, &self.cwd)?
+            && owner.claude_binding(id)?.is_some_and(|binding| {
+                binding.resumable
+                    && binding.id == self.binding_id
+                    && binding.provider_session_id == self.target
+                    && binding.metadata["spawnRevision"].as_i64() == self.binding_revision
+                    && self
+                        .catalog_revision
+                        .is_none_or(|revision| binding.metadata["spawnRevision"] == revision)
+            }))
+    }
+}
+
+fn claude_stop_has_no_other_owner(
+    owner: &ShellOwner,
+    loads: &HashMap<String, CatalogLoad>,
+    id: &str,
+    target: &str,
+    cwd: &Path,
+) -> Result<bool> {
+    Ok(owner.can_launch_provider(id)
+        && owner.session(id)?.is_some_and(|session| {
+            session.archived_at.is_none()
+                && session.kind == "claude-code"
+                && Path::new(&session.cwd) == cwd
+        })
+        && !loads.iter().any(|(card, load)| {
+            card != id
+                && load.provider == "claude-code"
+                && load.provider_session_id.eq_ignore_ascii_case(target)
+        })
+        && !owner.other_claude_binding_owner(id, target)?)
 }
 
 fn catalog_card_busy(loads: &HashMap<String, CatalogLoad>, id: &str) -> bool {
@@ -12605,6 +12849,7 @@ mod tests {
                 default_terminal_options(),
                 &role_requests,
                 &mut HashMap::new(),
+                &HashMap::new(),
             )?,
             PermissionProgress::Pending
         ));

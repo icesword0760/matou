@@ -4,6 +4,8 @@
 mod cache_hud;
 #[path = "process_contract/card_layout.rs"]
 mod card_layout;
+#[path = "process_contract/claude_background.rs"]
+mod claude_background;
 #[path = "process_contract/claude_continuation.rs"]
 mod claude_continuation;
 #[path = "process_contract/claude_fork_rebuild.rs"]
