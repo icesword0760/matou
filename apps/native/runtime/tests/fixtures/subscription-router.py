@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Pinned router contract fixture. All traffic stays on the test loopback."""
+import fcntl
 import gzip
 import http.server
 import json
@@ -29,6 +30,10 @@ assert management != client and len(management) == len(client) == 64
 mode_path = directory / "fixture-mode"
 mode = mode_path.read_text().strip() if mode_path.exists() else ""
 port = config["server"]["port"]
+hang_path = directory / "fixture-management-hang"
+# A replacement must not start until the previous engine has released ownership.
+engine_lock = (directory / "fixture-engine.lock").open("a")
+fcntl.flock(engine_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 oauth = {}
 model_catalog = {
     "codex": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "fixture-fable"],
@@ -55,6 +60,21 @@ def write_credential(name, credential):
     temporary = credentials / (name + ".tmp")
     temporary.write_text(json.dumps(credential))
     temporary.replace(credentials / name)
+
+
+def management_hang():
+    try:
+        target, kind = hang_path.read_text().split()
+    except (FileNotFoundError, ValueError):
+        return False
+    if target != str(port):
+        return False
+    if kind == "once":
+        try:
+            hang_path.unlink()
+        except FileNotFoundError:
+            return False
+    return True
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -111,12 +131,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if mode == "never-ready":
                 return self.response(503, {})
             if route == "credentials":
+                if self.command == "GET" and management_hang():
+                    audit("management-hang")
+                    self.close_connection = True
+                    try:
+                        self.connection.recv(1)
+                    except ConnectionResetError:
+                        pass
+                    return
                 if self.command == "DELETE":
                     name = urllib.parse.parse_qs(path.query)["name"][0]
                     assert name == Path(name).name
                     (credentials / name).unlink(missing_ok=True)
                     return self.response(200, {})
                 files = [dict(read_credential(p.name), name=p.name, id=p.name) for p in credentials.glob("*.json")]
+                audit("credentials-ready")
                 return self.response(200, {"files": files})
             if route == "oauth/auth-url":
                 provider = urllib.parse.parse_qs(path.query)["provider"][0]
@@ -250,6 +279,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
             else:
                 os._exit(31)
+        if operation == "recover-hung-engine" and not hang_path.exists():
+            hang_path.write_text(f"{port} always")
+            self.close_connection = True
+            return
         if operation == "rate":
             return self.response(429, {"model": model}, [("Retry-After", "7")])
         if operation in ("401", "403"):
@@ -271,6 +304,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 (directory / "fixture-large-gzip").write_bytes(encoded)
                 return self.raw_response(429, encoded, [("Content-Encoding", "gzip")])
             return self.raw_response(502, data, [("X-Upstream", "fixture")], chunked=True)
+        if operation == "slow-inference":
+            start = b"event: message_start\ndata: {}\n\n"
+            end = b"event: message_stop\ndata: {}\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(start) + len(end)))
+            self.end_headers()
+            self.wfile.write(start)
+            release = directory / "fixture-release-inference"
+            deadline = time.monotonic() + 20
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.025)
+            if release.exists():
+                self.wfile.write(end)
+            self.close_connection = True
+            return
         if operation in ("sse-crash", "sse-hold"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

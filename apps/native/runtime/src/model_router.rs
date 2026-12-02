@@ -22,6 +22,16 @@ const VERSION: &str = "8.0.69";
 const POLL: Duration = Duration::from_millis(25);
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(8);
 const IDLE: Duration = Duration::from_secs(1);
+const HEALTH_PROBE: HealthProbe = HealthProbe {
+    interval: Duration::from_secs(10),
+    timeout: Duration::from_secs(2),
+};
+
+#[derive(Clone, Copy)]
+struct HealthProbe {
+    interval: Duration,
+    timeout: Duration,
+}
 const RECOVERY: [Duration; 3] = [
     Duration::from_millis(300),
     Duration::from_millis(600),
@@ -49,6 +59,7 @@ impl RouterConnection {
 struct State {
     stopped: bool,
     leases: usize,
+    lease_epoch: u64,
     idle_since: Option<Instant>,
     connection: Option<RouterConnection>,
     failure: Option<String>,
@@ -72,13 +83,21 @@ impl ModelRouterManager {
         root: PathBuf,
         environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     ) -> Result<Self> {
+        Self::with_health_probe(root, environment, HEALTH_PROBE)
+    }
+
+    fn with_health_probe(
+        root: PathBuf,
+        environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        health: HealthProbe,
+    ) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         let state = Arc::clone(&shared);
         let environment = Arc::new(environment);
         let worker_env = Arc::clone(&environment);
         let worker = thread::Builder::new()
             .name("matou-model-router".into())
-            .spawn(move || supervise(&root, &worker_env, &state))?;
+            .spawn(move || supervise(&root, &worker_env, &state, health))?;
         Ok(Self {
             shared,
             worker: Mutex::new(Some(worker)),
@@ -96,6 +115,7 @@ impl ModelRouterManager {
         ensure!(!state.stopped, "Model router is shutting down");
         if state.leases == 0 {
             state.failure = None;
+            state.lease_epoch += 1;
         }
         state.leases += 1;
         state.idle_since = None;
@@ -130,48 +150,50 @@ impl ModelRouterManager {
     }
 
     pub fn recover(&self, failed_generation: u64) -> Result<(RouterConnection, RouterLease)> {
-        // The transport can observe a crash before the watchdog's next poll.
-        // Wait until the supervisor clears the dead generation; only reuse the
-        // same generation if a direct health probe proves it is still alive.
+        let lease = self.reserve()?;
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
-            let connection = {
-                let state = self.shared.state.lock().unwrap();
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let (state, wait_result) = self
-                    .shared
-                    .changed
-                    .wait_timeout_while(state, remaining.min(POLL * 4), |state| {
-                        !state.stopped
-                            && state
-                                .connection
-                                .as_ref()
-                                .is_some_and(|connection| connection.generation == failed_generation)
-                    })
-                    .unwrap();
-                if !wait_result.timed_out() || state.stopped {
-                    break;
-                }
-                let Some(connection) = state
-                    .connection
-                    .as_ref()
-                    .filter(|connection| connection.generation == failed_generation)
-                    .cloned()
-                else {
-                    break;
-                };
-                connection
-            };
+            let connection = self.wait_for_connection()?;
+            if connection.generation != failed_generation {
+                return Ok((connection, lease));
+            }
+            // Give the supervisor a chance to observe a process exit first.
+            let state = self.shared.state.lock().unwrap();
+            let (mut state, _) = self
+                .shared
+                .changed
+                .wait_timeout_while(
+                    state,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(POLL * 4),
+                    |state| !state.stopped && is_generation(state, failed_generation),
+                )
+                .unwrap();
+            ensure!(!state.stopped, "Model router is shutting down");
+            if !is_generation(&state, failed_generation) {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // Only the supervisor owns the child. Withdraw the endpoint
+                // immediately and let it reap the child before starting another.
+                state.connection = None;
+                self.shared.changed.notify_all();
+                continue;
+            }
+            drop(state);
             if matches!(
-                ManagementClient::new(&connection).ready(Duration::from_millis(250)),
+                ManagementClient::new(&connection).ready(remaining.min(HEALTH_PROBE.timeout)),
                 Ok(true)
             ) {
-                break;
+                let state = self.shared.state.lock().unwrap();
+                ensure!(!state.stopped, "Model router is shutting down");
+                if is_generation(&state, failed_generation) {
+                    return Ok((connection, lease));
+                }
             }
         }
-        self.acquire()
     }
 
     pub fn remember_aliases(&self, provider: &'static str, aliases: Vec<ModelAlias>) {
@@ -211,10 +233,18 @@ impl Drop for RouterLease {
     }
 }
 
+fn is_generation(state: &State, generation: u64) -> bool {
+    state
+        .connection
+        .as_ref()
+        .is_some_and(|connection| connection.generation == generation)
+}
+
 fn supervise(
     root: &Path,
     environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     shared: &Shared,
+    health: HealthProbe,
 ) {
     let mut process: Option<Watchdog> = None;
     let mut previous_port = None;
@@ -223,18 +253,28 @@ fn supervise(
     let mut ready_since: Option<Instant> = None;
     let mut generation = 0;
     let mut codex = None;
+    let mut probe_epoch = 0;
+    let mut probe_at = Instant::now();
+    let mut probe_failures = 0;
     loop {
         let mut state = shared.state.lock().unwrap();
         if state.stopped {
             break;
         }
+        if state.leases == 0 || state.lease_epoch != probe_epoch {
+            probe_epoch = state.lease_epoch;
+            probe_failures = 0;
+            probe_at = Instant::now() + health.interval;
+        }
         if let Some(child) = &mut process {
-            if !child.alive() {
-                previous_port = process.as_ref().map(|child| child.port);
-                process.take();
+            if state.connection.is_none() || !child.alive() {
+                previous_port = Some(child.port);
                 state.connection = None;
                 shared.changed.notify_all();
-                if state.leases > 0 {
+                drop(state);
+                process.take(); // Wait for the watchdog to reap its child outside the state lock.
+                let state = shared.state.lock().unwrap();
+                if !state.stopped && state.leases > 0 {
                     // Reset the crash budget after a stable generation.
                     if ready_since.is_some_and(|time| time.elapsed() >= READY_TIMEOUT) {
                         restart = None;
@@ -242,6 +282,7 @@ fn supervise(
                     restart = Some(restart.map_or(0, |index: usize| index + 1));
                     last_restart = Some(Instant::now());
                 }
+                continue;
             } else if state.idle_since.is_some_and(|idle| idle.elapsed() >= IDLE) {
                 state.connection = None;
                 previous_port = process.as_ref().map(|child| child.port);
@@ -249,6 +290,27 @@ fn supervise(
                 process.take();
                 restart = None;
                 last_restart = None;
+                continue;
+            } else if state.leases > 0 && Instant::now() >= probe_at {
+                let connection = state.connection.clone().unwrap();
+                probe_at = Instant::now() + health.interval;
+                drop(state);
+                let ready = matches!(
+                    ManagementClient::new(&connection).ready(health.timeout),
+                    Ok(true)
+                );
+                let mut state = shared.state.lock().unwrap();
+                if !state.stopped
+                    && state.leases > 0
+                    && state.lease_epoch == probe_epoch
+                    && is_generation(&state, connection.generation)
+                {
+                    probe_failures = if ready { 0 } else { probe_failures + 1 };
+                    if probe_failures == 2 {
+                        state.connection = None;
+                        shared.changed.notify_all();
+                    }
+                }
                 continue;
             }
         }
@@ -286,6 +348,8 @@ fn supervise(
                 Ok((child, connection)) => {
                     previous_port = Some(connection.port);
                     ready_since = Some(Instant::now());
+                    probe_failures = 0;
+                    probe_at = Instant::now() + health.interval;
                     state.connection = Some(connection);
                     process = Some(child);
                 }
@@ -535,22 +599,145 @@ mod tests {
     }
 
     fn fixture(mode: &str) -> Result<(tempfile::TempDir, ModelRouterManager)> {
+        fixture_with_probe(mode, HEALTH_PROBE)
+    }
+
+    fn fixture_with_probe(
+        mode: &str,
+        health: HealthProbe,
+    ) -> Result<(tempfile::TempDir, ModelRouterManager)> {
         // The workspace test command builds the runtime binary used by process contracts.
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-        let manager = ModelRouterManager::new(
+        let manager = ModelRouterManager::with_health_probe(
             root.path().to_owned(),
             fixture_environment(root.path(), mode)?,
+            health,
         )?;
         Ok((root, manager))
     }
 
-    fn starts(root: &Path) -> Vec<serde_json::Value> {
+    fn fixture_events(root: &Path, name: &str) -> Vec<serde_json::Value> {
         fs::read_to_string(root.join("model-router/fixture-events.jsonl"))
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|event| event["event"] == "engine-start")
+            .filter(|event| event["event"] == name)
             .collect()
+    }
+
+    fn starts(root: &Path) -> Vec<serde_json::Value> {
+        fixture_events(root, "engine-start")
+    }
+
+    fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while !condition() {
+            ensure!(
+                Instant::now() < deadline,
+                "Router fixture condition timed out"
+            );
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_requires_consecutive_failures_on_the_same_active_generation() -> Result<()> {
+        let (root, manager) = fixture_with_probe(
+            "",
+            HealthProbe {
+                interval: Duration::from_millis(120),
+                timeout: Duration::from_millis(60),
+            },
+        )?;
+        let (first, _lease) = manager.acquire()?;
+        let hang = root.path().join("model-router/fixture-management-hang");
+        let ready_count = fixture_events(root.path(), "credentials-ready").len();
+        fs::write(&hang, format!("{} once", first.port))?;
+        wait_until(Duration::from_secs(3), || {
+            fixture_events(root.path(), "management-hang").len() == 1
+                && fixture_events(root.path(), "credentials-ready").len() > ready_count
+        })?;
+        assert_eq!(
+            manager.current_connection().unwrap().generation,
+            first.generation
+        );
+        assert_eq!(starts(root.path()).len(), 1);
+
+        fs::write(&hang, format!("{} always", first.port))?;
+        wait_until(Duration::from_secs(8), || {
+            manager
+                .current_connection()
+                .is_some_and(|current| current.generation > first.generation)
+        })?;
+        let current = manager.current_connection().unwrap();
+        assert_ne!(current.port, first.port);
+        assert_eq!(fixture_events(root.path(), "management-hang").len(), 3);
+        assert_eq!(starts(root.path()).len(), 2);
+        TcpListener::bind((Ipv4Addr::LOCALHOST, first.port))?;
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_ignores_inflight_probe_after_final_lease_release() -> Result<()> {
+        let (root, manager) = fixture_with_probe(
+            "",
+            HealthProbe {
+                interval: Duration::from_millis(100),
+                timeout: Duration::from_millis(200),
+            },
+        )?;
+        let (first, lease) = manager.acquire()?;
+        fs::write(
+            root.path().join("model-router/fixture-management-hang"),
+            format!("{} always", first.port),
+        )?;
+        wait_until(Duration::from_secs(3), || {
+            !fixture_events(root.path(), "management-hang").is_empty()
+        })?;
+        drop(lease);
+        wait_until(Duration::from_secs(3), || {
+            manager.current_connection().is_none()
+        })?;
+        assert_eq!(fixture_events(root.path(), "management-hang").len(), 1);
+        assert_eq!(starts(root.path()).len(), 1);
+        manager.shutdown();
+        TcpListener::bind((Ipv4Addr::LOCALHOST, first.port))?;
+        Ok(())
+    }
+
+    #[test]
+    fn recover_reaps_an_unresponsive_generation_before_reusing_its_state() -> Result<()> {
+        let (root, manager) = fixture_with_probe(
+            "",
+            HealthProbe {
+                interval: Duration::from_secs(60),
+                ..HEALTH_PROBE
+            },
+        )?;
+        let (first, _lease) = manager.acquire()?;
+        assert_eq!(
+            manager.recover(first.generation)?.0.generation,
+            first.generation
+        );
+        fs::write(
+            root.path().join("model-router/fixture-management-hang"),
+            format!("{} always", first.port),
+        )?;
+        let (a, b) = thread::scope(|scope| {
+            let a = scope.spawn(|| manager.recover(first.generation));
+            let b = scope.spawn(|| manager.recover(first.generation));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (a, _) = a?;
+        let (b, _) = b?;
+        assert!(a.generation > first.generation);
+        assert_ne!(a.port, first.port);
+        assert_eq!(a.generation, b.generation);
+        assert_eq!(a.port, b.port);
+        assert_eq!(starts(root.path()).len(), 2);
+        TcpListener::bind((Ipv4Addr::LOCALHOST, first.port))?;
+        Ok(())
     }
 
     #[test]

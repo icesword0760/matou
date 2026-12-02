@@ -5,7 +5,7 @@
   "patch": {
     "name": "antigravity-client-identity",
     "file": "patches/antigravity-client-identity.patch",
-    "sha256": "1d7fe060836d7ad7e12191a235b70a1f36f92bef9eb88ec448172b2b1bd1923c",
+    "sha256": "2c9bf47cfb41852cc2d0f4e68126b00f06bc7ccf41538f7fbe5058cecf8e90e6",
     "go": "1.27.4"
   },
   "assets": {

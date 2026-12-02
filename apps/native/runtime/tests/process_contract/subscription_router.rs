@@ -2095,6 +2095,142 @@ fn claude_launch_uses_explicit_control_asset_root() -> Result<()> {
 }
 
 #[test]
+fn subscription_router_recovers_a_live_process_with_a_hung_management_port() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    let agy = antigravity();
+    write_config(&host, ANTIGRAVITY_ID, &[api(), agy.clone()])?;
+    credential(
+        &host,
+        &agy,
+        &[
+            "agy-opus",
+            "agy-sonnet",
+            "agy-haiku",
+            "anthropic/claude-fable-5-2",
+        ],
+    )?;
+    host.input_bytes(b"claude\r")?;
+    let launch = fixture.launch(&mut host, "initial")?;
+    let model = "matou-antigravity/matou-opus";
+    let (status, body) = request(&launch, model, "warm-up")?;
+    assert_eq!(status, 200, "{body}");
+    let old = router_events(&host, "engine-start")?.pop().unwrap();
+
+    let socket = gateway(
+        &launch,
+        json!({"model": model, "fixture": "recover-hung-engine"}),
+        "",
+    )?;
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(18)))?;
+    let (status, body) = response(socket)?;
+    assert_eq!(status, 200, "{body}");
+    let starts = router_events(&host, "engine-start")?;
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[1]["port"], old["port"]);
+    assert_shell_gone(old["pid"].as_u64().unwrap() as u32)?;
+    assert!(!router_events(&host, "management-hang")?.is_empty());
+    let exchanges: Vec<_> = router_events(&host, "message")?
+        .into_iter()
+        .filter(|row| row["operation"] == "recover-hung-engine")
+        .collect();
+    assert_eq!(exchanges.len(), 2);
+    assert_eq!(exchanges[0]["port"], old["port"]);
+    assert_eq!(exchanges[1]["port"], starts[1]["port"]);
+    stop(&mut host)
+}
+
+#[test]
+fn subscription_router_supervisor_replaces_a_hung_management_port_without_a_request() -> Result<()>
+{
+    let fixture = Fixture::new()?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    let agy = antigravity();
+    write_config(&host, ANTIGRAVITY_ID, &[api(), agy.clone()])?;
+    credential(
+        &host,
+        &agy,
+        &[
+            "agy-opus",
+            "agy-sonnet",
+            "agy-haiku",
+            "anthropic/claude-fable-5-2",
+        ],
+    )?;
+    host.input_bytes(b"claude\r")?;
+    let launch = fixture.launch(&mut host, "initial")?;
+    let model = "matou-antigravity/matou-opus";
+    let (status, body) = request(&launch, model, "warm-up")?;
+    assert_eq!(status, 200, "{body}");
+    let old = router_events(&host, "engine-start")?.pop().unwrap();
+
+    // The inference stream is intentionally quiet while management remains
+    // responsive. A scheduled probe must leave its generation and stream intact.
+    let mut stream = gateway(
+        &launch,
+        json!({"model": model, "fixture": "slow-inference", "stream": true}),
+        "",
+    )?;
+    let mut start = String::new();
+    while !start.contains("event: message_start") {
+        ensure!(
+            stream.read_line(&mut start)? > 0,
+            "Slow stream ended before its first event"
+        );
+    }
+    let ready_count = router_events(&host, "credentials-ready")?.len();
+    let deadline = Instant::now() + Duration::from_secs(13);
+    while router_events(&host, "credentials-ready")?.len() == ready_count {
+        ensure!(
+            Instant::now() < deadline,
+            "No management probe during slow inference"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(router_events(&host, "engine-start")?.len(), 1);
+    fs::write(host.data.join("model-router/fixture-release-inference"), "")?;
+    let mut end = String::new();
+    stream.read_to_string(&mut end)?;
+    assert!(end.contains("event: message_stop"), "{start}{end}");
+
+    fs::write(
+        host.data.join("model-router/fixture-management-hang"),
+        format!("{} always", old["port"]),
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let replacement = loop {
+        let starts = router_events(&host, "engine-start")?;
+        if let [_, replacement] = starts.as_slice()
+            && router_events(&host, "credentials-ready")?
+                .iter()
+                .any(|event| event["port"] == replacement["port"])
+        {
+            break replacement.clone();
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Background probe did not replace hung engine"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(router_events(&host, "management-hang")?.len(), 2);
+    assert_ne!(replacement["port"], old["port"]);
+    assert_shell_gone(old["pid"].as_u64().unwrap() as u32)?;
+    let (status, body) = request(&launch, model, "after-supervisor-restart")?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        router_events(&host, "message")?.last().unwrap()["port"],
+        replacement["port"]
+    );
+    stop(&mut host)
+}
+
+#[test]
 fn lazy_compaction_binds_only_on_request_and_watchdog_reaps_after_host_kill() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut seed = fixture.spawn_with_shell(None, &fixture.root.path().join("missing-shell"))?;

@@ -20,10 +20,10 @@ index 3b4b50d..b26ddaa 100644
  )
 diff --git a/internal/antigravitytls/antigravitytls.go b/internal/antigravitytls/antigravitytls.go
 new file mode 100644
-index 0000000..2e7f9bc
+index 0000000..bf783b9
 --- /dev/null
 +++ b/internal/antigravitytls/antigravitytls.go
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,52 @@
 +// Package antigravitytls reproduces the TLS and HTTP/2 client identity of the
 +// native Antigravity language server for Cloud Code API traffic.
 +//
@@ -37,25 +37,7 @@ index 0000000..2e7f9bc
 +// and key shares. Random, session ID and key material stay per-connection.
 +package antigravitytls
 +
-+import (
-+	"context"
-+	"errors"
-+	"crypto/tls"
-+	"fmt"
-+	"net"
-+	"net/http"
-+	"net/url"
-+	"strings"
-+	"sync"
-+	"time"
-+
-+	utls "github.com/refraction-networking/utls"
-+	log "github.com/sirupsen/logrus"
-+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
-+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
-+	"golang.org/x/net/http2"
-+	"golang.org/x/net/proxy"
-+)
++import utls "github.com/refraction-networking/utls"
 +
 +// ClientHelloSpec returns the captured Antigravity Cloud Code ClientHello.
 +// The spec is built fresh per connection so uTLS can generate new key shares.
@@ -94,271 +76,21 @@ index 0000000..2e7f9bc
 +		},
 +	}
 +}
-+
-+type roundTripperKey struct {
-+	scope   string
-+	proxy   string
-+	timeout time.Duration
-+}
-+
-+const roundTripperCacheCapacity = 8192
-+
-+// antigravityRoundTripper keeps the captured h2 identity and a leaked-connection
-+// pool for Google hosts. Plain HTTP and non-Google HTTPS endpoints (tests,
-+// self-hosted base URLs) stay adaptive so the router never hangs on a host that
-+// only speaks HTTP/1.1.
-+type antigravityRoundTripper struct {
-+	dialer    proxy.Dialer
-+	timeout   time.Duration
-+	plain     *http.Transport
-+	secure    *http2.Transport
-+	protocols sync.Map // host:port -> negotiated protocol; one probe per origin
-+}
-+
-+func (r *antigravityRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-+	if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
-+		return r.plain.RoundTrip(req)
-+	}
-+	protocol, errProtocol := r.protocolFor(req)
-+	if errProtocol != nil {
-+		return nil, errProtocol
-+	}
-+	if protocol == "h2" {
-+		return r.secure.RoundTrip(req)
-+	}
-+	return r.roundTripAdaptive(req)
-+}
-+
-+// protocolFor probes one origin and caches its ALPN result. Production Google
-+// endpoints answer h2 and are then served by the pooled transport; test or
-+// self-hosted HTTP/1.1 origins keep their one-request-at-a-time path instead of
-+// hanging inside an HTTP/2 read loop.
-+func (r *antigravityRoundTripper) protocolFor(req *http.Request) (string, error) {
-+	port := req.URL.Port()
-+	if port == "" {
-+		port = "443"
-+	}
-+	key := net.JoinHostPort(req.URL.Hostname(), port)
-+	if cached, ok := r.protocols.Load(key); ok {
-+		return cached.(string), nil
-+	}
-+	tlsConn, errDial := r.dialTLS(req.Context(), req.URL.Hostname(), key)
-+	if errDial != nil {
-+		return "", errDial
-+	}
-+	protocol := tlsConn.ConnectionState().NegotiatedProtocol
-+	_ = tlsConn.Close()
-+	if protocol != "h2" {
-+		protocol = "http/1.1"
-+	}
-+	r.protocols.Store(key, protocol)
-+	return protocol, nil
-+}
-+
-+func (r *antigravityRoundTripper) CloseIdleConnections() {
-+	if r.secure != nil {
-+		r.secure.CloseIdleConnections()
-+	}
-+	if r.plain != nil {
-+		r.plain.CloseIdleConnections()
-+	}
-+}
-+
-+func (r *antigravityRoundTripper) dialTLS(ctx context.Context, host, addr string) (*utls.UConn, error) {
-+	conn, errDial := dialContext(ctx, r.dialer, "tcp", addr)
-+	if errDial != nil {
-+		return nil, fmt.Errorf("antigravity tls: dial upstream: %w", errDial)
-+	}
-+	tlsConn := utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloCustom)
-+	if errPreset := tlsConn.ApplyPreset(ClientHelloSpec()); errPreset != nil {
-+		_ = tlsConn.Close()
-+		return nil, fmt.Errorf("antigravity tls: apply ClientHello: %w", errPreset)
-+	}
-+	handshakeCtx, cancelHandshake := handshakeContext(ctx, r.timeout)
-+	defer cancelHandshake()
-+	if errHandshake := tlsConn.HandshakeContext(handshakeCtx); errHandshake != nil {
-+		_ = tlsConn.Close()
-+		return nil, fmt.Errorf("antigravity tls: TLS handshake: %w", errHandshake)
-+	}
-+	return tlsConn, nil
-+}
-+
-+// roundTripAdaptive dispatches on the negotiated ALPN for an endpoint outside
-+// the Google surface. It is intentionally one request per connection: those
-+// endpoints are not the provider path this fork is shaping.
-+func (r *antigravityRoundTripper) roundTripAdaptive(req *http.Request) (*http.Response, error) {
-+	port := req.URL.Port()
-+	if port == "" {
-+		port = "443"
-+	}
-+	tlsConn, errDial := r.dialTLS(req.Context(), req.URL.Hostname(), net.JoinHostPort(req.URL.Hostname(), port))
-+	if errDial != nil {
-+		return nil, errDial
-+	}
-+	if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
-+		h2Conn, errClientConn := (&http2.Transport{}).NewClientConn(tlsConn)
-+		if errClientConn != nil {
-+			_ = tlsConn.Close()
-+			return nil, fmt.Errorf("antigravity tls: initialize HTTP/2 connection: %w", errClientConn)
-+		}
-+		resp, errRoundTrip := h2Conn.RoundTrip(req)
-+		if errRoundTrip != nil {
-+			_ = h2Conn.Close()
-+			return nil, errRoundTrip
-+		}
-+		resp.Body = &closeBody{ReadCloser: resp.Body, close: h2Conn.Close}
-+		return resp, nil
-+	}
-+	transport := &http.Transport{
-+		DisableKeepAlives: true,
-+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
-+			return tlsConn, nil
-+		},
-+	}
-+	resp, errRoundTrip := transport.RoundTrip(req)
-+	transport.CloseIdleConnections()
-+	if errRoundTrip != nil {
-+		_ = tlsConn.Close()
-+		return nil, errRoundTrip
-+	}
-+	resp.Body = &closeBody{ReadCloser: resp.Body, close: tlsConn.Close}
-+	return resp, nil
-+}
-+
-+type closeBody struct {
-+	ReadCloser interface {
-+		Read([]byte) (int, error)
-+		Close() error
-+	}
-+	close func() error
-+	once  sync.Once
-+	err   error
-+}
-+
-+func (b *closeBody) Read(p []byte) (int, error) { return b.ReadCloser.Read(p) }
-+
-+func (b *closeBody) Close() error {
-+	b.once.Do(func() {
-+		errBody := b.ReadCloser.Close()
-+		var errConnection error
-+		if b.close != nil {
-+			errConnection = b.close()
-+		}
-+		b.err = errors.Join(errBody, errConnection)
-+	})
-+	return b.err
-+}
-+
-+var roundTrippers = cache.NewBoundedLRU[roundTripperKey, *antigravityRoundTripper](
-+	roundTripperCacheCapacity,
-+	func(_ roundTripperKey, transport *antigravityRoundTripper) {
-+		if transport != nil {
-+			transport.CloseIdleConnections()
-+		}
-+	},
-+)
-+
-+// RoundTripper returns a connection-pooling transport that presents the native
-+// Antigravity ClientHello. scope keeps pools separated per credential; proxyURL
-+// is the already-resolved router proxy ("" means direct). timeout bounds only
-+// the TLS handshake; zero keeps the caller's context as-is.
-+func RoundTripper(scope, proxyURL string, timeout time.Duration) http.RoundTripper {
-+	key := roundTripperKey{scope: strings.TrimSpace(scope), proxy: strings.TrimSpace(proxyURL), timeout: timeout}
-+	return roundTrippers.GetOrAdd(key, func() *antigravityRoundTripper {
-+		return newRoundTripper(key.proxy, timeout)
-+	})
-+}
-+
-+func newRoundTripper(proxyURL string, timeout time.Duration) *antigravityRoundTripper {
-+	var dialer proxy.Dialer = proxy.Direct
-+	if proxyURL != "" {
-+		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
-+		if errBuild != nil {
-+			log.Errorf("antigravity tls: failed to configure proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
-+		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
-+			dialer = proxyDialer
-+		}
-+	}
-+	plain := &http.Transport{}
-+	if parsed, errParse := url.Parse(proxyURL); proxyURL != "" && errParse == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
-+		plain.Proxy = http.ProxyURL(parsed)
-+	} else if proxyURL != "" {
-+		plain.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-+			return dialContext(ctx, dialer, network, addr)
-+		}
-+	}
-+	roundTripper := &antigravityRoundTripper{dialer: dialer, timeout: timeout, plain: plain}
-+	roundTripper.secure = &http2.Transport{
-+		DialTLSContext: func(ctx context.Context, _, addr string, _ *tls.Config) (net.Conn, error) {
-+			host, _, errSplit := net.SplitHostPort(addr)
-+			if errSplit != nil {
-+				return nil, fmt.Errorf("antigravity tls: split upstream address: %w", errSplit)
-+			}
-+			tlsConn, errDial := roundTripper.dialTLS(ctx, host, addr)
-+			if errDial != nil {
-+				return nil, errDial
-+			}
-+			if protocol := tlsConn.ConnectionState().NegotiatedProtocol; protocol != "h2" {
-+				_ = tlsConn.Close()
-+				return nil, fmt.Errorf("antigravity tls: upstream negotiated %q, want h2", protocol)
-+			}
-+			return tlsConn, nil
-+		},
-+	}
-+	return roundTripper
-+}
-+
-+func dialContext(ctx context.Context, dialer proxy.Dialer, network, addr string) (net.Conn, error) {
-+	if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
-+		return contextDialer.DialContext(ctx, network, addr)
-+	}
-+	return dialer.Dial(network, addr)
-+}
-+
-+func handshakeContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-+	if timeout <= 0 {
-+		return ctx, func() {}
-+	}
-+	return context.WithTimeout(ctx, timeout)
-+}
 diff --git a/internal/api/handlers/management/api_tools.go b/internal/api/handlers/management/api_tools.go
-index 4db27e7..1525ec2 100644
+index 4db27e7..ced086b 100644
 --- a/internal/api/handlers/management/api_tools.go
 +++ b/internal/api/handlers/management/api_tools.go
-@@ -13,9 +13,11 @@ import (
- 
- 	"github.com/gin-gonic/gin"
- 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
+@@ -14,0 +15 @@ import (
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+@@ -18,0 +20 @@ import (
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
- 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
- 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
- 	log "github.com/sirupsen/logrus"
-@@ -213,7 +215,7 @@ func (h *Handler) APICall(c *gin.Context) {
- 	httpClient := &http.Client{
- 		Timeout: defaultAPICallTimeout,
- 	}
+@@ -216 +218 @@ func (h *Handler) APICall(c *gin.Context) {
 -	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 +	httpClient.Transport = h.apiCallTransport(c.Request.Context(), auth, requestProxyURL)
- 
- 	resp, errDo := httpClient.Do(req)
- 	if errDo != nil {
-@@ -568,7 +570,7 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
- 
- 	httpClient := &http.Client{
- 		Timeout:   defaultAPICallTimeout,
+@@ -571 +573 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 -		Transport: h.apiCallTransport(auth, requestProxyURL),
 +		Transport: h.apiCallTransport(ctx, auth, requestProxyURL),
- 	}
- 	resp, errDo := httpClient.Do(req)
- 	if errDo != nil {
-@@ -834,14 +836,61 @@ func (h *Handler) authByIndex(authIndex string) *coreauth.Auth {
- 	return nil
- }
- 
+@@ -837,3 +839,24 @@ func (h *Handler) authByIndex(authIndex string) *coreauth.Auth {
 -func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string) http.RoundTripper {
 -	if proxyStr := strings.TrimSpace(requestProxyURL); proxyStr != "" {
 -		if transport := buildProxyTransport(proxyStr); transport != nil {
@@ -375,22 +107,18 @@ index 4db27e7..1525ec2 100644
 +		}
 +	}
 +	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-+		scope := strings.TrimSpace(auth.Index)
++		scope := strings.TrimSpace(auth.ID)
 +		if scope == "" {
-+			scope = strings.TrimSpace(auth.ID)
++			scope = strings.TrimSpace(auth.Index)
 +		}
-+		var handshakeTimeout time.Duration
-+		if h != nil && h.cfg != nil {
-+			handshakeTimeout = h.cfg.TLSHandshakeTimeout()
++		if proxyURL == "" && len(proxies) > 0 {
++			proxyURL = proxies[0]
 +		}
-+		return antigravitytls.RoundTripper("management:"+scope, proxyURL, handshakeTimeout)
++		return antigravitytls.RoundTripper("management:"+scope, proxyURL, h.cfg)
 +	}
 +	if proxyURL != "" {
 +		if transport := buildProxyTransport(proxyURL); transport != nil {
- 			return transport
- 		}
- 		return directAPICallTransport()
- 	}
+@@ -843,0 +867,19 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string)
 +	for _, proxyStr := range proxies {
 +		if transport := buildProxyTransport(proxyStr); transport != nil {
 +			return transport
@@ -398,7 +126,7 @@ index 4db27e7..1525ec2 100644
 +	}
 +	return directAPICallTransport()
 +}
- 
++
 +// apiCallUsesCodexSubscription reports an OAuth ChatGPT subscription. API-key
 +// Codex credentials keep the standard transport and their configured proxy.
 +func apiCallUsesCodexSubscription(auth *coreauth.Auth) bool {
@@ -410,20 +138,14 @@ index 4db27e7..1525ec2 100644
 +	}
 +	return auth.Attributes == nil || strings.TrimSpace(auth.Attributes["api_key"]) == ""
 +}
-+
+@@ -844,0 +887,6 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string)
 +// apiCallProxyURL resolves the proxy an API call should use. It returns the
 +// explicit request override first, then the credential and router candidates.
 +func (h *Handler) apiCallProxyURL(auth *coreauth.Auth, requestProxyURL string) (string, []string) {
 +	if proxyStr := strings.TrimSpace(requestProxyURL); proxyStr != "" {
 +		return proxyStr, nil
 +	}
- 	var proxyCandidates []string
- 	if auth != nil {
- 		if proxyStr := strings.TrimSpace(auth.ProxyURL); proxyStr != "" {
-@@ -858,14 +907,7 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string)
- 			proxyCandidates = append(proxyCandidates, proxyStr)
- 		}
- 	}
+@@ -861,8 +909 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string)
 -
 -	for _, proxyStr := range proxyCandidates {
 -		if transport := buildProxyTransport(proxyStr); transport != nil {
@@ -433,9 +155,6 @@ index 4db27e7..1525ec2 100644
 -
 -	return directAPICallTransport()
 +	return "", proxyCandidates
- }
- 
- func directAPICallTransport() http.RoundTripper {
 diff --git a/internal/api/handlers/management/api_tools_test.go b/internal/api/handlers/management/api_tools_test.go
 index 49e5dac..fa43efb 100644
 --- a/internal/api/handlers/management/api_tools_test.go
@@ -515,44 +234,26 @@ index e3ee737..eaea1b3 100644
  
  	resp, errDo := client.Do(req)
 diff --git a/internal/auth/antigravity/auth.go b/internal/auth/antigravity/auth.go
-index e4450ea..2d52b9a 100644
+index e4450ea..954854b 100644
 --- a/internal/auth/antigravity/auth.go
 +++ b/internal/auth/antigravity/auth.go
-@@ -11,6 +11,7 @@ import (
- 	"strings"
- 	"time"
- 
+@@ -13,0 +14 @@ import (
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
-@@ -50,6 +51,10 @@ func (e *HTTPStatusError) StatusCode() int {
- 	return e.StatusCodeValue
- }
- 
+@@ -52,0 +54,4 @@ func (e *HTTPStatusError) StatusCode() int {
 +// standardDefaultTransport records the process default before tests or
 +// embedders replace it. A replaced default is an explicit TLS override.
 +var standardDefaultTransport = http.DefaultTransport
 +
- // AntigravityAuth handles Antigravity OAuth authentication
- type AntigravityAuth struct {
- 	httpClient *http.Client
-@@ -63,9 +68,13 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
- 	if httpClient != nil {
- 		return &AntigravityAuth{httpClient: httpClient}
- 	}
+@@ -66,2 +71,5 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 -	return &AntigravityAuth{
 -		httpClient: util.SetProxy(&cfg.SDKConfig, &http.Client{}),
 +	client := util.SetProxy(&cfg.SDKConfig, &http.Client{})
 +	// Production keeps the native language_server identity for token exchange.
 +	// A caller that replaced http.DefaultTransport (tests, custom CA) owns TLS.
 +	if http.DefaultTransport == standardDefaultTransport {
-+		client.Transport = antigravitytls.RoundTripper("auth", strings.TrimSpace(cfg.ProxyURL), cfg.TLSHandshakeTimeout())
- 	}
++		client.Transport = antigravitytls.RoundTripper("auth", strings.TrimSpace(cfg.ProxyURL), cfg)
+@@ -68,0 +77 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 +	return &AntigravityAuth{httpClient: client}
- }
- 
- func (o *AntigravityAuth) shortUserAgent() string {
 diff --git a/internal/auth/codex/openai_auth.go b/internal/auth/codex/openai_auth.go
 index 464d1df..0457880 100644
 --- a/internal/auth/codex/openai_auth.go
@@ -1015,33 +716,162 @@ index c417fca..9f513bc 100644
  
  func runAntigravityVersionUpdater(ctx context.Context) {
 diff --git a/internal/runtime/executor/antigravity_executor.go b/internal/runtime/executor/antigravity_executor.go
-index dd7d0a5..445f797 100644
+index dd7d0a5..31c3e94 100644
 --- a/internal/runtime/executor/antigravity_executor.go
 +++ b/internal/runtime/executor/antigravity_executor.go
-@@ -19,6 +19,7 @@ import (
- 	"github.com/MoeForge/moego/ojson"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+@@ -19,0 +20 @@ import (
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
- 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
- 	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/claude"
-@@ -120,8 +121,9 @@ func (e *AntigravityExecutor) obfuscateSensitiveWordsDoc(doc *ojson.Doc) bool {
- // TCP/TLS connection, matching the native client's one-credential process model.
- // The cache is bounded so pools cannot accumulate when keys churn.
- var (
+@@ -123,2 +124,3 @@ var (
 -	antigravityBaseTransport = defaultAntigravityBaseTransport()
 -	antigravityTransports    = helps.NewTransportCache[antigravityTransportKey](antigravityTransportCacheCapacity)
 +	antigravityDefaultBaseTransport = defaultAntigravityBaseTransport()
 +	antigravityBaseTransport        = antigravityDefaultBaseTransport
 +	antigravityTransports           = helps.NewTransportCache[antigravityTransportKey](antigravityTransportCacheCapacity)
- )
- 
- const (
-@@ -474,47 +476,38 @@ func antigravityCredentialScope(prefix, secret string) string {
- 	return prefix + hex.EncodeToString(digest[:8])
- }
- 
+@@ -145,19 +146,0 @@ const (
+-	// antigravityDefaultMaxIdleConnsPerHost sets the default number of idle connections
+-	// to retain per host per credential when connection pooling is enabled.
+-	// Matches Go's DefaultMaxIdleConnsPerHost (2) and the native Antigravity binary.
+-	antigravityDefaultMaxIdleConnsPerHost = 2
+-
+-	// antigravityMaxAllowedMaxIdleConnsPerHost is the hard upper bound on MaxIdleConnsPerHost (100).
+-	// Prevents unbounded connection pool expansion in multi-credential environments.
+-	antigravityMaxAllowedMaxIdleConnsPerHost = 100
+-
+-	// antigravityDefaultIdleConnTimeout is the default idle connection timeout (30 seconds).
+-	// Kept strictly far below Google Frontend (GFE / ESF) 240-second cutoff to prevent
+-	// client-side reuse of half-closed connections that cause connection resets.
+-	antigravityDefaultIdleConnTimeout = 30 * time.Second
+-
+-	// antigravityMaxAllowedIdleConnTimeout is the hard upper bound on IdleConnTimeout (210 seconds).
+-	// Kept strictly below Google Frontend (GFE / ESF) 240.0-second HTTP/1.1 idle keep-alive cutoff
+-	// with a 30-second safety margin to eliminate timer race conditions.
+-	antigravityMaxAllowedIdleConnTimeout = 210 * time.Second
+-
+@@ -172,66 +154,0 @@ const (
+-type antigravityPoolSettings struct {
+-	shortMode           bool
+-	idleConnTimeout     time.Duration
+-	maxIdleConnsPerHost int
+-}
+-
+-func resolveAntigravityPoolSettings(cfg *config.Config) antigravityPoolSettings {
+-	// By default, upstream connection pooling is disabled (shortMode = true, maxIdleConnsPerHost = -1)
+-	// to prevent socket buildup and stale connection errors across rotating credentials.
+-	settings := antigravityPoolSettings{
+-		shortMode:           true,
+-		maxIdleConnsPerHost: -1,
+-		idleConnTimeout:     0,
+-	}
+-	if cfg == nil {
+-		return settings
+-	}
+-
+-	// Pooling is active ONLY when explicitly enabled: true
+-	if cfg.Antigravity.ConnectionPool.Enabled == nil || !*cfg.Antigravity.ConnectionPool.Enabled {
+-		return settings
+-	}
+-
+-	// Enabled is true: initialize default pool settings
+-	settings.shortMode = false
+-	settings.idleConnTimeout = antigravityDefaultIdleConnTimeout
+-	settings.maxIdleConnsPerHost = antigravityDefaultMaxIdleConnsPerHost
+-
+-	rawTimeout := strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
+-	if rawTimeout != "" {
+-		d, err := time.ParseDuration(rawTimeout)
+-		if err != nil {
+-			log.Warnf("antigravity executor: invalid idle-conn-timeout %q: %v, using default %v", rawTimeout, err, antigravityDefaultIdleConnTimeout)
+-		} else {
+-			if d <= 0 {
+-				settings.shortMode = true
+-				settings.maxIdleConnsPerHost = -1
+-				return settings
+-			}
+-			if d > antigravityMaxAllowedIdleConnTimeout {
+-				d = antigravityMaxAllowedIdleConnTimeout
+-			}
+-			settings.idleConnTimeout = d
+-		}
+-	}
+-
+-	if cfg.Antigravity.ConnectionPool.MaxIdleConnsPerHost != nil {
+-		val := *cfg.Antigravity.ConnectionPool.MaxIdleConnsPerHost
+-		if val < 0 {
+-			settings.shortMode = true
+-			settings.maxIdleConnsPerHost = -1
+-			return settings
+-		}
+-		if val > antigravityMaxAllowedMaxIdleConnsPerHost {
+-			val = antigravityMaxAllowedMaxIdleConnsPerHost
+-		}
+-		settings.maxIdleConnsPerHost = val
+-	}
+-
+-	if settings.maxIdleConnsPerHost < 0 {
+-		settings.shortMode = true
+-	}
+-
+-	return settings
+-}
+-
+@@ -240,0 +158 @@ func ResetAntigravityTransports() {
++	antigravitytls.Reset()
+@@ -257,0 +176,5 @@ func closeAntigravityAuthIdleTransports(auth *cliproxyauth.Auth) {
++	managementScope := strings.TrimSpace(auth.ID)
++	if managementScope == "" {
++		managementScope = strings.TrimSpace(auth.Index)
++	}
++	antigravitytls.CloseScope(scope, managementScope)
+@@ -307 +230 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
+-// IdleConnTimeout is strictly capped at 240s (antigravityMaxAllowedIdleConnTimeout)
++// IdleConnTimeout is strictly capped at 210s
+@@ -319,2 +242,2 @@ func applyAntigravityPoolLimits(transport *http.Transport, cfgs ...*config.Confi
+-	settings := resolveAntigravityPoolSettings(cfg)
+-	if settings.shortMode {
++	settings := cfg.ResolveAntigravityPoolSettings()
++	if settings.MaxIdleConnsPerHost < 0 {
+@@ -333,2 +256,2 @@ func applyAntigravityPoolLimits(transport *http.Transport, cfgs ...*config.Confi
+-	if transport.MaxIdleConnsPerHost < settings.maxIdleConnsPerHost {
+-		transport.MaxIdleConnsPerHost = settings.maxIdleConnsPerHost
++	if transport.MaxIdleConnsPerHost < settings.MaxIdleConnsPerHost {
++		transport.MaxIdleConnsPerHost = settings.MaxIdleConnsPerHost
+@@ -343 +266 @@ func applyAntigravityPoolLimits(transport *http.Transport, cfgs ...*config.Confi
+-	// If the config explicitly specified a timeout, apply settings.idleConnTimeout.
++	// If the config explicitly specified a timeout, apply settings.IdleConnTimeout.
+@@ -345 +268 @@ func applyAntigravityPoolLimits(transport *http.Transport, cfgs ...*config.Confi
+-	// - if base transport already has a timeout > 0, preserve it (capped at 240s).
++	// - if base transport already has a timeout > 0, preserve it (capped at 210s).
+@@ -352 +275 @@ func applyAntigravityPoolLimits(transport *http.Transport, cfgs ...*config.Confi
+-		transport.IdleConnTimeout = settings.idleConnTimeout
++		transport.IdleConnTimeout = settings.IdleConnTimeout
+@@ -354,3 +277,3 @@ func applyAntigravityPoolLimits(transport *http.Transport, cfgs ...*config.Confi
+-		transport.IdleConnTimeout = settings.idleConnTimeout
+-	} else if transport.IdleConnTimeout > antigravityMaxAllowedIdleConnTimeout {
+-		transport.IdleConnTimeout = antigravityMaxAllowedIdleConnTimeout
++		transport.IdleConnTimeout = settings.IdleConnTimeout
++	} else if transport.IdleConnTimeout > config.AntigravityMaxIdleConnTimeout {
++		transport.IdleConnTimeout = config.AntigravityMaxIdleConnTimeout
+@@ -371 +294 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
+-	settings := resolveAntigravityPoolSettings(cfg)
++	settings := cfg.ResolveAntigravityPoolSettings()
+@@ -375,3 +298,3 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
+-		shortMode:           settings.shortMode,
+-		idleConnTimeout:     settings.idleConnTimeout,
+-		maxIdleConnsPerHost: settings.maxIdleConnsPerHost,
++		shortMode:           settings.MaxIdleConnsPerHost < 0,
++		idleConnTimeout:     settings.IdleConnTimeout,
++		maxIdleConnsPerHost: settings.MaxIdleConnsPerHost,
+@@ -405 +328 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
+-	settings := resolveAntigravityPoolSettings(cfg)
++	settings := cfg.ResolveAntigravityPoolSettings()
+@@ -409,3 +332,3 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
+-		shortMode:           settings.shortMode,
+-		idleConnTimeout:     settings.idleConnTimeout,
+-		maxIdleConnsPerHost: settings.maxIdleConnsPerHost,
++		shortMode:           settings.MaxIdleConnsPerHost < 0,
++		idleConnTimeout:     settings.IdleConnTimeout,
++		maxIdleConnsPerHost: settings.MaxIdleConnsPerHost,
+@@ -477,5 +400,4 @@ func antigravityCredentialScope(prefix, secret string) string {
 -// newAntigravityHTTPClient creates an HTTP client specifically for Antigravity,
 -// enforcing HTTP/1.1 by disabling HTTP/2 to match the native Antigravity client, which
 -// negotiates TLS 1.3 without advertising an ALPN protocol and therefore never uses h2.
@@ -1051,8 +881,7 @@ index dd7d0a5..445f797 100644
 +// Antigravity language server identity: the captured Go 1.28 ClientHello and
 +// HTTP/2 with ALPN h2,http/1.1. Pools are credential-scoped so one OAuth token
 +// never shares TLS sessions with another.
- func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
- 	defer func() { clientOut = httptransport.Decorate(ctx, clientOut) }()
+@@ -484,6 +406,7 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 -	// Native Antigravity reuses one transport across requests. Opt into a
 -	// credential-scoped proxy transport only here so other providers keep their
 -	// existing lifecycle and different OAuth identities remain isolated.
@@ -1066,38 +895,29 @@ index dd7d0a5..445f797 100644
 +			if transport, typed := roundTripper.(*http.Transport); !typed || transport != nil {
 +				return &http.Client{Transport: roundTripper, Timeout: timeout}
 +			}
- 		}
+@@ -491,2 +413,0 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 -		// Fall through so NewProxyAwareHTTPClient reports the failure and applies the
 -		// context transport fallback, preserving the previous behavior.
- 	}
+@@ -494,14 +415,4 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 -
 -	client := helps.NewProxyAwareHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, timeout)
 -	// Direct requests share an HTTP/1.1 pool only within the selected credential.
 -	if client.Transport == nil {
 -		client.Transport = antigravityHTTP11Transport(auth, antigravityBaseTransport, cfg)
 -		return client
-+	// A caller that replaced the process base transport (tests, SDK embedders)
-+	// owns protocol behavior explicitly; keep the historical HTTP/1.1 pool.
-+	if antigravityBaseTransport != antigravityDefaultBaseTransport {
-+		return &http.Client{Transport: antigravityHTTP11Transport(auth, antigravityBaseTransport, cfg), Timeout: timeout}
- 	}
-+	proxyURL := antigravityProxyURL(ctx, cfg, auth)
-+	transport := antigravitytls.RoundTripper(antigravityTransportScope(auth), proxyURL, antigravityTLSHandshakeTimeout(cfg))
-+	return &http.Client{Transport: transport, Timeout: timeout}
-+}
- 
+-	}
+-
 -	// Preserve a context-provided transport while forcing HTTP/1.1. The cache key
 -	// includes credential identity, so sharing the base does not share TLS pools.
 -	transport, ok := client.Transport.(*http.Transport)
 -	if !ok {
 -		// A RoundTripper that is not an *http.Transport owns its own protocol behavior.
 -		return client
-+// antigravityTLSHandshakeTimeout maps requests.tls-handshake-timeout-seconds
-+// onto the uTLS handshake bound. Zero keeps the existing unbounded behavior.
-+func antigravityTLSHandshakeTimeout(cfg *config.Config) time.Duration {
-+	if cfg == nil {
-+		return 0
- 	}
++	// A caller that replaced the process base transport (tests, SDK embedders)
++	// owns protocol behavior explicitly; keep the historical HTTP/1.1 pool.
++	if antigravityBaseTransport != antigravityDefaultBaseTransport {
++		return &http.Client{Transport: antigravityHTTP11Transport(auth, antigravityBaseTransport, cfg), Timeout: timeout}
+@@ -509,9 +420,3 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 -	if transport == nil {
 -		// A typed-nil *http.Transport still satisfies the interface nil check in
 -		// NewProxyAwareHTTPClient. Leaving it in place would make http.Client fall back
@@ -1107,10 +927,9 @@ index dd7d0a5..445f797 100644
 -	}
 -	client.Transport = antigravityHTTP11Transport(auth, transport, cfg)
 -	return client
-+	return cfg.TLSHandshakeTimeout()
- }
- 
- func antigravityProxyURL(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) string {
++	proxyURL := antigravityProxyURL(ctx, cfg, auth)
++	transport := antigravitytls.RoundTripper(antigravityTransportScope(auth), proxyURL, cfg)
++	return &http.Client{Transport: transport, Timeout: timeout}
 diff --git a/internal/runtime/executor/antigravity_executor_keepalive_test.go b/internal/runtime/executor/antigravity_executor_keepalive_test.go
 index 368867b..6aefbf6 100644
 --- a/internal/runtime/executor/antigravity_executor_keepalive_test.go
@@ -1124,23 +943,13 @@ index 368867b..6aefbf6 100644
  	remotes := map[string]int{}
  	var connectionHeaders []string
 diff --git a/internal/runtime/executor/antigravity_executor_transport_test.go b/internal/runtime/executor/antigravity_executor_transport_test.go
-index 3cee647..cd54c5e 100644
+index 3cee647..6e56264 100644
 --- a/internal/runtime/executor/antigravity_executor_transport_test.go
 +++ b/internal/runtime/executor/antigravity_executor_transport_test.go
-@@ -15,6 +15,8 @@ import (
- 	"testing"
- 	"time"
- 
+@@ -17,0 +18,2 @@ import (
 +	utls "github.com/refraction-networking/utls"
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
- 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
- 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-@@ -22,6 +24,15 @@ import (
- 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
- )
- 
-+
+@@ -24,0 +27,8 @@ import (
 +// skipAntigravityHTTP11PoolTest marks assertions about the removed HTTP/1.1
 +// pool. The fork serves Antigravity through the captured HTTP/2 uTLS identity;
 +// the HTTP/1.1 pool only remains for caller-provided base transports.
@@ -1149,23 +958,11 @@ index 3cee647..cd54c5e 100644
 +	t.Skip("fork: Antigravity uses the captured HTTP/2 uTLS identity; HTTP/1.1 pool internals are not the provider path")
 +}
 +
- func antigravityAuthWithProxy(proxyURL string) *cliproxyauth.Auth {
- 	return antigravityAuthWithIDAndProxy("antigravity-test", proxyURL)
- }
-@@ -40,7 +51,8 @@ func antigravityAuthWithIDAndProxy(id, proxyURL string) *cliproxyauth.Auth {
- 
- // TestNewAntigravityHTTPClientSharesTransport is the regression test for the bug where
- // every proxied Antigravity request created a new transport, so no keep-alive connection
+@@ -43 +53,2 @@ func antigravityAuthWithIDAndProxy(id, proxyURL string) *cliproxyauth.Auth {
 -// was ever reused and every request paid a full TCP + TLS handshake.
 +// was ever reused and every request paid a full TCP + TLS handshake. The transport now
 +// speaks the captured native HTTP/2 identity; pools stay credential-scoped.
- func TestNewAntigravityHTTPClientSharesTransport(t *testing.T) {
- 	enabled := true
- 	poolCfg := func(sdkCfg ...config.SDKConfig) *config.Config {
-@@ -81,39 +93,56 @@ func TestNewAntigravityHTTPClientSharesTransport(t *testing.T) {
- 			if first.Transport != second.Transport {
- 				t.Fatalf("expected a shared transport, got %p and %p", first.Transport, second.Transport)
- 			}
+@@ -84,28 +95,2 @@ func TestNewAntigravityHTTPClientSharesTransport(t *testing.T) {
 -			transport, ok := first.Transport.(*http.Transport)
 -			if !ok {
 -				t.Fatalf("expected *http.Transport, got %T", first.Transport)
@@ -1196,11 +993,7 @@ index 3cee647..cd54c5e 100644
 -				t.Fatalf("IdleConnTimeout = %v exceeds GFE cutoff %v", transport.IdleConnTimeout, antigravityMaxAllowedIdleConnTimeout)
 +			if _, ok := first.Transport.(interface{ CloseIdleConnections() }); !ok {
 +				t.Fatalf("Antigravity transport must pool connections, got %T", first.Transport)
- 			}
- 		})
- 	}
- }
- 
+@@ -116,0 +102,43 @@ func TestNewAntigravityHTTPClientSharesTransport(t *testing.T) {
 +// TestAntigravityClientHelloMatchesNativeCapture guards the captured 2.29.0
 +// Cloud Code ClientHello: ALPN h2, the Go 1.28 hybrid groups and no SHA1
 +// signature algorithms.
@@ -1244,13 +1037,27 @@ index 3cee647..cd54c5e 100644
 +	}
 +}
 +
- // TestAntigravityPoolLimitsGuardsDefaultAndGFECutoff guards that Antigravity pool
- // limits defaults to 30s timeout, 2 idle conns per host, and hard-caps idle timeout at 240s
- // when connection pooling is enabled.
-@@ -190,15 +219,11 @@ func TestNewAntigravityHTTPClientRejectsTypedNilContextTransport(t *testing.T) {
- 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(typedNil))
- 	client := newAntigravityHTTPClient(ctx, &config.Config{}, antigravityAuthWithIDAndProxy("typed-nil", ""), 0)
- 
+@@ -142,2 +170,2 @@ func TestAntigravityPoolLimitsGuardsDefaultAndGFECutoff(t *testing.T) {
+-	if wide.IdleConnTimeout != antigravityMaxAllowedIdleConnTimeout {
+-		t.Fatalf("IdleConnTimeout = %v, want capped at %v", wide.IdleConnTimeout, antigravityMaxAllowedIdleConnTimeout)
++	if wide.IdleConnTimeout != config.AntigravityMaxIdleConnTimeout {
++		t.Fatalf("IdleConnTimeout = %v, want capped at %v", wide.IdleConnTimeout, config.AntigravityMaxIdleConnTimeout)
+@@ -152,2 +180,2 @@ func TestAntigravityPoolLimitsGuardsDefaultAndGFECutoff(t *testing.T) {
+-	if unlimited.IdleConnTimeout != antigravityDefaultIdleConnTimeout {
+-		t.Fatalf("IdleConnTimeout = %v, want default %v", unlimited.IdleConnTimeout, antigravityDefaultIdleConnTimeout)
++	if unlimited.IdleConnTimeout != config.AntigravityDefaultIdleConnTimeout {
++		t.Fatalf("IdleConnTimeout = %v, want default %v", unlimited.IdleConnTimeout, config.AntigravityDefaultIdleConnTimeout)
+@@ -167,2 +195,2 @@ func TestAntigravityPoolLimitsGuardsDefaultAndGFECutoff(t *testing.T) {
+-	if defaulted.MaxIdleConnsPerHost != antigravityDefaultMaxIdleConnsPerHost {
+-		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", defaulted.MaxIdleConnsPerHost, antigravityDefaultMaxIdleConnsPerHost)
++	if defaulted.MaxIdleConnsPerHost != config.AntigravityDefaultMaxIdleConnsPerHost {
++		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", defaulted.MaxIdleConnsPerHost, config.AntigravityDefaultMaxIdleConnsPerHost)
+@@ -170,2 +198,2 @@ func TestAntigravityPoolLimitsGuardsDefaultAndGFECutoff(t *testing.T) {
+-	if defaulted.IdleConnTimeout != antigravityDefaultIdleConnTimeout {
+-		t.Fatalf("IdleConnTimeout = %v, want %v", defaulted.IdleConnTimeout, antigravityDefaultIdleConnTimeout)
++	if defaulted.IdleConnTimeout != config.AntigravityDefaultIdleConnTimeout {
++		t.Fatalf("IdleConnTimeout = %v, want %v", defaulted.IdleConnTimeout, config.AntigravityDefaultIdleConnTimeout)
+@@ -193,6 +221,2 @@ func TestNewAntigravityHTTPClientRejectsTypedNilContextTransport(t *testing.T) {
 -	transport, ok := client.Transport.(*http.Transport)
 -	if !ok || transport == nil {
 -		t.Fatalf("expected a usable *http.Transport, got %#v", client.Transport)
@@ -1259,54 +1066,60 @@ index 3cee647..cd54c5e 100644
 -		t.Fatal("fallback transport must not attempt HTTP/2")
 +	if client.Transport == nil {
 +		t.Fatal("typed-nil context transport must be replaced")
- 	}
+@@ -200,2 +224,2 @@ func TestNewAntigravityHTTPClientRejectsTypedNilContextTransport(t *testing.T) {
 -	if len(transport.TLSClientConfig.NextProtos) != 0 {
 -		t.Fatalf("fallback transport must omit ALPN, got %v", transport.TLSClientConfig.NextProtos)
 +	if _, ok := client.Transport.(interface{ CloseIdleConnections() }); !ok {
 +		t.Fatalf("expected a pooled native transport, got %#v", client.Transport)
- 	}
- }
- 
-@@ -700,6 +725,7 @@ func TestAntigravityProxiedRequestsReuseOneConnection(t *testing.T) {
- // is honored (e.g. 10s, 30s) and hard-capped at 210s when configured higher (e.g. 10m),
- // and that connection pool is disabled by default (enabled: false).
- func TestAntigravityPoolConfigIdleTimeoutCustomAndCap(t *testing.T) {
+@@ -702,0 +727 @@ func TestAntigravityPoolConfigIdleTimeoutCustomAndCap(t *testing.T) {
 +	skipAntigravityHTTP11PoolTest(t)
- 	enabledTrue := true
- 	enabledFalse := false
- 	excessiveMaxIdle := 1000000
-@@ -869,6 +895,7 @@ func TestAntigravityPoolConfigIdleTimeoutCustomAndCap(t *testing.T) {
- // in short mode (MaxIdleConnsPerHost=-1), repeated requests do not reuse connections,
- // but the HTTP wire request never leaks "Connection: close".
- func TestAntigravityShortModeNeverAdvertisesConnectionCloseAndDisconnects(t *testing.T) {
+@@ -871,0 +897 @@ func TestAntigravityShortModeNeverAdvertisesConnectionCloseAndDisconnects(t *tes
 +	skipAntigravityHTTP11PoolTest(t)
- 	var mu sync.Mutex
- 	remotes := map[string]int{}
- 	var connectionHeaders []string
-@@ -919,6 +946,7 @@ func TestAntigravityShortModeNeverAdvertisesConnectionCloseAndDisconnects(t *tes
- // TestCloseAntigravityAuthIdleTransportsEvictsIdlePool verifies that calling
- // closeAntigravityAuthIdleTransports cleans up cached transports for that auth.
- func TestCloseAntigravityAuthIdleTransportsEvictsIdlePool(t *testing.T) {
+@@ -921,0 +948 @@ func TestCloseAntigravityAuthIdleTransportsEvictsIdlePool(t *testing.T) {
 +	skipAntigravityHTTP11PoolTest(t)
- 	auth := antigravityAuthWithIDAndProxy("auth-to-close", "")
- 	cfg := &config.Config{}
- 
-@@ -954,6 +982,7 @@ func TestCloseAntigravityAuthIdleTransportsEvictsIdlePool(t *testing.T) {
- // TestAntigravityCountTokens429EvictsIdleTransports verifies that a 429 during count_tokens
- // evicts cached transports for that auth.
- func TestAntigravityCountTokens429EvictsIdleTransports(t *testing.T) {
+@@ -931 +958 @@ func TestCloseAntigravityAuthIdleTransportsEvictsIdlePool(t *testing.T) {
+-	settings := resolveAntigravityPoolSettings(cfg)
++	settings := cfg.ResolveAntigravityPoolSettings()
+@@ -935,3 +962,3 @@ func TestCloseAntigravityAuthIdleTransportsEvictsIdlePool(t *testing.T) {
+-		shortMode:           settings.shortMode,
+-		idleConnTimeout:     settings.idleConnTimeout,
+-		maxIdleConnsPerHost: settings.maxIdleConnsPerHost,
++		shortMode:           settings.MaxIdleConnsPerHost < 0,
++		idleConnTimeout:     settings.IdleConnTimeout,
++		maxIdleConnsPerHost: settings.MaxIdleConnsPerHost,
+@@ -992,11 +1019,2 @@ func TestAntigravityCountTokens429EvictsIdleTransports(t *testing.T) {
+-	settings := resolveAntigravityPoolSettings(cfg)
+-	key := antigravityTransportKey{
+-		credential:          scope,
+-		base:                antigravityBaseTransport,
+-		shortMode:           settings.shortMode,
+-		idleConnTimeout:     settings.idleConnTimeout,
+-		maxIdleConnsPerHost: settings.maxIdleConnsPerHost,
+-	}
+-	if !antigravityTransports.Contains(key) {
+-		t.Fatal("expected transport to be in cache before count_tokens")
+-	}
++	management := antigravitytls.RoundTripper("management:"+auth.ID, "", cfg)
++	other := newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithIDAndProxy("other-auth", ""), 0)
+@@ -1013,3 +1031,8 @@ func TestAntigravityCountTokens429EvictsIdleTransports(t *testing.T) {
+-	// Verify transport is evicted
+-	if antigravityTransports.Contains(key) {
+-		t.Fatal("expected transport to be evicted after 429 in CountTokens")
++	if antigravitytls.RoundTripper(scope, "", cfg) == client.Transport {
++		t.Fatal("count tokens 429 left the native TLS pool cached")
++	}
++	if antigravitytls.RoundTripper("management:"+auth.ID, "", cfg) == management {
++		t.Fatal("count tokens 429 left the credential management pool cached")
++	}
++	if newAntigravityHTTPClient(context.Background(), cfg, antigravityAuthWithIDAndProxy("other-auth", ""), 0).Transport != other.Transport {
++		t.Fatal("count tokens 429 evicted a different credential's pool")
+@@ -1022,0 +1046 @@ func TestAntigravityTransportKeySeparatesPoolSettingsAcrossReload(t *testing.T)
 +	skipAntigravityHTTP11PoolTest(t)
- 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
- 		w.Header().Set("Content-Type", "application/json")
- 		w.WriteHeader(http.StatusTooManyRequests)
-@@ -1020,6 +1049,7 @@ func TestAntigravityCountTokens429EvictsIdleTransports(t *testing.T) {
- // with different connection-pool settings produce distinct cache keys and never share
- // stale transports during hot-reload under load.
- func TestAntigravityTransportKeySeparatesPoolSettingsAcrossReload(t *testing.T) {
-+	skipAntigravityHTTP11PoolTest(t)
- 	auth := antigravityAuthWithIDAndProxy("auth-key-separation", "")
- 
- 	// 1. Client with short connection mode (default enabled: false)
+@@ -1050,2 +1074,2 @@ func TestAntigravityTransportKeySeparatesPoolSettingsAcrossReload(t *testing.T)
+-	if trPooled.MaxIdleConnsPerHost != antigravityDefaultMaxIdleConnsPerHost {
+-		t.Fatalf("pooled transport MaxIdleConnsPerHost = %d, want %d", trPooled.MaxIdleConnsPerHost, antigravityDefaultMaxIdleConnsPerHost)
++	if trPooled.MaxIdleConnsPerHost != config.AntigravityDefaultMaxIdleConnsPerHost {
++		t.Fatalf("pooled transport MaxIdleConnsPerHost = %d, want %d", trPooled.MaxIdleConnsPerHost, config.AntigravityDefaultMaxIdleConnsPerHost)
 diff --git a/internal/runtime/executor/antigravity_transport_decorator_test.go b/internal/runtime/executor/antigravity_transport_decorator_test.go
 index a7c8538..be9f099 100644
 --- a/internal/runtime/executor/antigravity_transport_decorator_test.go
@@ -2851,20 +2664,18 @@ diff --git a/internal/auth/codex/openai_auth_test.go b/internal/auth/codex/opena
 +	default:
 +		t.Fatal("override proxy did not receive CONNECT")
 diff --git a/internal/config/config_types.go b/internal/config/config_types.go
+index 48dc6d2..3a3a600 100644
 --- a/internal/config/config_types.go
 +++ b/internal/config/config_types.go
-@@ -538,6 +538,11 @@ type QuotaExceeded struct {
- 	// When all free-tier auths are exhausted (429/503), the conductor retries with
- 	// an auth that has available Google One AI credits.
- 	AntigravityCredits bool `yaml:"antigravity-credits" json:"antigravity-credits"`
+@@ -259 +259 @@ type AntigravityConfig struct {
+-// AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
++// AntigravityConnectionPoolConfig controls upstream HTTP connection pooling behavior for Antigravity.
+@@ -540,0 +541,5 @@ type QuotaExceeded struct {
 +
 +	// AntigravityDisableCooling skips quota cooldown for Antigravity credentials.
 +	// A single-account deployment has nothing to fail over to, and upstream
 +	// answers some prompt content with a deterministic 429.
 +	AntigravityDisableCooling bool `yaml:"antigravity-disable-cooling" json:"antigravity-disable-cooling"`
- }
- 
- // RoutingConfig configures how credentials are selected for requests.
 diff --git a/internal/config/config_v8.go b/internal/config/config_v8.go
 --- a/internal/config/config_v8.go
 +++ b/internal/config/config_v8.go
@@ -3783,3 +3594,1396 @@ index 7956938..d7c107a 100644
 +		t.Fatalf("system reminder was double-wrapped: %q", got)
 +	}
 +}
+diff --git a/internal/antigravitytls/pool.go b/internal/antigravitytls/pool.go
+new file mode 100644
+index 0000000..ade0f36
+--- /dev/null
++++ b/internal/antigravitytls/pool.go
+@@ -0,0 +1,337 @@
++package antigravitytls
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"slices"
++	"time"
++
++	"golang.org/x/net/http2"
++)
++
++type originPool struct {
++	connections []*h2Connection
++	dial        *dialCall
++}
++
++type dialCall struct {
++	done      chan struct{}
++	err       error
++	abandoned bool
++}
++
++func (r *antigravityRoundTripper) GetClientConn(req *http.Request, addr string) (*http2.ClientConn, error) {
++	active := req.Context().Value(requestConnectionKey{}).(*requestConnection)
++	active.release() // A protocol-safe retry may select a different connection.
++	ctx := req.Context()
++	for {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		r.mu.Lock()
++		origin := r.origins[addr]
++		if origin == nil {
++			origin = &originPool{}
++			r.origins[addr] = origin
++		}
++		if !r.retired {
++			for _, conn := range origin.connections {
++				if conn.client.ReserveNewRequest() {
++					conn.beginLocked()
++					active.conn = conn
++					r.mu.Unlock()
++					return conn.client, nil
++				}
++			}
++		}
++		if dial := origin.dial; dial != nil {
++			r.mu.Unlock()
++			select {
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			case <-dial.done:
++				if dial.err != nil && !dial.abandoned {
++					return nil, dial.err
++				}
++				continue
++			}
++		}
++		dial := &dialCall{done: make(chan struct{})}
++		origin.dial = dial
++		r.mu.Unlock()
++
++		h2, h1, err := r.connect(ctx, addr)
++		r.mu.Lock()
++		origin.dial = nil
++		if h2 != nil {
++			if h2.closed || !h2.client.ReserveNewRequest() {
++				err = errors.New("antigravity tls: no stream available on new HTTP/2 connection")
++			} else {
++				origin.connections = append(origin.connections, h2)
++				h2.beginLocked()
++				active.conn = h2
++			}
++		}
++		r.pruneOriginLocked(addr, origin)
++		dial.err = err
++		dial.abandoned = ctx.Err() != nil
++		close(dial.done)
++		r.mu.Unlock()
++
++		if err != nil {
++			if h2 != nil {
++				_ = h2.Close()
++			}
++			return nil, err
++		}
++		if h1 != nil {
++			return nil, &http1Fallback{conn: h1}
++		}
++		return h2.client, nil
++	}
++}
++
++// MarkDead is followed by the HTTP/2 read loop closing its connection. The
++// wrapped Close detaches that exact socket, including an early preface error.
++func (*antigravityRoundTripper) MarkDead(*http2.ClientConn) {}
++
++func (r *antigravityRoundTripper) pruneOriginLocked(addr string, origin *originPool) {
++	if origin.dial == nil && len(origin.connections) == 0 {
++		delete(r.origins, addr)
++	}
++}
++
++func (r *antigravityRoundTripper) CloseIdleConnections() {
++	r.closeIdle(false)
++}
++
++func (r *antigravityRoundTripper) retire() {
++	r.closeIdle(true)
++}
++
++func (r *antigravityRoundTripper) closeIdle(retire bool) {
++	r.mu.Lock()
++	r.retired = r.retired || retire
++	var idle []*h2Connection
++	for _, origin := range r.origins {
++		for _, conn := range origin.connections {
++			if conn.inFlight == 0 {
++				idle = append(idle, conn)
++			}
++		}
++	}
++	for _, conn := range idle {
++		conn.detachLocked()
++	}
++	r.mu.Unlock()
++	closeIdle := func() {
++		for _, conn := range idle {
++			_ = conn.upstreamConn.Close()
++		}
++		r.plain.CloseIdleConnections()
++	}
++	if retire {
++		go closeIdle()
++	} else {
++		closeIdle()
++	}
++}
++
++type h2Connection struct {
++	*upstreamConn
++	pool   *antigravityRoundTripper
++	addr   string
++	client *http2.ClientConn
++
++	// Only the HTTP/2 read loop writes these fields.
++	preface       chan error
++	prefaceHeader [9]byte
++	prefaceRead   int
++
++	// Protected by pool.mu.
++	closed      bool
++	inFlight    int
++	activeSince time.Time
++	idleSince   time.Time
++	probing     bool
++	timer       *time.Timer
++	timerEpoch  uint64
++}
++
++func (r *antigravityRoundTripper) connectHTTP2(ctx context.Context, addr string, upstream *upstreamConn) (*h2Connection, error) {
++	conn := &h2Connection{
++		upstreamConn: upstream, pool: r, addr: addr, preface: make(chan error, 1),
++	}
++	client, err := r.secure.NewClientConn(conn)
++	if err != nil {
++		return nil, fmt.Errorf("antigravity tls: initialize HTTP/2 connection: %w", err)
++	}
++	conn.client = client
++	// NewClientConn writes the client preface but doesn't wait for the
++	// peer's SETTINGS. Keep the raw socket on the dial budget until then.
++	select {
++	case err := <-conn.preface:
++		if err != nil {
++			return nil, fmt.Errorf("antigravity tls: read HTTP/2 preface: %w", err)
++		}
++		return conn, nil
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++
++func (c *h2Connection) Read(p []byte) (int, error) {
++	n, err := c.upstreamConn.Read(p)
++	if c.prefaceRead >= 0 {
++		c.readPreface(p[:n], err)
++	}
++	return n, err
++}
++
++func (c *h2Connection) readPreface(p []byte, err error) {
++	if c.prefaceRead < len(c.prefaceHeader) {
++		copy(c.prefaceHeader[c.prefaceRead:], p)
++	}
++	c.prefaceRead += len(p)
++	if err == nil && c.prefaceRead >= len(c.prefaceHeader) {
++		h := c.prefaceHeader
++		length := int(h[0])<<16 | int(h[1])<<8 | int(h[2])
++		switch {
++		case h[3] != byte(http2.FrameSettings) || h[4]&byte(http2.FlagSettingsAck) != 0 ||
++			h[5]&0x7f != 0 || h[6] != 0 || h[7] != 0 || h[8] != 0 || length%6 != 0 || length > 16384:
++			err = errors.New("invalid initial HTTP/2 SETTINGS")
++		case c.prefaceRead >= len(h)+length:
++			c.preface <- nil
++			c.prefaceRead = -1
++			return
++		}
++	}
++	if err != nil {
++		c.preface <- err
++		c.prefaceRead = -1
++	}
++}
++
++func (c *h2Connection) Close() error {
++	c.pool.mu.Lock()
++	closed := c.detachLocked()
++	c.pool.mu.Unlock()
++	if closed {
++		return c.upstreamConn.Close()
++	}
++	return nil
++}
++
++// detachLocked prevents new reservations before the raw socket is closed.
++func (c *h2Connection) detachLocked() bool {
++	if c.closed {
++		return false
++	}
++	c.closed = true
++	c.stopTimerLocked()
++	if origin := c.pool.origins[c.addr]; origin != nil {
++		origin.connections = slices.DeleteFunc(origin.connections, func(conn *h2Connection) bool { return conn == c })
++		c.pool.pruneOriginLocked(c.addr, origin)
++	}
++	return true
++}
++
++func (c *h2Connection) beginLocked() {
++	c.inFlight++
++	if c.inFlight == 1 {
++		c.activeSince = time.Now()
++		c.armTimerLocked(c.pool.readIdle)
++	}
++}
++
++func (c *h2Connection) release() {
++	r := c.pool
++	r.mu.Lock()
++	c.inFlight--
++	closeConn := false
++	if !c.closed && c.inFlight == 0 {
++		idle := 0
++		for _, conn := range r.origins[c.addr].connections {
++			if conn != c && conn.inFlight == 0 {
++				idle++
++			}
++		}
++		if r.retired || r.pool.IdleConnTimeout <= 0 || idle >= r.pool.MaxIdleConnsPerHost {
++			closeConn = c.detachLocked()
++		} else {
++			c.idleSince = time.Now()
++			c.armTimerLocked(r.pool.IdleConnTimeout)
++		}
++	}
++	r.mu.Unlock()
++	if closeConn {
++		_ = c.upstreamConn.Close()
++	}
++}
++
++func (c *h2Connection) stopTimerLocked() {
++	c.timerEpoch++
++	if c.timer != nil {
++		c.timer.Stop()
++		c.timer = nil
++	}
++}
++
++func (c *h2Connection) armTimerLocked(delay time.Duration) {
++	c.stopTimerLocked()
++	epoch := c.timerEpoch
++	c.timer = time.AfterFunc(delay, func() { c.checkHealth(epoch) })
++}
++
++func (c *h2Connection) checkHealth(epoch uint64) {
++	r := c.pool
++	r.mu.Lock()
++	if c.closed || epoch != c.timerEpoch {
++		r.mu.Unlock()
++		return
++	}
++	if c.inFlight == 0 {
++		remaining := time.Until(c.idleSince.Add(r.pool.IdleConnTimeout))
++		if remaining > 0 {
++			c.armTimerLocked(remaining)
++			r.mu.Unlock()
++			return
++		}
++		c.detachLocked()
++		r.mu.Unlock()
++		_ = c.upstreamConn.Close()
++		return
++	}
++	if c.probing {
++		r.mu.Unlock()
++		return
++	}
++	lastRead := c.tunnel.started.Add(time.Duration(c.tunnel.last.Load()))
++	if c.activeSince.After(lastRead) {
++		lastRead = c.activeSince
++	}
++	if remaining := time.Until(lastRead.Add(r.readIdle)); remaining > 0 {
++		c.armTimerLocked(remaining)
++		r.mu.Unlock()
++		return
++	}
++	c.probing = true
++	r.mu.Unlock()
++
++	ctx, cancel := context.WithTimeout(context.Background(), r.pingFor)
++	err := c.client.Ping(ctx)
++	cancel()
++	if err != nil {
++		_ = c.Close()
++		return
++	}
++
++	r.mu.Lock()
++	c.probing = false
++	if !c.closed && c.inFlight > 0 {
++		c.armTimerLocked(r.readIdle)
++	}
++	r.mu.Unlock()
++}
+diff --git a/internal/antigravitytls/transport.go b/internal/antigravitytls/transport.go
+new file mode 100644
+index 0000000..586c2c7
+--- /dev/null
++++ b/internal/antigravitytls/transport.go
+@@ -0,0 +1,301 @@
++package antigravitytls
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
++	log "github.com/sirupsen/logrus"
++	"golang.org/x/net/http2"
++	"golang.org/x/net/proxy"
++)
++
++const (
++	roundTripperCacheCapacity = 8192
++	dialTimeout               = 15 * time.Second
++	readIdleTimeout           = 20 * time.Second
++	pingTimeout               = 10 * time.Second
++	writeByteTimeout          = 15 * time.Second
++)
++
++type roundTripperKey struct {
++	scope, proxy string
++	tlsTimeout   time.Duration
++	pool         config.AntigravityPoolSettings
++}
++
++var roundTrippers = cache.NewBoundedLRU[roundTripperKey, *antigravityRoundTripper](
++	roundTripperCacheCapacity,
++	func(_ roundTripperKey, transport *antigravityRoundTripper) { transport.retire() },
++)
++
++// RoundTripper presents the captured ClientHello and isolates pools by
++// credential, resolved proxy and effective transport settings.
++func RoundTripper(scope, proxyURL string, cfg *config.Config) http.RoundTripper {
++	key := roundTripperKey{
++		scope: strings.TrimSpace(scope), proxy: strings.TrimSpace(proxyURL),
++		pool: cfg.ResolveAntigravityPoolSettings(),
++	}
++	if cfg != nil {
++		key.tlsTimeout = cfg.TLSHandshakeTimeout()
++	}
++	return roundTrippers.GetOrAdd(key, func() *antigravityRoundTripper {
++		return newRoundTripper(key)
++	})
++}
++
++func Reset() {
++	roundTrippers.DeleteMatching(func(roundTripperKey) bool { return true })
++}
++
++// CloseScope retires the inference and management pools for a credential.
++func CloseScope(scope, managementScope string) {
++	roundTrippers.DeleteMatching(func(key roundTripperKey) bool {
++		return key.scope == scope || (managementScope != "" && key.scope == "management:"+managementScope)
++	})
++}
++
++type antigravityRoundTripper struct {
++	dial              proxy.ContextDialer
++	tlsTimeout        time.Duration
++	tlsConfig         *utls.Config
++	plain             *http.Transport
++	secure            *http2.Transport
++	pool              config.AntigravityPoolSettings
++	dialLimit         time.Duration
++	readIdle, pingFor time.Duration
++
++	mu      sync.Mutex
++	retired bool
++	origins map[string]*originPool
++}
++
++func newRoundTripper(key roundTripperKey) *antigravityRoundTripper {
++	dialer := proxy.ContextDialer(proxy.Direct)
++	if key.proxy != "" {
++		proxyDialer, _, err := proxyutil.BuildDialerWithTLSHandshakeTimeout(key.proxy, key.tlsTimeout)
++		if err != nil {
++			log.Errorf("antigravity tls: configure proxy %q: %v", proxyutil.Redact(key.proxy), err)
++		} else if proxyDialer != nil {
++			// All configured dialers (direct, HTTP(S) CONNECT and SOCKS5)
++			// support cancellation, including the proxy handshake.
++			dialer = proxyDialer.(proxy.ContextDialer)
++		}
++	}
++	plain := &http.Transport{
++		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
++		IdleConnTimeout:     key.pool.IdleConnTimeout,
++		MaxIdleConnsPerHost: key.pool.MaxIdleConnsPerHost,
++		TLSHandshakeTimeout: dialTimeout,
++	}
++	if parsed, err := url.Parse(key.proxy); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
++		plain.Proxy = http.ProxyURL(parsed)
++	} else if key.proxy != "" {
++		plain.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
++			defer cancel()
++			return dialer.DialContext(ctx, network, addr)
++		}
++	}
++	r := &antigravityRoundTripper{
++		dial: dialer, tlsTimeout: key.tlsTimeout, tlsConfig: &utls.Config{},
++		plain: plain, pool: key.pool, origins: make(map[string]*originPool),
++		dialLimit: dialTimeout, readIdle: readIdleTimeout, pingFor: pingTimeout,
++	}
++	// Use the HTTP/2 implementation for framing and stream handling. This
++	// pool supplies connections after negotiating real ALPN.
++	// ReadIdleTimeout stays zero: the built-in probe also fires when idle.
++	r.secure = &http2.Transport{ConnPool: r, WriteByteTimeout: writeByteTimeout}
++	return r
++}
++
++type requestConnectionKey struct{}
++
++type requestConnection struct{ conn *h2Connection }
++
++func (active *requestConnection) release() {
++	if active.conn != nil {
++		active.conn.release()
++		active.conn = nil
++	}
++}
++
++func (r *antigravityRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
++	if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
++		return r.plain.RoundTrip(req)
++	}
++	active := &requestConnection{}
++	ctx := context.WithValue(req.Context(), requestConnectionKey{}, active)
++	resp, err := r.secure.RoundTrip(req.WithContext(ctx))
++	if err != nil {
++		hadConnection := active.conn != nil
++		active.release()
++		var fallback *http1Fallback
++		if errors.As(err, &fallback) {
++			// Dispatch the same dialed connection. No protocol probe or
++			// long-lived ALPN decision is left behind in the cache.
++			return roundTripHTTP1(req, fallback.conn)
++		}
++		if !hadConnection && req.Body != nil {
++			_ = req.Body.Close()
++		}
++		return nil, err
++	}
++	if resp.Body == nil || resp.Body == http.NoBody {
++		active.release()
++	} else {
++		resp.Body = &trackedBody{ReadCloser: resp.Body, release: active.release}
++	}
++	return resp, nil
++}
++
++type trackedBody struct {
++	io.ReadCloser
++	once    sync.Once
++	release func()
++}
++
++func (b *trackedBody) Read(p []byte) (int, error) {
++	n, err := b.ReadCloser.Read(p)
++	if err != nil {
++		b.once.Do(b.release)
++	}
++	return n, err
++}
++
++func (b *trackedBody) Close() error {
++	err := b.ReadCloser.Close()
++	b.once.Do(b.release)
++	return err
++}
++
++type http1Fallback struct{ conn *upstreamConn }
++
++func (*http1Fallback) Error() string { return "antigravity tls: upstream negotiated HTTP/1.1" }
++
++func roundTripHTTP1(req *http.Request, conn *upstreamConn) (*http.Response, error) {
++	var taken atomic.Bool
++	transport := &http.Transport{
++		DisableKeepAlives: true,
++		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
++			if taken.Swap(true) {
++				return nil, net.ErrClosed
++			}
++			return conn, nil
++		},
++	}
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		_ = conn.Close()
++		return nil, err
++	}
++	resp.Body = &trackedBody{ReadCloser: resp.Body, release: func() { _ = conn.Close() }}
++	return resp, nil
++}
++
++type upstreamConn struct {
++	*utls.UConn
++	tunnel *readActivity
++	raw    net.Conn
++}
++
++func (c *upstreamConn) Close() error { return c.raw.Close() }
++
++type readActivity struct {
++	net.Conn
++	started time.Time
++	last    atomic.Int64
++}
++
++func (c *readActivity) Read(p []byte) (int, error) {
++	n, err := c.Conn.Read(p)
++	if n > 0 {
++		c.last.Store(int64(time.Since(c.started)))
++	}
++	return n, err
++}
++
++// rawConn unwraps the HTTPS proxy TLS and optional buffered CONNECT reader.
++// Closing the socket directly avoids a blocking TLS close_notify write.
++func rawConn(conn net.Conn) net.Conn {
++	for {
++		wrapped, ok := conn.(interface{ NetConn() net.Conn })
++		if !ok {
++			return conn
++		}
++		conn = wrapped.NetConn()
++	}
++}
++
++func (r *antigravityRoundTripper) connect(ctx context.Context, addr string) (h2 *h2Connection, h1 *upstreamConn, err error) {
++	ctx, cancel := context.WithTimeout(ctx, r.dialLimit)
++	defer cancel()
++	tunnel, err := r.dial.DialContext(ctx, "tcp", addr)
++	if err != nil {
++		if ctx.Err() != nil {
++			err = ctx.Err()
++		}
++		return nil, nil, fmt.Errorf("antigravity tls: dial upstream: %w", err)
++	}
++	raw := rawConn(tunnel)
++	cancelled := make(chan struct{})
++	stop := context.AfterFunc(ctx, func() {
++		_ = raw.Close()
++		close(cancelled)
++	})
++	defer func() {
++		if !stop() {
++			<-cancelled
++		}
++		if ctx.Err() != nil {
++			err = fmt.Errorf("antigravity tls: connect upstream: %w", ctx.Err())
++		}
++		if err != nil {
++			_ = raw.Close()
++			h2, h1 = nil, nil
++		}
++	}()
++
++	host, _, err := net.SplitHostPort(addr)
++	if err != nil {
++		return nil, nil, err
++	}
++	activity := &readActivity{Conn: tunnel, started: time.Now()}
++	tlsConfig := r.tlsConfig.Clone()
++	tlsConfig.ServerName = host
++	tlsConn := utls.UClient(activity, tlsConfig, utls.HelloCustom)
++	if err := tlsConn.ApplyPreset(ClientHelloSpec()); err != nil {
++		return nil, nil, fmt.Errorf("antigravity tls: apply ClientHello: %w", err)
++	}
++	handshake := ctx
++	if r.tlsTimeout > 0 {
++		var cancelHandshake context.CancelFunc
++		handshake, cancelHandshake = context.WithTimeout(ctx, r.tlsTimeout)
++		defer cancelHandshake()
++	}
++	if err := tlsConn.HandshakeContext(handshake); err != nil {
++		return nil, nil, fmt.Errorf("antigravity tls: TLS handshake: %w", err)
++	}
++	conn := &upstreamConn{UConn: tlsConn, tunnel: activity, raw: raw}
++	switch protocol := tlsConn.ConnectionState().NegotiatedProtocol; protocol {
++	case "", "http/1.1":
++		return nil, conn, nil
++	case "h2":
++		h2, err := r.connectHTTP2(ctx, addr, conn)
++		return h2, nil, err
++	default:
++		return nil, nil, fmt.Errorf("antigravity tls: unsupported negotiated protocol %q", protocol)
++	}
++}
+diff --git a/internal/antigravitytls/transport_test.go b/internal/antigravitytls/transport_test.go
+new file mode 100644
+index 0000000..43eb359
+--- /dev/null
++++ b/internal/antigravitytls/transport_test.go
+@@ -0,0 +1,573 @@
++package antigravitytls
++
++import (
++	"bufio"
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"golang.org/x/net/http2"
++)
++
++type dialFunc func(context.Context, string, string) (net.Conn, error)
++
++func (f dialFunc) Dial(network, addr string) (net.Conn, error) {
++	return f(context.Background(), network, addr)
++}
++
++func (f dialFunc) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
++	return f(ctx, network, addr)
++}
++
++type wirePeer struct {
++	dialed chan *wireConn
++	cfg    *tls.Config
++	dials  atomic.Int32
++}
++
++type wireConn struct {
++	frames *http2.Framer
++	starts chan uint32
++	pings  chan [8]byte
++	closed chan struct{}
++}
++
++func newWirePeer(t *testing.T) *wirePeer {
++	t.Helper()
++	public, private, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
++	cert, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &wirePeer{
++		dialed: make(chan *wireConn, 16),
++		cfg: &tls.Config{
++			Certificates: []tls.Certificate{{Certificate: [][]byte{cert}, PrivateKey: private}},
++			NextProtos:   []string{"h2"},
++		},
++	}
++}
++
++func (p *wirePeer) transport() *antigravityRoundTripper {
++	on := true
++	cfg := &config.Config{}
++	cfg.Antigravity.ConnectionPool.Enabled = &on
++	tr := newRoundTripper(roundTripperKey{pool: cfg.ResolveAntigravityPoolSettings()})
++	tr.tlsConfig.InsecureSkipVerify = true
++	tr.dial = dialFunc(func(context.Context, string, string) (net.Conn, error) {
++		p.dials.Add(1)
++		client, server := net.Pipe()
++		wire := &wireConn{starts: make(chan uint32, 16), pings: make(chan [8]byte, 16), closed: make(chan struct{})}
++		go func() {
++			defer close(wire.closed)
++			defer close(wire.starts)
++			defer server.Close()
++			conn := tls.Server(server, p.cfg)
++			if err := conn.Handshake(); err != nil {
++				return
++			}
++			preface := make([]byte, len(http2.ClientPreface))
++			if _, err := io.ReadFull(conn, preface); err != nil || string(preface) != http2.ClientPreface {
++				return
++			}
++			frames := http2.NewFramer(conn, conn)
++			// Drain the two frames written in the client's initial flush before
++			// writing our SETTINGS on this unbuffered full-duplex socket.
++			for range 2 {
++				if _, err := frames.ReadFrame(); err != nil {
++					return
++				}
++			}
++			if err := frames.WriteSettings(); err != nil {
++				return
++			}
++			wire.frames = http2.NewFramer(conn, nil)
++			p.dialed <- wire
++			for {
++				frame, err := frames.ReadFrame()
++				if err != nil {
++					return
++				}
++				switch frame := frame.(type) {
++				case *http2.HeadersFrame:
++					wire.starts <- frame.StreamID
++				case *http2.PingFrame:
++					if !frame.IsAck() {
++						wire.pings <- frame.Data
++					}
++				}
++			}
++		}()
++		return client, nil
++	})
++	return tr
++}
++
++func (c *wireConn) stream(t *testing.T) uint32 {
++	t.Helper()
++	id, open := <-c.starts
++	if !open {
++		t.Fatal("HTTP/2 socket closed before receiving request")
++	}
++	return id
++}
++
++func (c *wireConn) headers(t *testing.T, id uint32) {
++	t.Helper()
++	// HPACK static table entry 8 is :status 200.
++	if err := c.frames.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: []byte{0x88}, EndHeaders: true}); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (c *wireConn) data(t *testing.T, id uint32, end bool, data string) {
++	t.Helper()
++	if err := c.frames.WriteData(id, end, []byte(data)); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (c *wireConn) noPing(t *testing.T) {
++	t.Helper()
++	select {
++	case <-c.pings:
++		t.Fatal("unexpected HTTP/2 PING")
++	default:
++	}
++}
++
++type reply struct {
++	body string
++	err  error
++}
++
++func exchange(tr http.RoundTripper, method, url string, body io.Reader) <-chan reply {
++	done := make(chan reply, 1)
++	go func() {
++		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
++		defer cancel()
++		req, err := http.NewRequestWithContext(ctx, method, url, body)
++		if err != nil {
++			done <- reply{err: err}
++			return
++		}
++		resp, err := tr.RoundTrip(req)
++		if err != nil {
++			done <- reply{err: err}
++			return
++		}
++		data, err := io.ReadAll(resp.Body)
++		_ = resp.Body.Close()
++		done <- reply{body: string(data), err: err}
++	}()
++	return done
++}
++
++func checkReply(t *testing.T, done <-chan reply, body string) {
++	t.Helper()
++	if got := <-done; got.err != nil || got.body != body {
++		t.Fatalf("response = %+v, want %q", got, body)
++	}
++}
++
++const testURL = "https://upstream.test/"
++
++func TestHTTP2IdleConnectionsStaySilentAndExpire(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		peer := newWirePeer(t)
++		tr := peer.transport()
++		defer tr.CloseIdleConnections()
++
++		done := exchange(tr, http.MethodGet, testURL, nil)
++		conn := <-peer.dialed
++		id := conn.stream(t)
++		conn.headers(t, id)
++		conn.data(t, id, true, "first")
++		checkReply(t, done, "first")
++		synctest.Wait()
++		time.Sleep(29 * time.Second)
++		conn.noPing(t)
++		select {
++		case <-conn.closed:
++			t.Fatal("connection expired before the 30-second idle limit")
++		default:
++		}
++		time.Sleep(time.Second)
++		synctest.Wait()
++		select {
++		case <-conn.closed:
++		default:
++			t.Fatal("idle socket was still open after 30 seconds")
++		}
++		conn.noPing(t)
++
++		done = exchange(tr, http.MethodGet, testURL, nil)
++		replacement := <-peer.dialed
++		id = replacement.stream(t)
++		replacement.headers(t, id)
++		replacement.data(t, id, true, "second")
++		checkReply(t, done, "second")
++		if got := peer.dials.Load(); got != 2 {
++			t.Fatalf("dials = %d, want one per live connection", got)
++		}
++	})
++}
++
++func TestHTTP2LongInferenceSharesSingleProbeAndSurvivesACKs(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		peer := newWirePeer(t)
++		tr := peer.transport()
++		defer tr.CloseIdleConnections()
++		first := exchange(tr, http.MethodPost, testURL, strings.NewReader("first"))
++		conn := <-peer.dialed
++		firstID := conn.stream(t)
++		second := exchange(tr, http.MethodPost, testURL, strings.NewReader("second"))
++		secondID := conn.stream(t)
++		third := exchange(tr, http.MethodPost, testURL, strings.NewReader("third"))
++		thirdID := conn.stream(t)
++
++		time.Sleep(15 * time.Second)
++		conn.headers(t, firstID)
++		conn.data(t, firstID, false, "progress")
++		time.Sleep(19 * time.Second)
++		synctest.Wait()
++		conn.noPing(t)
++		for range 8 {
++			packet := <-conn.pings
++			synctest.Wait()
++			conn.noPing(t)
++			if err := conn.frames.WritePing(true, packet); err != nil {
++				t.Fatal(err)
++			}
++		}
++		conn.data(t, firstID, true, "-done")
++		conn.headers(t, secondID)
++		conn.data(t, secondID, true, "second")
++		conn.headers(t, thirdID)
++		conn.data(t, thirdID, true, "third")
++		checkReply(t, first, "progress-done")
++		checkReply(t, second, "second")
++		checkReply(t, third, "third")
++		if got := peer.dials.Load(); got != 1 {
++			t.Fatalf("dials = %d, want one shared TLS connection", got)
++		}
++	})
++}
++
++func TestHTTP2MissedPingClosesOnlyTheDeadConnection(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		peer := newWirePeer(t)
++		tr := peer.transport()
++		defer tr.CloseIdleConnections()
++		tr.readIdle, tr.pingFor = 20*time.Millisecond, 10*time.Millisecond
++
++		first := exchange(tr, http.MethodPost, testURL, strings.NewReader("first"))
++		dead := <-peer.dialed
++		firstID := dead.stream(t)
++		dead.headers(t, firstID) // One request has already started streaming.
++		dead.data(t, firstID, false, "partial")
++		second := exchange(tr, http.MethodPost, testURL, strings.NewReader("second"))
++		dead.stream(t)
++		third := exchange(tr, http.MethodPost, testURL, strings.NewReader("third"))
++		dead.stream(t)
++
++		// An unrelated channel uses its own transport and already has an
++		// open streaming response in this process.
++		other := newWirePeer(t)
++		healthy := other.transport()
++		defer healthy.CloseIdleConnections()
++		unrelated := exchange(healthy, http.MethodPost, testURL, strings.NewReader("healthy"))
++		live := <-other.dialed
++		liveID := live.stream(t)
++		live.headers(t, liveID)
++		live.data(t, liveID, false, "before,")
++
++		at := time.Now()
++		<-dead.pings
++		synctest.Wait()
++		dead.noPing(t)
++		<-dead.closed
++		if elapsed := time.Since(at); elapsed != 30*time.Millisecond {
++			t.Fatalf("dead connection closed after %v, want 20ms + 10ms", elapsed)
++		}
++		for i, pending := range []<-chan reply{first, second, third} {
++			if got := <-pending; got.err == nil {
++				t.Fatalf("hung stream %d returned success: %+v", i, got)
++			}
++		}
++		live.data(t, liveID, true, "after")
++		checkReply(t, unrelated, "before,after")
++		if other.dials.Load() != 1 {
++			t.Fatal("unrelated stream was reconnected")
++		}
++
++		done := exchange(tr, http.MethodGet, testURL, nil)
++		replacement := <-peer.dialed
++		id := replacement.stream(t)
++		replacement.headers(t, id)
++		replacement.data(t, id, true, "recovered")
++		checkReply(t, done, "recovered")
++		if got := peer.dials.Load(); got != 2 {
++			t.Fatalf("dials = %d, want the dead socket and its replacement", got)
++		}
++	})
++}
++
++func TestHTTP2ShortModeAndPoolRetirementDrainActiveStreams(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		peer := newWirePeer(t)
++		tr := peer.transport()
++		short := peer.transport()
++		short.pool = (*config.Config)(nil).ResolveAntigravityPoolSettings()
++		for _, transport := range []*antigravityRoundTripper{tr, short} {
++			done := exchange(transport, http.MethodGet, testURL, nil)
++			conn := <-peer.dialed
++			id := conn.stream(t)
++			if transport == tr {
++				tr.retire()
++				synctest.Wait()
++				select {
++				case <-conn.closed:
++					t.Fatal("pool retirement aborted an active stream")
++				default:
++				}
++			}
++			conn.headers(t, id)
++			conn.data(t, id, true, "complete")
++			checkReply(t, done, "complete")
++			synctest.Wait()
++			select {
++			case <-conn.closed:
++			default:
++				t.Fatal("completed stream left an idle connection in a retired or short-mode pool")
++			}
++			conn.noPing(t)
++		}
++	})
++}
++
++func TestProxyCONNECTBlackHoleFailsTheCoalescedDialAndClosesSocket(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	connect := make(chan struct{})
++	closed := make(chan error, 1)
++	go func() {
++		conn, err := listener.Accept()
++		if err != nil {
++			closed <- err
++			return
++		}
++		defer conn.Close()
++		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
++		reader := bufio.NewReader(conn)
++		req, err := http.ReadRequest(reader)
++		if err != nil {
++			closed <- err
++			return
++		}
++		if req.Method != http.MethodConnect || req.Host != "upstream.test:443" {
++			closed <- fmt.Errorf("unexpected proxy request %s %s", req.Method, req.Host)
++			return
++		}
++		close(connect)
++		_, err = reader.ReadByte()
++		closed <- err
++	}()
++
++	tr := newRoundTripper(roundTripperKey{proxy: "http://" + listener.Addr().String()})
++	tr.dialLimit = 500 * time.Millisecond
++	var calls atomic.Int32
++	dialer := tr.dial
++	tr.dial = dialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
++		calls.Add(1)
++		return dialer.DialContext(ctx, network, addr)
++	})
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	at := time.Now()
++	begin := func() <-chan error {
++		result := make(chan error, 1)
++		go func() {
++			req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
++			if err == nil {
++				_, err = tr.RoundTrip(req)
++			}
++			result <- err
++		}()
++		return result
++	}
++	first := begin()
++	select {
++	case <-connect:
++	case err := <-closed:
++		t.Fatalf("proxy did not receive CONNECT: %v", err)
++	case <-ctx.Done():
++		t.Fatal("proxy did not receive CONNECT")
++	}
++	second, third := begin(), begin()
++	for _, result := range []<-chan error{first, second, third} {
++		if err := <-result; !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("request error = %v, want dial deadline", err)
++		}
++	}
++	if elapsed := time.Since(at); elapsed > 2*time.Second || calls.Load() != 1 {
++		t.Fatalf("coalesced CONNECT calls = %d in %v", calls.Load(), elapsed)
++	}
++	if err := <-closed; err != io.EOF {
++		t.Fatalf("proxy socket read error = %v, want EOF", err)
++	}
++}
++
++func TestDialDeadlineCoversTLSAndPeerPreface(t *testing.T) {
++	for _, stage := range []string{"TLS", "preface"} {
++		t.Run(stage, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				peer := newWirePeer(t)
++				tr := peer.transport()
++				tr.dialLimit = 15 * time.Millisecond
++				closed := make(chan error, 1)
++				tr.dial = dialFunc(func(context.Context, string, string) (net.Conn, error) {
++					client, server := net.Pipe()
++					go func() {
++						defer server.Close()
++						var reader io.Reader = server
++						if stage == "preface" {
++							reader = tls.Server(server, peer.cfg)
++						}
++						// Drain whatever the client sends, without replying.
++						_, err := io.Copy(io.Discard, reader)
++						closed <- err
++					}()
++					return client, nil
++				})
++				at := time.Now()
++				reply := <-exchange(tr, http.MethodGet, testURL, nil)
++				if !errors.Is(reply.err, context.DeadlineExceeded) || time.Since(at) != tr.dialLimit {
++					t.Fatalf("%s deadline = %v after %v", stage, reply.err, time.Since(at))
++				}
++				<-closed
++			})
++		})
++	}
++}
++
++func TestALPNFallbackUsesTheFirstRealDialAndCanUpgradeOnNextDial(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		peer := newWirePeer(t)
++		tr := peer.transport()
++		defer tr.CloseIdleConnections()
++		h2Dial := tr.dial
++		var calls atomic.Int32
++		observed := make(chan []string, 1)
++		serverResult := make(chan error, 1)
++		tr.dial = dialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
++			if calls.Add(1) > 1 {
++				return h2Dial.DialContext(ctx, network, addr)
++			}
++			client, server := net.Pipe()
++			go func() {
++				defer server.Close()
++				cfg := peer.cfg.Clone()
++				cfg.NextProtos = []string{"http/1.1"}
++				cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
++					observed <- hello.SupportedProtos
++					return nil, nil
++				}
++				conn := tls.Server(server, cfg)
++				_, err := http.ReadRequest(bufio.NewReader(conn))
++				if err == nil {
++					_, err = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nh1")
++				}
++				serverResult <- err
++			}()
++			return client, nil
++		})
++		checkReply(t, exchange(tr, http.MethodGet, testURL, nil), "h1")
++		if err := <-serverResult; err != nil {
++			t.Fatal(err)
++		}
++		if got := strings.Join(<-observed, ","); got != "h2,http/1.1" {
++			t.Fatalf("TLS ClientHello ALPN = %s", got)
++		}
++		if calls.Load() != 1 {
++			t.Fatal("HTTP/1.1 fallback redialed")
++		}
++
++		done := exchange(tr, http.MethodGet, testURL, nil)
++		conn := <-peer.dialed
++		id := conn.stream(t)
++		conn.headers(t, id)
++		conn.data(t, id, true, "h2")
++		checkReply(t, done, "h2")
++		if calls.Load() != 2 {
++			t.Fatal("HTTP/2 upgrade did not use exactly one new connection")
++		}
++	})
++}
++
++func TestHTTP2WriteStallFailsBeforeReadProbe(t *testing.T) {
++	peer := newWirePeer(t)
++	tr := peer.transport()
++	if tr.secure.WriteByteTimeout != 15*time.Second {
++		t.Fatalf("default write timeout = %v", tr.secure.WriteByteTimeout)
++	}
++	// The HTTP/2 writer's contended mutex prevents synctest from advancing
++	// its virtual clock. Use a scaled deadline and real local sockets here.
++	const budget = 25 * time.Millisecond
++	tr.secure.WriteByteTimeout = budget
++	unblock := make(chan struct{})
++	defer close(unblock)
++	tr.dial = dialFunc(func(context.Context, string, string) (net.Conn, error) {
++		client, server := net.Pipe()
++		go func() {
++			defer server.Close()
++			conn := tls.Server(server, peer.cfg)
++			if _, err := io.CopyN(io.Discard, conn, int64(len(http2.ClientPreface))); err != nil {
++				return
++			}
++			frames := http2.NewFramer(conn, conn)
++			for range 2 {
++				if _, err := frames.ReadFrame(); err != nil {
++					return
++				}
++			}
++			if err := frames.WriteSettings(); err != nil {
++				return
++			}
++			// Stop draining the socket so the next write reaches its deadline.
++			<-unblock
++		}()
++		return client, nil
++	})
++	at := time.Now()
++	done := exchange(tr, http.MethodGet, testURL, nil)
++	select {
++	case got := <-done:
++		if got.err == nil || time.Since(at) < budget {
++			t.Fatalf("write stall = %+v after %v, want a %v timeout", got, time.Since(at), budget)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("stalled write did not return within its timeout")
++	}
++}
+diff --git a/internal/api/server_reload.go b/internal/api/server_reload.go
+index 632f62e..126580b 100644
+--- a/internal/api/server_reload.go
++++ b/internal/api/server_reload.go
+@@ -6 +5,0 @@ import (
+-	"reflect"
+@@ -130 +129,2 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
+-	if oldCfg != nil && !reflect.DeepEqual(oldCfg.Antigravity.ConnectionPool, cfg.Antigravity.ConnectionPool) {
++	if oldCfg != nil && (oldCfg.ResolveAntigravityPoolSettings() != cfg.ResolveAntigravityPoolSettings() ||
++		oldCfg.ProxyURL != cfg.ProxyURL || oldCfg.TLSHandshakeTimeout() != cfg.TLSHandshakeTimeout()) {
+diff --git a/internal/api/server_test.go b/internal/api/server_test.go
+index b0c2dea..a0adaa9 100644
+--- a/internal/api/server_test.go
++++ b/internal/api/server_test.go
+@@ -26,0 +27 @@ import (
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitytls"
+@@ -3063,5 +3064,3 @@ func TestUpdateClientsContext_AntigravityConnectionPoolPurgesTransports(t *testi
+-	req := httptest.NewRequest(http.MethodGet, srv.URL, nil)
+-	_, _ = exec.HttpRequest(context.Background(), testAuth, req)
+-
+-	if executor.AntigravityTransportsLen() == 0 {
+-		t.Fatal("expected Antigravity transports to be cached before hot reload")
++	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
++	if err != nil {
++		t.Fatal(err)
+@@ -3068,0 +3068,6 @@ func TestUpdateClientsContext_AntigravityConnectionPoolPurgesTransports(t *testi
++	resp, err := exec.HttpRequest(context.Background(), testAuth, req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = resp.Body.Close()
++	probePool := antigravitytls.RoundTripper("management:hot-reload-test-auth", "", &cfg1)
+@@ -3080,0 +3086,3 @@ func TestUpdateClientsContext_AntigravityConnectionPoolPurgesTransports(t *testi
++	if antigravitytls.RoundTripper("management:hot-reload-test-auth", "", &cfg1) == probePool {
++		t.Fatal("reload did not detach the native TLS pool with the old settings")
++	}
+diff --git a/internal/cache/bounded_lru.go b/internal/cache/bounded_lru.go
+index a50c69a..11b33e0 100644
+--- a/internal/cache/bounded_lru.go
++++ b/internal/cache/bounded_lru.go
+@@ -101,0 +102,22 @@ func (cache *BoundedLRU[K, V]) Len() int {
++
++// DeleteMatching detaches matching entries before invoking eviction callbacks.
++func (cache *BoundedLRU[K, V]) DeleteMatching(match func(K) bool) {
++	cache.mu.Lock()
++	var removed []boundedLRUEntry[K, V]
++	for element := cache.order.Front(); element != nil; {
++		next := element.Next()
++		entry := element.Value.(boundedLRUEntry[K, V])
++		if match(entry.key) {
++			delete(cache.entries, entry.key)
++			cache.order.Remove(element)
++			removed = append(removed, entry)
++		}
++		element = next
++	}
++	cache.mu.Unlock()
++	if cache.onEvict != nil {
++		for _, entry := range removed {
++			cache.onEvict(entry.key, entry.value)
++		}
++	}
++}
+diff --git a/internal/config/antigravity_pool.go b/internal/config/antigravity_pool.go
+new file mode 100644
+index 0000000..a0cf37b
+--- /dev/null
++++ b/internal/config/antigravity_pool.go
+@@ -0,0 +1,57 @@
++package config
++
++import (
++	"strings"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	AntigravityDefaultMaxIdleConnsPerHost = 2
++	AntigravityDefaultIdleConnTimeout     = 30 * time.Second
++	AntigravityMaxIdleConnTimeout         = 210 * time.Second
++	antigravityMaxIdleConnsPerHost        = 100
++)
++
++// AntigravityPoolSettings is the effective configuration used in pool keys.
++// A negative max idle count disables idle reuse, with no idle timer needed.
++type AntigravityPoolSettings struct {
++	IdleConnTimeout     time.Duration
++	MaxIdleConnsPerHost int
++}
++
++func (cfg *Config) ResolveAntigravityPoolSettings() AntigravityPoolSettings {
++	short := AntigravityPoolSettings{MaxIdleConnsPerHost: -1}
++	if cfg == nil {
++		return short
++	}
++	pool := cfg.Antigravity.ConnectionPool
++	if pool.Enabled == nil || !*pool.Enabled {
++		return short
++	}
++	settings := AntigravityPoolSettings{
++		MaxIdleConnsPerHost: AntigravityDefaultMaxIdleConnsPerHost,
++		IdleConnTimeout:     AntigravityDefaultIdleConnTimeout,
++	}
++	if raw := strings.TrimSpace(pool.IdleConnTimeout); raw != "" {
++		timeout, err := time.ParseDuration(raw)
++		switch {
++		case err != nil:
++			log.Warnf("antigravity: invalid idle-conn-timeout %q: %v, using default %v", raw, err, settings.IdleConnTimeout)
++		case timeout <= 0:
++			return short
++		default:
++			settings.IdleConnTimeout = min(timeout, AntigravityMaxIdleConnTimeout)
++		}
++	}
++	if pool.MaxIdleConnsPerHost != nil {
++		switch maxIdle := *pool.MaxIdleConnsPerHost; {
++		case maxIdle < 0:
++			return short
++		case maxIdle > 0:
++			settings.MaxIdleConnsPerHost = min(maxIdle, antigravityMaxIdleConnsPerHost)
++		}
++	}
++	return settings
++}
+diff --git a/sdk/proxyutil/proxy.go b/sdk/proxyutil/proxy.go
+index e83c214..8c513d0 100644
+--- a/sdk/proxyutil/proxy.go
++++ b/sdk/proxyutil/proxy.go
+@@ -214,0 +215,6 @@ func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
++	return BuildDialerWithTLSHandshakeTimeout(raw, 0)
++}
++
++// BuildDialerWithTLSHandshakeTimeout also bounds the TLS handshake to an HTTPS proxy.
++// The caller's context still limits the entire proxy exchange.
++func BuildDialerWithTLSHandshakeTimeout(raw string, timeout time.Duration) (proxy.Dialer, Mode, error) {
+@@ -227 +233 @@ func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
+-			return &httpConnectDialer{proxyURL: setting.URL, dialer: proxy.Direct}, setting.Mode, nil
++			return &httpConnectDialer{proxyURL: setting.URL, dialer: proxy.Direct, tlsTimeout: timeout}, setting.Mode, nil
+@@ -240,3 +246,4 @@ type httpConnectDialer struct {
+-	proxyURL  *url.URL
+-	dialer    proxy.Dialer
+-	tlsConfig *tls.Config
++	proxyURL   *url.URL
++	dialer     proxy.Dialer
++	tlsConfig  *tls.Config
++	tlsTimeout time.Duration
+@@ -286,2 +293,9 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, addr strin
+-		if errHandshake := tlsConn.HandshakeContext(ctx); errHandshake != nil {
+-			if errClose := conn.Close(); errClose != nil {
++		handshakeCtx := ctx
++		cancelHandshake := func() {}
++		if d.tlsTimeout > 0 {
++			handshakeCtx, cancelHandshake = context.WithTimeout(ctx, d.tlsTimeout)
++		}
++		errHandshake := tlsConn.HandshakeContext(handshakeCtx)
++		cancelHandshake()
++		if errHandshake != nil {
++			if errClose := proxyConn.Close(); errClose != nil {
+@@ -391,0 +406,3 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
++
++// NetConn exposes the connection underlying the buffered CONNECT reader.
++func (c *bufferedConn) NetConn() net.Conn { return c.Conn }
