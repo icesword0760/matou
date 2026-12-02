@@ -16,7 +16,7 @@ use matou_native_core::{
     skin_pack::{
         InstallConflictPolicy, SkinPackErrorKind, ThemeConfig, ThemePreferenceValue,
         delete_skin_pack, install_skin_pack, parse_and_validate_skin_pack, read_theme_config,
-        skins_directory, write_theme_config,
+        rename_skin_pack, skins_directory, write_theme_config,
     },
 };
 use matou_native_desktop::{
@@ -83,6 +83,101 @@ fn load(manager: &mut SkinManager, root: &Path, system: WindowAppearance) -> Ski
     let config = read_theme_config(root).unwrap();
     let reply = manager.request(&config, system).scan(root, 2.);
     manager.apply(reply)
+}
+
+#[test]
+fn renaming_active_skin_reloads_the_library_poster_and_export_together() {
+    let root = SkinRoot::new();
+    let root = root.0.as_path();
+    install_skin_pack(root, ID, FIXTURE, InstallConflictPolicy::Reject).unwrap();
+    let config = ThemeConfig {
+        preference: ThemePreferenceValue::Dark,
+        active_skin: Some(ID.into()),
+    };
+    write_theme_config(root, &config).unwrap();
+    let mut manager = SkinManager::new(AppTheme::Light);
+    load(&mut manager, root, WindowAppearance::Light);
+    let original = manager.active().clone();
+    let watcher = SkinWatcher::new(root).unwrap();
+
+    let name = "星夜 🪐";
+    manager.update_installed_skin(rename_skin_pack(root, ID, name).unwrap());
+    assert_eq!(manager.installed()[0].manifest.as_ref().unwrap().name, name);
+    wait_for_directory_change(&watcher);
+    assert_eq!(
+        load(&mut manager, root, WindowAppearance::Light),
+        SkinLoadOutcome::Ready {
+            changed: true,
+            removed_skin: None,
+        }
+    );
+    assert_eq!(read_theme_config(root).unwrap(), config);
+    let active = manager.active();
+    assert_eq!(active.id, original.id);
+    assert_eq!(active.display_name, name);
+    assert_eq!(active.palette, original.palette);
+    let export = active.raw_validated_zip.as_deref().unwrap();
+    assert_eq!(
+        *export,
+        fs::read(skins_directory(root).join(format!("{ID}.matouskin"))).unwrap()
+    );
+    assert_eq!(
+        parse_and_validate_skin_pack(ID, export)
+            .unwrap()
+            .manifest
+            .name,
+        name
+    );
+    let layout = PosterLayout::Landscape16x9;
+    assert_ne!(
+        render_skin_poster_png(&original, layout).unwrap(),
+        render_skin_poster_png(active, layout).unwrap(),
+    );
+}
+
+#[test]
+fn stretch_warning_keeps_a_real_package_installable() {
+    let root = SkinRoot::new();
+    let bytes = with_manifest(|original| {
+        let mut manifest: serde_json::Value = serde_json::from_slice(original).unwrap();
+        manifest["decorations"]["sidebar"][0]["fit"] = "fill".into();
+        manifest["extensions"] = serde_json::json!({
+            "layers": {"topbar_bg": [{"src": "assets/art.svg", "fit": "fill"}]}
+        });
+        serde_json::to_vec(&manifest).unwrap()
+    });
+    let preview = parse_and_validate_skin_pack(ID, &bytes).unwrap();
+    assert_eq!(
+        preview.audit.stretch_warnings,
+        ["decorations.sidebar[0]", "extensions.layers.topbar_bg[0]",]
+    );
+    assert_eq!(
+        install_skin_pack(&root.0, ID, &bytes, InstallConflictPolicy::Reject).unwrap(),
+        ID
+    );
+}
+
+#[test]
+fn desktop_skin_stretch_audit_when_supplied() {
+    let Some(directory) = std::env::var_os("MATOU_SKIN_TEST_DESKTOP_DIR") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    for id in [
+        "starry-night",
+        "gintama",
+        "naruto",
+        "natsume",
+        "unit-02-ref",
+    ] {
+        let bytes = fs::read(directory.join(format!("{id}.matouskin"))).unwrap();
+        let pack = parse_and_validate_skin_pack(id, &bytes).unwrap();
+        assert!(
+            pack.audit.stretch_warnings.is_empty(),
+            "{id}: {:?}",
+            pack.audit.stretch_warnings
+        );
+    }
 }
 
 #[test]

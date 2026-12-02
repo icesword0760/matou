@@ -3211,6 +3211,113 @@ mod system_notification_tests {
     }
 
     #[test]
+    fn skin_rename_uses_card_controls_and_escape_keeps_settings_open() {
+        use super::{RuntimeCommands, Workspace};
+        use gpui::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext, px, size};
+        use matou_native_core::skin_pack::{
+            InstallConflictPolicy, install_skin_pack, load_installed_skin, read_theme_config,
+        };
+
+        const SKIN_ID: &str = "crimson-02";
+        const FIXTURE: &[u8] = include_bytes!("../fixtures/skins/crimson-02.matouskin");
+        let root = std::env::temp_dir().join(format!("matou-skin-rename-{}", uuid::Uuid::new_v4()));
+        install_skin_pack(&root, SKIN_ID, FIXTURE, InstallConflictPolicy::Reject).unwrap();
+        // The test window has no platform handle. Exercise the settings UI
+        // with a library skin while the official appearance stays applied.
+        let config = read_theme_config(&root).unwrap();
+
+        let (_events, incoming) = async_channel::unbounded();
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|window, cx| {
+            let mut workspace = Workspace::with_launch_options(
+                RuntimeCommands::for_test(),
+                incoming,
+                window,
+                cx,
+                None,
+            );
+            workspace.domain_ready = true;
+            workspace.data_root = Some(root.clone());
+            workspace.theme_config = config.clone();
+            let initial = workspace
+                .skins
+                .request(&config, window.appearance())
+                .scan(&root, 1.);
+            workspace.skins.apply(initial);
+            workspace
+        });
+        let window = AnyWindowHandle::from(handle);
+        app.simulate_window_resize(window, size(px(1200.), px(960.)));
+        handle
+            .update(&mut app, |workspace, window, cx| {
+                workspace.open_appearance_settings(window, cx);
+            })
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(window, &app);
+        let draw = |app: &mut TestAppContext| {
+            window
+                .update(app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+        };
+        draw(&mut app);
+        let pencil = visual.debug_bounds("skin-rename-crimson-02").unwrap();
+        assert_eq!(pencil.size.width, px(22.));
+        let click_pencil = |visual: &mut VisualTestContext| {
+            let pencil = visual.debug_bounds("skin-rename-crimson-02").unwrap();
+            visual.simulate_mouse_move(pencil.center(), None, Modifiers::none());
+            visual.simulate_click(pencil.center(), Modifiers::none());
+        };
+        click_pencil(&mut visual);
+        draw(&mut app);
+        assert!(visual.debug_bounds("skin-rename-save-crimson-02").is_some());
+        app.simulate_keystrokes(window, "backspace enter");
+        draw(&mut app);
+        assert!(visual.debug_bounds("skin-rename-error").is_some());
+        app.simulate_keystrokes(window, "escape");
+        draw(&mut app);
+        handle
+            .update(&mut app, |workspace, window, cx| {
+                assert!(workspace.settings.is_some());
+                assert!(window.focused(cx).is_some());
+            })
+            .unwrap();
+        assert_eq!(
+            load_installed_skin(&root, SKIN_ID).unwrap().raw_zip_bytes,
+            FIXTURE
+        );
+
+        // Escape returned focus to the pencil. Enter starts a new edit with
+        // the original name selected, so typing replaces the entire value.
+        app.simulate_keystrokes(window, "enter n e w enter");
+        app.run_until_parked();
+        handle
+            .update(&mut app, |workspace, _, _| {
+                assert!(workspace.settings.is_some());
+                assert!(workspace.skin().id.is_none());
+                assert_eq!(
+                    workspace.skins.installed()[0]
+                        .manifest
+                        .as_ref()
+                        .unwrap()
+                        .name,
+                    "new"
+                );
+            })
+            .unwrap();
+        assert_eq!(load_installed_skin(&root, SKIN_ID).unwrap().manifest.name, "new");
+        app.simulate_keystrokes(window, "escape");
+        handle
+            .update(&mut app, |workspace, _, _| {
+                assert!(workspace.settings.is_none());
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn notification_sound_settings_and_footer_share_writable_state() {
         use super::{RuntimeCommands, SettingsShellEvent, Workspace};
         use gpui::TestAppContext;
@@ -5243,6 +5350,11 @@ impl Workspace {
                         this.reload_skin(window, cx);
                     }
                 }
+                SettingsShellEvent::SkinRenamed(entry) => {
+                    this.skins.update_installed_skin((**entry).clone());
+                    this.reload_skin(window, cx);
+                    cx.notify();
+                }
                 SettingsShellEvent::DeleteSkin(id) => {
                     let result = if this.is_read_only() {
                         Err(this
@@ -5607,6 +5719,7 @@ impl Workspace {
         let theme = self.theme_palette().terminal;
         for (session_id, terminal) in &self.terminals {
             terminal.update(cx, |terminal, cx| {
+                terminal.set_bottom_corner_radius(session_terminal_radius(self.skin()));
                 terminal.set_skin(self.skin().clone(), cx)
             });
             self.send_terminal_theme(session_id, theme);
@@ -5742,7 +5855,10 @@ impl Workspace {
         let Some((settings, _)) = self.settings.take() else {
             return;
         };
-        settings.update(cx, |shell, cx| shell.close_subscription_page(window, cx));
+        settings.update(cx, |shell, cx| {
+            shell.appearance.clear_name_edit();
+            shell.close_subscription_page(window, cx);
+        });
         self.sync_terminal_input(window, cx);
         let focus = self
             .active_level_focus()
@@ -8340,7 +8456,7 @@ impl Workspace {
             let owner = cx.weak_entity();
             let terminal = cx.new(|cx| {
                 let mut surface = TerminalSurface::new(cx)
-                    .with_canvas_inset()
+                    .with_canvas_inset(self.main_theme_window)
                     .with_link_handler(move |url, window, cx| {
                         // Terminal output can contain either a reference or an OAuth link.
                         let source = if matches!(
@@ -8355,6 +8471,7 @@ impl Workspace {
                             this.open_external_link(url, source, window, cx)
                         });
                     });
+                surface.set_bottom_corner_radius(session_terminal_radius(self.skin()));
                 surface.set_skin(self.skin().clone(), cx);
                 surface.set_font_size(self.terminal_font_size, cx);
                 surface.begin_transport_generation(self.runtime_generation, cx);
@@ -25508,6 +25625,15 @@ fn session_card_radius(skin: &ResolvedSkin) -> Pixels {
     } else {
         CARD_RADIUS
     }
+}
+
+fn session_terminal_radius(skin: &ResolvedSkin) -> Pixels {
+    let half_border = if skin.is_custom {
+        px(skin.card_states.border_width * 0.5)
+    } else {
+        px(0.)
+    };
+    (session_card_radius(skin) - half_border).max(px(0.))
 }
 
 fn skin_card_edge(skin: &ResolvedSkin, focused: bool, unread: bool) -> (u32, u32) {

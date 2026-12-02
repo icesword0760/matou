@@ -1097,36 +1097,61 @@ fn paint_image(
 /// A fill element occupying its parent's rectangle. GPUI handles the rounded
 /// clip for both native gradients and cached raster sprites.
 pub fn paint_skin_fill(fill: &SkinFill, radius: f32) -> AnyElement {
-    paint_fill(fill, radius, false, false)
+    paint_fill(fill, radius, false, RoundedEdges::Both)
 }
 
 pub fn paint_adaptive_skin_fill(fill: &SkinFill, radius: f32) -> AnyElement {
-    paint_fill(fill, radius, true, false)
+    paint_fill(fill, radius, true, RoundedEdges::Both)
 }
 
 pub fn paint_card_header_fill(fill: &SkinFill, radius: f32) -> AnyElement {
-    paint_fill(fill, radius, false, true)
+    paint_fill(fill, radius, false, RoundedEdges::Top)
 }
 
-fn clip_corners(bounds: Bounds<Pixels>, radius: f32, top_only: bool) -> Corners<Pixels> {
+pub fn paint_card_body_fill(fill: &SkinFill, radius: f32) -> AnyElement {
+    paint_fill(fill, radius, false, RoundedEdges::Bottom)
+}
+
+#[derive(Clone, Copy)]
+enum RoundedEdges {
+    Both,
+    Top,
+    Bottom,
+}
+
+/// The same clip used by card body fills, decorations and solid terminal quads.
+pub fn card_body_corners(bounds: Bounds<Pixels>, radius: Pixels) -> Corners<Pixels> {
+    clip_corners(bounds, radius.into(), RoundedEdges::Bottom)
+}
+
+fn clip_corners(bounds: Bounds<Pixels>, radius: f32, edges: RoundedEdges) -> Corners<Pixels> {
     let radius = px(radius
         .max(0.)
-        .min(f32::from(bounds.size.width.min(bounds.size.height)) / 2.));
-    let bottom = if top_only { px(0.) } else { radius };
+        .min(f32::from(bounds.size.width.min(bounds.size.height)).max(0.) / 2.));
+    let top = if matches!(edges, RoundedEdges::Bottom) {
+        px(0.)
+    } else {
+        radius
+    };
+    let bottom = if matches!(edges, RoundedEdges::Top) {
+        px(0.)
+    } else {
+        radius
+    };
     Corners {
-        top_left: radius,
-        top_right: radius,
+        top_left: top,
+        top_right: top,
         bottom_left: bottom,
         bottom_right: bottom,
     }
 }
 
-fn paint_fill(fill: &SkinFill, radius: f32, adaptive: bool, top_only: bool) -> AnyElement {
+fn paint_fill(fill: &SkinFill, radius: f32, adaptive: bool, edges: RoundedEdges) -> AnyElement {
     let skin_fill = fill.clone();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let corners = clip_corners(bounds, radius, top_only);
+            let corners = clip_corners(bounds, radius, edges);
             let background = match &skin_fill {
                 SkinFill::Solid(color) => rgba(*color).into(),
                 SkinFill::LinearGradient { angle_deg, stops } => {
@@ -1254,7 +1279,7 @@ pub fn render_decoration_layers(
     layers: &[ResolvedDecorationLayer],
     container_clip: bool,
 ) -> AnyElement {
-    render_layers(layers, container_clip, false, 0., false)
+    render_layers(layers, container_clip, false, 0., RoundedEdges::Both)
 }
 
 /// A paint-only overlay clipped to the shell's exact rounded rectangle.
@@ -1262,11 +1287,15 @@ pub fn render_rounded_decoration_layers(
     layers: &[ResolvedDecorationLayer],
     radius: f32,
 ) -> AnyElement {
-    render_layers(layers, true, false, radius, false)
+    render_layers(layers, true, false, radius, RoundedEdges::Both)
 }
 
 pub fn render_card_header_layers(layers: &[ResolvedDecorationLayer], radius: f32) -> AnyElement {
-    render_layers(layers, true, false, radius, true)
+    render_layers(layers, true, false, radius, RoundedEdges::Top)
+}
+
+pub fn render_card_body_layers(layers: &[ResolvedDecorationLayer], radius: f32) -> AnyElement {
+    render_layers(layers, true, false, radius, RoundedEdges::Bottom)
 }
 
 fn render_layers(
@@ -1274,13 +1303,13 @@ fn render_layers(
     container_clip: bool,
     fit_topbar: bool,
     radius: f32,
-    top_only: bool,
+    edges: RoundedEdges,
 ) -> AnyElement {
     let layers = layers.to_vec();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let corners = clip_corners(bounds, radius, top_only);
+            let corners = clip_corners(bounds, radius, edges);
             let mask = container_clip.then_some(ContentMask { bounds });
             window.with_content_mask(mask, |window| {
                 let dpi = window.scale_factor();
@@ -1410,7 +1439,7 @@ pub fn render_topbar_trailing_decal(
         .filter(|layer| fits_decal(layer, free))
         .cloned()
         .collect();
-    (!visible.is_empty()).then(|| render_layers(&visible, true, true, 0., false))
+    (!visible.is_empty()).then(|| render_layers(&visible, true, true, 0., RoundedEdges::Both))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1704,6 +1733,30 @@ pub fn render_notification_drawer_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_body_rounds_only_the_bottom_and_clamps_to_both_dimensions() {
+        for (width, height, expected) in [(60., 30., 13.), (60., 8., 4.), (6., 40., 3.)] {
+            let bounds = Bounds::new(point(px(7.), px(11.)), size(px(width), px(height)));
+            let body = card_body_corners(bounds, px(13.));
+            assert_eq!(
+                body,
+                Corners {
+                    top_left: px(0.),
+                    top_right: px(0.),
+                    bottom_left: px(expected),
+                    bottom_right: px(expected),
+                }
+            );
+            assert_eq!(clip_corners(bounds, 13., RoundedEdges::Bottom), body);
+            let header = clip_corners(bounds, 13., RoundedEdges::Top);
+            assert_eq!(
+                (header.top_left, header.bottom_right),
+                (px(expected), px(0.))
+            );
+            assert_eq!(card_body_corners(bounds, px(0.)), Corners::default());
+        }
+    }
 
     const COLOR_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20">
         <path d="M0 0H10V20H0Z" fill="#ff0000"/>

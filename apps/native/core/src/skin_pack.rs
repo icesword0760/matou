@@ -845,6 +845,7 @@ pub struct SkinAuditReport {
     pub security_ok: bool,
     pub zone_coverage: (usize, usize),
     pub contrast_warnings: Vec<ContrastWarning>,
+    pub stretch_warnings: Vec<String>,
     pub unknown_override_paths: Vec<String>,
     pub asset_statuses: Vec<AssetStatus>,
 }
@@ -1387,26 +1388,26 @@ fn json_error(error: serde_json::Error) -> SkinPackError {
         .detail(error)
 }
 
-fn locate_json_value(error: SkinPackError, source: &str, path: &[&str]) -> SkinPackError {
-    fn find<'a>(source: &'a str, path: &[&str]) -> Option<&'a str> {
-        let mut value: &RawValue = serde_json::from_str(source).ok()?;
-        for segment in path {
-            let json = value.get();
-            value = if json.starts_with('[') {
-                let index: usize = segment.parse().ok()?;
-                *serde_json::from_str::<Vec<&RawValue>>(json)
-                    .ok()?
-                    .get(index)?
-            } else {
-                *serde_json::from_str::<HashMap<String, &RawValue>>(json)
-                    .ok()?
-                    .get(*segment)?
-            };
-        }
-        Some(value.get())
+fn raw_json_value<'a>(source: &'a str, path: &[&str]) -> Option<&'a str> {
+    let mut value: &RawValue = serde_json::from_str(source).ok()?;
+    for segment in path {
+        let json = value.get();
+        value = if json.starts_with('[') {
+            let index: usize = segment.parse().ok()?;
+            *serde_json::from_str::<Vec<&RawValue>>(json)
+                .ok()?
+                .get(index)?
+        } else {
+            *serde_json::from_str::<HashMap<String, &RawValue>>(json)
+                .ok()?
+                .get(*segment)?
+        };
     }
+    Some(value.get())
+}
 
-    match find(source, path) {
+fn locate_json_value(error: SkinPackError, source: &str, path: &[&str]) -> SkinPackError {
+    match raw_json_value(source, path) {
         Some(value) => error.offset(source, value.as_ptr() as usize - source.as_ptr() as usize),
         None => error,
     }
@@ -2237,6 +2238,7 @@ pub fn parse_and_validate_skin_pack(
             .iter()
             .filter_map(ContrastPair::warning)
             .collect(),
+        stretch_warnings: stretch_warnings(&manifest),
         unknown_override_paths: manifest
             .overrides
             .keys()
@@ -2252,6 +2254,49 @@ pub fn parse_and_validate_skin_pack(
         raw_zip_bytes: bytes.to_vec(),
         audit,
     })
+}
+
+fn stretch_warnings(manifest: &SkinManifest) -> Vec<String> {
+    fn append(
+        warnings: &mut Vec<String>,
+        path: &str,
+        fits: impl IntoIterator<Item = Option<DecorationFit>>,
+    ) {
+        for (index, fit) in fits.into_iter().enumerate() {
+            if fit == Some(DecorationFit::Fill) {
+                warnings.push(format!("{path}[{index}]"));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for (slot, layers) in [
+        ("sidebar", &manifest.decorations.sidebar),
+        ("canvas", &manifest.decorations.canvas),
+    ] {
+        append(
+            &mut warnings,
+            &format!("decorations.{slot}"),
+            layers.iter().map(|layer| layer.fit),
+        );
+    }
+    append(
+        &mut warnings,
+        "decorations.notification_drawer",
+        manifest
+            .decorations
+            .notification_drawer
+            .iter()
+            .map(|layer| layer.layer.fit),
+    );
+    for (slot, layers) in manifest.extensions.layers.slots() {
+        append(
+            &mut warnings,
+            &format!("extensions.layers.{slot}"),
+            layers.iter().map(|layer| layer.fit),
+        );
+    }
+    warnings
 }
 
 const BLACK: u32 = 0x000000ff;
@@ -2646,16 +2691,23 @@ fn repair_color(pair: &ContrastPair) -> Result<u32, SkinPackError> {
     Err(error)
 }
 
-fn original_manifest(pack: &ValidatedSkinPack) -> Result<Value, SkinPackError> {
+fn original_manifest_bytes(pack: &ValidatedSkinPack) -> Result<Vec<u8>, SkinPackError> {
     let mut archive = open_zip(&pack.raw_zip_bytes)?;
     for index in 0..archive.len() {
         let file = archive.by_index(index).map_err(invalid_zip)?;
         if normalize_archive_path(file.name()).as_deref() == Some(MANIFEST_FILE) {
-            return serde_json::from_reader(file.take(MAX_UNCOMPRESSED_BYTES as u64 + 1))
-                .map_err(json_error);
+            let mut bytes = Vec::new();
+            file.take(MAX_UNCOMPRESSED_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(invalid_zip)?;
+            return Ok(bytes);
         }
     }
     Err(invalid_zip("validated manifest entry is missing"))
+}
+
+fn original_manifest(pack: &ValidatedSkinPack) -> Result<Value, SkinPackError> {
+    serde_json::from_slice(&original_manifest_bytes(pack)?).map_err(json_error)
 }
 
 fn repack(
@@ -2663,12 +2715,21 @@ fn repack(
     id: &str,
     manifest: &Value,
 ) -> Result<ValidatedSkinPack, SkinPackError> {
+    let manifest = serde_json::to_vec_pretty(manifest).map_err(json_error)?;
+    repack_manifest_bytes(pack, id, &manifest)
+}
+
+fn repack_manifest_bytes(
+    pack: &ValidatedSkinPack,
+    id: &str,
+    manifest: &[u8],
+) -> Result<ValidatedSkinPack, SkinPackError> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     writer
         .start_file(MANIFEST_FILE, options)
         .map_err(invalid_zip)?;
-    serde_json::to_writer_pretty(&mut writer, manifest).map_err(json_error)?;
+    writer.write_all(manifest).map_err(invalid_zip)?;
     let mut archive = open_zip(&pack.raw_zip_bytes)?;
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index).map_err(invalid_zip)?;
@@ -2720,6 +2781,8 @@ pub struct InstalledSkinEntry {
     pub audit: Option<SkinAuditReport>,
     pub error: Option<SkinPackError>,
 }
+
+static SKIN_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn skins_directory(data_root: &Path) -> PathBuf {
     data_root.join("skins")
@@ -2809,6 +2872,60 @@ pub fn load_installed_skin(data_root: &Path, id: &str) -> Result<ValidatedSkinPa
     load_skin_file(&skin_path(&directory, id), id)
 }
 
+pub fn rename_skin_pack(
+    data_root: &Path,
+    id: &str,
+    new_name: &str,
+) -> Result<InstalledSkinEntry, SkinPackError> {
+    if !is_valid_skin_id(id) {
+        return Err(invalid_id(id));
+    }
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        let (zh, en) = if trimmed.is_empty() {
+            ("请输入皮肤名称。", "Enter a skin name.")
+        } else {
+            (
+                "皮肤名称最多 80 个字符。",
+                "A skin name can have at most 80 characters.",
+            )
+        };
+        return Err(SkinPackError::new(SkinPackErrorKind::InvalidManifest, zh, en).field("name"));
+    }
+    let _guard = SKIN_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let directory = skins_directory(data_root);
+    check_directory(&directory).map_err(SkinPackError::io)?;
+    let path = skin_path(&directory, id);
+    let pack = load_skin_file(&path, id)?;
+    let pack = if pack.manifest.name == trimmed {
+        pack
+    } else {
+        let bytes = original_manifest_bytes(&pack)?;
+        let source = text_entry(MANIFEST_FILE, &bytes, SkinPackErrorKind::InvalidManifest)?;
+        let name =
+            raw_json_value(source, &["name"]).ok_or_else(|| manifest_error().field("name"))?;
+        let start = name.as_ptr() as usize - source.as_ptr() as usize;
+        let end = start + name.len();
+        // Preserve the original JSON bytes outside the top-level name value.
+        let replacement = serde_json::to_string(trimmed).map_err(json_error)?;
+        let mut rewritten = source.to_owned();
+        rewritten.replace_range(start..end, &replacement);
+        let updated = repack_manifest_bytes(&pack, id, rewritten.as_bytes())?;
+        require_regular_file(&path).map_err(SkinPackError::io)?;
+        atomic_write(&path, &updated.raw_zip_bytes, true).map_err(SkinPackError::io)?;
+        updated
+    };
+    Ok(InstalledSkinEntry {
+        id: pack.id,
+        path,
+        manifest: Some(pack.manifest),
+        audit: Some(pack.audit),
+        error: None,
+    })
+}
+
 /// Includes damaged packs with their diagnostics so the host can show a failed
 /// reload and retain the last validated skin it is already displaying.
 pub fn list_installed_skins(data_root: &Path) -> Vec<InstalledSkinEntry> {
@@ -2863,6 +2980,9 @@ pub fn install_skin_pack(
     conflict: InstallConflictPolicy,
 ) -> Result<String, SkinPackError> {
     let pack = parse_and_validate_skin_pack(target_id, raw_bytes)?;
+    let _guard = SKIN_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let directory = ensure_skins_directory(data_root).map_err(SkinPackError::io)?;
 
     // Match names case-insensitively even on case-sensitive volumes.
@@ -2926,6 +3046,9 @@ pub fn delete_skin_pack(data_root: &Path, id: &str) -> io::Result<()> {
     if !is_valid_skin_id(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, invalid_id(id)));
     }
+    let _skin_guard = SKIN_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let directory = skins_directory(data_root);
     check_directory(&directory)?;
     let path = skin_path(&directory, id);
@@ -3239,11 +3362,15 @@ History inherits the terminal. Popover inherits the settings card. The drawer in
 | `scale` | 缩放比例 / Scale factor |
 | `offset` | `[x, y]`，逻辑像素，可为负 / Signed logical px |
 | `opacity` | 0–1 的不透明度 / Opacity |
-| `fit` | `contain` / `cover` / `fill` |
+| `fit` | `contain`（等比完整显示）/ `cover`（等比填满裁切）/ `fill`（可非等比拉伸） |
 | `fade_bottom` | `{"start":0.5,"end":1}`，0 ≤ start < end ≤ 1，从起点到底部逐渐降低图像 alpha / Normalized alpha fade |
 | `tint` | `{"color":"#7F1C19","strength":0.25}`，强度 0–1 / Tint color and strength |
 
 用带透明底的立绘。淡出直接作用于图像 alpha，适配任意背景。用多色 SVG 绘制铭牌。给顶栏和设置页装饰留出 `min_free_width`，空间不足时装饰隐藏。
+
+人物、枝叶、海浪、旋涡、油画等具象插画禁止使用 `fit: "fill"`，窗口宽高比变化时会压扁或拉长。局部插画只设一边尺寸，或用 `contain`。满幅铺底用 `cover`，需要保住构图重点时，在下方 `extensions.layers` 中配合 `focal_point`。
+
+Never use `fit: "fill"` for recognizable artwork such as people, foliage, waves, swirls, or paintings. Set one dimension or use `contain` for spot art. Use `cover` with `focal_point` in `extensions.layers` for full-bleed art.
 
 ## 双向兼容扩展 / Compatible extensions
 
@@ -3306,6 +3433,10 @@ Ship readable legacy colors and art in `zones` and `decorations`. A v2 reader th
 | `fade` | `top`、`bottom`、`left`、`right` 可独立声明 `{"start":0.8,"end":1}`。每边按从对边到本边的可见坐标计算，0 ≤ start < end ≤ 1，四边 alpha 相乘 |
 | `fade_bottom` | 可沿用旧底部淡出写法。`fade.bottom` 同时存在时优先使用 |
 | `min_free_width`, `margin_right` | 可选非负逻辑像素。指定最小宽度时，空间不足或图层连同右边距放不下时隐藏 |
+
+人物、枝叶、海浪、旋涡、油画等具象插画禁止使用 `fit: "fill"`。局部插画只设一边尺寸或用 `contain`，满幅铺底用 `cover` + `focal_point` 保住构图重点。
+
+Never use `fit: "fill"` for recognizable artwork such as people, foliage, waves, swirls, or paintings. Set one dimension or use `contain` for spot art. Use `cover` + `focal_point` for full-bleed art.
 
 `extensions.window_chrome.macos_traffic_lights` 可用 `"light"` 或 `"dark"` 为 macOS 窗控提供色调提示。省略时由客户端采样背景。
 
@@ -3726,6 +3857,8 @@ mod tests {
     #[test]
     fn generated_guide_contains_a_valid_dual_compatible_manifest() {
         let doc = render_skin_spec(Path::new("/matou"));
+        assert_eq!(doc.matches("具象插画禁止使用 `fit: \"fill\"`").count(), 2);
+        assert!(doc.contains("`cover` + `focal_point`"));
         for slot in ExtendedLayersSpec::SLOTS {
             assert!(doc.contains(&format!("`{slot}`")), "{slot}");
         }
@@ -3755,6 +3888,129 @@ mod tests {
             pack.audit.contrast_warnings.is_empty(),
             "{:?}",
             pack.audit.contrast_warnings
+        );
+    }
+
+    #[test]
+    fn rename_replaces_only_the_top_level_name_and_publishes_a_new_file() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = r##"{
+  "schema": "matou-skin/v2",
+  "id": "declared-id",
+  "na\u006de" : "Old name",
+  "zones": {"terminal": {"background": "#332211"}},
+  "tokens": { "radius_md" : 1.3e1, "future_token": "\u2605" },
+  "extensions": {"future": { "name": "Old name", "value": 1.00 }},
+  "unknown": {"name": "Old name", "items": [ true, null, 3 ]}
+}
+"##;
+        let png = png_pixel();
+        let assets = [
+            ("assets/art.png", png.as_slice()),
+            ("assets/extra.json", br#"{"note":"Keep me"}"#.as_slice()),
+        ];
+        let original = zip_entries(&[(MANIFEST_FILE, manifest.as_bytes()), assets[0], assets[1]]);
+        install_skin_pack(root.path(), ID, &original, InstallConflictPolicy::Reject).unwrap();
+        let directory = skins_directory(root.path());
+        let path = skin_path(&directory, ID);
+        let before = root.path().join("original-link");
+        fs::hard_link(&path, &before).unwrap();
+        let config = ThemeConfig {
+            active_skin: Some(ID.into()),
+            ..ThemeConfig::default()
+        };
+        write_theme_config(root.path(), &config).unwrap();
+
+        let name = "星夜 🪐 \"引号\" \\";
+        let entry = rename_skin_pack(root.path(), ID, &format!("  {name}  ")).unwrap();
+        assert_eq!(entry.id, ID);
+        assert_eq!(entry.path, path);
+        assert_eq!(entry.manifest.unwrap().name, name);
+        assert_eq!(read_theme_config(root.path()).unwrap(), config);
+        let updated = load_installed_skin(root.path(), ID).unwrap();
+        assert_eq!(updated.manifest.id.as_deref(), Some("declared-id"));
+        let expected = manifest.replacen("\"Old name\"", &serde_json::to_string(name).unwrap(), 1);
+        assert_eq!(
+            original_manifest_bytes(&updated).unwrap(),
+            expected.as_bytes()
+        );
+        for (asset, bytes) in assets {
+            assert_eq!(updated.assets[asset], bytes);
+        }
+        assert_eq!(fs::read(before).unwrap(), original);
+        assert_eq!(fs::read(&path).unwrap(), updated.raw_zip_bytes);
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn invalid_skin_renames_leave_the_original_bytes_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let original = archive(&manifest(json!({})), &[]);
+        install_skin_pack(root.path(), ID, &original, InstallConflictPolicy::Reject).unwrap();
+        let path = skin_path(&skins_directory(root.path()), ID);
+        for name in ["  ", &"🪐".repeat(81)] {
+            let error = rename_skin_pack(root.path(), ID, name).unwrap_err();
+            assert_eq!(error.kind, SkinPackErrorKind::InvalidManifest);
+            assert_eq!(error.field_path.as_deref(), Some("name"));
+            assert_ne!(error.message_zh, error.message_en);
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        assert_eq!(
+            rename_skin_pack(root.path(), "../outside", "Valid")
+                .unwrap_err()
+                .kind,
+            SkinPackErrorKind::InvalidId
+        );
+        assert_eq!(
+            rename_skin_pack(root.path(), "missing", "Valid")
+                .unwrap_err()
+                .kind,
+            SkinPackErrorKind::Io
+        );
+        rename_skin_pack(root.path(), ID, &"🪐".repeat(80)).unwrap();
+        fs::write(&path, b"broken").unwrap();
+        assert_eq!(
+            rename_skin_pack(root.path(), ID, "Valid").unwrap_err().kind,
+            SkinPackErrorKind::InvalidZip
+        );
+        assert_eq!(fs::read(path).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn stretch_audit_reports_explicit_fill_paths_and_keeps_import_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let mut skin = manifest(json!({}));
+        skin["decorations"] = json!({
+            "sidebar": [{"src": "art.png"}, {"src": "art.png", "fit": "fill"}],
+            "canvas": [{"src": "art.png", "fit": "contain"}],
+            "notification_drawer": [{"src": "art.png", "kind": "footer-decal", "fit": "fill"}]
+        });
+        skin["extensions"] = json!({"layers": {
+            "topbar_bg": [{"src": "art.png", "fit": "fill"}],
+            "terminal_bg": [{"src": "art.png", "fit": "cover"}]
+        }});
+        let png = png_pixel();
+        let bytes = archive(&skin, &[("art.png", &png)]);
+        install_skin_pack(root.path(), ID, &bytes, InstallConflictPolicy::Reject).unwrap();
+        let installed = load_installed_skin(root.path(), ID).unwrap();
+        assert!(installed.audit.security_ok);
+        assert_eq!(
+            installed.audit.stretch_warnings,
+            [
+                "decorations.sidebar[1]",
+                "decorations.notification_drawer[0]",
+                "extensions.layers.topbar_bg[0]",
+            ]
+        );
+        skin["decorations"]["sidebar"][1]["fit"] = json!("contain");
+        skin["decorations"]["notification_drawer"][0]["fit"] = json!("cover");
+        skin["extensions"]["layers"]["topbar_bg"][0]["fit"] = json!("cover");
+        let no_stretch =
+            parse_and_validate_skin_pack(ID, &archive(&skin, &[("art.png", &png)])).unwrap();
+        assert!(no_stretch.audit.stretch_warnings.is_empty());
+        assert_eq!(
+            installed.audit.contrast_warnings,
+            no_stretch.audit.contrast_warnings
         );
     }
 

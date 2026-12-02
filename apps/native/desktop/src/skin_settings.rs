@@ -16,11 +16,15 @@ use matou_native_core::{
         SKIN_SPEC_FILE, SkinAuditReport, SkinPackErrorKind, ThemeConfig, ValidatedSkinPack,
         auto_brighten_skin_pack, build_agent_skin_prompt, delete_skin_pack, install_skin_pack,
         is_valid_skin_id, load_installed_skin, parse_and_validate_skin_pack, read_theme_config,
-        skins_directory,
+        rename_skin_pack, skins_directory,
     },
 };
 
-use super::{FocusRingStyle, SettingsShell, SettingsShellEvent, wire_button_with_ring};
+use super::{FocusRingStyle, SettingsShell, SettingsShellEvent, icon, wire_button_with_ring};
+use crate::{
+    rename_input::{RenameInput, RenameInputEvent},
+    workspace::CardTooltip,
+};
 use matou_native_desktop::{
     skin_decorations::{
         ResolvedDecorationLayer, paint_card_header_fill, paint_skin_fill,
@@ -40,11 +44,11 @@ pub(crate) fn delete_installed_skin(root: &Path, id: &str) -> io::Result<ThemeCo
 fn export_bytes(
     root: &Path,
     id: &str,
-    active: &ResolvedSkin,
+    source: Option<&ResolvedSkin>,
     locale: InterfaceLocale,
 ) -> Result<Arc<Vec<u8>>, String> {
-    if active.id.as_deref() == Some(id)
-        && let Some(bytes) = &active.raw_validated_zip
+    if let Some(source) = source.filter(|skin| skin.id.as_deref() == Some(id))
+        && let Some(bytes) = &source.raw_validated_zip
     {
         return Ok(Arc::clone(bytes));
     }
@@ -404,6 +408,14 @@ enum ButtonTone {
     Danger,
 }
 
+struct SkinNameEdit {
+    id: String,
+    input: Entity<RenameInput>,
+    pencil_focus: FocusHandle,
+    error: Option<String>,
+    _subscription: Subscription,
+}
+
 pub(crate) struct SkinSettings {
     pub(crate) root: Option<PathBuf>,
     config: ThemeConfig,
@@ -416,6 +428,8 @@ pub(crate) struct SkinSettings {
     return_focus: Option<FocusHandle>,
     button_focus: RefCell<HashMap<ElementId, FocusHandle>>,
     modal_buttons: RefCell<Vec<FocusHandle>>,
+    name_edit: Option<SkinNameEdit>,
+    rename_pending: bool,
 }
 
 impl SkinSettings {
@@ -432,6 +446,8 @@ impl SkinSettings {
             return_focus: None,
             button_focus: RefCell::new(HashMap::new()),
             modal_buttons: RefCell::new(Vec::new()),
+            name_edit: None,
+            rename_pending: false,
         }
     }
 
@@ -457,6 +473,153 @@ impl SkinSettings {
 
     pub(crate) fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    pub(crate) fn clear_name_edit(&mut self) {
+        self.name_edit = None;
+    }
+
+    pub(crate) fn cancel_name_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) -> bool {
+        let Some(edit) = self.name_edit.take() else {
+            return false;
+        };
+        window.focus(&edit.pencil_focus);
+        cx.notify();
+        true
+    }
+
+    fn edit_name(
+        &mut self,
+        id: &str,
+        pencil_focus: FocusHandle,
+        skin: &ResolvedSkin,
+        locale: InterfaceLocale,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) {
+        if self.rename_pending || self.busy || self.modal_open() {
+            return;
+        }
+        let Some(manifest) = self.library.iter().find_map(|(entry, _)| {
+            (entry.id == id)
+                .then_some(entry.manifest.as_ref())
+                .flatten()
+        }) else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            let mut input = RenameInput::new(manifest.name.clone(), cx);
+            input.search_style = true;
+            input.placeholder = locale.text("皮肤名称", "Skin name").into();
+            let colors = skin.popover_input();
+            input.text_color = Some(rgba(colors.text));
+            input.placeholder_color = Some(rgba(colors.placeholder));
+            input.set_popover_skin(skin);
+            input
+        });
+        let subscription =
+            cx.subscribe_in(&input, window, |shell, _, event, window, cx| match event {
+                RenameInputEvent::Changed => {
+                    if let Some(edit) = &mut shell.appearance.name_edit {
+                        edit.error = None;
+                        cx.notify();
+                    }
+                }
+                RenameInputEvent::Confirm => shell.save_skin_name(window, cx),
+                RenameInputEvent::Cancel => {
+                    shell.appearance.cancel_name_edit(window, cx);
+                }
+            });
+        let focus = input.read(cx).focus.clone();
+        window.focus(&focus);
+        self.name_edit = Some(SkinNameEdit {
+            id: id.into(),
+            input,
+            pencil_focus,
+            error: None,
+            _subscription: subscription,
+        });
+        cx.notify();
+        // Dispatch after the editor is mounted so the field receives its usual
+        // Select All shortcut and uses the same selection semantics as typing.
+        window.defer(cx, move |window, cx| {
+            if focus.is_focused(window) {
+                let shortcut = if cfg!(target_os = "macos") {
+                    "cmd-a"
+                } else {
+                    "ctrl-a"
+                };
+                window.dispatch_keystroke(Keystroke::parse(shortcut).unwrap(), cx);
+            }
+        });
+    }
+
+    pub(super) fn save_name(
+        &mut self,
+        locale: InterfaceLocale,
+        window: &mut Window,
+        cx: &mut Context<SettingsShell>,
+    ) {
+        if self.rename_pending || self.busy || self.modal_open() {
+            return;
+        }
+        let (Some(root), Some(edit)) = (self.root.clone(), self.name_edit.as_mut()) else {
+            return;
+        };
+        let input = edit.input.read(cx);
+        if input.composing() {
+            return;
+        }
+        let name = input.text.clone();
+        let id = edit.id.clone();
+        let editing = edit.input.downgrade();
+        edit.error = None;
+        self.rename_pending = true;
+        let job = cx
+            .background_executor()
+            .spawn(async move { rename_skin_pack(&root, &id, &name) });
+        cx.notify();
+        cx.spawn_in(window, async move |shell, cx| {
+            let result = job.await;
+            let _ = cx.update(|window, cx| {
+                shell.update(cx, |shell, cx| {
+                    let state = &mut shell.appearance;
+                    state.rename_pending = false;
+                    let same_edit = state
+                        .name_edit
+                        .as_ref()
+                        .is_some_and(|edit| editing.upgrade().as_ref() == Some(&edit.input));
+                    match result {
+                        Ok(renamed) => {
+                            if let Some((entry, _)) = state
+                                .library
+                                .iter_mut()
+                                .find(|(entry, _)| entry.id == renamed.id)
+                            {
+                                *entry = renamed.clone();
+                            }
+                            if same_edit {
+                                state.cancel_name_edit(window, cx);
+                            }
+                            cx.emit(SettingsShellEvent::SkinRenamed(Box::new(renamed)));
+                        }
+                        Err(error) if same_edit => {
+                            if let Some(edit) = &mut state.name_edit {
+                                edit.error = Some(error.diagnostic(locale));
+                                window.focus(&edit.input.read(cx).focus);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn report(
@@ -494,6 +657,15 @@ impl SkinSettings {
         window: &mut Window,
         cx: &mut Context<SettingsShell>,
     ) {
+        if self
+            .name_edit
+            .as_ref()
+            .is_some_and(|edit| edit.input.read(cx).focus.is_focused(window))
+        {
+            self.cancel_name_edit(window, cx);
+        } else {
+            self.clear_name_edit();
+        }
         self.return_focus = window.focused(cx);
         self.modal_focus = cx.focus_handle();
         self.notice = None;
@@ -721,7 +893,13 @@ impl SkinSettings {
         window: &mut Window,
         cx: &mut Context<SettingsShell>,
     ) {
-        let source = (active.id.as_deref() == Some(&id)).then_some(active);
+        // A rename reaches the library as soon as the file is published. If
+        // the workspace is still reloading, load the renamed pack for sharing.
+        let current_name = self.reload_error.is_some()
+            || self
+                .installed_name(&id)
+                .is_none_or(|name| name == active.display_name);
+        let source = (active.id.as_deref() == Some(&id) && current_name).then_some(active);
         self.open_modal(
             SkinModal::Share {
                 id,
@@ -831,7 +1009,6 @@ impl SkinSettings {
     fn share_file(
         &mut self,
         action: FileAction,
-        active: Arc<ResolvedSkin>,
         locale: InterfaceLocale,
         cx: &mut Context<SettingsShell>,
     ) {
@@ -885,7 +1062,9 @@ impl SkinSettings {
                 cx.background_executor()
                     .spawn(async move {
                         let bytes = match action {
-                            FileAction::Package => export_bytes(&root, &id, &active, locale)?,
+                            FileAction::Package => {
+                                export_bytes(&root, &id, source.as_deref(), locale)?
+                            }
                             _ => Arc::new(
                                 render_skin_poster_png(
                                     source.as_deref().ok_or_else(|| {
@@ -1322,7 +1501,12 @@ impl SkinSettings {
         cx: &mut Context<SettingsShell>,
     ) -> Div {
         let name = if skin.is_custom {
-            skin.display_name.clone()
+            skin.id
+                .as_deref()
+                .filter(|_| self.reload_error.is_none())
+                .and_then(|id| self.installed_name(id))
+                .unwrap_or(&skin.display_name)
+                .to_owned()
         } else {
             locale.text("官方默认外观", "Official appearance").into()
         };
@@ -1341,7 +1525,8 @@ impl SkinSettings {
                     .child(title(name))
                     .child(badge(skin, locale.text("使用中", "In use"), false)),
             );
-        let enabled = self.root.is_some() && !self.busy && !self.modal_open();
+        let enabled =
+            self.root.is_some() && !self.busy && !self.modal_open() && !self.rename_pending;
         if let Some(id) = &skin.id {
             let asset_count = self
                 .library
@@ -1387,6 +1572,9 @@ impl SkinSettings {
             ));
         }
         card(skin)
+            .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
+                shell.appearance.cancel_name_edit(window, cx);
+            }))
             .flex()
             .gap(px(13.))
             .p(px(12.))
@@ -1439,6 +1627,7 @@ impl SkinSettings {
                             self.root.is_some() && !self.busy && !self.modal_open(),
                             cx,
                             move |shell, _, cx| {
+                                shell.appearance.clear_name_edit();
                                 shell.appearance.notice = None;
                                 cx.emit(SettingsShellEvent::SaveTheme(preference));
                             },
@@ -1446,6 +1635,14 @@ impl SkinSettings {
                     }),
                 ),
             )
+    }
+
+    fn installed_name(&self, id: &str) -> Option<&str> {
+        self.library
+            .iter()
+            .find(|(entry, _)| entry.id == id)
+            .and_then(|(entry, _)| entry.manifest.as_ref())
+            .map(|manifest| manifest.name.as_str())
     }
 
     fn gallery(
@@ -1508,58 +1705,190 @@ impl SkinSettings {
                             .child(muted(skin, locale.text("无法预览", "Preview unavailable"))),
                     );
                 }
-                let name = entry
-                    .manifest
-                    .as_ref()
-                    .map_or_else(|| id.clone(), |manifest| manifest.name.clone());
                 let button_id = SharedString::from(format!("skin-apply-{id}"));
                 let apply_id = id.clone();
-                item.child(
-                    div()
-                        .flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .justify_between()
-                        .child(title(name).min_w_0().truncate())
-                        .when(current, |row| {
-                            row.child(badge(skin, locale.text("使用中", "In use"), false))
-                        }),
-                )
-                .when(entry.error.is_some(), |card| {
-                    card.child(muted(
-                        skin,
-                        locale.text("文件体检失败", "Package validation failed"),
-                    ))
-                })
+                item.child(self.skin_name(skin, locale, entry, current, enabled, cx))
+                    .when(entry.error.is_some(), |card| {
+                        card.child(muted(
+                            skin,
+                            locale.text("文件体检失败", "Package validation failed"),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .child(self.button(
+                                skin,
+                                button_id,
+                                locale.text("应用皮肤", "Apply skin"),
+                                ButtonTone::Neutral,
+                                enabled && !current && thumbnail.is_some(),
+                                cx,
+                                move |shell, _, cx| {
+                                    shell.appearance.clear_name_edit();
+                                    shell.appearance.notice = None;
+                                    cx.emit(SettingsShellEvent::SelectSkin(Some(apply_id.clone())));
+                                },
+                            ))
+                            .child(self.share_button(
+                                skin,
+                                &id,
+                                false,
+                                locale,
+                                enabled && !self.rename_pending && (current || thumbnail.is_some()),
+                                cx,
+                            ))
+                            .child(self.delete_button(
+                                skin,
+                                &id,
+                                false,
+                                locale,
+                                enabled && !self.rename_pending,
+                                cx,
+                            )),
+                    )
+            }))
+            .child(drop_card)
+    }
+
+    fn skin_name(
+        &self,
+        skin: &Arc<ResolvedSkin>,
+        locale: InterfaceLocale,
+        entry: &InstalledSkinEntry,
+        current: bool,
+        enabled: bool,
+        cx: &mut Context<SettingsShell>,
+    ) -> Div {
+        let id = &entry.id;
+        if let Some(edit) = self.name_edit.as_ref().filter(|edit| edit.id == *id) {
+            let colors = skin.popover_input();
+            let save = self.name_action(
+                skin,
+                SharedString::from(format!("skin-rename-save-{id}")).into(),
+                locale.text("保存名称", "Save name"),
+                "✓".into_any_element(),
+                enabled && !self.rename_pending,
+                |shell, window, cx| shell.save_skin_name(window, cx),
+                cx,
+            );
+            let cancel = self.name_action(
+                skin,
+                SharedString::from(format!("skin-rename-cancel-{id}")).into(),
+                locale.text("取消改名", "Cancel rename"),
+                "×".into_any_element(),
+                true,
+                |shell, window, cx| {
+                    shell.appearance.cancel_name_edit(window, cx);
+                },
+                cx,
+            );
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap(px(4.))
-                        .child(self.button(
-                            skin,
-                            button_id,
-                            locale.text("应用皮肤", "Apply skin"),
-                            ButtonTone::Neutral,
-                            enabled && !current && thumbnail.is_some(),
-                            cx,
-                            move |shell, _, cx| {
-                                shell.appearance.notice = None;
-                                cx.emit(SettingsShellEvent::SelectSkin(Some(apply_id.clone())));
-                            },
-                        ))
-                        .child(self.share_button(
-                            skin,
-                            &id,
-                            false,
-                            locale,
-                            enabled && (current || thumbnail.is_some()),
-                            cx,
-                        ))
-                        .child(self.delete_button(skin, &id, false, locale, enabled, cx)),
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .bg(rgba(colors.background))
+                                .border_1()
+                                .border_color(rgba(colors.focus_border))
+                                .child(edit.input.clone()),
+                        )
+                        .child(save)
+                        .child(cancel),
                 )
-            }))
-            .child(drop_card)
+                .children(edit.error.as_ref().map(|error| {
+                    status_note(skin, error.clone(), true)
+                        .debug_selector(|| "skin-rename-error".into())
+                }));
+        }
+        let mut row = div().flex().gap(px(4.)).items_center().min_w_0();
+        if let Some(manifest) = &entry.manifest {
+            let button_id: ElementId = SharedString::from(format!("skin-rename-{id}")).into();
+            let id = id.clone();
+            let button = self.name_action(
+                skin,
+                button_id.clone(),
+                locale.text("重命名皮肤", "Rename skin"),
+                icon("pencil", 12., skin.palette.workspace.muted >> 8).into_any_element(),
+                enabled && !self.rename_pending,
+                move |shell, window, cx| {
+                    let focus = shell.appearance.button_focus.borrow()[&button_id].clone();
+                    shell
+                        .appearance
+                        .edit_name(&id, focus, &shell.skin, shell.locale, window, cx);
+                },
+                cx,
+            );
+            row = row
+                .child(title(manifest.name.clone()).min_w_0().truncate())
+                .child(button);
+        } else {
+            row = row.child(title(id.clone()).min_w_0().truncate());
+        }
+        row.children(current.then(|| {
+            badge(skin, locale.text("使用中", "In use"), false)
+                .ml_auto()
+                .flex_none()
+        }))
+    }
+
+    fn name_action(
+        &self,
+        skin: &ResolvedSkin,
+        id: ElementId,
+        label: &'static str,
+        glyph: AnyElement,
+        enabled: bool,
+        action: impl Fn(&mut SettingsShell, &mut Window, &mut Context<SettingsShell>) + 'static,
+        cx: &mut Context<SettingsShell>,
+    ) -> Stateful<Div> {
+        let color = skin.settings_ext.secondary_btn_hover_bg;
+        let button = div()
+            .debug_selector(|| id.to_string())
+            .id(id.clone())
+            .size(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .text_size(px(14.))
+            .text_color(rgba(skin.settings_ext.secondary_btn_text))
+            .child(glyph);
+        if !enabled {
+            return button.opacity(0.55);
+        }
+        let focus = self
+            .button_focus
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let button = button
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgba(color)))
+            .tooltip(move |_, cx| cx.new(|_| CardTooltip(label.into())).into());
+        wire_button_with_ring(
+            button,
+            &focus,
+            5.,
+            true,
+            FocusRingStyle::Themed(skin.palette.workspace.accent_line),
+            action,
+            cx,
+        )
     }
 
     fn share_button(
@@ -2068,7 +2397,15 @@ impl SkinSettings {
                             }
                         }))));
         }
-        details
+        details.children((!audit.stretch_warnings.is_empty()).then(|| {
+            card(skin).p(px(7.)).flex().flex_col().gap(px(4.))
+                .child(title(locale.text("装饰可能变形", "Decorations may stretch")))
+                .child(muted(skin, locale.text(
+                    "以下图层使用了 fit: \"fill\"，不同窗口比例下可能被压扁或拉长。可改用 contain、cover，或只设一边尺寸。",
+                    "These layers use fit: \"fill\" and may stretch as the window shape changes. Try contain, cover, or specifying just one dimension.",
+                )).whitespace_normal())
+                .children(audit.stretch_warnings.iter().map(|path| muted(skin, path.clone())))
+        }))
     }
 
     fn import_button(
@@ -2231,7 +2568,6 @@ impl SkinSettings {
                 ButtonTone::Primary,
             ),
         };
-        let skin_owned = Arc::clone(skin);
         self.button(
             skin,
             id,
@@ -2239,11 +2575,7 @@ impl SkinSettings {
             tone,
             enabled && !self.busy,
             cx,
-            move |shell, _, cx| {
-                shell
-                    .appearance
-                    .share_file(action, Arc::clone(&skin_owned), shell.locale, cx)
-            },
+            move |shell, _, cx| shell.appearance.share_file(action, shell.locale, cx),
         )
     }
 }
@@ -2617,11 +2949,11 @@ mod tests {
             resolve_custom_skin(load_installed_skin(&root, "orbit").unwrap(), 1, 1.).unwrap();
         fs::write(skins_directory(&root).join("orbit.matouskin"), b"broken").unwrap();
         assert_eq!(
-            &*export_bytes(&root, "orbit", &skin, InterfaceLocale::English).unwrap(),
+            &*export_bytes(&root, "orbit", Some(&skin), InterfaceLocale::English).unwrap(),
             &bytes
         );
         let builtin = resolve_builtin_skin(AppTheme::Light, 0);
-        assert!(export_bytes(&root, "orbit", &builtin, InterfaceLocale::English).is_err());
+        assert!(export_bytes(&root, "orbit", Some(&builtin), InterfaceLocale::English).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

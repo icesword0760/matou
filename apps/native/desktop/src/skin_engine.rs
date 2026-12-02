@@ -1675,6 +1675,16 @@ impl SkinManager {
         &self.installed
     }
 
+    pub fn update_installed_skin(&mut self, entry: InstalledSkinEntry) {
+        match self
+            .installed
+            .binary_search_by(|installed| installed.id.cmp(&entry.id))
+        {
+            Ok(index) => self.installed[index] = entry,
+            Err(index) => self.installed.insert(index, entry),
+        }
+    }
+
     /// Allocate a sequence before dispatching to the background executor.
     pub fn request(
         &mut self,

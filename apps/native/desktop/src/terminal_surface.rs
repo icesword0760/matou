@@ -1,4 +1,6 @@
-use matou_native_desktop::skin_decorations::{paint_skin_fill, render_decoration_layers};
+use matou_native_desktop::skin_decorations::{
+    card_body_corners, paint_card_body_fill, render_card_body_layers,
+};
 use matou_native_desktop::skin_engine::{ResolvedSkin, resolve_builtin_skin};
 use matou_native_desktop::theme_tokens::AppTheme;
 use std::{
@@ -18,7 +20,7 @@ use gpui::{
     App, Bounds, ContentMask, Context, CursorStyle as PointerStyle, DispatchPhase,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
     Font, FontStyle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, ShapedLine, SharedString,
+    PaintQuad, ParentElement, Pixels, Point, Render, ScrollWheelEvent, ShapedLine, SharedString,
     StatefulInteractiveElement, Styled, Task, TextRun, UTF16Selection, Window, canvas, div, fill,
     font, point, prelude::FluentBuilder, px, rgb, rgba, size,
 };
@@ -417,6 +419,8 @@ pub struct TerminalSurface {
     font_size: u8,
     metrics: Metrics,
     vertical_inset: Pixels,
+    canvas_window: Option<gpui::AnyWindowHandle>,
+    bottom_corner_radius: Pixels,
     last_dimensions: Option<Dimensions>,
     screen: Option<Screen>,
     resize_frames: Option<ResizeFrames>,
@@ -591,6 +595,8 @@ impl TerminalSurface {
             font_size: DEFAULT_TERMINAL_FONT_SIZE,
             metrics,
             vertical_inset: DEFAULT_VERTICAL_INSET,
+            canvas_window: None,
+            bottom_corner_radius: px(0.),
             last_dimensions: None,
             screen: None,
             resize_frames: None,
@@ -642,9 +648,23 @@ impl TerminalSurface {
         }
     }
 
-    pub(crate) fn with_canvas_inset(mut self) -> Self {
+    pub(crate) fn with_canvas_inset(mut self, window: gpui::AnyWindowHandle) -> Self {
         self.vertical_inset = CANVAS_VERTICAL_INSET;
+        self.canvas_window = Some(window);
         self
+    }
+
+    pub fn set_bottom_corner_radius(&mut self, radius: Pixels) {
+        self.bottom_corner_radius = radius.max(px(0.));
+    }
+
+    pub(crate) fn bottom_corner_radius_in(&self, window: gpui::AnyWindowHandle) -> Pixels {
+        // The detached view renders the same entity in a separate window.
+        if self.canvas_window.is_none_or(|canvas| canvas == window) {
+            self.bottom_corner_radius
+        } else {
+            px(0.)
+        }
     }
 
     pub(crate) fn with_link_handler(
@@ -1659,6 +1679,7 @@ impl TerminalSurface {
                                 snapshot_rows,
                                 None,
                                 snapshot_paper,
+                                None,
                                 window,
                                 cx,
                             );
@@ -2658,6 +2679,7 @@ impl TerminalSurface {
         &mut self,
         entity: Entity<Self>,
         bounds: Bounds<Pixels>,
+        surface_bounds: Bounds<Pixels>,
         history_cover: Option<Bounds<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2686,8 +2708,13 @@ impl TerminalSurface {
             BACKGROUND_PROBE.set(Some(Some(background)));
         }
         let paper = self.skin.uses_terminal_background(background);
+        let radius = self.bottom_corner_radius_in(window.window_handle());
         if !paper {
-            window.paint_quad(fill(bounds, rgb(background)));
+            // Keep the ordinary terminal's inset, including legacy skins and
+            // application-supplied background colors, inside the card's arc.
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                window.paint_quad(terminal_background_quad(surface_bounds, background, radius));
+            });
         }
         // The history list and the surviving input rows share the viewport paper.
         // The opaque legacy history list already hides the grid behind it.
@@ -2764,6 +2791,7 @@ impl TerminalSurface {
                     rows,
                     show_cursor.then_some(focused),
                     paper,
+                    Some((surface_bounds, radius)),
                     window,
                     cx,
                 );
@@ -2833,6 +2861,7 @@ impl TerminalSurface {
         rows: usize,
         cursor_focus: Option<bool>,
         paper: bool,
+        bottom_clip: Option<(Bounds<Pixels>, Pixels)>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2855,138 +2884,144 @@ impl TerminalSurface {
             .take(rows)
             .enumerate()
         {
-            let hidden = hidden_hint.as_ref().filter(|hint| hint.row == row);
-            let hidden_bg = hidden.map(|hint| {
-                hint.columns
-                    .start
-                    .checked_sub(1)
-                    .and_then(|col| cells.get(col))
-                    .or_else(|| cells.get(hint.columns.end))
-                    .map_or((screen.background, false), |cell| {
-                        (
-                            cell_colors(cell, screen).1,
-                            cell_has_explicit_background(cell),
-                        )
-                    })
+            let row_mask = bottom_clip.and_then(|(surface, radius)| {
+                bottom_row_mask(surface, radius, self.metrics.cell(origin, 0, row, cols))
             });
-            for (col, cell) in cells.iter().take(cols).enumerate() {
-                let bg = if let Some((_, (bg, explicit))) = hidden
-                    .zip(hidden_bg)
-                    .filter(|(hint, _)| hint.columns.contains(&col))
-                {
-                    (if paper {
-                        explicit
-                    } else {
-                        bg != screen.background
-                    })
-                    .then_some(bg)
-                } else {
-                    painted_cell_background(cell, screen, paper)
-                };
-                if let Some(bg) = bg {
-                    window.paint_quad(fill(self.metrics.cell(origin, col, row, 1), rgb(bg)));
-                }
-            }
-            let selection = self
-                .selection
-                .map(|selection| selection.range(first_row + row, cols.min(cells.len())));
-            if let Some(range) = &selection {
-                if !range.is_empty() {
-                    let bounds = self.metrics.cell(origin, range.start, row, range.len());
-                    window.paint_quad(fill(
-                        bounds,
-                        rgba(self.skin.palette.terminal.effective_selection_rgba()),
-                    ));
-                }
-            }
-            if let Some(search) = &self.search {
-                for matched in search.matches.iter().chain(search.active.iter()) {
-                    if matched.row > first_row + row || matched.col < 0 || matched.size <= 0 {
-                        continue;
-                    }
-                    let relative_row = first_row + row - matched.row;
-                    let line_start = relative_row * screen.cols;
-                    let match_start = matched.col as usize;
-                    let match_end = match_start + matched.size as usize;
-                    let start = match_start.saturating_sub(line_start).min(cols);
-                    let end = match_end.saturating_sub(line_start).min(cols);
-                    let length = end.saturating_sub(start);
-                    if length == 0 {
-                        continue;
-                    }
-                    let active = search.active.as_ref() == Some(matched);
-                    let bounds = self.metrics.cell(origin, start, row, length);
-                    window.paint_quad(fill(
-                        bounds,
-                        rgba(if active {
-                            self.skin.palette.terminal.search_active_background
-                        } else {
-                            self.skin.palette.terminal.search_match_background
-                        }),
-                    ));
-                    window.paint_quad(
-                        gpui::outline(
-                            bounds,
-                            if self.skin.is_custom {
-                                rgba(if active {
-                                    self.skin.palette.terminal.search_active_background
-                                } else {
-                                    self.skin.palette.terminal.search_match_background
-                                })
-                            } else {
-                                rgb(if active { 0xc86400 } else { 0xd6a800 })
-                            },
-                            gpui::BorderStyle::Solid,
-                        )
-                        .border_widths(px(1.)),
-                    );
-                }
-            }
-            for (col, cell) in cells.iter().take(cols).enumerate() {
-                if cell.width == 0 || hidden.is_some_and(|hint| hint.columns.contains(&col)) {
-                    continue;
-                }
-                let cell_width = usize::from(cell.width);
-                let bounds = self.metrics.cell(origin, col, row, cell_width);
-                let cursor = cursor_style.filter(|_| {
-                    row == screen.cursor_row
-                        && col <= screen.cursor_col
-                        && screen.cursor_col < col + cell_width
+            window.with_content_mask(row_mask, |window| {
+                let hidden = hidden_hint.as_ref().filter(|hint| hint.row == row);
+                let hidden_bg = hidden.map(|hint| {
+                    hint.columns
+                        .start
+                        .checked_sub(1)
+                        .and_then(|col| cells.get(col))
+                        .or_else(|| cells.get(hint.columns.end))
+                        .map_or((screen.background, false), |cell| {
+                            (
+                                cell_colors(cell, screen).1,
+                                cell_has_explicit_background(cell),
+                            )
+                        })
                 });
-                let (fg, bg) = cell_colors(cell, screen);
-                let fg = if cursor == Some(CursorStyle::Block) {
-                    window.paint_quad(fill(bounds, rgb(cursor_color)));
-                    self.skin.palette.terminal.cursor_accent
-                } else if let Some(selected_fg) = self.skin.palette.terminal.selection_foreground
-                    && selection
-                        .as_ref()
-                        .is_some_and(|range| range.start < col + cell_width && col < range.end)
-                {
-                    selected_fg
-                } else if cell.dim {
-                    mix(fg, bg)
-                } else {
-                    fg
-                };
-                if !cell.invisible && (!cell.blink || self.blink_visible) {
-                    if !cell.text.is_empty() && cell.text != " " && !cell.text.contains('\n') {
-                        let line = shape(
-                            cell.text.clone().into(),
-                            fonts.face(cell),
-                            self.font_size,
-                            fg,
-                            window,
-                        );
-                        let _ = line.paint(bounds.origin, bounds.size.height, window, cx);
+                for (col, cell) in cells.iter().take(cols).enumerate() {
+                    let bg = if let Some((_, (bg, explicit))) = hidden
+                        .zip(hidden_bg)
+                        .filter(|(hint, _)| hint.columns.contains(&col))
+                    {
+                        (if paper {
+                            explicit
+                        } else {
+                            bg != screen.background
+                        })
+                        .then_some(bg)
+                    } else {
+                        painted_cell_background(cell, screen, paper)
+                    };
+                    if let Some(bg) = bg {
+                        window.paint_quad(fill(self.metrics.cell(origin, col, row, 1), rgb(bg)));
                     }
-                    paint_decorations(cell, screen, bounds, fg, window);
                 }
-                if let Some(style) = cursor
-                    && style != CursorStyle::Block
-                {
-                    paint_cursor(window, bounds, cursor_color, style);
+                let selection = self
+                    .selection
+                    .map(|selection| selection.range(first_row + row, cols.min(cells.len())));
+                if let Some(range) = &selection {
+                    if !range.is_empty() {
+                        let bounds = self.metrics.cell(origin, range.start, row, range.len());
+                        window.paint_quad(fill(
+                            bounds,
+                            rgba(self.skin.palette.terminal.effective_selection_rgba()),
+                        ));
+                    }
                 }
-            }
+                if let Some(search) = &self.search {
+                    for matched in search.matches.iter().chain(search.active.iter()) {
+                        if matched.row > first_row + row || matched.col < 0 || matched.size <= 0 {
+                            continue;
+                        }
+                        let relative_row = first_row + row - matched.row;
+                        let line_start = relative_row * screen.cols;
+                        let match_start = matched.col as usize;
+                        let match_end = match_start + matched.size as usize;
+                        let start = match_start.saturating_sub(line_start).min(cols);
+                        let end = match_end.saturating_sub(line_start).min(cols);
+                        let length = end.saturating_sub(start);
+                        if length == 0 {
+                            continue;
+                        }
+                        let active = search.active.as_ref() == Some(matched);
+                        let bounds = self.metrics.cell(origin, start, row, length);
+                        window.paint_quad(fill(
+                            bounds,
+                            rgba(if active {
+                                self.skin.palette.terminal.search_active_background
+                            } else {
+                                self.skin.palette.terminal.search_match_background
+                            }),
+                        ));
+                        window.paint_quad(
+                            gpui::outline(
+                                bounds,
+                                if self.skin.is_custom {
+                                    rgba(if active {
+                                        self.skin.palette.terminal.search_active_background
+                                    } else {
+                                        self.skin.palette.terminal.search_match_background
+                                    })
+                                } else {
+                                    rgb(if active { 0xc86400 } else { 0xd6a800 })
+                                },
+                                gpui::BorderStyle::Solid,
+                            )
+                            .border_widths(px(1.)),
+                        );
+                    }
+                }
+                for (col, cell) in cells.iter().take(cols).enumerate() {
+                    if cell.width == 0 || hidden.is_some_and(|hint| hint.columns.contains(&col)) {
+                        continue;
+                    }
+                    let cell_width = usize::from(cell.width);
+                    let bounds = self.metrics.cell(origin, col, row, cell_width);
+                    let cursor = cursor_style.filter(|_| {
+                        row == screen.cursor_row
+                            && col <= screen.cursor_col
+                            && screen.cursor_col < col + cell_width
+                    });
+                    let (fg, bg) = cell_colors(cell, screen);
+                    let fg = if cursor == Some(CursorStyle::Block) {
+                        window.paint_quad(fill(bounds, rgb(cursor_color)));
+                        self.skin.palette.terminal.cursor_accent
+                    } else if let Some(selected_fg) =
+                        self.skin.palette.terminal.selection_foreground
+                        && selection
+                            .as_ref()
+                            .is_some_and(|range| range.start < col + cell_width && col < range.end)
+                    {
+                        selected_fg
+                    } else if cell.dim {
+                        mix(fg, bg)
+                    } else {
+                        fg
+                    };
+                    if !cell.invisible && (!cell.blink || self.blink_visible) {
+                        if !cell.text.is_empty() && cell.text != " " && !cell.text.contains('\n') {
+                            let line = shape(
+                                cell.text.clone().into(),
+                                fonts.face(cell),
+                                self.font_size,
+                                fg,
+                                window,
+                            );
+                            let _ = line.paint(bounds.origin, bounds.size.height, window, cx);
+                        }
+                        paint_decorations(cell, screen, bounds, fg, window);
+                    }
+                    if let Some(style) = cursor
+                        && style != CursorStyle::Block
+                    {
+                        paint_cursor(window, bounds, cursor_color, style);
+                    }
+                }
+            });
         }
     }
 }
@@ -3019,6 +3054,9 @@ impl Render for TerminalSurface {
                 screen.background
             });
         let paper = self.skin.uses_terminal_background(background);
+        let radius = self.bottom_corner_radius_in(window.window_handle());
+        let surface_bounds = std::rc::Rc::new(PaintBounds::new(Bounds::default()));
+        let measured_bounds = surface_bounds.clone();
         let covered = (paper
             && self
                 .session_history
@@ -3200,16 +3238,22 @@ impl Render for TerminalSurface {
                     this.on_scroll(event, cx);
                 }
             }))
-            .when(paper, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(paint_skin_fill(&self.skin.fills.terminal_bg, 0.)),
+            .child(
+                canvas(
+                    move |bounds, _, _| measured_bounds.set(bounds),
+                    |_, _, _, _| {},
                 )
-                .child(render_decoration_layers(
+                .absolute()
+                .inset_0(),
+            )
+            .when(paper, |root| {
+                root.child(div().absolute().inset_0().child(paint_card_body_fill(
+                    &self.skin.fills.terminal_bg,
+                    radius.into(),
+                )))
+                .child(render_card_body_layers(
                     &self.skin.decorations.terminal_bg,
-                    true,
+                    radius.into(),
                 ))
             })
             .child(
@@ -3223,6 +3267,7 @@ impl Render for TerminalSurface {
                             this.paint(
                                 surface.clone(),
                                 bounds,
+                                surface_bounds.get(),
                                 covered.as_ref().and_then(|bounds| bounds.get()),
                                 window,
                                 cx,
@@ -3353,6 +3398,36 @@ impl Render for TerminalSurface {
                 )
             })
     }
+}
+
+fn terminal_background_quad(bounds: Bounds<Pixels>, background: u32, radius: Pixels) -> PaintQuad {
+    fill(bounds, rgb(background)).corner_radii(card_body_corners(bounds, radius))
+}
+
+fn bottom_row_mask(
+    surface: Bounds<Pixels>,
+    radius: Pixels,
+    mut content: Bounds<Pixels>,
+) -> Option<ContentMask<Pixels>> {
+    let radius = card_body_corners(surface, radius).bottom_left;
+    if content.bottom() <= surface.bottom() - radius
+        || (content.left() >= surface.left() + radius
+            && content.right() <= surface.right() - radius)
+    {
+        return None;
+    }
+    // Use the narrowest chord touched by the row so cell backgrounds, cursors
+    // and selection all stay inside the same arc, even for oversized radii.
+    let r = f32::from(radius);
+    let y = f32::from(content.bottom() - (surface.bottom() - radius)).clamp(0., r);
+    let inset = px(r - (r * r - y * y).sqrt());
+    if content.left() >= surface.left() + inset && content.right() <= surface.right() - inset {
+        return None;
+    }
+    let left = surface.left() + inset;
+    content.origin.x = left;
+    content.size.width = (surface.size.width - inset * 2.).max(px(0.));
+    Some(ContentMask { bounds: content })
 }
 
 impl EntityInputHandler for TerminalSurface {
@@ -3759,6 +3834,48 @@ mod session_history_tests {
     use serde_json::json;
 
     #[test]
+    fn terminal_background_quad_and_bottom_row_mask_follow_card_geometry() {
+        let surface = Bounds::new(point(px(10.), px(15.)), size(px(100.), px(45.)));
+        let quad = terminal_background_quad(surface, 0x012345, px(13.));
+        assert_eq!(quad.bounds, surface);
+        assert_eq!(quad.corner_radii.top_left, px(0.));
+        assert_eq!(quad.corner_radii.top_right, px(0.));
+        assert_eq!(quad.corner_radii.bottom_left, px(13.));
+        assert_eq!(quad.corner_radii.bottom_right, px(13.));
+        assert_eq!(
+            terminal_background_quad(surface, 0x012345, px(0.)).corner_radii,
+            gpui::Corners::default()
+        );
+        let row = Bounds::new(point(px(12.), px(50.)), size(px(96.), px(10.)));
+        let mask = bottom_row_mask(surface, px(13.), row).unwrap().bounds;
+        assert_eq!(mask.left(), surface.left() + px(13.));
+        assert_eq!(mask.right(), surface.right() - px(13.));
+        assert_eq!(mask.bottom(), row.bottom());
+        let inset_row = Bounds::new(point(px(24.), px(35.)), size(px(72.), px(13.)));
+        assert!(bottom_row_mask(surface, px(13.), inset_row).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_shared_terminal_uses_square_corners_in_the_detached_window() {
+        let mut app = gpui::TestAppContext::single();
+        let attached = app.add_window(|window, cx| {
+            let mut surface = TerminalSurface::new(cx).with_canvas_inset(window.window_handle());
+            surface.set_bottom_corner_radius(px(13.));
+            surface
+        });
+        let detached = app.add_window(|_, cx| TerminalSurface::new(cx));
+        attached
+            .update(&mut app, |surface, window, _| {
+                assert_eq!(
+                    surface.bottom_corner_radius_in(window.window_handle()),
+                    px(13.)
+                );
+                assert_eq!(surface.bottom_corner_radius_in(detached.into()), px(0.));
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn terminal_paper_only_shows_through_default_cells_and_yields_to_osc_11() -> anyhow::Result<()>
     {
         use std::io::{Cursor, Write};

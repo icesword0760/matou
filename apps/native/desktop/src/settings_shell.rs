@@ -2583,6 +2583,7 @@ pub enum SettingsShellEvent {
     SaveTheme(ThemePreference),
     SelectSkin(Option<String>),
     SkinLibraryChanged(Option<String>),
+    SkinRenamed(Box<matou_native_core::skin_pack::InstalledSkinEntry>),
     DeleteSkin(String),
     SetSystemNotifications(bool),
     SetSystemNotificationsAlways(bool),
@@ -4739,6 +4740,10 @@ impl SettingsShell {
     }
 
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.appearance.cancel_name_edit(window, cx) {
+            self.keyboard_focus = true;
+            return;
+        }
         if self.appearance.close_modal(window, cx) {
             return;
         }
@@ -4797,6 +4802,10 @@ impl SettingsShell {
             return;
         }
         cx.emit(SettingsShellEvent::Close);
+    }
+
+    fn save_skin_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.appearance.save_name(self.locale, window, cx);
     }
 
     pub(crate) fn dispatch_ime_composing(&self, cx: &App) -> bool {
@@ -5458,6 +5467,7 @@ impl SettingsShell {
         if self.page == page {
             return;
         }
+        self.appearance.clear_name_edit();
         if self.page == SettingsPage::ClaudeCode {
             // Leaving the provider page discards page-local editor/picker state
             // and the loaded provider projection; returning reads it again.
@@ -6264,6 +6274,7 @@ impl SettingsShell {
                 true,
                 |this, _, cx| {
                     if this.can_close() {
+                        this.appearance.clear_name_edit();
                         cx.emit(SettingsShellEvent::Close);
                     }
                 },
