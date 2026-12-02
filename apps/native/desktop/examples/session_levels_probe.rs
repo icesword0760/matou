@@ -395,14 +395,11 @@ mod workspace {
         pub(super) fn assert_footer_fields(
             &self,
             expected_name: Option<&str>,
-            expected_cwd: Option<&str>,
             expected_git: Option<(&str, bool)>,
             expected_environment: Option<&str>,
         ) {
             let fields = self.footer_fields().expect("focused footer fields");
             assert_eq!(fields.name.as_deref(), expected_name);
-            let cwd = self.level_focus().and_then(|id| self.footer_cwd(id));
-            assert_eq!(cwd.as_deref(), expected_cwd.map(std::path::Path::new));
             assert_eq!(
                 fields
                     .git
@@ -427,7 +424,7 @@ mod workspace {
             assert!(self.footer_fields().is_none());
             assert_eq!(
                 self.breadcrumb_labels(),
-                ("根会话".into(), "· 0 个会话".into())
+                ("根会话".into(), "· 0".into())
             );
         }
 
@@ -3535,7 +3532,7 @@ mod probe {
                 .unwrap();
             let labels = crate::ui_text::capture(|| draw(window, cx));
             has(&labels, text("根会话", "Root sessions"));
-            has(&labels, text("· 2 个会话", "· 2 sessions"));
+            has(&labels, "· 2");
             has(&labels, text("出口", "Exit"));
             has(&labels, text("Claude 账户", "Claude accounts"));
             has(&labels, text("新增工作空间", "New workspace"));
@@ -3939,7 +3936,7 @@ mod probe {
         draw(window, cx);
         window
             .update(cx, |view, window, cx| {
-                view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PEER);
+                view.assert_level(None, ROOTS, "根会话", "· 2", PEER);
                 view.assert_stopped_content(PARENT, "分支主会话", &LINES[2..]);
                 view.assert_stopped_state(PARENT, Some(PEER));
                 view.assert_terminal_focus(PEER, true, window, cx);
@@ -4023,7 +4020,7 @@ mod probe {
         draw(window, cx);
         window
             .update(cx, |view, _, _| {
-                view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PEER);
+                view.assert_level(None, ROOTS, "根会话", "· 2", PEER);
                 view.assert_visual_focus(PEER);
                 view.assert_stopped_state(PEER, None);
                 view.assert_stopped_content(PEER, "level-peer", &[]);
@@ -5641,7 +5638,7 @@ mod probe {
         draw(window, cx);
         window
             .update(cx, |view, _, _| {
-                view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PEER);
+                view.assert_level(None, ROOTS, "根会话", "· 2", PEER);
             })
             .unwrap();
         // Sample the compact header and summary rows where the obsolete
@@ -5668,7 +5665,7 @@ mod probe {
         draw(window, cx);
         window
             .update(cx, |view, _, _| {
-                view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PARENT);
+                view.assert_level(None, ROOTS, "根会话", "· 2", PARENT);
             })
             .unwrap();
         println!(
@@ -5713,8 +5710,8 @@ mod probe {
                 view.assert_level(
                     Some(PARENT),
                     CHILDREN,
-                    "分支主会话 的子会话",
-                    "· 4 个会话",
+                    "分支主会话",
+                    "· 4",
                     CHILD,
                 );
             })
@@ -6662,8 +6659,6 @@ mod probe {
         cx: &mut AsyncApp,
         width: f32,
         shell: &str,
-        short_cwd: &str,
-        long: bool,
     ) {
         let status = footer_bounds(window, cx, "status").unwrap();
         let egress = footer_bounds(window, cx, "egress").unwrap();
@@ -6674,23 +6669,16 @@ mod probe {
         assert_eq!(account.center().y, egress.center().y);
         for (label, expected) in [
             ("label", "根会话"),
-            ("count", "· 2 个会话"),
+            ("count", "· 2"),
             ("name", shell),
             ("egress", "出口"),
             ("account", "Claude 账户"),
         ] {
             assert_footer_text(window, cx, label, expected, false);
         }
-        let cwd = if width == 720. {
-            assert!(footer_bounds(window, cx, "cwd").is_none());
-            "省略".to_owned()
-        } else {
-            let bounds = footer_bounds(window, cx, "cwd").unwrap();
-            assert!(bounds.size.width <= px(130.) && bounds.right() < egress.left());
-            assert_footer_text(window, cx, "cwd", short_cwd, long)
-        };
+        assert!(footer_bounds(window, cx, "cwd").is_none());
         println!(
-            "footer {width} | root count 2 | shell={shell} | cwd={short_cwd} -> {cwd} | status={:?}, egress={egress:?}, account={account:?}",
+            "footer {width} | root count 2 | shell={shell} | status={:?}, egress={egress:?}, account={account:?}",
             status.size.width
         );
     }
@@ -6702,7 +6690,6 @@ mod probe {
         for width in [720., 900., 1200.] {
             let mut fixture = Fixture::new();
             let long_cwd = format!("/fixture/{TAIL}");
-            let short_cwd = format!("~/{TAIL}");
             let Some(BootstrapResult::Writable { connection, .. }) = &fixture.db else {
                 unreachable!()
             };
@@ -6755,17 +6742,12 @@ mod probe {
             draw(window, cx);
             window
                 .update(cx, |view, _, _| {
-                    view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PEER);
-                    view.assert_footer_fields(
-                        Some(shell),
-                        Some(&long_cwd),
-                        None,
-                        Some("Local"),
-                    );
+                    view.assert_level(None, ROOTS, "根会话", "· 2", PEER);
+                    view.assert_footer_fields(Some(shell), None, Some("Local"));
                     view.assert_permission_chip(None);
                 })
                 .unwrap();
-            assert_shell_footer_layout(window, cx, width, shell, &short_cwd, true);
+            assert_shell_footer_layout(window, cx, width, shell);
 
             if width < 1000. {
                 let activate_parent = window
@@ -6781,16 +6763,11 @@ mod probe {
             draw(window, cx);
             window
                 .update(cx, |view, _, _| {
-                    view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PARENT);
-                    view.assert_footer_fields(
-                        Some(shell),
-                        Some("/fixture/alpha"),
-                        None,
-                        Some("Local"),
-                    );
+                    view.assert_level(None, ROOTS, "根会话", "· 2", PARENT);
+                    view.assert_footer_fields(Some(shell), None, Some("Local"));
                 })
                 .unwrap();
-            assert_shell_footer_layout(window, cx, width, shell, "~/alpha", false);
+            assert_shell_footer_layout(window, cx, width, shell);
             let egress = footer_bounds(window, cx, "egress").unwrap().center();
             let account = footer_bounds(window, cx, "account").unwrap().center();
             click(window, cx, egress);
@@ -6822,11 +6799,11 @@ mod probe {
                     view.assert_level(
                         Some(PARENT),
                         CHILDREN,
-                        &format!("{TITLE} 的子会话"),
-                        "· 4 个会话",
+                        TITLE,
+                        "· 4",
                         CHILD,
                     );
-                    view.assert_footer_fields(Some("Sonnet"), None, None, Some("待处理"));
+                    view.assert_footer_fields(Some("Sonnet"), None, Some("待处理"));
                 })
                 .unwrap();
             for key in [
@@ -6844,33 +6821,24 @@ mod probe {
                     footer_bounds(window, cx, key)
                 );
             }
-            let title = assert_footer_text(window, cx, "label", &format!("{TITLE} 的子会话"), true);
+            let title = assert_footer_text(window, cx, "label", TITLE, true);
             println!("footer {width} | painted child title={title}");
-            if width < 1200. {
-                assert!(footer_bounds(window, cx, "count").is_none());
-            } else {
-                assert_footer_text(window, cx, "count", "· 4 个会话", false);
-            }
-            let name = if footer_bounds(window, cx, "name").is_some() {
-                assert_footer_text(window, cx, "name", "Sonnet", false)
-            } else {
-                assert!(
-                    f32::from(footer_bounds(window, cx, "status").unwrap().size.width) - 13.
-                        <= 210.
-                );
-                "模型按宽度折叠".into()
-            };
+            assert_footer_text(window, cx, "count", "· 4", false);
+            let returned = footer_bounds(window, cx, "return").unwrap();
+            let count = footer_bounds(window, cx, "count").unwrap();
+            let primary = footer_bounds(window, cx, "primary").unwrap();
+            assert!(count.right() <= returned.right() && returned.right() < primary.left());
+            let name = assert_footer_text(window, cx, "name", "Sonnet", false);
             let environment = assert_footer_text(window, cx, "environment", "待处理", false);
-            let secondary = footer_bounds(window, cx, "secondary").unwrap();
             let environment_bounds = footer_bounds(window, cx, "environment").unwrap();
             let egress = footer_bounds(window, cx, "egress").unwrap();
-            assert!(environment_bounds.left() >= secondary.right() - px(0.5));
+            assert!(environment_bounds.left() >= primary.right() - px(0.5));
             assert!(environment_bounds.right() <= egress.left() + px(0.5));
             assert!(footer_bounds(window, cx, "cwd").is_none());
             window
                 .update(cx, |view, _, _| {
                     view.assert_permission_chip(Some((
-                        "Plan Mode",
+                        "Plan",
                         "当前运行环境需要先恢复或交接",
                         true,
                     )))
@@ -6902,8 +6870,8 @@ mod probe {
             window
                 .update(cx, |view, _, _| {
                     view.assert_permission_chip(Some((
-                        "Plan Mode",
-                        "当前权限模式：Plan Mode，点击切换",
+                        "Plan",
+                        "当前权限模式：Plan，点击切换",
                         false,
                     )))
                 })
@@ -6952,7 +6920,6 @@ mod probe {
                     .update(cx, |view, _, _| {
                         view.assert_footer_fields(
                             None,
-                            Some("/"),
                             Some(("Git 不可用", false)),
                             Some("Local"),
                         );
@@ -6976,7 +6943,7 @@ mod probe {
             draw(window, cx);
             window
                 .update(cx, |view, _, _| {
-                    view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PARENT);
+                    view.assert_level(None, ROOTS, "根会话", "· 2", PARENT);
                 })
                 .unwrap();
             println!("footer {width} | mouse on measured breadcrumb returned to parent Shell");
@@ -6990,7 +6957,7 @@ mod probe {
             window
                 .update(cx, |view, _, _| view.assert_footer_empty())
                 .unwrap();
-            assert_footer_text(window, cx, "count", "· 0 个会话", false);
+            assert_footer_text(window, cx, "count", "· 0", false);
             assert!(footer_bounds(window, cx, "status").is_none());
             println!("footer {width} | empty graph: root count zero, no stale HUD");
             window
@@ -7021,26 +6988,11 @@ mod probe {
             "model": "fixture-child", "effort": "medium", "contextPercent": 70.0,
             "contextWindowSize": 200_000.0, "toolCounts":[{"name":"Bash","count":4}]
         });
-        let content_width = |window: WindowHandle<Workspace>, cx: &mut AsyncApp| {
-            let status = footer_bounds(window, cx, "status").expect("HUD status");
-            let inset = if footer_bounds(window, cx, "count").is_some() {
-                13.
-            } else {
-                5.
-            };
-            f32::from(status.size.width) - inset
-        };
         let fitted = |window: WindowHandle<Workspace>, cx: &mut AsyncApp, model: &str| {
-            if content_width(window, cx) > 210. {
-                window
-                    .update(cx, |_, _, _| {
-                        Workspace::assert_fitted_footer_text("name", model)
-                    })
-                    .unwrap()
-            } else {
-                assert!(footer_bounds(window, cx, "name").is_none());
-                "模型按宽度折叠".into()
-            }
+            assert!(footer_bounds(window, cx, "name").unwrap().size.width <= px(120.));
+            window
+                .update(cx, |_, _, _| Workspace::assert_fitted_footer_text("name", model))
+                .unwrap()
         };
         for width in [610., 650., 720., 900., 1200.] {
             let mut fixture = Fixture::new();
@@ -7083,21 +7035,9 @@ mod probe {
             deliver(window, cx, update(&fixture, Some(&child_hud)));
             draw(window, cx);
             draw(window, cx);
-            let status_width = content_width(window, cx);
-            let show_model = status_width > 210.;
-            let show_context = status_width > 250.;
-            let displayed = if show_model {
-                fitted(window, cx, LONG_MODEL)
-            } else {
-                assert!(footer_bounds(window, cx, "name").is_none());
-                "模型折叠".into()
-            };
-            let context = if show_context {
-                assert_footer_text(window, cx, "context", "86%", false)
-            } else {
-                assert!(footer_bounds(window, cx, "context").is_none());
-                "上下文折叠".into()
-            };
+            let primary_width = footer_bounds(window, cx, "primary").unwrap().size.width;
+            let displayed = fitted(window, cx, LONG_MODEL);
+            let context = assert_footer_text(window, cx, "context", "86%", false);
             if width == 900. {
                 let stats = footer_bounds(window, cx, "stats").unwrap();
                 click(window, cx, stats.center());
@@ -7108,7 +7048,7 @@ mod probe {
                 );
                 assert_eq!(
                     footer_bounds(window, cx, "tools").unwrap().size.width,
-                    px(156.)
+                    px(330.)
                 );
                 press(window, cx, "escape");
                 draw(window, cx);
@@ -7116,8 +7056,8 @@ mod probe {
             }
             let mut previous = footer_bounds(window, cx, "permission").unwrap();
             for (field, active) in [
-                ("name", show_model),
-                ("context", show_context),
+                ("name", true),
+                ("context", true),
                 ("egress", true),
                 ("stats", true),
                 ("account", false),
@@ -7156,7 +7096,7 @@ mod probe {
                 );
             }
             println!(
-                "codex HUD GPUI | {width} pt | status content {status_width} pt | {displayed} / {context} / stats trigger on one line, row ends at {} pt",
+                "codex HUD GPUI | {width} pt | primary budget {primary_width} pt | {displayed} / {context} / stats trigger on one line, row ends at {} pt",
                 width - padding
             );
             if width < 720. {
@@ -7196,12 +7136,7 @@ mod probe {
             draw(window, cx);
             draw(window, cx);
             let model = fitted(window, cx, "fixture-child");
-            let context = if content_width(window, cx) > 250. {
-                assert_footer_text(window, cx, "context", "70%", false)
-            } else {
-                assert!(footer_bounds(window, cx, "context").is_none());
-                "上下文按宽度折叠".into()
-            };
+            let context = assert_footer_text(window, cx, "context", "70%", false);
             assert_footer_text(window, cx, "stats", "⋯", false);
             println!(
                 "codex HUD GPUI | {width} pt | child level shows {model}, {context} and a stats trigger"
@@ -7407,26 +7342,18 @@ mod probe {
             if width == 720. {
                 assert!(footer_bounds(window, cx, "count").is_none());
             } else {
-                assert_footer_text(window, cx, "count", "· 2 个会话", false);
+                assert_footer_text(window, cx, "count", "· 2", false);
             }
             assert_footer_text(window, cx, "context", "26%", false);
             assert_footer_text(window, cx, "stats", "⋯", false);
             let environment = footer_bounds(window, cx, "environment").unwrap();
             assert_eq!(environment.size, size(px(22.), px(22.)));
             let model = footer_bounds(window, cx, "name").unwrap();
-            assert!(model.size.width > previous_model_width);
+            assert!(model.size.width >= previous_model_width && model.size.width <= px(120.));
             previous_model_width = model.size.width;
-            let visible_model = if width == 1200. {
-                let visible = window
-                    .update(cx, |_, _, _| {
-                        Workspace::assert_fitted_footer_text("name", MODEL)
-                    })
-                    .unwrap();
-                assert_eq!(visible, MODEL);
-                visible
-            } else {
-                assert_footer_text(window, cx, "name", MODEL, true)
-            };
+            let visible_model = window
+                .update(cx, |_, _, _| Workspace::assert_fitted_footer_text("name", MODEL))
+                .unwrap();
             let cwd = match footer_bounds(window, cx, "cwd") {
                 Some(cwd) => {
                     assert!(cwd.left() >= model.right() && cwd.right() <= environment.left());
@@ -9349,7 +9276,7 @@ mod probe {
                 draw(window, cx);
                 window
                     .update(cx, |view, window, cx| {
-                        view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PEER);
+                        view.assert_level(None, ROOTS, "根会话", "· 2", PEER);
                         view.assert_root_badge();
                         view.qualify(PARENT, window, cx);
                         view.qualify(PEER, window, cx);
@@ -9402,8 +9329,8 @@ mod probe {
                             view.assert_level(
                                 Some(PARENT),
                                 CHILDREN,
-                                "分支主会话 的子会话",
-                                "· 4 个会话",
+                                "分支主会话",
+                                "· 4",
                                 root_focus,
                             );
                             if return_key.is_some() {
@@ -9426,8 +9353,8 @@ mod probe {
                             view.assert_level(
                                 Some(PARENT),
                                 CHILDREN,
-                                "分支主会话 的子会话",
-                                "· 4 个会话",
+                                "分支主会话",
+                                "· 4",
                                 CHILD,
                             );
                             view.assert_terminal_focus(CHILD, false, window, cx);
@@ -9470,7 +9397,7 @@ mod probe {
                     draw(window, cx);
                     window
                         .update(cx, |view, window, cx| {
-                            view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PARENT);
+                            view.assert_level(None, ROOTS, "根会话", "· 2", PARENT);
                             assert_eq!(view.scroll_left(), px(0.));
                             view.assert_terminal_focus(PARENT, true, window, cx);
                         })
@@ -9506,7 +9433,7 @@ mod probe {
                             None,
                             &[SECOND_ROOT],
                             "根会话",
-                            "· 1 个会话",
+                            "· 1",
                             SECOND_ROOT,
                         );
                     })
@@ -9519,8 +9446,8 @@ mod probe {
                         view.assert_level(
                             Some(PARENT),
                             CHILDREN,
-                            "分支主会话 的子会话",
-                            "· 4 个会话",
+                            "分支主会话",
+                            "· 4",
                             PEER,
                         );
                     })
@@ -9530,7 +9457,7 @@ mod probe {
                 draw(window, cx);
                 window
                     .update(cx, |view, _, _| {
-                        view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PEER);
+                        view.assert_level(None, ROOTS, "根会话", "· 2", PEER);
                     })
                     .unwrap();
                 println!("Scene overrides survived scene switch and were cleared on reconnect");
@@ -9550,8 +9477,8 @@ mod probe {
                         view.assert_level(
                             Some(PARENT),
                             CHILDREN,
-                            "分支主会话 的子会话",
-                            "· 4 个会话",
+                            "分支主会话",
+                            "· 4",
                             PEER,
                         );
                     })
@@ -9566,8 +9493,8 @@ mod probe {
                         view.assert_level(
                             Some(PARENT),
                             CHILDREN,
-                            "分支主会话 的子会话",
-                            "· 4 个会话",
+                            "分支主会话",
+                            "· 4",
                             PEER,
                         );
                         point(px(300.), window.viewport_size().height - px(19.))
@@ -9577,7 +9504,7 @@ mod probe {
                 draw(window, cx);
                 window
                     .update(cx, |view, _, _| {
-                        view.assert_level(None, ROOTS, "根会话", "· 2 个会话", PEER);
+                        view.assert_level(None, ROOTS, "根会话", "· 2", PEER);
                         view.assert_stopped_state(PARENT, Some(PEER));
                     })
                     .unwrap();
@@ -9610,7 +9537,7 @@ mod probe {
                 draw(window, cx);
                 window
                     .update(cx, |view, _, _| {
-                        view.assert_level(None, &[PEER], "根会话", "· 1 个会话", PEER);
+                        view.assert_level(None, &[PEER], "根会话", "· 1", PEER);
                     })
                     .unwrap();
                 graph["nodes"].as_array_mut().unwrap().clear();
@@ -9618,7 +9545,7 @@ mod probe {
                 draw(window, cx);
                 window
                     .update(cx, |view, _, _| {
-                        view.assert_level(None, &[], "根会话", "· 0 个会话", PEER);
+                        view.assert_level(None, &[], "根会话", "· 0", PEER);
                     })
                     .unwrap();
                 drop(fixture);

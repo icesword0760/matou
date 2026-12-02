@@ -45,15 +45,13 @@ pub(super) enum CacheWarmFeedback {
     },
 }
 
-pub(super) fn cache_pill(
-    heat: CacheHeat,
-    skin: &ResolvedSkin,
-    label: impl Into<SharedString>,
-) -> Div {
-    let color = heat.tone().color(skin);
+pub(super) fn cache_pill(heat: CacheHeat, skin: &ResolvedSkin, label: Option<&str>) -> Div {
+    let tone = heat.tone();
+    let mark = tone.mark();
     let colors = if skin.is_custom {
         skin.footer_ext
     } else {
+        let color = tone.color(skin);
         matou_native_desktop::skin_engine::FooterExtendedStyles {
             cache_pill_bg: (color & 0xffffff00) | 0x11,
             cache_pill_border: (color & 0xffffff00) | 0x26,
@@ -62,7 +60,7 @@ pub(super) fn cache_pill(
             ..skin.footer_ext
         }
     };
-    div()
+    let pill = div()
         .flex_none()
         .px(px(5.))
         .py(px(1.))
@@ -71,17 +69,30 @@ pub(super) fn cache_pill(
         .border_color(rgba(colors.cache_pill_border))
         .bg(rgba(colors.cache_pill_bg))
         .text_color(rgba(colors.cache_pill_text))
-        .when(skin.is_custom, |pill| {
-            pill.flex().items_center().gap(px(4.)).child(
-                div()
-                    .size(px(5.))
-                    .rounded_full()
-                    .bg(rgba(colors.cache_pill_dot)),
-            )
-        })
         .text_size(px(10.))
-        .whitespace_nowrap()
-        .child(ui_text(label))
+        .whitespace_nowrap();
+    if skin.is_custom {
+        let marker = if matches!(tone, CacheTone::Warm | CacheTone::Quiet) {
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(rgba(colors.cache_pill_dot))
+        } else {
+            div()
+                .text_color(rgba(colors.cache_pill_dot))
+                .child(ui_text(mark))
+        };
+        pill.flex()
+            .items_center()
+            .gap(px(4.))
+            .child(marker.flex_none())
+            .children(label.map(|label| ui_text(label.to_owned())))
+    } else {
+        pill.child(ui_text(match label {
+            Some(label) => format!("{mark} {label}"),
+            None => mark.to_owned(),
+        }))
+    }
 }
 
 impl Workspace {

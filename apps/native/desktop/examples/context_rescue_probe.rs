@@ -295,6 +295,7 @@ mod workspace {
         assert!(bounds["context"].right() <= bounds["cache"].left());
         assert!(bounds["cache"].right() <= bounds["egress"].left());
         click(handle, cx, "cache");
+        wait_for(handle, cx, "footer-cache-menu", true).await;
         wait_for(handle, cx, &format!("footer-cache-warm-{A}"), true).await;
         let popover = draw(handle, cx);
         assert!(!popover.keys().any(|key| key.starts_with("cache-radar-")));
@@ -459,7 +460,12 @@ mod workspace {
         let wide = draw(handle, cx)["cache"].size.width;
         let mut saw_icon = false;
         let mut saw_hidden = false;
-        for width in [970., 900., 820., 760., 720.] {
+        // At the normal minimum width, this fixture still fits the full capsule.
+        // Keep narrowing the probe window to exercise the remaining-space limits.
+        let widths = [970., 900., 820., 760., 720.]
+            .into_iter()
+            .chain((440..=700).rev().step_by(10).map(|width| width as f32));
+        for width in widths {
             handle.update(cx, |_, window, _| window.resize(size(px(width), px(700.)))).unwrap();
             cx.background_executor().timer(Duration::from_millis(170)).await;
             let narrow = draw(handle, cx);
@@ -467,16 +473,18 @@ mod workspace {
             let viewport = handle.update(cx, |_, window, _| window.viewport_size().width).unwrap();
             println!("Footer at {viewport:?}: status={:?}, capsule={:?}",
                 narrow["status"].size.width, narrow.get("cache").map(|bounds| bounds.size.width));
+            assert!(narrow["egress"].size.width > px(0.));
+            assert!(narrow["egress"].right() <= viewport);
             if let Some(cache) = narrow.get("cache") {
-                if cache.size.width < wide && !saw_icon {
+                assert!(narrow["context"].right() <= cache.left());
+                assert!(cache.right() <= narrow["egress"].left());
+                if cache.size.width < wide / 2. && !saw_icon {
                     saw_icon = true;
-                    assert!(narrow["context"].right() <= cache.left());
-                    assert!(cache.right() <= narrow["egress"].left());
                     capture(handle, cx, output, "cache-narrow").await;
                 }
             } else {
                 saw_hidden = true;
-                assert!(narrow["egress"].size.width > px(0.));
+                break;
             }
         }
         assert!(

@@ -54,6 +54,26 @@ pub fn notification_identifier(session_id: Option<&str>, event_id: &str) -> Stri
     session_id.map_or_else(|| format!("event:{event_id}"), str::to_owned)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_request_identifier(event_id: &str, fallback: &str) -> String {
+    if event_id.is_empty() {
+        fallback.to_owned()
+    } else {
+        format!("event:{event_id}")
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_activation_target(
+    session_id: Option<&str>,
+    request_identifier: Option<&str>,
+) -> Option<String> {
+    session_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| request_identifier.filter(|id| !id.is_empty()))
+        .map(str::to_owned)
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub const NOTIFICATION_URI_PREFIX: &str = "matou-notification://open/";
 #[cfg(any(target_os = "windows", test))]
@@ -187,6 +207,18 @@ mod platform {
         }
     }
 
+    unsafe fn nsstring_to_rust(value: id) -> Option<String> {
+        if value.is_null() {
+            return None;
+        }
+        let is_string: BOOL = unsafe { msg_send![value, isKindOfClass: class!(NSString)] };
+        if is_string != YES {
+            return None;
+        }
+        let bytes: *const std::ffi::c_char = unsafe { msg_send![value, UTF8String] };
+        (!bytes.is_null()).then(|| unsafe { CStr::from_ptr(bytes).to_string_lossy().into_owned() })
+    }
+
     extern "C" fn did_receive(
         _: &Object,
         _: Sel,
@@ -201,12 +233,23 @@ mod platform {
             if is_click == YES {
                 let notification: id = msg_send![response, notification];
                 let request: id = msg_send![notification, request];
+                let content: id = msg_send![request, content];
+                let user_info: id = msg_send![content, userInfo];
+                let session_id = if !user_info.is_null() {
+                    let session_key = CFString::new("sessionId");
+                    let value: id =
+                        msg_send![user_info, objectForKey: session_key.as_concrete_TypeRef()];
+                    nsstring_to_rust(value)
+                } else {
+                    None
+                };
                 let identifier: id = msg_send![request, identifier];
-                let bytes: *const std::ffi::c_char = msg_send![identifier, UTF8String];
-                if !bytes.is_null()
+                let request_id = nsstring_to_rust(identifier);
+                if let Some(target) =
+                    super::macos_activation_target(session_id.as_deref(), request_id.as_deref())
                     && let Ok(mut pending) = ACTIVATIONS.lock()
                 {
-                    pending.push(CStr::from_ptr(bytes).to_string_lossy().into_owned());
+                    pending.push(target);
                 }
                 dispatch_async_f(&raw const _dispatch_main_q, ptr::null_mut(), activate_app);
             }
@@ -332,7 +375,14 @@ mod platform {
             let _ = send.try_send(error.is_null());
         });
         unsafe {
-            let identifier = CFString::new(&request.identifier);
+            // Use a unique per-event UNNotificationRequest identifier on macOS:
+            // replacing an existing delivered notification while active in macOS 15
+            // can drop the foreground banner. Click activation reads userInfo.sessionId.
+            let request_id = CFString::new(&super::macos_request_identifier(
+                &request.event_id,
+                &request.identifier,
+            ));
+            let session_target = CFString::new(&request.identifier);
             let title = CFString::new(&request.title);
             let subtitle = CFString::new(&request.subtitle);
             let body = CFString::new(&request.body);
@@ -348,7 +398,7 @@ mod platform {
             let user_info: id = msg_send![class!(NSMutableDictionary), dictionary];
             let _: () = msg_send![user_info, setObject: event_id.as_concrete_TypeRef() forKey: event_key.as_concrete_TypeRef()];
             if !request.identifier.starts_with("event:") && request.identifier != "probe" {
-                let _: () = msg_send![user_info, setObject: identifier.as_concrete_TypeRef() forKey: session_key.as_concrete_TypeRef()];
+                let _: () = msg_send![user_info, setObject: session_target.as_concrete_TypeRef() forKey: session_key.as_concrete_TypeRef()];
             }
             let _: () = msg_send![content, setUserInfo: user_info];
             if let Some(thread_id) = &request.thread_id {
@@ -362,7 +412,7 @@ mod platform {
             }
             let notification: id = msg_send![
                 class!(UNNotificationRequest),
-                requestWithIdentifier: identifier.as_concrete_TypeRef() content: content trigger: nil
+                requestWithIdentifier: request_id.as_concrete_TypeRef() content: content trigger: nil
             ];
             let _: () = msg_send![content, release];
             let _: () = msg_send![
@@ -813,6 +863,27 @@ mod tests {
     fn notification_identifier_prefers_session() {
         assert_eq!(notification_identifier(Some("s1"), "e1"), "s1");
         assert_eq!(notification_identifier(None, "e1"), "event:e1");
+    }
+
+    #[test]
+    fn macos_request_identifier_is_unique_per_event_and_activation_prefers_session() {
+        assert_eq!(macos_request_identifier("e1", "s1"), "event:e1");
+        assert_eq!(macos_request_identifier("e2", "s1"), "event:e2");
+        assert_eq!(macos_request_identifier("", "s1"), "s1");
+
+        assert_eq!(
+            macos_activation_target(Some("s1"), Some("event:e1")).as_deref(),
+            Some("s1")
+        );
+        assert_eq!(
+            macos_activation_target(None, Some("event:test-1")).as_deref(),
+            Some("event:test-1")
+        );
+        assert_eq!(
+            macos_activation_target(Some(""), Some("legacy-session")).as_deref(),
+            Some("legacy-session")
+        );
+        assert_eq!(macos_activation_target(None, Some("")), None);
     }
 
     #[test]

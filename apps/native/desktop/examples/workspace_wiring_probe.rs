@@ -3574,10 +3574,8 @@ mod workspace {
             cx,
         );
         assert!(!draw_hud(window.into(), cx).contains_key("footer-git-menu"));
-        assert_eq!(
-            hud_text(window.into(), cx, "git").as_deref(),
-            Some("fix/popup*")
-        );
+        assert_eq!(hud_text(window.into(), cx, "git").as_deref(), Some("popup"));
+        assert_full_hud_text(window.into(), cx, "git-dirty", "*");
 
         let inspect = open_git(cx);
         deliver_git(
@@ -3610,7 +3608,8 @@ mod workspace {
             Event::GitCreateBranch(reply(create, Ok(git_status("x", 1, false, true)))),
             cx,
         );
-        assert_eq!(hud_text(window.into(), cx, "git").as_deref(), Some("x*"));
+        assert_eq!(hud_text(window.into(), cx, "git").as_deref(), Some("x"));
+        assert_full_hud_text(window.into(), cx, "git-dirty", "*");
 
         let inspect = open_git(cx);
         deliver_git(
@@ -3971,7 +3970,7 @@ mod workspace {
         agent_count: usize,
         quota_count: usize,
         with_stats: bool,
-        cache_remaining_sec: u64,
+        cache_remaining_sec: Option<u64>,
     ) {
         use matou_native_runtime::claude_accounts::{
             AccountUsage, ClaudeAccount, ClaudeAccountsState, UsageWindow,
@@ -4007,7 +4006,6 @@ mod workspace {
             "contextWindowSize":200000, "resumable":true,
             "usageWindows":windows, "gitBranch":"main", "gitDirty":true,
             "agents":(0..agent_count).map(|n| json!({"name":format!("Agent {}", n + 1), "status":"running"})).collect::<Vec<_>>(),
-            "contextGuard":{"cache":{"timing":"precise","remainingSec":cache_remaining_sec}},
         });
         if with_stats {
             hud["contextGuard"]["cache"]["hitRatioPercent"] = json!(91.0);
@@ -4033,6 +4031,18 @@ mod workspace {
                 hud["allUsageWindows"] =
                     json!([{"label":"All models","usedPercent":77,"resetText":"13:00"}]);
             }
+        }
+        if let Some(remaining) = cache_remaining_sec {
+            hud["model"] = json!("Mt-Opus/Gemini 4 Neon (High)");
+            hud["contextPercent"] = json!(45);
+            hud["contextWindowSize"] = json!(1_000_000);
+            hud["contextUsedTokens"] = json!(450_000);
+            hud["gitBranch"] = json!("codex/default-ink-and-cream-theme");
+            hud["agents"][0]["name"] = json!("Reader (Codex)");
+            hud["contextGuard"]["cache"] = json!({
+                "usedTokens": 450_000, "warm": true, "timing": "estimate",
+                "remainingSec": remaining, "hitRatioPercent": 99.3,
+            });
         }
         if mode == "claude-code" {
             hud["defaultAccountUsage"] = json!(true);
@@ -4173,7 +4183,7 @@ mod workspace {
             (ThemePreference::Light, "light"),
         ] {
             let (window, sink) = open_probe_window(cx, 970., Some("Matou · 会话统计"));
-            load_footer_fixture(window, cx, &sink, "claude-code", root, 2, 2, true, 1018);
+            load_footer_fixture(window, cx, &sink, "claude-code", root, 2, 2, true, None);
             let handle: AnyWindowHandle = window.into();
             let draw_preview = |cx: &mut AsyncApp| {
                 capture_hud(|| {
@@ -4279,31 +4289,30 @@ mod workspace {
 
     fn verify_footer_widths(cx: &mut AsyncApp, root: &std::path::Path) {
         for (mode, model, agent_count, five_hour, weekly) in [
-            ("claude-code", "matou-role/opus", 2, "82%", "41%"),
+            ("claude-code", "opus", 2, "82%", "41%"),
             ("codex", "gpt-5.4-codex", 1, "63%", "28%"),
-            ("antigravity", "Gemini 3 Pro", 3, "72%", "55%"),
+            ("antigravity", "3 Pro", 3, "72%", "55%"),
         ] {
             for width in [970., 720.] {
                 let (window, sink) = open_probe_at(cx, width);
                 let handle = window.into();
-                load_footer_fixture(window, cx, &sink, mode, root, agent_count, 2, true, 1018);
+                load_footer_fixture(window, cx, &sink, mode, root, agent_count, 2, true, None);
                 draw_hud(handle, cx);
                 let bounds = draw_hud(handle, cx);
-                let mut row = vec![
-                    "label",
-                    "permission",
-                    "agents",
-                    "quota",
-                    "git",
-                    "environment",
-                    "egress",
-                ];
+                let quota = bounds.get("quota");
+                assert!(quota.is_some() || width == 720., "{mode}: missing wide quota");
+                let mut row = vec!["label", "permission", "agents"];
+                row.extend(quota.map(|_| "quota"));
+                row.extend(["git", "environment", "egress"]);
                 if mode == "claude-code" {
                     row.push("account");
                 }
                 row.push("stats");
                 for cells in row.windows(2) {
-                    let [left, right] = [bounds[cells[0]], bounds[cells[1]]];
+                    let lookup = |key| bounds.get(key).unwrap_or_else(|| {
+                        panic!("{mode} {width}: missing {key} in {bounds:?}")
+                    });
+                    let [left, right] = [lookup(cells[0]), lookup(cells[1])];
                     assert!(
                         left.right() <= right.left() + px(0.5),
                         "{mode} {width}: {} {left:?} overlaps {} {right:?} in status {:?}",
@@ -4316,57 +4325,50 @@ mod workspace {
                         "{mode} {width}: second row"
                     );
                 }
-                let padding = if width == 720. { 10. } else { 20. };
-                assert!(bounds["stats"].right() <= px(width - padding));
-                assert_eq!(bounds.contains_key("count"), width == 970.);
-                if width == 970. {
-                    assert_full_hud_text(handle, cx, "name", model);
-                } else {
-                    assert!(!bounds.contains_key("name"), "{mode}: unreadable compact model");
-                }
+                assert!(bounds["stats"].right() <= px(width - 10.));
+                assert_full_hud_text(handle, cx, "name", model);
                 assert!(!bounds.contains_key("cache"));
                 if mode == "claude-code" && width == 720. {
                     assert_full_hud_text(handle, cx, "context", "26%");
                 }
-                assert!(bounds["quota-first"].right() < bounds["quota-second"].left());
-                assert!(bounds["quota-second"].right() <= bounds["quota"].right() + px(0.5));
-                let quota_git_gap = bounds["git"].left() - bounds["quota"].right();
-                assert!(
-                    quota_git_gap >= px(2.5),
-                    "{mode} {width}: quota and Git need more separation: {quota_git_gap:?}"
-                );
-                assert!(
-                    bounds["quota"].right() <= bounds["primary"].right() + px(0.5),
-                    "{mode} {width}: quota clipped by the primary viewport"
-                );
+                let quota_git_gap = quota.map(|quota| {
+                    assert_footer_two_quota_windows(&bounds);
+                    let gap = bounds["git"].left() - quota.right();
+                    assert!(gap >= px(2.5), "{mode} {width}: quota and Git gap {gap:?}");
+                    gap
+                });
                 assert_eq!(bounds.contains_key("account"), mode == "claude-code");
                 assert_eq!(
                     hud_text(handle, cx, "account").as_deref(),
                     (mode == "claude-code" && width == 970.).then_some("gmail")
                 );
                 for (key, text) in [
-                    ("quota-first", "5h"),
-                    ("quota-first-percent", five_hour),
-                    ("quota-second", "Weekly"),
-                    ("quota-second-percent", weekly),
                     ("egress", "🇺🇸"),
-                    ("git", "main*"),
+                    ("git", "main"),
+                    ("git-dirty", "*"),
                 ] {
                     assert_full_hud_text(handle, cx, key, text);
                 }
-                let agents = format!(
-                    "{agent_count} {}",
-                    if agent_count == 1 { "Agent" } else { "Agents" }
-                );
+                let agents = agent_count.to_string();
                 assert_full_hud_text(handle, cx, "agents", &agents);
                 assert_eq!(hud_text(handle, cx, "context-usage"), None);
                 for stat in ["tools", "hooks", "mcps", "todos"] {
                     assert_eq!(hud_text(handle, cx, stat), None);
                 }
-                click(handle, cx, MouseButton::Left, bounds["quota"].center());
-                assert!(draw_hud(handle, cx).contains_key("footer-quota-menu"));
-                press(window, cx, "escape");
-                assert!(!draw_hud(handle, cx).contains_key("footer-quota-menu"));
+                if let Some(quota) = quota {
+                    for (key, text) in [
+                        ("quota-first", "5h"),
+                        ("quota-first-percent", five_hour),
+                        ("quota-second", "Weekly"),
+                        ("quota-second-percent", weekly),
+                    ] {
+                        assert_full_hud_text(handle, cx, key, text);
+                    }
+                    click(handle, cx, MouseButton::Left, quota.center());
+                    assert!(draw_hud(handle, cx).contains_key("footer-quota-menu"));
+                    press(window, cx, "escape");
+                    assert!(!draw_hud(handle, cx).contains_key("footer-quota-menu"));
+                }
                 click(handle, cx, MouseButton::Left, bounds["stats"].center());
                 let locale = if width == 970. {
                     InterfaceLocale::English
@@ -4421,7 +4423,7 @@ mod workspace {
                 click(handle, cx, MouseButton::Left, point(px(20.), px(90.)));
                 assert!(!draw_hud(handle, cx).contains_key("footer-stats-menu"));
                 println!(
-                    "footer {mode} {width}pt | {agents} | 5h {five_hour} · Weekly {weekly} | 🇺🇸 | quota and Git gap {quota_git_gap:?} | stats and quota open and dismiss"
+                    "footer {mode} {width}pt | {agents} | 🇺🇸 | quota and Git gap {quota_git_gap:?} | visible triggers open and dismiss"
                 );
                 if mode == "claude-code" && width == 720. {
                     window
@@ -4435,15 +4437,14 @@ mod workspace {
                     draw_hud(handle, cx);
                     let child = draw_hud(handle, cx);
                     assert!(child.contains_key("return"));
-                    assert!(child["agents"].right() < child["quota"].left());
-                    assert!(
-                        child["quota"].right() <= child["primary"].right() + px(0.5),
-                        "quota {:?} is clipped by primary {:?} in status {:?}",
-                        child["quota"],
-                        child["primary"],
-                        child["status"]
-                    );
-                    assert_full_hud_text(handle, cx, "quota-second-percent", weekly);
+                    assert_full_hud_text(handle, cx, "count", "· 1");
+                    assert_full_hud_text(handle, cx, "context", "26%");
+                    assert_full_hud_text(handle, cx, "agents", &agents);
+                    assert!(child["agents"].right() <= child["primary"].right() + px(0.5));
+                    assert!(child["primary"].right() <= child["fixed"].left());
+                    if child.contains_key("quota") {
+                        assert_footer_two_quota_windows(&child);
+                    }
                 }
                 window
                     .update(cx, |_, window, _| window.remove_window())
@@ -4451,7 +4452,7 @@ mod workspace {
             }
         }
         let (window, sink) = open_probe_at(cx, 970.);
-        load_footer_fixture(window, cx, &sink, "antigravity", root, 1, 1, false, 1018);
+        load_footer_fixture(window, cx, &sink, "antigravity", root, 1, 1, false, None);
         let bounds = draw_hud(window.into(), cx);
         assert!(bounds.contains_key("agents") && bounds.contains_key("quota-first"));
         assert!(!bounds.contains_key("quota-second") && !bounds.contains_key("stats"));
@@ -4481,7 +4482,7 @@ mod workspace {
 
         let (window, sink) = open_probe_at(cx, 720.);
         let handle = window.into();
-        load_footer_fixture(window, cx, &sink, "claude-code", root, 2, 2, true, 300);
+        load_footer_fixture(window, cx, &sink, "claude-code", root, 2, 2, true, None);
         draw_hud(handle, cx);
         let bounds = draw_hud(handle, cx);
         assert_full_hud_text(handle, cx, "quota-first-percent", "82%");
@@ -4489,6 +4490,280 @@ mod workspace {
         assert_full_hud_text(handle, cx, "quota-second-percent", "41%");
         assert_footer_two_quota_windows(&bounds);
         println!("footer Claude Code 720pt | 5h 82% · Weekly 41% fit");
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    fn footer_plan_a_fixture(
+        cx: &mut AsyncApp,
+        root: &std::path::Path,
+        width: f32,
+        title: Option<&str>,
+        theme: ThemePreference,
+        locale: InterfaceLocale,
+    ) -> Handle {
+        std::fs::write(root.join("CLAUDE.md"), "# Footer fixture instructions\n").unwrap();
+        let (window, sink) = open_probe_window(cx, width, title);
+        load_footer_fixture(
+            window,
+            cx,
+            &sink,
+            "claude-code",
+            root,
+            1,
+            2,
+            true,
+            Some(660),
+        );
+        window
+            .update(cx, |view, window, cx| {
+                view.locale = locale;
+                if view.theme.set_preference(theme) {
+                    view.apply_theme_palette(cx);
+                }
+                let nodes = view.graph["nodes"].as_array_mut().unwrap();
+                nodes[0]["title"] = json!("灯光效果");
+                nodes[0]["parentSessionId"] = json!(B);
+                nodes[1]["title"] = json!("修改灯光的每个效果的交互，核对房间布局与演出参数");
+                nodes.push(json!({
+                    "sessionId":"footer-child", "parentSessionId":B, "currentMode":"shell",
+                    "title":"核对舞台参数", "workStatus":"idle"
+                }));
+                view.refresh_terminals(window, cx);
+                view.open_child_level(B, window, cx);
+                view.refresh_project_instructions(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        window
+    }
+
+    async fn verify_footer_plan_a(cx: &mut AsyncApp, root: &std::path::Path) {
+        let window = footer_plan_a_fixture(
+            cx,
+            root,
+            1320.,
+            None,
+            ThemePreference::Light,
+            InterfaceLocale::Chinese,
+        );
+        let handle = window.into();
+        let mut wide_bounds = None;
+        for (width, theme, locale) in [
+            (1320., ThemePreference::Light, InterfaceLocale::Chinese),
+            (720., ThemePreference::Dark, InterfaceLocale::English),
+            (600., ThemePreference::Dark, InterfaceLocale::English),
+            (1320., ThemePreference::Light, InterfaceLocale::Chinese),
+        ] {
+            window
+                .update(cx, |view, window, cx| {
+                    window.resize(size(px(width), px(780.)));
+                    view.locale = locale;
+                    if view.theme.set_preference(theme) {
+                        view.apply_theme_palette(cx);
+                    }
+                    cx.notify();
+                })
+                .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.viewport_size().width, px(width));
+                })
+                .unwrap();
+            if width == 1320. {
+                wait_for_hud_element(handle, cx, "instructions").await;
+            }
+            let bounds = draw_hud(handle, cx);
+            for (key, label) in [("count", "· 2"), ("git-dirty", "*")] {
+                assert_full_hud_text(handle, cx, key, label);
+            }
+            assert_eq!(
+                hud_text(handle, cx, "git").as_deref(),
+                Some("default-ink-and-cream-theme")
+            );
+            assert_eq!(bounds["git"].size.width, px(94.));
+            assert!(bounds["count"].right() <= bounds["return"].right());
+            assert!(bounds["primary"].right() <= bounds["fixed"].left());
+            assert!(bounds["account"].left() - bounds["egress"].right() <= px(6.));
+            if width >= 720. {
+                assert_full_hud_text(handle, cx, "context", "45%");
+                assert_full_hud_text(handle, cx, "agents", "1");
+            }
+            for slot in [
+                "instructions",
+                "permission",
+                "name",
+                "context",
+                "cache",
+                "agents",
+                "quota",
+            ] {
+                if let Some(cell) = bounds.get(slot) {
+                    assert!(cell.left() >= bounds["primary"].left());
+                    assert!(
+                        cell.right() <= bounds["primary"].right() + px(0.5),
+                        "{slot}: {cell:?}"
+                    );
+                }
+            }
+            if width == 1320. {
+                assert_full_hud_text(handle, cx, "name", "Neon");
+                assert_full_hud_text(handle, cx, "account", "gmail");
+                assert!(bounds.contains_key("cache") && bounds.contains_key("quota"));
+                click(handle, cx, MouseButton::Left, bounds["quota"].center());
+                assert!(draw_hud(handle, cx).contains_key("footer-quota-menu"));
+                press(window, cx, "escape");
+                assert!(!draw_hud(handle, cx).contains_key("footer-quota-menu"));
+                window
+                    .update(cx, |view, window, _| {
+                        assert!(view.control_focus["footer-quota"].is_focused(window));
+                    })
+                    .unwrap();
+                click(handle, cx, MouseButton::Left, bounds["cache"].center());
+                assert!(draw_hud(handle, cx).contains_key("footer-cache-menu"));
+                press(window, cx, "escape");
+                assert!(!draw_hud(handle, cx).contains_key("footer-cache-menu"));
+                if let Some(original) = &wide_bounds {
+                    assert_eq!(&bounds, original, "returning to 1320pt changed the footer");
+                } else {
+                    wide_bounds = Some(bounds.clone());
+                }
+            }
+            let stable = draw_hud(handle, cx);
+            for key in ["primary", "fixed", "agents", "count"] {
+                assert_eq!(
+                    stable.get(key),
+                    bounds.get(key),
+                    "{key} shifted after layout"
+                );
+            }
+            println!(
+                "Plan A footer {width}pt | {locale:?} | numeric agent, retained child count, measured fixed group"
+            );
+        }
+        card_action(window, cx, A, CardMenuAction::OpenDetached);
+        let detached = window
+            .update(cx, |view, _, _| view.wiring_child_for_probe(A).unwrap())
+            .unwrap();
+        detached
+            .update(cx, |_, window, _| window.resize(size(px(400.), px(500.))))
+            .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+        assert_eq!(
+            detached
+                .update(cx, |_, window, _| window.viewport_size().width)
+                .unwrap(),
+            px(400.)
+        );
+        let bounds = draw_hud(detached, cx);
+        assert_full_hud_text(detached, cx, "agents", "1");
+        assert!(!bounds.contains_key("return"));
+        assert!(bounds["primary"].right() <= bounds["fixed"].left());
+        assert!(bounds["agents"].right() <= bounds["primary"].right() + px(0.5));
+        assert!(bounds["fixed"].right() <= px(400.));
+        println!("Plan A footer 400pt detached | whole agent indicator and no overlap");
+        detached
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    async fn capture_skinned_footer(
+        cx: &mut AsyncApp,
+        root: &std::path::Path,
+        output: &std::path::Path,
+    ) {
+        use matou_native_core::skin_pack::{InstallConflictPolicy, install_skin_pack};
+        use objc::{msg_send, sel, sel_impl};
+
+        let id = "crimson-02";
+        install_skin_pack(
+            root,
+            id,
+            include_bytes!("../fixtures/skins/crimson-02.matouskin"),
+            InstallConflictPolicy::Reject,
+        )
+        .unwrap();
+        std::fs::create_dir_all(output).unwrap();
+        let window = footer_plan_a_fixture(
+            cx,
+            root,
+            1320.,
+            Some("Matou · Custom skin footer"),
+            ThemePreference::Light,
+            InterfaceLocale::English,
+        );
+        window
+            .update(cx, |view, window, cx| {
+                let config = ThemeConfig {
+                    preference: ThemePreference::Light.into(),
+                    active_skin: Some(id.into()),
+                };
+                let request = view.skins.request(&config, window.appearance());
+                assert!(matches!(
+                    view.skins.apply(request.scan(root, window.scale_factor())),
+                    SkinLoadOutcome::Ready { changed: true, .. }
+                ));
+                assert_eq!(view.skin().id.as_deref(), Some(id));
+                view.apply_theme_palette(cx);
+                view.apply_window_skin(window);
+                cx.notify();
+            })
+            .unwrap();
+        let handle: AnyWindowHandle = window.into();
+        let draw_preview = |cx: &mut AsyncApp| {
+            capture_hud(|| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            })
+        };
+        for width in [1320., 720.] {
+            window
+                .update(cx, |_, window, cx| {
+                    window.resize(size(px(width), px(780.)));
+                    cx.notify();
+                })
+                .unwrap();
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let bounds = draw_preview(cx);
+            assert!(bounds["count"].right() <= bounds["return"].right());
+            assert_eq!(bounds["git"].size.width, px(94.));
+            assert!(bounds["agents"].right() <= bounds["primary"].right() + px(0.5));
+            assert!(bounds["primary"].right() <= bounds["fixed"].left());
+            assert!(bounds["fixed"].right() <= px(width));
+            if width == 1320. {
+                click(handle, cx, MouseButton::Left, bounds["cache"].center());
+                assert!(draw_preview(cx).contains_key("footer-cache-menu"));
+                press(window, cx, "escape");
+                assert!(!draw_preview(cx).contains_key("footer-cache-menu"));
+            }
+            let (native_view, _) = native_view(handle, cx);
+            let number: isize = unsafe {
+                let native_window: cocoa::base::id = msg_send![native_view, window];
+                let _: () = msg_send![native_view, displayLayer: cocoa::base::nil];
+                msg_send![native_window, windowNumber]
+            };
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let path = output.join(format!("footer-crimson-{width}.png"));
+            crate::window_capture::capture_png(number, &path).unwrap();
+            println!(
+                "Custom footer {width}pt | cache: {:?} | {}",
+                bounds.get("cache"),
+                path.display()
+            );
+        }
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
@@ -4679,12 +4954,34 @@ mod workspace {
                     return;
                 }
                 if let Some(probe) = footer_probe {
+                    if let Some(path) = probe.strip_prefix("skin-screenshots:") {
+                        capture_skinned_footer(cx, &fixture_root, std::path::Path::new(path)).await;
+                        cx.update(|cx| cx.quit()).unwrap();
+                        return;
+                    }
                     if let Some(path) = probe.strip_prefix("screenshots:") {
                         capture_footer_stats(cx, &fixture_root, std::path::Path::new(path)).await;
                         cx.update(|cx| cx.quit()).unwrap();
                         return;
                     }
+                    if let Some(style) = probe.strip_prefix("plan-a-") {
+                        let (theme, locale) = match style {
+                            "dark" => (ThemePreference::Dark, InterfaceLocale::English),
+                            "light" => (ThemePreference::Light, InterfaceLocale::Chinese),
+                            _ => panic!("expected plan-a-light or plan-a-dark"),
+                        };
+                        footer_plan_a_fixture(
+                            cx, &fixture_root, 1320., Some("Matou · Footer Plan A"), theme, locale,
+                        );
+                        return;
+                    }
+                    if probe == "verify-plan-a" {
+                        verify_footer_plan_a(cx, &fixture_root).await;
+                        cx.update(|cx| cx.quit()).unwrap();
+                        return;
+                    }
                     if probe == "verify" {
+                        verify_footer_plan_a(cx, &fixture_root).await;
                         verify_footer_handoff(cx);
                         verify_footer_widths(cx, &fixture_root);
                         verify_footer_hud(cx, &fixture_root).await;
@@ -4714,7 +5011,6 @@ mod workspace {
                         "codex" => 1,
                         _ => 3,
                     };
-                    let (quota_count, remaining_sec) = (2, 1018);
                     load_footer_fixture(
                         window,
                         cx,
@@ -4722,9 +5018,9 @@ mod workspace {
                         mode,
                         &fixture_root,
                         agents,
-                        quota_count,
+                        2,
                         true,
-                        remaining_sec,
+                        None,
                     );
                     if !preview.is_empty() {
                         let handle: AnyWindowHandle = window.into();

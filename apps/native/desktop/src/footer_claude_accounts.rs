@@ -518,7 +518,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let palette = self.theme_palette().footer;
+        let skin = self.skin();
+        let palette = skin.palette.footer;
         let state = &self.wiring.accounts.state;
         let current = state
             .accounts
@@ -530,27 +531,37 @@ impl Workspace {
             .unwrap_or_else(|| locale.text(FOOTER_ACCOUNT_LABEL, "Claude accounts").into());
         let open = self.wiring.overlay == Some(Overlay::Accounts)
             && self.wiring.overlay_window == Some(window.window_handle());
-        let color = rgba(if open { 0x317bdbff } else { palette.account });
+        let (active_color, active_bg, hover_color, hover_bg, login_dot) = if skin.is_custom {
+            (
+                skin.popover.selected_text,
+                skin.popover.selected_bg,
+                palette.breadcrumb_hover_text,
+                palette.breadcrumb_hover,
+                skin.popover.danger_text,
+            )
+        } else {
+            (0x317bdbff, 0x518ef020, 0x317bdbff, 0x518ef019, 0xd79842ff)
+        };
+        let color = rgba(if open { active_color } else { palette.account });
         self.button(
             div()
                 .id("footer-account")
                 .relative()
                 .flex_none()
-                .ml(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(7.))
-                .px(px(8.))
+                .gap(px(4.))
+                .px(px(4.))
                 .py(px(5.))
                 .rounded(px(5.))
                 .text_color(color)
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(compact || compact_spacing, |trigger| {
-                    trigger.ml_0().gap(px(3.)).px(px(3.))
+                    trigger.gap(px(3.)).px(px(3.))
                 })
-                .when(open, |trigger| trigger.bg(rgba(0x518ef020)))
-                .hover(|style| style.bg(rgba(0x518ef019)).text_color(rgba(0x317bdbff)))
+                .when(open, |trigger| trigger.bg(rgba(active_bg)))
+                .hover(move |style| style.bg(rgba(hover_bg)).text_color(rgba(hover_color)))
                 .tooltip(move |_, cx| {
                     cx.new(|_| {
                         CardTooltip(
@@ -567,7 +578,7 @@ impl Workspace {
                 .child(footer_user_icon(14., color))
                 .children((!compact).then(|| {
                     div()
-                        .max_w(px(125.))
+                        .max_w(px(92.))
                         .overflow_hidden()
                         .text_ellipsis()
                         .child(footer_text("account", label))
@@ -577,9 +588,8 @@ impl Workspace {
                         .flex_none()
                         .size(px(5.))
                         .rounded_full()
-                        .bg(rgba(0xd79842ff))
+                        .bg(rgba(login_dot))
                 }))
-                .children((!compact).then(|| ui_text("⌃")))
                 .children(footer_bounds_probe("account"))
                 .children(wiring_probe_bounds("footer-account".into())),
             &self.control_focus["accounts"],
