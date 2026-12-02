@@ -2309,7 +2309,216 @@ pub fn record_claude_identity(
     input: &ClaudeIdentity<'_>,
     now: i64,
 ) -> Result<DomainCommit> {
-    record_provider_identity(db, command, input, "claude-code", None, now)
+    record_provider_identity(db, command, input, "claude-code", None, false, now)
+}
+
+pub fn record_claude_catalog_identity(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    input: &ClaudeIdentity<'_>,
+    now: i64,
+) -> Result<DomainCommit> {
+    record_provider_identity(db, command, input, "claude-code", None, true, now)
+}
+
+pub struct ClaudeContinuation<'a> {
+    pub session_id: &'a str,
+    pub source_provider_session_id: &'a str,
+    pub target_provider_session_id: &'a str,
+    pub new_binding_id: &'a str,
+}
+
+pub struct ClaudeContinuationObservation<'a> {
+    pub run_id: &'a str,
+    pub generation: &'a str,
+    pub event_name: &'a str,
+    pub metadata: &'a Map<String, Value>,
+}
+
+pub fn record_claude_continuation(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    input: &ClaudeContinuation<'_>,
+    observation: &ClaudeContinuationObservation<'_>,
+    now: i64,
+) -> Result<DomainCommit> {
+    write_claude_continuation(db, command, input, None, Some(observation), now)
+        .map(|(_, commit)| commit)
+}
+
+pub fn advance_claude_continuation_binding(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    input: &ClaudeContinuation<'_>,
+    source_binding_id: &str,
+    now: i64,
+) -> Result<(ClaudeBinding, DomainCommit)> {
+    write_claude_continuation(db, command, input, Some(source_binding_id), None, now)
+}
+
+fn write_claude_continuation(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    input: &ClaudeContinuation<'_>,
+    source_binding_id: Option<&str>,
+    observation: Option<&ClaudeContinuationObservation<'_>>,
+    now: i64,
+) -> Result<(ClaudeBinding, DomainCommit)> {
+    let mut binding = None;
+    let target = input.target_provider_session_id;
+    let commit = execute(db, command, now, |tx, events| {
+        let session = require_session(tx, input.session_id)?;
+        ensure!(
+            session.archived_at.is_none() && session.kind == "claude-code",
+            "Claude continuation requires an active Claude card"
+        );
+        if let Some(observation) = observation {
+            let owns_run: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM session_runs WHERE id = ? AND runtime_generation = ?
+                   AND status = 'running' AND profile = 'claude-code' AND id =
+                   (SELECT id FROM session_runs WHERE session_id = ? ORDER BY ordinal DESC LIMIT 1))",
+                params![observation.run_id, observation.generation, input.session_id],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                owns_run,
+                "Claude continuation no longer owns its SessionRun"
+            );
+        }
+        let source = claude_binding(tx, input.session_id)?
+            .filter(|source| {
+                source.resumable
+                    && source.provider_session_id == input.source_provider_session_id
+                    && source.metadata.get("catalogRollback").is_none()
+                    && source_binding_id.is_none_or(|id| source.id == id)
+            })
+            .context("Claude continuation no longer owns its source binding")?;
+        ensure!(
+            !target.is_empty() && target != source.provider_session_id,
+            "Invalid Claude continuation target"
+        );
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM provider_bindings b JOIN sessions s ON s.id = b.session_id
+               WHERE b.provider = 'claude-code' AND b.provider_session_id = ?
+                 AND s.id <> ? AND s.archived_at IS NULL AND s.kind = 'claude-code'
+                 AND b.resume_state = 'available' AND b.invalidated_at IS NULL
+                 AND b.user_exited_at IS NULL AND b.restore_state <> 'failed')",
+            params![target, input.session_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !occupied,
+            "Claude continuation target belongs to another active card"
+        );
+        let blocked: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM provider_bindings
+               WHERE session_id = ? AND provider = 'claude-code' AND provider_session_id = ?
+                 AND (user_exited_at IS NOT NULL OR CASE WHEN json_valid(metadata_json)
+                     THEN json_type(metadata_json, '$.catalogRollback') IS NOT NULL ELSE 0 END))",
+            params![input.session_id, target],
+            |row| row.get(0),
+        )?;
+        ensure!(!blocked, "Claude continuation target cannot be reactivated");
+
+        let mut metadata = source.metadata.as_object().cloned().unwrap_or_default();
+        for key in ["invalidationReason", "restoreFailure", "provisional"] {
+            metadata.remove(key);
+        }
+        if let Some(observation) = observation {
+            let exact = metadata.get("modelSelection") == Some(&json!("exact"));
+            for key in ["cwd", "permissionMode", "model"] {
+                if (key != "model" || !exact)
+                    && let Some(value) = observation.metadata.get(key)
+                {
+                    metadata.insert(key.into(), value.clone());
+                }
+            }
+            metadata.insert("lastHookEvent".into(), json!(observation.event_name));
+            for (key, event) in [
+                ("observedUserPrompt", "UserPromptSubmit"),
+                ("observedNormalStop", "Stop"),
+            ] {
+                if observation.event_name == event {
+                    metadata.insert(key.into(), Value::Bool(true));
+                }
+            }
+            if metadata.get("observedUserPrompt") == Some(&Value::Bool(true))
+                && metadata.get("observedNormalStop") == Some(&Value::Bool(true))
+            {
+                metadata.insert("canFork".into(), Value::Bool(true));
+            }
+        }
+        let updated_at = tx.query_row(
+            "SELECT MAX(updated_at, ?) FROM provider_bindings WHERE id = ?",
+            params![now, source.id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        tx.execute(
+            "UPDATE provider_bindings SET resume_state = 'expired', restore_state = 'none',
+                 restore_error = NULL, invalidated_at = COALESCE(invalidated_at, ?)
+             WHERE id = ?",
+            params![now, source.id],
+        )?;
+        tx.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                 resume_state, metadata_json, created_at, updated_at, validated_at)
+             VALUES (?, ?, 'claude-code', ?, 'available', ?, ?, ?, ?)
+             ON CONFLICT(session_id, provider, provider_session_id) DO UPDATE SET
+                 resume_state = 'available', restore_state = 'none', restore_error = NULL,
+                 metadata_json = excluded.metadata_json, invalidated_at = NULL,
+                 validated_at = COALESCE(provider_bindings.validated_at, excluded.validated_at),
+                 updated_at = excluded.updated_at",
+            params![
+                input.new_binding_id,
+                input.session_id,
+                target,
+                serde_json::to_string(&metadata)?,
+                now,
+                updated_at,
+                now,
+            ],
+        )?;
+        let current = claude_binding(tx, input.session_id)?
+            .filter(|current| current.resumable && current.provider_session_id == target)
+            .context("Claude continuation did not become the current binding")?;
+        let mut public_metadata = Map::new();
+        for key in CLAUDE_MODEL_FIELDS.into_iter().chain([
+            "permissionMode",
+            "loadedFromCatalog",
+            "cwd",
+            "lastHookEvent",
+            "observedUserPrompt",
+            "observedNormalStop",
+            "canFork",
+        ]) {
+            if let Some(value) = metadata.get(key) {
+                public_metadata.insert(key.into(), value.clone());
+            }
+        }
+        let payload = json!({
+            "sessionId": input.session_id, "runId": observation.map(|obs| obs.run_id),
+            "provider": "claude-code", "providerSessionId": target,
+            "bindingId": current.id, "metadata": public_metadata,
+            "restoreState": "none", "restoreError": null,
+            "spawnRevision": metadata.get("spawnRevision"),
+        });
+        events.push(session_event(
+            command,
+            "provider-binding.recorded",
+            &session,
+            now,
+            payload.clone(),
+        ));
+        binding = Some(current);
+        Ok(payload)
+    })?;
+    let binding = match binding {
+        Some(binding) => binding,
+        None => claude_binding(db, input.session_id)?
+            .filter(|binding| binding.resumable && binding.id == commit.result["bindingId"])
+            .context("Replayed Claude continuation no longer owns its target binding")?,
+    };
+    Ok((binding, commit))
 }
 
 pub fn record_codex_identity(
@@ -2322,7 +2531,7 @@ pub fn record_codex_identity(
         input.event_name == "SessionStart" && input.first_for_run,
         "Codex identity requires SessionStart on its current run"
     );
-    record_provider_identity(db, command, input, "codex", None, now)
+    record_provider_identity(db, command, input, "codex", None, false, now)
 }
 
 pub fn record_codex_fork_readiness(
@@ -2337,7 +2546,7 @@ pub fn record_codex_fork_readiness(
             && matches!(input.event_name, "UserPromptSubmit" | "Stop"),
         "Codex Fork readiness requires a normal turn on the confirmed run"
     );
-    record_provider_identity(db, command, input, "codex", None, now)
+    record_provider_identity(db, command, input, "codex", None, false, now)
 }
 
 pub fn project_dsh_status(
@@ -2389,7 +2598,7 @@ pub fn record_dsh_identity(
         input.event_name == "ready",
         "DSH identity requires a persistent ready observation"
     );
-    record_provider_identity(db, command, input, "dsh", None, now)
+    record_provider_identity(db, command, input, "dsh", None, false, now)
 }
 
 pub fn record_antigravity_identity(
@@ -2398,7 +2607,7 @@ pub fn record_antigravity_identity(
     input: &ProviderIdentity<'_>,
     now: i64,
 ) -> Result<DomainCommit> {
-    record_provider_identity(db, command, input, "antigravity", None, now)
+    record_provider_identity(db, command, input, "antigravity", None, false, now)
 }
 
 pub fn record_codex_fork_identity(
@@ -2412,7 +2621,7 @@ pub fn record_codex_fork_identity(
         input.event_name == "SessionStart" && input.first_for_run,
         "Codex Fork requires SessionStart on its current run"
     );
-    record_provider_identity(db, command, input, "codex", Some(lease), now)
+    record_provider_identity(db, command, input, "codex", Some(lease), false, now)
 }
 
 fn record_provider_identity(
@@ -2421,6 +2630,7 @@ fn record_provider_identity(
     input: &ProviderIdentity<'_>,
     provider: &str,
     lease: Option<&crate::hierarchy::canvas::NativeForkLease<'_>>,
+    claude_catalog_load: bool,
     now: i64,
 ) -> Result<DomainCommit> {
     let provider_session_id = if let Some(expected) = input.expected_id {
@@ -2582,11 +2792,22 @@ fn record_provider_identity(
         let claude_exact = provider == "claude-code"
             && (input.launch_metadata["modelSelection"] == "exact"
                 || metadata.get("modelSelection") == Some(&json!("exact")));
-        if claude_exact
+        // The first hook can still echo the old transcript model. Commit
+        // the route that actually launched before it can be resumed again.
+        let catalog_model_changed = claude_catalog_load
             && input.first_for_run
-            && (input.launch_metadata["modelSelection"] == "exact"
-                || metadata.get("providerConfigId")
-                    != input.launch_metadata.get("providerConfigId"))
+            && input.expected_id.is_some()
+            && input.launch_metadata["model"]
+                .as_str()
+                .is_some_and(|model| {
+                    !model.is_empty() && metadata.get("model") != Some(&json!(model))
+                });
+        if catalog_model_changed
+            || (claude_exact
+                && input.first_for_run
+                && (input.launch_metadata["modelSelection"] == "exact"
+                    || metadata.get("providerConfigId")
+                        != input.launch_metadata.get("providerConfigId")))
         {
             for key in CLAUDE_MODEL_FIELDS {
                 if let Some(value) = input.launch_metadata.get(key) {
@@ -2596,8 +2817,9 @@ fn record_provider_identity(
                 }
             }
         }
+        let keep_launch_model_fields = claude_exact || catalog_model_changed;
         for (key, value) in input.launch_metadata.as_object().into_iter().flatten() {
-            if claude_exact && CLAUDE_MODEL_FIELDS.contains(&key.as_str()) {
+            if keep_launch_model_fields && CLAUDE_MODEL_FIELDS.contains(&key.as_str()) {
                 continue;
             }
             if key == "providerConfigId" || (provider == "codex" && key == "permissionMode") {
@@ -2612,7 +2834,9 @@ fn record_provider_identity(
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter(|(key, _)| !(claude_exact && CLAUDE_MODEL_FIELDS.contains(&key.as_str())))
+                .filter(|(key, _)| {
+                    !(keep_launch_model_fields && CLAUDE_MODEL_FIELDS.contains(&key.as_str()))
+                })
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
         metadata.remove("invalidationReason");
@@ -3375,6 +3599,273 @@ mod tests {
         Ok(db)
     }
 
+    const CONTINUATION: ClaudeContinuation<'static> = ClaudeContinuation {
+        session_id: "session",
+        source_provider_session_id: "old",
+        target_provider_session_id: "new",
+        new_binding_id: "a-target",
+    };
+
+    fn claude_continuation_db() -> Result<Connection> {
+        let mut db = claude_session_db()?;
+        start_run(
+            &mut db,
+            &command("start"),
+            &StartRunInput {
+                id: "run".into(),
+                session_id: "session".into(),
+                runtime_generation: "generation".into(),
+                pid: None,
+                cols: 80,
+                rows: 24,
+                now: 4,
+            },
+            4,
+        )?;
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                 resume_state, metadata_json, created_at, updated_at, validated_at)
+             VALUES ('z-source', 'session', 'claude-code', 'old', 'available', ?, 10, 10, 10)",
+            [json!({
+                "canFork": true, "observedUserPrompt": true, "observedNormalStop": true,
+                "providerConfigId": "selected-provider", "model": "selected-model",
+                "modelSelection": "exact", "assignedRole": "sonnet", "effort": "high",
+                "spawnRevision": 42, "loadedFromCatalog": true, "lastHookEvent": "SessionStart",
+                "permissionMode": "default", "invalidationReason": "stale",
+                "restoreFailure": "stale", "provisional": true,
+            })
+            .to_string()],
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn claude_continuation_inherits_metadata_and_wins_both_current_binding_orders() -> Result<()> {
+        let observed =
+            json!({"permissionMode": "plan", "model": "startup-model", "cwd": "/observed"});
+        for live in [true, false] {
+            let mut db = claude_continuation_db()?;
+            // Reuse a history row whose stable ID and creation time sort before the source.
+            db.execute_batch(
+                "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                     resume_state, created_at, updated_at, validated_at, invalidated_at)
+                 VALUES ('a-existing', 'session', 'claude-code', 'new', 'expired', 5, 5, 5, 6)",
+            )?;
+            let commit = if live {
+                record_claude_continuation(
+                    &mut db,
+                    &command("continuation"),
+                    &CONTINUATION,
+                    &ClaudeContinuationObservation {
+                        run_id: "run",
+                        generation: "generation",
+                        event_name: "Stop",
+                        metadata: observed.as_object().unwrap(),
+                    },
+                    10,
+                )?
+            } else {
+                let (binding, commit) = advance_claude_continuation_binding(
+                    &mut db,
+                    &command("continuation"),
+                    &CONTINUATION,
+                    "z-source",
+                    10,
+                )?;
+                assert_eq!(binding.id, "a-existing");
+                commit
+            };
+            let current = claude_binding(&db, "session")?.unwrap();
+            assert_eq!(current.id, "a-existing");
+            assert_eq!(current.provider_session_id, "new");
+            assert!(current.resumable);
+            let metadata = current.metadata;
+            for (key, value) in [
+                ("canFork", json!(true)),
+                ("observedUserPrompt", json!(true)),
+                ("observedNormalStop", json!(true)),
+                ("modelSelection", json!("exact")),
+                ("providerConfigId", json!("selected-provider")),
+                ("model", json!("selected-model")),
+                ("assignedRole", json!("sonnet")),
+                ("effort", json!("high")),
+                ("spawnRevision", json!(42)),
+                ("loadedFromCatalog", json!(true)),
+            ] {
+                assert_eq!(metadata[key], value, "{key}");
+            }
+            assert_eq!(
+                metadata["lastHookEvent"],
+                if live { "Stop" } else { "SessionStart" }
+            );
+            assert_eq!(
+                metadata["permissionMode"],
+                if live { "plan" } else { "default" }
+            );
+            assert_eq!(
+                metadata["cwd"],
+                if live {
+                    json!("/observed")
+                } else {
+                    Value::Null
+                }
+            );
+            for key in ["invalidationReason", "restoreFailure", "provisional"] {
+                assert!(metadata.get(key).is_none(), "{key}");
+            }
+            let fork_binding: String = db.query_row(
+                &format!(
+                    "SELECT ({}) FROM sessions WHERE id = 'session'",
+                    fork_source::CURRENT_BINDING
+                ),
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(fork_binding, current.id);
+            let historical: (String, String, String, Option<String>, i64, i64) = db.query_row(
+                "SELECT id, resume_state, restore_state, restore_error, invalidated_at, updated_at
+                 FROM provider_bindings WHERE session_id = 'session'
+                 AND provider = 'claude-code' AND provider_session_id = 'old'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?;
+            assert_eq!(
+                historical,
+                (
+                    "z-source".into(),
+                    "expired".into(),
+                    "none".into(),
+                    None,
+                    10,
+                    10
+                )
+            );
+            let current_times: (i64, i64, Option<i64>) = db.query_row(
+                "SELECT updated_at, validated_at, invalidated_at FROM provider_bindings WHERE id = ?",
+                [&current.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(current_times, (10, 5, None));
+            assert_eq!(commit.first_event_sequence, commit.last_event_sequence);
+            let event: String = db.query_row(
+                "SELECT event_type FROM domain_events WHERE command_id = 'continuation'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(event, "provider-binding.recorded");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn claude_continuation_preserves_ownership_and_rollback_guards() -> Result<()> {
+        for (setup, reason) in [
+            (
+                "INSERT INTO sessions (id, task_id, execution_context_id, kind, status, title, cwd,
+                     created_at, updated_at, last_activity_at)
+                 SELECT 'other', task_id, execution_context_id, kind, 'created', 'Other', cwd,
+                     created_at, updated_at, last_activity_at FROM sessions WHERE id = 'session';
+                 INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                     resume_state, created_at, updated_at)
+                 VALUES ('other-target', 'other', 'claude-code', 'new', 'available', 1, 1);",
+                "another active card",
+            ),
+            (
+                "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                     resume_state, created_at, updated_at, user_exited_at)
+                 VALUES ('a-existing', 'session', 'claude-code', 'new', 'expired', 1, 1, 2);",
+                "cannot be reactivated",
+            ),
+            (
+                "UPDATE provider_bindings SET metadata_json = '{\"catalogRollback\":null}'
+                 WHERE id = 'z-source';",
+                "source binding",
+            ),
+            (
+                "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                     resume_state, metadata_json, created_at, updated_at)
+                 VALUES ('a-existing', 'session', 'claude-code', 'new', 'expired',
+                         '{\"catalogRollback\":{}}', 1, 1);",
+                "source binding",
+            ),
+        ] {
+            let mut db = claude_continuation_db()?;
+            db.execute_batch(setup)?;
+            let observation = ClaudeContinuationObservation {
+                run_id: "run",
+                generation: "generation",
+                event_name: "Stop",
+                metadata: &Map::new(),
+            };
+            let live = record_claude_continuation(
+                &mut db,
+                &command("live"),
+                &CONTINUATION,
+                &observation,
+                20,
+            );
+            let cold = advance_claude_continuation_binding(
+                &mut db,
+                &command("cold"),
+                &CONTINUATION,
+                "z-source",
+                20,
+            );
+            assert!(matches!(live, Err(ref error) if error.to_string().contains(reason)));
+            assert!(matches!(cold, Err(ref error) if error.to_string().contains(reason)));
+            let source: (String, Option<i64>) = db.query_row(
+                "SELECT resume_state, invalidated_at FROM provider_bindings WHERE id = 'z-source'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(source, ("available".into(), None));
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM domain_events WHERE command_id IN ('live', 'cold')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                0
+            );
+        }
+        let mut db = claude_continuation_db()?;
+        let stale_run = ClaudeContinuationObservation {
+            run_id: "run",
+            generation: "wrong-generation",
+            event_name: "Stop",
+            metadata: &Map::new(),
+        };
+        assert!(
+            record_claude_continuation(
+                &mut db,
+                &command("stale-run"),
+                &CONTINUATION,
+                &stale_run,
+                20
+            )
+            .is_err()
+        );
+        assert!(
+            advance_claude_continuation_binding(
+                &mut db,
+                &command("stale-source"),
+                &CONTINUATION,
+                "wrong-binding",
+                20
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     fn load_titled_conversation(
         db: &mut Connection,
         provider: &str,
@@ -3541,6 +4032,7 @@ mod tests {
                 },
                 profile.kind(),
                 None,
+                false,
                 6,
             )?;
             let binding = runtime_provider_binding(&db, "session", profile.kind())?.unwrap();
@@ -3827,6 +4319,7 @@ mod tests {
                             },
                             provider,
                             None,
+                            false,
                             6,
                         )?;
                         rollback_interrupted_catalog_loads(&mut db, 7)?;

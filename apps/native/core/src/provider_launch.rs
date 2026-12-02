@@ -464,6 +464,13 @@ impl ClaudeLaunch {
             && (self.model.starts_with("matou-antigravity/")
                 || self.model.starts_with("matou-chatgpt/"))
         {
+            if self.subscription_role.is_some()
+                && let Some(model) = self.gateway.as_ref().and_then(|gateway| {
+                    gateway.subscription_models.get(without_context_suffix(model))
+                })
+            {
+                return model;
+            }
             return model;
         }
         &self.model
@@ -1848,6 +1855,11 @@ pub enum ClaudeTarget<'a> {
         remembered: bool,
     },
     Resume(&'a str),
+    CatalogLoad {
+        id: &'a str,
+        preferences: &'a ClaudeRoleLaunchPreferences,
+        native_catalog: &'a dyn Fn() -> Vec<Value>,
+    },
     Fork(&'a str),
     RebuildFork {
         parent: &'a str,
@@ -1968,9 +1980,9 @@ fn prepare_claude(
     }
     validate_cwd(cwd)?;
     let config = read_provider_config(data_root)?;
-    let (provider_binding, assignments) = match target {
-        Some(ClaudeTarget::New { assignments, .. }) => (&Value::Null, assignments),
-        _ => (binding, None),
+    let provider_binding = match target {
+        Some(ClaudeTarget::New { .. }) => &Value::Null,
+        _ => binding,
     };
     let remembered = matches!(
         target,
@@ -2001,6 +2013,62 @@ fn prepare_claude(
     };
     let provider_binding = redirected.as_ref().unwrap_or(provider_binding);
     let mut provider = read_provider(data_root, &config, provider_binding)?;
+    let catalog = match target {
+        Some(ClaudeTarget::CatalogLoad {
+            id,
+            preferences,
+            native_catalog,
+        }) => Some((id, preferences, native_catalog)),
+        _ => None,
+    };
+    let mut catalog_binding = None;
+    let mut catalog_uses_default = false;
+    if catalog.is_some()
+        && subscriptions
+        && provider.is_subscription()
+        && binding["modelSelection"] != "exact"
+        && binding["providerConfigId"]
+            .as_str()
+            .and_then(|id| routing_provider_entry(&config, id))
+            .is_none_or(|bound| {
+                default_claude_provider(&config).is_some_and(|active| active["id"] == bound["id"])
+            })
+        && let Some(account) = &provider.subscription
+        && let Some(kind) = subscription_provider(account)
+    {
+        if let Some((model, exact)) =
+            catalog_subscription_model(provider_binding["model"].as_str(), &provider, account, kind)
+        {
+            let mut normalized = provider_binding.clone();
+            normalized["model"] = json!(model);
+            if exact {
+                normalized["modelSelection"] = json!("exact");
+            }
+            catalog_binding = Some(normalized);
+        } else {
+            catalog_uses_default = true;
+        }
+    }
+    // Keep the historical conversation ID and permission mode. Only its
+    // model source can resolve through the same allocation as a new launch.
+    let (target, provider_binding) = match catalog {
+        Some((_, preferences, native_catalog)) if catalog_uses_default => (
+            Some(ClaudeTarget::New {
+                assignments: Some(&preferences.assignments),
+                budget_preferences: Some((preferences, native_catalog)),
+            }),
+            &Value::Null,
+        ),
+        Some((id, _, _)) => (
+            Some(ClaudeTarget::Resume(id)),
+            catalog_binding.as_ref().unwrap_or(provider_binding),
+        ),
+        None => (target, provider_binding),
+    };
+    let assignments = match target {
+        Some(ClaudeTarget::New { assignments, .. }) => assignments,
+        _ => None,
+    };
     let exact_model = provider_binding["modelSelection"] == "exact"
         && provider_binding["model"].as_str().is_some_and(|model| {
             ClaudeModelSelection::new(&provider.id, model, None, None).is_some()
@@ -2201,6 +2269,12 @@ fn prepare_claude(
     } else {
         selected_role.or_else(|| model_role(provider, model))
     };
+    // On a direct subscription fallback, keep the resolved model and effort
+    // on the card after confirmation. A role alias alone can drift after restart.
+    let pin_catalog_default = catalog_uses_default
+        && assigned_role.is_none()
+        && subscription_role.is_some()
+        && ClaudeModelSelection::new(&provider.id, model, None, None).is_some();
     let clear_assignment_environment = gateway
         .as_ref()
         .is_some_and(|projection| projection.web_search.is_some())
@@ -2212,7 +2286,17 @@ fn prepare_claude(
         clear_assigned_environment(provider, &mut environment);
     }
     let effort = effort.filter(|effort| !effort.is_empty() && *effort != "follow");
-    let argv = claude_argv(model, effort, target, binding["permissionMode"].as_str());
+    let argv_target = catalog
+        .map(|(id, _, _)| ClaudeTarget::Resume(id))
+        .or(target);
+    let argv = claude_argv(
+        model,
+        effort,
+        argv_target,
+        binding["permissionMode"].as_str(),
+    );
+    let catalog_restart = catalog.filter(|_| !catalog_uses_default);
+    let restart_environment = catalog_restart.map(|_| environment.clone());
     for key in CALLER_SESSION_MARKERS {
         remove_var(&mut environment, OsStr::new(key));
     }
@@ -2258,7 +2342,7 @@ fn prepare_claude(
         .as_str()
         .filter(|mode| CLAUDE_PERMISSION_MODES.contains(mode))
         .unwrap_or("default");
-    Ok(ClaudeLaunch {
+    let mut launch = ClaudeLaunch {
         launch: ShellLaunch {
             profile: LaunchProfile::ClaudeCode,
             executable,
@@ -2274,14 +2358,45 @@ fn prepare_claude(
         model: model.trim().to_owned(),
         permission_mode: permission_mode.to_owned(),
         assigned_role,
-        exact_model,
+        exact_model: exact_model || pin_catalog_default,
         effort: effort.map(str::to_owned),
         clear_assignment_environment,
         gateway,
         gateway_refresh,
         subscription_settings: None,
         subscription_role,
-    })
+    };
+    if let (Some((_, preferences, native_catalog)), Some(environment)) =
+        (catalog_restart, restart_environment)
+    {
+        launch.capture_restart_gateway(preferences, native_catalog, &environment)?;
+    }
+    Ok(launch)
+}
+
+fn catalog_subscription_model<'a>(
+    model: Option<&'a str>,
+    provider: &Provider,
+    account: &Value,
+    kind: &str,
+) -> Option<(&'a str, bool)> {
+    let model = model.map(str::trim).filter(|model| !model.is_empty())?;
+    let model = match model.split_once('/') {
+        Some((prefix @ ("matou-chatgpt" | "matou-antigravity"), model)) => {
+            (prefix == subscription_route_prefix(kind)).then_some(model)?
+        }
+        _ => model,
+    };
+    let models = account["modelMetadata"].as_array()?;
+    let contains = |model: &str| models.iter().any(|entry| entry["id"] == model);
+    if let Some(role) = explicit_claude_role_alias(model) {
+        return effective_role_model(provider, role)
+            .filter(|model| contains(model))
+            .map(|_| (role, false));
+    }
+    let model = without_context_suffix(model);
+    (contains(model) && ClaudeModelSelection::new(&provider.id, model, None, None).is_some())
+        .then_some((model, true))
 }
 
 fn gateway_projection(
@@ -2915,10 +3030,14 @@ impl Provider {
 
 impl PreparedSubscriptionTarget {
     pub fn prefix(&self) -> &'static str {
-        match self.provider {
-            "codex" => "matou-chatgpt",
-            _ => "matou-antigravity",
-        }
+        subscription_route_prefix(self.provider)
+    }
+}
+
+fn subscription_route_prefix(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "matou-chatgpt",
+        _ => "matou-antigravity",
     }
 }
 
@@ -3078,6 +3197,16 @@ fn official_provider() -> Provider {
     }
 }
 
+fn default_claude_provider(config: &Value) -> Option<&Value> {
+    let providers = provider_entries(config)?;
+    Some(
+        config["activeProviderIds"]["claude-code"]
+            .as_str()
+            .and_then(|id| providers.iter().find(|provider| provider["id"] == id))
+            .unwrap_or(&providers[0]),
+    )
+}
+
 fn subscription_account_unavailable(data_root: &Path) -> &'static str {
     current_interface_locale(read_locale_preference(data_root)).text(
         "还没有可用的订阅账号，请先在设置里添加并启用",
@@ -3102,18 +3231,12 @@ fn read_provider(data_root: &Path, config: &Value, binding: &Value) -> Result<Pr
         ensure!(bound_id.is_none_or(|id| id == OFFICIAL_ID), "{}", missing());
         return Ok(official_provider());
     };
-    let active_id = config["activeProviderIds"]["claude-code"].as_str();
-    let find = |id| {
-        providers
-            .iter()
-            .find(|provider| provider["id"].as_str() == Some(id))
-    };
     let selected = match bound_id {
-        Some(id) => find(id).with_context(missing)?,
-        None => active_id.and_then(find).unwrap_or(&providers[0]),
+        Some(id) => providers.iter().find(|provider| provider["id"] == id),
+        None => default_claude_provider(config),
     };
     // serde's error can include the offending value, including a credential.
-    serde_json::from_value(selected.clone()).map_err(|_| {
+    serde_json::from_value(selected.with_context(missing)?.clone()).map_err(|_| {
         anyhow::anyhow!(
             "read {}: invalid Claude Code provider entry",
             data_root.join("provider-config.json").display()
@@ -3239,6 +3362,30 @@ fn model_role(source: &Provider, model: &str) -> Option<&'static str> {
 
 pub fn startup_role_alias(model: &str) -> Option<&'static str> {
     let model = without_context_suffix(model);
+    if let Some(role) = configured_claude_role_alias(model) {
+        return Some(role);
+    }
+    let subscription_model = model.strip_prefix("matou-antigravity/").unwrap_or(model);
+    if subscription_model == "claude-fable-5" || subscription_model.starts_with("claude-fable-5-") {
+        return Some("fable");
+    }
+    match subscription_model {
+        "claude-opus-5" | "claude-opus-5-5" => Some("opus"),
+        "claude-sonnet-5" | "claude-sonnet-5-5" => Some("sonnet"),
+        "claude-haiku-5-5" => Some("haiku"),
+        _ => None,
+    }
+}
+
+pub fn explicit_claude_role_alias(model: &str) -> Option<&'static str> {
+    let model = without_context_suffix(model);
+    if model == "opus-fallback" {
+        return Some("opus");
+    }
+    configured_claude_role_alias(model)
+}
+
+fn configured_claude_role_alias(model: &str) -> Option<&'static str> {
     if model == "matou-role/opus-fallback" {
         return Some("opus");
     }
@@ -3254,19 +3401,10 @@ pub fn startup_role_alias(model: &str) -> Option<&'static str> {
         .strip_prefix("matou-chatgpt/")
         .unwrap_or(subscription_model)
     {
-        "matou-opus" | "matou-opus-fallback" => return Some("opus"),
-        "matou-fable" => return Some("fable"),
-        "matou-sonnet" => return Some("sonnet"),
-        "matou-haiku" => return Some("haiku"),
-        _ => {}
-    }
-    if subscription_model == "claude-fable-5" || subscription_model.starts_with("claude-fable-5-") {
-        return Some("fable");
-    }
-    match subscription_model {
-        "claude-opus-5" | "claude-opus-5-5" => Some("opus"),
-        "claude-sonnet-5" | "claude-sonnet-5-5" => Some("sonnet"),
-        "claude-haiku-5-5" => Some("haiku"),
+        "matou-opus" | "matou-opus-fallback" => Some("opus"),
+        "matou-fable" => Some("fable"),
+        "matou-sonnet" => Some("sonnet"),
+        "matou-haiku" => Some("haiku"),
         _ => None,
     }
 }
@@ -4268,6 +4406,90 @@ mod tests {
                 }
             ]}
         })
+    }
+
+    #[test]
+    fn catalog_subscription_model_preserves_roles_and_respects_explicit_bindings() -> Result<()> {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        fs::write(
+            root.path().join("provider-config.json"),
+            subscription_allocation_config().to_string(),
+        )?;
+        let environment = BTreeMap::from([(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        )]);
+        let preferences = ClaudeRoleLaunchPreferences::default();
+        for (binding, provider, model, role, exact) in [
+            (
+                json!({"model": "matou-antigravity/matou-sonnet"}),
+                "antigravity",
+                "gemini-4-neon-high",
+                Some("sonnet"),
+                false,
+            ),
+            (
+                json!({"model": "matou-chatgpt/matou-sonnet"}),
+                "antigravity",
+                "gemini-4-carbon-high",
+                Some("opus"),
+                true,
+            ),
+            (
+                json!({"providerConfigId": "antigravity", "model": "gemini-4-neon-high"}),
+                "antigravity",
+                "gemini-4-neon-high",
+                None,
+                true,
+            ),
+            (
+                json!({"providerConfigId": "antigravity", "model": "retired-model",
+                    "modelSelection": "exact"}),
+                "antigravity",
+                "retired-model",
+                None,
+                true,
+            ),
+            (
+                json!({"providerConfigId": "chatgpt", "model": "retired-model"}),
+                "chatgpt",
+                "retired-model",
+                None,
+                false,
+            ),
+        ] {
+            let mut binding = binding;
+            binding["permissionMode"] = json!("plan");
+            let launch = prepare_managed_claude_launch(
+                root.path(),
+                root.path(),
+                &binding,
+                Some(ClaudeTarget::CatalogLoad {
+                    id: "original",
+                    preferences: &preferences,
+                    native_catalog: &Vec::new,
+                }),
+                environment.clone(),
+                80,
+                24,
+            )?;
+            assert_eq!(launch.provider_config_id, provider, "{binding}");
+            assert_eq!(launch.model, model, "{binding}");
+            assert_eq!(launch.subscription_role, role, "{binding}");
+            assert_eq!(launch.exact_model, exact, "{binding}");
+            assert_eq!(
+                launch.launch.argv,
+                [
+                    "--model",
+                    model,
+                    "--resume",
+                    "original",
+                    "--permission-mode",
+                    "plan"
+                ]
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -135,6 +135,7 @@ const ANTIGRAVITY_WORKSPACE_TRUST_PROMPT_MARKERS: &[&str] = &[
 pub(crate) struct ResumeMonitor {
     pub binding_id: Option<String>,
     pub expected_id: Option<String>,
+    pub claude_continuation_transcript: Option<PathBuf>,
     pub permission_respawn: bool,
     pub rebuild_parent: Option<String>,
     recent: String,
@@ -191,6 +192,7 @@ impl ResumeMonitor {
         Self {
             binding_id: None,
             expected_id: None,
+            claude_continuation_transcript: None,
             permission_respawn: false,
             rebuild_parent: None,
             recent: String::new(),

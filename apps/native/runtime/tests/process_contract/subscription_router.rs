@@ -826,6 +826,323 @@ fn assert_upstream_model(
     Ok(())
 }
 
+fn load_claude_history(
+    fixture: &Fixture,
+    host: &mut RuntimeChild,
+    conversation: &str,
+    model: &str,
+    requested: Option<&str>,
+) -> Result<()> {
+    let transcript = seed_catalog(fixture.root.path(), &host.workspace, conversation)?;
+    let assistant = json!({
+        "type": "assistant", "requestedModel": requested,
+        "message": {"role": "assistant", "model": model, "content": "Historical reply"}
+    });
+    let contents = fs::read_to_string(&transcript)?;
+    fs::write(transcript, format!("{contents}\n{assistant}\n"))?;
+    host.send(Command::LoadProviderSession {
+        session_id: host.session.clone(),
+        provider_session_id: conversation.into(),
+        takeover_from: None,
+    })
+}
+
+fn wait_for_history_model_error(host: &mut RuntimeChild, expected: &str) -> Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match host.event(deadline, true)? {
+            Event::Recovery {
+                session_id,
+                state: RecoveryState::Failed(message) | RecoveryState::StartFailed(message),
+                ..
+            } if session_id == host.session => {
+                assert!(message.contains(expected), "{message}");
+                return host.expect_diagnostic(expected);
+            }
+            Event::Closed => bail!("host closed before reporting {expected}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn claude_catalog_matching_subscription_model_is_exact_even_after_cold_start() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.cli.with_extension("skip-messages"), "")?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    fs::write(host.data.join("locale.json"), r#"{"preference":"en"}"#)?;
+    let model = "gemini-4-neon-high";
+    let routed = "matou-antigravity/gemini-4-neon-high";
+    let mut agy = antigravity();
+    agy["subscription"]["modelMetadata"]
+        .as_array_mut()
+        .unwrap()
+        .extend(model_catalog(&[model]));
+    write_config(&host, ANTIGRAVITY_ID, &[agy.clone()])?;
+    credential(&host, &agy, &["agy-opus", model])?;
+
+    load_claude_history(&fixture, &mut host, PARENT, "gemini-4-neon", Some(routed))?;
+    let launch = fixture.launch(&mut host, "resume")?;
+    assert_eq!(launch.args, ["--model", routed, "--resume", PARENT]);
+    assert_upstream_model(&host, &launch, routed, "catalog-exact", routed)?;
+    confirm(&mut host, &launch, PARENT, "default", "gemini-4-neon")?;
+    let db = Connection::open(host.data.join("matou.sqlite"))?;
+    let binding = claude_binding(&db, &launch.session)?.context("confirmed catalog binding")?;
+    assert_eq!(binding.metadata["providerConfigId"], ANTIGRAVITY_ID);
+    assert_eq!(binding.metadata["model"], model);
+    assert_eq!(binding.metadata["modelSelection"], "exact");
+    assert_eq!(binding.metadata["loadedFromCatalog"], true);
+    stop(&mut host)?;
+
+    let mut host = fixture.spawn(None)?;
+    host.connect()?;
+    let restarted = fixture.launch(&mut host, "resume")?;
+    assert_eq!(restarted.args, launch.args);
+    assert_upstream_model(&host, &restarted, routed, "catalog-exact-cold", routed)?;
+    confirm(&mut host, &restarted, PARENT, "default", routed)?;
+    stop(&mut host)?;
+
+    agy["subscription"]["modelMetadata"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["id"] != model);
+    write_config(&host, ANTIGRAVITY_ID, &[agy])?;
+    fs::remove_file(fixture.cli.with_extension("resume"))?;
+    let mut host = fixture.spawn(None)?;
+    host.connect()?;
+    wait_for_history_model_error(&mut host, "Model information is missing")?;
+    assert!(!fixture.cli.with_extension("resume").exists());
+    stop(&mut host)
+}
+
+#[test]
+fn claude_catalog_incompatible_model_uses_current_startup_allocation_and_survives_cold_start()
+-> Result<()> {
+    for historical in [
+        "gemini-4-neon",
+        "claude-opus-4-6",
+        "deepseek-chat",
+        "<synthetic>",
+    ] {
+        let fixture = Fixture::new()?;
+        fs::write(fixture.cli.with_extension("skip-messages"), "")?;
+        let mut host = fixture.spawn(None)?;
+        host.hello()?;
+        let mut agy = antigravity();
+        agy["subscription"]["modelMetadata"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["id"] == "agy-opus")
+            .context("fixture Opus model")?["displayName"] = json!("agy-opus");
+        let chatgpt = codex(false);
+        write_config(&host, ANTIGRAVITY_ID, &[agy.clone(), chatgpt.clone()])?;
+        credential(&host, &agy, &["agy-opus"])?;
+        credential(&host, &chatgpt, &["codex-opus", "codex-extra"])?;
+        let db = Connection::open(host.data.join("matou.sqlite"))?;
+        db.execute(
+            "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                resume_state, metadata_json, created_at, updated_at)
+             VALUES ('stale-model-hint', ?1, 'claude-code', ?2, 'expired', ?3, 1, 1)",
+            rusqlite::params![
+                host.session,
+                PARENT,
+                json!({
+                    "providerConfigId": ANTIGRAVITY_ID, "assignedRole": "sonnet", "effort": "low",
+                })
+                .to_string(),
+            ],
+        )?;
+
+        // Cover both the account's default role and a separate role assignment.
+        let (provider, model, routed, effort, role) = if historical == "<synthetic>" {
+            (
+                ANTIGRAVITY_ID,
+                "agy-opus",
+                "matou-antigravity/agy-opus",
+                "high",
+                None,
+            )
+        } else {
+            preferences(
+                &mut host,
+                json!({"opus": {"providerId": CODEX_ID, "model": "codex-extra", "effort": "medium"}}),
+                None,
+                None,
+            )?;
+            (
+                CODEX_ID,
+                "codex-extra",
+                "matou-chatgpt/codex-extra",
+                "medium",
+                Some("opus"),
+            )
+        };
+        load_claude_history(&fixture, &mut host, PARENT, historical, None)?;
+        let launch = fixture
+            .launch(&mut host, "resume")
+            .with_context(|| format!("loading historical model {historical}"))?;
+        let requested = launch.args[1].as_str();
+        assert_eq!(
+            launch.args[2..],
+            ["--effort", effort, "--resume", PARENT],
+            "{historical}"
+        );
+        let startup_route = if role.is_none() {
+            let alias = "matou-antigravity/matou-opus";
+            assert_eq!(requested, alias);
+            assert!(router_events(&host, "aliases")?.iter().any(|event| {
+                event["provider"] == "antigravity"
+                    && event["aliases"].as_array().is_some_and(|aliases| {
+                        aliases
+                            .iter()
+                            .any(|alias| alias["alias"] == "matou-opus" && alias["name"] == model)
+                    })
+            }));
+            alias
+        } else {
+            assert_eq!(requested, "matou-role/opus");
+            routed
+        };
+        assert_upstream_model(&host, &launch, requested, "catalog-default", startup_route)?;
+        confirm(&mut host, &launch, PARENT, "default", historical)?;
+        let binding = claude_binding(&db, &launch.session)?.context("confirmed fallback")?;
+        assert_eq!(binding.metadata["providerConfigId"], provider);
+        assert_eq!(binding.metadata["effort"], effort);
+        assert_eq!(binding.metadata["assignedRole"], json!(role));
+        assert_eq!(binding.metadata["model"], model);
+        if role.is_none() {
+            assert_eq!(binding.metadata["modelSelection"], "exact");
+        } else {
+            assert!(binding.metadata["modelSelection"].is_null());
+        }
+        assert_ne!(binding.metadata["model"], historical);
+        let role_hud_model = format!("Mt-Opus/{model}");
+        report_restored_model(&launch, requested)?;
+        assert_eq!(
+            read_restored_hud_model(&mut host, &launch, 77)?,
+            role_hud_model
+        );
+        stop(&mut host)?;
+
+        let mut host = fixture.spawn(None)?;
+        host.connect()?;
+        let restarted = fixture.launch(&mut host, "resume")?;
+        assert_eq!(restarted.session, launch.session);
+        assert_eq!(restarted.args[2..], launch.args[2..]);
+        let requested = &restarted.args[1];
+        assert!(requested == model || requested == routed, "{requested}");
+        assert_upstream_model(&host, &restarted, requested, "catalog-default-cold", routed)?;
+        confirm(&mut host, &restarted, PARENT, "default", requested)?;
+        report_restored_model(&restarted, routed)?;
+        let restarted_hud = if role.is_none() {
+            model
+        } else {
+            &role_hud_model
+        };
+        assert_eq!(
+            read_restored_hud_model(&mut host, &restarted, 78)?,
+            restarted_hud
+        );
+        stop(&mut host)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_catalog_routed_history_uses_the_active_api_provider_model() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(
+        &fixture.cli,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+printf 'API history ready\n'
+exec /bin/sleep 60
+"#,
+    )?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    let mut deepseek = api();
+    deepseek["id"] = json!("deepseek");
+    deepseek["model"] = json!("deepseek-chat");
+    write_config(&host, "deepseek", &[deepseek])?;
+    load_claude_history(
+        &fixture,
+        &mut host,
+        PARENT,
+        "gemini-4-neon",
+        Some("matou-antigravity/gemini-4-neon-high"),
+    )?;
+    host.frame(|_, screen, _| screen_has_line(screen, "API history ready"))?;
+    let args = fs::read_to_string(fixture.cli.with_extension("args"))?;
+    let args = args.lines().collect::<Vec<_>>();
+    assert!(
+        !args.iter().any(|arg| arg.contains("gemini-4-neon")),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--model", "deepseek-chat"])
+    );
+    assert!(args.windows(2).any(|pair| pair == ["--resume", PARENT]));
+    let settings = args
+        .iter()
+        .position(|arg| *arg == "--settings")
+        .context("hooks settings")?;
+    post_claude_identity(
+        Path::new(args[settings + 1]),
+        PARENT,
+        "default",
+        "gemini-4-neon",
+    )?;
+    wait_permission_identity(&mut host)?;
+    let db = Connection::open(host.data.join("matou.sqlite"))?;
+    let binding = claude_binding(&db, &host.session)?.context("confirmed API binding")?;
+    assert_eq!(binding.metadata["providerConfigId"], "deepseek");
+    assert_eq!(binding.metadata["model"], "deepseek-chat");
+    assert!(router_events(&host, "engine-start")?.is_empty());
+    stop(&mut host)
+}
+
+#[test]
+fn claude_catalog_incompatible_model_still_surfaces_real_subscription_errors() -> Result<()> {
+    for (case, expected) in [
+        ("missing-models", "Model information is missing"),
+        ("signed-out", "Sign in to this subscription account again"),
+        (
+            "missing-credential",
+            "Sign in to this subscription account again",
+        ),
+    ] {
+        let fixture = Fixture::new()?;
+        let mut host = fixture.spawn(None)?;
+        host.hello()?;
+        fs::write(host.data.join("locale.json"), r#"{"preference":"en"}"#)?;
+        let mut agy = antigravity();
+        if case == "missing-models" {
+            agy["subscription"]["modelMetadata"] = json!([]);
+        } else if case == "signed-out" {
+            agy["subscription"]["account"]["status"] = json!("needs-sign-in");
+        }
+        write_config(&host, ANTIGRAVITY_ID, &[agy.clone()])?;
+        if case != "missing-credential" {
+            credential(&host, &agy, &["agy-opus"])?;
+        }
+        load_claude_history(&fixture, &mut host, PARENT, "gemini-4-neon", None)?;
+        wait_for_history_model_error(&mut host, expected).with_context(|| case)?;
+        assert!(!fixture.cli.with_extension("resume").exists());
+        let db = Connection::open(host.data.join("matou.sqlite"))?;
+        assert!(claude_binding(&db, &host.session)?.is_none(), "{case}");
+        let card = matou_native_core::sessions::get_session(&db, &host.session)?
+            .context("rolled-back catalog target")?;
+        assert_eq!(card.kind, "shell");
+        assert_eq!(Path::new(&card.cwd), host.workspace.canonicalize()?);
+        stop(&mut host)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn subscription_resume_keeps_exact_model_and_hud_through_allocation_refresh() -> Result<()> {
     let fixture = Fixture::new()?;

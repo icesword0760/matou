@@ -4823,6 +4823,7 @@ fn run_writable(
     let mut deferred_recovery = HashSet::new();
     let mut environment_changes = HashMap::<String, EnvironmentChange>::new();
     let mut launch_preparations = HashMap::<String, Receiver<Result<PreparedLaunch>>>::new();
+    let mut skip_claude_continuation = HashSet::new();
     let mut antigravity_stagger =
         antigravity_launch::LaunchStagger::from_environment(&owner.launch_environment());
     let mut recovering = HashMap::<String, String>::new();
@@ -5323,6 +5324,7 @@ fn run_writable(
             .then(|| id.clone())
         }));
         launch_preparations.retain(|id, _| launch_candidates.contains(id));
+        skip_claude_continuation.retain(|id| launch_candidates.contains(id));
         antigravity_stagger.retain_active(|id| {
             owner.environment_worker_active(id) || launch_preparations.contains_key(id)
         });
@@ -5412,6 +5414,8 @@ fn run_writable(
                             launch: rebuild.plan,
                             fork_source: None,
                             rebuild: Some((rebuild.parent, rebuild.child)),
+                            continuation: None,
+                            catalog_revision: None,
                         }),
                     ));
                     continue;
@@ -5428,8 +5432,17 @@ fn run_writable(
                         LaunchIntent::Environment
                     } else if fresh_codex {
                         LaunchIntent::FreshCodex
+                    } else if let Some(revision) = catalog_loads
+                        .get(&session_id)
+                        .filter(|load| load.provider == "claude-code")
+                        .and_then(|load| load.spawn_revision)
+                    {
+                        LaunchIntent::CatalogLoad { revision }
                     } else {
-                        LaunchIntent::Start
+                        LaunchIntent::Start {
+                            allow_continuation: !catalog_card_busy(&catalog_loads, &session_id)
+                                && !skip_claude_continuation.contains(&session_id),
+                        }
                     },
                     &role_requests,
                 ) {
@@ -5458,6 +5471,48 @@ fn run_writable(
         });
         let mut started_shell = false;
         for (session_id, launch) in completed_launches {
+            let mut continued_binding = None;
+            if let Ok(PreparedLaunch::ClaudeCode {
+                continuation: Some(plan),
+                ..
+            }) = &launch
+            {
+                let advance = (|| {
+                    ensure!(
+                        !catalog_card_busy(&catalog_loads, &session_id)
+                            && !environment_changes.contains_key(&session_id)
+                            && !catalog_loads.values().any(|load| {
+                                load.provider_session_id == plan.target_provider_session_id
+                            }),
+                        "Claude continuation conflicts with a pending launch change"
+                    );
+                    ensure!(
+                        owner.claude_binding(&session_id)?.is_some_and(|binding| {
+                            binding.id == plan.source_binding_id
+                                && binding.provider_session_id == plan.source_provider_session_id
+                                && binding.resumable
+                                && binding.metadata.get("catalogRollback").is_none()
+                        }),
+                        "Claude continuation source binding changed during preparation"
+                    );
+                    owner.advance_claude_continuation_binding(
+                        &session_id,
+                        &plan.source_binding_id,
+                        &plan.source_provider_session_id,
+                        &plan.target_provider_session_id,
+                    )
+                })();
+                match advance {
+                    Ok(binding) => continued_binding = Some(binding),
+                    Err(_) => {
+                        // Keep the launch request queued and prepare it again from
+                        // the current binding. This argv can only resume the target.
+                        skip_claude_continuation.insert(session_id);
+                        continue;
+                    }
+                }
+            }
+            skip_claude_continuation.remove(&session_id);
             pending_launch.remove(&session_id);
             startup_deferred.remove(&session_id);
             startup_order.remove(&session_id);
@@ -5468,7 +5523,10 @@ fn run_writable(
                 Some(retry) => retry.recovering,
                 None => rebuilding || owner.has_shell_run(&session_id)?,
             };
-            let binding = owner.claude_binding(&session_id)?;
+            let binding = match continued_binding {
+                Some(binding) => Some(binding),
+                None => owner.claude_binding(&session_id)?,
+            };
             let resume = binding.as_ref().filter(|binding| binding.resumable);
             let mut waits_for_identity = resume.is_some();
             let mut uses_recovery_slot = resume.is_some();
@@ -5487,6 +5545,8 @@ fn run_writable(
                     launch,
                     fork_source,
                     rebuild,
+                    continuation,
+                    catalog_revision,
                 } => {
                     claude_launch_targets
                         .insert(session_id.clone(), claude_target_metadata(&launch.launch));
@@ -5503,6 +5563,20 @@ fn run_writable(
                             source_id,
                         );
                     }
+                    if let Some(revision) = catalog_revision {
+                        let binding = resume
+                            .filter(|binding| {
+                                binding.metadata["spawnRevision"] == revision
+                                    && catalog_loads.get(&session_id).is_some_and(|load| {
+                                        load.provider == "claude-code"
+                                            && load.spawn_revision == Some(revision)
+                                            && load.provider_session_id
+                                                == binding.provider_session_id
+                                    })
+                            })
+                            .context("Claude launch no longer owns its catalog load")?;
+                        return owner.launch_claude_catalog(&session_id, terminal, launch, binding);
+                    }
                     if let Some(binding) = resume.filter(|_| {
                         !environment_changes.contains_key(&session_id)
                             && !catalog_loads.contains_key(&session_id)
@@ -5513,6 +5587,7 @@ fn run_writable(
                             launch,
                             binding,
                             rebuild,
+                            continuation.map(|plan| plan.target_transcript_path),
                         );
                     }
                     ensure!(
@@ -9258,6 +9333,8 @@ impl ShellPromotion {
                         launch,
                         fork_source: None,
                         rebuild: None,
+                        continuation: None,
+                        catalog_revision: None,
                     } => {
                         claude_launch_targets.insert(
                             session_id.to_owned(),
@@ -9321,7 +9398,9 @@ impl ShellPromotion {
                     owner,
                     options,
                     session_id,
-                    LaunchIntent::Start,
+                    LaunchIntent::Start {
+                        allow_continuation: false,
+                    },
                     role_requests,
                 )?);
                 Ok(ShellPromotionProgress::Pending)
@@ -9570,6 +9649,8 @@ impl PermissionChange {
                     launch: plan,
                     fork_source: None,
                     rebuild: None,
+                    continuation: None,
+                    catalog_revision: None,
                 } = launch
                 else {
                     bail!("AI Session permission respawn lost its binding");
@@ -9987,7 +10068,7 @@ fn start_provider_catalog(
                                 return Ok(CatalogSelection {
                                     provider_session_id: entry.provider_session_id,
                                     title: entry.title,
-                                    model: entry.model,
+                                    model: entry.launch_model,
                                     permission_mode: entry.permission_mode,
                                     completed_turn: false,
                                     source_cwd: entry.cwd,
@@ -10492,11 +10573,20 @@ enum PreparedLaunch {
         launch: PreparedClaudeLaunch,
         fork_source: Option<String>,
         rebuild: Option<(String, String)>,
+        continuation: Option<PreparedClaudeContinuation>,
+        catalog_revision: Option<i64>,
     },
     Codex(CodexLaunch, Option<CodexResume>),
     Dsh(DshLaunch),
     Antigravity(antigravity_launch::LaunchPlan, AntigravityPermission),
     CodexFork,
+}
+
+struct PreparedClaudeContinuation {
+    source_binding_id: String,
+    source_provider_session_id: String,
+    target_provider_session_id: String,
+    target_transcript_path: PathBuf,
 }
 
 // A binding may be missing or stale before SessionStart confirms this launch.
@@ -10512,7 +10602,12 @@ fn claude_target_metadata(plan: &ClaudeLaunch) -> Value {
 }
 
 enum LaunchIntent<'a> {
-    Start,
+    Start {
+        allow_continuation: bool,
+    },
+    CatalogLoad {
+        revision: i64,
+    },
     Environment,
     FreshCodex,
     ShellPromotion(InteractiveLaunch),
@@ -10840,17 +10935,45 @@ fn prepare_launch(
                 None
             } else {
                 binding
+                    .as_ref()
                     .filter(|binding| binding.resumable)
-                    .map(|binding| binding.provider_session_id)
+                    .map(|binding| binding.provider_session_id.clone())
+            };
+            let catalog_revision = if let LaunchIntent::CatalogLoad { revision } = intent {
+                ensure!(
+                    fork.is_none() && resume_id.is_some() && metadata["spawnRevision"] == revision,
+                    "Claude launch has no current catalog binding"
+                );
+                Some(revision)
+            } else {
+                None
             };
             let fresh_launch = fork.is_none()
                 && resume_id.is_none()
                 && matches!(
                     intent,
-                    LaunchIntent::Start
+                    LaunchIntent::Start { .. }
                         | LaunchIntent::Environment
                         | LaunchIntent::ShellPromotion(_)
                 );
+            let continuation_source = if matches!(
+                intent,
+                LaunchIntent::Start {
+                    allow_continuation: true
+                }
+            ) && !fresh_launch
+                && fork.is_none()
+                && let Some(binding) = binding.filter(|binding| {
+                    binding.resumable && binding.metadata.get("catalogRollback").is_none()
+                })
+                && owner
+                    .empty_claude_fork_parent(session_id, &binding)?
+                    .is_none()
+            {
+                Some((binding.id, binding.provider_session_id))
+            } else {
+                None
+            };
             let (reply, role_preferences) = mpsc::channel();
             // Every new PTY captures its own preferences. Use the save queue
             // so a prior save is visible before its reply reaches the client.
@@ -10864,7 +10987,8 @@ fn prepare_launch(
             );
             let data_root = options.data_root.clone();
             let environment = owner.launch_environment();
-            let restart_environment = (!fresh_launch).then(|| environment.clone());
+            let restart_environment =
+                (!fresh_launch && catalog_revision.is_none()).then(|| environment.clone());
             let subscriptions = owner.subscriptions.clone();
             let codex_exit = owner
                 .egress()
@@ -10877,6 +11001,22 @@ fn prepare_launch(
                     let cwd = Path::new(&session.cwd);
                     let result = (|| {
                         let preferences = role_preferences.recv()?;
+                        let continuation = continuation_source.and_then(
+                            |(source_binding_id, source_provider_session_id)| {
+                                let root = crate::owner::claude_projects_for(cwd, &environment)?;
+                                let verified = provider_catalog::resolve_claude_continuation(
+                                    &root,
+                                    cwd,
+                                    &source_provider_session_id,
+                                )?;
+                                Some(PreparedClaudeContinuation {
+                                    source_binding_id,
+                                    source_provider_session_id,
+                                    target_provider_session_id: verified.target_id,
+                                    target_transcript_path: verified.transcript_path,
+                                })
+                            },
+                        );
                         let prepare_routes = |launch| match &subscriptions {
                             Some(service) if fork.is_some() => {
                                 service.prepare_fork_session(launch, &preferences)
@@ -10993,8 +11133,18 @@ fn prepare_launch(
                                 })
                             } else if permission_fresh {
                                 Some(ClaudeTarget::PermissionRestart { remembered })
+                            } else if catalog_revision.is_some() {
+                                Some(ClaudeTarget::CatalogLoad {
+                                    id: resume_id.as_deref().expect("current catalog binding"),
+                                    preferences: &preferences,
+                                    native_catalog: &native_role_catalog,
+                                })
                             } else {
-                                resume_id.as_deref().map(ClaudeTarget::Resume)
+                                continuation
+                                    .as_ref()
+                                    .map(|plan| plan.target_provider_session_id.as_str())
+                                    .or(resume_id.as_deref())
+                                    .map(ClaudeTarget::Resume)
                             };
                             let mut launch = prepare(&metadata, target)?;
                             if let Some(environment) = &restart_environment {
@@ -11018,6 +11168,8 @@ fn prepare_launch(
                             launch,
                             fork_source: fork.map(|fork| fork.source_id),
                             rebuild: None,
+                            continuation,
+                            catalog_revision,
                         })
                     })();
                     let _ = send.send(result);
@@ -11156,7 +11308,7 @@ fn prepare_launch(
                     fresh_mode: Some(mode),
                     ..
                 } => Some(mode),
-                LaunchIntent::Start
+                LaunchIntent::Start { .. }
                 | LaunchIntent::Environment
                 | LaunchIntent::FreshCodex
                 | LaunchIntent::PermissionRestart {

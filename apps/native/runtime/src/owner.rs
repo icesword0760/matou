@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
@@ -69,7 +69,7 @@ use crate::{
     egress_probe::{self, EgressMonitor, EgressSample, Family, RuleMode, SessionEffect},
     fork_worktree::{ForkIdentity, ForkLease, ForkStage, NewWorktree, WorktreeBinding},
     host_control::{RunControl, clear_control_environment},
-    provider_catalog::LiveTranscript,
+    provider_catalog::{self, LiveTranscript, VerifiedClaudeContinuation},
     provider_hook::{
         HOOK_QUEUE_CAPACITY, HookMessage, HookSetup, IDENTITY_TIMEOUT, NotificationKind,
         Observation, ProviderHookServer, Registration, Scope,
@@ -189,11 +189,13 @@ struct RunHook {
     codex: Option<codex_events::Run>,
     codex_resume: Option<CodexResume>,
     launch_metadata: Value,
+    claude_catalog_load: bool,
     secrets: Vec<String>,
     uses_gateway: bool,
     default_claude_login: bool,
     deadline: Option<Instant>,
     last_observation: Option<Observation>,
+    claude_continuation_sources: HashSet<String>,
     claude_model_statusline: Option<(String, ClaudeModelSelection)>,
     claude_has_model_switch_hook: bool,
     pending_claude_model: Option<ClaudeModelSelection>,
@@ -2356,6 +2358,42 @@ impl ShellOwner {
         sessions::claude_binding(&self.connection, session_id)
     }
 
+    pub(crate) fn advance_claude_continuation_binding(
+        &mut self,
+        session_id: &str,
+        source_binding_id: &str,
+        source_id: &str,
+        target_id: &str,
+    ) -> Result<ClaudeBinding> {
+        let id = (self.next_id)();
+        let (binding, commit) = sessions::advance_claude_continuation_binding(
+            &mut self.connection,
+            &command(
+                id.clone(),
+                "provider-binding.claude-continuation",
+                id.clone(),
+            ),
+            &sessions::ClaudeContinuation {
+                session_id,
+                source_provider_session_id: source_id,
+                target_provider_session_id: target_id,
+                new_binding_id: &id,
+            },
+            source_binding_id,
+            now(),
+        )?;
+        self.pending.push(OwnerEvent::Domain(commit));
+        Ok(binding)
+    }
+
+    pub(crate) fn empty_claude_fork_parent(
+        &self,
+        session_id: &str,
+        binding: &ClaudeBinding,
+    ) -> Result<Option<String>> {
+        provider_resume::empty_fork_parent(&self.connection, session_id, binding, SESSION_NOT_FOUND)
+    }
+
     pub(crate) fn pending_claude_fork(&self, session_id: &str) -> Result<Option<ClaudeFork>> {
         sessions::pending_claude_fork(&self.connection, session_id)
     }
@@ -3367,6 +3405,22 @@ impl ShellOwner {
         )
     }
 
+    pub(crate) fn launch_claude_catalog(
+        &mut self,
+        session_id: &str,
+        terminal: matou_native_terminal::TerminalOptions,
+        plan: PreparedClaudeLaunch,
+        binding: &ClaudeBinding,
+    ) -> Result<()> {
+        self.launch_claude(session_id.to_owned(), terminal, plan, Some(binding))?;
+        self.shells
+            .get_mut(session_id)
+            .and_then(|shell| shell.hook.as_mut())
+            .expect("Claude catalog run has a registered hook")
+            .claude_catalog_load = true;
+        Ok(())
+    }
+
     pub(crate) fn launch_claude_restore(
         &mut self,
         session_id: String,
@@ -3374,8 +3428,10 @@ impl ShellOwner {
         mut plan: PreparedClaudeLaunch,
         binding: &ClaudeBinding,
         rebuild: Option<(String, String)>,
+        continuation_transcript: Option<PathBuf>,
     ) -> Result<()> {
         let mut monitor = ResumeMonitor::new(binding);
+        monitor.claude_continuation_transcript = continuation_transcript;
         let fallback = if let Some((parent, child)) = rebuild {
             ensure!(
                 child == binding.provider_session_id,
@@ -3408,12 +3464,7 @@ impl ShellOwner {
             }
             monitor.rebuild_parent = Some(parent);
             None
-        } else if let Some(parent) = provider_resume::empty_fork_parent(
-            &self.connection,
-            &session_id,
-            binding,
-            SESSION_NOT_FOUND,
-        )? {
+        } else if let Some(parent) = self.empty_claude_fork_parent(&session_id, binding)? {
             let child = &binding.provider_session_id;
             let launch = plan.launch.for_fork_rebuild(&parent, child)?;
             if provider_resume::fork_rebuild_blocker(
@@ -4022,15 +4073,20 @@ impl ShellOwner {
             let claude_projects = (profile == LaunchProfile::ClaudeCode)
                 .then(|| claude_projects(&options.launch))
                 .flatten();
-            if profile == LaunchProfile::ClaudeCode
-                && let (Some(root), Some(identity), Some(recovery)) = (
-                    claude_projects.as_deref(),
-                    expected_id.as_deref(),
-                    options.screen_recovery.as_mut(),
+            let continuation_transcript = resume
+                .as_ref()
+                .and_then(|resume| resume.claude_continuation_transcript.clone());
+            let resume_transcript = continuation_transcript.clone().or_else(|| {
+                provider_catalog::resume_transcript(
+                    claude_projects.as_deref()?,
+                    &options.launch.cwd,
+                    expected_id.as_deref()?,
                 )
+            });
+            if profile == LaunchProfile::ClaudeCode
+                && let Some(recovery) = options.screen_recovery.as_mut()
             {
-                recovery.transcript_path =
-                    crate::provider_catalog::resume_transcript(root, &options.launch.cwd, identity);
+                recovery.transcript_path = resume_transcript.clone();
             }
             let hud_provider = match profile {
                 LaunchProfile::ClaudeCode => HudProvider::ClaudeCode,
@@ -4047,16 +4103,15 @@ impl ShellOwner {
                 launch_metadata["model"].as_str(),
                 false,
             );
-            let mut seeded_transcript = None;
-            if let (Some(plan), Some(root), Some(identity)) = (
+            let mut seeded_transcript = continuation_transcript;
+            if let (Some(plan), Some(root), Some(identity), Some(path)) = (
                 gateway_plan.as_ref().map(|(projection, _)| projection),
                 claude_projects.as_deref(),
                 expected_id.as_deref(),
+                resume_transcript,
             ) && plan
                 .connections()
                 .any(|connection| connection.endpoint.host_str() == Some("api.deepseek.com"))
-                && let Some(path) =
-                    crate::provider_catalog::resume_transcript(root, &options.launch.cwd, identity)
                 && let Some(rows) = read_hud_transcript(root, &path)
             {
                 hud.seed_transcript_context(
@@ -4345,11 +4400,13 @@ impl ShellOwner {
                 codex: (profile == LaunchProfile::Codex)
                     .then(|| codex_events::Run::new(&options.launch)),
                 launch_metadata,
+                claude_catalog_load: false,
                 secrets,
                 uses_gateway: gateway.is_some(),
                 default_claude_login,
                 deadline,
                 last_observation: None,
+                claude_continuation_sources: HashSet::new(),
                 claude_model_statusline: None,
                 claude_has_model_switch_hook: false,
                 pending_claude_model: None,
@@ -5981,31 +6038,36 @@ impl ShellOwner {
         if observation.event == "unknown" {
             return;
         }
-        if let (Some(expected), Some(identity)) = (&scope.expected_id, &observation.identity)
+        let initial_confirm = hook.last_observation.is_none();
+        if initial_confirm
+            && let (Some(expected), Some(identity)) = (&scope.expected_id, &observation.identity)
             && expected != identity
-        {
-            if hook.last_observation.is_some() {
-                reject_identity(events, &scope, "unexpected-child-identity");
-                return;
-            }
-            if let Some(binding_id) = hook
+            && let Some(binding_id) = hook
                 .resume
                 .as_ref()
                 .and_then(|resume| resume.binding_id.clone())
-            {
-                self.park_provider_run(
-                    &scope.session_id,
-                    &scope.run_id,
-                    &binding_id,
-                    IDENTITY_MISMATCH,
-                    events,
-                );
-                return;
-            }
+        {
+            self.park_provider_run(
+                &scope.session_id,
+                &scope.run_id,
+                &binding_id,
+                IDENTITY_MISMATCH,
+                events,
+            );
+            return;
         }
         let safe = |value: Option<String>| {
             value.filter(|value| safe_hook_text(value, &hook.secrets).is_some())
         };
+        if !initial_confirm
+            && scope.expected_id.is_some()
+            && observation.identity.as_deref().is_some_and(|identity| {
+                safe_hook_text(identity, &hook.secrets).is_none()
+            })
+        {
+            reject_identity(events, &scope, "unexpected-child-identity");
+            return;
+        }
         observation.identity = safe(observation.identity);
         let Some(identity) = observation.identity.as_deref() else {
             if !hook.reported_missing {
@@ -6014,7 +6076,7 @@ impl ShellOwner {
             }
             return;
         };
-        let first_fresh_identity = hook.last_observation.is_none()
+        let first_fresh_identity = initial_confirm
             && hook
                 .resume
                 .as_ref()
@@ -6052,19 +6114,53 @@ impl ShellOwner {
                 return;
             }
         }
-        if let Some(source_id) = &scope.fork_source_id {
-            if let Some(confirmed) = &hook.last_observation {
-                if confirmed.identity.as_deref().map(str::trim) != Some(identity.trim()) {
-                    reject_identity(events, &scope, "fork-identity-changed");
-                    return;
-                }
-            } else if identity.trim() == source_id.trim() {
-                self.park_fork_run(
-                    &scope.session_id,
-                    &scope.run_id,
-                    FORK_SOURCE_IDENTITY,
-                    events,
-                );
+        let is_fork_source = scope
+            .fork_source_id
+            .as_deref()
+            .is_some_and(|source| source.trim() == identity.trim());
+        if initial_confirm && is_fork_source {
+            self.park_fork_run(
+                &scope.session_id,
+                &scope.run_id,
+                FORK_SOURCE_IDENTITY,
+                events,
+            );
+            return;
+        }
+        let current_id = hook
+            .last_observation
+            .as_ref()
+            .and_then(|last| last.identity.as_deref());
+        let mut continuation = None;
+        if let Some(current_id) = current_id.filter(|current| {
+            if scope.fork_source_id.is_some() {
+                current.trim() != identity.trim()
+            } else {
+                *current != identity
+            }
+        }) {
+            let retired = hook.claude_continuation_sources.contains(identity.trim());
+            if !is_fork_source
+                && !retired
+                && let Some(root) = hook.claude_projects.as_deref()
+                && let Some(verified) = provider_catalog::verify_claude_continuation(
+                    root,
+                    Path::new(&shell.cwd),
+                    current_id.trim(),
+                    identity,
+                    hook.claude_transcript.as_deref(),
+                )
+                && claude_continuation_payload_matches(observation.hud_payload.as_ref(), &verified)
+            {
+                continuation = Some((current_id.trim(), verified));
+            } else if scope.expected_id.is_some() {
+                reject_identity(events, &scope, "unexpected-child-identity");
+                return;
+            } else if scope.fork_source_id.is_some() {
+                reject_identity(events, &scope, "fork-identity-changed");
+                return;
+            } else if retired {
+                reject_identity(events, &scope, "unexpected-child-identity");
                 return;
             }
         }
@@ -6090,10 +6186,9 @@ impl ShellOwner {
         let hud_payload = observation.hud_payload.take();
         // Hook status is independent of whether the identity metadata changed.
         let notification = observation.notification.take();
-        let confirms = hook
-            .last_observation
-            .as_ref()
-            .is_none_or(|last| last.identity != observation.identity);
+        let continued = continuation.is_some();
+        // A fresh card can still confirm a new identity after /clear.
+        let confirms = !continued && (initial_confirm || current_id != Some(identity));
         if hook.last_observation.as_ref() != Some(&observation) {
             let observed = [
                 ("model", &observation.model),
@@ -6104,27 +6199,56 @@ impl ShellOwner {
             .filter_map(|(key, value)| value.as_ref().map(|value| (key.to_owned(), json!(value))))
             .collect();
             let id = (self.next_id)();
-            let commit = sessions::record_claude_identity(
-                &mut self.connection,
-                &command(
-                    format!("provider-hook-{}-{id}", scope.run_id),
-                    "provider-hook.identity",
-                    id.clone(),
-                ),
-                &sessions::ClaudeIdentity {
-                    binding_id: &id,
-                    session_id: &scope.session_id,
-                    run_id: &scope.run_id,
-                    generation: &scope.generation,
-                    provider_session_id: identity,
-                    expected_id: scope.expected_id.as_deref(),
-                    launch_metadata: &hook.launch_metadata,
-                    observed_metadata: &Value::Object(observed),
-                    event_name: observation.event,
-                    first_for_run: confirms,
-                },
-                now(),
+            let command = command(
+                format!("provider-hook-{}-{id}", scope.run_id),
+                "provider-hook.identity",
+                id.clone(),
             );
+            let commit = if let Some((source, _)) = &continuation {
+                sessions::record_claude_continuation(
+                    &mut self.connection,
+                    &command,
+                    &sessions::ClaudeContinuation {
+                        session_id: &scope.session_id,
+                        source_provider_session_id: source,
+                        target_provider_session_id: identity,
+                        new_binding_id: &id,
+                    },
+                    &sessions::ClaudeContinuationObservation {
+                        run_id: &scope.run_id,
+                        generation: &scope.generation,
+                        event_name: observation.event,
+                        metadata: &observed,
+                    },
+                    now(),
+                )
+            } else {
+                let record_identity = if initial_confirm && hook.claude_catalog_load {
+                    sessions::record_claude_catalog_identity
+                } else {
+                    sessions::record_claude_identity
+                };
+                record_identity(
+                    &mut self.connection,
+                    &command,
+                    &sessions::ClaudeIdentity {
+                        binding_id: &id,
+                        session_id: &scope.session_id,
+                        run_id: &scope.run_id,
+                        generation: &scope.generation,
+                        provider_session_id: identity,
+                        expected_id: scope
+                            .expected_id
+                            .as_deref()
+                            .map(|expected| current_id.unwrap_or(expected)),
+                        launch_metadata: &hook.launch_metadata,
+                        observed_metadata: &Value::Object(observed),
+                        event_name: observation.event,
+                        first_for_run: confirms,
+                    },
+                    now(),
+                )
+            };
             let commit = match commit {
                 Ok(commit) => commit,
                 Err(error) => {
@@ -6150,6 +6274,28 @@ impl ShellOwner {
             if let Some(resume) = &mut hook.resume {
                 resume.stop_trust();
             }
+            if let Some((source, verified)) = continuation {
+                hook.claude_continuation_sources.insert(source.to_owned());
+                if let Some(resume) = &mut hook.resume {
+                    resume.expected_id = Some(verified.target_id.clone());
+                    if resume.binding_id.is_some() {
+                        resume.binding_id = commit.result["bindingId"].as_str().map(str::to_owned);
+                    }
+                }
+                if let Some(gateway) = &shell.gateway {
+                    gateway.bind_usage_identity(&verified.target_id);
+                }
+                hook.claude_transcript = Some(verified.transcript_path);
+                hook.claude_transcript_poll = None;
+                hook.claude_observed_title = None;
+                hook.claude_live = LiveTranscript::default();
+                hook.claude_transcript_activity_at_ms = None;
+                hook.claude_model_statusline = None;
+                hook.context_session_ended = false;
+                hook.hud.ingest_live_claude_history(None);
+                hook.hud.publish_transcript_context();
+                hook.sync_gateway_context();
+            }
             hook.last_observation = Some(observation);
             hook.claude_fork_rebuild = None;
             if confirms {
@@ -6164,7 +6310,10 @@ impl ShellOwner {
                 {
                     gateway.bind_usage_identity(identity);
                 }
-                hook.claude_transcript = None;
+                hook.claude_transcript = hook
+                    .resume
+                    .as_mut()
+                    .and_then(|resume| resume.claude_continuation_transcript.take());
                 hook.claude_transcript_poll = None;
                 hook.claude_observed_title = None;
                 hook.claude_live = LiveTranscript::default();
@@ -6180,7 +6329,9 @@ impl ShellOwner {
         }
         if let Some(payload) = hud_payload {
             hook.hud.set_resumable(true);
-            hook.remember_claude_transcript(&payload);
+            if !continued {
+                hook.remember_claude_transcript(&payload);
+            }
             let time = now() as f64;
             if hook.hud.complete_claude_compaction(&payload, time) {
                 hook.context_guard.on_compaction();
@@ -6261,7 +6412,7 @@ impl ShellOwner {
         {
             self.recover_claude_work(&scope.session_id, events);
         }
-        if confirms || matches!(hook_event, "UserPromptSubmit" | "Stop") {
+        if continued || confirms || matches!(hook_event, "UserPromptSubmit" | "Stop") {
             self.observe_claude_transcript(&scope.session_id, events);
         }
         if permission_confirmed
@@ -7706,6 +7857,44 @@ impl Drop for ShellOwner {
             let _ = self.shutdown();
         }
     }
+}
+
+fn claude_continuation_payload_matches(
+    payload: Option<&Value>,
+    verified: &VerifiedClaudeContinuation,
+) -> bool {
+    let Some(payload) = payload else {
+        return true;
+    };
+    if ["isSidechain", "is_sidechain"]
+        .iter()
+        .any(|key| payload[key] == true)
+        || [
+            "agent_id",
+            "agentId",
+            "agent_transcript_path",
+            "agentTranscriptPath",
+        ]
+        .iter()
+        .any(|key| payload[key].is_string())
+    {
+        return false;
+    }
+    ["transcript_path", "transcriptPath"]
+        .iter()
+        .filter_map(|key| payload[key].as_str())
+        .all(|path| {
+            let path = Path::new(path);
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|part| part.as_os_str() == "subagents")
+                && path.file_name() == verified.transcript_path.file_name()
+                && (path == verified.transcript_path
+                    || path
+                        .canonicalize()
+                        .is_ok_and(|path| path == verified.transcript_path))
+        })
 }
 
 fn safe_hook_text<'a>(value: &'a str, secrets: &[String]) -> Option<&'a str> {

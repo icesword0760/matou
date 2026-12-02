@@ -1,7 +1,7 @@
 //! Read Claude Code's project transcripts without modifying the provider's catalog.
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
@@ -9,6 +9,7 @@ use std::{
     time::SystemTime,
 };
 
+use matou_native_core::provider_launch::{explicit_claude_role_alias, is_claude_gateway_selector};
 use regex::Regex;
 use rusqlite::{Connection, Statement};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,8 @@ pub(crate) struct CatalogEntry {
     pub title: String,
     pub updated_at: i64,
     pub model: Option<String>,
+    #[serde(skip)]
+    pub launch_model: Option<String>,
     pub permission_mode: String,
     pub message_count: usize,
     pub loaded_by: Option<Value>,
@@ -542,6 +545,161 @@ pub(crate) fn resume_transcript(root: &Path, cwd: &Path, id: &str) -> Option<Pat
                 .flatten()?;
             Some(candidate)
         })
+}
+
+pub(crate) struct VerifiedClaudeContinuation {
+    pub target_id: String,
+    pub transcript_path: PathBuf,
+}
+
+const CONTINUATION_INITIAL_WINDOW: u64 = 256 * 1024;
+const CONTINUATION_LIVE_WINDOW: u64 = 512 * 1024;
+const CONTINUATION_RESTORE_WINDOW: u64 = 2 * 1024 * 1024;
+const CONTINUATION_MAX_HOPS: usize = 8;
+
+pub(crate) fn verify_claude_continuation(
+    root: &Path,
+    cwd: &Path,
+    from_id: &str,
+    to_id: &str,
+    current_transcript: Option<&Path>,
+) -> Option<VerifiedClaudeContinuation> {
+    if !valid_id(to_id) || from_id == to_id {
+        return None;
+    }
+    claude_continuation_chain(
+        root,
+        cwd,
+        from_id,
+        current_transcript,
+        CONTINUATION_LIVE_WINDOW,
+    )
+    .filter(|verified| verified.target_id == to_id)
+}
+
+pub(crate) fn resolve_claude_continuation(
+    root: &Path,
+    cwd: &Path,
+    from_id: &str,
+) -> Option<VerifiedClaudeContinuation> {
+    claude_continuation_chain(root, cwd, from_id, None, CONTINUATION_RESTORE_WINDOW)
+}
+
+fn claude_continuation_chain(
+    root: &Path,
+    cwd: &Path,
+    from_id: &str,
+    current_transcript: Option<&Path>,
+    max_window: u64,
+) -> Option<VerifiedClaudeContinuation> {
+    if !valid_id(from_id) {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let open_main = |path: &Path, id: &str| {
+        let name = format!("{id}.jsonl");
+        if path.file_name()? != std::ffi::OsStr::new(&name)
+            || path
+                .components()
+                .any(|part| part.as_os_str() == "subagents")
+        {
+            return None;
+        }
+        let (file, canonical) = open_transcript(&root, path, &mut Skipped::default())
+            .ok()
+            .flatten()?;
+        if canonical.file_name()? != std::ffi::OsStr::new(&name)
+            || canonical
+                .strip_prefix(&root)
+                .ok()?
+                .components()
+                .any(|part| part.as_os_str() == "subagents")
+        {
+            return None;
+        }
+        Some((file, canonical))
+    };
+    let find_main = |id: &str| open_main(&resume_transcript(&root, cwd, id)?, id);
+    let (mut file, mut path) = current_transcript
+        .and_then(|path| open_main(path, from_id))
+        .or_else(|| find_main(from_id))?;
+    let mut id = from_id.to_owned();
+    let mut visited = HashSet::from([id.clone()]);
+    for hop in 0..=CONTINUATION_MAX_HOPS {
+        let length = file.metadata().ok()?.len();
+        let next =
+            continuation_in_tail(&mut file, length, &id, CONTINUATION_INITIAL_WINDOW).ok()?;
+        let next = if next.is_none() && length > CONTINUATION_INITIAL_WINDOW {
+            continuation_in_tail(&mut file, length, &id, max_window).ok()?
+        } else {
+            next
+        };
+        let Some(next) = next else {
+            return (hop > 0).then_some(VerifiedClaudeContinuation {
+                target_id: id,
+                transcript_path: path,
+            });
+        };
+        if hop == CONTINUATION_MAX_HOPS || !visited.insert(next.clone()) {
+            return None;
+        }
+        (file, path) = find_main(&next)?;
+        id = next;
+    }
+    None
+}
+
+fn continuation_in_tail(
+    file: &mut File,
+    length: u64,
+    id: &str,
+    window: u64,
+) -> Result<Option<String>, ()> {
+    let offset = length.saturating_sub(window);
+    // Keep the first row when the window starts at the beginning of a line.
+    let starts_on_boundary = if offset > 0 {
+        file.seek(SeekFrom::Start(offset - 1)).map_err(|_| ())?;
+        let mut previous = [0];
+        file.read_exact(&mut previous).map_err(|_| ())?;
+        previous[0] == b'\n'
+    } else {
+        file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+        true
+    };
+    let mut bytes = Vec::new();
+    file.take(length - offset)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    let tail = if starts_on_boundary {
+        &bytes[..]
+    } else if let Some(first_newline) = bytes.iter().position(|&byte| byte == b'\n') {
+        &bytes[first_newline + 1..]
+    } else {
+        return Ok(None);
+    };
+    let mut has_later_dialogue = false;
+    for row in tail
+        .rsplit(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+    {
+        match row["type"].as_str() {
+            Some("user" | "assistant") => has_later_dialogue = true,
+            Some("continued-in") => {
+                return row["continuedInSessionId"]
+                    .as_str()
+                    .filter(|next| {
+                        !has_later_dialogue
+                            && row["sessionId"] == id
+                            && *next != id
+                            && valid_id(next)
+                    })
+                    .map(|next| Some(next.to_owned()))
+                    .ok_or(());
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn detail(
@@ -1465,6 +1623,7 @@ fn index_transcript(
         title: String::new(),
         updated_at: 0,
         model: None,
+        launch_model: None,
         permission_mode: "default".into(),
         message_count: 0,
         loaded_by: None,
@@ -1484,11 +1643,8 @@ fn index_transcript(
                 entry.permission_mode = mode.to_owned();
             }
         }
-        if let Some(model) = message["model"]
-            .as_str()
-            .filter(|model| !model.trim().is_empty())
-        {
-            entry.model = Some(model.to_owned());
+        if let Some(model) = assistant_history_model(&row) {
+            entry.launch_model = Some(model.to_owned());
         }
         let (has_text, tool) = message_content(&message["content"]);
         if has_text {
@@ -1502,6 +1658,13 @@ fn index_transcript(
     if entry.message_count == 0 {
         return Ok(None);
     }
+    entry.model = entry.launch_model.as_deref().map(|model| {
+        model
+            .strip_prefix("matou-antigravity/")
+            .or_else(|| model.strip_prefix("matou-chatgpt/"))
+            .unwrap_or(model)
+            .to_owned()
+    });
     let origin = absolute(Path::new(&origin))?;
     entry.cwd = fs::canonicalize(&origin)
         .unwrap_or(origin)
@@ -1511,6 +1674,26 @@ fn index_transcript(
         .into_title()
         .unwrap_or_else(|| "未命名 Claude 会话".into());
     Ok(Some(entry))
+}
+
+fn assistant_history_model(row: &Value) -> Option<&str> {
+    let message = &row["message"];
+    let assistant = message["role"]
+        .as_str()
+        .map_or(row["type"] == "assistant", |role| role == "assistant");
+    if !assistant {
+        return None;
+    }
+    nonempty(&row["requestedModel"])
+        .filter(|model| {
+            !matches!(*model, "<synthetic>" | "default" | "inherit" | "opusplan")
+                && !is_claude_gateway_selector(model)
+                && explicit_claude_role_alias(model).is_none()
+                && !model.split_once('/').is_some_and(|(route, alias)| {
+                    route.starts_with("matou-") && alias.starts_with("matou-")
+                })
+        })
+        .or_else(|| nonempty(&message["model"]).filter(|model| *model != "<synthetic>"))
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -1917,6 +2100,178 @@ mod tests {
         fs::write(path, body)
     }
 
+    fn continuation_row(source: &str, target: &str) -> Value {
+        json!({"type": "continued-in", "sessionId": source, "continuedInSessionId": target})
+    }
+
+    fn continuation_fixture() -> anyhow::Result<(tempfile::TempDir, PathBuf, PathBuf, PathBuf)> {
+        let fixture = tempfile::tempdir()?;
+        let cwd = fixture.path().join("workspace");
+        fs::create_dir(&cwd)?;
+        let cwd = cwd.canonicalize()?;
+        let root = fixture.path().join("projects");
+        let bucket = root.join(encode(&cwd));
+        fs::create_dir_all(&bucket)?;
+        Ok((fixture, root, cwd, bucket))
+    }
+
+    #[test]
+    fn claude_continuation_keeps_the_first_line_and_only_accepts_the_chain_tip()
+    -> anyhow::Result<()> {
+        let (_fixture, root, cwd, bucket) = continuation_fixture()?;
+        let a = bucket.join("a.jsonl");
+        let b = bucket.join("b.jsonl");
+        let c = bucket.join("c.jsonl");
+        write_rows(&a, &[continuation_row("a", "b")])?;
+        fs::write(&b, "")?;
+        let single = resolve_claude_continuation(&root, &cwd, "a").unwrap();
+        assert_eq!(single.target_id, "b");
+        assert_eq!(single.transcript_path, b.canonicalize()?);
+        assert!(verify_claude_continuation(&root, &cwd, "a", "b", Some(&c)).is_some());
+
+        write_rows(&b, &[continuation_row("b", "c")])?;
+        fs::write(&c, "")?;
+        let moved_bucket = root.join("previous-workspace");
+        fs::create_dir(&moved_bucket)?;
+        let moved = moved_bucket.join("a.jsonl");
+        fs::rename(&a, &moved)?;
+        let verified = verify_claude_continuation(&root, &cwd, "a", "c", Some(&moved)).unwrap();
+        assert_eq!(verified.target_id, "c");
+        assert_eq!(verified.transcript_path, c.canonicalize()?);
+        assert!(verify_claude_continuation(&root, &cwd, "a", "b", Some(&moved)).is_none());
+        assert!(verify_claude_continuation(&root, &cwd, "c", "b", Some(&c)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_continuation_bounds_large_tail_reads_for_live_hooks_and_restore() -> anyhow::Result<()>
+    {
+        use std::io::Write;
+
+        let (_fixture, root, cwd, bucket) = continuation_fixture()?;
+        let a = bucket.join("a.jsonl");
+        fs::write(bucket.join("b.jsonl"), "")?;
+        for (padding, live, restore) in [
+            (300 * 1024, true, true),
+            (800 * 1024, false, true),
+            (CONTINUATION_RESTORE_WINDOW as usize, false, false),
+        ] {
+            let mut file = File::create(&a)?;
+            file.seek(SeekFrom::Start(29 * 1024 * 1024))?;
+            writeln!(file)?;
+            writeln!(file, "{}", continuation_row("a", "b"))?;
+            writeln!(
+                file,
+                "{}",
+                json!({"type": "last-prompt", "text": "x".repeat(padding)})
+            )?;
+            write!(file, "{{incomplete")?;
+            assert_eq!(
+                verify_claude_continuation(&root, &cwd, "a", "b", None).is_some(),
+                live
+            );
+            assert_eq!(
+                resolve_claude_continuation(&root, &cwd, "a").is_some(),
+                restore
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn claude_continuation_uses_the_last_marker_and_rejects_later_dialogue() -> anyhow::Result<()> {
+        let (_fixture, root, cwd, bucket) = continuation_fixture()?;
+        let a = bucket.join("a.jsonl");
+        fs::write(bucket.join("b.jsonl"), "")?;
+        let rows = [
+            continuation_row("a", "unused-target"),
+            json!({"type": "assistant"}),
+            continuation_row("a", "b"),
+            json!({"type": "cost-state"}),
+            json!({"type": "file-history-snapshot"}),
+        ];
+        write_rows(&a, &rows)?;
+        assert_eq!(
+            resolve_claude_continuation(&root, &cwd, "a")
+                .unwrap()
+                .target_id,
+            "b"
+        );
+        for invalid in [
+            json!({"type": "user"}),
+            json!({"type": "assistant", "sessionId": "other"}),
+            continuation_row("different-source", "b"),
+            continuation_row("a", "a"),
+            continuation_row("a", "../b"),
+            continuation_row("a", "missing"),
+        ] {
+            let mut branched = rows.to_vec();
+            branched.push(invalid);
+            write_rows(&a, &branched)?;
+            assert!(resolve_claude_continuation(&root, &cwd, "a").is_none());
+            assert!(verify_claude_continuation(&root, &cwd, "a", "b", None).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn claude_continuation_invalidates_the_whole_chain_for_cycles_and_excess_hops()
+    -> anyhow::Result<()> {
+        let (_fixture, root, cwd, bucket) = continuation_fixture()?;
+        for index in 0..8 {
+            let id = format!("session{index}");
+            write_rows(
+                &bucket.join(format!("{id}.jsonl")),
+                &[continuation_row(&id, &format!("session{}", index + 1))],
+            )?;
+        }
+        let last = bucket.join("session8.jsonl");
+        fs::write(&last, "")?;
+        assert_eq!(
+            resolve_claude_continuation(&root, &cwd, "session0")
+                .unwrap()
+                .target_id,
+            "session8"
+        );
+        fs::write(bucket.join("session9.jsonl"), "")?;
+        for next in ["session0", "session9", "missing"] {
+            write_rows(&last, &[continuation_row("session8", next)])?;
+            assert!(resolve_claude_continuation(&root, &cwd, "session0").is_none());
+            assert!(
+                verify_claude_continuation(&root, &cwd, "session0", "session8", None).is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_continuation_refuses_escaped_and_subagent_transcripts() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let (fixture, root, cwd, bucket) = continuation_fixture()?;
+        let outside_a = fixture.path().join("a.jsonl");
+        write_rows(&outside_a, &[continuation_row("a", "b")])?;
+        let b = bucket.join("b.jsonl");
+        fs::write(&b, "")?;
+        assert!(verify_claude_continuation(&root, &cwd, "a", "b", Some(&outside_a)).is_none());
+
+        fs::remove_file(&b)?;
+        let outside_b = fixture.path().join("b.jsonl");
+        fs::write(&outside_b, "")?;
+        write_rows(&bucket.join("a.jsonl"), &[continuation_row("a", "b")])?;
+        symlink(&outside_b, &b)?;
+        assert!(resolve_claude_continuation(&root, &cwd, "a").is_none());
+
+        fs::remove_file(&b)?;
+        let agents = bucket.join("a/subagents");
+        fs::create_dir_all(&agents)?;
+        fs::write(agents.join("b.jsonl"), "")?;
+        symlink(agents.join("b.jsonl"), &b)?;
+        assert!(resolve_claude_continuation(&root, &cwd, "a").is_none());
+        Ok(())
+    }
+
     #[test]
     fn project_catalog_includes_subdirectories_without_truncation_and_rejects_neighbors()
     -> anyhow::Result<()> {
@@ -2264,6 +2619,54 @@ mod tests {
             recent_replies(Some(&projects), previous, "moved").unwrap_err(),
             SESSION_NOT_FOUND
         );
+        Ok(())
+    }
+
+    #[test]
+    fn history_model_uses_the_latest_concrete_assistant_evidence() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().to_str().unwrap();
+        let bucket = root.path().join(encode(root.path()));
+        fs::create_dir(&bucket)?;
+        let transcript = bucket.join("history-model.jsonl");
+        let routed = "matou-antigravity/gemini-4-neon-high";
+        let mut rows = vec![
+            json!({"cwd": cwd, "message": {"role": "user", "content": "Question"}}),
+            json!({"requestedModel": routed, "message": {"role": "assistant",
+                "model": "gemini-4-neon", "content": "Answer"}}),
+            json!({"type": "assistant", "message": {"model": "<synthetic>"}}),
+            json!({"type": "assistant", "message": {"model": "  "}}),
+            json!({"type": "user", "requestedModel": "wrong-model",
+                "message": {"role": "user", "model": "wrong-model"}}),
+        ];
+        let read_entry = |rows: &[Value]| -> anyhow::Result<CatalogEntry> {
+            write_rows(&transcript, rows)?;
+            Ok(read(Some(root.path()), cwd, Some("history-model"))
+                .unwrap()
+                .remove(0))
+        };
+        let entry = read_entry(&rows)?;
+        assert_eq!(entry.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(entry.launch_model.as_deref(), Some(routed));
+        assert!(serde_json::to_value(&entry)?.get("launchModel").is_none());
+
+        for selector in [
+            "matou-role/opus",
+            "matou-api/sonnet",
+            "opus-fallback",
+            "matou-chatgpt/matou-opus",
+            "matou-antigravity/matou-opus-fallback",
+            "matou-other/matou-placeholder",
+            "matou-fable",
+            "default",
+        ] {
+            rows.push(json!({"type": "assistant", "requestedModel": selector,
+                "message": {"model": "claude-opus-5-5"}}));
+            assert_eq!(read_entry(&rows)?.model.as_deref(), Some("claude-opus-5-5"));
+        }
+        rows.push(json!({"requestedModel": "matou-chatgpt/gpt-5.5",
+            "message": {"role": "assistant", "model": "<synthetic>"}}));
+        assert_eq!(read_entry(&rows)?.model.as_deref(), Some("gpt-5.5"));
         Ok(())
     }
 
