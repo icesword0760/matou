@@ -587,30 +587,15 @@ pub fn render_image_for_pose(
     Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
 }
 
-fn recolor_logo(pixels: &mut [u8], [accent, glyph]: [u32; 2]) {
-    let [ar, ag, ab, _] = accent.to_be_bytes();
-    let [gr, gg, gb, _] = glyph.to_be_bytes();
-    for pixel in pixels.chunks_exact_mut(4).filter(|pixel| pixel[3] > 0) {
-        let chroma = pixel[..3].iter().max().unwrap() - pixel[..3].iter().min().unwrap();
-        let luma = (u16::from(pixel[0]) + u16::from(pixel[1]) + u16::from(pixel[2])) / 3;
-        for (channel, (accent, ink)) in pixel.iter_mut().zip([(ab, gb), (ag, gg), (ar, gr)]) {
-            let color = if chroma > 52 { accent } else { ink };
-            *channel = (i16::from(color) + (luma as i16 - 128) / 4).clamp(0, 255) as u8;
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct FrameSpec {
     width: u32,
     height: u32,
     theme: AppTheme,
-    colors: Option<[u32; 2]>,
 }
 
 pub struct StartupLogoLoader {
     theme: AppTheme,
-    colors: Option<[u32; 2]>,
     reduced_motion: bool,
     origin: Instant,
     next_frame: Instant,
@@ -625,7 +610,6 @@ impl StartupLogoLoader {
         let now = Instant::now();
         Self {
             theme,
-            colors: None,
             reduced_motion,
             origin: now,
             next_frame: now,
@@ -636,30 +620,23 @@ impl StartupLogoLoader {
         }
     }
 
-    pub fn with_skin(mut self, skin: &crate::skin_engine::ResolvedSkin) -> Self {
-        self.theme = if skin.topbar_is_dark() {
+    fn theme_for_skin(skin: &crate::skin_engine::ResolvedSkin) -> AppTheme {
+        if matou_native_core::skin_pack::relative_luminance(skin.palette.workspace.canvas) < 0.35 {
             AppTheme::Dark
         } else {
             AppTheme::Light
-        };
-        self.colors = skin
-            .is_custom
-            .then_some([skin.card_states.provider_mark, skin.palette.workspace.text]);
+        }
+    }
+
+    pub fn with_skin(mut self, skin: &crate::skin_engine::ResolvedSkin) -> Self {
+        self.theme = Self::theme_for_skin(skin);
         self
     }
 
     pub fn set_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin, cx: &mut Context<Self>) {
-        let theme = if skin.topbar_is_dark() {
-            AppTheme::Dark
-        } else {
-            AppTheme::Light
-        };
-        let colors = skin
-            .is_custom
-            .then_some([skin.card_states.provider_mark, skin.palette.workspace.text]);
-        if (self.theme, self.colors) != (theme, colors) {
+        let theme = Self::theme_for_skin(skin);
+        if self.theme != theme {
             self.theme = theme;
-            self.colors = colors;
             cx.notify();
         }
     }
@@ -694,7 +671,6 @@ impl StartupLogoLoader {
             width: (f32::from(bounds.size.width).min(LOGO_STAGE_PX) * scale).round() as u32,
             height: (f32::from(bounds.size.height).min(LOGO_STAGE_PX) * scale).round() as u32,
             theme: self.theme,
-            colors: self.colors,
         };
         if !self.active || spec.width == 0 || spec.height == 0 {
             self.requested = None;
@@ -728,25 +704,12 @@ impl StartupLogoLoader {
                 let started = Instant::now();
                 let pose =
                     sample_pose(started.duration_since(origin).as_secs_f32(), reduced_motion);
-                let image = if let Some(colors) = spec.colors {
-                    let mut pixels = rasterize_pose_bgra(
-                        &pose,
-                        spec.width,
-                        spec.height,
-                        spec.theme == AppTheme::Dark,
-                    );
-                    recolor_logo(&mut pixels, colors);
-                    let image = image::RgbaImage::from_raw(spec.width, spec.height, pixels)
-                        .expect("BGRA frame dimensions");
-                    Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
-                } else {
-                    render_image_for_pose(
-                        &pose,
-                        spec.width,
-                        spec.height,
-                        spec.theme == AppTheme::Dark,
-                    )
-                };
+                let image = render_image_for_pose(
+                    &pose,
+                    spec.width,
+                    spec.height,
+                    spec.theme == AppTheme::Dark,
+                );
                 (started, image)
             }
         });
@@ -758,9 +721,7 @@ impl StartupLogoLoader {
                         task.detach();
                     }
                     this.next_frame = started + Duration::from_millis(16);
-                    if this.requested == Some(spec)
-                        && (this.theme, this.colors) == (spec.theme, spec.colors)
-                    {
+                    if this.requested == Some(spec) && this.theme == spec.theme {
                         if this.image.is_none() {
                             Self::release_on_drop(cx);
                         }
