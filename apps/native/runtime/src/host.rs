@@ -1698,8 +1698,56 @@ struct RuntimeWiring {
 
 impl Drop for RuntimeWiring {
     fn drop(&mut self) {
+        drop(self.live_update.take());
         if let Some(service) = &self.subscriptions {
             service.shutdown();
+        }
+    }
+}
+
+const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(15);
+const AUTO_UPDATE_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+
+enum UpdateJob {
+    BackgroundCheck,
+    Interactive { kind: &'static str, request_id: u64 },
+}
+
+struct AutoUpdateSchedule {
+    stop: Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AutoUpdateSchedule {
+    fn start(
+        initial_delay: Duration,
+        interval: Duration,
+        worker: Sender<UpdateJob>,
+    ) -> Result<Self> {
+        let (stop, stopped) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("matou-update-timer".into())
+            .spawn(move || {
+                let mut delay = initial_delay;
+                while stopped.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    if worker.send(UpdateJob::BackgroundCheck).is_err() {
+                        break;
+                    }
+                    delay = interval;
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for AutoUpdateSchedule {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -1707,18 +1755,33 @@ impl Drop for RuntimeWiring {
 struct LiveUpdate {
     platform: Platform,
     open_installers: bool,
-    worker: Option<mpsc::Sender<(&'static str, u64)>>,
+    background_checks: bool,
+    schedule: Option<AutoUpdateSchedule>,
+    worker: Option<Sender<UpdateJob>>,
 }
 
 impl LiveUpdate {
-    fn queue(
+    fn start_background(
         &mut self,
-        kind: &'static str,
-        request_id: u64,
+        initial_delay: Duration,
+        interval: Duration,
         update: &Arc<update_download::UpdateManager>,
         data_root: &Path,
         events: &async_channel::Sender<Event>,
     ) -> Result<()> {
+        if self.background_checks && self.schedule.is_none() {
+            let worker = self.worker(update, data_root, events)?.clone();
+            self.schedule = Some(AutoUpdateSchedule::start(initial_delay, interval, worker)?);
+        }
+        Ok(())
+    }
+
+    fn worker(
+        &mut self,
+        update: &Arc<update_download::UpdateManager>,
+        data_root: &Path,
+        events: &async_channel::Sender<Event>,
+    ) -> Result<&Sender<UpdateJob>> {
         if self.worker.is_none() {
             let (commands, requests) = mpsc::channel();
             let update = Arc::clone(update);
@@ -1731,19 +1794,33 @@ impl LiveUpdate {
                 .name("matou-update".into())
                 .spawn(move || {
                     let fetcher = update_http::HttpUpdateFetcher::new(platform);
-                    for (kind, request_id) in requests {
+                    for job in requests {
+                        let publish = |state| {
+                            let _ = events.send_blocking(update_status_changed(state));
+                        };
+                        let UpdateJob::Interactive { kind, request_id } = job else {
+                            match &fetcher {
+                                Ok(fetcher) => {
+                                    if let Some(Err(error)) =
+                                        update.check_background(fetcher, || now() as u64, publish)
+                                    {
+                                        eprintln!(
+                                            "[update] Background check failed: {}",
+                                            error.message
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!("[update] Could not start update worker: {error}")
+                                }
+                            }
+                            continue;
+                        };
                         let result = if kind == "updateInstallResult" {
                             install_update(&update, &data_root, open_installers)
                         } else {
                             match &fetcher {
                                 Ok(fetcher) => {
-                                    let publish = |state| {
-                                        let _ = events.send_blocking(wiring_result(
-                                            "updateStatusChanged",
-                                            0,
-                                            Ok(json!(state)),
-                                        ));
-                                    };
                                     if kind == "updateCheckResult" {
                                         update.check(
                                             fetcher,
@@ -1771,12 +1848,12 @@ impl LiveUpdate {
                 })?;
             self.worker = Some(commands);
         }
-        self.worker
-            .as_ref()
-            .unwrap()
-            .send((kind, request_id))
-            .context("Update worker is unavailable")
+        Ok(self.worker.as_ref().unwrap())
     }
+}
+
+fn update_status_changed(state: update_download::UpdateState) -> Event {
+    wiring_result("updateStatusChanged", 0, Ok(json!(state)))
 }
 
 fn install_update(
@@ -2097,15 +2174,24 @@ impl RuntimeWiring {
                         .and_then(|value| value.to_str())
                         .map(String::from)
                 });
+            // The hidden desktop probes launch the standalone Runtime.
+            let open_installers = live_services
+                && !cfg!(test)
+                && [
+                    "MATOU_DAG_WINDOW_PROBE",
+                    "MATOU_WINDOW_REGISTRY_PROBE",
+                    "MATOU_README_CAPTURE",
+                ]
+                .iter()
+                .all(|name| antigravity_launch::env_value(&environment, name).is_none());
             let live = LiveUpdate {
                 platform,
-                // The hidden desktop probes launch the standalone Runtime.
-                open_installers: live_services
-                    && !cfg!(test)
-                    && antigravity_launch::env_value(&environment, "MATOU_DAG_WINDOW_PROBE")
-                        .is_none()
-                    && antigravity_launch::env_value(&environment, "MATOU_WINDOW_REGISTRY_PROBE")
-                        .is_none(),
+                open_installers,
+                background_checks: open_installers
+                    && settings.enabled
+                    && antigravity_launch::env_value(&environment, "MATOU_UPDATE_DISABLED")
+                        .is_none_or(|value| value != "1"),
+                schedule: None,
                 worker: None,
             };
             (settings, Some(live))
@@ -2157,7 +2243,14 @@ impl RuntimeWiring {
             Command::InstallUpdate { request_id } => ("updateInstallResult", *request_id),
             _ => return false,
         };
-        if let Err(error) = live.queue(kind, request_id, &self.update, data_root, events) {
+        let queued = live
+            .worker(&self.update, data_root, events)
+            .and_then(|worker| {
+                worker
+                    .send(UpdateJob::Interactive { kind, request_id })
+                    .context("Update worker is unavailable")
+            });
+        if let Err(error) = queued {
             let _ = events.send_blocking(wiring_result(kind, request_id, Err(error)));
         }
         true
@@ -4975,6 +5068,28 @@ fn run_writable(
         }
     }
     send.send_blocking(ready_event)?;
+    // Replay any release state alongside Ready. The timer starts only after
+    // Ready so every later push reaches the desktop in the same event stream.
+    let update_state = wiring.update.state();
+    if matches!(
+        update_state.phase,
+        update_download::UpdatePhase::Available { .. }
+            | update_download::UpdatePhase::Downloading { .. }
+            | update_download::UpdatePhase::Downloaded { .. }
+    ) {
+        send.send_blocking(update_status_changed(update_state))?;
+    }
+    if let Some(live) = &mut wiring.live_update
+        && let Err(error) = live.start_background(
+            AUTO_UPDATE_INITIAL_DELAY,
+            AUTO_UPDATE_INTERVAL,
+            &wiring.update,
+            &data_root,
+            send,
+        )
+    {
+        eprintln!("[update] Could not start background checks: {error:#}");
+    }
     if let Some(request_id) = recovery_request.take() {
         recovery_result(
             send,
@@ -12083,6 +12198,59 @@ mod git_command_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_timer_waits_for_initial_delay_and_then_polls() -> Result<()> {
+        let (worker, jobs) = mpsc::channel();
+        let initial = Duration::from_millis(150);
+        let interval = Duration::from_millis(260);
+        let bound = Duration::from_secs(3);
+        let start = Instant::now();
+        let schedule = AutoUpdateSchedule::start(initial, interval, worker)?;
+        assert_eq!(
+            jobs.recv_timeout(Duration::from_millis(25)).err(),
+            Some(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert!(matches!(
+            jobs.recv_timeout(bound)?,
+            UpdateJob::BackgroundCheck
+        ));
+        assert!(start.elapsed() >= initial);
+        assert!(matches!(
+            jobs.recv_timeout(bound)?,
+            UpdateJob::BackgroundCheck
+        ));
+        assert!(start.elapsed() >= initial + interval);
+        drop(schedule);
+        Ok(())
+    }
+
+    #[test]
+    fn update_timer_stops_immediately_during_long_wait() -> Result<()> {
+        let (worker, jobs) = mpsc::channel();
+        let root = tempfile::tempdir()?;
+        let mut wiring = RuntimeWiring::new(OfflineFixtures::default(), root.path(), false)?;
+        let live = wiring.live_update.as_mut().unwrap();
+        assert!(!live.background_checks);
+        live.schedule = Some(AutoUpdateSchedule::start(
+            Duration::ZERO,
+            AUTO_UPDATE_INTERVAL,
+            worker,
+        )?);
+        assert!(matches!(
+            jobs.recv_timeout(Duration::from_secs(3))?,
+            UpdateJob::BackgroundCheck
+        ));
+        let start = Instant::now();
+        drop(wiring);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(
+            jobs.try_recv().err(),
+            Some(mpsc::TryRecvError::Disconnected)
+        );
+        Ok(())
+    }
 
     #[test]
     fn claude_allocation_synchronizes_opus_and_preserves_independent_routes() -> Result<()> {

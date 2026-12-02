@@ -666,46 +666,9 @@ impl UpdateManager {
         self.publish(checking(0), &mut publish);
         for attempt in 0..=CHECK_RETRY_DELAYS_MS.len() {
             self.publish(checking(attempt), &mut publish);
-            let result = (|| {
-                let url = self.options.feed.manifest_url(
-                    self.options.platform,
-                    self.options.arch,
-                    unix_ms(),
-                )?;
-                let manifest = fetcher.check(&url)?;
-                let available = self.current_version.offers(&manifest.version)?;
-                let manual_download = if !available {
-                    None
-                } else if matches!(self.options.platform, Platform::Win32)
-                    && self.options.install_mode == InstallMode::Manual
-                {
-                    resolve_windows_download(&manifest, &self.options.feed, self.options.arch)?
-                } else {
-                    resolve_manual_download(
-                        &manifest.files,
-                        &self.options.feed,
-                        fetcher.installer_extension(),
-                    )
-                };
-                Ok((manifest, available, manual_download))
-            })();
-            match result {
-                Ok((manifest, available, manual_download)) => {
-                    let result = CheckResult {
-                        is_update_available: available,
-                        update_info: CheckVersion {
-                            version: manifest.version.clone(),
-                        },
-                    };
-                    if available {
-                        self.accept_release(manifest, manual_download, &mut publish);
-                    } else {
-                        self.publish(UpdatePhase::NotAvailable, &mut publish);
-                    }
-                    return Some(Ok(result));
-                }
+            match self.check_release(fetcher, unix_ms(), &mut publish) {
+                Ok(result) => return Some(Ok(result)),
                 Err(error) => {
-                    let error: UpdateError = error;
                     if let Some(&delay) = CHECK_RETRY_DELAYS_MS.get(attempt) {
                         self.publish(checking(attempt + 1), &mut publish);
                         sleep(delay);
@@ -717,6 +680,69 @@ impl UpdateManager {
             }
         }
         unreachable!("the last check attempt returns")
+    }
+
+    pub fn check_background(
+        &self,
+        fetcher: &impl UpdateFetcher,
+        unix_ms: impl FnOnce() -> u64,
+        mut publish: impl FnMut(UpdateState),
+    ) -> Option<Result<CheckResult, UpdateError>> {
+        if !self.options.enabled {
+            return None;
+        }
+        let _operation = self.operation.try_lock().ok()?;
+        if !matches!(
+            self.state.lock().unwrap().phase,
+            UpdatePhase::Idle
+                | UpdatePhase::NotAvailable
+                | UpdatePhase::Error {
+                    error_stage: ErrorStage::Check,
+                    ..
+                }
+        ) {
+            return None;
+        }
+        // Publish only after a successful fetch. A slow or failed automatic
+        // check should leave the existing toolbar state in place.
+        Some(self.check_release(fetcher, unix_ms(), &mut publish))
+    }
+
+    fn check_release(
+        &self,
+        fetcher: &impl UpdateFetcher,
+        unix_ms: u64,
+        publish: &mut impl FnMut(UpdateState),
+    ) -> Result<CheckResult, UpdateError> {
+        let url =
+            self.options
+                .feed
+                .manifest_url(self.options.platform, self.options.arch, unix_ms)?;
+        let manifest = fetcher.check(&url)?;
+        let available = self.current_version.offers(&manifest.version)?;
+        let result = CheckResult {
+            is_update_available: available,
+            update_info: CheckVersion {
+                version: manifest.version.clone(),
+            },
+        };
+        if available {
+            let manual_download = if matches!(self.options.platform, Platform::Win32)
+                && self.options.install_mode == InstallMode::Manual
+            {
+                resolve_windows_download(&manifest, &self.options.feed, self.options.arch)?
+            } else {
+                resolve_manual_download(
+                    &manifest.files,
+                    &self.options.feed,
+                    fetcher.installer_extension(),
+                )
+            };
+            self.accept_release(manifest, manual_download, publish);
+        } else {
+            self.publish(UpdatePhase::NotAvailable, publish);
+        }
+        Ok(result)
     }
 
     fn accept_release(
@@ -1091,6 +1117,75 @@ pub(crate) fn shell_open(target: &[u16]) -> isize {
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn open_installer(_: &Path) -> anyhow::Result<()> {
     anyhow::bail!("Opening an update installer is unsupported on this platform")
+}
+
+#[cfg(test)]
+mod background_update_tests {
+    use super::*;
+
+    #[test]
+    fn background_update_skips_active_release_and_non_check_errors() -> anyhow::Result<()> {
+        let manager = UpdateManager::new(
+            CurrentVersion::parse("1.0.0")?,
+            UpdateOptions {
+                feed: FeedConfiguration::resolve(None, None, None),
+                platform: Platform::Darwin,
+                arch: Architecture::Arm64,
+                enabled: true,
+                install_mode: InstallMode::Manual,
+                locale: UpdateLocale::English,
+            },
+        )?;
+        let release = Release {
+            version: "2.0.0".into(),
+            release_notes: vec![],
+            install_mode: InstallMode::Manual,
+            release_date: None,
+            size_bytes: Some(100),
+            manual_download_url: None,
+        };
+        let errors = [
+            ErrorStage::Download,
+            ErrorStage::Verify,
+            ErrorStage::Install,
+        ]
+        .map(|error_stage| UpdatePhase::Error {
+            error_stage,
+            error_message: "Existing error".into(),
+            version: Some(release.version.clone()),
+            manual_download_url: None,
+        });
+        let phases = [
+            UpdatePhase::Checking {
+                retry_attempt: None,
+                max_retry_attempts: None,
+            },
+            UpdatePhase::Available {
+                release: release.clone(),
+            },
+            UpdatePhase::Downloading {
+                release: release.clone(),
+                progress: Progress::new(50., 50, 100, 10),
+            },
+            UpdatePhase::Downloaded { release },
+        ];
+        let fetcher = crate::update_http::HttpUpdateFetcher::new(Platform::Darwin)?;
+        for phase in phases.into_iter().chain(errors) {
+            manager.state.lock().unwrap().phase = phase;
+            let before = serde_json::to_value(manager.state())?;
+            assert!(
+                manager
+                    .check_background(
+                        &fetcher,
+                        || panic!("a skipped check must not prepare a URL"),
+                        |_| panic!("a skipped check must not publish"),
+                    )
+                    .is_none()
+            );
+            assert_eq!(serde_json::to_value(manager.state())?, before);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

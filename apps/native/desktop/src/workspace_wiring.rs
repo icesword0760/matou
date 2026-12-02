@@ -3984,6 +3984,17 @@ mod update_push_tests {
 
             push_status(
                 view,
+                UpdatePhase::Available { release: release() },
+                window,
+                cx,
+            );
+            assert!(view.wiring.overlay.is_none());
+            let update = view.runtime_update_view();
+            assert!(!update.open && update.highlight && update.dot);
+            assert!(update.label.contains("99.0.0"));
+
+            push_status(
+                view,
                 UpdatePhase::Downloading {
                     release: release(),
                     progress: update_download::Progress::new(

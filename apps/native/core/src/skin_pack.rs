@@ -3594,7 +3594,11 @@ dest="$out_dir/<slug>.matouskin"
 
 pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> String {
     let spec = display_path(data_root, Some(SKIN_SPEC_FILE));
-    let is_windows = windows_absolute(&spec);
+    build_agent_skin_prompt_for_spec(&spec, locale)
+}
+
+fn build_agent_skin_prompt_for_spec(spec: &str, locale: InterfaceLocale) -> String {
+    let is_windows = windows_absolute(spec);
     match locale {
         InterfaceLocale::Chinese => {
             let command = export_packaging_command(is_windows);
@@ -4578,8 +4582,14 @@ mod tests {
                 !prompt.contains(internal_destination.to_str().unwrap()),
                 "prompt must not tell agents to write directly into the internal skins directory"
             );
-            assert!(prompt.contains("$HOME/Desktop"));
-            assert!(prompt.contains("mktemp -d"));
+            let commands = if windows_absolute(&custom.to_string_lossy()) {
+                ["GetFolderPath('Desktop')", "Compress-Archive"]
+            } else {
+                ["$HOME/Desktop", "mktemp -d"]
+            };
+            for command in commands {
+                assert!(prompt.contains(command));
+            }
             assert!(prompt.contains("4.5:1"));
             assert!(prompt.contains("focal_point"));
             assert!(prompt.contains("mt skin check"));
@@ -4613,6 +4623,12 @@ mod tests {
             assert!(prompt.find(first).unwrap() < prompt.find(second).unwrap());
             assert!(prompt.find(second).unwrap() < prompt.find(third).unwrap());
             assert!(prompt.find(third).unwrap() < prompt.find(import_step).unwrap());
+            // Windows resolves a rooted path without a drive using the current drive.
+            let posix_spec = "/tmp/matou-custom/skins/SKIN_SPEC.md";
+            let posix = build_agent_skin_prompt_for_spec(posix_spec, locale);
+            assert!(posix.contains(posix_spec));
+            assert!(posix.contains("$HOME/Desktop"));
+            assert!(posix.contains("mktemp -d"));
             let windows = build_agent_skin_prompt(Path::new(r"C:\Matou Data"), locale);
             assert!(windows.contains(r"C:\Matou Data\skins\SKIN_SPEC.md"));
             assert!(!windows.contains(r"C:\Matou Data\skins\<slug>.matouskin"));

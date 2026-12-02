@@ -54,6 +54,10 @@ fn expected_help() -> String {
         .as_str()
         .unwrap()
         .replace(
+            "Usage:\n",
+            "Usage:\n  mt skin check <path.matouskin> [--id <slug>] [--json]  (local, no host connection)\n",
+        )
+        .replace(
             "mt send TARGET TEXT [--enter] [--json]",
             "mt send TARGET TEXT [--enter] [--replace | --append] [--json]",
         )

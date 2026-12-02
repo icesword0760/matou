@@ -865,6 +865,74 @@ fn classifies_http_status_timeout_connection_refusal_and_redirect_errors() -> Re
 }
 
 #[test]
+fn background_update_preserves_status_after_http_errors_and_timeout() -> Result<()> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let response = Arc::new(AtomicU8::new(0));
+    let next_response = Arc::clone(&response);
+    let server = Server::start(move |path| {
+        assert_eq!(path, "/stable/stable-mac.yml");
+        match next_response.load(Ordering::Relaxed) {
+            0 => Reply::Text(StatusCode::INTERNAL_SERVER_ERROR, "down".into()),
+            1 => Reply::Text(StatusCode::OK, yaml("1.0.0", "Matou.dmg", SHA512)),
+            2 => Reply::NoHeaders,
+            _ => Reply::Text(StatusCode::OK, yaml("2.0.0", "Matou.dmg", SHA512)),
+        }
+    })?;
+    let fetcher =
+        HttpUpdateFetcher::new(Platform::Darwin)?.with_timeout(Duration::from_millis(250));
+    let update = manager(&server.url("/stable"), "stable", Platform::Darwin, "1.0.0");
+    let run_background = || {
+        let mut phases = Vec::new();
+        let result = update
+            .check_background(&fetcher, || 1, |state| phases.push(state.phase))
+            .expect("eligible background check");
+        (result, phases)
+    };
+    let (error, phases) = run_background();
+    assert!(error.unwrap_err().message.contains("HTTP 500"));
+    assert!(phases.is_empty());
+    assert!(matches!(update.state().phase, UpdatePhase::Idle));
+
+    response.store(1, Ordering::Relaxed);
+    let (result, phases) = run_background();
+    assert!(!result.unwrap().is_update_available);
+    assert!(matches!(phases.as_slice(), [UpdatePhase::NotAvailable]));
+    assert!(matches!(update.state().phase, UpdatePhase::NotAvailable));
+
+    response.store(2, Ordering::Relaxed);
+    let (error, phases) = run_background();
+    assert_eq!(error.unwrap_err().code, Some("ETIMEDOUT"));
+    assert!(phases.is_empty());
+    assert!(matches!(update.state().phase, UpdatePhase::NotAvailable));
+
+    response.store(0, Ordering::Relaxed);
+    let result = update.check(&fetcher, || 1, |_| {}, |_| {});
+    assert!(result.unwrap().unwrap_err().message.contains("HTTP 500"));
+    assert!(matches!(update.state().phase, UpdatePhase::Error {
+        error_stage: ErrorStage::Check, ref error_message, ..
+    } if error_message.contains("HTTP 500")));
+    let (error, phases) = run_background();
+    assert!(error.unwrap_err().message.contains("HTTP 500"));
+    assert!(phases.is_empty());
+    assert!(matches!(
+        update.state().phase,
+        UpdatePhase::Error {
+            error_stage: ErrorStage::Check,
+            ..
+        }
+    ));
+
+    response.store(3, Ordering::Relaxed);
+    let (result, phases) = run_background();
+    assert!(result.unwrap().is_update_available);
+    assert!(matches!(
+        phases.as_slice(),
+        [UpdatePhase::Available { release }] if release.version == "2.0.0"
+    ));
+    Ok(())
+}
+
+#[test]
 fn resolves_update_source_version_channel_and_disable_in_frozen_order() -> Result<()> {
     let resources = tempfile::tempdir()?;
     let app_update = resources.path().join("app-update.yml");

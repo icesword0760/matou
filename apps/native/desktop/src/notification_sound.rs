@@ -283,7 +283,7 @@ impl NotificationSoundLibrary {
             output.write_all(&bytes)?;
             output.sync_all()?;
             drop(output);
-            if !platform::can_load(&staged) {
+            if !platform::can_load(&staged, &bytes) {
                 return Err(ImportSoundError::InvalidAudio);
             }
             fs::create_dir_all(&directory)?;
@@ -496,6 +496,98 @@ fn synthesize_wav(duration: f32, notes: &[Note]) -> Vec<u8> {
     wav
 }
 
+#[cfg(any(windows, test))]
+fn valid_wav(mut bytes: &[u8]) -> bool {
+    let Some((header, chunks)) = bytes.split_first_chunk::<12>() else {
+        return false;
+    };
+    let riff_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || riff_len != bytes.len() - 8 {
+        return false;
+    }
+    bytes = chunks;
+    let mut block_align = None;
+    let mut has_data = false;
+    while !bytes.is_empty() {
+        let Some((header, payload)) = bytes.split_first_chunk::<8>() else {
+            return false;
+        };
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let Some((chunk, rest)) = payload.split_at_checked(size) else {
+            return false;
+        };
+        let Some(next) = rest.get((size % 2)..) else {
+            return false;
+        };
+        match &header[..4] {
+            b"fmt " if block_align.is_none() => {
+                block_align = wav_block_align(chunk);
+                if block_align.is_none() {
+                    return false;
+                }
+            }
+            b"data" if !has_data => {
+                let Some(alignment) = block_align else {
+                    return false;
+                };
+                if size == 0 || size % alignment != 0 {
+                    return false;
+                }
+                has_data = true;
+            }
+            b"fmt " | b"data" => return false,
+            _ => {}
+        }
+        bytes = next;
+    }
+    has_data
+}
+
+#[cfg(any(windows, test))]
+fn wav_block_align(format: &[u8]) -> Option<usize> {
+    let (base, extension) = format.split_first_chunk::<16>()?;
+    let word = |start| u16::from_le_bytes(base[start..start + 2].try_into().unwrap());
+    let mut encoding = word(0);
+    let channels = word(2);
+    let sample_rate = u32::from_le_bytes(base[4..8].try_into().unwrap());
+    let byte_rate = u32::from_le_bytes(base[8..12].try_into().unwrap());
+    let alignment = word(12);
+    let bits = word(14);
+    let extension = if extension.is_empty() {
+        extension
+    } else {
+        let (length, extension) = extension.split_first_chunk::<2>()?;
+        if usize::from(u16::from_le_bytes(*length)) != extension.len() {
+            return None;
+        }
+        extension
+    };
+
+    // WAVE_FORMAT_EXTENSIBLE stores the encoding in a subtype GUID.
+    if encoding == 0xfffe {
+        let (fields, _) = extension.split_first_chunk::<22>()?;
+        let valid_bits = u16::from_le_bytes(fields[..2].try_into().unwrap());
+        let guid_tail = [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
+        if valid_bits == 0 || valid_bits > bits || fields[8..] != guid_tail {
+            return None;
+        }
+        encoding = u16::from_le_bytes(fields[6..8].try_into().unwrap());
+    }
+    match (encoding, bits) {
+        (1, 8 | 16 | 24 | 32) | (3, 32 | 64) => {}
+        _ => return None,
+    }
+    let expected_alignment = channels.checked_mul(bits / 8)?;
+    if alignment == 0
+        || alignment != expected_alignment
+        || sample_rate == 0
+        || sample_rate.checked_mul(u32::from(alignment))? != byte_rate
+    {
+        return None;
+    }
+    Some(usize::from(alignment))
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::{cell::RefCell, ffi::c_void, path::Path, ptr};
@@ -570,7 +662,7 @@ mod platform {
         })
     }
 
-    pub(super) fn can_load(path: &Path) -> bool {
+    pub(super) fn can_load(path: &Path, _bytes: &[u8]) -> bool {
         autoreleasepool(|| {
             open_file(path).is_some_and(|sound| {
                 let duration = unsafe { (*sound).duration() };
@@ -639,7 +731,7 @@ mod platform {
         sync::Mutex,
     };
 
-    use super::{SoundSource, play_or_default};
+    use super::{SoundSource, play_or_default, valid_wav};
 
     #[link(name = "winmm")]
     unsafe extern "system" {
@@ -692,7 +784,11 @@ mod platform {
             || (path.extension().is_some_and(|ext| ext == "m4a") && command(" type MPEGVideo"))
     }
 
-    pub(super) fn can_load(path: &Path) -> bool {
+    pub(super) fn can_load(path: &Path, bytes: &[u8]) -> bool {
+        // MCI needs an audio device to open WAV, even just for validation.
+        if path.extension().is_some_and(|ext| ext == "wav") {
+            return valid_wav(bytes);
+        }
         let _guard = VALIDATING.lock().unwrap_or_else(|error| error.into_inner());
         open(path, VALIDATION) && mci("close matou_notif_validate")
     }
@@ -751,7 +847,7 @@ mod platform {
     use super::SoundSource;
     use std::path::Path;
 
-    pub(super) fn can_load(_: &Path) -> bool {
+    pub(super) fn can_load(_: &Path, _: &[u8]) -> bool {
         false
     }
     pub(super) fn release_file(_: &Path) {}
@@ -782,6 +878,7 @@ mod tests {
     fn builtin_wavs_are_valid_pcm_and_nonempty() {
         for sound in &BUILTIN_SOUNDS[1..] {
             let wav = builtin_wav(sound.id).unwrap();
+            assert!(valid_wav(wav));
             assert_eq!(&wav[..4], b"RIFF");
             assert_eq!(&wav[8..16], b"WAVEfmt ");
             assert_eq!(&wav[20..24], &[1, 0, 1, 0]); // PCM, mono
@@ -796,6 +893,32 @@ mod tests {
             assert_eq!(&wav[wav.len() - 2..], &[0, 0]);
             assert!(wav[46..].iter().any(|&sample| sample != 0));
         }
+    }
+
+    #[test]
+    fn wav_validation_checks_format_frames_and_chunk_boundaries() {
+        let pcm = builtin_wav("marimba").unwrap();
+        for truncated in [0, 11, 23, pcm.len() - 1] {
+            assert!(!valid_wav(&pcm[..truncated]));
+        }
+        for offset in [0, 8, 12, 20, 22, 24, 28, 32, 34, 36, 40] {
+            let mut invalid = pcm.to_vec();
+            invalid[offset] ^= 0xff;
+            assert!(!valid_wav(&invalid), "corruption at byte {offset}");
+        }
+
+        let mut wav = b"RIFF\0\0\0\0WAVEJUNK\x01\0\0\0x\0".to_vec();
+        wav.extend(b"fmt \x10\0\0\0\x03\0\x01\0"); // IEEE float, mono
+        wav.extend(44_100_u32.to_le_bytes());
+        wav.extend((44_100_u32 * 4).to_le_bytes());
+        wav.extend([4, 0, 32, 0]);
+        wav.extend(b"data\x04\0\0\0\0\0\0\0");
+        let len = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&len.to_le_bytes());
+        assert!(valid_wav(&wav));
+        wav.pop();
+        wav[4..8].copy_from_slice(&(len - 1).to_le_bytes());
+        assert!(!valid_wav(&wav)); // Both RIFF and data lengths must fit.
     }
 
     #[test]
@@ -840,6 +963,9 @@ mod tests {
             ("sound.txt", ImportSoundError::UnsupportedFormat),
             ("big.wav", ImportSoundError::FileTooLarge),
             ("fake.mp3", ImportSoundError::InvalidAudio),
+            ("fake.wav", ImportSoundError::InvalidAudio),
+            ("empty.wav", ImportSoundError::InvalidAudio),
+            ("truncated.wav", ImportSoundError::InvalidAudio),
         ] {
             let path = source.0.join(name);
             if name == "big.wav" {
@@ -847,6 +973,10 @@ mod tests {
                     .unwrap()
                     .set_len(MAX_CUSTOM_SOUND_BYTES + 1)
                     .unwrap();
+            } else if name == "truncated.wav" {
+                fs::write(&path, &builtin_wav("marimba").unwrap()[..23]).unwrap();
+            } else if name == "empty.wav" {
+                fs::write(&path, []).unwrap();
             } else {
                 fs::write(&path, b"plain text").unwrap();
             }
