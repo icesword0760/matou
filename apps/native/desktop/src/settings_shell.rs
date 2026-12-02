@@ -56,7 +56,9 @@ use matou_native_runtime::protocol::{
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
-use self::skin_settings::{SkinSettings, primary_shadow, primary_surface, settings_header_decal};
+use self::skin_settings::{
+    SkinSettings, action_shadow, action_surface, primary_surface, settings_header_decal,
+};
 use crate::provider_settings::{DELETE_FAILED, ProviderDraft, ProviderSettings, ProviderUpdate};
 use crate::rename_input::{RenameInput, RenameInputEvent};
 use crate::runtime_bridge::{Command, ConnectionPhase, RuntimeCommands};
@@ -6454,12 +6456,16 @@ impl SettingsShell {
 
     fn settings_switch(&self, id: &'static str, checked: bool) -> Stateful<Div> {
         let palette = &self.skin.palette;
-        let track_color = if checked {
-            palette.workspace.accent
+        let (track_color, thumb_color) = if checked && self.skin.has_authored_accent() {
+            (palette.settings.language_primary, self.skin.settings_ext.primary_text)
         } else {
-            palette.settings.switch_off
+            let track = if checked {
+                palette.workspace.accent
+            } else {
+                palette.settings.switch_off
+            };
+            (track, palette.settings.switch_thumb)
         };
-        let thumb_color = palette.settings.switch_thumb;
         div()
             .id(id)
             .w(px(44.))
@@ -7238,27 +7244,7 @@ impl SettingsShell {
             "使用 Mantle 打开网页和订阅登录",
             "Use Mantle for links and subscription sign-in",
         );
-        let track = div()
-            .id("settings-controlled-browser")
-            .w(px(44.))
-            .h(px(26.))
-            .flex_none()
-            .rounded_full()
-            .p(px(3.))
-            .flex()
-            .items_center()
-            .bg(rgba(if enabled {
-                palette.accent
-            } else {
-                self.skin.palette.settings.switch_off
-            }))
-            .child(
-                div()
-                    .size(px(20.))
-                    .rounded_full()
-                    .ml(px(if enabled { 18. } else { 0. }))
-                    .bg(rgba(self.skin.palette.settings.switch_thumb)),
-            );
+        let track = self.settings_switch("settings-controlled-browser", enabled);
         let switch = if enabled || installed {
             wire_button(
                 track.cursor_pointer(),
@@ -7935,6 +7921,10 @@ impl SettingsShell {
         } else {
             palette.settings.language_primary_hover
         };
+        let ext = self.skin.settings_ext;
+        let provider_action = self.skin.provider_add_action.as_ref();
+        let button_text = provider_action.map_or(ext.primary_text, |action| action.text);
+        let button_shadow = provider_action.map_or(ext.primary_shadow, |action| action.shadow);
         let busy = self.busy();
         let count = self.providers.providers().len();
         let mut add = div()
@@ -7951,11 +7941,14 @@ impl SettingsShell {
             .font_weight(FontWeight(650.))
             .relative()
             .group("settings-primary")
-            .text_color(rgba(self.skin.settings_ext.primary_text))
-            .shadow(vec![primary_shadow(&self.skin)])
+            .text_color(rgba(button_text))
+            .shadow(vec![action_shadow(button_shadow)])
             .when(self.skin.is_custom, |add| {
                 add.border_color(rgba(self.skin.settings_ext.secondary_btn_border))
-                    .child(primary_surface(&self.skin, 7.))
+                    .child(provider_action.map_or_else(
+                        || primary_surface(&self.skin, 7.),
+                        |action| action_surface(&action.fill, &action.hover_fill, 7.),
+                    ))
             })
             .when(!self.skin.is_custom, |add| add.bg(rgba(add_bg)))
             .child(
@@ -13090,7 +13083,9 @@ fn language_zone_action_button(
             .cursor(CursorStyle::Arrow)
             .into_any_element();
     }
-    let button = if primary && !skin.is_custom {
+    let button = if primary && skin.has_authored_accent() {
+        button.cursor_pointer()
+    } else if primary && !skin.is_custom {
         button
             .hover(move |style| style.bg(rgba(palette.settings.language_primary_hover)))
             .cursor_pointer()

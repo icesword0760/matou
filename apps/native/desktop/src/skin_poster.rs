@@ -1777,7 +1777,7 @@ fn draw_drawer(
         switch.right() - 6.,
         switch.y() + 6.,
         4.4,
-        drawer.switch_knob,
+        drawer.switch_on_knob,
     );
     fonts.draw(
         canvas,

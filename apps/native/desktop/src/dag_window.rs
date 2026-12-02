@@ -438,13 +438,19 @@ impl DagWindow {
         } else {
             (rgb(legacy.0), rgb(legacy.1), rgb(legacy.2))
         };
+        const STOCK_DAG_ACTION_HOVER: u32 = 0x88888830;
+        let (action_border, action_hover) = if self.skin.has_authored_accent() {
+            (colors.1, rgba(self.skin.popover.hover_bg))
+        } else {
+            (colors.2, rgba(STOCK_DAG_ACTION_HOVER))
+        };
         let retrying = self.refresh_state == GraphRefresh::Retrying;
         let actions = failure.then(|| {
             let button = |id, label| {
                 failure_button(id)
                     .relative()
                     .children(super::workspace_wiring::wiring_probe_bounds(id.to_owned()))
-                    .border_color(colors.2)
+                    .border_color(action_border)
                     .text_color(colors.2)
                     .child(ui_text(label))
             };
@@ -457,14 +463,14 @@ impl DagWindow {
                     retry
                         .track_focus(&self.retry_focus)
                         .cursor_pointer()
-                        .focus(|style| style.bg(rgba(0x88888830)))
+                        .focus(move |style| style.bg(action_hover))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.retry_refresh(window, cx)),
                         ),
                     dismiss
                         .track_focus(&self.dismiss_focus)
                         .cursor_pointer()
-                        .focus(|style| style.bg(rgba(0x88888830)))
+                        .focus(move |style| style.bg(action_hover))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.dismiss_refresh(window, cx)),
                         ),

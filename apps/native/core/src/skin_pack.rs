@@ -3246,10 +3246,48 @@ pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> Str
     };
     match locale {
         InterfaceLocale::Chinese => format!(
-            "请先读码头的皮肤制作规范。\n{spec}\n\n按我接下来描述的风格制作原创皮肤。把配色、渐变和装饰参数写进 skin.json，使用包内素材，并逐区检查文字对比度。用符合规范的小写 ID 替换 <slug>，把一个经过校验的皮肤包原子写到这里。\n{destination}\n\n在只含皮肤文件的暂存目录运行下面的命令。完成后告诉我真实文件路径和体检结果。\n{command}"
+            r#"请先阅读码头（Matou）的皮肤制作规范：
+{spec}
+
+接下来请你陪我一起制作一套原创的码头自定义皮肤：
+
+第 1 步 · 先对齐风格
+如果我还没说清，先用 2~3 个简短问题确认我的喜好（想要的主题/作品风格、工作台和终端偏好浅纸面还是深沉浸、是否准备了参考图或由你生成配套插画）；如果我已经给了参考图或明确描述，直接出简短的配色与构图方案让我确认后就开干。
+
+第 2 步 · 制作与防翻车检查
+- 用 tokens 定好这套皮肤真正的全局主色，不要把某个点缀按钮色传染给全站弹窗和选中框；
+- 区分卡片的普通聚焦边和未读提醒边，逐区确认文字与按钮对比度达到 4.5:1 以上；
+- 如果包含人物、枝叶、海浪、纹理等插画，请做好干净透明边缘（无白边、无文字残影），严禁对具象插画使用 fit: "fill"（改用单边尺寸、contain 或 cover + focal_point）；
+- 同时填好旧版兼容色与新版扩展，确保导入体检 0 报错。
+
+第 3 步 · 原子落盘并陪我微调
+用符合规范的小写 ID 替换 <slug>，在只含皮肤文件的暂存目录运行下面的命令原子写入：
+{destination}
+{command}
+
+写完后告诉我真实文件路径和自检结果，并提醒我在码头里依次查看工作台、设置页、通知抽屉、账户弹窗的实际效果——我会把不满意的地方发给你，你直接覆写同一个皮肤包触发热重载，直到我们调到满意为止。"#
         ),
         InterfaceLocale::English => format!(
-            "Read Matou’s skin authoring guide first.\n{spec}\n\nCreate an original skin in the style I describe next. Define colors, gradients, and decoration settings in skin.json, use assets bundled in the pack, and check text contrast in each area. Replace <slug> with a valid lowercase ID and publish one validated pack atomically here.\n{destination}\n\nRun this command from the staging directory containing only the skin files. Report the actual output path and audit results.\n{command}"
+            r#"Read Matou’s skin authoring guide first:
+{spec}
+
+Help me create an original custom skin for Matou.
+
+Step 1 · Agree on a style
+If I haven’t already given you a direction, ask two or three short questions about the theme or art style, whether I prefer a light paper-like workspace and terminal or a dark immersive one, and whether I have references or want you to generate matching artwork. If I have given you references or a clear description, propose a short color and composition plan for me to approve before you start.
+
+Step 2 · Build and check the skin
+- Define the true global accent in tokens. Keep any one-off button accent local so it never colors every popover and selection outline.
+- Give focused cards and unread cards distinct borders. Check every area for at least 4.5:1 contrast for text and button labels.
+- If you include characters, foliage, waves, or textures, use clean transparent edges with no white halos or leftover lettering. Avoid fit: "fill" on recognizable artwork. Set one dimension, use contain, or use cover with focal_point.
+- Fill in both the legacy-compatible colors and the newer extensions, and verify that the pack imports with zero errors.
+
+Step 3 · Write the pack atomically and refine it with me
+Replace <slug> with a valid lowercase ID. From a staging directory containing only the skin files, run the command to write the pack atomically:
+{destination}
+{command}
+
+Report the actual file path and your checks. Ask me to review the workspace, Settings, notification drawer, and account popover in Matou. I’ll send you anything I want changed. Overwrite the same skin pack to trigger hot reload until we’re happy with it."#
         ),
     }
 }
@@ -4153,9 +4191,21 @@ mod tests {
             let prompt = build_agent_skin_prompt(&custom, locale);
             assert!(prompt.contains(path.to_str().unwrap()));
             assert!(prompt.contains(destination.to_str().unwrap()));
+            assert!(prompt.contains("mktemp -d"));
+            assert!(prompt.contains("4.5:1"));
+            assert!(prompt.contains("focal_point"));
+            let (first, second, third, reload) = match locale {
+                InterfaceLocale::Chinese => ("第 1 步", "第 2 步", "第 3 步", "热重载"),
+                InterfaceLocale::English => ("Step 1", "Step 2", "Step 3", "hot reload"),
+            };
+            assert!(prompt.find(first).unwrap() < prompt.find(second).unwrap());
+            assert!(prompt.find(second).unwrap() < prompt.find(third).unwrap());
+            assert!(prompt.find(third).unwrap() < prompt.find(reload).unwrap());
             let windows = build_agent_skin_prompt(Path::new(r"C:\Matou Data"), locale);
             assert!(windows.contains(r"C:\Matou Data\skins\SKIN_SPEC.md"));
             assert!(windows.contains(r"C:\Matou Data\skins\<slug>.matouskin"));
+            assert!(windows.contains("Compress-Archive"));
+            assert!(windows.contains("[IO.File]::Replace"));
         }
     }
 

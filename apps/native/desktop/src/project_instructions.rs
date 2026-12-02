@@ -227,7 +227,11 @@ fn action_button(
                 .cursor(CursorStyle::OperationNotAllowed)
         })
         .when(!disabled, |button| {
-            button.cursor_pointer().hover(move |style| style.bg(hover))
+            button
+                .cursor_pointer()
+                .when(!primary || !skin.has_authored_accent(), |button| {
+                    button.hover(move |style| style.bg(hover))
+                })
         })
         .child(div().relative().child(ui_text(label).normal_line_height()))
 }

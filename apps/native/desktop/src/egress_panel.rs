@@ -1325,9 +1325,14 @@ const COUNTRY_NAMES: &[(&str, &str, &str)] = &[
 
 mod egress_ui {
     use super::*;
+    use crate::skin_engine::ResolvedSkin;
     use gpui::{prelude::*, *};
     use std::rc::Rc;
-    use crate::skin_engine::ResolvedSkin;
+
+    const STOCK_EGRESS_LINK_HOVER: u32 = 0x287cdd14;
+    const STOCK_EGRESS_CLOSE_HOVER: u32 = 0x7f91aa24;
+    const STOCK_EGRESS_ACCENT_DARK: u32 = 0x58a6ff;
+    const STOCK_EGRESS_ACCENT_LIGHT: u32 = 0x287cdd;
 
     #[derive(Clone, Copy)]
     struct EgressPalette {
@@ -1342,7 +1347,11 @@ mod egress_ui {
         warn_bg: Rgba,
         danger: Rgba,
         danger_bg: Rgba,
+        button_fill: Rgba,
         button_text: Rgba,
+        link_hover: Rgba,
+        close_hover: Rgba,
+        authored_accent: bool,
     }
 
     impl EgressPalette {
@@ -1350,6 +1359,29 @@ mod egress_ui {
             if skin.is_custom {
                 let ws = skin.palette.workspace;
                 let ext = skin.settings_ext;
+                let authored_accent = skin.has_authored_accent();
+                if authored_accent {
+                    let surface = skin.surface(crate::skin_engine::SurfaceRole::Overlay);
+                    let popover = skin.popover;
+                    return Self {
+                        bg: rgba(surface.background),
+                        surface: rgba(ext.card_muted_bg),
+                        border: rgba(popover.border),
+                        text: rgba(surface.text),
+                        muted: rgba(surface.muted),
+                        accent: rgba(skin.popover_accent()),
+                        pass: rgba(surface.success),
+                        warn: rgba(ext.badge_warm_text),
+                        warn_bg: rgba(ext.badge_warm_bg),
+                        danger: rgba(popover.danger_text),
+                        danger_bg: rgba(popover.danger_hover_bg),
+                        button_fill: rgba(skin.popover_primary_bg()),
+                        button_text: rgba(skin.popover_primary_text()),
+                        link_hover: rgba(popover.hover_bg),
+                        close_hover: rgba(popover.hover_bg),
+                        authored_accent,
+                    };
+                }
                 return Self {
                     bg: rgba(skin.palette.settings.dialog),
                     surface: rgba(ext.card_muted_bg),
@@ -1362,7 +1394,11 @@ mod egress_ui {
                     warn_bg: rgba(ext.badge_warm_bg),
                     danger: rgba(skin.palette.settings.language_error),
                     danger_bg: rgba(skin.popover.danger_hover_bg),
+                    button_fill: rgba(ws.accent),
                     button_text: rgba(ext.primary_text),
+                    link_hover: rgba(STOCK_EGRESS_LINK_HOVER),
+                    close_hover: rgba(STOCK_EGRESS_CLOSE_HOVER),
+                    authored_accent,
                 };
             }
             if skin.popover_is_dark() {
@@ -1378,7 +1414,11 @@ mod egress_ui {
                     warn_bg: rgba(0xd299221f),
                     danger: rgb(0xf47067),
                     danger_bg: rgba(0xe45d5524),
+                    button_fill: rgb(STOCK_EGRESS_ACCENT_DARK),
                     button_text: rgb(0xffffff),
+                    link_hover: rgba(STOCK_EGRESS_LINK_HOVER),
+                    close_hover: rgba(STOCK_EGRESS_CLOSE_HOVER),
+                    authored_accent: false,
                 }
             } else {
                 Self {
@@ -1393,7 +1433,11 @@ mod egress_ui {
                     warn_bg: rgb(0xfff8e8),
                     danger: rgb(0xc53929),
                     danger_bg: rgb(0xfff2f0),
+                    button_fill: rgb(STOCK_EGRESS_ACCENT_LIGHT),
                     button_text: rgb(0xffffff),
+                    link_hover: rgba(STOCK_EGRESS_LINK_HOVER),
+                    close_hover: rgba(STOCK_EGRESS_CLOSE_HOVER),
+                    authored_accent: false,
                 }
             }
         }
@@ -1602,7 +1646,9 @@ mod egress_ui {
                             .text_size(px(18.))
                             .line_height(px(18.))
                             .text_color(palette.muted)
-                            .hover(move |style| style.bg(rgba(0x7f91aa24)).text_color(palette.text))
+                            .hover(move |style| {
+                                style.bg(palette.close_hover).text_color(palette.text)
+                            })
                             .on_click({
                                 let on_action = on_action.clone();
                                 move |_, window, cx| {
@@ -1825,6 +1871,13 @@ mod egress_ui {
             EgressCheckResult::Warn | EgressCheckResult::Unknown => palette.warn,
             EgressCheckResult::Fail => palette.danger,
         };
+        let (badge_bg, row_border) = if palette.authored_accent {
+            let mut badge = badge_text;
+            badge.a = 0.12;
+            (badge, palette.border)
+        } else {
+            (badge_bg, row_border)
+        };
 
         div()
             .flex()
@@ -2036,7 +2089,7 @@ mod egress_ui {
                         palette.muted
                     })
                     .bg(if checked {
-                        palette.accent
+                        palette.button_fill
                     } else {
                         rgba(0x00000000)
                     })
@@ -2127,7 +2180,7 @@ mod egress_ui {
             element = element
                 .focusable()
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgba(0x287cdd14)))
+                .hover(move |style| style.bg(palette.link_hover))
                 .on_click(move |_, window, cx| {
                     on_action(action.clone(), window, cx);
                 });

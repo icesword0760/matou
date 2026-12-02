@@ -166,6 +166,9 @@ mod tests {
     }
 }
 
+const STOCK_ACCOUNT_SWITCH_BORDER: u32 = 0x70a6f0ff;
+const STOCK_ACCOUNT_REAUTH_BORDER: u32 = 0xdda56bff;
+
 #[derive(Clone, Copy)]
 struct Colors {
     bg: Rgba,
@@ -1108,11 +1111,13 @@ impl Workspace {
                     },
                 )
                 .border_1()
-                .border_color(
+                .border_color(if self.skin().has_authored_accent() {
+                    colors.border
+                } else {
                     colors
                         .primary
-                        .map_or(rgba(0x70a6f0ff), |_| colors.active_border),
-                )
+                        .map_or(rgba(STOCK_ACCOUNT_SWITCH_BORDER), |_| colors.active_border)
+                })
                 .bg(colors.bg)
             }));
         let quota = if a.needs_login {
@@ -1182,7 +1187,11 @@ impl Workspace {
                     )
                     .px(px(10.))
                     .border_1()
-                    .border_color(rgba(0xdda56bff))
+                    .border_color(if self.skin().has_authored_accent() {
+                        colors.border
+                    } else {
+                        rgba(STOCK_ACCOUNT_REAUTH_BORDER)
+                    })
                     .bg(colors.bg),
                 )
         } else {

@@ -453,6 +453,15 @@ mod workspace_board_ui {
                     ],
                     shadow: Some(rgba(skin.card_states.shadow_normal)),
                 };
+                if skin.has_authored_accent() {
+                    let surface = skin.surface(crate::skin_engine::SurfaceRole::WorkspacePage);
+                    palette.states = [
+                        palette.muted,
+                        rgba(surface.warning),
+                        rgba(surface.danger),
+                        rgba(surface.success),
+                    ];
+                }
             }
             palette
         }

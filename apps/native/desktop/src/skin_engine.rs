@@ -62,6 +62,16 @@ pub struct ResolvedSkin {
     has_provider_card_fill: bool,
     has_allocation_card_fill: bool,
     resolved_tokens: OnceLock<ResolvedTokens>,
+    has_authored_accent: bool,
+    pub provider_add_action: Option<SettingsActionStyle>,
+}
+
+#[derive(Debug)]
+pub struct SettingsActionStyle {
+    pub fill: SkinFill,
+    pub hover_fill: SkinFill,
+    pub text: u32,
+    pub shadow: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -324,6 +334,7 @@ pub struct NotificationDrawerStyles {
     pub scrollbar_thumb: u32,
     pub scrollbar_track: u32,
     pub switch_on_bg: u32,
+    pub switch_on_knob: u32,
     pub switch_off_bg: u32,
     pub switch_knob: u32,
     pub footer_text: u32,
@@ -369,6 +380,10 @@ impl ResolvedSkin {
     pub fn tokens(&self) -> &ResolvedTokens {
         self.resolved_tokens
             .get_or_init(|| ResolvedTokens::from_skin(self, None))
+    }
+
+    pub fn has_authored_accent(&self) -> bool {
+        self.has_authored_accent
     }
 
     pub fn surface(&self, role: SurfaceRole) -> SurfaceRolePalette {
@@ -569,6 +584,17 @@ impl ResolvedSkin {
     /// Foreground accent on the popover surface, independent of selected-row ink.
     pub fn popover_accent(&self) -> u32 {
         let background = self.popover_contrast_background();
+        if self.has_authored_accent() {
+            let accent = sample(&self.tokens().accent, 0.5);
+            return [
+                accent,
+                self.palette.workspace.accent,
+                self.popover.selected_bg,
+            ]
+            .into_iter()
+            .find(|&color| contrast_ratio(color, background) >= MIN_CONTRAST)
+            .unwrap_or_else(|| readable_ink(accent, background));
+        }
         [
             self.settings_ext.nav_active_text,
             sample(&self.fills.settings_primary, 0.),
@@ -585,6 +611,9 @@ impl ResolvedSkin {
     pub fn popover_primary_bg(&self) -> u32 {
         let background = self.popover_contrast_background();
         let fill = &self.fills.settings_primary;
+        if self.has_authored_accent() {
+            return composite(sample(fill, 0.5), background);
+        }
         let first = composite(sample(fill, 0.), background);
         let last = composite(sample(fill, 1.), background);
         let last_contrast = contrast_ratio(self.settings_ext.primary_text, last);
@@ -618,6 +647,14 @@ impl ResolvedSkin {
     }
 
     pub fn popover_card_active_border(&self) -> u32 {
+        if self.has_authored_accent() {
+            let background = self.popover_contrast_background();
+            return mix(
+                composite(self.popover.border, background),
+                composite(sample(&self.tokens().accent, 0.5), background),
+                0.55,
+            );
+        }
         self.popover_accent()
     }
 
@@ -636,11 +673,16 @@ impl ResolvedSkin {
         };
         let text = readable(settings.input_text);
         let selection = alpha(accent, 0x30);
+        let (focus_border, focus_ring) = if self.has_authored_accent() {
+            (self.popover_card_active_border(), alpha(accent, 0x26))
+        } else {
+            (settings.input_focus_line, settings.input_focus_ring)
+        };
         PopoverInputStyles {
             background: settings.input_background,
             border: self.settings_ext.input_border,
-            focus_border: settings.input_focus_line,
-            focus_ring: settings.input_focus_ring,
+            focus_border,
+            focus_ring,
             text,
             placeholder: readable(self.popover.muted),
             cursor: readable(accent),
@@ -696,6 +738,41 @@ fn tint_fill(fill: &SkinFill, tint: u32, amount: f32) -> SkinFill {
 fn is_dark(color: u32) -> bool {
     // The crossover point where opaque white and black have equal WCAG contrast.
     relative_luminance(color) < 0.179
+}
+
+fn settings_accent_action(
+    accent: &SkinFill,
+    preferred_ink: Option<u32>,
+    background: u32,
+) -> (SkinFill, SkinFill, u32) {
+    let representative = composite(sample(accent, 0.5), background);
+    let opaque_fill = match accent {
+        SkinFill::Solid(_) => SkinFill::Solid(representative),
+        SkinFill::LinearGradient { angle_deg, stops } => SkinFill::LinearGradient {
+            angle_deg: *angle_deg,
+            stops: stops
+                .iter()
+                .map(|(color, offset)| (composite(*color, background), *offset))
+                .collect(),
+        },
+    };
+    let contrast_ok = |text| match &opaque_fill {
+        SkinFill::Solid(color) => contrast_ratio(text, *color) >= MIN_CONTRAST,
+        SkinFill::LinearGradient { stops, .. } => stops.iter().all(|(color, _)| {
+            contrast_ratio(text, *color) >= MIN_CONTRAST
+                && is_dark(*color) == is_dark(representative)
+        }),
+    };
+    let ink = preferred_ink
+        .filter(|&text| text as u8 == 0xff && contrast_ok(text))
+        .unwrap_or_else(|| contrasting_ink(representative));
+    let fill = if contrast_ok(ink) {
+        opaque_fill
+    } else {
+        SkinFill::Solid(representative)
+    };
+    let hover = tint_fill(&fill, contrasting_ink(ink), 0.10);
+    (fill, hover, ink)
 }
 
 fn contrasting_ink(background: u32) -> u32 {
@@ -927,6 +1004,7 @@ pub fn resolve_builtin_skin(theme: AppTheme, revision: u64) -> Arc<ResolvedSkin>
             scrollbar_thumb: 0xffffff33,
             scrollbar_track: 0,
             switch_on_bg: workspace.accent,
+            switch_on_knob: WHITE,
             switch_off_bg: 0xffffff33,
             switch_knob: WHITE,
             footer_text: 0x7b7b7bff,
@@ -961,6 +1039,8 @@ pub fn resolve_builtin_skin(theme: AppTheme, revision: u64) -> Arc<ResolvedSkin>
         has_provider_card_fill: false,
         has_allocation_card_fill: false,
         resolved_tokens: OnceLock::new(),
+        has_authored_accent: false,
+        provider_add_action: None,
     })
 }
 
@@ -1121,14 +1201,21 @@ pub fn resolve_custom_skin(
     let settings_primary = settings
         .primary_fill
         .unwrap_or(SkinFill::Solid(setting.accent()));
-    let settings_accent = sample(&settings_primary, 0.5);
+    let provider_add_accent = sample(&settings_primary, 0.5);
+    let authored_accent = manifest
+        .tokens
+        .as_ref()
+        .and_then(|tokens| tokens.accent.as_ref());
+    let settings_accent = authored_accent
+        .map(|fill| readable_ink(sample(fill, 0.5), setting.bg))
+        .unwrap_or(provider_add_accent);
     let water_color = zones
         .canvas
         .water_color
         .or_else(|| has_primary_fill.then_some(settings_accent))
         .or_else(|| has_sidebar_fill.then(|| sample(&sidebar_bg, 0.5)))
         .unwrap_or(card_accent);
-    let button = Surface::new(settings_accent, setting.bg, settings.primary_text, None);
+    let button = Surface::new(provider_add_accent, setting.bg, settings.primary_text, None);
     let settings_primary_hover = settings.primary_hover_fill.unwrap_or_else(|| {
         tint_fill(
             &settings_primary,
@@ -1136,6 +1223,54 @@ pub fn resolve_custom_skin(
             0.10,
         )
     });
+    let provider_shadow = settings
+        .primary_shadow
+        .unwrap_or_else(|| alpha(provider_add_accent, 0x40));
+    let (
+        settings_primary,
+        settings_primary_hover,
+        primary_text,
+        primary_shadow,
+        provider_add_action,
+    ) = if let Some(accent) = authored_accent {
+        let (fill, hover, text) = settings_accent_action(
+            accent,
+            manifest
+                .tokens
+                .as_ref()
+                .and_then(|tokens| tokens.ink_on_accent),
+            setting.bg,
+        );
+        (
+            fill,
+            hover,
+            text,
+            alpha(settings_accent, 0x33),
+            Some(SettingsActionStyle {
+                fill: settings_primary,
+                hover_fill: settings_primary_hover,
+                text: button.fg,
+                shadow: provider_shadow,
+            }),
+        )
+    } else {
+        (
+            settings_primary,
+            settings_primary_hover,
+            button.fg,
+            provider_shadow,
+            None,
+        )
+    };
+    let settings_selection = authored_accent
+        .map(|fill| {
+            manifest
+                .tokens
+                .as_ref()
+                .and_then(|tokens| tokens.accent_soft)
+                .unwrap_or_else(|| alpha(sample(fill, 0.5), 0x22))
+        })
+        .unwrap_or_else(|| alpha(settings_accent, 0x22));
     let settings_secondary = settings
         .secondary_btn_bg
         .unwrap_or_else(|| setting.raised(0.06));
@@ -1167,10 +1302,8 @@ pub fn resolve_custom_skin(
         nav_active_text: settings.nav_active_text.unwrap_or(settings_accent),
         card_bg: settings_card,
         card_muted_bg: settings_muted_card,
-        primary_text: button.fg,
-        primary_shadow: settings
-            .primary_shadow
-            .unwrap_or_else(|| alpha(settings_accent, 0x40)),
+        primary_text,
+        primary_shadow,
         secondary_btn_bg: settings_secondary,
         secondary_btn_hover_bg: settings
             .secondary_btn_hover_bg
@@ -1245,6 +1378,9 @@ pub fn resolve_custom_skin(
             .corner_radius
             .get_or_insert_with(|| (outer_radius - frame.inset.unwrap_or(5.).max(0.)).max(0.));
     }
+    let branded_drawer_switch =
+        authored_accent.map(|fill| readable_ink(sample(fill, 0.5), drawer_shell.bg));
+    let drawer_knob = drawer.switch_knob.unwrap_or(WHITE);
     let notification_drawer = NotificationDrawerStyles {
         outer_radius,
         shadow: drawer.shadow.unwrap_or_else(|| drawer_shell.shadow()),
@@ -1264,29 +1400,42 @@ pub fn resolve_custom_skin(
             .scrollbar_thumb
             .unwrap_or_else(|| drawer_shell.wash(0x47)),
         scrollbar_track: drawer.scrollbar_track.unwrap_or(0),
-        switch_on_bg: drawer.switch_on_bg.unwrap_or_else(|| drawer_shell.accent()),
+        switch_on_bg: branded_drawer_switch
+            .or(drawer.switch_on_bg)
+            .unwrap_or_else(|| drawer_shell.accent()),
+        switch_on_knob: branded_drawer_switch
+            .map(|track| readable_ink(drawer_knob, track))
+            .unwrap_or(drawer_knob),
         switch_off_bg: drawer
             .switch_off_bg
             .unwrap_or_else(|| drawer_shell.wash(0x33)),
-        switch_knob: drawer.switch_knob.unwrap_or(WHITE),
+        switch_knob: drawer_knob,
         footer_text: drawer.footer_text.unwrap_or(drawer_shell.fg),
         frame,
     };
 
     let popover_bg = popover.background.unwrap_or(settings_card);
     let popup = Surface::new(popover_bg, setting.bg, popover.text, popover.muted);
-    let popup_selected_bg = popover
-        .selected_bg
-        .unwrap_or_else(|| alpha(popup.accent(), 0x22));
+    let popup_selected_bg = if authored_accent.is_some() {
+        settings_selection
+    } else {
+        popover
+            .selected_bg
+            .unwrap_or_else(|| alpha(popup.accent(), 0x22))
+    };
     let selected_surface = composite(popup_selected_bg, popup.bg);
-    let popup_selected_text = popover.selected_text.unwrap_or_else(|| {
-        let accent = popup.accent();
-        if contrast_ratio(accent, selected_surface) >= 4.5 {
-            accent
-        } else {
-            contrasting_ink(selected_surface)
-        }
-    });
+    let popup_selected_text = if let Some(fill) = authored_accent {
+        readable_ink(sample(fill, 0.5), selected_surface)
+    } else {
+        popover.selected_text.unwrap_or_else(|| {
+            let accent = popup.accent();
+            if contrast_ratio(accent, selected_surface) >= 4.5 {
+                accent
+            } else {
+                contrasting_ink(selected_surface)
+            }
+        })
+    };
     let popup_danger = popover.danger_text.unwrap_or_else(|| popup.danger());
     let popover_styles = PopoverSurfaceStyles {
         background: popover_bg,
@@ -1330,7 +1479,7 @@ pub fn resolve_custom_skin(
             line: settings_line,
             line_strong: settings_line_strong,
             accent: settings_accent,
-            accent_soft: alpha(settings_accent, 0x22),
+            accent_soft: settings_selection,
             accent_line: alpha(settings_accent, 0x47),
         },
         chrome: ChromePalette {
@@ -1433,7 +1582,7 @@ pub fn resolve_custom_skin(
             current_summary: settings_muted_card,
             providers: settings_card,
             provider_hover: secondary.raised(0.10),
-            provider_selected: alpha(settings_accent, 0x22),
+            provider_selected: settings_selection,
             provider_text: setting.fg,
             provider_action_text: settings_ext.secondary_btn_text,
             provider_action_background: settings_secondary,
@@ -1444,7 +1593,7 @@ pub fn resolve_custom_skin(
             language_list: settings_card,
             language_text: setting.fg,
             language_hover: secondary.raised(0.10),
-            language_selected: alpha(settings_accent, 0x22),
+            language_selected: settings_selection,
             impact_title: setting.muted,
             dialog: settings_card,
             dialog_label: setting.fg,
@@ -1457,7 +1606,7 @@ pub fn resolve_custom_skin(
             language_radio_border: settings_ext.input_border,
             language_error: setting.danger(),
             language_button_hover: settings_ext.secondary_btn_hover_bg,
-            language_primary: settings_accent,
+            language_primary: sample(&settings_primary, 0.5),
             language_primary_hover: sample(&settings_primary_hover, 0.5),
             language_menu_text: settings_ext.nav_active_text,
             language_menu_background: settings_card,
@@ -1606,6 +1755,8 @@ pub fn resolve_custom_skin(
             .window_chrome
             .and_then(|hint| hint.macos_traffic_lights),
         resolved_tokens: OnceLock::new(),
+        has_authored_accent: authored_accent.is_some(),
+        provider_add_action,
     };
     if let Some(tokens) = manifest.tokens.as_ref() {
         skin.resolved_tokens
@@ -2005,6 +2156,61 @@ mod tests {
     use matou_native_core::skin_pack::{ThemePreferenceValue, parse_and_validate_skin_pack};
     use serde_json::json;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn authored_accent_separates_global_actions_from_the_provider_button() {
+        let manifest = json!({
+            "schema": "matou-skin/v2",
+            "name": "Authored accent",
+            "tokens": {"accent": "#F4AB14", "ink_on_accent": "#221405"},
+            "zones": {
+                "settings": {"background": "#FAF1E1", "nav_active_text": "#140504",
+                    "primary_fill": "#A82D1E", "primary_text": "#FFFFFF"},
+                "popover": {"background": "#FFF5E7", "border": "#D6CCB8"}
+            }
+        });
+        let pack = zip(manifest.to_string().as_bytes(), None);
+        let resolve = |pack: &[u8]| {
+            resolve_custom_skin(parse_and_validate_skin_pack("orbit", pack).unwrap(), 1, 1.)
+                .unwrap()
+        };
+        let skin = resolve(&pack);
+        let provider = skin.provider_add_action.as_ref().unwrap();
+        assert_eq!(provider.fill, SkinFill::Solid(0xa82d1eff));
+        assert_eq!(provider.text, WHITE);
+        assert_eq!(skin.fills.settings_primary, SkinFill::Solid(0xf4ab14ff));
+        assert_eq!(skin.popover_primary_bg(), 0xf4ab14ff);
+        assert_eq!(skin.popover_primary_text(), 0x221405ff);
+        assert!(contrast_ratio(skin.popover_accent(), skin.popover.background) >= MIN_CONTRAST);
+        assert_ne!(skin.popover_accent(), skin.settings_ext.nav_active_text);
+        assert_eq!(
+            skin.popover_card_active_border(),
+            mix(skin.popover.border, 0xf4ab14ff, 0.55)
+        );
+        assert!(
+            contrast_ratio(
+                skin.notification_drawer.switch_on_knob,
+                skin.notification_drawer.switch_on_bg
+            ) >= MIN_CONTRAST
+        );
+        for role in [
+            SurfaceRole::Overlay,
+            SurfaceRole::WorkspacePage,
+            SurfaceRole::Chrome,
+        ] {
+            assert_eq!(skin.surface(role).accent, 0xf4ab14ff);
+            assert_eq!(skin.surface(role).accent_text, 0x221405ff);
+        }
+
+        let mut legacy_manifest = manifest;
+        legacy_manifest.as_object_mut().unwrap().remove("tokens");
+        let legacy = resolve(&zip(legacy_manifest.to_string().as_bytes(), None));
+        assert!(!legacy.has_authored_accent());
+        assert!(legacy.provider_add_action.is_none());
+        assert_eq!(legacy.popover_accent(), 0x140504ff);
+        assert_eq!(legacy.popover_card_active_border(), 0x140504ff);
+        assert_eq!(legacy.popover_primary_bg(), 0xa82d1eff);
+    }
 
     #[test]
     fn warm_popover_text_and_control_pairs_keep_wcag_contrast() {

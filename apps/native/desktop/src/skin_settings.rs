@@ -1183,23 +1183,31 @@ impl SkinSettings {
 }
 
 pub(crate) fn primary_surface(skin: &ResolvedSkin, radius: f32) -> Div {
+    action_surface(
+        &skin.fills.settings_primary,
+        &skin.fills.settings_primary_hover,
+        radius,
+    )
+}
+
+pub(crate) fn action_surface(fill: &SkinFill, hover: &SkinFill, radius: f32) -> Div {
     div()
         .absolute()
         .inset_0()
-        .child(paint_skin_fill(&skin.fills.settings_primary, radius))
+        .child(paint_skin_fill(fill, radius))
         .child(
             div()
                 .absolute()
                 .inset_0()
                 .opacity(0.)
                 .group_hover("settings-primary", |style| style.opacity(1.))
-                .child(paint_skin_fill(&skin.fills.settings_primary_hover, radius)),
+                .child(paint_skin_fill(hover, radius)),
         )
 }
 
-pub(crate) fn primary_shadow(skin: &ResolvedSkin) -> BoxShadow {
+pub(crate) fn action_shadow(color: u32) -> BoxShadow {
     BoxShadow {
-        color: rgba(skin.settings_ext.primary_shadow).into(),
+        color: rgba(color).into(),
         offset: point(px(0.), px(3.)),
         blur_radius: px(9.),
         spread_radius: px(0.),
@@ -1237,7 +1245,7 @@ impl SkinSettings {
             ButtonTone::Primary => base
                 .group("settings-primary")
                 .text_color(rgba(styles.primary_text))
-                .shadow(vec![primary_shadow(skin)])
+                .shadow(vec![action_shadow(skin.settings_ext.primary_shadow)])
                 .child(primary_surface(skin, 7.)),
             ButtonTone::Neutral => base
                 .border_1()
@@ -1301,7 +1309,7 @@ impl SkinSettings {
             .items_center()
             .group("settings-primary")
             .rounded(px(7.))
-            .shadow(vec![primary_shadow(skin)])
+            .shadow(vec![action_shadow(skin.settings_ext.primary_shadow)])
             .child(primary_surface(skin, 7.))
             .child(self.split_button(
                 skin,

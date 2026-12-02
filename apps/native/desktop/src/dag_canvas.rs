@@ -1766,6 +1766,7 @@ mod view {
         shared_text: u32,
         shared_background: u32,
         stopped_border: u32,
+        stopped_dot: u32,
         stopped_text: u32,
         stopped_background: u32,
         stopped_title: u32,
@@ -1845,6 +1846,15 @@ mod view {
                 palette.aggregate_eyebrow = base.muted >> 8;
                 palette.aggregate_range = base.muted >> 8;
                 palette.aggregate_count = base.accent >> 8;
+                if skin.has_authored_accent() {
+                    palette.toolbar_background = popover.background;
+                    palette.toolbar_border = popover.border >> 8;
+                    palette.toolbar_text = popover.text >> 8;
+                    palette.toolbar_hover = popover.hover_bg;
+                    palette.search_focus = skin.popover_card_active_border() >> 8;
+                    palette.fork_edge = skin.popover_accent() >> 8;
+                    palette.stopped_dot = base.muted >> 8;
+                }
             }
             palette
         }
@@ -1885,6 +1895,7 @@ mod view {
                     focus_shadow_alpha: 0.3,
                     shared_text: 0xe2b35d,
                     shared_background: 0xe2b35d1c,
+                    stopped_dot: 0x757e89,
                     stopped_border: 0x343941,
                     stopped_text: 0x858d98,
                     stopped_background: 0x1c1f23,
@@ -1939,6 +1950,7 @@ mod view {
                     focus_shadow_alpha: 0.16,
                     shared_text: 0x91620e,
                     shared_background: 0xfff3d5,
+                    stopped_dot: 0x757e89,
                     stopped_border: 0xd7dbe1,
                     stopped_text: 0x7e8793,
                     stopped_background: 0xeef0f3,
@@ -3168,28 +3180,6 @@ mod view {
                 .on_magnify(cx.listener(Self::magnify))
                 .child(measure)
                 .child(grid)
-                .when_some(
-                    self.skin
-                        .as_ref()
-                        .filter(|skin| skin.has_topbar_background()),
-                    |view, skin| {
-                        use crate::skin_decorations::{paint_skin_fill, render_decoration_layers};
-                        view.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(if cfg!(target_os = "windows") {
-                                    40.
-                                } else {
-                                    48.
-                                }))
-                                .child(paint_skin_fill(&skin.fills.topbar_bg, 0.))
-                                .child(render_decoration_layers(&skin.decorations.topbar_bg, true)),
-                        )
-                    },
-                )
                 .child(edge_layer)
                 .children(cards)
                 .children(aggregates)
@@ -3321,7 +3311,7 @@ mod view {
                 .flex_none()
                 .rounded(px(3.))
                 .border_1()
-                .border_color(rgb(0x757e89))
+                .border_color(rgb(p.stopped_dot))
         } else {
             div()
                 .w(px((6. * scale).max(4.)))

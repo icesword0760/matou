@@ -23042,6 +23042,7 @@ struct NotificationUiPalette {
     scrollbar_thumb: u32,
     scrollbar_track: u32,
     switch_on: u32,
+    switch_on_knob: u32,
     switch_off: u32,
     switch_knob: u32,
     text: u32,
@@ -23099,6 +23100,7 @@ impl NotificationUiPalette {
             palette.scrollbar_thumb = drawer.scrollbar_thumb;
             palette.scrollbar_track = drawer.scrollbar_track;
             palette.switch_on = drawer.switch_on_bg;
+            palette.switch_on_knob = drawer.switch_on_knob;
             palette.switch_off = drawer.switch_off_bg;
             palette.switch_knob = drawer.switch_knob;
         }
@@ -23119,6 +23121,7 @@ impl NotificationUiPalette {
             scrollbar_thumb: 0x30363dff,
             scrollbar_track: 0,
             switch_on: 0xff684eff,
+            switch_on_knob: 0xffffffff,
             switch_off: 0x30363dff,
             switch_knob: 0xffffffff,
             muted: 0x7b7b7bff,
@@ -23606,7 +23609,11 @@ impl Workspace {
                     .left(px(if sound_enabled { 18. } else { 2. }))
                     .size(px(12.))
                     .rounded_full()
-                    .bg(rgba(palette.switch_knob)),
+                    .bg(rgba(if sound_enabled {
+                        palette.switch_on_knob
+                    } else {
+                        palette.switch_knob
+                    })),
             );
         let sound_toggle = div()
             .id("notification-sound-toggle")

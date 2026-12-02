@@ -9,6 +9,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let dark = self.wiring_dark();
+        const STOCK_HANDOFF_BACKGROUND: u32 = 0xff6b351f;
+        const STOCK_HANDOFF_LIGHT: u32 = 0x9a3412;
+        const STOCK_HANDOFF_DARK: u32 = 0xff9a73;
+        let (background, text) = if self.skin().has_authored_accent() {
+            let colors = self.skin().footer_ext;
+            (rgba(colors.cache_pill_bg), rgba(colors.cache_pill_text))
+        } else {
+            (
+                rgba(STOCK_HANDOFF_BACKGROUND),
+                rgb(if dark {
+                    STOCK_HANDOFF_DARK
+                } else {
+                    STOCK_HANDOFF_LIGHT
+                }),
+            )
+        };
         let copy_session = session.to_owned();
         div()
             .id(SharedString::from(format!("footer-copy-handoff-{session}")))
@@ -16,10 +32,10 @@ impl Workspace {
             .px(px(6.))
             .py(px(1.5))
             .rounded(px(5.))
-            .bg(rgba(0xff6b351f))
+            .bg(background)
             .text_size(px(10.))
             .font_weight(FontWeight(600.))
-            .text_color(rgb(if dark { 0xff9a73 } else { 0x9a3412 }))
+            .text_color(text)
             .whitespace_nowrap()
             .child(self.locale.text("交接摘要", "Handoff brief"))
             .children(footer_bounds_probe("handoff"))

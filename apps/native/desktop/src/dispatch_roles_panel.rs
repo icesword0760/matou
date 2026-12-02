@@ -137,6 +137,8 @@ struct Colors {
     control: u32,
     popup: u32,
     primary_text: u32,
+    checkbox_text: u32,
+    checkbox_fill: u32,
     input_text: u32,
     error: u32,
     success: u32,
@@ -152,6 +154,16 @@ impl Colors {
                 control: skin.palette.settings.input_background,
                 popup: skin.palette.settings.dialog,
                 primary_text: skin.settings_ext.primary_text,
+                checkbox_text: if skin.has_authored_accent() {
+                    skin.settings_ext.primary_text
+                } else {
+                    u32::MAX
+                },
+                checkbox_fill: if skin.has_authored_accent() {
+                    skin.palette.settings.language_primary
+                } else {
+                    palette.accent
+                },
                 input_text: skin.palette.settings.input_text,
                 error: skin.palette.settings.language_error,
                 success: skin.settings_ext.badge_cool_text,
@@ -161,6 +173,8 @@ impl Colors {
             Self {
                 palette,
                 primary_text: skin.settings_ext.primary_text,
+                checkbox_text: u32::MAX,
+                checkbox_fill: palette.accent,
                 input_text: palette.text,
                 card: 0x171b22ff,
                 control: 0x232936ff,
@@ -172,6 +186,8 @@ impl Colors {
             Self {
                 palette,
                 primary_text: skin.settings_ext.primary_text,
+                checkbox_text: u32::MAX,
+                checkbox_fill: palette.accent,
                 input_text: palette.text,
                 card: 0xffffffff,
                 control: 0xffffffff,
@@ -933,16 +949,16 @@ impl DispatchRolesPanel {
             .items_center()
             .justify_center()
             .border_color(rgba(if checked {
-                colors.palette.accent
+                colors.checkbox_fill
             } else {
                 colors.palette.line_strong
             }))
             .bg(rgba(if checked {
-                colors.palette.accent
+                colors.checkbox_fill
             } else {
                 colors.control
             }))
-            .text_color(rgb(0xffffff))
+            .text_color(rgba(colors.checkbox_text))
             .text_size(px(11.))
             .line_height(relative(1.))
             .when(checked, |el| el.child("✓"))
