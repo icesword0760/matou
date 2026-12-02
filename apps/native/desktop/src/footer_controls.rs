@@ -476,22 +476,26 @@ impl Workspace {
             .into();
         let quota = div()
             .id("footer-quota")
-            .flex_none()
+            .flex_shrink()
+            .min_w_0()
+            .h(px(18.))
+            .overflow_hidden()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(4.))
+            .gap_x(px(4.))
             .whitespace_nowrap()
             .text_color(rgba(palette.usage))
             .children(footer_bounds_probe("quota"))
-            .child(codex_hud::footer_quota_row(
-                first,
-                palette,
-                "quota-first",
-                "quota-first-percent",
-            ))
+            .child(
+                codex_hud::footer_quota_row(first, palette, "quota-first", "quota-first-percent")
+                    .h_full(),
+            )
+            // Keep the separator with its quota. A wrapped row is outside the visible band.
             .children(selected.get(1).map(|&second| {
                 div()
                     .flex_none()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(4.))

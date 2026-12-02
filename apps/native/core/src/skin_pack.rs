@@ -2476,7 +2476,7 @@ fn packaging_commands(destination: &str) -> (String, String) {
         r#"dest='{shell_path}'; (tmp=$(mktemp -d "${{dest%/*}}/.matouskin.XXXXXX") && trap 'rm -rf "$tmp"' EXIT && zip -q -X -D -r "$tmp/skin.zip" . && mv -f "$tmp/skin.zip" "$dest")"#
     );
     let powershell = format!(
-        r#"$dest='{powershell_path}'; $tmp=Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.matouskin-' + [guid]::NewGuid() + '.zip'); try {{ Compress-Archive -Path .\* -DestinationPath $tmp -ErrorAction Stop; if ([IO.File]::Exists($dest)) {{ [IO.File]::Replace($tmp,$dest,$null) }} else {{ [IO.File]::Move($tmp,$dest) }} }} finally {{ if ([IO.File]::Exists($tmp)) {{ [IO.File]::Delete($tmp) }} }}"#
+        r#"$dest='{powershell_path}'; $tmp=Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.matouskin-' + [guid]::NewGuid() + '.zip'); try {{ Compress-Archive -Path .\* -DestinationPath $tmp -ErrorAction Stop; if ([IO.File]::Exists($dest)) {{ [IO.File]::Replace($tmp,$dest,[NullString]::Value) }} else {{ [IO.File]::Move($tmp,$dest) }} }} finally {{ if ([IO.File]::Exists($tmp)) {{ [IO.File]::Delete($tmp) }} }}"#
     );
     (posix, powershell)
 }
@@ -2827,12 +2827,14 @@ mod tests {
         let doc = fs::read_to_string(&path).unwrap();
         assert!(doc.contains(custom.join("skins").to_str().unwrap()));
         assert!(doc.contains("Compress-Archive"));
+        let destination = custom.join("skins").join("<slug>.matouskin");
         for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
             let prompt = build_agent_skin_prompt(&custom, locale);
             assert!(prompt.contains(path.to_str().unwrap()));
-            assert!(prompt.contains(custom.join("skins/<slug>.matouskin").to_str().unwrap()));
+            assert!(prompt.contains(destination.to_str().unwrap()));
             let windows = build_agent_skin_prompt(Path::new(r"C:\Matou Data"), locale);
             assert!(windows.contains(r"C:\Matou Data\skins\SKIN_SPEC.md"));
+            assert!(windows.contains(r"C:\Matou Data\skins\<slug>.matouskin"));
         }
     }
 
@@ -3268,9 +3270,9 @@ mod tests {
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
-    fn published_shell_command_creates_a_valid_pack_with_real_path_and_assets() {
+    fn published_shell_command_creates_and_overwrites_a_valid_pack_with_assets() {
         let root = tempfile::tempdir().unwrap();
         let data_root = root.path().join("Matou's agent data");
         let stage = root.path().join("stage");
@@ -3280,25 +3282,33 @@ mod tests {
             serde_json::to_vec(&manifest(json!({}))).unwrap(),
         )
         .unwrap();
-        fs::write(
-            stage.join("assets/badge.svg"),
-            br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
-        )
-        .unwrap();
+        let badge = "assets/badge.svg";
+        let original = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+        let updated = br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="16"/>"#;
         sync_skin_spec_doc(&data_root).unwrap();
         let destination = display_path(&data_root, Some("orbit-engine.matouskin"));
-        let (sh, _) = packaging_commands(&destination);
-        let result = std::process::Command::new("sh")
-            .args(["-c", &sh])
-            .current_dir(&stage)
-            .output()
+        let (sh, powershell) = packaging_commands(&destination);
+        for expected in [original.as_slice(), updated.as_slice()] {
+            fs::write(stage.join(badge), expected).unwrap();
+            let result = if cfg!(windows) {
+                std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &powershell])
+                    .current_dir(&stage)
+                    .output()
+            } else {
+                std::process::Command::new("sh")
+                    .args(["-c", &sh])
+                    .current_dir(&stage)
+                    .output()
+            }
             .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let pack = load_installed_skin(&data_root, ID).unwrap();
-        assert!(pack.assets.contains_key("assets/badge.svg"));
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let pack = load_installed_skin(&data_root, ID).unwrap();
+            assert_eq!(pack.assets[badge], expected);
+        }
     }
 }

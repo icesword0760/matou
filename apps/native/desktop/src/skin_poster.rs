@@ -7,7 +7,7 @@ use std::{
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use gpui::RenderImage;
 use image::{ExtendedColorType, Frame, ImageEncoder, RgbaImage, codecs::png::PngEncoder};
-use matou_native_core::skin_pack::{DecorationAnchor, relative_luminance};
+use matou_native_core::skin_pack::{DecorationAnchor, DrawerDecorationKind, relative_luminance};
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, Paint, Path, PathBuilder, Pattern, Pixmap, Point,
     RadialGradient, Rect, SpreadMode, Stroke, Transform,
@@ -894,6 +894,20 @@ fn draw_board(board: &mut Canvas, ink: &PosterInk) {
     board.quad(rect(0., 0., bounds.width(), 1. / board.scale), 0xffffff24);
 }
 
+fn header_decal(skin: &ResolvedSkin) -> Option<&ResolvedDecorationLayer> {
+    skin.decorations
+        .notification_drawer
+        .iter()
+        .find(|layer| layer.drawer_kind == Some(DrawerDecorationKind::FooterDecal))
+        .or_else(|| {
+            if skin.topbar_is_dark() {
+                skin.decorations.topbar.first()
+            } else {
+                None
+            }
+        })
+}
+
 fn draw_header(
     board: &mut Canvas,
     fonts: &mut PosterFonts,
@@ -915,8 +929,7 @@ fn draw_header(
         Text::new(10., ink.accent).bold().tracking(0.22),
     );
 
-    let mark = skin.decorations.topbar.first();
-    let mark_width = if let Some(decal) = mark {
+    let mark_width = if let Some(decal) = header_decal(skin) {
         let [w, h] = decal.logical_size();
         let height = h.min(25.);
         let width = (w * height / h).min(86.);
@@ -1511,7 +1524,6 @@ fn draw_drawer(
     width: f32,
     height: f32,
 ) -> Result<(), PosterError> {
-    use matou_native_core::skin_pack::DrawerDecorationKind;
     let drawer = &skin.notification_drawer;
     let bounds = rect(0., 0., width, height);
     canvas.quad(bounds, skin.palette.sidebar.background | 0xff);
@@ -1807,6 +1819,41 @@ mod tests {
         skin_engine::{resolve_builtin_skin, resolve_custom_skin},
         theme_tokens::AppTheme,
     };
+
+    #[test]
+    fn poster_header_prefers_drawer_decal_and_only_reuses_dark_topbar_art() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="16"><rect width="48" height="16" fill="#FF6A55"/></svg>"##;
+        let assets = [
+            ("assets/topbar.svg", svg.as_slice()),
+            ("assets/header.svg", svg.as_slice()),
+            ("assets/footer.svg", svg.as_slice()),
+        ];
+        let mut manifest = json!({
+            "name": "Poster header",
+            "zones": {"topbar": {"background": "#F3E9DB"}},
+            "decorations": {
+                "topbar": [{"src": "assets/topbar.svg"}],
+                "notification_drawer": [
+                    {"kind": "header-art", "src": "assets/header.svg"},
+                    {"kind": "footer-decal", "src": "assets/footer.svg"}
+                ]
+            }
+        });
+        let selected = |manifest: &Value| {
+            let skin = packed_skin("poster-header", manifest.clone(), &assets);
+            header_decal(&skin).map(|layer| layer.spec.src.clone())
+        };
+        assert_eq!(selected(&manifest).as_deref(), Some("assets/footer.svg"));
+        manifest["zones"]["topbar"]["background"] = json!("#312422");
+        assert_eq!(selected(&manifest).as_deref(), Some("assets/footer.svg"));
+        manifest["decorations"]["notification_drawer"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert_eq!(selected(&manifest).as_deref(), Some("assets/topbar.svg"));
+        manifest["zones"]["topbar"]["background"] = json!("#F3E9DB");
+        assert_eq!(selected(&manifest), None);
+    }
 
     #[test]
     fn renders_full_size_crimson_posters_and_distinct_skin_hues() {

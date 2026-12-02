@@ -20458,6 +20458,9 @@ impl Workspace {
         }
         let mut fixed = div()
             .flex_none()
+            .min_w_0()
+            .max_w_full()
+            .overflow_hidden()
             .h_full()
             .flex()
             .items_center()
@@ -20565,7 +20568,7 @@ impl Workspace {
             .items_center()
             // Keep the controls against the right edge while honoring the group gap.
             .justify_between()
-            .gap(px(status_gap))
+            .gap(px(FOOTER_GAP.max(status_gap)))
             .overflow_hidden()
             .whitespace_nowrap()
             .text_size(font_size)
@@ -20578,6 +20581,7 @@ impl Workspace {
             .items_center()
             .gap(px(status_gap))
             .flex_shrink()
+            .overflow_hidden()
             .overflow_x_scroll()
             .children(footer_bounds_probe("primary"))
             .when_some(
