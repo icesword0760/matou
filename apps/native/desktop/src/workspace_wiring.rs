@@ -1611,11 +1611,25 @@ impl Workspace {
                                     this.select_skin(config, cx);
                                 }
                                 QuickSkinAction::CopyPrompt => {
-                                    if let Some(root) = &this.data_root {
-                                        let prompt = matou_native_core::skin_pack::build_agent_skin_prompt(root, this.locale);
-                                        cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+                                    if let Some(root) = this.data_root.clone() {
                                         this.dismiss_wiring_overlay(window, cx);
-                                        this.show_toast(this.locale.text("制作提示词已复制", "Skin prompt copied"), cx);
+                                        match sync_skin_spec_doc(&root) {
+                                            Ok(_) => {
+                                                let prompt = matou_native_core::skin_pack::build_agent_skin_prompt(&root, this.locale);
+                                                cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+                                                this.show_toast(this.locale.text("制作提示词已复制", "Skin prompt copied"), cx);
+                                            }
+                                            Err(error) => this.show_error_toast(
+                                                matou_native_core::skin_pack::skin_spec_sync_error(&error, this.locale),
+                                                cx,
+                                            ),
+                                        }
+                                    } else {
+                                        this.dismiss_wiring_overlay(window, cx);
+                                        this.show_error_toast(this.locale.text(
+                                            "数据目录不可用，无法写入 SKIN_SPEC.md",
+                                            "The data folder is unavailable. Could not write SKIN_SPEC.md.",
+                                        ), cx);
                                     }
                                 }
                                 QuickSkinAction::Manage => this.open_appearance_settings(window, cx),

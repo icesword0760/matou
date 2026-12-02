@@ -26,6 +26,7 @@ pub const MAX_FILES: usize = 64;
 pub const MAX_BITMAP_DIMENSION: u32 = 2560;
 pub const MAX_BITMAP_PIXELS: u64 = 12_000_000;
 pub const MIN_CONTRAST: f64 = 4.5;
+pub const MIN_CRITICAL_CONTRAST: f64 = 2.0;
 pub const REPAIRED_CONTRAST: f64 = 7.0;
 
 const MANIFEST_FILE: &str = "skin.json";
@@ -840,9 +841,17 @@ pub struct ValidatedSkinPack {
     pub audit: SkinAuditReport,
 }
 
+impl ValidatedSkinPack {
+    pub fn content_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&self.raw_zip_bytes).into()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkinAuditReport {
     pub security_ok: bool,
+    pub uncompressed_bytes: usize,
     pub zone_coverage: (usize, usize),
     pub contrast_warnings: Vec<ContrastWarning>,
     pub stretch_warnings: Vec<String>,
@@ -857,7 +866,7 @@ pub struct AssetStatus {
     pub dimensions: Option<(u32, u32)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ContrastWarning {
     pub field_path: String,
     pub ratio: f64,
@@ -883,6 +892,8 @@ pub enum SkinPackErrorKind {
     UnsafeSvg,
     InvalidAssetReference,
     ContrastUnrepairable,
+    UnreadableSurface,
+    AssetRender,
     Conflict,
     Io,
 }
@@ -890,6 +901,7 @@ pub enum SkinPackErrorKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkinPackError {
     pub kind: SkinPackErrorKind,
+    pub io_kind: Option<io::ErrorKind>,
     pub entry: Option<String>,
     pub field_path: Option<String>,
     /// One-based source location when the diagnostic comes from text.
@@ -901,9 +913,20 @@ pub struct SkinPackError {
 }
 
 impl SkinPackError {
+    pub fn asset_render(path: &str, detail: impl fmt::Display) -> Self {
+        Self::new(
+            SkinPackErrorKind::AssetRender,
+            "无法渲染皮肤资源。",
+            "Could not render the skin asset.",
+        )
+        .entry(path)
+        .detail(detail)
+    }
+
     fn new(kind: SkinPackErrorKind, zh: &str, en: &str) -> Self {
         Self {
             kind,
+            io_kind: None,
             entry: None,
             field_path: None,
             line: None,
@@ -951,12 +974,14 @@ impl SkinPackError {
     }
 
     fn io(error: io::Error) -> Self {
-        Self::new(
+        let mut diagnostic = Self::new(
             SkinPackErrorKind::Io,
             "无法读写皮肤文件。",
             "Could not read or write the skin file.",
         )
-        .detail(error)
+        .detail(&error);
+        diagnostic.io_kind = Some(error.kind());
+        diagnostic
     }
 
     pub fn diagnostic(&self, locale: InterfaceLocale) -> String {
@@ -2205,6 +2230,7 @@ pub fn parse_and_validate_skin_pack(
         return Err(invalid_id(id_hint));
     }
     let mut assets = read_entries(bytes)?;
+    let uncompressed_bytes = assets.values().map(Vec::len).sum();
     let source_bytes = assets.remove(MANIFEST_FILE).ok_or_else(|| {
         SkinPackError::new(
             SkinPackErrorKind::MissingManifest,
@@ -2233,6 +2259,7 @@ pub fn parse_and_validate_skin_pack(
     validate_decorations(source, &mut manifest.decorations, &assets)?;
     let audit = SkinAuditReport {
         security_ok: true,
+        uncompressed_bytes,
         zone_coverage: manifest.zones.coverage(),
         contrast_warnings: contrast_pairs(&manifest)
             .iter()
@@ -2334,6 +2361,132 @@ pub fn contrast_ratio(foreground: u32, opaque_background: u32) -> f64 {
     let a = relative_luminance(composite(foreground, opaque_background));
     let b = relative_luminance(opaque_background);
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Defaults used by the desktop's custom skin resolver and by local preflight.
+pub const CUSTOM_TERMINAL_BG: u32 = 0xfcfcfdff;
+pub const CUSTOM_SIDEBAR_BG: u32 = 0xf2f2f5ff;
+
+pub fn custom_terminal_ink(background: u32) -> u32 {
+    if relative_luminance(background) < 0.179 {
+        0xfafafaff
+    } else {
+        0x2f3547ff
+    }
+}
+
+pub fn custom_surface_ink(background: u32) -> u32 {
+    if relative_luminance(background) < 0.179 {
+        WHITE
+    } else {
+        0x15171bff
+    }
+}
+
+/// Check the representative painted colors. The import audit separately
+/// recommends 4.5:1 and inspects gradients and legacy fallbacks more broadly.
+pub fn check_critical_skin_contrast(manifest: &SkinManifest) -> Result<(), SkinPackError> {
+    let zones = manifest.effective_zones();
+    let fills = &manifest.extensions.fills;
+
+    // Terminal protocol colors are RGB, but still reject invisible authored ink.
+    let terminal_bg = zones.terminal.background.unwrap_or(CUSTOM_TERMINAL_BG) | 0xff;
+    let terminal_ink = zones
+        .terminal
+        .foreground
+        .unwrap_or_else(|| custom_terminal_ink(terminal_bg));
+    let terminal_fill = fills
+        .terminal_bg
+        .as_ref()
+        .map_or(terminal_bg, |fill| composite(fill.sample(0.5), terminal_bg));
+
+    // Foreground fallbacks are derived from the legacy base colors, just as in
+    // the desktop. A fill extension can change the surface behind those colors.
+    let topbar_base = zones.topbar.background.unwrap_or(WHITE);
+    let topbar_ink = zones
+        .topbar
+        .text
+        .unwrap_or_else(|| custom_surface_ink(composite(topbar_base, WHITE)));
+    let topbar_icon = zones
+        .topbar
+        .icon
+        .or(zones.topbar.muted)
+        .unwrap_or_else(|| interpolate(composite(topbar_base, WHITE), topbar_ink, 0.72));
+    let canvas_bg = zones
+        .canvas
+        .background
+        .as_ref()
+        .map_or(0xf7f8faff, |fill| composite(fill.sample(0.5), WHITE));
+    let topbar_bg = composite(
+        fills
+            .topbar_bg
+            .as_ref()
+            .map_or(topbar_base, |fill| fill.sample(0.5)),
+        canvas_bg,
+    );
+    let window_ink = zones.topbar.window_controls_fg.unwrap_or(topbar_ink);
+
+    let sidebar_bg = zones
+        .sidebar
+        .background
+        .as_ref()
+        .map_or(CUSTOM_SIDEBAR_BG, |fill| composite(fill.sample(0.5), WHITE));
+    let sidebar_ink = zones
+        .sidebar
+        .text
+        .unwrap_or_else(|| custom_surface_ink(sidebar_bg));
+
+    let settings_base = zones.settings.background.unwrap_or(WHITE);
+    let popup_base = composite(settings_base, WHITE);
+    let popover_bg = composite(
+        zones
+            .popover
+            .background
+            .or(zones.settings.card_bg)
+            .unwrap_or(settings_base),
+        popup_base,
+    );
+    let popover_ink = zones
+        .popover
+        .text
+        .unwrap_or_else(|| custom_surface_ink(popover_bg));
+
+    let mut failures = Vec::new();
+    let checks = [
+        ("zones.terminal.foreground", terminal_ink, terminal_bg),
+        ("zones.topbar.text", topbar_ink, topbar_bg),
+        ("zones.topbar.icon", topbar_icon, topbar_bg),
+        ("zones.topbar.window_controls_fg", window_ink, topbar_bg),
+        ("zones.sidebar.text", sidebar_ink, sidebar_bg),
+        ("zones.popover.text", popover_ink, popover_bg),
+    ];
+    let terminal_extension = (terminal_fill != terminal_bg).then_some((
+        "zones.terminal.foreground / extensions.fills.terminal_bg",
+        terminal_ink,
+        terminal_fill,
+    ));
+    for (field, ink, background) in checks.into_iter().chain(terminal_extension) {
+        let ratio = contrast_ratio(ink, background);
+        if ratio < MIN_CRITICAL_CONTRAST {
+            failures.push((field, ratio));
+        }
+    }
+    let Some(&(field, _)) = failures.first() else {
+        return Ok(());
+    };
+    let detail = failures
+        .iter()
+        .map(|(field, ratio)| format!("{field} {ratio:.2}:1"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(SkinPackError::new(
+        SkinPackErrorKind::UnreadableSurface,
+        "关键区域不可读，最低对比度要求为 2.0:1。",
+        "An essential surface is unreadable. Minimum contrast is 2.0:1.",
+    )
+    .entry(MANIFEST_FILE)
+    .field(field)
+    .detail(detail))
 }
 
 /// An opaque color or the continuous transition between two adjacent stops.
@@ -2773,13 +2926,33 @@ pub enum InstallConflictPolicy {
     KeepBoth,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstalledSkinEntry {
     pub id: String,
     pub path: PathBuf,
     pub manifest: Option<SkinManifest>,
     pub audit: Option<SkinAuditReport>,
     pub error: Option<SkinPackError>,
+}
+
+impl InstalledSkinEntry {
+    pub fn from_result(
+        id: String,
+        path: PathBuf,
+        result: Result<ValidatedSkinPack, SkinPackError>,
+    ) -> Self {
+        let (manifest, audit, error) = match result {
+            Ok(pack) => (Some(pack.manifest), Some(pack.audit), None),
+            Err(error) => (None, None, Some(error)),
+        };
+        Self {
+            id,
+            path,
+            manifest,
+            audit,
+            error,
+        }
+    }
 }
 
 static SKIN_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2836,7 +3009,7 @@ fn require_regular_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn load_skin_file(path: &Path, id: &str) -> Result<ValidatedSkinPack, SkinPackError> {
+pub fn read_skin_pack_file(path: &Path) -> Result<Vec<u8>, SkinPackError> {
     require_regular_file(path).map_err(SkinPackError::io)?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -2860,7 +3033,11 @@ fn load_skin_file(path: &Path, id: &str) -> Result<ValidatedSkinPack, SkinPackEr
     file.take(MAX_COMPRESSED_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(SkinPackError::io)?;
-    parse_and_validate_skin_pack(id, &bytes)
+    Ok(bytes)
+}
+
+fn load_skin_file(path: &Path, id: &str) -> Result<ValidatedSkinPack, SkinPackError> {
+    parse_and_validate_skin_pack(id, &read_skin_pack_file(path)?)
 }
 
 pub fn load_installed_skin(data_root: &Path, id: &str) -> Result<ValidatedSkinPack, SkinPackError> {
@@ -2929,6 +3106,20 @@ pub fn rename_skin_pack(
 /// Includes damaged packs with their diagnostics so the host can show a failed
 /// reload and retain the last validated skin it is already displaying.
 pub fn list_installed_skins(data_root: &Path) -> Vec<InstalledSkinEntry> {
+    scan_installed_skins(data_root, None, InstalledSkinEntry::from_result)
+}
+
+/// The desktop can supply the result for its selected skin separately, so it
+/// can retry a temporarily missing file and reuse the parsed pack for rendering.
+pub fn scan_installed_skins(
+    data_root: &Path,
+    selected_id: Option<&str>,
+    mut inspect: impl FnMut(
+        String,
+        PathBuf,
+        Result<ValidatedSkinPack, SkinPackError>,
+    ) -> InstalledSkinEntry,
+) -> Vec<InstalledSkinEntry> {
     let directory = skins_directory(data_root);
     if check_directory(&directory).is_err() {
         return Vec::new();
@@ -2944,24 +3135,37 @@ pub fn list_installed_skins(data_root: &Path) -> Vec<InstalledSkinEntry> {
                 return None;
             }
             let id = path.file_stem()?.to_str()?.to_owned();
-            if !is_valid_skin_id(&id) || !entry.file_type().ok()?.is_file() {
+            if selected_id == Some(&id)
+                || !is_valid_skin_id(&id)
+                || !entry.file_type().ok()?.is_file()
+            {
                 return None;
             }
-            let (manifest, audit, error) = match load_skin_file(&path, &id) {
-                Ok(pack) => (Some(pack.manifest), Some(pack.audit), None),
-                Err(error) => (None, None, Some(error)),
-            };
-            Some(InstalledSkinEntry {
-                id,
-                path,
-                manifest,
-                audit,
-                error,
-            })
+            let result = load_skin_file(&path, &id);
+            Some(inspect(id, path, result))
         })
         .collect();
     installed.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     installed
+}
+
+pub fn skin_repair_prompt(
+    data_root: &Path,
+    path: &Path,
+    diagnostic: &str,
+    locale: InterfaceLocale,
+) -> String {
+    let heading = locale.text(
+        "请按皮肤制作规范修复这个 .matouskin 文件，保留原设计并重新打包。",
+        "Repair and repackage this .matouskin file according to the skin authoring guide, preserving its design.",
+    );
+    let spec = display_path(data_root, Some(SKIN_SPEC_FILE));
+    format!("{heading}\n\n{}\n{diagnostic}\n\n{spec}", path.display())
+}
+
+pub fn skin_spec_sync_error(error: &io::Error, locale: InterfaceLocale) -> String {
+    let heading = locale.text("无法写入 SKIN_SPEC.md", "Could not write SKIN_SPEC.md");
+    format!("{heading} ({error})")
 }
 
 fn conflict_error(id: &str) -> SkinPackError {
@@ -3225,12 +3429,60 @@ fn display_path(data_root: &Path, file: Option<&str>) -> String {
 
 fn packaging_commands(destination: &str) -> (String, String) {
     let shell_path = destination.replace('\'', "'\"'\"'");
-    let powershell_path = destination.replace('\'', "''");
+    // PowerShell also treats typographic single quotes as string delimiters.
+    let powershell_path: String = destination
+        .chars()
+        .flat_map(|ch| {
+            let escape = matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}');
+            std::iter::once(ch).chain(escape.then_some(ch))
+        })
+        .collect();
     let posix = format!(
-        r#"dest='{shell_path}'; (tmp=$(mktemp -d "${{dest%/*}}/.matouskin.XXXXXX") && trap 'rm -rf "$tmp"' EXIT && zip -q -X -D -r "$tmp/skin.zip" . && mv -f "$tmp/skin.zip" "$dest")"#
+        r#"dest='{shell_path}'
+(
+  [ ! -d "$dest" ] || {{ printf '%s\n' "Skin destination is a directory: $dest" >&2; exit 1; }}
+  tmp=$(mktemp -d "${{dest%/*}}/.matouskin.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  zip -q -X -D -r "$tmp/skin.zip" . -x '*.DS_Store' '*/.DS_Store' '__MACOSX/*' '*/__MACOSX/*' '*.matouskin' &&
+    [ -f "$tmp/skin.zip" ] && [ ! -d "$dest" ] && mv -f "$tmp/skin.zip" "$dest"
+)"#
     );
     let powershell = format!(
-        r#"$dest='{powershell_path}'; $tmp=Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.matouskin-' + [guid]::NewGuid() + '.zip'); try {{ Compress-Archive -Path .\* -DestinationPath $tmp -ErrorAction Stop; if ([IO.File]::Exists($dest)) {{ [IO.File]::Replace($tmp,$dest,[NullString]::Value) }} else {{ [IO.File]::Move($tmp,$dest) }} }} finally {{ if ([IO.File]::Exists($tmp)) {{ [IO.File]::Delete($tmp) }} }}"#
+        r#"& {{
+  $dest = '{powershell_path}'
+  if ([IO.Directory]::Exists($dest)) {{ throw "Skin destination is a directory: $dest" }}
+  $tmp = Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.matouskin-' + [guid]::NewGuid() + '.zip')
+  $backup = "$tmp.bak"
+  try {{
+    Compress-Archive -Path .\* -DestinationPath $tmp -ErrorAction Stop
+    if (![IO.File]::Exists($tmp)) {{ throw "Skin archive was not created: $tmp" }}
+    for ($attempt = 1; $attempt -le 3; $attempt++) {{
+      try {{
+        if ([IO.File]::Exists($dest)) {{
+          [IO.File]::Replace($tmp, $dest, $backup)
+        }} else {{
+          [IO.File]::Move($tmp, $dest)
+        }}
+      }} catch {{
+        if ([IO.File]::Exists($backup)) {{
+          if ([IO.File]::Exists($dest)) {{ throw "Skin replacement failed. Original saved at $backup. $_" }}
+          try {{
+            [IO.File]::Move($backup, $dest)
+          }} catch {{
+            throw "Could not restore the original skin. Original saved at $backup. $_"
+          }}
+        }}
+        if ($attempt -eq 3) {{ throw }}
+        Start-Sleep -Milliseconds 150
+        continue
+      }}
+      if ([IO.File]::Exists($backup)) {{ [IO.File]::Delete($backup) }}
+      break
+    }}
+  }} finally {{
+    if ([IO.File]::Exists($tmp)) {{ Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }}
+  }}
+}}"#
     );
     (posix, powershell)
 }
@@ -3265,7 +3517,8 @@ pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> Str
 {destination}
 {command}
 
-写完后告诉我真实文件路径和自检结果，并提醒我在码头里依次查看工作台、设置页、通知抽屉、账户弹窗的实际效果——我会把不满意的地方发给你，你直接覆写同一个皮肤包触发热重载，直到我们调到满意为止。"#
+如果当前终端可用 mt，打包后先运行 mt skin check "{destination}"，确认 0 报错、0 拉伸告警。
+首次落盘不会自动切换外观。写完后告诉我真实文件路径和自检结果，并提醒我先点码头顶栏右上角的调色盘图标，选中「<皮肤显示名>」启用。启用后我会查看工作台、设置页、通知抽屉和账户弹窗；你再覆写同一个 <slug>.matouskin，码头就会热重载，直到我们调到满意为止。"#
         ),
         InterfaceLocale::English => format!(
             r#"Read Matou’s skin authoring guide first:
@@ -3287,7 +3540,8 @@ Replace <slug> with a valid lowercase ID. From a staging directory containing on
 {destination}
 {command}
 
-Report the actual file path and your checks. Ask me to review the workspace, Settings, notification drawer, and account popover in Matou. I’ll send you anything I want changed. Overwrite the same skin pack to trigger hot reload until we’re happy with it."#
+If mt is available in this terminal, run mt skin check "{destination}" after packaging and confirm zero errors and zero stretch warnings.
+Publishing a new skin for the first time leaves the current appearance in place. Report the actual file path and your checks, and ask me to click the palette icon at the top right of Matou and select “<skin display name>” to enable it. Then I’ll review the workspace, Settings, notification drawer, and account popover. Overwrite the same <slug>.matouskin to trigger hot reload for each revision until we’re happy with it."#
         ),
     }
 }
@@ -3529,6 +3783,12 @@ Suggested contrast-bearing areas are sidebar, top bar, canvas, task card and ter
 
 体检低于 4.5:1 会列出字段和实际比值。自动调整文字优先达到 7:1，物理条件受限时允许至少 4.5:1。若文字单独无法过线，按诊断调整背景后再打包。
 
+## 当前客户端参考尺寸与安全留白 / Client dimensions and safe areas
+
+- 侧栏宽 260px，侧栏标题区高 48px，顶栏高 40px，底栏高 38px，卡片顶栏约 38px。主画布和设置页随窗口伸缩。
+- 给顶栏右侧的调色盘和窗控、侧栏任务文字、卡片标题与终端正文留出干净背景。先配纯色并启用检查，再叠插画。
+- The sidebar is 260px wide with a 48px header. The top bar is 40px, the footer is 38px, and card headers are about 38px. The workspace and Settings resize with the window. Keep artwork clear of window controls, the palette button, task labels, card titles, and terminal text. Enable and check plain colors before adding artwork.
+
 ## ZIP、位图、SVG / Archive and asset limits
 
 - 仅 Stored / Deflate，压缩文件 ≤15 MiB，解压总计 ≤24 MiB，最多 64 个文件和 64 条显式目录记录。
@@ -3541,6 +3801,10 @@ Suggested contrast-bearing areas are sidebar, top bar, canvas, task card and ter
 
 在只含皮肤文件的暂存目录运行。替换 `<slug>` 为合法 ID。命令先在目标目录创建临时 ZIP，再以同一文件系统的原子方式发布到真实皮肤路径。
 Run from a staging directory containing only the skin files. Replace `<slug>` with the chosen ID.
+
+发布前可对暂存的皮肤包运行 `mt skin check <路径.matouskin>`。临时文件名称与最终 ID 不同时，用 `--id <slug>` 指定最终 ID。命令在本地校验包体、资源限制和关键区域可读性，并报告对比度和拉伸告警。
+Before publishing, run `mt skin check <path.matouskin>` on the staged pack. Pass `--id <slug>` if its temporary filename differs from the final ID. The check runs locally and reports pack errors, contrast, and stretch warnings.
+在 PowerShell 中手填路径时，将路径内的单引号（包括弯引号）写两次。 / When entering a PowerShell path by hand, double any single quotes in the path, including typographic quotes.
 "##);
 
     let (posix, powershell) = packaging_commands(&destination);
@@ -4186,6 +4450,13 @@ mod tests {
         assert!(doc.contains(custom.join("skins").to_str().unwrap()));
         assert!(doc.contains("Compress-Archive"));
         assert!(doc.contains("`water_color` | 可选颜色，会话恢复水波纹主色"));
+        assert!(
+            doc.contains("260px")
+                && doc.contains("48px")
+                && doc.contains("40px")
+                && doc.contains("38px")
+        );
+        assert!(doc.contains("`mt skin check <path.matouskin>`"));
         let destination = custom.join("skins").join("<slug>.matouskin");
         for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
             let prompt = build_agent_skin_prompt(&custom, locale);
@@ -4194,6 +4465,8 @@ mod tests {
             assert!(prompt.contains("mktemp -d"));
             assert!(prompt.contains("4.5:1"));
             assert!(prompt.contains("focal_point"));
+            assert!(prompt.contains("mt skin check"));
+            assert!(prompt.contains(locale.text("调色盘图标", "palette icon")));
             let (first, second, third, reload) = match locale {
                 InterfaceLocale::Chinese => ("第 1 步", "第 2 步", "第 3 步", "热重载"),
                 InterfaceLocale::English => ("Step 1", "Step 2", "Step 3", "hot reload"),
@@ -4207,6 +4480,93 @@ mod tests {
             assert!(windows.contains("Compress-Archive"));
             assert!(windows.contains("[IO.File]::Replace"));
         }
+    }
+
+    #[test]
+    fn critical_skin_check_rejects_invisible_fields_but_retains_soft_warnings() {
+        for (zones, extensions, field) in [
+            (
+                json!({"terminal":{"background":"#000000","foreground":"#000000"}}),
+                json!({}),
+                "zones.terminal.foreground",
+            ),
+            (
+                json!({"terminal":{"foreground":"#00000000"}}),
+                json!({}),
+                "zones.terminal.foreground",
+            ),
+            (
+                json!({"topbar":{"text":"#FFFFFF"}}),
+                json!({}),
+                "zones.topbar.text",
+            ),
+            (
+                json!({"topbar":{"icon":"#FFFFFF"}}),
+                json!({}),
+                "zones.topbar.icon",
+            ),
+            (
+                json!({"topbar":{"window_controls_fg":"#FFFFFF00"}}),
+                json!({}),
+                "zones.topbar.window_controls_fg",
+            ),
+            (
+                json!({"sidebar":{"text":"#FFFFFF00"}}),
+                json!({}),
+                "zones.sidebar.text",
+            ),
+            (
+                json!({"popover":{"text":"#FFFFFF","background":"#FFFFFF"}}),
+                json!({}),
+                "zones.popover.text",
+            ),
+            (
+                json!({}),
+                json!({"fills":{"topbar_bg":"#15171B"}}),
+                "zones.topbar.text",
+            ),
+            (
+                json!({}),
+                json!({"fills":{"terminal_bg":"#2F3547"}}),
+                "extensions.fills.terminal_bg",
+            ),
+        ] {
+            let mut raw = manifest(zones);
+            raw["extensions"] = extensions;
+            let pack = parse_and_validate_skin_pack(ID, &archive(&raw, &[])).unwrap();
+            let error = check_critical_skin_contrast(&pack.manifest).unwrap_err();
+            assert_eq!(error.kind, SkinPackErrorKind::UnreadableSurface);
+            for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+                let diagnostic = error.diagnostic(locale);
+                assert!(diagnostic.contains(field), "{diagnostic}");
+                assert!(diagnostic.contains("1.00:1"), "{diagnostic}");
+            }
+        }
+
+        for zones in [
+            json!({}),
+            json!({"terminal":{"background":"#000000"}}),
+            json!({"terminal":{"foreground":"#959595","background":"#FFFFFF"}}),
+        ] {
+            let pack = parse_and_validate_skin_pack(ID, &archive(&manifest(zones), &[])).unwrap();
+            check_critical_skin_contrast(&pack.manifest).unwrap();
+            if pack.manifest.zones.terminal.foreground.is_some() {
+                assert_eq!(pack.audit.contrast_warnings.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_packaging_escapes_single_quotes_and_protects_the_previous_file() {
+        let (_, command) = packaging_commands(r"C:\用户\A's ‘studio’\skins\orbit.matouskin");
+        assert!(command.contains(r"'C:\用户\A''s ‘‘studio’’\skins\orbit.matouskin'"));
+        assert!(command.contains("[IO.File]::Replace($tmp, $dest, $backup)"));
+        assert!(command.contains("[IO.File]::Move($backup, $dest)"));
+        assert!(command.contains("$attempt -le 3"));
+        assert!(command.contains("Start-Sleep -Milliseconds 150"));
+        assert!(command.contains("Original saved at $backup"));
+        assert!(command.contains("finally"));
+        assert!(!command.contains("[IO.File]::Delete($dest)"));
     }
 
     fn jpeg_header(width: u16, height: u16) -> Vec<u8> {
@@ -4675,6 +5035,14 @@ mod tests {
         sync_skin_spec_doc(&data_root).unwrap();
         let destination = display_path(&data_root, Some("orbit-engine.matouskin"));
         let (sh, powershell) = packaging_commands(&destination);
+        #[cfg(unix)]
+        {
+            for file in [".DS_Store", "assets/.DS_Store", "old.matouskin"] {
+                fs::write(stage.join(file), b"junk").unwrap();
+            }
+            fs::create_dir(stage.join("__MACOSX")).unwrap();
+            fs::write(stage.join("__MACOSX/asset.json"), b"junk").unwrap();
+        }
         for expected in [original.as_slice(), updated.as_slice()] {
             fs::write(stage.join(badge), expected).unwrap();
             let result = if cfg!(windows) {
@@ -4696,6 +5064,24 @@ mod tests {
             );
             let pack = load_installed_skin(&data_root, ID).unwrap();
             assert_eq!(pack.assets[badge], expected);
+            assert_eq!(pack.assets.len(), 1);
         }
+        let directory = skins_directory(&data_root).join("directory.matouskin");
+        fs::create_dir(&directory).unwrap();
+        let (sh, powershell) = packaging_commands(&directory.to_string_lossy());
+        let result = if cfg!(windows) {
+            std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &powershell])
+                .current_dir(&stage)
+                .output()
+        } else {
+            std::process::Command::new("sh")
+                .args(["-c", &sh])
+                .current_dir(&stage)
+                .output()
+        }
+        .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
     }
 }

@@ -1,5 +1,6 @@
 //! Resolves validated skin packs into versioned snapshots shared by all windows.
 use std::{
+    collections::BTreeMap,
     fmt, fs, io,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, mpsc},
@@ -10,10 +11,11 @@ use std::{
 use matou_native_core::{
     sessions::InterfaceLocale,
     skin_pack::{
-        ChromeTone, DrawerFrameStyle, InstalledSkinEntry, MIN_CONTRAST, SKIN_EXTENSION,
-        SkinCursorStyle, SkinPackError, SkinPackErrorKind, SkinTokens, ThemeConfig,
-        ValidatedSkinPack, contrast_ratio, is_valid_skin_id, list_installed_skins,
-        load_installed_skin, relative_luminance, skins_directory,
+        CUSTOM_SIDEBAR_BG, CUSTOM_TERMINAL_BG, ChromeTone, DrawerFrameStyle, InstalledSkinEntry,
+        MIN_CONTRAST, SKIN_EXTENSION, SkinCursorStyle, SkinPackError, SkinTokens, ThemeConfig,
+        ValidatedSkinPack, check_critical_skin_contrast, contrast_ratio, custom_surface_ink,
+        custom_terminal_ink, is_valid_skin_id, load_installed_skin, relative_luminance,
+        scan_installed_skins, skins_directory,
     },
 };
 use matou_native_terminal::{CursorStyle, Theme};
@@ -791,7 +793,7 @@ impl Surface {
     fn new(bg: u32, below: u32, fg: Option<u32>, muted: Option<u32>) -> Self {
         let bg = composite(bg, below | 0xff);
         let dark = is_dark(bg);
-        let fg = fg.unwrap_or(if dark { WHITE } else { 0x15171bff });
+        let fg = fg.unwrap_or_else(|| custom_surface_ink(bg));
         Self {
             bg,
             fg,
@@ -1073,7 +1075,7 @@ pub fn resolve_custom_skin(
     let has_sidebar_fill = sidebar.background.is_some();
     let sidebar_bg = sidebar
         .background
-        .unwrap_or(SkinFill::Solid(stock.sidebar.background));
+        .unwrap_or(SkinFill::Solid(CUSTOM_SIDEBAR_BG));
     let side = Surface::new(sample(&sidebar_bg, 0.5), WHITE, sidebar.text, sidebar.muted);
     let side_accent = sidebar.accent_icon.unwrap_or_else(|| side.accent());
     let sidebar_active_rail = sidebar.active_rail.unwrap_or(SkinFill::Solid(side_accent));
@@ -1097,9 +1099,7 @@ pub fn resolve_custom_skin(
     let canvas_color = sample(&canvas_bg, 0.5);
     let canvas = Surface::new(canvas_color, WHITE, None, None);
 
-    let terminal_bg = terminal
-        .background
-        .unwrap_or_else(|| rgb_to_rgba(Theme::LIGHT.background));
+    let terminal_bg = terminal.background.unwrap_or(CUSTOM_TERMINAL_BG);
     let terminal_default = if is_dark(terminal_bg) {
         Theme::DARK
     } else {
@@ -1107,7 +1107,7 @@ pub fn resolve_custom_skin(
     };
     let terminal_fg = terminal
         .foreground
-        .unwrap_or_else(|| rgb_to_rgba(terminal_default.foreground));
+        .unwrap_or_else(|| custom_terminal_ink(terminal_bg));
     let term = Surface::new(
         terminal_bg | 0xff,
         canvas.bg,
@@ -1765,7 +1765,7 @@ pub fn resolve_custom_skin(
     Ok(Arc::new(skin))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SkinReloadError {
     Pack(Box<SkinPackError>),
     Render(SkinRenderError),
@@ -1779,6 +1779,13 @@ impl SkinReloadError {
                 InterfaceLocale::Chinese => format!("无法渲染皮肤资源。{error}"),
                 InterfaceLocale::English => format!("Could not render the skin asset. {error}"),
             },
+        }
+    }
+
+    fn library_error(&self) -> SkinPackError {
+        match self {
+            Self::Pack(error) => error.as_ref().clone(),
+            Self::Render(error) => SkinPackError::asset_render(&error.asset, &error.message),
         }
     }
 }
@@ -1798,6 +1805,44 @@ pub struct SkinManager {
     request_seq: u64,
     last_reload_error: Option<SkinReloadError>,
     installed: Vec<InstalledSkinEntry>,
+    failed_decodes: FailedSkinDecodes,
+}
+
+type FailedSkinDecodes = BTreeMap<String, ([u8; 32], SkinRenderError)>;
+
+/// A scan can have at most one successor waiting. Keep the newest window
+/// inputs so the follow-up resolves the current appearance and display scale.
+#[derive(Default)]
+pub struct SkinScanQueue {
+    running: bool,
+    pending_rescan: Option<(gpui::WindowAppearance, f32)>,
+}
+
+impl SkinScanQueue {
+    pub fn begin(&mut self, appearance: gpui::WindowAppearance, scale: f32) -> bool {
+        if self.running {
+            self.pending_rescan = Some((appearance, scale));
+            return false;
+        }
+        self.running = true;
+        true
+    }
+
+    pub fn finish(&mut self) -> Option<(gpui::WindowAppearance, f32)> {
+        self.running = false;
+        self.pending_rescan.take()
+    }
+}
+
+/// Reserved for the escape controls and reload banner, which must remain
+/// readable independently of the currently selected skin.
+pub mod safety_colors {
+    pub const BACKGROUND: u32 = 0xfaf4e7ff;
+    pub const INK: u32 = 0x2b2116ff;
+    pub const BORDER: u32 = 0xa8814fff;
+    pub const HOVER: u32 = 0xecd9b9ff;
+    pub const SELECTED: u32 = 0x49331dff;
+    pub const SELECTED_INK: u32 = 0xffffffff;
 }
 
 impl SkinManager {
@@ -1807,6 +1852,7 @@ impl SkinManager {
             request_seq: 0,
             last_reload_error: None,
             installed: Vec::new(),
+            failed_decodes: BTreeMap::new(),
         }
     }
 
@@ -1851,6 +1897,7 @@ impl SkinManager {
             desired_id: config.active_skin.clone(),
             fallback: ThemePreference::from(config.preference).resolve(system),
             previous: Arc::clone(&self.active),
+            failed_decodes: self.failed_decodes.clone(),
         }
     }
 
@@ -1859,6 +1906,7 @@ impl SkinManager {
             return SkinLoadOutcome::Stale;
         }
         self.installed = reply.installed;
+        self.failed_decodes = reply.failed_decodes;
         match reply.skin {
             Ok(skin) => {
                 self.last_reload_error = None;
@@ -1882,6 +1930,7 @@ pub struct SkinLoadRequest {
     desired_id: Option<String>,
     fallback: AppTheme,
     previous: Arc<ResolvedSkin>,
+    failed_decodes: FailedSkinDecodes,
 }
 
 pub struct SkinLoadResult {
@@ -1889,6 +1938,7 @@ pub struct SkinLoadResult {
     skin: Result<Arc<ResolvedSkin>, SkinReloadError>,
     installed: Vec<InstalledSkinEntry>,
     removed_skin: Option<String>,
+    failed_decodes: FailedSkinDecodes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1907,35 +1957,105 @@ impl SkinLoadRequest {
     /// Rescan the directory and resolve the desired selection against the same
     /// request. A live file is always read through the secure core loader.
     pub fn scan(self, data_root: &Path, scale_factor: f32) -> SkinLoadResult {
-        let installed = list_installed_skins(data_root);
+        self.scan_with_missing_retry(data_root, scale_factor, || {
+            thread::sleep(Duration::from_millis(200))
+        })
+    }
+
+    fn scan_with_missing_retry(
+        self,
+        data_root: &Path,
+        scale_factor: f32,
+        retry_delay: impl FnOnce(),
+    ) -> SkinLoadResult {
+        let mut failed_decodes = BTreeMap::new();
+        let mut selected_entry = None;
         let mut removed_skin = None;
+        let missing = |error: &SkinPackError| error.io_kind == Some(io::ErrorKind::NotFound);
         let skin = match self.desired_id.as_deref() {
             None => Ok(self.builtin()),
-            Some(id) => match load_installed_skin(data_root, id) {
-                Ok(pack) => {
-                    if self.previous.id.as_deref() == Some(id)
-                        && self.previous.raw_validated_zip.as_deref() == Some(&pack.raw_zip_bytes)
-                    {
-                        Ok(Arc::clone(&self.previous))
-                    } else {
-                        resolve_custom_skin(pack, self.seq, scale_factor)
-                            .map_err(SkinReloadError::Render)
+            Some(id) => {
+                let mut result = load_installed_skin(data_root, id);
+                if result.as_ref().is_err_and(missing) {
+                    retry_delay();
+                    result = load_installed_skin(data_root, id);
+                }
+                let path = skins_directory(data_root).join(format!("{id}.{SKIN_EXTENSION}"));
+                match result {
+                    Ok(pack) => {
+                        let mut entry = InstalledSkinEntry {
+                            id: id.to_owned(),
+                            path,
+                            manifest: Some(pack.manifest.clone()),
+                            audit: Some(pack.audit.clone()),
+                            error: None,
+                        };
+                        let resolved = if self.previous.id.as_deref() == Some(id)
+                            && self.previous.raw_validated_zip.as_deref()
+                                == Some(&pack.raw_zip_bytes)
+                        {
+                            Ok(Arc::clone(&self.previous))
+                        } else {
+                            check_critical_skin_contrast(&pack.manifest)
+                                .map_err(|error| SkinReloadError::Pack(Box::new(error)))
+                                .and_then(|()| {
+                                    let digest = pack.content_digest();
+                                    resolve_custom_skin(pack, self.seq, scale_factor).map_err(
+                                        |error| {
+                                            failed_decodes
+                                                .insert(id.to_owned(), (digest, error.clone()));
+                                            SkinReloadError::Render(error)
+                                        },
+                                    )
+                                })
+                        };
+                        if let Err(error) = &resolved {
+                            entry.error = Some(error.library_error());
+                        }
+                        selected_entry = Some(entry);
+                        resolved
+                    }
+                    Err(error) if missing(&error) && self.previous.id.as_deref() == Some(id) => {
+                        removed_skin = Some(id.to_owned());
+                        Ok(self.builtin())
+                    }
+                    Err(error) => {
+                        if is_valid_skin_id(id) && !missing(&error) {
+                            selected_entry = Some(InstalledSkinEntry::from_result(
+                                id.to_owned(),
+                                path,
+                                Err(error.clone()),
+                            ));
+                        }
+                        Err(SkinReloadError::Pack(Box::new(error)))
                     }
                 }
-                Err(error)
-                    if error.kind == SkinPackErrorKind::Io && skin_file_missing(data_root, id) =>
-                {
-                    removed_skin = Some(id.to_owned());
-                    Ok(self.builtin())
-                }
-                Err(error) => Err(SkinReloadError::Pack(Box::new(error))),
-            },
+            }
         };
+        let mut installed =
+            scan_installed_skins(data_root, self.desired_id.as_deref(), |id, path, pack| {
+                let pack = pack.and_then(|pack| {
+                    check_critical_skin_contrast(&pack.manifest)?;
+                    if let Some((digest, error)) = self.failed_decodes.get(&id)
+                        && *digest == pack.content_digest()
+                    {
+                        failed_decodes.insert(id.clone(), (*digest, error.clone()));
+                        return Err(SkinPackError::asset_render(&error.asset, &error.message));
+                    }
+                    Ok(pack)
+                });
+                InstalledSkinEntry::from_result(id, path, pack)
+            });
+        if let Some(entry) = selected_entry {
+            let position = installed.partition_point(|other| other.id < entry.id);
+            installed.insert(position, entry);
+        }
         SkinLoadResult {
             seq: self.seq,
             skin,
             installed,
             removed_skin,
+            failed_decodes,
         }
     }
 
@@ -1945,21 +2065,6 @@ impl SkinLoadRequest {
         } else {
             resolve_builtin_skin(self.fallback, self.seq)
         }
-    }
-}
-
-fn skin_file_missing(data_root: &Path, id: &str) -> bool {
-    if !is_valid_skin_id(id) {
-        return false;
-    }
-    let directory = skins_directory(data_root);
-    match fs::symlink_metadata(&directory) {
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
-        Ok(metadata) if metadata.is_dir() && !metadata.is_symlink() => {
-            fs::symlink_metadata(directory.join(format!("{id}.{SKIN_EXTENSION}")))
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        }
-        Ok(_) => false,
     }
 }
 
@@ -2153,7 +2258,9 @@ pub(crate) fn test_warm_popover_skin() -> Arc<ResolvedSkin> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matou_native_core::skin_pack::{ThemePreferenceValue, parse_and_validate_skin_pack};
+    use matou_native_core::skin_pack::{
+        SkinPackErrorKind, ThemePreferenceValue, parse_and_validate_skin_pack,
+    };
     use serde_json::json;
     use std::io::{Cursor, Write};
 
@@ -2792,6 +2899,102 @@ mod tests {
             }
         );
         assert!(manager.last_reload_error().is_none());
+    }
+
+    #[test]
+    fn first_decode_failure_stays_with_its_id_through_rollback_and_clears_on_fix() {
+        let directory = SkinDir::new();
+        let mut manager = SkinManager::new(AppTheme::Light);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let bytes = zip(br#"{"schema":"matou-skin/v2","name":"Broken","decorations":{"sidebar":[{"src":"art.png"}]}}"#, Some(("art.png", &png)));
+        fs::write(directory.file("orbit"), bytes).unwrap();
+        let first = request(&mut manager, &custom(), &directory);
+        assert_eq!(manager.apply(first), SkinLoadOutcome::Failed);
+        let diagnostic = manager.installed()[0].error.clone().unwrap();
+        assert_eq!(diagnostic.entry.as_deref(), Some("art.png"));
+        assert!(manager.active().id.is_none());
+
+        let rolled_back = request(&mut manager, &ThemeConfig::default(), &directory);
+        assert!(matches!(
+            manager.apply(rolled_back),
+            SkinLoadOutcome::Ready { .. }
+        ));
+        assert_eq!(manager.installed()[0].error.as_ref(), Some(&diagnostic));
+
+        fs::write(directory.file("orbit"), pack_bytes("Fixed")).unwrap();
+        let repaired = request(&mut manager, &ThemeConfig::default(), &directory);
+        assert!(matches!(
+            manager.apply(repaired),
+            SkinLoadOutcome::Ready { .. }
+        ));
+        assert!(manager.installed()[0].error.is_none());
+        assert!(manager.active().id.is_none());
+    }
+
+    #[test]
+    fn a_delete_then_write_recovers_in_the_same_scan_and_a_removal_is_rechecked() {
+        let dir = SkinDir::new();
+        let path = dir.file("orbit");
+        fs::write(&path, pack_bytes("Original")).unwrap();
+        let mut manager = SkinManager::new(AppTheme::Light);
+        let first = request(&mut manager, &custom(), &dir);
+        manager.apply(first);
+
+        fs::remove_file(&path).unwrap();
+        let result = manager
+            .request(&custom(), gpui::WindowAppearance::Light)
+            .scan_with_missing_retry(&dir.0, 1., || {
+                fs::write(&path, pack_bytes("Rewritten")).unwrap();
+            });
+        assert_eq!(
+            manager.apply(result),
+            SkinLoadOutcome::Ready {
+                changed: true,
+                removed_skin: None
+            }
+        );
+        assert_eq!(manager.active().display_name, "Rewritten");
+        assert_eq!(
+            manager.installed()[0].manifest.as_ref().unwrap().name,
+            "Rewritten"
+        );
+
+        let unavailable = ThemeConfig { active_skin: Some("missing".into()), ..custom() };
+        let result = manager
+            .request(&unavailable, gpui::WindowAppearance::Light)
+            .scan_with_missing_retry(&dir.0, 1., || {});
+        assert_eq!(manager.apply(result), SkinLoadOutcome::Failed);
+        assert_eq!(manager.active().display_name, "Rewritten");
+
+        fs::remove_file(path).unwrap();
+        let mut checked_again = false;
+        let result = manager
+            .request(&custom(), gpui::WindowAppearance::Light)
+            .scan_with_missing_retry(&dir.0, 1., || checked_again = true);
+        assert!(checked_again);
+        assert_eq!(
+            manager.apply(result),
+            SkinLoadOutcome::Ready {
+                changed: true,
+                removed_skin: Some("orbit".into())
+            }
+        );
+    }
+
+    #[test]
+    fn skin_scan_queue_coalesces_a_burst_into_one_successor() {
+        use gpui::WindowAppearance::{Dark, Light};
+        let mut queue = SkinScanQueue::default();
+        assert!(queue.begin(Light, 1.));
+        for index in 0..100 {
+            assert!(!queue.begin(Light, index as f32));
+        }
+        assert!(!queue.begin(Dark, 2.));
+        let (appearance, scale) = queue.finish().unwrap();
+        assert_eq!((appearance, scale), (Dark, 2.));
+        assert!(queue.begin(appearance, scale));
+        assert!(queue.finish().is_none());
     }
 
     #[test]

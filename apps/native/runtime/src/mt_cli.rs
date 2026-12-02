@@ -209,6 +209,9 @@ pub(crate) fn run_with(
         };
     };
     let json_output = json_output_requested(command, &args[1..]);
+    if command == "skin" {
+        return run_skin_check(&args[1..], stdout, stderr);
+    }
     if command == "ctx" {
         return match crate::context_guard::cli::run_ctx_command(&args[1..], None) {
             Ok(text) => {
@@ -1584,9 +1587,140 @@ async fn write_all(socket: &ControlStream, mut remaining: &[u8]) -> Result<(), C
     Ok(())
 }
 
+const SKIN_HELP: &str = "Usage: mt skin check <path.matouskin> [--id <slug>] [--json]";
+
+fn run_skin_check(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    use matou_native_core::skin_pack::{
+        ContrastWarning, InterfaceLocale, SKIN_EXTENSION, check_critical_skin_contrast,
+        parse_and_validate_skin_pack, read_skin_pack_file,
+    };
+
+    #[derive(Default, Serialize)]
+    struct Report {
+        ok: bool,
+        id: Option<String>,
+        name: Option<String>,
+        compressed_bytes: Option<usize>,
+        uncompressed_bytes: Option<usize>,
+        total_bitmap_pixels: Option<u64>,
+        contrast_warnings: Vec<ContrastWarning>,
+        stretch_warnings: Vec<String>,
+        unknown_override_paths: Vec<String>,
+        error: Option<String>,
+    }
+
+    let mut report = Report::default();
+    let json_output = args.iter().any(|arg| arg == "--json");
+    let mut check = || -> anyhow::Result<()> {
+        let [command, rest @ ..] = args else {
+            anyhow::bail!("{SKIN_HELP}")
+        };
+        anyhow::ensure!(command == "check", "{SKIN_HELP}");
+        let mut args = rest.iter();
+        let mut path = None;
+        let mut id = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--json" => {}
+                "--id" if id.is_none() => {
+                    id = Some(
+                        args.next()
+                            .filter(|id| !id.starts_with("--"))
+                            .ok_or_else(|| anyhow::anyhow!("Missing skin ID. {SKIN_HELP}"))?,
+                    );
+                }
+                _ if !arg.starts_with('-') && path.is_none() => path = Some(Path::new(arg)),
+                _ => anyhow::bail!("Unexpected argument {arg}. {SKIN_HELP}"),
+            }
+        }
+        let path = path.ok_or_else(|| anyhow::anyhow!("{SKIN_HELP}"))?;
+        anyhow::ensure!(
+            path.extension().and_then(|ext| ext.to_str()) == Some(SKIN_EXTENSION),
+            "Expected a .{SKIN_EXTENSION} file: {}",
+            path.display()
+        );
+        let id = id
+            .map(String::as_str)
+            .or_else(|| path.file_stem()?.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Specify a skin ID with --id. {SKIN_HELP}"))?;
+        report.id = Some(id.into());
+        let localized = |error: matou_native_core::skin_pack::SkinPackError| {
+            anyhow::anyhow!(
+                "{}\n{}",
+                error.diagnostic(InterfaceLocale::English),
+                error.diagnostic(InterfaceLocale::Chinese)
+            )
+        };
+        let bytes = read_skin_pack_file(path).map_err(localized)?;
+        report.compressed_bytes = Some(bytes.len());
+        let pack = parse_and_validate_skin_pack(id, &bytes).map_err(localized)?;
+        report.name = Some(pack.manifest.name.clone());
+        report.uncompressed_bytes = Some(pack.audit.uncompressed_bytes);
+        report.total_bitmap_pixels = Some(
+            pack.audit
+                .asset_statuses
+                .iter()
+                .filter_map(|asset| asset.dimensions)
+                .map(|(width, height)| u64::from(width) * u64::from(height))
+                .sum(),
+        );
+        report.contrast_warnings = pack.audit.contrast_warnings;
+        report.stretch_warnings = pack.audit.stretch_warnings;
+        report.unknown_override_paths = pack.audit.unknown_override_paths;
+        check_critical_skin_contrast(&pack.manifest).map_err(localized)
+    };
+    if matches!(args, [flag] | [_, flag] if flag == "--help" || flag == "-h") {
+        return i32::from(writeln!(stdout, "{SKIN_HELP}").is_err());
+    }
+    match check() {
+        Ok(()) => report.ok = true,
+        Err(error) => report.error = Some(error.to_string()),
+    }
+    if json_output {
+        return i32::from(
+            writeln!(stdout, "{}", pretty_json(&json!(report))).is_err() || !report.ok,
+        );
+    }
+    if let Some(error) = &report.error {
+        let _ = writeln!(stderr, "{error}");
+        return 1;
+    }
+    let output = (|| -> io::Result<()> {
+        writeln!(
+            stdout,
+            "{} ({}) passed skin validation",
+            report.name.unwrap_or_default(),
+            report.id.unwrap_or_default()
+        )?;
+        writeln!(
+            stdout,
+            "{} compressed bytes, {} uncompressed bytes, {} bitmap pixels",
+            report.compressed_bytes.unwrap_or_default(),
+            report.uncompressed_bytes.unwrap_or_default(),
+            report.total_bitmap_pixels.unwrap_or_default()
+        )?;
+        for warning in report.contrast_warnings {
+            writeln!(
+                stdout,
+                "Contrast warning: {} {:.2}:1",
+                warning.field_path, warning.ratio
+            )?;
+        }
+        for path in report.stretch_warnings {
+            writeln!(stdout, "Stretch warning: {path} uses fit: fill")?;
+        }
+        for path in report.unknown_override_paths {
+            writeln!(stdout, "Unknown override: {path}")?;
+        }
+        Ok(())
+    })();
+    i32::from(output.is_err())
+}
+
 const HELP: &str = r#"Matou Host Control
 
 Usage:
+  mt skin check <path.matouskin> [--id <slug>] [--json]  (local, no host connection)
   mt identify [--json]
   mt list [--all] [--json]
   mt read TARGET [--lines N] [--bytes N] [--json]
@@ -1619,3 +1753,133 @@ Targets: current (where supported), self, left, right, parent, child:N, sibling:
 Batch JSON can be read from standard input with --items-json - (maximum 1 MiB).
 Retry flags require the original explicit --batch-key.
 Option values are consumed verbatim and may begin with '-'; standalone -- ends options with no trailing arguments."#;
+
+#[cfg(test)]
+mod mt_cli_skin_tests {
+    use super::*;
+
+    // Generate a small stored ZIP so the runtime test uses the real parser
+    // without adding an archive writer to the runtime's dependencies.
+    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut directory = Vec::new();
+        for &(name, content) in entries {
+            let offset = data.len() as u32;
+            let mut crc = flate2::Crc::new();
+            crc.update(content);
+            let mut header = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            header.extend(crc.sum().to_le_bytes());
+            header.extend((content.len() as u32).to_le_bytes().repeat(2));
+            header.extend((name.len() as u16).to_le_bytes());
+            header.extend([0; 2]); // extra length
+            data.extend(b"PK\x03\x04");
+            data.extend(&header);
+            data.extend(name.as_bytes());
+            data.extend(content);
+            directory.extend(b"PK\x01\x02");
+            directory.extend([20, 0]); // version made by
+            directory.extend(header);
+            directory.extend([0; 10]); // comment length, disk number, internal and external attributes
+            directory.extend(offset.to_le_bytes());
+            directory.extend(name.as_bytes());
+        }
+        let offset = data.len() as u32;
+        let size = directory.len() as u32;
+        data.extend(directory);
+        data.extend(b"PK\x05\x06");
+        data.extend([0; 4]); // disk numbers
+        data.extend((entries.len() as u16).to_le_bytes().repeat(2));
+        data.extend(size.to_le_bytes());
+        data.extend(offset.to_le_bytes());
+        data.extend([0; 2]); // comment length
+        data
+    }
+
+    #[test]
+    fn local_skin_check_reports_clean_warning_and_failed_packs_without_host_control() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("skin draft.matouskin");
+        let valid = br#"{"schema":"matou-skin/v2","name":"Local art"}"#;
+        let warning = br##"{"schema":"matou-skin/v2","name":"Local art","zones":{"terminal":{"foreground":"#959595","background":"#FFFFFF"}},"decorations":{"sidebar":[{"src":"art.svg","fit":"fill"}]},"overrides":{"zones.future.ink":"#FFFFFF"}}"##;
+        let unreadable = br##"{"schema":"matou-skin/v2","name":"Local art","zones":{"terminal":{"background":"#000000","foreground":"#000000"}}}"##;
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
+        let args = [
+            "skin",
+            "check",
+            path.to_str().unwrap(),
+            "--id",
+            "local-art",
+            "--json",
+        ]
+        .map(str::to_owned);
+        for (bytes, expected_code, warning_count) in [
+            (archive(&[("skin.json", valid)]), 0, 0),
+            (archive(&[("skin.json", warning), ("art.svg", svg)]), 0, 1),
+            (b"not a zip".to_vec(), 1, 0),
+            (archive(&[("skin.json", unreadable)]), 1, 0),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let exit = run_with(
+                &args,
+                || panic!("requested host control"),
+                &mut stdout,
+                &mut stderr,
+            );
+            let report: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(exit, expected_code, "{report}");
+            assert!(stderr.is_empty());
+            assert_eq!(report["id"], "local-art");
+            assert_eq!(report["ok"], exit == 0);
+            assert_eq!(report["compressed_bytes"], bytes.len());
+            assert_eq!(
+                report["stretch_warnings"].as_array().unwrap().len(),
+                warning_count
+            );
+            if exit == 0 {
+                assert_eq!(report["name"], "Local art");
+                assert_eq!(report["total_bitmap_pixels"], 0);
+                let size = if warning_count == 0 {
+                    valid.len()
+                } else {
+                    warning.len() + svg.len()
+                };
+                assert_eq!(report["uncompressed_bytes"], size);
+                assert!(report["error"].is_null());
+            } else {
+                let error = report["error"].as_str().unwrap();
+                if report["name"].is_null() {
+                    assert!(error.contains("ZIP"));
+                } else {
+                    assert!(
+                        error.contains("zones.terminal.foreground") && error.contains("1.00:1")
+                    );
+                }
+            }
+            if warning_count > 0 {
+                assert_eq!(report["stretch_warnings"][0], "decorations.sidebar[0]");
+                assert_eq!(report["unknown_override_paths"][0], "zones.future.ink");
+                assert_eq!(
+                    report["contrast_warnings"][0]["field_path"],
+                    "zones.terminal.foreground"
+                );
+                let mut output = Vec::new();
+                assert_eq!(
+                    run_with(
+                        &args[..5],
+                        || panic!("requested host control"),
+                        &mut output,
+                        &mut stderr
+                    ),
+                    0
+                );
+                let text = String::from_utf8(output).unwrap();
+                assert!(
+                    text.contains("Contrast warning") && text.contains("Stretch warning"),
+                    "{text}"
+                );
+            }
+        }
+    }
+}

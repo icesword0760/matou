@@ -1325,7 +1325,7 @@ const COUNTRY_NAMES: &[(&str, &str, &str)] = &[
 
 mod egress_ui {
     use super::*;
-    use crate::skin_engine::ResolvedSkin;
+    use crate::skin_engine::{ResolvedSkin, SurfaceRole};
     use gpui::{prelude::*, *};
     use std::rc::Rc;
 
@@ -1333,6 +1333,33 @@ mod egress_ui {
     const STOCK_EGRESS_CLOSE_HOVER: u32 = 0x7f91aa24;
     const STOCK_EGRESS_ACCENT_DARK: u32 = 0x58a6ff;
     const STOCK_EGRESS_ACCENT_LIGHT: u32 = 0x287cdd;
+    const STOCK_EGRESS_SUCCESS: u32 = 0x22c55eff;
+
+    fn egress_ok_dot(skin: &ResolvedSkin) -> u32 {
+        if skin.is_custom {
+            skin.surface(SurfaceRole::Bar).success
+        } else {
+            STOCK_EGRESS_SUCCESS
+        }
+    }
+
+    #[cfg(test)]
+    #[::core::prelude::v1::test]
+    fn custom_success_dot_is_visible_on_dark_and_light_footers() {
+        use matou_native_core::skin_pack::contrast_ratio;
+
+        for background in ["#16253E", "#1B1F3A", "#FEE576"] {
+            let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+                "footer": {"background": background},
+                "settings": {"badge_cool_text": "#123318"}
+            }));
+            let bar = skin.surface(SurfaceRole::Bar);
+            let dot = egress_ok_dot(&skin);
+            assert!(contrast_ratio(dot, bar.background) >= 3., "{background}");
+            let [r, g, b, _] = dot.to_be_bytes();
+            assert!(g > r && g > b, "{background}: {dot:08x}");
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct EgressPalette {
@@ -1538,11 +1565,7 @@ mod egress_ui {
         let (text, background, border, ok_dot) = egress_chip_colors(view.tone, skin);
         let dot = || {
             div().size(px(5.)).flex_none().rounded_full().bg(if ok_dot {
-                if skin.is_custom {
-                    rgba(skin.settings_ext.badge_cool_text)
-                } else {
-                    rgb(0x22c55e)
-                }
+                rgba(egress_ok_dot(skin))
             } else {
                 text
             })

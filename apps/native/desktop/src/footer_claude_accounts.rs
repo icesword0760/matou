@@ -3,6 +3,36 @@ use matou_native_runtime::claude_accounts::{
     ClaudeAccount, ClaudeAccountCommand as Action, ClaudeAccountsState, UsageWindow,
 };
 
+fn account_login_dot(skin: &ResolvedSkin) -> u32 {
+    if skin.is_custom {
+        skin.surface(matou_native_desktop::skin_engine::SurfaceRole::Bar)
+            .danger
+    } else {
+        0xd79842ff
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn custom_login_dot_is_visible_on_dark_and_light_footers() {
+    use matou_native_core::skin_pack::contrast_ratio;
+    use matou_native_desktop::skin_engine::SurfaceRole;
+
+    for background in ["#333A28", "#162640", "#1C213D", "#2D1E24", "#FCDA5E"] {
+        let skin = crate::quick_skin_popover::test_skin(serde_json::json!({
+            "footer": {"background": background},
+            "popover": {"background": "#FFF2E4", "danger_text": "#A02F23"}
+        }));
+        let dot = account_login_dot(&skin);
+        assert!(
+            contrast_ratio(dot, skin.surface(SurfaceRole::Bar).background) >= 3.,
+            "{background}"
+        );
+        let [r, g, b, _] = dot.to_be_bytes();
+        assert!(r > g && r > b, "{background}: {dot:08x}");
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
     #[default]
@@ -567,17 +597,17 @@ impl Workspace {
             .unwrap_or_else(|| locale.text(FOOTER_ACCOUNT_LABEL, "Claude accounts").into());
         let open = self.wiring.overlay == Some(Overlay::Accounts)
             && self.wiring.overlay_window == Some(window.window_handle());
-        let (active_color, active_bg, hover_color, hover_bg, login_dot) = if skin.is_custom {
+        let (active_color, active_bg, hover_color, hover_bg) = if skin.is_custom {
             (
                 skin.popover.selected_text,
                 skin.popover.selected_bg,
                 palette.breadcrumb_hover_text,
                 palette.breadcrumb_hover,
-                skin.popover.danger_text,
             )
         } else {
-            (0x317bdbff, 0x518ef020, 0x317bdbff, 0x518ef019, 0xd79842ff)
+            (0x317bdbff, 0x518ef020, 0x317bdbff, 0x518ef019)
         };
+        let login_dot = account_login_dot(skin);
         let color = rgba(if open { active_color } else { palette.account });
         self.button(
             div()

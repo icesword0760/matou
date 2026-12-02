@@ -16,7 +16,8 @@ use matou_native_core::{
         SKIN_SPEC_FILE, SkinAuditReport, SkinPackErrorKind, ThemeConfig, ValidatedSkinPack,
         auto_brighten_skin_pack, build_agent_skin_prompt, delete_skin_pack, install_skin_pack,
         is_valid_skin_id, load_installed_skin, parse_and_validate_skin_pack, read_theme_config,
-        rename_skin_pack, skins_directory,
+        rename_skin_pack, skin_repair_prompt, skin_spec_sync_error, skins_directory,
+        sync_skin_spec_doc,
     },
 };
 
@@ -188,6 +189,9 @@ impl SkinThumbnail {
     }
 
     fn from_entry(entry: &InstalledSkinEntry) -> Option<Self> {
+        if entry.error.is_some() {
+            return None;
+        }
         let mut manifest = entry.manifest.clone()?;
         // Library thumbnails use the validated manifest's structural colors.
         // Full-size share renders load the original package and its artwork.
@@ -459,7 +463,11 @@ impl SkinSettings {
     ) {
         self.config.clone_from(config);
         self.reload_error = reload_error;
-        if let Some(entries) = entries {
+        if let Some(entries) = entries
+            && !entries
+                .iter()
+                .eq(self.library.iter().map(|(entry, _)| entry))
+        {
             self.library = entries
                 .iter()
                 .map(|entry| (entry.clone(), SkinThumbnail::from_entry(entry)))
@@ -1176,8 +1184,27 @@ impl SkinSettings {
     }
 
     fn copy_prompt(&mut self, locale: InterfaceLocale, cx: &mut Context<SettingsShell>) {
-        if let Some(root) = self.root.as_deref() {
+        if self.ensure_skin_spec(locale, cx)
+            && let Some(root) = self.root.as_deref()
+        {
             self.copy(build_agent_skin_prompt(root, locale), locale, cx);
+        }
+    }
+
+    fn ensure_skin_spec(
+        &mut self,
+        locale: InterfaceLocale,
+        cx: &mut Context<SettingsShell>,
+    ) -> bool {
+        let Some(root) = self.root.as_deref() else {
+            return false;
+        };
+        match sync_skin_spec_doc(root) {
+            Ok(_) => true,
+            Err(error) => {
+                self.report(skin_spec_sync_error(&error, locale), true, cx);
+                false
+            }
         }
     }
 }
@@ -1326,7 +1353,11 @@ impl SkinSettings {
                 locale.text("查看 ▾", "View ▾"),
                 available,
                 cx,
-                |shell, window, cx| shell.appearance.open_modal(SkinModal::Prompt, window, cx),
+                |shell, window, cx| {
+                    if shell.appearance.ensure_skin_spec(shell.locale, cx) {
+                        shell.appearance.open_modal(SkinModal::Prompt, window, cx);
+                    }
+                },
             ));
         div()
             .flex()
@@ -1715,48 +1746,72 @@ impl SkinSettings {
                 }
                 let button_id = SharedString::from(format!("skin-apply-{id}"));
                 let apply_id = id.clone();
-                item.child(self.skin_name(skin, locale, entry, current, enabled, cx))
-                    .when(entry.error.is_some(), |card| {
-                        card.child(muted(
-                            skin,
-                            locale.text("文件体检失败", "Package validation failed"),
-                        ))
-                    })
-                    .child(
+                item = item.child(self.skin_name(
+                    skin,
+                    locale,
+                    entry,
+                    current,
+                    enabled && entry.error.is_none(),
+                    cx,
+                ));
+                let delete = self.delete_button(
+                    skin, &id, false, locale, enabled && !self.rename_pending, cx,
+                );
+                if let Some(error) = &entry.error {
+                    let diagnostic = error.diagnostic(locale);
+                    let summary = diagnostic.lines().next().unwrap_or_default().to_owned();
+                    let repair = self
+                        .root
+                        .as_ref()
+                        .map(|root| skin_repair_prompt(root, &entry.path, &diagnostic, locale));
+                    return item.child(status_note(skin, summary, true)).child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(4.))
-                            .child(self.button(
-                                skin,
-                                button_id,
-                                locale.text("应用皮肤", "Apply skin"),
-                                ButtonTone::Neutral,
-                                enabled && !current && thumbnail.is_some(),
-                                cx,
-                                move |shell, _, cx| {
-                                    shell.appearance.clear_name_edit();
-                                    shell.appearance.notice = None;
-                                    cx.emit(SettingsShellEvent::SelectSkin(Some(apply_id.clone())));
-                                },
-                            ))
-                            .child(self.share_button(
-                                skin,
-                                &id,
-                                false,
-                                locale,
-                                enabled && !self.rename_pending && (current || thumbnail.is_some()),
-                                cx,
-                            ))
-                            .child(self.delete_button(
-                                skin,
-                                &id,
-                                false,
-                                locale,
-                                enabled && !self.rename_pending,
-                                cx,
-                            )),
-                    )
+                            .children(repair.map(|repair| {
+                                self.button(
+                                    skin,
+                                    SharedString::from(format!("skin-copy-error-{id}")),
+                                    locale.text("复制报错", "Copy error"),
+                                    ButtonTone::Neutral,
+                                    !self.modal_open(),
+                                    cx,
+                                    move |shell, _, cx| shell.appearance.copy(repair.clone(), shell.locale, cx),
+                                )
+                                .debug_selector(|| format!("skin-copy-error-{id}"))
+                            }))
+                            .child(delete),
+                    );
+                }
+                item.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(self.button(
+                            skin,
+                            button_id,
+                            locale.text("应用皮肤", "Apply skin"),
+                            ButtonTone::Neutral,
+                            enabled && !current && thumbnail.is_some(),
+                            cx,
+                            move |shell, _, cx| {
+                                shell.appearance.clear_name_edit();
+                                shell.appearance.notice = None;
+                                cx.emit(SettingsShellEvent::SelectSkin(Some(apply_id.clone())));
+                            },
+                        ))
+                        .child(self.share_button(
+                            skin,
+                            &id,
+                            false,
+                            locale,
+                            enabled && !self.rename_pending && (current || thumbnail.is_some()),
+                            cx,
+                        ))
+                        .child(delete),
+                )
             }))
             .child(drop_card)
     }
@@ -2900,7 +2955,10 @@ mod tests {
             active_skin: Some("orbit".into()),
         };
         write_theme_config(&root, &config).unwrap();
-        install_skin_pack(&root, "orbit", &sample(), InstallConflictPolicy::Reject).unwrap();
+        let readable = pack(serde_json::json!({
+            "schema": "matou-skin/v2", "name": "Orbit", "id": "orbit"
+        }));
+        install_skin_pack(&root, "orbit", &readable, InstallConflictPolicy::Reject).unwrap();
         let mut manager = matou_native_desktop::skin_engine::SkinManager::new(AppTheme::Light);
         let reply = manager
             .request(&config, WindowAppearance::Light)

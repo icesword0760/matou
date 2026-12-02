@@ -15,8 +15,9 @@ use matou_native_core::{
     sessions::InterfaceLocale,
     skin_pack::{
         InstallConflictPolicy, SkinPackErrorKind, ThemeConfig, ThemePreferenceValue,
-        delete_skin_pack, install_skin_pack, parse_and_validate_skin_pack, read_theme_config,
-        rename_skin_pack, skins_directory, write_theme_config,
+        check_critical_skin_contrast, delete_skin_pack, install_skin_pack,
+        parse_and_validate_skin_pack, read_theme_config, rename_skin_pack, skins_directory,
+        write_theme_config,
     },
 };
 use matou_native_desktop::{
@@ -158,7 +159,7 @@ fn stretch_warning_keeps_a_real_package_installable() {
 }
 
 #[test]
-fn desktop_skin_stretch_audit_when_supplied() {
+fn desktop_skins_pass_preflight_and_decode_when_supplied() {
     let Some(directory) = std::env::var_os("MATOU_SKIN_TEST_DESKTOP_DIR") else {
         return;
     };
@@ -172,11 +173,15 @@ fn desktop_skin_stretch_audit_when_supplied() {
     ] {
         let bytes = fs::read(directory.join(format!("{id}.matouskin"))).unwrap();
         let pack = parse_and_validate_skin_pack(id, &bytes).unwrap();
+        check_critical_skin_contrast(&pack.manifest)
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
         assert!(
             pack.audit.stretch_warnings.is_empty(),
             "{id}: {:?}",
             pack.audit.stretch_warnings
         );
+        let skin = resolve_custom_skin(pack, 1, 2.).unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert_eq!(skin.id.as_deref(), Some(id));
     }
 }
 
@@ -251,6 +256,30 @@ fn installed_skin_survives_system_changes_and_a_bad_reload_then_deletes_cleanly(
             .diagnostic(InterfaceLocale::Chinese)
             .contains("skin.json:2:")
     );
+
+    for foreground in ["#000000", "#FFFFFF00"] {
+        let unreadable = with_manifest(|manifest| {
+            let mut raw: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+            raw["zones"]["terminal"]["background"] = "#000000".into();
+            raw["zones"]["terminal"]["foreground"] = foreground.into();
+            serde_json::to_vec(&raw).unwrap()
+        });
+        fs::write(&path, unreadable).unwrap();
+        wait_for_directory_change(&watcher);
+        assert_eq!(
+            load(&mut manager, root, WindowAppearance::Dark),
+            SkinLoadOutcome::Failed
+        );
+        assert!(Arc::ptr_eq(manager.active(), &good));
+        let entry = &manager.installed()[0];
+        let error = entry.error.as_ref().unwrap();
+        assert_eq!(error.kind, SkinPackErrorKind::UnreadableSurface);
+        assert!(
+            error
+                .diagnostic(InterfaceLocale::English)
+                .contains("zones.terminal.foreground 1.00:1")
+        );
+    }
 
     config.preference = ThemePreferenceValue::Dark;
     write_theme_config(root, &config).unwrap();

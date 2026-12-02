@@ -27,7 +27,8 @@ use matou_native_core::sessions::{
     InterfaceLocale, LocalePreference, current_interface_locale, read_locale_preference,
 };
 use matou_native_core::skin_pack::{
-    ThemeConfig, read_theme_config, sync_skin_spec_doc, write_theme_config,
+    SKIN_EXTENSION, ThemeConfig, read_theme_config, skin_repair_prompt, skins_directory,
+    sync_skin_spec_doc, write_theme_config,
 };
 use matou_native_core::workspace_paths::WorkspacePathState;
 use matou_native_desktop::notification_sound::{ImportSoundError, NotificationSoundLibrary};
@@ -37,7 +38,10 @@ use matou_native_desktop::skin_decorations::{
     render_notification_drawer_frame, render_rounded_decoration_layers,
     render_topbar_trailing_decal,
 };
-use matou_native_desktop::skin_engine::{ResolvedSkin, SkinLoadOutcome, SkinManager, SkinWatcher};
+use matou_native_desktop::skin_engine::{
+    ResolvedSkin, SkinLoadOutcome, SkinManager, SkinReloadError, SkinScanQueue, SkinWatcher,
+    safety_colors,
+};
 use matou_native_desktop::split_tree::{SplitDirection, SplitRect};
 use matou_native_desktop::startup_logo_loader::StartupLogoLoader;
 use matou_native_desktop::system_notifications::{self, Authorization, SystemRequest};
@@ -2401,6 +2405,9 @@ const CONTROLS: &[&str] = &[
     "graph",
     "dag-open-retry",
     "dag-open-dismiss",
+    "skin-error-copy",
+    "skin-error-restore",
+    "skin-error-close",
     "split",
     "quick-skin",
     "shortcuts",
@@ -3211,6 +3218,115 @@ mod system_notification_tests {
     }
 
     #[test]
+    fn skin_reload_banner_copies_the_failure_and_can_be_dismissed_headlessly() {
+        use super::{RuntimeCommands, SkinLoadOutcome, ThemeConfig, Workspace};
+        use gpui::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext, px, size};
+        use matou_native_core::skin_pack::{
+            InstallConflictPolicy, install_skin_pack, skins_directory,
+        };
+        use serde_json::json;
+
+        const ID: &str = "crimson-02";
+        const FIXTURE: &[u8] = include_bytes!("../fixtures/skins/crimson-02.matouskin");
+        let root = std::env::temp_dir().join(format!("matou-skin-banner-{}", uuid::Uuid::new_v4()));
+        install_skin_pack(&root, ID, FIXTURE, InstallConflictPolicy::Reject).unwrap();
+        let path = skins_directory(&root).join(format!("{ID}.matouskin"));
+        let config = ThemeConfig {
+            active_skin: Some(ID.into()),
+            ..ThemeConfig::default()
+        };
+        let (_events, incoming) = async_channel::unbounded();
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|window, cx| {
+            let mut workspace = Workspace::with_launch_options(RuntimeCommands::for_test(), incoming, window, cx, None);
+            workspace.domain_ready = true;
+            workspace.hierarchy = Some(serde_json::from_value(json!({
+                "scene": {
+                    "id": "scene", "taskId": "task", "name": "Canvas", "mode": "free",
+                    "titlePinned": false, "sortKey": "", "layoutRevision": 0,
+                    "createdAt": 0, "updatedAt": 0
+                },
+                "navigation": { "windowId": "test", "taskByWorkspace": {}, "sceneByTask": {}, "sessionByScene": {} }
+            })).unwrap());
+            workspace.data_root = Some(root.clone());
+            workspace.theme_config = config.clone();
+            let result = workspace.skins.request(&config, window.appearance()).scan(&root, 1.);
+            assert!(matches!(workspace.skins.apply(result), SkinLoadOutcome::Ready { changed: true, .. }));
+            workspace
+        });
+        let window = AnyWindowHandle::from(handle);
+        app.simulate_window_resize(window, size(px(1200.), px(960.)));
+        let mut visual = VisualTestContext::from_window(window, &app);
+        let scan = |app: &mut TestAppContext| {
+            handle
+                .update(app, |workspace, window, cx| {
+                    let original_focus = window.focused(cx);
+                    let result = workspace
+                        .skins
+                        .request(&config, window.appearance())
+                        .scan(&root, 1.);
+                    workspace.finish_skin_scan(result, cx);
+                    assert_eq!(window.focused(cx), original_focus);
+                })
+                .unwrap();
+            window
+                .update(app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+        };
+
+        std::fs::write(&path, b"PK broken").unwrap();
+        scan(&mut app);
+        let copy = visual
+            .debug_bounds("skin-error-copy")
+            .expect("workbench copy button");
+        let close = visual
+            .debug_bounds("skin-error-close")
+            .expect("workbench close button");
+        assert!(copy.top() >= px(48.) && copy.top() < px(115.));
+        assert!(visual.debug_bounds("skin-error-restore").is_some());
+        visual.simulate_mouse_move(copy.center(), None, Modifiers::none());
+        visual.simulate_click(copy.center(), Modifiers::none());
+        handle
+            .update(&mut app, |workspace, _, cx| {
+                let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                assert!(copied.contains(&*path.to_string_lossy()));
+                assert!(copied.contains("ZIP"));
+                assert!(copied.contains("SKIN_SPEC.md"));
+                assert_eq!(workspace.skin().id.as_deref(), Some(ID));
+            })
+            .unwrap();
+
+        visual.simulate_mouse_move(close.center(), None, Modifiers::none());
+        visual.simulate_click(close.center(), Modifiers::none());
+        handle
+            .update(&mut app, |workspace, _, cx| {
+                assert!(workspace.skin_failure_banner(cx).is_none(), "close did not hide the notice");
+            })
+            .unwrap();
+        scan(&mut app);
+        handle
+            .update(&mut app, |workspace, _, cx| {
+                assert!(
+                    workspace.skin_failure_banner(cx).is_none(),
+                    "a repeated watcher event reopened the notice"
+                );
+            })
+            .unwrap();
+        std::fs::write(&path, FIXTURE).unwrap();
+        scan(&mut app);
+        handle
+            .update(&mut app, |workspace, _, _| {
+                assert!(workspace.skin_failure.is_none());
+                assert!(workspace.skins.installed()[0].error.is_none());
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn skin_rename_uses_card_controls_and_escape_keeps_settings_open() {
         use super::{RuntimeCommands, Workspace};
         use gpui::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext, px, size};
@@ -3769,6 +3885,58 @@ fn read_only_navigation(active: ReadOnlyNavigation) -> Event {
     }
 }
 
+struct SkinFailureNotice {
+    id: String,
+    error: SkinReloadError,
+    working_selection: ThemeConfig,
+    dismissed: bool,
+}
+
+impl SkinFailureNotice {
+    fn record(
+        notice: &mut Option<Self>,
+        id: String,
+        error: SkinReloadError,
+        working_selection: &ThemeConfig,
+    ) {
+        if notice
+            .as_ref()
+            .is_some_and(|notice| notice.id == id && notice.error == error)
+        {
+            return;
+        }
+        *notice = Some(Self {
+            id,
+            error,
+            working_selection: working_selection.clone(),
+            dismissed: false,
+        });
+    }
+
+    fn clear_after_success(notice: &mut Option<Self>, selected: &ThemeConfig) {
+        if notice.as_ref().is_some_and(|notice| {
+            selected.active_skin.as_ref() == Some(&notice.id)
+                || selected != &notice.working_selection
+        }) {
+            *notice = None;
+        }
+    }
+
+    fn title(&self, active: Option<&str>, locale: InterfaceLocale) -> String {
+        let id = &self.id;
+        match (active == Some(id), locale) {
+            (true, InterfaceLocale::Chinese) => format!("皮肤热重载失败，已保留上一版（{id}）"),
+            (true, InterfaceLocale::English) => {
+                format!("Skin reload failed. The last working version of “{id}” is still in use.")
+            }
+            (false, InterfaceLocale::Chinese) => format!("无法启用皮肤「{id}」，已保留当前外观"),
+            (false, InterfaceLocale::English) => {
+                format!("Skin “{id}” could not be enabled. Your appearance is unchanged.")
+            }
+        }
+    }
+}
+
 pub struct Workspace {
     #[cfg(target_os = "windows")]
     quit_confirmation: QuitConfirmation<QuitConfirmationFocus>,
@@ -3784,6 +3952,8 @@ pub struct Workspace {
     theme: ThemeState,
     theme_config: ThemeConfig,
     skins: SkinManager,
+    skin_scan_queue: SkinScanQueue,
+    skin_failure: Option<SkinFailureNotice>,
     _skin_watcher: Option<SkinWatcher>,
     history_view: Option<Entity<HistoryView>>,
     history_request: Option<HistoryContextRequest>,
@@ -5026,6 +5196,8 @@ impl Workspace {
             theme,
             theme_config,
             skins,
+            skin_scan_queue: SkinScanQueue::default(),
+            skin_failure: None,
             _skin_watcher: skin_watcher,
             history_view: None,
             history_request: None,
@@ -5519,6 +5691,13 @@ impl Workspace {
 
     fn select_skin(&mut self, config: ThemeConfig, cx: &mut Context<Self>) {
         if self.theme_config == config {
+            if self.skin_failure.as_ref().is_some_and(|notice| {
+                self.skin().id == config.active_skin
+                    && config.active_skin.as_ref() != Some(&notice.id)
+            }) {
+                self.skin_failure = None;
+                cx.notify();
+            }
             return;
         }
         if let Err(error) = self.persist_skin_config(&config) {
@@ -5560,18 +5739,16 @@ impl Workspace {
     }
 
     fn skin_reload_diagnostic(&self) -> Option<String> {
-        let error = self.skins.last_reload_error()?;
-        let root = self.data_root.as_ref()?;
-        let id = self.theme_config.active_skin.as_deref()?;
-        if self.skin().id.as_deref() != Some(id) {
+        let notice = self.skin_failure.as_ref()?;
+        let id = self.skin().id.as_deref()?;
+        if notice.id != id {
             return None;
         }
-        let path =
-            matou_native_core::skin_pack::skins_directory(root).join(format!("{id}.matouskin"));
+        let path = skins_directory(self.data_root.as_ref()?).join(format!("{id}.{SKIN_EXTENSION}"));
         Some(format!(
             "{}\n{}",
             path.display(),
-            error.diagnostic(self.locale)
+            notice.error.diagnostic(self.locale)
         ))
     }
 
@@ -5590,64 +5767,86 @@ impl Workspace {
     }
 
     fn reload_skin(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.scan_skin_directory(window.appearance(), window.scale_factor(), cx);
+    }
+
+    fn scan_skin_directory(
+        &mut self,
+        appearance: WindowAppearance,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self.data_root.clone() else {
             return;
         };
+        if !self.skin_scan_queue.begin(appearance, scale) {
+            return;
+        }
         let config = self.theme_config.clone();
-        let request = self.skins.request(&config, window.appearance());
-        let scale = window.scale_factor();
+        let request = self.skins.request(&config, appearance);
         let load = cx
             .background_executor()
             .spawn(async move { request.scan(&root, scale) });
         cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |this, cx| {
-                if config != this.theme_config {
-                    return;
+                let pending = this.skin_scan_queue.finish();
+                if config == this.theme_config {
+                    this.finish_skin_scan(result, cx);
                 }
-                match this.skins.apply(result) {
-                    SkinLoadOutcome::Stale => return,
-                    SkinLoadOutcome::Ready {
-                        changed,
-                        removed_skin,
-                    } => {
-                        if removed_skin.is_some() && removed_skin == this.theme_config.active_skin {
-                            this.clear_missing_skin_selection();
-                        }
-                        if changed {
-                            this.apply_theme_palette(cx);
-                        }
-                    }
-                    SkinLoadOutcome::Failed => {
-                        if let Some(error) = this.skins.last_reload_error() {
-                            eprintln!("Reload skin: {error}");
-                        }
-                        // A broken replacement can recover in place as long as
-                        // this ID has a previously validated snapshot.
-                        if this.skin().id != this.theme_config.active_skin {
-                            this.clear_missing_skin_selection();
-                            let window = this.main_theme_window;
-                            let owner = cx.weak_entity();
-                            cx.defer(move |cx| {
-                                let _ = window.update(cx, |_, window, cx| {
-                                    let _ =
-                                        owner.update(cx, |this, cx| this.reload_skin(window, cx));
-                                });
-                            });
-                        }
-                    }
+                if let Some((appearance, scale)) = pending {
+                    this.scan_skin_directory(appearance, scale, cx);
                 }
-                this.sync_appearance_settings(true, cx);
-                cx.notify();
             });
         })
         .detach();
     }
 
-    fn clear_missing_skin_selection(&mut self) {
-        self.theme_config.active_skin = None;
+    fn finish_skin_scan(
+        &mut self,
+        result: matou_native_desktop::skin_engine::SkinLoadResult,
+        cx: &mut Context<Self>,
+    ) {
+        match self.skins.apply(result) {
+            SkinLoadOutcome::Stale => return,
+            SkinLoadOutcome::Ready {
+                changed,
+                removed_skin,
+            } => {
+                if removed_skin.is_some() {
+                    self.restore_skin_selection(None);
+                    self.skin_failure = None;
+                    self.show_toast(self.locale.text(
+                        "当前皮肤文件已移除，已自动切回官方默认外观",
+                        "The current skin file was removed. Matou restored the official appearance.",
+                    ), cx);
+                } else {
+                    SkinFailureNotice::clear_after_success(&mut self.skin_failure, &self.theme_config);
+                }
+                if changed {
+                    self.apply_theme_palette(cx);
+                }
+            }
+            SkinLoadOutcome::Failed => {
+                let attempted_id = self.theme_config.active_skin.clone();
+                let previous_id = self.skin().id.clone();
+                if previous_id != attempted_id {
+                    self.restore_skin_selection(previous_id);
+                }
+                if let (Some(id), Some(error)) = (attempted_id, self.skins.last_reload_error().cloned()) {
+                    eprintln!("Reload skin {id}: {error}");
+                    SkinFailureNotice::record(&mut self.skin_failure, id, error, &self.theme_config);
+                }
+            }
+        }
+        self.sync_appearance_settings(true, cx);
+        cx.notify();
+    }
+
+    fn restore_skin_selection(&mut self, active_skin: Option<String>) {
+        self.theme_config.active_skin = active_skin;
         if let Err(error) = self.persist_skin_config(&self.theme_config) {
-            eprintln!("Clear unavailable skin selection: {error}");
+            eprintln!("Restore working skin selection: {error}");
         }
     }
 
@@ -16002,6 +16201,110 @@ impl Workspace {
         }
     }
 
+    fn skin_failure_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let notice = self
+            .skin_failure
+            .as_ref()
+            .filter(|notice| !notice.dismissed)?;
+        let root = self.data_root.as_ref()?;
+        let diagnostic = notice.error.diagnostic(self.locale);
+        let title = notice.title(self.skin().id.as_deref(), self.locale);
+        let summary = diagnostic.lines().next().unwrap_or_default().to_owned();
+        let path = skins_directory(root).join(format!("{}.{SKIN_EXTENSION}", notice.id));
+        let repair = skin_repair_prompt(root, &path, &diagnostic, self.locale);
+        let button = |id: &'static str, label| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .flex_none()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgba(safety_colors::BORDER))
+                .bg(rgba(safety_colors::BACKGROUND))
+                .text_color(rgba(safety_colors::INK))
+                .hover(|button| button.bg(rgba(safety_colors::HOVER)))
+                .cursor_pointer()
+                .child(label)
+        };
+        let copy = self.button(
+            button(
+                "skin-error-copy",
+                self.locale
+                    .text("复制报错发给 Agent", "Copy error for Agent"),
+            ),
+            &self.control_focus["skin-error-copy"],
+            move |this, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(repair.clone()));
+                this.show_toast(this.locale.text("皮肤报错已复制", "Skin error copied"), cx);
+            },
+            cx,
+        );
+        let restore = self.skin().is_custom.then(|| {
+            self.button(
+                button(
+                    "skin-error-restore",
+                    self.locale
+                        .text("切回官方默认", "Restore official appearance"),
+                ),
+                &self.control_focus["skin-error-restore"],
+                |this, _, cx| this.save_theme(ThemePreference::System, cx),
+                cx,
+            )
+        });
+        let close = self.button(
+            button("skin-error-close", self.locale.text("关闭", "Close")),
+            &self.control_focus["skin-error-close"],
+            |this, _, cx| {
+                if let Some(notice) = &mut this.skin_failure {
+                    notice.dismissed = true;
+                }
+                cx.notify();
+            },
+            cx,
+        );
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(6.))
+                .bg(rgba(safety_colors::BACKGROUND))
+                .text_color(rgba(safety_colors::INK))
+                .text_size(px(12.))
+                .border_b_1()
+                .border_color(rgba(safety_colors::BORDER))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(div().truncate().child(summary)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(copy)
+                        .children(restore)
+                        .child(close),
+                ),
+        )
+    }
+
     fn read_only_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let state = self.read_only.as_ref()?;
         let phase = self.commands.connection();
@@ -22892,6 +23195,7 @@ impl Render for Workspace {
                                 stage
                             })
                             .children(self.read_only_banner(cx))
+                            .children(self.skin_failure_banner(cx))
                             .child(carousel)
                             .when(!showing_board, |stage| {
                                 stage
