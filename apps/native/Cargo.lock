@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "matou-native-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -3258,7 +3258,7 @@ dependencies = [
 
 [[package]]
 name = "matou-native-desktop"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "matou-native-runtime"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -3322,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "matou-native-terminal"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64",
