@@ -3487,24 +3487,74 @@ fn packaging_commands(destination: &str) -> (String, String) {
     (posix, powershell)
 }
 
+fn export_packaging_command(is_windows: bool) -> &'static str {
+    if is_windows {
+        r#"& {
+  $outDir = [Environment]::GetFolderPath('Desktop') # 若用户指定了保存目录则替换此处
+  $dest = Join-Path $outDir '<slug>.matouskin'
+  if ([IO.Directory]::Exists($dest)) { throw "Skin destination is a directory: $dest" }
+  $tmp = Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.matouskin-' + [guid]::NewGuid() + '.zip')
+  try {
+    Compress-Archive -Path .\* -DestinationPath $tmp -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $dest -Force
+  } finally {
+    if ([IO.File]::Exists($tmp)) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+  }
+}"#
+    } else {
+        r#"out_dir="$HOME/Desktop" # 若用户指定了保存目录则替换此处
+dest="$out_dir/<slug>.matouskin"
+(
+  [ ! -d "$dest" ] || { printf '%s\n' "Skin destination is a directory: $dest" >&2; exit 1; }
+  tmp=$(mktemp -d "${dest%/*}/.matouskin.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  zip -q -X -D -r "$tmp/skin.zip" . -x '*.DS_Store' '*/.DS_Store' '__MACOSX/*' '*/__MACOSX/*' '*.matouskin' &&
+    [ -f "$tmp/skin.zip" ] && [ ! -d "$dest" ] && mv -f "$tmp/skin.zip" "$dest"
+)"#
+    }
+}
+
+fn export_packaging_command_en(is_windows: bool) -> &'static str {
+    if is_windows {
+        r#"& {
+  $outDir = [Environment]::GetFolderPath('Desktop') # Replace with the user's chosen folder if specified
+  $dest = Join-Path $outDir '<slug>.matouskin'
+  if ([IO.Directory]::Exists($dest)) { throw "Skin destination is a directory: $dest" }
+  $tmp = Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.matouskin-' + [guid]::NewGuid() + '.zip')
+  try {
+    Compress-Archive -Path .\* -DestinationPath $tmp -ErrorAction Stop
+    Move-Item -LiteralPath $tmp -Destination $dest -Force
+  } finally {
+    if ([IO.File]::Exists($tmp)) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+  }
+}"#
+    } else {
+        r#"out_dir="$HOME/Desktop" # Replace with the user's chosen folder if specified
+dest="$out_dir/<slug>.matouskin"
+(
+  [ ! -d "$dest" ] || { printf '%s\n' "Skin destination is a directory: $dest" >&2; exit 1; }
+  tmp=$(mktemp -d "${dest%/*}/.matouskin.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  zip -q -X -D -r "$tmp/skin.zip" . -x '*.DS_Store' '*/.DS_Store' '__MACOSX/*' '*/__MACOSX/*' '*.matouskin' &&
+    [ -f "$tmp/skin.zip" ] && [ ! -d "$dest" ] && mv -f "$tmp/skin.zip" "$dest"
+)"#
+    }
+}
+
 pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> String {
     let spec = display_path(data_root, Some(SKIN_SPEC_FILE));
-    let destination = display_path(data_root, Some("<slug>.matouskin"));
-    let (posix, powershell) = packaging_commands(&destination);
-    let command = if windows_absolute(&destination) {
-        powershell
-    } else {
-        posix
-    };
+    let is_windows = windows_absolute(&spec);
     match locale {
-        InterfaceLocale::Chinese => format!(
-            r#"请先阅读码头（Matou）的皮肤制作规范：
+        InterfaceLocale::Chinese => {
+            let command = export_packaging_command(is_windows);
+            format!(
+                r#"请先阅读码头（Matou）的皮肤制作规范：
 {spec}
 
 接下来请你陪我一起制作一套原创的码头自定义皮肤：
 
-第 1 步 · 先对齐风格
-如果我还没说清，先用 2~3 个简短问题确认我的喜好（想要的主题/作品风格、工作台和终端偏好浅纸面还是深沉浸、是否准备了参考图或由你生成配套插画）；如果我已经给了参考图或明确描述，直接出简短的配色与构图方案让我确认后就开干。
+第 1 步 · 先对齐风格与保存位置
+如果我还没说清，先用 2~3 个简短问题确认我的喜好（想要的主题/作品风格、工作台和终端偏好浅纸面还是深沉浸、是否准备了参考图或由你生成配套插画，以及皮肤包保存到哪个目录——如果我没特别指定，就默认保存到桌面）；如果我已经给了参考图或明确描述，直接出简短的配色与构图方案让我确认后就开干。
 
 第 2 步 · 制作与防翻车检查
 - 给皮肤起一个简短有氛围的 name（建议 4～14 字，避免版本号或测试字样）——它会直接用作皮肤列表名称和晒图海报大标题；同时在 palette_summary 填好 5 个代表色，用于快捷色点与海报底栏色卡；
@@ -3513,22 +3563,24 @@ pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> Str
 - 如果包含人物、枝叶、海浪、纹理等插画，请做好干净透明边缘（无白边、无文字残影），严禁对具象插画使用 fit: "fill"（改用单边尺寸、contain 或 cover + focal_point）；
 - 同时填好旧版兼容色与新版扩展，确保导入体检 0 报错。
 
-第 3 步 · 原子落盘并陪我微调
-用符合规范的小写 ID 替换 <slug>，在只含皮肤文件的暂存目录运行下面的命令原子写入：
-{destination}
+第 3 步 · 打包输出并引导我导入体验
+请不要直接写入码头的内部皮肤目录，以免跳过码头的导入体检界面。用符合规范的小写 ID 替换 <slug>，把皮肤包保存到我指定的目录（未指定时默认桌面），在只含皮肤文件的暂存目录运行下面的命令打包：
 {command}
 
-如果当前终端可用 mt，打包后先运行 mt skin check "{destination}"，确认 0 报错、0 拉伸告警。
-首次落盘不会自动切换外观。写完后告诉我真实文件路径和自检结果，并提醒我先点码头顶栏右上角的调色盘图标，选中「<皮肤显示名>」启用。启用后我会查看工作台、设置页、通知抽屉和账户弹窗；你再覆写同一个 <slug>.matouskin，码头就会热重载，直到我们调到满意为止。"#
-        ),
-        InterfaceLocale::English => format!(
-            r#"Read Matou’s skin authoring guide first:
+如果当前终端可用 mt，打包后先运行 mt skin check "<最终文件路径>"，确认 0 报错、0 拉伸告警。
+完成后告诉我最终文件路径和自检结果，并提醒我把这个 .matouskin 文件拖进码头的「设置 › 外观与皮肤」（或点击「导入皮肤」），走完整体检后应用。我会依次查看工作台、设置页、通知抽屉和账户弹窗的效果；需要微调时你更新同一个 .matouskin 文件，我再拖进去覆盖导入，直到满意为止。"#
+            )
+        }
+        InterfaceLocale::English => {
+            let command = export_packaging_command_en(is_windows);
+            format!(
+                r#"Read Matou’s skin authoring guide first:
 {spec}
 
 Help me create an original custom skin for Matou.
 
-Step 1 · Agree on a style
-If I haven’t already given you a direction, ask two or three short questions about the theme or art style, whether I prefer a light paper-like workspace and terminal or a dark immersive one, and whether I have references or want you to generate matching artwork. If I have given you references or a clear description, propose a short color and composition plan for me to approve before you start.
+Step 1 · Agree on style and output folder
+If I haven’t already given you a direction, ask two or three short questions about the theme or art style, whether I prefer a light paper-like workspace and terminal or a dark immersive one, whether I have references or want you to generate matching artwork, and which folder to save the skin pack to (default to my Desktop if I don’t specify one). If I have given you references or a clear description, propose a short color and composition plan for me to approve before you start.
 
 Step 2 · Build and check the skin
 - Pick a short, evocative name (avoid version numbers or test labels) — it is displayed in the skin list and rendered as the large headline on the showcase poster. Also provide 5 representative colors in palette_summary for the switcher swatches and poster footer bar.
@@ -3537,14 +3589,14 @@ Step 2 · Build and check the skin
 - If you include characters, foliage, waves, or textures, use clean transparent edges with no white halos or leftover lettering. Avoid fit: "fill" on recognizable artwork. Set one dimension, use contain, or use cover with focal_point.
 - Fill in both the legacy-compatible colors and the newer extensions, and verify that the pack imports with zero errors.
 
-Step 3 · Write the pack atomically and refine it with me
-Replace <slug> with a valid lowercase ID. From a staging directory containing only the skin files, run the command to write the pack atomically:
-{destination}
+Step 3 · Package the skin and hand off for import review
+Do not write directly into Matou’s internal skins directory so the pack goes through Matou’s import inspection UI. Replace <slug> with a valid lowercase ID, save the pack to my chosen folder (defaulting to Desktop), and run this command from a staging directory containing only the skin files:
 {command}
 
-If mt is available in this terminal, run mt skin check "{destination}" after packaging and confirm zero errors and zero stretch warnings.
-Publishing a new skin for the first time leaves the current appearance in place. Report the actual file path and your checks, and ask me to click the palette icon at the top right of Matou and select “<skin display name>” to enable it. Then I’ll review the workspace, Settings, notification drawer, and account popover. Overwrite the same <slug>.matouskin to trigger hot reload for each revision until we’re happy with it."#
-        ),
+If mt is available in this terminal, run mt skin check "<output file path>" after packaging and confirm zero errors and zero stretch warnings.
+When done, share the output file path and your audit results, and ask me to drag the .matouskin file into Matou’s Settings › Appearance & Skins (or click Import Skin) to inspect and apply it. I’ll review the workspace, Settings, notification drawer, and account popover; for revisions, update the same .matouskin file so I can re-import and overwrite it until we’re happy."#
+            )
+        }
     }
 }
 
@@ -4459,28 +4511,32 @@ mod tests {
                 && doc.contains("38px")
         );
         assert!(doc.contains("`mt skin check <path.matouskin>`"));
-        let destination = custom.join("skins").join("<slug>.matouskin");
+        let internal_destination = custom.join("skins").join("<slug>.matouskin");
         for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
             let prompt = build_agent_skin_prompt(&custom, locale);
             assert!(prompt.contains(path.to_str().unwrap()));
-            assert!(prompt.contains(destination.to_str().unwrap()));
+            assert!(
+                !prompt.contains(internal_destination.to_str().unwrap()),
+                "prompt must not tell agents to write directly into the internal skins directory"
+            );
+            assert!(prompt.contains("$HOME/Desktop"));
             assert!(prompt.contains("mktemp -d"));
             assert!(prompt.contains("4.5:1"));
             assert!(prompt.contains("focal_point"));
             assert!(prompt.contains("mt skin check"));
-            assert!(prompt.contains(locale.text("调色盘图标", "palette icon")));
-            let (first, second, third, reload) = match locale {
-                InterfaceLocale::Chinese => ("第 1 步", "第 2 步", "第 3 步", "热重载"),
-                InterfaceLocale::English => ("Step 1", "Step 2", "Step 3", "hot reload"),
+            assert!(prompt.contains(locale.text("导入皮肤", "Import Skin")));
+            let (first, second, third, import_step) = match locale {
+                InterfaceLocale::Chinese => ("第 1 步", "第 2 步", "第 3 步", "导入皮肤"),
+                InterfaceLocale::English => ("Step 1", "Step 2", "Step 3", "Import Skin"),
             };
             assert!(prompt.find(first).unwrap() < prompt.find(second).unwrap());
             assert!(prompt.find(second).unwrap() < prompt.find(third).unwrap());
-            assert!(prompt.find(third).unwrap() < prompt.find(reload).unwrap());
+            assert!(prompt.find(third).unwrap() < prompt.find(import_step).unwrap());
             let windows = build_agent_skin_prompt(Path::new(r"C:\Matou Data"), locale);
             assert!(windows.contains(r"C:\Matou Data\skins\SKIN_SPEC.md"));
-            assert!(windows.contains(r"C:\Matou Data\skins\<slug>.matouskin"));
+            assert!(!windows.contains(r"C:\Matou Data\skins\<slug>.matouskin"));
+            assert!(windows.contains("GetFolderPath('Desktop')"));
             assert!(windows.contains("Compress-Archive"));
-            assert!(windows.contains("[IO.File]::Replace"));
         }
     }
 
