@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,7 @@ pub(super) struct ProjectCatalogRequest {
     pub cwd: String,
     pub workspace_root: Option<String>,
     pub operation: ProjectSessionCatalogOperation,
+    pub title_overrides: HashMap<String, String>,
 }
 
 impl ProjectCatalogRequest {
@@ -90,7 +91,7 @@ impl ProjectCatalogRequest {
     }
 
     pub fn run(
-        &self,
+        &mut self,
         codex: &mut codex_catalog::Catalog,
         dsh: Option<&mut dsh_catalog::DshSessionCatalog>,
         antigravity: &mut antigravity_catalog::Catalog,
@@ -101,6 +102,8 @@ impl ProjectCatalogRequest {
         let scope = self.scope()?;
         let cwd = self.cwd.as_str();
         let path = Path::new(cwd);
+        let title_overrides = std::mem::take(&mut self.title_overrides);
+        let title_for_session = |id: &str| title_overrides.get(id).cloned();
         let mut value = match (&self.operation, self.provider) {
             (
                 List {
@@ -119,6 +122,7 @@ impl ProjectCatalogRequest {
                             full_text: false,
                             offset: *offset,
                             limit: *limit,
+                            title_overrides,
                         },
                     )
                     .map_err(|error| anyhow!(error))?;
@@ -143,6 +147,7 @@ impl ProjectCatalogRequest {
                             scope: dsh_catalog::SearchScope::Metadata,
                             offset: *offset,
                             limit: *limit,
+                            title_for_session: Some(&title_for_session),
                             ..Default::default()
                         }
                     )?
@@ -162,6 +167,7 @@ impl ProjectCatalogRequest {
                     scope: antigravity_catalog::SearchScope::Metadata,
                     offset: offset.unwrap_or_default(),
                     limit: *limit,
+                    title_for_session: Some(&title_for_session),
                     ..Default::default()
                 },
             )?),

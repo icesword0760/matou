@@ -1,6 +1,6 @@
 //! Persistent lifecycle of sessions and their process runs.
 use crate::fork_source::{self, ForkBinding, RestoreFailure};
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -1110,6 +1110,80 @@ pub fn catalog_binding_owners(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+pub fn provider_session_manual_titles(
+    db: &Connection,
+    provider: &str,
+) -> Result<HashMap<String, String>> {
+    read_provider_session_manual_titles(db, provider, None)
+}
+
+pub fn provider_session_manual_title(
+    db: &Connection,
+    provider: &str,
+    provider_session_id: &str,
+) -> Result<Option<String>> {
+    Ok(
+        read_provider_session_manual_titles(db, provider, Some(provider_session_id))?
+            .into_values()
+            .next(),
+    )
+}
+
+fn read_provider_session_manual_titles(
+    db: &Connection,
+    provider: &str,
+    provider_session_id: Option<&str>,
+) -> Result<HashMap<String, String>> {
+    let mut query = db.prepare(
+        "WITH bindings AS (
+             SELECT CASE WHEN binding.provider = 'codex' THEN lower(binding.provider_session_id)
+                         ELSE binding.provider_session_id END AS provider_id,
+                 binding.metadata_json, binding.resume_state, session.kind,
+                 session.title, session.title_source, binding.updated_at, binding.id,
+                 CASE WHEN binding.resume_state IN ('available', 'resumed')
+                           AND binding.invalidated_at IS NULL AND binding.user_exited_at IS NULL
+                           AND session.archived_at IS NULL AND session.kind = binding.provider
+                      THEN 0 ELSE 1 END AS inactive
+             FROM provider_bindings AS binding
+             JOIN sessions AS session ON session.id = binding.session_id
+             WHERE binding.provider = ?1 AND binding.provider_session_id <> ''
+         ), ranked AS (
+             SELECT *, row_number() OVER (
+                 PARTITION BY provider_id ORDER BY inactive, updated_at DESC, id DESC
+             ) AS rank
+             FROM bindings
+             WHERE ?2 IS NULL OR provider_id = CASE WHEN ?1 = 'codex' THEN lower(?2) ELSE ?2 END
+         )
+         SELECT provider_id, metadata_json, resume_state, kind, title, title_source
+         FROM ranked WHERE rank = 1",
+    )?;
+    let mut rows = query.query(params![provider, provider_session_id])?;
+    let mut titles = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get("metadata_json")?;
+        let metadata: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let title: Option<String> = if let Some(value) = metadata.get("manualTitle") {
+            value.as_str().map(str::to_owned)
+        } else {
+            let state: String = row.get("resume_state")?;
+            let kind: String = row.get("kind")?;
+            let source: Option<String> = row.get("title_source")?;
+            if matches!(state.as_str(), "available" | "resumed")
+                && kind == provider
+                && source.as_deref() == Some("manual")
+            {
+                Some(row.get("title")?)
+            } else {
+                None
+            }
+        };
+        if let Some(title) = title.as_deref().map(trim).filter(|title| !title.is_empty()) {
+            titles.insert(row.get("provider_id")?, title.to_owned());
+        }
+    }
+    Ok(titles)
+}
+
 pub fn ensure_codex_catalog_available(
     db: &Connection,
     session_id: &str,
@@ -1181,6 +1255,10 @@ struct CatalogRollback {
     source_binding: Option<String>,
     target_kind: String,
     target_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_title_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_provider_title: Option<String>,
     target_status: String,
     target_work_status: String,
     target_activity: i64,
@@ -1293,6 +1371,15 @@ pub fn load_provider_catalog_binding_with_rollback(
             "Card has an unconfirmed fork"
         );
 
+        let manual_title = provider_session_manual_title(tx, provider, input.provider_session_id)?;
+        let title = manual_title.as_deref().unwrap_or(input.title);
+        let title_source = if manual_title.is_some() {
+            "manual"
+        } else {
+            "auto"
+        };
+        let provider_title = (!trim(input.title).is_empty()).then_some(input.title);
+
         let expected_source = replacement
             .as_ref()
             .and_then(|replacement| replacement.takeover_from);
@@ -1309,6 +1396,26 @@ pub fn load_provider_catalog_binding_with_rollback(
         };
         if provider == "codex" {
             ensure_codex_catalog_available(tx, input.session_id, input.provider_session_id)?;
+        }
+        // A legacy title still lives on the card. Keep it on the old binding
+        // before the card changes conversations.
+        let previous_title = trim(&session.title);
+        if session.title_source.as_deref() == Some("manual")
+            && !previous_title.is_empty()
+            && let Some(binding) = current_catalog_binding(tx, &session)?
+            && !trim(&binding.provider_session_id).is_empty()
+            && binding.metadata.get("manualTitle").is_none()
+            && (session.kind != provider
+                || binding.provider_session_id != input.provider_session_id)
+        {
+            tx.execute(
+                "UPDATE provider_bindings SET metadata_json = ?
+                 WHERE id = ? AND resume_state IN ('available', 'resumed')",
+                params![
+                    manual_binding_metadata(binding.metadata, Some(previous_title))?,
+                    binding.id
+                ],
+            )?;
         }
         let existing: Option<(String, String)> = tx
             .query_row(
@@ -1327,6 +1434,11 @@ pub fn load_provider_catalog_binding_with_rollback(
         metadata.remove("restoreFailure");
         metadata.remove("provisional");
         metadata.remove("lastHookEvent");
+        if let Some(title) = &manual_title {
+            metadata.insert("manualTitle".into(), json!(title));
+        } else {
+            metadata.remove("manualTitle");
+        }
         if provider != "claude-code" || metadata.get("modelSelection") != Some(&json!("exact")) {
             if let Some(model) = input.model {
                 metadata.insert("model".into(), json!(model));
@@ -1399,6 +1511,8 @@ pub fn load_provider_catalog_binding_with_rollback(
                 source_binding,
                 target_kind: session.kind.clone(),
                 target_title: session.title.clone(),
+                target_title_source: session.title_source.clone(),
+                target_provider_title: session.provider_title.clone(),
                 target_status: session.status.clone(),
                 target_work_status,
                 target_activity: session.last_activity_at,
@@ -1447,12 +1561,11 @@ pub fn load_provider_catalog_binding_with_rollback(
             ],
         )?;
         tx.execute(
-            "UPDATE sessions SET kind = ?,
-                 title = CASE WHEN ? = 'antigravity' AND title_source = 'manual' THEN title ELSE ? END,
+            "UPDATE sessions SET kind = ?, title = ?, title_source = ?, provider_title = ?,
                  status = 'starting',
                  work_status = 'starting', updated_at = ?, last_activity_at = ?, version = version + 1
              WHERE id = ?",
-            params![provider, provider, input.title, now, now, input.session_id],
+            params![provider, title, title_source, provider_title, now, now, input.session_id],
         )?;
         let mut payload = json!({
             "sessionId": input.session_id, "provider": provider, "bindingId": binding_id,
@@ -1582,9 +1695,13 @@ fn expire_other_catalog_bindings(
     binding: &str,
     now: i64,
 ) -> Result<()> {
+    // Retiring an already expired binding again would make its historical
+    // title look newer than a later clear on another card.
     db.execute(
         "UPDATE provider_bindings SET resume_state = 'expired', restore_state = 'none',
-            restore_error = NULL, invalidated_at = ?, updated_at = ?
+            restore_error = NULL, invalidated_at = ?,
+            updated_at = CASE WHEN resume_state = 'expired' AND invalidated_at IS NOT NULL
+                              THEN updated_at ELSE ? END
          WHERE session_id = ? AND provider = ? AND id <> ?",
         params![now, now, session, provider, binding],
     )?;
@@ -1674,11 +1791,16 @@ fn rollback_catalog_binding(
     }
     if session.archived_at.is_none() {
         db.execute(
-            "UPDATE sessions SET kind = ?, title = ?, status = ?, work_status = ?,
-                 last_activity_at = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+            "UPDATE sessions SET kind = ?1, title = ?2,
+                 title_source = COALESCE(?3, title_source),
+                 provider_title = CASE WHEN ?3 IS NOT NULL THEN ?4 ELSE provider_title END,
+                 status = ?5, work_status = ?6, last_activity_at = ?7, updated_at = ?8,
+                 version = version + 1 WHERE id = ?9",
             params![
                 rollback.target_kind,
                 rollback.target_title,
+                rollback.target_title_source,
+                rollback.target_provider_title,
                 rollback.target_status,
                 rollback.target_work_status,
                 rollback.target_activity,
@@ -2497,6 +2619,12 @@ fn record_provider_identity(
         metadata.remove("restoreFailure");
         metadata.remove("provisional");
         metadata.insert("lastHookEvent".into(), json!(input.event_name));
+        let title = trim(&session.title);
+        if session.title_source.as_deref() == Some("manual") && !title.is_empty() {
+            metadata.insert("manualTitle".into(), json!(title));
+        } else {
+            metadata.remove("manualTitle");
+        }
         if matches!(provider, "claude-code" | "codex") {
             for (key, observed) in [
                 ("observedUserPrompt", input.event_name == "UserPromptSubmit"),
@@ -2809,6 +2937,7 @@ pub fn rename_session(
                version = version + 1 WHERE id = ?",
             params![title, now, session_id],
         )?;
+        write_manual_binding_title(tx, &before, Some(title), now)?;
         let session = serde_json::to_value(require_session(tx, session_id)?)?;
         events.push(session_event(
             command,
@@ -2819,6 +2948,44 @@ pub fn rename_session(
         ));
         Ok(session)
     })
+}
+
+fn write_manual_binding_title(
+    db: &Connection,
+    session: &Session,
+    title: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    if let Some(binding) = current_catalog_binding(db, session)?
+        .filter(|binding| !trim(&binding.provider_session_id).is_empty())
+    {
+        db.execute(
+            "UPDATE provider_bindings SET metadata_json = ?, updated_at = ? WHERE id = ?",
+            params![
+                manual_binding_metadata(binding.metadata, title)?,
+                now,
+                binding.id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn current_catalog_binding(db: &Connection, session: &Session) -> Result<Option<ProviderBinding>> {
+    match session.kind.as_str() {
+        "claude-code" => claude_binding(db, &session.id),
+        "codex" | "dsh" | "antigravity" => runtime_provider_binding(db, &session.id, &session.kind),
+        _ => Ok(None),
+    }
+}
+
+fn manual_binding_metadata(metadata: Value, title: Option<&str>) -> Result<String> {
+    let mut metadata = match metadata {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    metadata.insert("manualTitle".into(), json!(title));
+    Ok(serde_json::to_string(&metadata)?)
 }
 
 pub fn observe_codex_title(
@@ -2929,6 +3096,7 @@ pub fn restore_codex_title(
         .filter(|title| !title.is_empty())
     {
         return execute(db, command, now, |tx, events| {
+            write_manual_binding_title(tx, &before, None, now)?;
             write_provider_title(tx, command, events, &before, title, false, now)
         })
         .map(Some);
@@ -2942,6 +3110,7 @@ pub fn restore_codex_title(
                  version = version + 1 WHERE id = ?",
             params![title, now, session_id],
         )?;
+        write_manual_binding_title(tx, &before, None, now)?;
         let session = serde_json::to_value(require_session(tx, session_id)?)?;
         events.push(session_event(
             command,
@@ -3145,7 +3314,10 @@ fn trim(text: &str) -> &str {
 mod tests {
     use super::*;
     use crate::{
-        hierarchy::{BootstrapWindowInput, HierarchyIds, bootstrap_window},
+        hierarchy::{
+            BootstrapWindowInput, HierarchyIds, bootstrap_window,
+            canvas::{CanvasIds, CanvasMessages, CreateShellSiblingInput, create_shell_sibling},
+        },
         storage::{configure_connection, migrate},
     };
 
@@ -3203,6 +3375,219 @@ mod tests {
         Ok(db)
     }
 
+    fn load_titled_conversation(
+        db: &mut Connection,
+        provider: &str,
+        session_id: &str,
+        provider_session_id: &str,
+        title: &str,
+        now: i64,
+    ) -> Result<()> {
+        let cwd = require_session(db, session_id)?.cwd;
+        load_provider_catalog_binding(
+            db,
+            &command(&format!("load-{now}")),
+            &ClaudeCatalogLoad {
+                binding_id: &format!("binding-{now}"),
+                session_id,
+                scene_id: "scene",
+                cwd: &cwd,
+                provider_session_id,
+                title,
+                model: None,
+                permission_mode: "default",
+            },
+            provider,
+            false,
+            now,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn manual_catalog_titles_follow_conversations_across_rebinding_and_archive() -> Result<()> {
+        for provider in ["claude-code", "codex", "dsh", "antigravity"] {
+            let mut db = shell_session_fixture(Connection::open_in_memory()?)?;
+            create_shell_sibling(
+                &mut db,
+                &command("create-sibling"),
+                &CreateShellSiblingInput {
+                    window_id: "window".into(),
+                    scene_id: "scene".into(),
+                    source_session_id: "session".into(),
+                    parent_session_id: None,
+                    execution_context_id: None,
+                    title: None,
+                    navigation: None,
+                    now: 3,
+                },
+                &CanvasIds {
+                    scene_id: "scene".into(),
+                    root_node_id: "sibling-root".into(),
+                    secondary_node_id: "sibling-secondary".into(),
+                    session_id: "sibling".into(),
+                    mount_id: "sibling-mount".into(),
+                    relation_id: "sibling-relation".into(),
+                },
+                &CanvasMessages {
+                    new_canvas: "Canvas",
+                    duplicate_scene_name: "Duplicate canvas",
+                    workspace_path_invalid: "Invalid workspace path",
+                    detached_session_must_return: "Return detached session to the canvas",
+                },
+                3,
+            )?;
+            let lookup = |db: &Connection, id| provider_session_manual_title(db, provider, id);
+            load_titled_conversation(&mut db, provider, "session", "first", "Original", 4)?;
+            rename_session(
+                &mut db,
+                &command("rename-first"),
+                "session",
+                " 制作皮肤 ",
+                5,
+                5,
+            )?;
+            assert_eq!(lookup(&db, "first")?.as_deref(), Some("制作皮肤"));
+            // Simulate an upgrade from a database that renamed only the card.
+            db.execute(
+                "UPDATE provider_bindings
+                 SET metadata_json = json_remove(metadata_json, '$.manualTitle')
+                 WHERE id = 'binding-4'",
+                [],
+            )?;
+
+            load_titled_conversation(&mut db, provider, "session", "second", "Another", 6)?;
+            let auto = require_session(&db, "session")?;
+            assert_eq!(auto.title, "Another");
+            assert_eq!(auto.title_source.as_deref(), Some("auto"));
+            assert_eq!(auto.provider_title.as_deref(), Some("Another"));
+            rename_session(
+                &mut db,
+                &command("rename-second"),
+                "session",
+                "登录重构",
+                7,
+                7,
+            )?;
+            assert_eq!(
+                provider_session_manual_titles(&db, provider)?,
+                HashMap::from([
+                    ("first".into(), "制作皮肤".into()),
+                    ("second".into(), "登录重构".into()),
+                ])
+            );
+            load_titled_conversation(&mut db, provider, "sibling", "first", "Original", 9)?;
+            let reloaded = require_session(&db, "sibling")?;
+            assert_eq!(reloaded.title, "制作皮肤");
+            assert_eq!(reloaded.title_source.as_deref(), Some("manual"));
+            assert_eq!(reloaded.provider_title.as_deref(), Some("Original"));
+
+            restore_codex_title(&mut db, &command("clear"), "sibling", 10)?;
+            assert_eq!(lookup(&db, "first")?, None);
+            archive_session(&mut db, &command("archive-sibling"), "sibling", 11, 11)?;
+            assert_eq!(lookup(&db, "first")?, None);
+            assert_eq!(lookup(&db, "second")?.as_deref(), Some("登录重构"));
+            let metadata: String = db.query_row(
+                "SELECT metadata_json FROM provider_bindings WHERE id = 'binding-9'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&metadata)?.get("manualTitle"),
+                Some(&Value::Null)
+            );
+            load_titled_conversation(&mut db, provider, "session", "third", "Third", 12)?;
+            assert_eq!(lookup(&db, "first")?, None);
+            rename_session(
+                &mut db,
+                &command("rename-third"),
+                "session",
+                "历史标题",
+                13,
+                13,
+            )?;
+            archive_session(&mut db, &command("archive"), "session", 14, 14)?;
+            assert_eq!(lookup(&db, "third")?.as_deref(), Some("历史标题"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_provider_identity_keeps_a_manually_named_card_title() -> Result<()> {
+        for profile in [
+            LaunchProfile::ClaudeCode,
+            LaunchProfile::Codex,
+            LaunchProfile::Dsh,
+            LaunchProfile::Antigravity,
+        ] {
+            let mut db = shell_session_fixture(Connection::open_in_memory()?)?;
+            promote_shell_to_agent(&mut db, &command("promote"), "session", profile, 3)?;
+            rename_session(&mut db, &command("rename"), "session", " 制作皮肤 ", 4, 4)?;
+            start_claude_run(&mut db, "run", "generation", 5)?;
+            record_provider_identity(
+                &mut db,
+                &command("bind"),
+                &ProviderIdentity {
+                    binding_id: "binding",
+                    session_id: "session",
+                    run_id: "run",
+                    generation: "generation",
+                    provider_session_id: "first",
+                    expected_id: None,
+                    launch_metadata: &Value::Null,
+                    observed_metadata: &Value::Null,
+                    event_name: "SessionStart",
+                    first_for_run: true,
+                },
+                profile.kind(),
+                None,
+                6,
+            )?;
+            let binding = runtime_provider_binding(&db, "session", profile.kind())?.unwrap();
+            assert_eq!(binding.metadata["manualTitle"], "制作皮肤");
+            assert_eq!(require_session(&db, "session")?.provider_title, None);
+            restore_codex_title(&mut db, &command("clear-to-default"), "session", 7)?;
+            let binding = runtime_provider_binding(&db, "session", profile.kind())?.unwrap();
+            assert_eq!(binding.metadata.get("manualTitle"), Some(&Value::Null));
+            assert_eq!(
+                provider_session_manual_title(&db, profile.kind(), "first")?,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_title_lookup_distinguishes_legacy_titles_from_explicit_clears() -> Result<()> {
+        let mut db = shell_session_fixture(Connection::open_in_memory()?)?;
+        load_titled_conversation(&mut db, "codex", "session", "First-ID", "Original", 3)?;
+        db.execute(
+            "UPDATE sessions SET title = '  Legacy title  ', title_source = 'manual' WHERE id = 'session'",
+            [],
+        )?;
+        let lookup = || provider_session_manual_title(&db, "codex", "fIrSt-Id");
+        assert_eq!(lookup()?.as_deref(), Some("Legacy title"));
+        assert_eq!(
+            provider_session_manual_titles(&db, "codex")?["first-id"],
+            "Legacy title"
+        );
+        db.execute("UPDATE provider_bindings SET resume_state = 'expired'", [])?;
+        assert_eq!(lookup()?, None);
+        db.execute("UPDATE provider_bindings SET resume_state = 'resumed'", [])?;
+        for metadata in [json!({"manualTitle": null}), json!({"manualTitle": "  "})] {
+            db.execute(
+                "UPDATE provider_bindings SET metadata_json = ?",
+                [metadata.to_string()],
+            )?;
+            assert_eq!(lookup()?, None);
+        }
+        db.execute("UPDATE provider_bindings SET metadata_json = '{broken'", [])?;
+        assert_eq!(lookup()?.as_deref(), Some("Legacy title"));
+        db.pragma_update(None, "query_only", true)?;
+        assert_eq!(lookup()?.as_deref(), Some("Legacy title"));
+        Ok(())
+    }
+
     #[test]
     fn catalog_load_changes_only_target_directory_and_rolls_back_environment() -> Result<()> {
         let workspace_path = test_abs("/workspace");
@@ -3210,6 +3595,14 @@ mod tests {
         let other_worktree = test_abs("/other-worktree");
         for managed in [false, true] {
             let mut db = shell_session_fixture(Connection::open_in_memory()?)?;
+            rename_session(
+                &mut db,
+                &command("rename-target"),
+                "session",
+                "Before load",
+                3,
+                3,
+            )?;
             if managed {
                 db.execute(
                     "INSERT INTO execution_contexts (id, workspace_id, kind, cwd, created_at)
@@ -3262,6 +3655,12 @@ mod tests {
                 4,
             )?;
             let loaded = require_session(&db, "session")?;
+            assert_eq!(loaded.title, "Existing conversation");
+            assert_eq!(loaded.title_source.as_deref(), Some("auto"));
+            assert_eq!(
+                loaded.provider_title.as_deref(),
+                Some("Existing conversation")
+            );
             assert_eq!(loaded.cwd, other_worktree);
             assert_ne!(loaded.execution_context_id, before.execution_context_id);
             let environment = crate::hierarchy::session_environment::binding(&db, "session")?
@@ -3284,6 +3683,9 @@ mod tests {
             assert_eq!(restored.cwd, before.cwd);
             assert_eq!(restored.execution_context_id, before.execution_context_id);
             assert_eq!(restored.kind, before.kind);
+            assert_eq!(restored.title, before.title);
+            assert_eq!(restored.title_source, before.title_source);
+            assert_eq!(restored.provider_title, before.provider_title);
             let environment_after: (String, Option<String>, String) = db.query_row(
                 "SELECT local_execution_context_id, managed_worktree_id, active_target
                  FROM session_environment_bindings WHERE session_id = 'session'",

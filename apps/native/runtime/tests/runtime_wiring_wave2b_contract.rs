@@ -960,6 +960,68 @@ exec /bin/cat
     let card =
         matou_native_core::sessions::get_session(&database, &session)?.context("loaded card")?;
     assert_eq!(Path::new(&card.cwd), linked.canonicalize()?);
+
+    const MANUAL_TITLE: &str = "制作皮肤";
+    send(
+        &host,
+        Command::SetSessionTitle {
+            session_id: session.clone(),
+            title: Some(MANUAL_TITLE.into()),
+        },
+    )?;
+    graph(&host, |graph| {
+        node(graph, &session).is_some_and(|node| node["title"] == MANUAL_TITLE)
+    })?;
+    for (request_id, query, expected) in [(105, MANUAL_TITLE, 1), (106, "needle conversation", 0)] {
+        let list = project(
+            request_id,
+            ProjectSessionCatalogOperation::List {
+                query: query.into(),
+                offset: None,
+                limit: None,
+            },
+        )?;
+        assert_eq!(list["total"], expected, "{list}");
+        if expected == 1 {
+            assert_eq!(list["sessions"][0]["providerSessionId"], "dsh-linked-saved");
+            assert_eq!(list["sessions"][0]["title"], MANUAL_TITLE);
+        }
+    }
+    let direct_list = result(
+        &host,
+        Command::ListDshSessions {
+            request_id: 107,
+            cwd: linked.to_string_lossy().into_owned(),
+            query: MANUAL_TITLE.into(),
+            full_text: false,
+            offset: None,
+            limit: None,
+        },
+        107,
+        "dshSessionListResult",
+    )?;
+    assert_eq!(direct_list["sessions"][0]["title"], MANUAL_TITLE);
+
+    let loaded = result(
+        &host,
+        Command::LoadDshSession {
+            request_id: 108,
+            session_id: session.clone(),
+            provider_session_id: "dsh-linked-saved".into(),
+        },
+        108,
+        "dshSessionLoadResult",
+    )?;
+    assert_eq!(loaded["status"], "queued");
+    let patch = marker(&options.shell_home.join("dsh-patch"), |value| {
+        value.contains("runId:") && !value.contains(&run)
+    })?;
+    let (url, run) = dsh_registration(&patch)?;
+    post(&url, &dsh_ready(&run, &linked, "dsh-linked-saved"))?;
+    let restored = identity(&host, &session, "dsh-linked-saved")?;
+    let card = node(&restored, &session).context("reloaded card")?;
+    assert_eq!(card["title"], MANUAL_TITLE);
+    assert_eq!(card["titleSource"], "manual");
     host.shutdown()
 }
 

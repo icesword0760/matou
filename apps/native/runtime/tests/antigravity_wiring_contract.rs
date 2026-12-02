@@ -664,6 +664,46 @@ fn project_catalog_previews_searches_and_loads_another_worktree() -> Result<()> 
     let card =
         matou_native_core::sessions::get_session(&database, &session)?.context("loaded card")?;
     assert_eq!(Path::new(&card.cwd), linked.canonicalize()?);
+    const MANUAL_TITLE: &str = "制作皮肤";
+    send(
+        &host,
+        Command::SetSessionTitle {
+            session_id: session.clone(),
+            title: Some(MANUAL_TITLE.into()),
+        },
+    )?;
+    graph(&host, |graph| {
+        node(graph, &session)["title"] == MANUAL_TITLE
+    })?;
+    for (request_id, query, expected) in [(105, MANUAL_TITLE, 1), (106, "Linked conversation", 0)] {
+        let list = project(
+            request_id,
+            ProjectSessionCatalogOperation::List {
+                query: query.into(),
+                offset: None,
+                limit: None,
+            },
+        )?;
+        assert_eq!(list["total"], expected, "{list}");
+        if expected == 1 {
+            assert_eq!(list["sessions"][0]["providerSessionId"], SOURCE);
+            assert_eq!(list["sessions"][0]["title"], MANUAL_TITLE);
+        }
+    }
+    let list = reply(
+        &host,
+        Command::ListAntigravitySessions {
+            request_id: 107,
+            cwd: linked.to_string_lossy().into_owned(),
+            query: MANUAL_TITLE.into(),
+            full_text: false,
+            offset: None,
+            limit: None,
+        },
+        107,
+        "antigravitySessionListResult",
+    )?;
+    assert_eq!(list["result"]["sessions"][0]["title"], MANUAL_TITLE);
     host.shutdown()
 }
 
@@ -791,6 +831,17 @@ fn promotion_installs_and_repairs_plugin_and_projects_authenticated_activity() -
     assert_eq!(
         identity(&host, &session, "confirmed")?["providerSessionId"],
         SOURCE
+    );
+    let reloaded = matou_native_core::sessions::get_session(
+        &rusqlite::Connection::open(fixture.data.join("matou.sqlite"))?,
+        &session,
+    )?
+    .context("reloaded card")?;
+    assert_eq!(reloaded.title, "Manual title");
+    assert_eq!(reloaded.title_source.as_deref(), Some("manual"));
+    assert_eq!(
+        reloaded.provider_title.as_deref(),
+        Some("Later automatic title")
     );
     fs::write(&managed_hook, "broken")?;
     assert_eq!(

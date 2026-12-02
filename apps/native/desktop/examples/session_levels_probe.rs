@@ -6277,6 +6277,51 @@ mod probe {
         assert_closed(cx);
 
         open(cx);
+        graph(
+            &fixture,
+            cx,
+            "providerSessionCatalogResults",
+            json!({"cwd":cwd,"sessions":[
+                {"providerSessionId":"renamed","title":"制作皮肤","messageCount":1,
+                 "permissionMode":"default","updatedAt":0,
+                 "loadedBy":{"sessionId":PEER,"title":"制作皮肤"}}
+            ]}),
+            false,
+        );
+        detail("renamed", None, None);
+        graph(
+            &fixture,
+            cx,
+            "providerSessionDetailResults",
+            json!({"cwd":cwd,"providerSessionId":"renamed","title":"原始提示词","events":[],
+                   "page":{"total":0,"hasEarlier":false,"hasLater":false}}),
+            false,
+        );
+        let copy = crate::ui_text::capture(|| draw(window, cx));
+        assert_eq!(
+            copy.iter().filter(|label| *label == "制作皮肤").count(),
+            2,
+            "{copy:?}"
+        );
+        assert!(!copy.iter().any(|label| label == "原始提示词"), "{copy:?}");
+        for (query, rows, selected) in [
+            ("原始提示词", &[][..], None),
+            ("制作皮肤", &["renamed"][..], Some("renamed")),
+        ] {
+            window
+                .update(cx, |view, window, cx| view.loader_filter(query, window, cx))
+                .unwrap();
+            draw(window, cx);
+            list(cx, rows, selected);
+        }
+        window
+            .update(cx, |view, window, cx| view.loader_filter("", window, cx))
+            .unwrap();
+        press(window, cx, "escape");
+        assert_closed(cx);
+        commands(&sink);
+
+        open(cx);
         let linked_cwd = format!("{cwd}/linked-worktree");
         graph(
             &fixture,

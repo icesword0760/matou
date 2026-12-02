@@ -2428,6 +2428,13 @@ impl ShellOwner {
         sessions::rollback_interrupted_catalog_loads(&mut self.connection, now())
     }
 
+    pub(crate) fn provider_session_manual_titles(
+        &self,
+        provider: &str,
+    ) -> Result<HashMap<String, String>> {
+        sessions::provider_session_manual_titles(&self.connection, provider)
+    }
+
     pub(crate) fn catalog_binding_owners(
         &self,
         provider: &str,

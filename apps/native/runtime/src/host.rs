@@ -2227,6 +2227,13 @@ impl RuntimeWiring {
                 "dshSessionListResult",
                 *request_id,
                 (|| {
+                    let titles = owner
+                        .as_deref()
+                        .map(|owner| owner.provider_session_manual_titles("dsh"))
+                        .transpose()
+                        .context("Could not read manual DSH session titles")?
+                        .unwrap_or_default();
+                    let title_for_session = |id: &str| titles.get(id).cloned();
                     Ok(serde_json::to_value(self.catalog()?.list(
                         Path::new(cwd),
                         dsh_catalog::ListOptions {
@@ -2238,6 +2245,7 @@ impl RuntimeWiring {
                             },
                             offset: *offset,
                             limit: *limit,
+                            title_for_session: Some(&title_for_session),
                             ..Default::default()
                         },
                     )?)?)
@@ -2297,6 +2305,13 @@ impl RuntimeWiring {
                 "antigravitySessionListResult",
                 *request_id,
                 (|| {
+                    let titles = owner
+                        .as_deref()
+                        .map(|owner| owner.provider_session_manual_titles("antigravity"))
+                        .transpose()
+                        .context("Could not read manual Antigravity session titles")?
+                        .unwrap_or_default();
+                    let title_for_session = |id: &str| titles.get(id).cloned();
                     Ok(serde_json::to_value(self.antigravity.list(
                         Path::new(cwd),
                         antigravity_catalog::ListOptions {
@@ -2308,6 +2323,7 @@ impl RuntimeWiring {
                             },
                             offset: offset.unwrap_or_default(),
                             limit: *limit,
+                            title_for_session: Some(&title_for_session),
                             ..Default::default()
                         },
                     )?)?)
@@ -6821,13 +6837,26 @@ fn run_writable(
                     workspace_root,
                     operation,
                 } => {
-                    let request = ProjectCatalogRequest {
+                    let mut request = ProjectCatalogRequest {
                         request_id,
                         provider,
                         cwd,
                         workspace_root,
                         operation,
+                        title_overrides: HashMap::new(),
                     };
+                    if request.is_list() {
+                        match owner
+                            .provider_session_manual_titles(provider.kind())
+                            .context("Could not read manual session titles")
+                        {
+                            Ok(titles) => request.title_overrides = titles,
+                            Err(error) => {
+                                catalog_lists.push(request.reply(Err(error)));
+                                continue;
+                            }
+                        }
+                    }
                     if let Err(error) = catalog_requests.try_send(CatalogRequest::Project(request))
                     {
                         let request = match error {
@@ -6854,6 +6883,17 @@ fn run_writable(
                     offset,
                     limit,
                 } => {
+                    let title_overrides = match owner.provider_session_manual_titles("codex") {
+                        Ok(titles) => titles,
+                        Err(_) => {
+                            catalog_lists.push(codex_catalog_result(
+                                request_id,
+                                &cwd,
+                                Err("无法读取 Codex 会话的手动标题"),
+                            ));
+                            continue;
+                        }
+                    };
                     let request = CatalogRequest::CodexList {
                         request_id,
                         cwd: cwd.clone(),
@@ -6862,6 +6902,7 @@ fn run_writable(
                             full_text,
                             offset,
                             limit,
+                            title_overrides,
                         },
                     };
                     if catalog_requests.try_send(request).is_err() {
@@ -7745,6 +7786,9 @@ fn run_writable(
                 }
                 CatalogReply::Index { cwd, result } => {
                     let result = result.and_then(|mut catalog| {
+                        let mut titles = owner
+                            .provider_session_manual_titles("claude-code")
+                            .map_err(|_| "Could not read manual Claude Code session titles")?;
                         let ids: Vec<_> = catalog
                             .entries
                             .iter()
@@ -7755,6 +7799,9 @@ fn run_writable(
                             .map_err(|_| "Could not read provider session bindings")?;
                         for entry in &mut catalog.entries {
                             entry.loaded_by = owners.remove(&entry.provider_session_id);
+                            if let Some(title) = titles.remove(&entry.provider_session_id) {
+                                entry.title = title;
+                            }
                         }
                         Ok(catalog)
                     });
@@ -9795,7 +9842,7 @@ fn start_provider_catalog(
             let mut antigravity = AntigravityCatalog::new(antigravity_root);
             for request in incoming {
                 let reply = match request {
-                    CatalogRequest::Project(request) => {
+                    CatalogRequest::Project(mut request) => {
                         let result = request.run(&mut codex, dsh.as_mut(), &mut antigravity);
                         CatalogReply::Project {
                             list: request.is_list(),

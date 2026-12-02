@@ -112,6 +112,7 @@ pub(crate) struct ListOptions {
     pub full_text: bool,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
+    pub title_overrides: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -218,6 +219,9 @@ impl Catalog {
         let mut entries = Vec::new();
         for header in in_workspace.into_values() {
             let mut entry = entry(header, &titles, &db);
+            if let Some(title) = options.title_overrides.get(&entry.provider_session_id) {
+                entry.title.clone_from(title);
+            }
             let metadata = if scope.is_some() {
                 format!(
                     "{} {} {}",

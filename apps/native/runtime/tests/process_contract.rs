@@ -5595,7 +5595,9 @@ fn catalog_replaces_a_live_process_once_and_requires_its_persisted_exit() -> Res
 
 #[test]
 fn claude_catalog_takeover_validates_stops_and_settles_one_owner() -> Result<()> {
-    use matou_native_core::sessions::{catalog_binding_owners, claude_binding, list_runs};
+    use matou_native_core::sessions::{
+        catalog_binding_owners, claude_binding, get_session, list_runs,
+    };
     use serde_json::Value;
 
     fn reply(
@@ -5708,6 +5710,51 @@ exec /bin/sleep 60
             child.send(load(card, conversation, None))?;
             confirm(&mut child, card, conversation)?;
         }
+        for (card, title) in [(&source, "制作皮肤"), (&target, "登录重构")] {
+            child.send(Command::SetSessionTitle {
+                session_id: card.clone(),
+                title: Some(title.into()),
+            })?;
+            reply(&mut child, "nodes", card, |row| {
+                row["title"] == title && row["titleSource"] == "manual"
+            })?;
+        }
+        child.send(Command::ListProviderSessions {
+            cwd: child.workspace.to_string_lossy().into_owned(),
+            workspace_root: None,
+        })?;
+        let deadline = Instant::now() + TIMEOUT;
+        let catalog = loop {
+            if let Event::Graph(graph) = child.event(deadline, true)?
+                && let Some(catalog) = graph["providerSessionCatalogResults"].get(0)
+            {
+                break catalog.clone();
+            }
+        };
+        let sessions = catalog["sessions"]
+            .as_array()
+            .context("Claude catalog entries")?;
+        // The desktop filters the list locally using the title in this response.
+        let matching: Vec<_> = sessions
+            .iter()
+            .filter(|row| {
+                row["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains("制作皮肤")
+            })
+            .collect();
+        assert_eq!(matching.len(), 1, "{catalog}");
+        assert_eq!(matching[0]["providerSessionId"], "source-conversation");
+        assert_eq!(matching[0]["title"], "制作皮肤");
+        assert_eq!(matching[0]["loadedBy"]["title"], "制作皮肤");
+        assert!(
+            sessions
+                .iter()
+                .all(|row| row["title"] != "Synthetic command fixture")
+        );
+
         let source_binding = claude_binding(&db, &source)?.context("source binding")?;
         let target_binding = claude_binding(&db, &target)?.context("target binding")?;
         let source_run = list_runs(&db, &source)?.pop().context("source run")?;
@@ -5797,8 +5844,22 @@ exec /bin/sleep 60
             assert_eq!(original.id, target_binding.id);
             assert_eq!(original.provider_session_id, "target-conversation");
             assert!(original.resumable);
+            let target_card = get_session(&db, &target)?.context("rolled back card")?;
+            assert_eq!(target_card.title, "登录重构");
+            assert_eq!(target_card.title_source.as_deref(), Some("manual"));
+            assert_eq!(
+                target_card.provider_title.as_deref(),
+                Some("Synthetic command fixture")
+            );
         } else {
             confirm(&mut child, &target, "source-conversation")?;
+            let target_card = get_session(&db, &target)?.context("loaded card")?;
+            assert_eq!(target_card.title, "制作皮肤");
+            assert_eq!(target_card.title_source.as_deref(), Some("manual"));
+            assert_eq!(
+                target_card.provider_title.as_deref(),
+                Some("Synthetic command fixture")
+            );
             assert_eq!(owners()?, [target.clone()]);
             assert!(
                 !claude_binding(&db, &source)?

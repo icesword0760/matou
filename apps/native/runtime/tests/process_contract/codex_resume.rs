@@ -694,13 +694,14 @@ fn codex_title_follows_the_active_index_and_preserves_manual_priority() -> Resul
         "{latest}"
     )?;
     visible(&mut child, "手动二", "manual", "自动摘要三")?;
-    let listing = list_catalog(&mut child, 91, "自动摘要三")?;
+    let listing = list_catalog(&mut child, 91, "手动二")?;
     let listed = &listing["sessions"][0];
     assert_eq!(listed["providerSessionId"], UUID, "{listing}");
-    assert_eq!(listed["title"], "自动摘要三");
+    assert_eq!(listed["title"], "手动二");
     assert_eq!(listed["loadedBy"]["title"], "手动二");
+    assert_eq!(list_catalog(&mut child, 92, "自动摘要三")?["total"], 0);
     println!(
-        "codex-title clear and update: unlocked card followed a replacement index, then manual lock; catalog shows current provider title and manual card name"
+        "Codex catalog uses the same manual title as its card and only matches the replacement title"
     );
 
     // The replacement process has rendered its first frame but has not bound its UUID.
@@ -731,6 +732,10 @@ fn codex_title_follows_the_active_index_and_preserves_manual_priority() -> Resul
     visible(&mut child, "手动二", "manual", "仅新 run 可观察")?;
     send_title(&mut child, None)?;
     visible(&mut child, "仅新 run 可观察", "auto", "仅新 run 可观察")?;
+    let listing = list_catalog(&mut child, 93, "仅新 run 可观察")?;
+    assert_eq!(listing["sessions"][0]["providerSessionId"], UUID);
+    assert_eq!(listing["sessions"][0]["title"], "仅新 run 可观察");
+    assert_eq!(list_catalog(&mut child, 94, "手动二")?["total"], 0);
     println!(
         "codex-title late run: retired hook stayed fenced until replacement UUID confirmation"
     );
@@ -2110,6 +2115,70 @@ fn codex_project_catalog_previews_searches_and_loads_another_worktree() -> Resul
         )
         .canonicalize()?,
         linked.canonicalize()?
+    );
+
+    const MANUAL_TITLE: &str = "制作皮肤";
+    child.send(Command::SetSessionTitle {
+        session_id: session.clone(),
+        title: Some(MANUAL_TITLE.into()),
+    })?;
+    let (sibling, _) = catalog_sibling(&mut child, &db, &session)?;
+    child.send(Command::CloseSessionCard {
+        scene_id: child.scene.clone(),
+        session_id: session.clone(),
+        confirmed_intent: Some(format!("delete-session:{session}")),
+        preserve_scene_on_last_session: true,
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::ScenesDisposed(cards) = child.event(deadline, true)?
+            && cards.contains(&session)
+        {
+            break;
+        }
+    }
+    child.send(project(
+        104,
+        ProjectSessionCatalogOperation::List {
+            query: MANUAL_TITLE.into(),
+            offset: None,
+            limit: None,
+        },
+    ))?;
+    let renamed = catalog_receipt(&mut child, "providerSessionCatalogResults", |row| {
+        row["requestId"] == 104
+    })?;
+    assert_eq!(renamed["total"], 1, "{renamed}");
+    assert_eq!(renamed["sessions"][0]["providerSessionId"], UUID);
+    assert_eq!(renamed["sessions"][0]["title"], MANUAL_TITLE);
+    assert!(renamed["sessions"][0]["loadedBy"].is_null());
+
+    load_catalog(&mut child, &sibling, UUID)?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::Frame {
+            session_id, screen, ..
+        } = child.event(deadline, true)?
+            && session_id == sibling
+            && screen_has_line(&screen, "FIXTURE CODEX RESUME")
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        post_hook(&current_hook_url(&home)?, started(UUID, &rollout))?,
+        200
+    );
+    catalog_receipt(&mut child, "providerIdentityEvents", |row| {
+        row["sessionId"] == sibling && row["result"] == "confirmed"
+    })?;
+    let reloaded =
+        matou_native_core::sessions::get_session(&db, &sibling)?.context("reloaded card")?;
+    assert_eq!(reloaded.title, MANUAL_TITLE);
+    assert_eq!(reloaded.title_source.as_deref(), Some("manual"));
+    assert_eq!(
+        reloaded.provider_title.as_deref(),
+        Some("Linked conversation")
     );
     shutdown(child)
 }
