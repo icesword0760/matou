@@ -2,6 +2,11 @@ use std::{cell::Cell, ops::Range, rc::Rc};
 
 use gpui::{prelude::*, *};
 use matou_native_core::sessions::InterfaceLocale;
+use matou_native_desktop::{
+    skin_decorations::{ResolvedDecorationLayer, paint_skin_fill, render_decoration_layers},
+    skin_engine::SkinFill,
+};
+
 use matou_native_runtime::history::{HistoryCursor as HistoryPageCursor, HistoryPage};
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -244,6 +249,7 @@ pub struct HistoryView {
     font_family: SharedString,
     locale: InterfaceLocale,
     colors: HistoryColors,
+    terminal_paper: Option<(SkinFill, Vec<ResolvedDecorationLayer>)>,
 }
 
 impl EventEmitter<HistoryViewEvent> for HistoryView {}
@@ -286,6 +292,7 @@ impl HistoryView {
             font_family: font_family.into(),
             locale: InterfaceLocale::Chinese,
             colors: HistoryColors::for_theme(false),
+            terminal_paper: None,
         }
     }
 
@@ -295,8 +302,17 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) {
         let colors = HistoryColors::for_skin(skin);
-        if self.colors != colors {
+        let paper = skin
+            .uses_terminal_background(skin.palette.terminal.background)
+            .then(|| {
+                (
+                    skin.fills.terminal_bg.clone(),
+                    skin.decorations.terminal_bg.clone(),
+                )
+            });
+        if self.colors != colors || paper.is_some() || self.terminal_paper.is_some() {
             self.colors = colors;
+            self.terminal_paper = paper;
             cx.notify();
         }
     }
@@ -2245,7 +2261,15 @@ impl Render for HistoryView {
             .line_height(relative(1.55))
             .font_family(self.font_family.clone())
             .text_color(self.colors.text)
+            .relative()
             .bg(self.colors.base)
+            .when_some(
+                self.terminal_paper.as_ref().filter(|_| offline),
+                |view, (fill, layers)| {
+                    view.child(div().absolute().inset_0().child(paint_skin_fill(fill, 0.)))
+                        .child(render_decoration_layers(layers, true))
+                },
+            )
             .track_focus(&self.text_focus)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
             .on_key_down(cx.listener(Self::copy))

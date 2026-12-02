@@ -21,6 +21,17 @@ use serde_json::Value;
 
 use super::TerminalSurface;
 
+pub(super) fn measure_paper_seam(
+    covered: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, _, _| covered.set(Some(bounds)),
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 // The terminal probe includes this module without the workspace.
 #[path = "local_time.rs"]
 pub(crate) mod local_time;

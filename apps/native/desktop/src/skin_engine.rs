@@ -2,7 +2,7 @@
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -10,8 +10,9 @@ use std::{
 use matou_native_core::{
     sessions::InterfaceLocale,
     skin_pack::{
-        InstalledSkinEntry, SKIN_EXTENSION, SkinCursorStyle, SkinPackError, SkinPackErrorKind,
-        ThemeConfig, ValidatedSkinPack, contrast_ratio, is_valid_skin_id, list_installed_skins,
+        ChromeTone, DrawerFrameStyle, InstalledSkinEntry, MIN_CONTRAST, SKIN_EXTENSION,
+        SkinCursorStyle, SkinPackError, SkinPackErrorKind, SkinTokens, ThemeConfig,
+        ValidatedSkinPack, contrast_ratio, is_valid_skin_id, list_installed_skins,
         load_installed_skin, relative_luminance, skins_directory,
     },
 };
@@ -53,6 +54,14 @@ pub struct ResolvedSkin {
     pub footer_ext: FooterExtendedStyles,
     pub decorations: ResolvedDecorations,
     pub raw_validated_zip: Option<Arc<Vec<u8>>>,
+    pub macos_traffic_lights: Option<ChromeTone>,
+    has_card_header_fill: bool,
+    pub has_card_body_fill: bool,
+    has_topbar_fill: bool,
+    has_settings_nav_fill: bool,
+    has_provider_card_fill: bool,
+    has_allocation_card_fill: bool,
+    resolved_tokens: OnceLock<ResolvedTokens>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +72,144 @@ pub struct ResolvedFills {
     pub settings_primary: SkinFill,
     pub settings_primary_hover: SkinFill,
     pub notification_drawer_bg: SkinFill,
+    pub topbar_bg: SkinFill,
+    pub footer_bg: SkinFill,
+    pub card_header_bg: SkinFill,
+    pub card_body_bg: SkinFill,
+    pub terminal_bg: SkinFill,
+    pub settings_bg: SkinFill,
+    pub settings_nav_bg: SkinFill,
+    pub settings_table_header_bg: SkinFill,
+    pub settings_provider_card_bg: SkinFill,
+    pub settings_allocation_card_bg: SkinFill,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceRole {
+    Chrome,
+    WorkspacePage,
+    Document,
+    Overlay,
+    Bar,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedTokens {
+    pub surface_base: u32,
+    pub surface_elevated: u32,
+    pub surface_sunken: u32,
+    pub surface_chrome: u32,
+    pub ink_primary: u32,
+    pub ink_secondary: u32,
+    pub ink_on_chrome: u32,
+    pub ink_on_accent: u32,
+    pub accent: SkinFill,
+    pub accent_soft: u32,
+    pub border: u32,
+    pub border_strong: u32,
+    pub success: u32,
+    pub warning: u32,
+    pub danger: u32,
+    pub info: u32,
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceRolePalette {
+    pub background: u32,
+    pub surface_elevated: u32,
+    pub surface_sunken: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub border: u32,
+    pub border_strong: u32,
+    /// Solid representative accent, with an AA-readable foreground.
+    pub accent: u32,
+    pub accent_text: u32,
+    pub accent_soft: u32,
+    pub hover_bg: u32,
+    pub selected_bg: u32,
+    pub selected_text: u32,
+    pub input_bg: u32,
+    pub input_border: u32,
+    pub input_focus_border: u32,
+    pub success: u32,
+    pub warning: u32,
+    pub danger: u32,
+    pub info: u32,
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
+}
+
+impl ResolvedTokens {
+    fn from_skin(skin: &ResolvedSkin, authored: Option<&SkinTokens>) -> Self {
+        let defaults = SkinTokens::default();
+        let tokens = authored.unwrap_or(&defaults);
+        let palette = &skin.palette;
+        let accent = tokens
+            .accent
+            .clone()
+            .unwrap_or_else(|| skin.fills.settings_primary.clone());
+        Self {
+            surface_base: tokens.surface_base.unwrap_or(palette.workspace.panel),
+            surface_elevated: tokens.surface_elevated.unwrap_or(skin.settings_ext.card_bg),
+            surface_sunken: tokens
+                .surface_sunken
+                .unwrap_or(palette.settings.input_background),
+            surface_chrome: tokens.surface_chrome.unwrap_or(palette.sidebar.background),
+            ink_primary: tokens.ink_primary.unwrap_or(palette.workspace.text),
+            ink_secondary: tokens.ink_secondary.unwrap_or(palette.workspace.muted),
+            ink_on_chrome: tokens.ink_on_chrome.unwrap_or(palette.sidebar.heading),
+            ink_on_accent: tokens
+                .ink_on_accent
+                .unwrap_or(skin.settings_ext.primary_text),
+            accent,
+            accent_soft: tokens.accent_soft.unwrap_or(palette.workspace.accent_soft),
+            border: tokens.border.unwrap_or(palette.workspace.line),
+            border_strong: tokens
+                .border_strong
+                .unwrap_or(palette.workspace.line_strong),
+            success: tokens.success.unwrap_or(skin.settings_ext.badge_cool_text),
+            warning: tokens.warning.unwrap_or(skin.settings_ext.badge_warm_text),
+            danger: tokens.danger.unwrap_or(skin.popover.danger_text),
+            info: tokens.info.unwrap_or(palette.workspace.accent),
+            radius_sm: tokens
+                .radius_sm
+                .unwrap_or(skin.settings_ext.table_header_radius),
+            radius_md: tokens.radius_md.unwrap_or(skin.card_states.radius),
+            radius_lg: tokens
+                .radius_lg
+                .unwrap_or(skin.notification_drawer.outer_radius),
+        }
+    }
+}
+
+// Role colors are safe to use on their own, including when a pack supplies
+// translucent colors or a button gradient that crosses both luminance ranges.
+fn readable_ink(ink: u32, background: u32) -> u32 {
+    if contrast_ratio(ink, background) >= MIN_CONTRAST {
+        return ink;
+    }
+    let target = contrasting_ink(background);
+    let ink = composite(ink, background);
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..10 {
+        let mid = (low + high) / 2.;
+        if contrast_ratio(mix(ink, target, mid), background) >= MIN_CONTRAST {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let repaired = mix(ink, target, high);
+    if contrast_ratio(repaired, background) >= MIN_CONTRAST {
+        repaired
+    } else {
+        target
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,6 +366,104 @@ pub struct FooterExtendedStyles {
 }
 
 impl ResolvedSkin {
+    pub fn tokens(&self) -> &ResolvedTokens {
+        self.resolved_tokens
+            .get_or_init(|| ResolvedTokens::from_skin(self, None))
+    }
+
+    pub fn surface(&self, role: SurfaceRole) -> SurfaceRolePalette {
+        let tokens = self.tokens();
+        let palette = &self.palette;
+        let base = composite(
+            tokens.surface_base,
+            if self.settings_is_dark() {
+                BLACK
+            } else {
+                WHITE
+            },
+        );
+        let workspace = composite(sample(&self.fills.settings_bg, 0.5), base);
+        let (background, text, muted, hover, selected, selection_ink) = match role {
+            SurfaceRole::Chrome => (
+                palette.sidebar.background,
+                palette.sidebar.heading,
+                palette.sidebar.toolbar_text,
+                palette.sidebar.task_hover,
+                palette.sidebar.task_active,
+                palette.sidebar.task_active_text,
+            ),
+            SurfaceRole::WorkspacePage => (
+                workspace,
+                palette.workspace.text,
+                palette.workspace.muted,
+                palette.settings.provider_hover,
+                tokens.accent_soft,
+                palette.workspace.accent,
+            ),
+            SurfaceRole::Document => (
+                composite(
+                    sample(&self.fills.terminal_bg, 0.5),
+                    sample(&self.fills.card_body_bg, 0.5) | 0xff,
+                ),
+                rgb_to_rgba(palette.terminal.foreground),
+                self.history.muted,
+                alpha(self.history.text, 0x14),
+                palette.terminal.effective_selection_rgba(),
+                palette
+                    .terminal
+                    .selection_foreground
+                    .map_or(self.history.text, rgb_to_rgba),
+            ),
+            SurfaceRole::Overlay => (
+                composite(self.popover.background, workspace),
+                self.popover.text,
+                self.popover.muted,
+                self.popover.hover_bg,
+                self.popover.selected_bg,
+                self.popover.selected_text,
+            ),
+            SurfaceRole::Bar => (
+                composite(
+                    sample(&self.fills.footer_bg, 0.5),
+                    sample(&self.fills.card_header_bg, 0.5) | 0xff,
+                ),
+                palette.footer.text,
+                palette.footer.usage,
+                palette.footer.breadcrumb_hover,
+                tokens.accent_soft,
+                palette.footer.text,
+            ),
+        };
+        let background = composite(background, base);
+        let selected_bg = composite(selected, background);
+        let accent = composite(sample(&tokens.accent, 0.5), background);
+        SurfaceRolePalette {
+            background,
+            surface_elevated: composite(tokens.surface_elevated, background),
+            surface_sunken: composite(tokens.surface_sunken, background),
+            text: readable_ink(text, background),
+            muted: readable_ink(muted, background),
+            border: tokens.border,
+            border_strong: tokens.border_strong,
+            accent,
+            accent_text: readable_ink(tokens.ink_on_accent, accent),
+            accent_soft: tokens.accent_soft,
+            hover_bg: composite(hover, background),
+            selected_bg,
+            selected_text: readable_ink(selection_ink, selected_bg),
+            input_bg: composite(tokens.surface_sunken, background),
+            input_border: tokens.border_strong,
+            input_focus_border: accent,
+            success: readable_ink(tokens.success, background),
+            warning: readable_ink(tokens.warning, background),
+            danger: readable_ink(tokens.danger, background),
+            info: readable_ink(tokens.info, background),
+            radius_sm: tokens.radius_sm,
+            radius_md: tokens.radius_md,
+            radius_lg: tokens.radius_lg,
+        }
+    }
+
     /// The color of the sidebar beneath the top-left window controls.
     pub fn sidebar_is_dark(&self) -> bool {
         let fill = &self.fills.sidebar_bg;
@@ -233,7 +478,62 @@ impl ResolvedSkin {
     }
 
     pub fn topbar_is_dark(&self) -> bool {
-        is_dark(self.palette.chrome.background)
+        is_dark(composite(
+            sample(&self.fills.topbar_bg, 0.5),
+            self.palette.chrome.background | 0xff,
+        ))
+    }
+
+    pub fn has_topbar_background(&self) -> bool {
+        self.has_topbar_fill || !self.decorations.topbar_bg.is_empty()
+    }
+
+    pub(crate) fn has_settings_nav_background(&self) -> bool {
+        self.has_settings_nav_fill || !self.decorations.settings_nav.is_empty()
+    }
+
+    pub(crate) fn has_settings_background(&self) -> bool {
+        !self.decorations.settings_bg.is_empty()
+            || self.fills.settings_bg != SkinFill::Solid(self.palette.workspace.panel)
+    }
+
+    pub fn has_extended_settings_popover_backdrop(&self) -> bool {
+        self.has_allocation_card_fill
+            || self.has_extended_provider_card()
+            || self.has_settings_background()
+    }
+
+    pub fn opaque_settings_color(&self, color: u32) -> u32 {
+        composite(color, self.palette.workspace.panel | 0xff)
+    }
+
+    pub(crate) fn has_extended_provider_card(&self) -> bool {
+        self.has_provider_card_fill || !self.decorations.settings_cards.is_empty()
+    }
+
+    pub(crate) fn has_extended_allocation_card(&self) -> bool {
+        self.has_allocation_card_fill
+    }
+
+    pub fn detached_header_is_dark(&self) -> bool {
+        if self.detached_uses_card_header() {
+            is_dark(composite(
+                sample(&self.fills.card_header_bg, 0.5),
+                self.palette.cards.background | 0xff,
+            ))
+        } else {
+            self.topbar_is_dark()
+        }
+    }
+
+    pub fn detached_uses_card_header(&self) -> bool {
+        self.has_card_header_fill || !self.decorations.card_header.is_empty()
+    }
+
+    pub fn uses_terminal_background(&self, screen_background: u32) -> bool {
+        screen_background == self.palette.terminal.background
+            && (!self.decorations.terminal_bg.is_empty()
+                || self.fills.terminal_bg != SkinFill::Solid((screen_background << 8) | 0xff))
     }
 
     pub fn card_header_is_dark(&self) -> bool {
@@ -376,22 +676,7 @@ fn composite(color: u32, background: u32) -> u32 {
 }
 
 fn sample(fill: &SkinFill, position: f32) -> u32 {
-    match fill {
-        SkinFill::Solid(color) => *color,
-        SkinFill::LinearGradient { stops, .. } => {
-            // The validated stops are sorted, with a minimum of two.
-            let next = stops.partition_point(|(_, offset)| *offset <= position);
-            if next == 0 {
-                return stops[0].0;
-            }
-            if next == stops.len() {
-                return stops[next - 1].0;
-            }
-            let (from, start) = stops[next - 1];
-            let (to, end) = stops[next];
-            mix(from, to, (position - start) / (end - start))
-        }
-    }
+    fill.sample(position)
 }
 
 fn tint_fill(fill: &SkinFill, tint: u32, amount: f32) -> SkinFill {
@@ -526,6 +811,16 @@ pub fn resolve_builtin_skin(theme: AppTheme, revision: u64) -> Arc<ResolvedSkin>
             settings_primary: SkinFill::Solid(settings.language_primary),
             settings_primary_hover: SkinFill::Solid(settings.language_primary_hover),
             notification_drawer_bg: SkinFill::Solid(drawer_bg),
+            topbar_bg: SkinFill::Solid(chrome.background),
+            footer_bg: SkinFill::Solid(footer.background),
+            card_header_bg: SkinFill::Solid(cards.header),
+            card_body_bg: SkinFill::Solid(cards.background),
+            terminal_bg: SkinFill::Solid(rgb_to_rgba(terminal.background)),
+            settings_bg: SkinFill::Solid(workspace.panel),
+            settings_nav_bg: SkinFill::Solid(settings.nav),
+            settings_table_header_bg: SkinFill::Solid(settings.tabs),
+            settings_provider_card_bg: SkinFill::Solid(workspace.panel),
+            settings_allocation_card_bg: SkinFill::Solid(workspace.panel_muted),
         },
         sidebar_ext: SidebarExtendedStyles {
             active_rail_width: 2.,
@@ -658,6 +953,14 @@ pub fn resolve_builtin_skin(theme: AppTheme, revision: u64) -> Arc<ResolvedSkin>
         },
         decorations: ResolvedDecorations::default(),
         raw_validated_zip: None,
+        macos_traffic_lights: None,
+        has_card_header_fill: false,
+        has_card_body_fill: false,
+        has_topbar_fill: false,
+        has_settings_nav_fill: false,
+        has_provider_card_fill: false,
+        has_allocation_card_fill: false,
+        resolved_tokens: OnceLock::new(),
     })
 }
 
@@ -675,7 +978,7 @@ pub fn resolve_custom_skin(
         raw_zip_bytes,
         ..
     } = pack;
-    let zones = manifest.zones;
+    let zones = manifest.effective_zones();
     let sidebar = zones.sidebar;
     let topbar = zones.topbar;
     let settings = zones.settings;
@@ -934,8 +1237,16 @@ pub fn resolve_custom_skin(
         drawer.card_title_text,
         drawer.card_source_text,
     );
+    let outer_radius = drawer.outer_radius.unwrap_or(12.);
+    let mut frame = drawer.frame.unwrap_or_default();
+    if frame.effective_style() == DrawerFrameStyle::Rounded {
+        frame.stroke.get_or_insert_with(|| drawer_shell.wash(0x47));
+        frame
+            .corner_radius
+            .get_or_insert_with(|| (outer_radius - frame.inset.unwrap_or(5.).max(0.)).max(0.));
+    }
     let notification_drawer = NotificationDrawerStyles {
-        outer_radius: drawer.outer_radius.unwrap_or(12.),
+        outer_radius,
         shadow: drawer.shadow.unwrap_or_else(|| drawer_shell.shadow()),
         title_text: drawer_shell.fg,
         icon: drawer.icon.unwrap_or(drawer_shell.fg),
@@ -959,7 +1270,7 @@ pub fn resolve_custom_skin(
             .unwrap_or_else(|| drawer_shell.wash(0x33)),
         switch_knob: drawer.switch_knob.unwrap_or(WHITE),
         footer_text: drawer.footer_text.unwrap_or(drawer_shell.fg),
-        frame: drawer.frame.unwrap_or_default(),
+        frame,
     };
 
     let popover_bg = popover.background.unwrap_or(settings_card);
@@ -1196,8 +1507,11 @@ pub fn resolve_custom_skin(
     if palette_summary.len() < 5 {
         palette_summary.extend(defaults.into_iter().take(5 - palette_summary.len()));
     }
-    let decorations = ResolvedDecorations::resolve(manifest.decorations, assets, scale_factor)?;
-    Ok(Arc::new(ResolvedSkin {
+    let extended = manifest.extensions;
+    let decorations =
+        ResolvedDecorations::resolve(manifest.decorations, extended.layers, assets, scale_factor)?;
+    let fills = extended.fills;
+    let skin = ResolvedSkin {
         revision,
         id: Some(id),
         display_name: manifest.name,
@@ -1207,6 +1521,13 @@ pub fn resolve_custom_skin(
         palette_summary,
         palette,
         sidebar_backdrop: sidebar.backdrop.unwrap_or(SidebarBackdrop::Solid),
+        has_card_header_fill: fills.card_header_bg.is_some(),
+        has_card_body_fill: fills.card_body_bg.is_some(),
+        has_topbar_fill: fills.topbar_bg.is_some(),
+        has_settings_nav_fill: fills.settings_nav_bg.is_some(),
+        has_provider_card_fill: fills.settings_provider_card_bg.is_some(),
+        has_allocation_card_fill: fills.settings_allocation_card_bg.is_some()
+            || fills.settings_table_header_bg.is_some(),
         fills: ResolvedFills {
             sidebar_bg,
             sidebar_active_rail,
@@ -1214,6 +1535,26 @@ pub fn resolve_custom_skin(
             settings_primary,
             settings_primary_hover,
             notification_drawer_bg,
+            topbar_bg: fills.topbar_bg.unwrap_or(SkinFill::Solid(topbar_bg)),
+            footer_bg: fills.footer_bg.unwrap_or(SkinFill::Solid(footer_bg)),
+            card_header_bg: fills.card_header_bg.unwrap_or(SkinFill::Solid(card_header)),
+            card_body_bg: fills.card_body_bg.unwrap_or(SkinFill::Solid(card_body)),
+            terminal_bg: fills
+                .terminal_bg
+                .unwrap_or(SkinFill::Solid(terminal_bg | 0xff)),
+            settings_bg: fills.settings_bg.unwrap_or(SkinFill::Solid(settings_bg)),
+            settings_nav_bg: fills
+                .settings_nav_bg
+                .unwrap_or(SkinFill::Solid(settings_nav)),
+            settings_table_header_bg: fills
+                .settings_table_header_bg
+                .unwrap_or(SkinFill::Solid(table_header_bg)),
+            settings_provider_card_bg: fills
+                .settings_provider_card_bg
+                .unwrap_or(SkinFill::Solid(settings_bg)),
+            settings_allocation_card_bg: fills
+                .settings_allocation_card_bg
+                .unwrap_or(SkinFill::Solid(settings_muted_card)),
         },
         sidebar_ext: SidebarExtendedStyles {
             active_rail_width: sidebar.active_rail_width.unwrap_or(2.),
@@ -1261,7 +1602,16 @@ pub fn resolve_custom_skin(
         footer_ext,
         decorations,
         raw_validated_zip: Some(Arc::new(raw_zip_bytes)),
-    }))
+        macos_traffic_lights: extended
+            .window_chrome
+            .and_then(|hint| hint.macos_traffic_lights),
+        resolved_tokens: OnceLock::new(),
+    };
+    if let Some(tokens) = manifest.tokens.as_ref() {
+        skin.resolved_tokens
+            .get_or_init(|| ResolvedTokens::from_skin(&skin, Some(tokens)));
+    }
+    Ok(Arc::new(skin))
 }
 
 #[derive(Debug, Clone)]
@@ -1746,21 +2096,30 @@ mod tests {
     #[test]
     fn recovery_water_uses_an_explicit_tint_then_authored_skin_colors() {
         for (zones, expected) in [
-            (json!({
-                "canvas": {"water_color": "#C9372A"},
-                "settings": {"primary_fill": "#A83226"},
-                "sidebar": {"background": "#671C18"},
-                "card": {"provider_mark": "#573741"}
-            }), 0xc9372a),
-            (json!({
-                "settings": {"primary_fill": "#A83226"},
-                "sidebar": {"background": "#671C18"},
-                "card": {"provider_mark": "#573741"}
-            }), 0xa83226),
-            (json!({
-                "sidebar": {"background": "#671C18"},
-                "card": {"provider_mark": "#573741"}
-            }), 0x671c18),
+            (
+                json!({
+                    "canvas": {"water_color": "#C9372A"},
+                    "settings": {"primary_fill": "#A83226"},
+                    "sidebar": {"background": "#671C18"},
+                    "card": {"provider_mark": "#573741"}
+                }),
+                0xc9372a,
+            ),
+            (
+                json!({
+                    "settings": {"primary_fill": "#A83226"},
+                    "sidebar": {"background": "#671C18"},
+                    "card": {"provider_mark": "#573741"}
+                }),
+                0xa83226,
+            ),
+            (
+                json!({
+                    "sidebar": {"background": "#671C18"},
+                    "card": {"provider_mark": "#573741"}
+                }),
+                0x671c18,
+            ),
             (json!({"card": {"provider_mark": "#573741"}}), 0x573741),
         ] {
             let skin = crate::quick_skin_popover::test_skin(zones);
@@ -1836,6 +2195,246 @@ mod tests {
             assert!(resolved.raw_validated_zip.is_none());
             assert!(resolved.decorations.sidebar.is_empty());
             assert!(resolved.notification_drawer.frame.enabled.is_none());
+        }
+    }
+
+    const SURFACE_ROLES: [SurfaceRole; 5] = [
+        SurfaceRole::Chrome,
+        SurfaceRole::WorkspacePage,
+        SurfaceRole::Document,
+        SurfaceRole::Overlay,
+        SurfaceRole::Bar,
+    ];
+
+    fn assert_readable_roles(skin: &ResolvedSkin) {
+        for role in SURFACE_ROLES {
+            let palette = skin.surface(role);
+            for (ink, background) in [
+                (palette.text, palette.background),
+                (palette.muted, palette.background),
+                (palette.selected_text, palette.selected_bg),
+                (palette.accent_text, palette.accent),
+            ] {
+                assert_eq!(background as u8, 255, "{role:?}");
+                assert!(
+                    contrast_ratio(ink, background) >= 4.5,
+                    "{role:?}: {palette:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_roles_inherit_existing_surfaces_without_feeding_back_into_legacy_colors() {
+        const LEGACY: &[u8] = include_bytes!("../fixtures/skins/crimson-02.matouskin");
+        let skin = resolve_custom_skin(
+            parse_and_validate_skin_pack("crimson-02", LEGACY).unwrap(),
+            1,
+            1.,
+        )
+        .unwrap();
+        let before = skin.palette;
+        assert_eq!(skin.tokens().surface_base, before.workspace.panel);
+        assert_eq!(skin.tokens().surface_chrome, before.sidebar.background);
+        assert_eq!(skin.tokens().accent, skin.fills.settings_primary);
+        assert_eq!(
+            skin.surface(SurfaceRole::Chrome).background,
+            before.sidebar.background
+        );
+        assert_eq!(
+            skin.surface(SurfaceRole::WorkspacePage).background,
+            before.workspace.panel
+        );
+        assert_eq!(
+            skin.surface(SurfaceRole::Document).background,
+            rgb_to_rgba(before.terminal.background)
+        );
+        assert_eq!(
+            skin.surface(SurfaceRole::Overlay).background,
+            skin.popover.background
+        );
+        assert_eq!(
+            skin.surface(SurfaceRole::Bar).background,
+            before.footer.background
+        );
+        assert_eq!(
+            skin.fills.topbar_bg,
+            SkinFill::Solid(before.chrome.background)
+        );
+        assert_eq!(
+            skin.fills.footer_bg,
+            SkinFill::Solid(before.footer.background)
+        );
+        assert_eq!(
+            skin.fills.card_header_bg,
+            SkinFill::Solid(before.cards.header)
+        );
+        assert_eq!(
+            skin.fills.card_body_bg,
+            SkinFill::Solid(before.cards.background)
+        );
+        assert_eq!(
+            skin.fills.terminal_bg,
+            SkinFill::Solid(rgb_to_rgba(before.terminal.background))
+        );
+        assert_eq!(
+            skin.fills.settings_bg,
+            SkinFill::Solid(before.workspace.panel)
+        );
+        assert_eq!(
+            skin.fills.settings_nav_bg,
+            SkinFill::Solid(before.settings.nav)
+        );
+        assert_eq!(
+            skin.fills.settings_table_header_bg,
+            SkinFill::Solid(skin.settings_ext.table_header_bg)
+        );
+        assert_eq!(
+            skin.fills.settings_provider_card_bg,
+            SkinFill::Solid(before.workspace.panel)
+        );
+        assert_eq!(
+            skin.fills.settings_allocation_card_bg,
+            SkinFill::Solid(skin.settings_ext.card_muted_bg)
+        );
+        assert_readable_roles(&skin);
+        assert_eq!(skin.palette, before);
+        for theme in [AppTheme::Light, AppTheme::Dark] {
+            let stock = resolve_builtin_skin(theme, 0);
+            assert_readable_roles(&stock);
+            assert_eq!(stock.palette, *theme.palette());
+        }
+    }
+
+    #[test]
+    fn skin_tokens_yield_to_explicit_zones_overrides_and_extended_fills() {
+        let raw = json!({
+            "schema": "matou-skin/v2", "name": "Orbit",
+            "tokens": {
+                "surface_base": "#EAE1D7", "surface_elevated": "#FEFAF3", "surface_sunken": "#DCCFD9",
+                "surface_chrome": "#30213D", "ink_primary": "#EAE1D7", "ink_secondary": "#EAE1D760",
+                "ink_on_chrome": "#30213D", "ink_on_accent": "#808080",
+                "accent": {"type":"linear","stops":[["#110F12",0],["#BBA9C1",0.5],["#FFFFFF",1]]},
+                "accent_soft": "#33114D40", "border": "#45235744", "border_strong": "#452357AA",
+                "success": "#004500", "warning": "#514100", "danger": "#991042", "info": "#204A66",
+                "radius_sm": 6, "radius_md": 9, "radius_lg": 15
+            },
+            "zones": {
+                "topbar": {"background": "#111222", "text": "#F9F6F0"},
+                "card": {"header_bg": "#271929"},
+                "settings": {"nav_bg": "#232031"},
+                "notification_drawer": {"frame": {"style":"rounded","inset":4}}
+            },
+            "overrides": {"zones.topbar.background": "#222333"},
+            "extensions": {
+                "fills": {
+                    "topbar_bg": {"type":"linear","stops":[["#302040",0],["#3C294B",1]]},
+                    "settings_provider_card_bg": "#D2BFC780",
+                    "settings_allocation_card_bg": "#D0B0C540"
+                },
+                "window_chrome": {"macos_traffic_lights": "light"}
+            }
+        });
+        let skin = resolve_custom_skin(
+            parse_and_validate_skin_pack("orbit", &zip(&serde_json::to_vec(&raw).unwrap(), None))
+                .unwrap(),
+            1,
+            1.,
+        )
+        .unwrap();
+        assert_eq!(skin.palette.sidebar.background, 0x30213dff);
+        assert_eq!(skin.palette.cards.background, 0xfefaf3ff);
+        assert_eq!(skin.palette.cards.header, 0x271929ff);
+        assert_eq!(skin.palette.terminal.background, 0xeae1d7);
+        assert_eq!(skin.palette.chrome.background, 0x222333ff);
+        assert_eq!(skin.palette.chrome.text, 0xf9f6f0ff);
+        assert_eq!(skin.palette.settings.nav, 0x232031ff);
+        assert_eq!(skin.palette.settings.input_background, 0xdccfd9ff);
+        assert_eq!(skin.popover.background, 0xfefaf3ff);
+        assert_eq!(skin.card_states.radius, 9.);
+        assert_eq!(skin.notification_drawer.outer_radius, 15.);
+        assert_eq!(skin.notification_drawer.frame.corner_radius, Some(11.));
+        assert_eq!(skin.macos_traffic_lights, Some(ChromeTone::Light));
+        assert_eq!(
+            skin.fills.settings_provider_card_bg,
+            SkinFill::Solid(0xd2bfc780)
+        );
+        assert_eq!(
+            skin.fills.settings_allocation_card_bg,
+            SkinFill::Solid(0xd0b0c540)
+        );
+        assert!(matches!(
+            skin.fills.topbar_bg,
+            SkinFill::LinearGradient { .. }
+        ));
+        assert!(matches!(
+            skin.tokens().accent,
+            SkinFill::LinearGradient { .. }
+        ));
+        assert_eq!(skin.tokens().warning, 0x514100ff);
+        assert_eq!(skin.surface(SurfaceRole::Overlay).radius_sm, 6.);
+        assert_readable_roles(&skin);
+    }
+
+    #[test]
+    fn legacy_terminal_fill_matches_the_opaque_terminal_grid_background() {
+        let raw = br##"{"schema":"matou-skin/v2","name":"Orbit","zones":{"terminal":{"background":"#22334440"}}}"##;
+        let skin = resolve_custom_skin(
+            parse_and_validate_skin_pack("orbit", &zip(raw, None)).unwrap(),
+            1,
+            1.,
+        )
+        .unwrap();
+        assert_eq!(skin.palette.terminal.background, 0x223344);
+        assert_eq!(skin.fills.terminal_bg, SkinFill::Solid(0x223344ff));
+    }
+
+    #[test]
+    fn extended_skin_layers_append_or_replace_only_with_a_matching_nonempty_slot() {
+        let src = "art.svg";
+        let art = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#;
+        let mut raw = json!({
+            "schema": "matou-skin/v2", "name": "Orbit",
+            "decorations": {
+                "sidebar": [{"src": src}],
+                "notification_drawer": [{"src": src, "kind":"footer-decal"}]
+            }
+        });
+        let new = json!({"src": src, "width": "100%", "height": "100%"});
+        for (replace, layers, expected) in [
+            (false, json!([]), (1, 1, 0)),
+            (true, json!([]), (1, 1, 0)),
+            (false, json!([new]), (2, 1, 1)),
+            (true, json!([new]), (1, 0, 1)),
+        ] {
+            raw["extensions"]["layers"] = json!({
+                "sidebar_replace": replace, "notification_drawer_replace": replace,
+                "sidebar": layers, "drawer_bg": layers, "terminal_bg": [new]
+            });
+            let bytes = zip(
+                &serde_json::to_vec(&raw).unwrap(),
+                Some((src, art.as_slice())),
+            );
+            let skin = resolve_custom_skin(
+                parse_and_validate_skin_pack("orbit", &bytes).unwrap(),
+                1,
+                1.,
+            )
+            .unwrap();
+            let d = &skin.decorations;
+            assert_eq!(
+                (
+                    d.sidebar.len(),
+                    d.notification_drawer.len(),
+                    d.drawer_bg.len()
+                ),
+                expected
+            );
+            assert!(d.terminal_bg[0].extended_spec().is_some());
+            assert_eq!(
+                d.sidebar[0].extended_spec().is_some(),
+                replace && expected.2 != 0
+            );
         }
     }
 
@@ -2057,4 +2656,105 @@ mod tests {
         watcher.rescan();
         expect_event();
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires MATOU_SKIN_REFERENCE and the original macOS font environment"]
+fn skin_reference_legacy_snapshot() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let path = std::env::var_os("MATOU_SKIN_REFERENCE").expect("path to the legacy reference skin");
+    let bytes = std::fs::read(path).unwrap();
+    let pack =
+        matou_native_core::skin_pack::parse_and_validate_skin_pack("reference", &bytes).unwrap();
+    let skin = resolve_custom_skin(pack, 1, 2.).unwrap();
+    let mut state = DefaultHasher::new();
+    macro_rules! fields {
+        ($($field:expr),+) => { $(format!("{:?}", $field).hash(&mut state);)+ };
+    }
+    fields!(
+        skin.palette_summary,
+        skin.palette,
+        skin.sidebar_backdrop,
+        skin.fills.sidebar_bg,
+        skin.fills.sidebar_active_rail,
+        skin.fills.canvas_bg,
+        skin.fills.settings_primary,
+        skin.fills.settings_primary_hover,
+        skin.fills.notification_drawer_bg,
+        skin.sidebar_ext,
+        skin.topbar_ext,
+        skin.canvas_ext,
+        skin.card_states,
+        skin.terminal_ext,
+        skin.history,
+        skin.settings_ext,
+        skin.notification_drawer.outer_radius,
+        skin.notification_drawer.shadow,
+        skin.notification_drawer.title_text,
+        skin.notification_drawer.icon,
+        skin.notification_drawer.icon_hover_bg,
+        skin.notification_drawer.card_bg,
+        skin.notification_drawer.card_border,
+        skin.notification_drawer.card_radius,
+        skin.notification_drawer.card_source_text,
+        skin.notification_drawer.card_title_text,
+        skin.notification_drawer.card_body_text,
+        skin.notification_drawer.card_time_text,
+        skin.notification_drawer.scrollbar_thumb,
+        skin.notification_drawer.scrollbar_track,
+        skin.notification_drawer.switch_on_bg,
+        skin.notification_drawer.switch_off_bg,
+        skin.notification_drawer.switch_knob,
+        skin.notification_drawer.footer_text,
+        skin.notification_drawer.frame.enabled,
+        skin.notification_drawer.frame.stroke,
+        skin.notification_drawer.frame.stroke_width,
+        skin.notification_drawer.frame.inset,
+        skin.notification_drawer.frame.cut_size,
+        skin.notification_drawer.frame.top_left_accent,
+        skin.notification_drawer.frame.header_divider_notch,
+        skin.notification_drawer.frame.footer_divider_gap,
+        skin.popover,
+        skin.footer_ext
+    );
+    // Captured with the same pack against the pre-extension resolver.
+    assert_eq!(state.finish(), 0x8bfc8ad32a42ba28, "legacy zone colors");
+    assert!(skin.decorations.drawer_bg.is_empty());
+    assert_eq!(
+        skin.notification_drawer.frame.effective_style(),
+        DrawerFrameStyle::Chamfer
+    );
+    let decorations = &skin.decorations;
+    // The text-bearing legacy SVGs use system fonts. The reference run uses
+    // the same host and 2x scale for both implementations.
+    let mut hashes = Vec::new();
+    for layer in decorations
+        .sidebar
+        .iter()
+        .chain(&decorations.topbar)
+        .chain(&decorations.settings_header)
+        .chain(&decorations.notification_drawer)
+        .chain(&decorations.canvas)
+    {
+        let mut state = DefaultHasher::new();
+        layer
+            .rasterize(layer.logical_size(), 2.)
+            .unwrap()
+            .as_bytes(0)
+            .unwrap()
+            .hash(&mut state);
+        hashes.push(state.finish());
+    }
+    assert_eq!(
+        hashes,
+        [
+            0xce9ecb30f0917fe3,
+            0x00148e52e0fc06c6,
+            0x74dbaa1b7e31610d,
+            0xd6c0fb60eecf8236,
+            0xa344ac68cb3c9bc9,
+        ],
+        "legacy decoration pixels"
+    );
 }

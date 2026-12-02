@@ -7,16 +7,19 @@ use std::{
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use gpui::RenderImage;
 use image::{ExtendedColorType, Frame, ImageEncoder, RgbaImage, codecs::png::PngEncoder};
-use matou_native_core::skin_pack::{DecorationAnchor, DrawerDecorationKind, relative_luminance};
+use matou_native_core::skin_pack::{
+    DecorationAnchor, DrawerDecorationKind, DrawerFrameStyle, relative_luminance,
+};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, GradientStop, Paint, Path, PathBuilder, Pattern, Pixmap, Point,
-    RadialGradient, Rect, SpreadMode, Stroke, Transform,
+    Color, FillRule, FilterQuality, GradientStop, Mask, Paint, Path, PathBuilder, Pattern, Pixmap,
+    Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     skin_decorations::{
-        ResolvedDecorationLayer, compute_chamfer_frame_geometry, rasterize_skin_fill,
+        ResolvedDecorationLayer, chamfer_frame_in_shell, rasterize_skin_fill,
+        rounded_frame_geometry,
     },
     skin_engine::{ResolvedSkin, SkinFill},
 };
@@ -292,9 +295,19 @@ impl Canvas {
     // Sample the rendered layer at its native output resolution. Restrict the
     // destination path to the slot so artwork with offsets cannot leak into siblings.
     fn composite(&mut self, source: &Pixmap, dest: Rect, clip: Rect, radius: f32) {
-        let Some(visible) = dest.intersect(&clip) else {
-            return;
-        };
+        if let Some(visible) = dest.intersect(&clip) {
+            self.composite_visible(source, dest, visible, clip, radius);
+        }
+    }
+
+    fn composite_visible(
+        &mut self,
+        source: &Pixmap,
+        dest: Rect,
+        visible: Rect,
+        clip: Rect,
+        radius: f32,
+    ) {
         let shader = Pattern::new(
             source.as_ref(),
             SpreadMode::Pad,
@@ -312,14 +325,23 @@ impl Canvas {
         };
         if radius == 0. {
             self.pixmap.fill_rect(visible, &paint, self.transform, None);
-        } else {
+        } else if visible == clip {
             self.pixmap.fill_path(
-                &rounded(visible, radius),
+                &rounded(clip, radius),
                 &paint,
                 FillRule::Winding,
                 self.transform,
                 None,
             );
+        } else if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
+            mask.fill_path(
+                &rounded(clip, radius),
+                FillRule::Winding,
+                true,
+                self.transform,
+            );
+            self.pixmap
+                .fill_rect(visible, &paint, self.transform, Some(&mask));
         }
     }
 
@@ -338,7 +360,43 @@ impl Canvas {
         Ok(())
     }
 
+    fn clipped_fill(
+        &mut self,
+        bounds: Rect,
+        clip: Rect,
+        radius: f32,
+        fill: &SkinFill,
+    ) -> Result<(), PosterError> {
+        let source = rasterize_skin_fill(fill, [bounds.width(), bounds.height()], self.scale)
+            .ok_or(PosterError::Raster)?;
+        self.composite(&image_pixmap(&source)?, bounds, clip, radius);
+        Ok(())
+    }
+
+    fn layers(
+        &mut self,
+        layers: &[ResolvedDecorationLayer],
+        slot: Rect,
+        clip: Rect,
+        radius: f32,
+    ) -> Result<(), PosterError> {
+        for layer in layers {
+            self.place_layer(layer, slot, clip, radius)?;
+        }
+        Ok(())
+    }
+
     fn layer(&mut self, layer: &ResolvedDecorationLayer, slot: Rect) -> Result<(), PosterError> {
+        self.place_layer(layer, slot, slot, 0.)
+    }
+
+    fn place_layer(
+        &mut self,
+        layer: &ResolvedDecorationLayer,
+        slot: Rect,
+        clip: Rect,
+        radius: f32,
+    ) -> Result<(), PosterError> {
         use DecorationAnchor::*;
         let (ax, ay) = match layer.spec.anchor.unwrap_or(TopLeft) {
             TopLeft => (0., 0.),
@@ -351,19 +409,50 @@ impl Canvas {
             BottomCenter => (0.5, 1.),
             BottomRight => (1., 1.),
         };
-        let [w, h] = layer.logical_size();
+        let [w, h] = layer.logical_size_in([slot.width(), slot.height()]);
         let [dx, dy] = layer.spec.offset.unwrap_or_default();
-        // Very wide decals and large art are fitted to the available poster slot.
-        let fit = (slot.width() / w).min(slot.height() / h).min(1.);
+        let fit = if layer.extended_spec().is_some() {
+            if layer.min_free_width.is_some_and(|min| {
+                slot.width() < min || slot.width() < w + layer.margin_right.max(0.)
+            }) {
+                return Ok(());
+            }
+            1.
+        } else {
+            // Legacy art has a dedicated poster slot and fits within it.
+            (slot.width() / w).min(slot.height() / h).min(1.)
+        };
         let (w, h) = (w * fit, h * fit);
-        let bounds = rect(
+        let Some(bounds) = Rect::from_xywh(
             slot.x() + ax * (slot.width() - w) + dx - layer.margin_right,
             slot.y() + ay * (slot.height() - h) + dy,
             w,
             h,
-        );
-        if bounds.intersect(&slot).is_some() {
-            self.decoration(layer, bounds, slot)?;
+        ) else {
+            return Ok(());
+        };
+        let Some(visible) = bounds
+            .intersect(&slot)
+            .and_then(|bounds| bounds.intersect(&self.bounds()))
+        else {
+            return Ok(());
+        };
+        if layer.extended_spec().is_some() {
+            let to_bounds = |rect: Rect| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(rect.x()), gpui::px(rect.y())),
+                    gpui::size(gpui::px(rect.width()), gpui::px(rect.height())),
+                )
+            };
+            let source = layer
+                .rasterize_clipped(to_bounds(bounds), to_bounds(visible), self.scale)
+                .ok_or(PosterError::Raster)?;
+            self.composite(&image_pixmap(&source)?, visible, clip, radius);
+        } else {
+            let source = layer
+                .rasterize([bounds.width(), bounds.height()], self.scale)
+                .ok_or(PosterError::Raster)?;
+            self.composite_visible(&image_pixmap(&source)?, bounds, visible, clip, radius);
         }
         Ok(())
     }
@@ -373,11 +462,12 @@ impl Canvas {
         layer: &ResolvedDecorationLayer,
         bounds: Rect,
         clip: Rect,
+        radius: f32,
     ) -> Result<(), PosterError> {
         let source = layer
             .rasterize([bounds.width(), bounds.height()], self.scale)
             .ok_or(PosterError::Raster)?;
-        self.composite(&image_pixmap(&source)?, bounds, clip, 0.);
+        self.composite(&image_pixmap(&source)?, bounds, clip, radius);
         Ok(())
     }
 
@@ -935,7 +1025,7 @@ fn draw_header(
         let width = (w * height / h).min(86.);
         let height = height.min(h * width / w);
         let bounds = rect(right - width, 64. - height / 2., width, height);
-        board.decoration(decal, bounds, bounds)?;
+        board.decoration(decal, bounds, bounds, 0.)?;
         width + 12.
     } else {
         0.
@@ -1090,7 +1180,9 @@ fn draw_workspace(
     draw_sidebar(&mut window, fonts, skin, side, h)?;
 
     let chrome = &palette.chrome;
-    window.quad(rect(side, 0., w - side, 30.), chrome.background);
+    let topbar = rect(side, 0., w - side, 30.);
+    window.skin_fill(topbar, 0., &skin.fills.topbar_bg)?;
+    window.layers(&skin.decorations.topbar_bg, topbar, topbar, 0.)?;
     window.quad(rect(side, 29., w - side, 1.), chrome.divider);
     fonts.draw(
         &mut window,
@@ -1131,12 +1223,14 @@ fn draw_workspace(
         rect(primary.right() + 4., 39., 0.7, card_h),
         skin.canvas_ext.split_divider,
     );
-    draw_terminal(&mut window, fonts, skin, primary, true);
-    draw_terminal(&mut window, fonts, skin, secondary, false);
+    draw_terminal(&mut window, fonts, skin, primary, true)?;
+    draw_terminal(&mut window, fonts, skin, secondary, false)?;
 
     let footer = &palette.footer;
     let ext = &skin.footer_ext;
-    window.quad(rect(side, footer_y, w - side, 24.), footer.background);
+    let footer_slot = rect(side, footer_y, w - side, 24.);
+    window.skin_fill(footer_slot, 0., &skin.fills.footer_bg)?;
+    window.layers(&skin.decorations.footer, footer_slot, footer_slot, 0.)?;
     window.quad(rect(side, footer_y, w - side, 0.75), footer.top_line);
     fonts.draw(
         &mut window,
@@ -1312,7 +1406,7 @@ fn draw_terminal(
     skin: &ResolvedSkin,
     card: Rect,
     primary: bool,
-) {
+) -> Result<(), PosterError> {
     let palette = &skin.palette.cards;
     let state = &skin.card_states;
     let terminal = &skin.palette.terminal;
@@ -1329,19 +1423,38 @@ fn draw_terminal(
         state.shadow_normal
     };
     canvas.round(rect(x, y + 2., w, card.height()), radius, shadow);
-    canvas.round(card, radius, palette.background);
-    // Lay the header and terminal on the card, leaving the card's own rounded outline.
-    canvas.round(rect(x, y, w, 36.), radius, palette.header);
+    canvas.skin_fill(card, radius, &skin.fills.card_body_bg)?;
     let content = inset(card, 1.2);
-    canvas.round(
-        rect(content.x(), y + 24., content.width(), card.height() - 25.2),
-        (radius - 1.2).max(0.),
-        rgb(terminal.background),
-    );
-    canvas.quad(
-        rect(content.x(), y + 24., content.width(), radius),
-        rgb(terminal.background),
-    );
+    let terminal_slot = rect(content.x(), y + 24., content.width(), card.height() - 25.2);
+    let terminal_radius = (radius - 1.2).max(0.);
+    if skin.detached_uses_card_header()
+        || skin.uses_terminal_background(terminal.background)
+        || skin.fills.terminal_bg != SkinFill::Solid(rgb(terminal.background))
+    {
+        // Let the card contour clip the top of the header and the foot of the terminal.
+        canvas.clipped_fill(
+            terminal_slot,
+            content,
+            terminal_radius,
+            &skin.fills.terminal_bg,
+        )?;
+        canvas.layers(
+            &skin.decorations.terminal_bg,
+            terminal_slot,
+            content,
+            terminal_radius,
+        )?;
+        let header = rect(x, y, w, 24.);
+        canvas.clipped_fill(header, card, radius, &skin.fills.card_header_bg)?;
+        canvas.layers(&skin.decorations.card_header, header, card, radius)?;
+    } else {
+        canvas.round(rect(x, y, w, 36.), radius, palette.header);
+        canvas.round(terminal_slot, terminal_radius, rgb(terminal.background));
+        canvas.quad(
+            rect(content.x(), y + 24., content.width(), radius),
+            rgb(terminal.background),
+        );
+    }
     canvas.quad(
         rect(x + 1., y + 24., w - 2., 0.85),
         state.header_border_bottom,
@@ -1486,6 +1599,7 @@ fn draw_terminal(
         READY,
         Text::new(8.4, red).grid(),
     );
+    Ok(())
 }
 
 fn draw_secondary(
@@ -1498,9 +1612,18 @@ fn draw_secondary(
 ) -> Result<(), PosterError> {
     let mut window = board.window(dest)?;
     let bounds = window.bounds();
-    window
-        .pixmap
-        .fill(color(skin.palette.workspace.panel | 0xff));
+    let has_settings_background = skin.has_settings_background();
+    let base = if has_settings_background {
+        skin.palette.workspace.canvas
+    } else {
+        skin.palette.workspace.panel
+    };
+    window.pixmap.fill(color(base | 0xff));
+    if has_settings_background {
+        let settings_slot = rect(drawer_width, 0., bounds.width() - drawer_width, bounds.height());
+        window.skin_fill(settings_slot, 0., &skin.fills.settings_bg)?;
+        window.layers(&skin.decorations.settings_bg, settings_slot, settings_slot, 0.)?;
+    }
     draw_drawer(&mut window, fonts, skin, drawer_width, bounds.height())?;
     draw_settings(
         &mut window,
@@ -1526,27 +1649,70 @@ fn draw_drawer(
 ) -> Result<(), PosterError> {
     let drawer = &skin.notification_drawer;
     let bounds = rect(0., 0., width, height);
-    canvas.quad(bounds, skin.palette.sidebar.background | 0xff);
-    canvas.skin_fill(bounds, 0., &skin.fills.notification_drawer_bg)?;
+    let radius = drawer.outer_radius;
+    if skin.decorations.drawer_bg.is_empty() {
+        canvas.quad(bounds, skin.palette.sidebar.background | 0xff);
+    } else {
+        canvas.round(bounds, radius, skin.palette.sidebar.background | 0xff);
+    }
+    let fill_radius = if skin.decorations.drawer_bg.is_empty() && drawer.frame.style.is_none() {
+        0.
+    } else {
+        radius
+    };
+    canvas.skin_fill(bounds, fill_radius, &skin.fills.notification_drawer_bg)?;
+    canvas.layers(&skin.decorations.drawer_bg, bounds, bounds, radius)?;
 
+    let frame = &drawer.frame;
+    match frame.effective_style() {
+        DrawerFrameStyle::None => {}
+        DrawerFrameStyle::Chamfer => {
+            let geometry = chamfer_frame_in_shell([0.; 2], width, height, frame, None, radius);
+            let stroke = frame.stroke_width.unwrap_or(1.25);
+            let stroke_color = frame.stroke.unwrap_or(0xf26c42b8);
+            canvas.line(&geometry.outline, true, stroke, stroke_color);
+            canvas.line(&geometry.top_left_accent, false, stroke, stroke_color);
+            canvas.line(&geometry.header_divider_notch, false, stroke, stroke_color);
+            for segment in geometry.footer_divider {
+                canvas.line(&segment, false, stroke, stroke_color);
+            }
+        }
+        DrawerFrameStyle::Rounded => {
+            if let Some(frame_geometry) =
+                rounded_frame_geometry([0.; 2], width, height, frame, None, radius)
+            {
+                let frame_bounds = frame_geometry.bounds;
+                let stroke = frame_geometry.stroke;
+                let center = inset(
+                    rect(
+                        frame_bounds.origin.x.into(),
+                        frame_bounds.origin.y.into(),
+                        frame_bounds.size.width.into(),
+                        frame_bounds.size.height.into(),
+                    ),
+                    stroke / 2.,
+                );
+                let color = frame.stroke.unwrap_or(0x80808080);
+                canvas.rim(
+                    center,
+                    (frame_geometry.radius - stroke / 2.).max(0.),
+                    color,
+                    stroke,
+                );
+                for divider in frame_geometry.dividers {
+                    canvas.line(&divider, false, stroke, color);
+                }
+            }
+        }
+    }
     for layer in &skin.decorations.notification_drawer {
         let slot = match layer.drawer_kind {
             Some(DrawerDecorationKind::HeaderArt) => rect(34., 0., width - 57., 59.),
             Some(DrawerDecorationKind::FooterDecal) => rect(width - 67., height - 47., 58., 36.),
             None => bounds,
         };
-        canvas.layer(layer, slot)?;
-    }
-
-    let frame = &drawer.frame;
-    let geometry = compute_chamfer_frame_geometry(width, height, frame);
-    let stroke = frame.stroke_width.unwrap_or(1.25);
-    let stroke_color = frame.stroke.unwrap_or(0xf26c42b8);
-    canvas.line(&geometry.outline, true, stroke, stroke_color);
-    canvas.line(&geometry.top_left_accent, false, stroke, stroke_color);
-    canvas.line(&geometry.header_divider_notch, false, stroke, stroke_color);
-    for segment in geometry.footer_divider {
-        canvas.line(&segment, false, stroke, stroke_color);
+        // Preserve the share artwork's legacy decal placement. The shell still clips it.
+        canvas.place_layer(layer, slot, bounds, radius)?;
     }
 
     fonts.draw(
@@ -1632,8 +1798,33 @@ fn draw_settings(
     let workspace = &skin.palette.workspace;
     let settings = &skin.palette.settings;
     let ext = &skin.settings_ext;
-    let x = x + 13.;
-    let width = width - 26.;
+    let nav_width = if skin.has_settings_nav_background() {
+        64.
+    } else {
+        0.
+    };
+    if nav_width > 0. {
+        let nav = rect(x, 0., nav_width, canvas.bounds().height());
+        canvas.skin_fill(nav, 0., &skin.fills.settings_nav_bg)?;
+        canvas.layers(&skin.decorations.settings_nav, nav, nav, 0.)?;
+        canvas.quad(
+            rect(nav.right() - 0.65, nav.top(), 0.65, nav.height()),
+            workspace.line,
+        );
+        canvas.round(
+            rect(x + 5., 12., nav_width - 10., 18.),
+            4.,
+            ext.nav_active_bg,
+        );
+        fonts.draw(
+            canvas,
+            rect(x + 9., 12., nav_width - 18., 18.),
+            CLAUDE,
+            Text::new(7.6, ext.nav_active_text).bold(),
+        );
+    }
+    let x = x + nav_width + 13.;
+    let width = width - nav_width - 26.;
     let right = x + width;
     let button = rect(right - 80., 12., 80., 23.);
     for layer in &skin.decorations.settings_header {
@@ -1665,7 +1856,14 @@ fn draw_settings(
     );
 
     let providers = rect(x, 54., width, 114.);
-    canvas.round(providers, 8., ext.card_bg);
+    let legacy_provider_fill = SkinFill::Solid(ext.card_bg);
+    let provider_fill = if skin.has_extended_provider_card() {
+        &skin.fills.settings_provider_card_bg
+    } else {
+        &legacy_provider_fill
+    };
+    canvas.skin_fill(providers, 8., provider_fill)?;
+    canvas.layers(&skin.decorations.settings_cards, providers, providers, 8.)?;
     let rows = [
         (
             ANTHROPIC,
@@ -1735,12 +1933,22 @@ fn draw_settings(
     );
     let table = rect(x, 198., width, 83.);
     let radius = ext.table_header_radius.clamp(0., 11.);
-    canvas.round(table, radius, ext.card_bg);
-    canvas.round(rect(x, table.y(), width, 30.), radius, ext.table_header_bg);
-    canvas.quad(
-        rect(x + 0.75, table.y() + 23., width - 1.5, 9.),
-        ext.card_bg,
-    );
+    if skin.has_extended_allocation_card() {
+        canvas.skin_fill(table, radius, &skin.fills.settings_allocation_card_bg)?;
+        canvas.clipped_fill(
+            rect(x, table.y(), width, 23.),
+            table,
+            radius,
+            &skin.fills.settings_table_header_bg,
+        )?;
+    } else {
+        canvas.round(table, radius, ext.card_bg);
+        canvas.round(rect(x, table.y(), width, 30.), radius, ext.table_header_bg);
+        canvas.quad(
+            rect(x + 0.75, table.y() + 23., width - 1.5, 9.),
+            ext.card_bg,
+        );
+    }
     let inner = width - 18.;
     let columns = [43., (inner - 83.) * 0.43, (inner - 83.) * 0.57, 40.];
     let mut column_x = x + 9.;
@@ -1773,7 +1981,12 @@ fn draw_settings(
                 );
             } else {
                 let field = rect(column_x, y + 6., column - 5., 18.);
-                canvas.round(field, 4., settings.input_background);
+                let input_background = if skin.has_extended_settings_popover_backdrop() {
+                    skin.opaque_settings_color(settings.input_background)
+                } else {
+                    settings.input_background
+                };
+                canvas.round(field, 4., input_background);
                 canvas.rim(field, 4., ext.input_border, 0.65);
                 fonts.draw(
                     canvas,

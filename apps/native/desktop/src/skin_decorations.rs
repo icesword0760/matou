@@ -12,14 +12,15 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, Global, ImageId, PathBuilder, Pixels, RenderImage,
+    AnyElement, App, Bounds, ContentMask, Corners, Global, ImageId, PathBuilder, Pixels, RenderImage,
     Window, WindowId, canvas, fill as paint_quad_fill, linear_color_stop, linear_gradient, point,
     prelude::*, px, rgba, size,
 };
 use image::{Frame, RgbaImage, imageops};
 use matou_native_core::skin_pack::{
     DecorationAnchor, DecorationFit, DecorationLayerSpec, DecorationTintSpec, DrawerDecorationKind,
-    FadeBottomSpec, MAX_BITMAP_DIMENSION, NotificationDrawerFrameSpec, SkinDecorations, SkinFill,
+    DrawerFrameStyle, ExtendedLayerSpec, ExtendedLayersSpec, FadeBottomSpec, FadeEdgesSpec,
+    LayerDimension, MAX_BITMAP_DIMENSION, NotificationDrawerFrameSpec, SkinDecorations, SkinFill,
 };
 use resvg::usvg;
 use tiny_skia::{GradientStop, LinearGradient, Pixmap, Point, SpreadMode, Transform};
@@ -28,6 +29,8 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
 const MAX_RASTER_EDGE: f32 = 4096.;
 const MAX_RASTER_PIXELS: f32 = 8_388_608.;
+const MAX_ADAPTIVE_PIXELS: f64 = 2_097_152.;
+const RASTER_BUCKET: f64 = 32.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkinRenderError {
@@ -105,12 +108,34 @@ pub struct ResolvedDecorationLayer {
     pub drawer_kind: Option<DrawerDecorationKind>,
     // Unique across skins and revisions, including equal filenames with different bytes.
     raster_id: u64,
+    extended: Option<ExtendedLayerSpec>,
+    asset_id: u64,
 }
 
 impl ResolvedDecorationLayer {
+    pub fn extended_spec(&self) -> Option<&ExtendedLayerSpec> {
+        self.extended.as_ref()
+    }
+
     pub fn logical_size(&self) -> [f32; 2] {
+        self.logical_size_in(self.asset.dimensions())
+    }
+
+    pub fn logical_size_in(&self, container: [f32; 2]) -> [f32; 2] {
+        let dimension = |relative: Option<LayerDimension>, legacy, container| match relative {
+            Some(LayerDimension::Px(px)) => Some(px),
+            Some(LayerDimension::Percent(percent)) => Some(container * (percent / 100.)),
+            None => legacy,
+        };
+        let [w, h] = match &self.extended {
+            Some(spec) => [
+                dimension(spec.width, self.spec.width, container[0]),
+                dimension(spec.height, self.spec.height, container[1]),
+            ],
+            None => [self.spec.width, self.spec.height],
+        };
         let [width, height] = self.asset.dimensions();
-        let [width, height] = match (self.spec.width, self.spec.height) {
+        let [width, height] = match (w, h) {
             (Some(w), Some(h)) => [w, h],
             (Some(w), None) => [w, w * height / width],
             (None, Some(h)) => [h * width / height, h],
@@ -124,7 +149,31 @@ impl ResolvedDecorationLayer {
     pub fn rasterize(&self, logical_size: [f32; 2], scale_factor: f32) -> Option<Arc<RenderImage>> {
         let target = RasterSize::new(logical_size, scale_factor)?;
         let key = RasterKey::Decoration(self.raster_id, target);
-        cached_raster(key, || self.render(target.pixels))
+        cached_raster(key, || {
+            if let Some(spec) = &self.extended {
+                let [w, h] = target.pixels.map(|value| value as i32);
+                self.render_extended(spec, target, [0, 0, w, h], [0, 0, w, h])
+            } else {
+                self.render(target.pixels)
+            }
+        })
+    }
+
+    pub(crate) fn rasterize_clipped(
+        &self,
+        placed: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+        dpi: f32,
+    ) -> Option<Arc<RenderImage>> {
+        let spec = self.extended_spec()?;
+        if placed == visible {
+            return self.rasterize(bounds_size(placed), dpi);
+        }
+        let target = RasterSize::new(bounds_size(visible), dpi)?;
+        let slot = raster_rect(placed, visible, target);
+        let clip = raster_rect(visible, visible, target);
+        let key = RasterKey::AdaptiveDecoration(self.raster_id, target, slot, clip);
+        cached_raster(key, || self.render_extended(spec, target, slot, clip))
     }
 
     fn render(&self, [width, height]: [u32; 2]) -> Option<Arc<RenderImage>> {
@@ -158,6 +207,142 @@ impl ResolvedDecorationLayer {
         );
         Some(render_image(straight))
     }
+
+    fn stable_bitmap(
+        &self,
+        spec: &ExtendedLayerSpec,
+        fade: FadeEdgesSpec,
+    ) -> Option<Arc<RenderImage>> {
+        let DecorationAsset::Bitmap(bitmap) = self.asset.as_ref() else {
+            return None;
+        };
+        let key = RasterKey::Source {
+            asset: self.asset_id,
+            opacity: spec.opacity.unwrap_or(1.).to_bits(),
+            tint: spec.tint.map(|tint| (tint.color, tint.strength.to_bits())),
+            fade: [fade.top, fade.bottom, fade.left, fade.right]
+                .map(|edge| edge.map(|edge| (edge.start.to_bits(), edge.end.to_bits()))),
+        };
+        cached_raster(key, || {
+            let mut rgba = bitmap.clone();
+            // GPU interpolation uses straight alpha. Extend neighboring colors
+            // into transparent texels to avoid dark or white fringes.
+            extend_transparent_edges(&mut rgba);
+            apply_extended_effects(
+                &mut rgba,
+                fade,
+                [0, 0, bitmap.width() as i32, bitmap.height() as i32],
+                spec,
+            );
+            Some(render_image(rgba))
+        })
+    }
+
+    fn render_extended(
+        &self,
+        spec: &ExtendedLayerSpec,
+        target: RasterSize,
+        slot: [i32; 4],
+        visible: [i32; 4],
+    ) -> Option<Arc<RenderImage>> {
+        let [x, y, w, h] = slot.map(|value| value as f32);
+        let [sx, sy, ox, oy] = fit_art(
+            self.asset.dimensions(),
+            [w, h],
+            spec.fit.unwrap_or(DecorationFit::Contain),
+            spec.focal_point.unwrap_or([0.5; 2]),
+        );
+        let [x, y] = [x + ox, y + oy];
+        if sx <= 0. || sy <= 0. || ![sx, sy, x, y].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let [width, height] = target.pixels;
+        let mut rgba = match self.asset.as_ref() {
+            DecorationAsset::Bitmap(bitmap) => {
+                sample_bitmap(bitmap, [width, height], [sx, sy, x, y])
+            }
+            DecorationAsset::Svg { tree, .. } => {
+                let mut pixmap = Pixmap::new(width, height)?;
+                let transform = Transform::from_scale(sx, sy).post_translate(x, y);
+                resvg::render(tree, transform, &mut pixmap.as_mut());
+                straight_rgba(pixmap)?
+            }
+        };
+        apply_extended_effects(&mut rgba, spec.fade_edges(), visible, spec);
+        extend_transparent_edges(&mut rgba);
+        Some(render_image(rgba))
+    }
+
+    fn paint_extended(
+        &self,
+        spec: &ExtendedLayerSpec,
+        placed: Bounds<Pixels>,
+        container: Bounds<Pixels>,
+        container_clip: bool,
+        corners: Corners<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let visible = if container_clip {
+            placed.intersect(&container)
+        } else {
+            placed
+        };
+        if bounds_size(visible)
+            .into_iter()
+            .any(|value| value <= 0. || !value.is_finite())
+        {
+            return;
+        }
+        let fit = spec.fit.unwrap_or(DecorationFit::Contain);
+        let fade = spec.fade_edges();
+        let art = fitted_bounds(
+            self.asset.dimensions(),
+            placed,
+            fit,
+            spec.focal_point.unwrap_or([0.5; 2]),
+        );
+        let can_use_source_fade = fit == DecorationFit::Fill && visible == placed;
+        let rounded = corners != Corners::default();
+        let native_clip = bounds_size(art).into_iter().all(|value| value.is_finite())
+            && (!rounded || (art == container && visible == container));
+        if native_clip
+            && (fade == FadeEdgesSpec::default() || can_use_source_fade)
+            && let Some(image) = self.stable_bitmap(spec, fade)
+        {
+            window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
+                paint_image(art, corners, image, window, cx);
+            });
+            return;
+        }
+
+        // A rectangular GPU mask cannot clip a displaced or cropped sprite to
+        // rounded corners. Render the content into the shell's own sprite so
+        // GPUI clips its exact live bounds, including during a resize.
+        let draw = if rounded { container } else { visible };
+        if let Some(image) =
+            self.adaptive_raster(spec, placed, visible, draw, window.scale_factor())
+        {
+            window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
+                paint_image(draw, corners, image, window, cx);
+            });
+        }
+    }
+
+    fn adaptive_raster(
+        &self,
+        spec: &ExtendedLayerSpec,
+        placed: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+        draw: Bounds<Pixels>,
+        dpi: f32,
+    ) -> Option<Arc<RenderImage>> {
+        let target = RasterSize::adaptive(bounds_size(draw), dpi)?;
+        let slot = raster_rect(placed, draw, target);
+        let clip = raster_rect(visible, draw, target);
+        let key = RasterKey::AdaptiveDecoration(self.raster_id, target, slot, clip);
+        cached_raster(key, || self.render_extended(spec, target, slot, clip))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -167,24 +352,36 @@ pub struct ResolvedDecorations {
     pub settings_header: Vec<ResolvedDecorationLayer>,
     pub notification_drawer: Vec<ResolvedDecorationLayer>,
     pub canvas: Vec<ResolvedDecorationLayer>,
+    pub topbar_bg: Vec<ResolvedDecorationLayer>,
+    pub settings_bg: Vec<ResolvedDecorationLayer>,
+    pub settings_nav: Vec<ResolvedDecorationLayer>,
+    pub settings_cards: Vec<ResolvedDecorationLayer>,
+    pub card_header: Vec<ResolvedDecorationLayer>,
+    pub footer: Vec<ResolvedDecorationLayer>,
+    pub drawer_bg: Vec<ResolvedDecorationLayer>,
+    pub terminal_bg: Vec<ResolvedDecorationLayer>,
 }
 
 impl ResolvedDecorations {
     /// Decode on the caller's background load job before publishing a skin.
     pub(crate) fn resolve(
         specs: SkinDecorations,
+        extended: ExtendedLayersSpec,
         assets: HashMap<String, Vec<u8>>,
         scale_factor: f32,
     ) -> Result<Self, SkinRenderError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let mut decoded = HashMap::new();
         for (path, bytes) in assets {
             if let Some(asset) = DecorationAsset::decode(&path, bytes)? {
-                decoded.insert(path, Arc::new(asset));
+                decoded.insert(
+                    path,
+                    (Arc::new(asset), NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+                );
             }
         }
         let layer = |spec: DecorationLayerSpec| {
-            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-            let asset = decoded
+            let (asset, asset_id) = decoded
                 .get(&spec.src)
                 .cloned()
                 .ok_or_else(|| SkinRenderError::new(&spec.src, "missing decoration asset"))?;
@@ -195,9 +392,11 @@ impl ResolvedDecorations {
                 margin_right: 0.,
                 drawer_kind: None,
                 raster_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                extended: None,
+                asset_id,
             })
         };
-        let sidebar = specs
+        let sidebar: Vec<_> = specs
             .sidebar
             .into_iter()
             .map(layer)
@@ -243,12 +442,59 @@ impl ResolvedDecorations {
             notification_drawer.push(resolved);
         }
 
-        let decorations = Self {
+        let resolve_extended = |specs: Vec<ExtendedLayerSpec>| -> Result<Vec<_>, SkinRenderError> {
+            specs
+                .into_iter()
+                .map(|spec| {
+                    let mut resolved = layer(DecorationLayerSpec {
+                        src: spec.src.clone(),
+                        anchor: spec.anchor,
+                        width: None,
+                        height: None,
+                        scale: spec.scale,
+                        offset: spec.offset,
+                        opacity: spec.opacity,
+                        fit: spec.fit,
+                        fade_bottom: spec.fade_edges().bottom,
+                        tint: spec.tint,
+                    })?;
+                    resolved.min_free_width = spec.min_free_width;
+                    resolved.margin_right = spec.margin_right.unwrap_or_default();
+                    let dimensions = resolved.asset.dimensions();
+                    if dimensions
+                        .iter()
+                        .any(|&value| value <= 0. || !value.is_finite())
+                    {
+                        return Err(SkinRenderError::new(
+                            &spec.src,
+                            "invalid decoration dimensions",
+                        ));
+                    }
+                    // Prime stable bitmaps on the load job. Viewport-dependent
+                    // variants are built only when their real dimensions are known.
+                    let fade = spec.fade_edges();
+                    if fade == FadeEdgesSpec::default() || spec.fit == Some(DecorationFit::Fill) {
+                        resolved.stable_bitmap(&spec, fade);
+                    }
+                    resolved.extended = Some(spec);
+                    Ok(resolved)
+                })
+                .collect()
+        };
+        let mut decorations = Self {
             sidebar,
             topbar,
             settings_header,
             notification_drawer,
             canvas,
+            topbar_bg: resolve_extended(extended.topbar_bg)?,
+            settings_bg: resolve_extended(extended.settings_bg)?,
+            settings_nav: resolve_extended(extended.settings_nav)?,
+            settings_cards: resolve_extended(extended.settings_cards)?,
+            card_header: resolve_extended(extended.card_header)?,
+            footer: resolve_extended(extended.footer)?,
+            drawer_bg: resolve_extended(extended.drawer_bg)?,
+            terminal_bg: resolve_extended(extended.terminal_bg)?,
         };
         // Warm the preferred scale off the UI thread. Later layouts can request another scale.
         for layer in decorations
@@ -276,6 +522,15 @@ impl ResolvedDecorations {
                 ));
             }
         }
+        if extended.sidebar_replace && !extended.sidebar.is_empty() {
+            decorations.sidebar.clear();
+        }
+        if extended.notification_drawer_replace && !decorations.drawer_bg.is_empty() {
+            decorations.notification_drawer.clear();
+        }
+        decorations
+            .sidebar
+            .extend(resolve_extended(extended.sidebar)?);
         Ok(decorations)
     }
 }
@@ -489,6 +744,167 @@ fn apply_art_effects(
     }
 }
 
+/// Scale and position art inside one slot. Focus aligns each excess axis
+/// independently: 0 keeps the leading edge and 1 keeps the trailing edge.
+fn fit_art(
+    [source_w, source_h]: [f32; 2],
+    [w, h]: [f32; 2],
+    fit: DecorationFit,
+    focus: [f32; 2],
+) -> [f32; 4] {
+    let (sx, sy) = (w / source_w, h / source_h);
+    let ([sx, sy], [fx, fy]) = match fit {
+        DecorationFit::Fill => return [sx, sy, 0., 0.],
+        DecorationFit::Cover => ([sx.max(sy); 2], focus),
+        DecorationFit::Contain => ([sx.min(sy); 2], [0.5; 2]),
+    };
+    [sx, sy, (w - source_w * sx) * fx, (h - source_h * sy) * fy]
+}
+
+fn bounds_size(bounds: Bounds<Pixels>) -> [f32; 2] {
+    [bounds.size.width.into(), bounds.size.height.into()]
+}
+
+fn fitted_bounds(
+    source: [f32; 2],
+    slot: Bounds<Pixels>,
+    fit: DecorationFit,
+    focus: [f32; 2],
+) -> Bounds<Pixels> {
+    if fit == DecorationFit::Fill {
+        return slot;
+    }
+    let [sx, sy, x, y] = fit_art(source, bounds_size(slot), fit, focus);
+    Bounds::new(
+        slot.origin + point(px(x), px(y)),
+        size(px(source[0] * sx), px(source[1] * sy)),
+    )
+}
+
+// Quantize partial/offscreen geometry too, so a fractional anchor or clip
+// cannot turn an adaptive texture into a cache key per physical pixel.
+fn raster_rect(bounds: Bounds<Pixels>, draw: Bounds<Pixels>, target: RasterSize) -> [i32; 4] {
+    let [w, h] = target.pixels;
+    let [width, height] = bounds_size(draw);
+    let axis = |offset: Pixels, length: Pixels, extent: f32, samples: u32| {
+        let scale = samples as f64 / f64::from(extent);
+        let step = if samples > 64 { 4. } else { 1. };
+        let snap = |value: Pixels| {
+            let value = f32::from(value);
+            if value == extent {
+                samples as i32
+            } else {
+                ((f64::from(value) * scale / step).round() * step) as i32
+            }
+        };
+        let start = snap(offset);
+        (start, snap(offset + length).saturating_sub(start).max(1))
+    };
+    let (x, w) = axis(bounds.origin.x - draw.origin.x, bounds.size.width, width, w);
+    let (y, h) = axis(
+        bounds.origin.y - draw.origin.y,
+        bounds.size.height,
+        height,
+        h,
+    );
+    [x, y, w, h]
+}
+
+fn sample_bitmap(
+    source: &RgbaImage,
+    [width, height]: [u32; 2],
+    [sx, sy, ox, oy]: [f32; 4],
+) -> RgbaImage {
+    RgbaImage::from_fn(width, height, |x, y| {
+        let x = (x as f32 + 0.5 - ox) / sx - 0.5;
+        let y = (y as f32 + 0.5 - oy) / sy - 0.5;
+        let (w, h) = (source.width(), source.height());
+        if x < -0.5 || y < -0.5 || x >= w as f32 - 0.5 || y >= h as f32 - 0.5 {
+            return image::Rgba([0; 4]);
+        }
+        let (x, y) = (x.clamp(0., (w - 1) as f32), y.clamp(0., (h - 1) as f32));
+        let (x0, y0) = (x as u32, y as u32);
+        let (fx, fy) = (x.fract(), y.fract());
+        let xs = [(x0, 1. - fx), ((x0 + 1).min(w - 1), fx)];
+        let ys = [(y0, 1. - fy), ((y0 + 1).min(h - 1), fy)];
+        let (mut rgb, mut alpha) = ([0.; 3], 0.);
+        for (x, wx) in xs {
+            for (y, wy) in ys {
+                let [r, g, b, a] = source.get_pixel(x, y).0.map(f32::from);
+                let weight = wx * wy * a;
+                alpha += weight;
+                for (channel, value) in rgb.iter_mut().zip([r, g, b]) {
+                    *channel += weight * value;
+                }
+            }
+        }
+        let [r, g, b] = rgb.map(|value| (value / alpha.max(f32::MIN_POSITIVE)).round() as u8);
+        image::Rgba([r, g, b, alpha.round() as u8])
+    })
+}
+
+fn apply_extended_effects(
+    rgba: &mut RgbaImage,
+    fade: FadeEdgesSpec,
+    [left, top, width, height]: [i32; 4],
+    spec: &ExtendedLayerSpec,
+) {
+    apply_art_effects(rgba, None, spec.tint, spec.opacity.unwrap_or(1.));
+    if fade == FadeEdgesSpec::default()
+        && [left, top, width, height] == [0, 0, rgba.width() as i32, rgba.height() as i32]
+    {
+        return;
+    }
+    let smooth = |edge: Option<FadeBottomSpec>, position: f32| {
+        edge.map_or(1., |edge| {
+            let t = ((position - edge.start) / (edge.end - edge.start)).clamp(0., 1.);
+            1. - t * t * (3. - 2. * t)
+        })
+    };
+    let edge_alpha = |pixel: i32, start: i32, length: i32, leading, trailing| {
+        let offset = pixel.saturating_sub(start);
+        if offset < 0 || offset >= length {
+            return 0.;
+        }
+        let position = offset as f32 / (length - 1).max(1) as f32;
+        smooth(leading, 1. - position) * smooth(trailing, position)
+    };
+    let columns: Vec<_> = (0..rgba.width())
+        .map(|x| edge_alpha(x as i32, left, width, fade.left, fade.right))
+        .collect();
+    for (y, row) in rgba.rows_mut().enumerate() {
+        let vertical = edge_alpha(y as i32, top, height, fade.top, fade.bottom);
+        for (pixel, &horizontal) in row.zip(&columns) {
+            pixel[3] = (f32::from(pixel[3]) * horizontal * vertical).round() as u8;
+        }
+    }
+}
+
+fn extend_transparent_edges(rgba: &mut RgbaImage) {
+    let (w, h) = rgba.dimensions();
+    for y in 0..h {
+        for x in 0..w {
+            if rgba.get_pixel(x, y)[3] != 0 {
+                continue;
+            }
+            let neighbors = [
+                (x.saturating_sub(1), y),
+                ((x + 1).min(w - 1), y),
+                (x, y.saturating_sub(1)),
+                (x, (y + 1).min(h - 1)),
+            ];
+            if let Some([r, g, b, _]) = neighbors
+                .into_iter()
+                .map(|(x, y)| rgba.get_pixel(x, y).0)
+                .max_by_key(|pixel| pixel[3])
+                .filter(|pixel| pixel[3] != 0)
+            {
+                rgba.put_pixel(x, y, image::Rgba([r, g, b, 0]));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RasterSize {
     pixels: [u32; 2],
@@ -496,17 +912,45 @@ struct RasterSize {
 }
 
 impl RasterSize {
+    fn adaptive(logical: [f32; 2], dpi: f32) -> Option<Self> {
+        Self::from_logical(logical, dpi, true)
+    }
+
     fn new(logical: [f32; 2], dpi: f32) -> Option<Self> {
+        Self::from_logical(logical, dpi, false)
+    }
+
+    fn from_logical(logical: [f32; 2], dpi: f32, adaptive: bool) -> Option<Self> {
         if logical.iter().any(|size| !size.is_finite() || *size <= 0.) {
             return None;
         }
         let dpi = if dpi.is_finite() && dpi > 0. { dpi } else { 1. };
-        let [width, height] = logical.map(|value| f64::from(value) * f64::from(dpi));
+        let [width, height] = logical.map(|value| {
+            let pixels = f64::from(value) * f64::from(dpi);
+            if adaptive {
+                let step = if pixels < 64. { 4. } else { RASTER_BUCKET };
+                (pixels / step).ceil() * step
+            } else {
+                pixels
+            }
+        });
+        let budget = if adaptive {
+            MAX_ADAPTIVE_PIXELS
+        } else {
+            f64::from(MAX_RASTER_PIXELS)
+        };
         let shrink = (f64::from(MAX_RASTER_EDGE) / width.max(height))
-            .min((f64::from(MAX_RASTER_PIXELS) / (width * height)).sqrt())
+            .min((budget / (width * height)).sqrt())
             .min(1.);
         Some(Self {
-            pixels: [width, height].map(|value| (value * shrink).round().max(1.) as u32),
+            pixels: [width, height].map(|value| {
+                let pixels = value * shrink;
+                if adaptive {
+                    pixels.floor().max(1.) as u32
+                } else {
+                    pixels.round().max(1.) as u32
+                }
+            }),
             dpi_bucket: (dpi * 64.).round() as u16,
         })
     }
@@ -515,6 +959,13 @@ impl RasterSize {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RasterKey {
     Decoration(u64, RasterSize),
+    AdaptiveDecoration(u64, RasterSize, [i32; 4], [i32; 4]),
+    Source {
+        asset: u64,
+        opacity: u32,
+        tint: Option<(u32, u32)>,
+        fade: [Option<(u32, u32)>; 4],
+    },
     Fill {
         target: RasterSize,
         angle: u32,
@@ -597,13 +1048,13 @@ impl Global for AtlasImages {}
 
 fn paint_image(
     bounds: Bounds<Pixels>,
-    radius: f32,
+    corners: Corners<Pixels>,
     image: Arc<RenderImage>,
     window: &mut Window,
     cx: &mut App,
 ) {
     if window
-        .paint_image(bounds, px(radius).into(), image.clone(), 0, false)
+        .paint_image(bounds, corners, image.clone(), 0, false)
         .is_err()
     {
         return;
@@ -646,13 +1097,36 @@ fn paint_image(
 /// A fill element occupying its parent's rectangle. GPUI handles the rounded
 /// clip for both native gradients and cached raster sprites.
 pub fn paint_skin_fill(fill: &SkinFill, radius: f32) -> AnyElement {
+    paint_fill(fill, radius, false, false)
+}
+
+pub fn paint_adaptive_skin_fill(fill: &SkinFill, radius: f32) -> AnyElement {
+    paint_fill(fill, radius, true, false)
+}
+
+pub fn paint_card_header_fill(fill: &SkinFill, radius: f32) -> AnyElement {
+    paint_fill(fill, radius, false, true)
+}
+
+fn clip_corners(bounds: Bounds<Pixels>, radius: f32, top_only: bool) -> Corners<Pixels> {
+    let radius = px(radius
+        .max(0.)
+        .min(f32::from(bounds.size.width.min(bounds.size.height)) / 2.));
+    let bottom = if top_only { px(0.) } else { radius };
+    Corners {
+        top_left: radius,
+        top_right: radius,
+        bottom_left: bottom,
+        bottom_right: bottom,
+    }
+}
+
+fn paint_fill(fill: &SkinFill, radius: f32, adaptive: bool, top_only: bool) -> AnyElement {
     let skin_fill = fill.clone();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let radius = radius
-                .max(0.)
-                .min(f32::from(bounds.size.width.min(bounds.size.height)) / 2.);
+            let corners = clip_corners(bounds, radius, top_only);
             let background = match &skin_fill {
                 SkinFill::Solid(color) => rgba(*color).into(),
                 SkinFill::LinearGradient { angle_deg, stops } => {
@@ -668,14 +1142,17 @@ pub fn paint_skin_fill(fill: &SkinFill, radius: f32) -> AnyElement {
                         let scale = window.scale_factor();
                         let bounds = snap_bounds(bounds, scale);
                         let logical = [bounds.size.width.into(), bounds.size.height.into()];
-                        if let Some(image) = rasterize_skin_fill(&skin_fill, logical, scale) {
-                            paint_image(bounds, radius, image, window, cx);
+                        let target = RasterSize::from_logical(logical, scale, adaptive);
+                        if let Some(image) =
+                            target.and_then(|target| rasterize_fill(&skin_fill, target))
+                        {
+                            paint_image(bounds, corners, image, window, cx);
                         }
                         return;
                     }
                 }
             };
-            window.paint_quad(paint_quad_fill(bounds, background).corner_radii(px(radius)));
+            window.paint_quad(paint_quad_fill(bounds, background).corner_radii(corners));
         },
     )
     .size_full()
@@ -688,7 +1165,10 @@ pub fn rasterize_skin_fill(
     logical_size: [f32; 2],
     dpi: f32,
 ) -> Option<Arc<RenderImage>> {
-    let target = RasterSize::new(logical_size, dpi)?;
+    rasterize_fill(fill, RasterSize::new(logical_size, dpi)?)
+}
+
+fn rasterize_fill(fill: &SkinFill, target: RasterSize) -> Option<Arc<RenderImage>> {
     let (angle_deg, stops) = match fill {
         SkinFill::Solid(color) => (0., vec![(*color, 0.), (*color, 1.)]),
         SkinFill::LinearGradient { angle_deg, stops } => (*angle_deg, stops.clone()),
@@ -746,7 +1226,7 @@ fn snap_bounds(bounds: Bounds<Pixels>, dpi: f32) -> Bounds<Pixels> {
 
 fn layer_bounds(layer: &ResolvedDecorationLayer, container: Bounds<Pixels>) -> Bounds<Pixels> {
     use DecorationAnchor::*;
-    let [w, h] = layer.logical_size();
+    let [w, h] = layer.logical_size_in(bounds_size(container));
     let [ox, oy] = layer.spec.offset.unwrap_or_default();
     let (x, y) = match layer.spec.anchor.unwrap_or(TopLeft) {
         TopLeft => (0., 0.),
@@ -774,18 +1254,33 @@ pub fn render_decoration_layers(
     layers: &[ResolvedDecorationLayer],
     container_clip: bool,
 ) -> AnyElement {
-    render_layers(layers, container_clip, false)
+    render_layers(layers, container_clip, false, 0., false)
+}
+
+/// A paint-only overlay clipped to the shell's exact rounded rectangle.
+pub fn render_rounded_decoration_layers(
+    layers: &[ResolvedDecorationLayer],
+    radius: f32,
+) -> AnyElement {
+    render_layers(layers, true, false, radius, false)
+}
+
+pub fn render_card_header_layers(layers: &[ResolvedDecorationLayer], radius: f32) -> AnyElement {
+    render_layers(layers, true, false, radius, true)
 }
 
 fn render_layers(
     layers: &[ResolvedDecorationLayer],
     container_clip: bool,
     fit_topbar: bool,
+    radius: f32,
+    top_only: bool,
 ) -> AnyElement {
     let layers = layers.to_vec();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
+            let corners = clip_corners(bounds, radius, top_only);
             let mask = container_clip.then_some(ContentMask { bounds });
             window.with_content_mask(mask, |window| {
                 let dpi = window.scale_factor();
@@ -799,20 +1294,74 @@ fn render_layers(
                     } else {
                         if layer.min_free_width.is_some_and(|min| {
                             available < min
-                                || available < layer.logical_size()[0] + layer.margin_right.max(0.)
+                                || available
+                                    < layer.logical_size_in(bounds_size(bounds))[0]
+                                        + layer.margin_right.max(0.)
                         }) {
                             continue;
                         }
                         layer_bounds(layer, bounds)
                     };
+                    if let Some(spec) = layer.extended_spec() {
+                        if bounds_size(placed)
+                            .into_iter()
+                            .all(|value| value > 0. && value.is_finite())
+                            && f32::from(placed.origin.x).is_finite()
+                            && f32::from(placed.origin.y).is_finite()
+                        {
+                            layer.paint_extended(
+                                spec,
+                                placed,
+                                bounds,
+                                container_clip,
+                                corners,
+                                window,
+                                cx,
+                            );
+                        }
+                        continue;
+                    }
                     let placed = snap_bounds(placed, dpi);
+                    let hits_corner = [
+                        (bounds.origin, corners.top_left),
+                        (
+                            point(bounds.right() - corners.top_right, bounds.top()),
+                            corners.top_right,
+                        ),
+                        (
+                            point(bounds.left(), bounds.bottom() - corners.bottom_left),
+                            corners.bottom_left,
+                        ),
+                        (
+                            bounds.bottom_right()
+                                - point(corners.bottom_right, corners.bottom_right),
+                            corners.bottom_right,
+                        ),
+                    ]
+                    .into_iter()
+                    .any(|(origin, radius)| {
+                        radius > px(0.)
+                            && placed.intersects(&Bounds::new(origin, size(radius, radius)))
+                    });
+                    if hits_corner {
+                        let spec = ExtendedLayerSpec {
+                            src: layer.spec.src.clone(),
+                            fit: layer.spec.fit,
+                            fade_bottom: layer.spec.fade_bottom,
+                            tint: layer.spec.tint,
+                            opacity: layer.spec.opacity,
+                            ..Default::default()
+                        };
+                        layer.paint_extended(&spec, placed, bounds, true, corners, window, cx);
+                        continue;
+                    }
                     if container_clip && !placed.intersects(&bounds) {
                         continue;
                     }
                     if let Some(image) =
                         layer.rasterize([placed.size.width.into(), placed.size.height.into()], dpi)
                     {
-                        paint_image(placed, 0., image, window, cx);
+                        paint_image(placed, Corners::default(), image, window, cx);
                     }
                 }
             });
@@ -861,7 +1410,7 @@ pub fn render_topbar_trailing_decal(
         .filter(|layer| fits_decal(layer, free))
         .cloned()
         .collect();
-    (!visible.is_empty()).then(|| render_layers(&visible, true, true))
+    (!visible.is_empty()).then(|| render_layers(&visible, true, true, 0., false))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -881,10 +1430,79 @@ pub fn compute_chamfer_frame_geometry(
     chamfer_frame_geometry([0., 0.], width, height, spec, None)
 }
 
+pub(crate) fn chamfer_frame_in_shell(
+    origin: [f32; 2],
+    width: f32,
+    height: f32,
+    spec: &NotificationDrawerFrameSpec,
+    dpi: Option<f32>,
+    outer_radius: f32,
+) -> ChamferFrameGeometry {
+    let geometry = chamfer_frame_geometry(origin, width, height, spec, dpi);
+    let radius = outer_radius.clamp(0., width.min(height).max(0.) / 2.);
+    let stroke = frame_stroke_width(spec, width, height);
+    let margin = stroke * std::f32::consts::FRAC_1_SQRT_2;
+    let touches_corner = geometry.outline.iter()
+        .chain(&geometry.top_left_accent)
+        .chain(&geometry.header_divider_notch)
+        .chain(geometry.footer_divider.iter().flatten())
+        .any(|&[x, y]| {
+            let x = x - origin[0];
+            let y = y - origin[1];
+            let dx = (radius - x).max(x - (width - radius)).max(0.);
+            let dy = (radius - y).max(y - (height - radius)).max(0.);
+            dx.hypot(dy) > (radius - margin).max(0.)
+        });
+    if !touches_corner {
+        return geometry;
+    }
+    // Move the frame inward only when its stroke would cross the shell.
+    let mut fitted = spec.clone();
+    let inset = radius * (1. - std::f32::consts::FRAC_1_SQRT_2)
+        + margin + dpi.map_or(0., |scale| 0.5 / scale);
+    fitted.inset = Some(spec.inset.unwrap_or(5.).max(inset));
+    chamfer_frame_geometry(origin, width, height, &fitted, dpi)
+}
+
 fn frame_stroke_width(spec: &NotificationDrawerFrameSpec, width: f32, height: f32) -> f32 {
     spec.stroke_width
         .unwrap_or(1.25)
         .clamp(0., width.min(height).max(0.) * 0.25)
+}
+
+fn frame_edges(
+    origin: [f32; 2],
+    width: f32,
+    height: f32,
+    spec: &NotificationDrawerFrameSpec,
+    dpi: Option<f32>,
+) -> Option<([f32; 4], f32)> {
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return None;
+    }
+    let stroke = frame_stroke_width(spec, width, height);
+    if stroke == 0. {
+        return None;
+    }
+    let inset = spec
+        .inset
+        .unwrap_or(5.)
+        .max(stroke / 2.)
+        .min(width.min(height) * 0.2);
+    let snap = |value| snap_frame_line(value, stroke, dpi);
+    let (left, right) = (snap(origin[0] + inset), snap(origin[0] + width - inset));
+    let (top, bottom) = (snap(origin[1] + inset), snap(origin[1] + height - inset));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(([left, top, right, bottom], stroke))
+}
+
+fn snap_frame_line(value: f32, stroke: f32, dpi: Option<f32>) -> f32 {
+    dpi.map_or(value, |dpi| {
+        // Align one edge of the stroke with a device pixel.
+        ((value - stroke / 2.) * dpi).round() / dpi + stroke / 2.
+    })
 }
 
 fn chamfer_frame_geometry(
@@ -895,36 +1513,15 @@ fn chamfer_frame_geometry(
     dpi: Option<f32>,
 ) -> ChamferFrameGeometry {
     let mut geometry = ChamferFrameGeometry::default();
-    if spec.enabled != Some(true)
-        || !width.is_finite()
-        || !height.is_finite()
-        || width <= 0.
-        || height <= 0.
-    {
+    if spec.effective_style() != DrawerFrameStyle::Chamfer {
         return geometry;
     }
-    let stroke = frame_stroke_width(spec, width, height);
-    if stroke == 0. {
+    let Some(([left, top, right, bottom], stroke)) = frame_edges(origin, width, height, spec, dpi)
+    else {
         return geometry;
-    }
-    let inset = spec
-        .inset
-        .unwrap_or(5.)
-        .max(stroke / 2.)
-        .min(width.min(height) * 0.2);
-    let snap = |value: f32| {
-        dpi.map_or(value, |dpi| {
-            // Align one edge of the stroke with a device pixel; the center can be fractional.
-            ((value - stroke / 2.) * dpi).round() / dpi + stroke / 2.
-        })
     };
-    let (left, right) = (snap(origin[0] + inset), snap(origin[0] + width - inset));
-    let (top, bottom) = (snap(origin[1] + inset), snap(origin[1] + height - inset));
-    let w = right - left;
-    let h = bottom - top;
-    if w <= 0. || h <= 0. {
-        return geometry;
-    }
+    let (w, h) = (right - left, bottom - top);
+    let snap = |value| snap_frame_line(value, stroke, dpi);
     let cut = spec
         .cut_size
         .unwrap_or(12.)
@@ -982,27 +1579,78 @@ fn chamfer_frame_geometry(
     geometry
 }
 
-pub fn render_notification_drawer_frame(spec: &NotificationDrawerFrameSpec) -> AnyElement {
+#[derive(Debug, PartialEq)]
+pub(crate) struct RoundedFrameGeometry {
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) radius: f32,
+    pub(crate) stroke: f32,
+    pub(crate) dividers: Vec<[[f32; 2]; 2]>,
+}
+
+pub(crate) fn rounded_frame_geometry(
+    origin: [f32; 2],
+    width: f32,
+    height: f32,
+    spec: &NotificationDrawerFrameSpec,
+    dpi: Option<f32>,
+    outer_radius: f32,
+) -> Option<RoundedFrameGeometry> {
+    let ([left, top, right, bottom], stroke) = frame_edges(origin, width, height, spec, dpi)?;
+    let (w, h) = (right - left, bottom - top);
+    let outer_radius = outer_radius.clamp(0., width.min(height) / 2.);
+    let shell_inset = (left - origin[0])
+        .min(top - origin[1])
+        .min(origin[0] + width - right)
+        .min(origin[1] + height - bottom)
+        - stroke / 2.;
+    let minimum_radius = (outer_radius - shell_inset).max(0.);
+    let radius = spec
+        .corner_radius
+        .unwrap_or(minimum_radius)
+        .max(minimum_radius)
+        .min((w.min(h) + stroke) / 2.);
+    let bounds = Bounds::new(
+        point(px(left - stroke / 2.), px(top - stroke / 2.)),
+        size(px(w + stroke), px(h + stroke)),
+    );
+    let pad = (radius + 5.).min(w * 0.22);
+    let snap = |value| snap_frame_line(value, stroke, dpi);
+    let mut dividers = Vec::new();
+    if spec.header_divider_notch == Some(true) {
+        let y = snap(top + 43_f32.min(h * 0.33));
+        dividers.push([[left + pad, y], [right - pad, y]]);
+    }
+    if spec.footer_divider_gap == Some(true) {
+        let y = snap(bottom - 12_f32.min(h * 0.12));
+        let mid = left + w / 2.;
+        let gap = 16_f32.min(w * 0.12);
+        dividers.extend([
+            [[left + pad, y], [mid - gap, y]],
+            [[mid + gap, y], [right - pad, y]],
+        ]);
+    }
+    Some(RoundedFrameGeometry {
+        bounds,
+        radius,
+        stroke,
+        dividers,
+    })
+}
+
+pub fn render_notification_drawer_frame(
+    spec: &NotificationDrawerFrameSpec,
+    outer_radius: f32,
+) -> AnyElement {
     let spec = spec.clone();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let geometry = chamfer_frame_geometry(
-                [bounds.origin.x.into(), bounds.origin.y.into()],
-                bounds.size.width.into(),
-                bounds.size.height.into(),
-                &spec,
-                Some(window.scale_factor()),
-            );
-            let stroke = px(frame_stroke_width(
-                &spec,
-                bounds.size.width.into(),
-                bounds.size.height.into(),
-            ));
-            let color = rgba(spec.stroke.unwrap_or(0xf26c42b8));
-            let mut paint = |points: &[[f32; 2]], close| {
+            let origin = [bounds.origin.x.into(), bounds.origin.y.into()];
+            let [width, height] = bounds_size(bounds);
+            let dpi = Some(window.scale_factor());
+            let paint_path = |window: &mut Window, points: &[[f32; 2]], close, stroke, color| {
                 if let Some(([x, y], rest)) = points.split_first() {
-                    let mut path = PathBuilder::stroke(stroke);
+                    let mut path = PathBuilder::stroke(px(stroke));
                     path.move_to(point(px(*x), px(*y)));
                     for [x, y] in rest {
                         path.line_to(point(px(*x), px(*y)));
@@ -1015,11 +1663,36 @@ pub fn render_notification_drawer_frame(spec: &NotificationDrawerFrameSpec) -> A
                     }
                 }
             };
-            paint(&geometry.outline, true);
-            paint(&geometry.top_left_accent, false);
-            paint(&geometry.header_divider_notch, false);
-            for line in geometry.footer_divider {
-                paint(&line, false);
+            match spec.effective_style() {
+                DrawerFrameStyle::None => {}
+                DrawerFrameStyle::Chamfer => {
+                    let geometry =
+                        chamfer_frame_in_shell(origin, width, height, &spec, dpi, outer_radius);
+                    let stroke = frame_stroke_width(&spec, width, height);
+                    let color = rgba(spec.stroke.unwrap_or(0xf26c42b8));
+                    paint_path(window, &geometry.outline, true, stroke, color);
+                    paint_path(window, &geometry.top_left_accent, false, stroke, color);
+                    paint_path(window, &geometry.header_divider_notch, false, stroke, color);
+                    for line in geometry.footer_divider {
+                        paint_path(window, &line, false, stroke, color);
+                    }
+                }
+                DrawerFrameStyle::Rounded => {
+                    if let Some(frame) =
+                        rounded_frame_geometry(origin, width, height, &spec, dpi, outer_radius)
+                    {
+                        let color = rgba(spec.stroke.unwrap_or(0x80808080));
+                        window.paint_quad(
+                            paint_quad_fill(frame.bounds, rgba(0))
+                                .corner_radii(px(frame.radius))
+                                .border_widths(px(frame.stroke))
+                                .border_color(color),
+                        );
+                        for line in frame.dividers {
+                            paint_path(window, &line, false, frame.stroke, color);
+                        }
+                    }
+                }
             }
         },
     )
@@ -1054,6 +1727,7 @@ mod tests {
                 topbar,
                 ..Default::default()
             },
+            ExtendedLayersSpec::default(),
             assets,
             1.,
         )
@@ -1223,6 +1897,254 @@ mod tests {
                 .outline
                 .is_empty()
         );
+    }
+
+    fn extended_bitmap(source: RgbaImage, spec: ExtendedLayerSpec) -> ResolvedDecorationLayer {
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                source.as_raw(),
+                source.width(),
+                source.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        let path = spec.src.clone();
+        ResolvedDecorations::resolve(
+            SkinDecorations::default(),
+            ExtendedLayersSpec {
+                drawer_bg: vec![spec],
+                ..Default::default()
+            },
+            HashMap::from([(path, png)]),
+            1.,
+        )
+        .unwrap()
+        .drawer_bg
+        .remove(0)
+    }
+
+    #[test]
+    fn relative_size_and_cover_focus_keep_the_right_or_top_source_edge() {
+        let source = RgbaImage::from_fn(240, 120, |x, y| image::Rgba([x as u8, y as u8, 80, 255]));
+        let layer = extended_bitmap(
+            source,
+            ExtendedLayerSpec {
+                src: "art.png".into(),
+                width: Some(LayerDimension::Percent(100.)),
+                height: Some(LayerDimension::Percent(50.)),
+                anchor: Some(DecorationAnchor::BottomRight),
+                fit: Some(DecorationFit::Cover),
+                focal_point: Some([1., 0.]),
+                ..Default::default()
+            },
+        );
+        let container = Bounds::new(point(px(20.), px(10.)), size(px(100.), px(140.)));
+        let slot = layer_bounds(&layer, container);
+        assert_eq!(slot.origin, point(px(20.), px(80.)));
+        assert_eq!(slot.size, size(px(100.), px(70.)));
+        let image = layer.rasterize([100., 100.], 1.).unwrap();
+        assert_eq!(pixel(&image, 99, 0, 100), &[80, 0, 239, 255]);
+        assert!(pixel(&image, 0, 0, 100)[2] >= 119);
+        let image = layer.rasterize([240., 60.], 1.).unwrap();
+        assert_eq!(pixel(&image, 239, 0, 240), &[80, 0, 239, 255]);
+        assert_eq!(pixel(&image, 0, 59, 240), &[80, 59, 0, 255]);
+    }
+
+    #[test]
+    fn four_edge_fade_multiplies_alpha_in_the_clipped_viewport() {
+        let source = RgbaImage::from_pixel(180, 120, image::Rgba([200, 80, 40, 255]));
+        let edge = Some(FadeBottomSpec {
+            start: 0.5,
+            end: 1.,
+        });
+        let layer = extended_bitmap(
+            source,
+            ExtendedLayerSpec {
+                src: "art.png".into(),
+                fit: Some(DecorationFit::Cover),
+                focal_point: Some([1., 0.]),
+                fade: Some(FadeEdgesSpec {
+                    top: edge,
+                    bottom: edge,
+                    left: edge,
+                    right: edge,
+                }),
+                fade_bottom: Some(FadeBottomSpec {
+                    start: 0.,
+                    end: 0.1,
+                }),
+                ..Default::default()
+            },
+        );
+        let spec = layer.extended_spec().unwrap();
+        let viewport = Bounds::new(point(px(10.), px(9.)), size(px(97.), px(98.)));
+        let placed = Bounds::new(point(px(-15.), px(-30.)), size(px(150.), px(190.)));
+        let at_one = layer
+            .adaptive_raster(spec, placed, viewport, viewport, 1.)
+            .unwrap();
+        let [w, h] = RasterSize::adaptive(bounds_size(viewport), 1.)
+            .unwrap()
+            .pixels
+            .map(|v| v as usize);
+        for (x, y) in [(w / 2, 0), (0, h / 2), (w - 1, h / 2), (w / 2, h - 1)] {
+            assert_eq!(pixel(&at_one, x, y, w)[3], 0);
+        }
+        assert_eq!(pixel(&at_one, w / 2, h / 2, w), &[40, 80, 200, 255]);
+        let corner = pixel(&at_one, w / 4, h / 4, w);
+        assert_eq!(&corner[..3], &[40, 80, 200]);
+        assert!(corner[3].abs_diff(64) <= 3, "{corner:?}");
+    }
+
+    #[test]
+    fn plain_bitmap_paint_reuses_a_source_texture_and_adaptive_layout_reuses_buckets() {
+        let source = RgbaImage::from_fn(24, 16, |x, _| {
+            image::Rgba(if x < 12 { [180, 90, 40, 255] } else { [0; 4] })
+        });
+        let layer = extended_bitmap(
+            source,
+            ExtendedLayerSpec {
+                src: "art.png".into(),
+                fit: Some(DecorationFit::Cover),
+                opacity: Some(0.5),
+                ..Default::default()
+            },
+        );
+        let spec = layer.extended_spec().unwrap();
+        let bitmap = layer.stable_bitmap(spec, FadeEdgesSpec::default()).unwrap();
+        assert_eq!(bitmap.as_bytes(0).unwrap().len(), 24 * 16 * 4);
+        assert_eq!(pixel(&bitmap, 11, 8, 24), &[40, 90, 180, 128]);
+        assert_eq!(pixel(&bitmap, 12, 8, 24), &[40, 90, 180, 0]);
+        assert!(Arc::ptr_eq(
+            &bitmap,
+            &layer.stable_bitmap(spec, FadeEdgesSpec::default()).unwrap()
+        ));
+
+        let adaptive = |width, dpi| {
+            let viewport = Bounds::new(point(px(0.), px(0.)), size(px(width), px(100.)));
+            layer
+                .adaptive_raster(spec, viewport, viewport, viewport, dpi)
+                .unwrap()
+        };
+        let first = adaptive(97., 1.);
+        for width in 98..=128 {
+            assert!(Arc::ptr_eq(&first, &adaptive(width as f32, 1.)));
+        }
+        assert!(!Arc::ptr_eq(&first, &adaptive(129., 1.)));
+        assert!(!Arc::ptr_eq(&first, &adaptive(97., 2.)));
+
+        let [w, h] = RasterSize::adaptive([8192., 8192.], 2.).unwrap().pixels;
+        assert!(f64::from(w) * f64::from(h) <= MAX_ADAPTIVE_PIXELS);
+    }
+
+    #[test]
+    fn adaptive_svg_and_gradient_reuse_buckets_without_painting_outside_the_layer() {
+        let src = "art.svg";
+        let layer = ResolvedDecorations::resolve(
+            SkinDecorations::default(),
+            ExtendedLayersSpec {
+                drawer_bg: vec![ExtendedLayerSpec {
+                    src: src.into(),
+                    fit: Some(DecorationFit::Fill),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            HashMap::from([(src.into(), COLOR_SVG.as_bytes().to_vec())]),
+            1.,
+        )
+        .unwrap()
+        .drawer_bg
+        .remove(0);
+        let spec = layer.extended_spec().unwrap();
+        let shell = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+        let inner = Bounds::new(point(px(20.), px(10.)), size(px(72.), px(68.)));
+        let image = layer
+            .adaptive_raster(spec, inner, inner, shell, 1.)
+            .unwrap();
+        let target = RasterSize::adaptive(bounds_size(shell), 1.).unwrap();
+        let [w, _] = target.pixels.map(|v| v as usize);
+        assert_eq!(pixel(&image, 0, 0, w)[3], 0);
+        assert_eq!(pixel(&image, 26, 11, w)[3], 0);
+        assert_eq!(pixel(&image, 26, 30, w), &[0, 0, 255, 255]);
+        assert_eq!(pixel(&image, 126, 60, w)[3], 0);
+        assert!(Arc::ptr_eq(
+            &image,
+            &layer
+                .adaptive_raster(spec, inner, inner, shell, 1.)
+                .unwrap()
+        ));
+
+        let fill = SkinFill::LinearGradient {
+            angle_deg: 180.,
+            stops: vec![(0xf00000ff, 0.), (0x00aa00ff, 0.5), (0x0000f0ff, 1.)],
+        };
+        let gradient = rasterize_fill(&fill, target).unwrap();
+        let resized = RasterSize::adaptive([104., 105.], 1.).unwrap();
+        assert!(Arc::ptr_eq(
+            &gradient,
+            &rasterize_fill(&fill, resized).unwrap()
+        ));
+    }
+
+    #[test]
+    fn rounded_frame_keeps_its_inset_radius_and_device_aligned_strokes() {
+        let spec = NotificationDrawerFrameSpec {
+            style: Some(DrawerFrameStyle::Rounded),
+            stroke_width: Some(1.),
+            inset: Some(5.),
+            corner_radius: Some(9.),
+            top_left_accent: Some(true),
+            header_divider_notch: Some(true),
+            footer_divider_gap: Some(true),
+            ..Default::default()
+        };
+        for height in [150., 600.] {
+            let frame =
+                rounded_frame_geometry([13., 15.], 220., height, &spec, Some(2.), 12.).unwrap();
+            assert_eq!(frame.bounds.origin, point(px(17.5), px(19.5)));
+            assert_eq!(frame.bounds.size, size(px(211.), px(height - 9.)));
+            assert_eq!(frame.stroke, 1.);
+            assert_eq!(frame.radius, 9.);
+            assert_eq!(frame.dividers.len(), 3);
+        }
+        assert!(
+            compute_chamfer_frame_geometry(220., 300., &spec)
+                .outline
+                .is_empty()
+        );
+        let mut narrow = spec;
+        narrow.corner_radius = Some(1000.);
+        assert_eq!(
+            rounded_frame_geometry([0.; 2], 10., 300., &narrow, None, 12.)
+                .unwrap()
+                .radius,
+            3.5
+        );
+        assert!(rounded_frame_geometry([0.; 2], 0., 300., &narrow, None, 12.).is_none());
+    }
+
+    #[test]
+    fn chamfer_stays_inside_a_large_outer_corner_without_moving_an_existing_safe_frame() {
+        let spec = NotificationDrawerFrameSpec {
+            enabled: Some(true),
+            inset: Some(2.),
+            cut_size: Some(11.),
+            stroke_width: Some(1.),
+            top_left_accent: Some(true),
+            header_divider_notch: Some(true),
+            footer_divider_gap: Some(true),
+            ..Default::default()
+        };
+        let legacy = chamfer_frame_geometry([0.; 2], 280., 540., &spec, Some(2.));
+        assert_eq!(
+            legacy,
+            chamfer_frame_in_shell([0.; 2], 280., 540., &spec, Some(2.), 13.)
+        );
+        let large = chamfer_frame_in_shell([0.; 2], 280., 540., &spec, Some(2.), 72.);
+        assert!(large.outline[0][1] > legacy.outline[0][1]);
+        assert_eq!(large.outline[0][0] - large.outline[0][1], 11.);
     }
 
     #[test]

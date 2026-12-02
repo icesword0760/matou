@@ -1791,7 +1791,7 @@ impl Workspace {
                 ..Default::default()
             },
             |window, cx| {
-                Workspace::apply_secondary_window_skin(&presentation.skin, window);
+                Workspace::apply_secondary_window_skin(&presentation.skin, window, true);
                 cx.new(|cx| {
                     let owner_updates = owner.upgrade().map(|owner| {
                         cx.observe_in(
@@ -1809,6 +1809,7 @@ impl Workspace {
                                         Workspace::apply_secondary_window_skin(
                                             &presentation.skin,
                                             window,
+                                            true,
                                         );
                                     }
                                     child.presentation = presentation;
@@ -4180,6 +4181,14 @@ impl Render for DetachedCardView {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .when(presentation.skin.has_card_body_fill, |body| {
+                        body.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(paint_skin_fill(&presentation.skin.fills.card_body_bg, 0.)),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(Self::dismiss_notification_on_press),
@@ -4200,7 +4209,23 @@ impl Render for DetachedCardView {
                     .h(px(PERMISSION_FOOTER_HEIGHT))
                     .border_t_1()
                     .border_color(rgba(presentation.skin.palette.footer.top_line))
-                    .bg(rgba(presentation.skin.palette.footer.background)),
+                    .relative()
+                    .when(!presentation.skin.is_custom, |footer| {
+                        footer.bg(rgba(presentation.skin.palette.footer.background))
+                    })
+                    .when(presentation.skin.is_custom, |footer| {
+                        footer
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(paint_skin_fill(&presentation.skin.fills.footer_bg, 0.)),
+                            )
+                            .child(render_decoration_layers(
+                                &presentation.skin.decorations.footer,
+                                true,
+                            ))
+                    }),
             );
         }
         root.when(unread, |root| {

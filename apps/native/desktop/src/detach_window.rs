@@ -157,6 +157,7 @@ mod view {
     use std::rc::Rc;
 
     use gpui::{prelude::*, *};
+    use matou_native_desktop::skin_decorations::{paint_skin_fill, render_decoration_layers};
 
     #[cfg(debug_assertions)]
     thread_local! {
@@ -325,11 +326,23 @@ mod view {
         );
         let foreground = custom.map_or_else(
             || if light { rgb(0x2f3547) } else { rgb(0xdce3ef) },
-            |skin| rgba(skin.palette.chrome.text),
+            |skin| {
+                rgba(if skin.detached_uses_card_header() {
+                    skin.card_states.title_text
+                } else {
+                    skin.palette.chrome.text
+                })
+            },
         );
         let status_color = custom.map_or_else(
             || if light { rgb(0x606572) } else { rgb(0x748096) },
-            |skin| rgba(skin.topbar_ext.path_text),
+            |skin| {
+                rgba(if skin.detached_uses_card_header() {
+                    skin.palette.cards.action_text
+                } else {
+                    skin.topbar_ext.path_text
+                })
+            },
         );
         let button_border = custom.map_or_else(
             || if light { rgb(0xe8e8e8) } else { rgb(0x35415a) },
@@ -369,8 +382,29 @@ mod view {
             .gap(px(8.))
             .border_b_1()
             .border_color(border)
-            .bg(background)
+            .relative()
+            .when(
+                custom.is_none_or(|skin| {
+                    !skin.detached_uses_card_header() && !skin.has_topbar_background()
+                }),
+                |header| header.bg(background),
+            )
             .text_color(foreground)
+            .when_some(
+                custom.filter(|skin| {
+                    skin.detached_uses_card_header() || skin.has_topbar_background()
+                }),
+                |header, skin| {
+                    let (fill, layers) = if skin.detached_uses_card_header() {
+                        (&skin.fills.card_header_bg, &skin.decorations.card_header)
+                    } else {
+                        (&skin.fills.topbar_bg, &skin.decorations.topbar_bg)
+                    };
+                    header
+                        .child(div().absolute().inset_0().child(paint_skin_fill(fill, 0.)))
+                        .child(render_decoration_layers(layers, true))
+                },
+            )
             .child(
                 div()
                     .id("detached-window-drag")

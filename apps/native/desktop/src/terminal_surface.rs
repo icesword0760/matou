@@ -1,6 +1,8 @@
+use matou_native_desktop::skin_decorations::{paint_skin_fill, render_decoration_layers};
 use matou_native_desktop::skin_engine::{ResolvedSkin, resolve_builtin_skin};
 use matou_native_desktop::theme_tokens::AppTheme;
 use std::{
+    cell::Cell as PaintBounds,
     ops::Range,
     path::PathBuf,
     sync::Arc,
@@ -1506,7 +1508,11 @@ impl TerminalSurface {
         )
     }
 
-    fn render_session_history(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+    fn render_session_history(
+        &self,
+        covered: Option<std::rc::Rc<PaintBounds<Option<Bounds<Pixels>>>>>,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let history = self
             .session_history
             .as_ref()
@@ -1543,6 +1549,7 @@ impl TerminalSurface {
         } else {
             mix(foreground, background)
         });
+        let paper = self.skin.uses_terminal_background(background);
         let background = rgb(background);
         let foreground = rgb(foreground);
         let profile = self
@@ -1640,12 +1647,18 @@ impl TerminalSurface {
                             let cols = (f32::from(bounds.size.width)
                                 / f32::from(surface.metrics.width))
                                 as usize;
+                            let snapshot_paper =
+                                paper && surface.skin.uses_terminal_background(snapshot.background);
+                            if paper && !snapshot_paper {
+                                window.paint_quad(fill(bounds, rgb(snapshot.background)));
+                            }
                             surface.paint_grid(
                                 &snapshot,
                                 bounds.origin,
                                 snapshot.cols.min(cols),
                                 snapshot_rows,
                                 None,
+                                snapshot_paper,
                                 window,
                                 cx,
                             );
@@ -1680,7 +1693,10 @@ impl TerminalSurface {
             .occlude()
             .track_focus(&history.focus)
             .cursor(PointerStyle::Arrow)
-            .bg(background)
+            .when(!paper, |layer| layer.bg(background))
+            .when_some(covered, |layer, covered| {
+                layer.child(session_history_seam::measure_paper_seam(covered))
+            })
             .flex()
             .flex_col()
             .text_color(style.foreground)
@@ -1744,7 +1760,7 @@ impl TerminalSurface {
                         .justify_center()
                         .px(px(8.))
                         .py(px(5.))
-                        .bg(background)
+                        .when(!paper, |footer| footer.bg(background))
                         .child(
                             div()
                                 .id("session-history-latest")
@@ -2642,6 +2658,7 @@ impl TerminalSurface {
         &mut self,
         entity: Entity<Self>,
         bounds: Bounds<Pixels>,
+        history_cover: Option<Bounds<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2668,7 +2685,20 @@ impl TerminalSurface {
         if BACKGROUND_PROBE.get().is_some() {
             BACKGROUND_PROBE.set(Some(Some(background)));
         }
-        window.paint_quad(fill(bounds, rgb(background)));
+        let paper = self.skin.uses_terminal_background(background);
+        if !paper {
+            window.paint_quad(fill(bounds, rgb(background)));
+        }
+        // The history list and the surviving input rows share the viewport paper.
+        // The opaque legacy history list already hides the grid behind it.
+        let grid_clip = history_cover.map_or(bounds, |history| {
+            let bottom = bounds.bottom();
+            let top = history.bottom().clamp(bounds.top(), bottom);
+            Bounds::new(
+                point(bounds.left(), top),
+                size(bounds.size.width, bottom - top),
+            )
+        });
         let (cols, rows) = screen.map_or((0, 0), |screen| {
             (
                 screen.cols.min(dimensions.cols as usize),
@@ -2718,7 +2748,7 @@ impl TerminalSurface {
                 cx,
             );
         }
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.with_content_mask(Some(ContentMask { bounds: grid_clip }), |window| {
             if let Some(screen) = screen {
                 let show_cursor = self.terminal_active != Some(false)
                     && screen.cursor_visible
@@ -2733,6 +2763,7 @@ impl TerminalSurface {
                     cols,
                     rows,
                     show_cursor.then_some(focused),
+                    paper,
                     window,
                     cx,
                 );
@@ -2744,14 +2775,14 @@ impl TerminalSurface {
         {
             window.with_content_mask(
                 Some(ContentMask {
-                    bounds: grid.bounds,
+                    bounds: grid.bounds.intersect(&grid_clip),
                 }),
                 |window| {
                     self.paint_composition(caret, window, cx);
                 },
             );
         }
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.with_content_mask(Some(ContentMask { bounds: grid_clip }), |window| {
             self.paint_scrollbar(bounds, rows, window, cx);
         });
     }
@@ -2801,6 +2832,7 @@ impl TerminalSurface {
         cols: usize,
         rows: usize,
         cursor_focus: Option<bool>,
+        paper: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2830,14 +2862,28 @@ impl TerminalSurface {
                     .checked_sub(1)
                     .and_then(|col| cells.get(col))
                     .or_else(|| cells.get(hint.columns.end))
-                    .map_or(screen.background, |cell| cell_colors(cell, screen).1)
+                    .map_or((screen.background, false), |cell| {
+                        (
+                            cell_colors(cell, screen).1,
+                            cell_has_explicit_background(cell),
+                        )
+                    })
             });
             for (col, cell) in cells.iter().take(cols).enumerate() {
-                let bg = hidden
+                let bg = if let Some((_, (bg, explicit))) = hidden
                     .zip(hidden_bg)
                     .filter(|(hint, _)| hint.columns.contains(&col))
-                    .map_or_else(|| cell_colors(cell, screen).1, |(_, bg)| bg);
-                if bg != screen.background {
+                {
+                    (if paper {
+                        explicit
+                    } else {
+                        bg != screen.background
+                    })
+                    .then_some(bg)
+                } else {
+                    painted_cell_background(cell, screen, paper)
+                };
+                if let Some(bg) = bg {
                     window.paint_quad(fill(self.metrics.cell(origin, col, row, 1), rgb(bg)));
                 }
             }
@@ -2966,6 +3012,20 @@ impl Render for TerminalSurface {
         let can_drop_files = !self.input_disabled && !self.transport_suspended;
         let drop_tint = rgba(0x436ff61f);
         let live_history_failure = self.render_history_failure(cx);
+        let background = self
+            .screen
+            .as_ref()
+            .map_or(self.skin.palette.terminal.background, |screen| {
+                screen.background
+            });
+        let paper = self.skin.uses_terminal_background(background);
+        let covered = (paper
+            && self
+                .session_history
+                .as_ref()
+                .is_some_and(HistoryView::visible))
+        .then(|| std::rc::Rc::new(PaintBounds::new(None)));
+        let live_history = self.render_session_history(covered.clone(), cx);
         div()
             .id("terminal-surface")
             .size_full()
@@ -3140,6 +3200,18 @@ impl Render for TerminalSurface {
                     this.on_scroll(event, cx);
                 }
             }))
+            .when(paper, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(paint_skin_fill(&self.skin.fills.terminal_bg, 0.)),
+                )
+                .child(render_decoration_layers(
+                    &self.skin.decorations.terminal_bg,
+                    true,
+                ))
+            })
             .child(
                 canvas(
                     |_, _, _| {},
@@ -3148,7 +3220,13 @@ impl Render for TerminalSurface {
                             if this.transport_generation != generation {
                                 return;
                             }
-                            this.paint(surface.clone(), bounds, window, cx)
+                            this.paint(
+                                surface.clone(),
+                                bounds,
+                                covered.as_ref().and_then(|bounds| bounds.get()),
+                                window,
+                                cx,
+                            )
                         });
                         let scrolling = surface.downgrade();
                         window.on_mouse_event(
@@ -3258,7 +3336,7 @@ impl Render for TerminalSurface {
                         * self.screen.as_ref().map_or(0, |screen| screen.rows) as f32)
                     .cursor(PointerStyle::Arrow),
             )
-            .children(self.render_session_history(cx))
+            .children(live_history)
             .children(live_history_failure)
             .children(self.render_input_footer(cx))
             .when(can_drop_files, |element| {
@@ -3444,6 +3522,19 @@ fn shape(
     window
         .text_system()
         .shape_line(text, px(f32::from(font_size)), &[run], None)
+}
+
+fn cell_has_explicit_background(cell: &Cell) -> bool {
+    cell.inverse || !matches!(cell.bg, Color::Default)
+}
+
+fn painted_cell_background(cell: &Cell, screen: &Screen, paper: bool) -> Option<u32> {
+    if paper {
+        cell_has_explicit_background(cell).then(|| cell_colors(cell, screen).1)
+    } else {
+        let bg = cell_colors(cell, screen).1;
+        (bg != screen.background).then_some(bg)
+    }
 }
 
 fn resolve(color: Color, default: u32, screen: &Screen) -> u32 {
@@ -3668,6 +3759,84 @@ mod session_history_tests {
     use serde_json::json;
 
     #[test]
+    fn terminal_paper_only_shows_through_default_cells_and_yields_to_osc_11() -> anyhow::Result<()>
+    {
+        use std::io::{Cursor, Write};
+
+        let resolve = |fill: Value| -> anyhow::Result<Arc<ResolvedSkin>> {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file("skin.json", zip::write::SimpleFileOptions::default())?;
+            write!(
+                zip,
+                "{}",
+                json!({
+                    "schema": "matou-skin/v2",
+                    "name": "Paper semantics",
+                    "zones": {"terminal": {"background": "#e2e7ee"}},
+                    "extensions": {"fills": {"terminal_bg": fill}}
+                })
+            )?;
+            let pack = matou_native_core::skin_pack::parse_and_validate_skin_pack(
+                "paper-semantics",
+                &zip.finish()?.into_inner(),
+            )?;
+            Ok(matou_native_desktop::skin_engine::resolve_custom_skin(
+                pack, 1, 1.,
+            )?)
+        };
+        let skin = resolve(json!({
+            "type": "linear", "angle": 90,
+            "stops": [["#d1e5ed", 0], ["#fff5dc", 1]]
+        }))?;
+        let mut terminal = Terminal::new(TerminalOptions::new(8, 2, 8, 16))?;
+        terminal.set_theme(skin.palette.terminal)?;
+        terminal.feed(b"a\x1b[48;2;226;231;238mb\x1b[49;7mc\x1b[27m");
+        let screen = terminal.screen()?;
+        let paper = skin.uses_terminal_background(screen.background);
+        assert!(paper);
+        assert_eq!(screen.cells[0].bg, Color::Default);
+        assert_eq!(
+            painted_cell_background(&screen.cells[0], &screen, paper),
+            None
+        );
+        assert_eq!(screen.cells[1].bg, Color::Rgb(screen.background));
+        assert_eq!(
+            painted_cell_background(&screen.cells[1], &screen, paper),
+            Some(screen.background)
+        );
+        assert_eq!(
+            painted_cell_background(&screen.cells[1], &screen, false),
+            None
+        );
+        assert!(screen.cells[2].inverse);
+        assert_eq!(
+            painted_cell_background(&screen.cells[2], &screen, paper),
+            Some(screen.foreground)
+        );
+        let mut inverse_with_equal_rgb = screen.cells[2].clone();
+        inverse_with_equal_rgb.fg = Color::Rgb(screen.background);
+        assert_eq!(
+            painted_cell_background(&inverse_with_equal_rgb, &screen, paper),
+            Some(screen.background)
+        );
+
+        assert!(resolve(json!("#c0d1dd"))?.uses_terminal_background(screen.background));
+        assert!(!resolve(json!("#e2e7ee"))?.uses_terminal_background(screen.background));
+
+        terminal.feed(b"\x1b]11;#012345\x07");
+        let screen = terminal.screen()?;
+        assert_eq!(screen.background, 0x012345);
+        assert!(!skin.uses_terminal_background(screen.background));
+        assert_eq!(
+            painted_cell_background(&screen.cells[1], &screen, false),
+            Some(0xe2e7ee)
+        );
+        terminal.feed(b"\x1b]111\x07");
+        assert!(skin.uses_terminal_background(terminal.screen()?.background));
+        Ok(())
+    }
+
+    #[test]
     fn terminal_scrollbar_and_selection_do_not_rely_on_exact_fcfcfd_or_theme_light_equality() {
         let skin = crate::quick_skin_popover::test_skin(json!({
             "terminal": {
@@ -3753,14 +3922,14 @@ mod session_history_tests {
             surface.session_history = Some(HistoryView::new(Some(&screen), cx.focus_handle()));
             surface.request_history_page(HistoryPage::Latest, cx);
             surface.history_read_failed(HistoryPage::Latest, cx);
-            assert!(surface.render_session_history(cx).is_none());
+            assert!(surface.render_session_history(None, cx).is_none());
             assert!(surface.render_history_failure(cx).is_some());
             assert_eq!(surface.screen.as_ref(), Some(&screen));
             assert!(surface.focus.is_focused(window));
 
             surface.history_action(HistoryAction::Retry, cx);
             assert!(surface.session_history.as_ref().unwrap().pending.is_some());
-            assert!(surface.render_session_history(cx).is_none());
+            assert!(surface.render_session_history(None, cx).is_none());
             assert!(surface.render_history_failure(cx).is_some());
             surface.set_history_request_id(9);
             surface.receive_history(
@@ -3772,7 +3941,7 @@ mod session_history_tests {
                 }),
                 cx,
             );
-            assert!(surface.render_session_history(cx).is_some());
+            assert!(surface.render_session_history(None, cx).is_some());
             assert!(surface.render_history_failure(cx).is_none());
 
             let mut failed = HistoryView::new(Some(&screen), cx.focus_handle());
@@ -3786,7 +3955,7 @@ mod session_history_tests {
                 HistoryView::new_jump(Some(&screen), cx.focus_handle(), 1, "hit".into(), None);
             jump.fail(HistoryPage::Around(1));
             surface.session_history = Some(jump);
-            assert!(surface.render_session_history(cx).is_some());
+            assert!(surface.render_session_history(None, cx).is_some());
             assert!(surface.render_history_failure(cx).is_none());
         })?;
         Ok(())

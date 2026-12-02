@@ -505,7 +505,7 @@ impl ContextOptimizerSettingsPanel {
                     .size(px(20.))
                     .rounded_full()
                     .ml(if checked { px(18.) } else { px(0.) })
-                    .bg(rgb(0xffffff)),
+                    .bg(rgba(self.skin.palette.settings.switch_thumb)),
             );
         if interactive {
             let focus_ring = rgba(self.skin.palette.workspace.accent_line);

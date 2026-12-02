@@ -734,6 +734,35 @@ pub fn is_window_visible(window: &Window) -> Result<bool> {
     }
 }
 
+pub fn skin_traffic_lights(
+    skin: &matou_native_desktop::skin_engine::ResolvedSkin,
+    fallback: impl FnOnce(&matou_native_desktop::skin_engine::ResolvedSkin) -> bool,
+) -> Option<bool> {
+    use matou_native_core::skin_pack::ChromeTone;
+    match skin.macos_traffic_lights {
+        Some(ChromeTone::Light) => Some(false),
+        Some(ChromeTone::Dark) => Some(true),
+        None => skin.is_custom.then(|| fallback(skin)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_skin_traffic_lights_override_the_local_surface_sample() {
+    use matou_native_core::skin_pack::ChromeTone;
+    use matou_native_desktop::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+
+    let mut skin = resolve_builtin_skin(AppTheme::Light, 0);
+    let skin = std::sync::Arc::get_mut(&mut skin).unwrap();
+    assert_eq!(skin_traffic_lights(skin, |_| true), None);
+    skin.is_custom = true;
+    assert_eq!(skin_traffic_lights(skin, |_| true), Some(true));
+    skin.macos_traffic_lights = Some(ChromeTone::Light);
+    assert_eq!(skin_traffic_lights(skin, |_| true), Some(false));
+    skin.macos_traffic_lights = Some(ChromeTone::Dark);
+    assert_eq!(skin_traffic_lights(skin, |_| false), Some(true));
+}
+
 pub fn apply_window_skin_backdrop(
     window: &Window,
     backdrop: matou_native_desktop::skin_engine::SidebarBackdrop,

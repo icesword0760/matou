@@ -22,7 +22,11 @@ use matou_native_core::{
 
 use super::{FocusRingStyle, SettingsShell, SettingsShellEvent, wire_button_with_ring};
 use matou_native_desktop::{
-    skin_decorations::{paint_skin_fill, render_topbar_trailing_decal},
+    skin_decorations::{
+        ResolvedDecorationLayer, paint_card_header_fill, paint_skin_fill,
+        render_card_header_layers, render_decoration_layers, render_rounded_decoration_layers,
+        render_topbar_trailing_decal,
+    },
     skin_engine::{ResolvedSkin, SkinFill, resolve_custom_skin},
     skin_poster::{PosterLayout, render_skin_poster_png, render_skin_poster_preview},
     theme_tokens::ThemePreference,
@@ -143,11 +147,15 @@ struct SkinThumbnail {
     rail: SkinFill,
     sidebar_text: u32,
     topbar: u32,
+    topbar_fill: SkinFill,
+    topbar_layers: Vec<ResolvedDecorationLayer>,
     topbar_text: u32,
-    card: u32,
+    card: SkinFill,
+    card_layers: Vec<ResolvedDecorationLayer>,
     card_text: u32,
     card_border: u32,
-    terminal_bg: u32,
+    terminal_bg: SkinFill,
+    terminal_layers: Vec<ResolvedDecorationLayer>,
     terminal_text: u32,
     terminal_accent: u32,
 }
@@ -161,11 +169,15 @@ impl SkinThumbnail {
             rail: skin.fills.sidebar_active_rail.clone(),
             sidebar_text: colors.sidebar.heading,
             topbar: colors.chrome.background,
+            topbar_fill: skin.fills.topbar_bg.clone(),
+            topbar_layers: skin.decorations.topbar_bg.clone(),
             topbar_text: colors.chrome.text,
-            card: colors.cards.header,
+            card: skin.fills.card_header_bg.clone(),
+            card_layers: skin.decorations.card_header.clone(),
             card_text: skin.card_states.title_text,
             card_border: skin.card_states.border_normal,
-            terminal_bg: colors.terminal.background,
+            terminal_bg: skin.fills.terminal_bg.clone(),
+            terminal_layers: skin.decorations.terminal_bg.clone(),
             terminal_text: colors.terminal.foreground,
             terminal_accent: colors.terminal.ansi[2],
         }
@@ -176,6 +188,7 @@ impl SkinThumbnail {
         // Library thumbnails use the validated manifest's structural colors.
         // Full-size share renders load the original package and its artwork.
         manifest.decorations = Default::default();
+        manifest.extensions.layers = Default::default();
         let skin = resolve_custom_skin(
             ValidatedSkinPack {
                 id: entry.id.clone(),
@@ -272,7 +285,13 @@ impl SkinThumbnail {
                             .flex_none()
                             .px(px(7.))
                             .py(px(3.))
-                            .bg(rgba(self.topbar))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(paint_skin_fill(&self.topbar_fill, 0.)),
+                            )
+                            .child(render_decoration_layers(&self.topbar_layers, true))
                             .text_color(rgba(self.topbar_text))
                             .child(locale.text("工作台", "Workspace")),
                     )
@@ -289,11 +308,24 @@ impl SkinThumbnail {
                             .overflow_hidden()
                             .border_1()
                             .border_color(rgba(self.card_border))
-                            .bg(rgb(self.terminal_bg))
                             .child(
                                 div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(paint_skin_fill(&self.terminal_bg, 5.)),
+                            )
+                            .child(render_rounded_decoration_layers(&self.terminal_layers, 5.))
+                            .child(
+                                div()
+                                    .relative()
                                     .px(px(6.))
-                                    .bg(rgba(self.card))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .child(paint_card_header_fill(&self.card, 5.)),
+                                    )
+                                    .child(render_card_header_layers(&self.card_layers, 5.))
                                     .text_color(rgba(self.card_text))
                                     .child("Claude Code"),
                             )

@@ -120,6 +120,32 @@ pub enum SkinFill {
     },
 }
 
+impl SkinFill {
+    pub fn sample(&self, position: f32) -> u32 {
+        match self {
+            Self::Solid(color) => *color,
+            Self::LinearGradient { stops, .. } => {
+                let next = stops.partition_point(|(_, offset)| *offset <= position);
+                match (
+                    next.checked_sub(1).and_then(|index| stops.get(index)),
+                    stops.get(next),
+                ) {
+                    (Some(&(from, start)), Some(&(to, end))) => {
+                        let fraction = (position - start) / (end - start);
+                        let (from, to) = (from.to_be_bytes(), to.to_be_bytes());
+                        u32::from_be_bytes(std::array::from_fn(|i| {
+                            (f32::from(from[i]) * (1. - fraction) + f32::from(to[i]) * fraction)
+                                .round() as u8
+                        }))
+                    }
+                    (Some(&(color, _)), None) | (None, Some(&(color, _))) => color,
+                    (None, None) => 0,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum FillJson {
@@ -239,6 +265,8 @@ macro_rules! skin_zones {
             "zones.notification_drawer.frame.top_left_accent",
             "zones.notification_drawer.frame.header_divider_notch",
             "zones.notification_drawer.frame.footer_divider_gap",
+            "zones.notification_drawer.frame.style",
+            "zones.notification_drawer.frame.corner_radius",
         ];
 
         const ZONE_FIELDS: &[ZoneFields] = &[
@@ -366,6 +394,10 @@ pub enum SkinCursorStyle {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationDrawerFrameSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<DrawerFrameStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corner_radius: Option<f32>,
     pub enabled: Option<bool>,
     #[serde(with = "optional_color", skip_serializing_if = "Option::is_none")]
     pub stroke: Option<u32>,
@@ -375,6 +407,24 @@ pub struct NotificationDrawerFrameSpec {
     pub top_left_accent: Option<bool>,
     pub header_divider_notch: Option<bool>,
     pub footer_divider_gap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DrawerFrameStyle {
+    Chamfer,
+    Rounded,
+    None,
+}
+
+impl NotificationDrawerFrameSpec {
+    pub fn effective_style(&self) -> DrawerFrameStyle {
+        self.style.unwrap_or(if self.enabled == Some(true) {
+            DrawerFrameStyle::Chamfer
+        } else {
+            DrawerFrameStyle::None
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,6 +538,201 @@ pub struct SkinDecorations {
     pub canvas: Vec<DecorationLayerSpec>,
 }
 
+macro_rules! skin_tokens {
+    ($($color:ident),+ $(,)?) => {
+        #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct SkinTokens {
+            $(#[serde(with = "optional_color", skip_serializing_if = "Option::is_none")]
+            pub $color: Option<u32>,)+
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub accent: Option<SkinFill>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub radius_sm: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub radius_md: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub radius_lg: Option<f32>,
+        }
+    };
+}
+
+skin_tokens! {
+    surface_base, surface_elevated, surface_sunken, surface_chrome,
+    ink_primary, ink_secondary, ink_on_chrome, ink_on_accent,
+    accent_soft, border, border_strong, success, warning, danger, info,
+}
+
+macro_rules! extended_fills {
+    ($($slot:ident),+ $(,)?) => {
+        #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct ExtendedFillsSpec {
+            $(#[serde(skip_serializing_if = "Option::is_none")]
+            pub $slot: Option<SkinFill>,)+
+        }
+
+        impl ExtendedFillsSpec {
+            fn is_empty(&self) -> bool {
+                $(self.$slot.is_none())&&+
+            }
+        }
+    };
+}
+
+extended_fills! {
+    topbar_bg, footer_bg, card_header_bg, card_body_bg, terminal_bg, settings_bg,
+    settings_nav_bg, settings_table_header_bg, settings_provider_card_bg, settings_allocation_card_bg,
+}
+
+macro_rules! extended_layers {
+    ($($slot:ident),+ $(,)?) => {
+        #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct ExtendedLayersSpec {
+            $(#[serde(skip_serializing_if = "Vec::is_empty")]
+            pub $slot: Vec<ExtendedLayerSpec>,)+
+            #[serde(skip_serializing_if = "is_false")]
+            pub sidebar_replace: bool,
+            #[serde(skip_serializing_if = "is_false")]
+            pub notification_drawer_replace: bool,
+        }
+
+        impl ExtendedLayersSpec {
+            const SLOTS: &[&str] = &[$(stringify!($slot)),+];
+
+            fn is_empty(&self) -> bool {
+                !self.sidebar_replace && !self.notification_drawer_replace && $(self.$slot.is_empty())&&+
+            }
+
+            fn slots_mut(&mut self) -> [(&'static str, &mut [ExtendedLayerSpec]); Self::SLOTS.len()] {
+                [$((stringify!($slot), &mut self.$slot)),+]
+            }
+
+            fn slots(&self) -> [(&'static str, &[ExtendedLayerSpec]); Self::SLOTS.len()] {
+                [$((stringify!($slot), &self.$slot)),+]
+            }
+        }
+    };
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+extended_layers! {
+    sidebar, topbar_bg, settings_bg, settings_nav, settings_cards,
+    card_header, footer, drawer_bg, terminal_bg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayerDimension {
+    Px(f32),
+    Percent(f32),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DimensionJson {
+    Px(f32),
+    Percent(String),
+}
+
+impl<'de> Deserialize<'de> for LayerDimension {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let dimension = match DimensionJson::deserialize(d)? {
+            DimensionJson::Px(px) => Self::Px(px),
+            DimensionJson::Percent(percent) => Self::Percent(
+                percent
+                    .strip_suffix('%')
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| de::Error::custom("expected a number followed by %"))?,
+            ),
+        };
+        let valid = match dimension {
+            Self::Px(px) => px.is_finite() && px > 0.,
+            Self::Percent(percent) => percent > 0. && percent <= 500.,
+        };
+        valid.then_some(dimension).ok_or_else(|| {
+            de::Error::custom("expected a finite positive pixel size or a percentage in (0%, 500%]")
+        })
+    }
+}
+
+impl Serialize for LayerDimension {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Px(px) => s.serialize_f32(*px),
+            Self::Percent(percent) => s.serialize_str(&format!("{percent}%")),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FadeEdgesSpec {
+    pub top: Option<FadeBottomSpec>,
+    pub bottom: Option<FadeBottomSpec>,
+    pub left: Option<FadeBottomSpec>,
+    pub right: Option<FadeBottomSpec>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedLayerSpec {
+    pub src: String,
+    pub anchor: Option<DecorationAnchor>,
+    pub width: Option<LayerDimension>,
+    pub height: Option<LayerDimension>,
+    pub scale: Option<f32>,
+    pub offset: Option<[f32; 2]>,
+    pub opacity: Option<f32>,
+    pub fit: Option<DecorationFit>,
+    pub focal_point: Option<[f32; 2]>,
+    pub fade: Option<FadeEdgesSpec>,
+    pub fade_bottom: Option<FadeBottomSpec>,
+    pub tint: Option<DecorationTintSpec>,
+    pub min_free_width: Option<f32>,
+    pub margin_right: Option<f32>,
+}
+
+impl ExtendedLayerSpec {
+    pub fn fade_edges(&self) -> FadeEdgesSpec {
+        let mut fade = self.fade.unwrap_or_default();
+        fade.bottom = fade.bottom.or(self.fade_bottom);
+        fade
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChromeTone {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowChromeHint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_traffic_lights: Option<ChromeTone>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkinExtensions {
+    #[serde(skip_serializing_if = "ExtendedFillsSpec::is_empty")]
+    pub fills: ExtendedFillsSpec,
+    #[serde(skip_serializing_if = "ExtendedLayersSpec::is_empty")]
+    pub layers: ExtendedLayersSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_chrome: Option<WindowChromeHint>,
+}
+
+impl SkinExtensions {
+    fn is_empty(&self) -> bool {
+        self.fills.is_empty() && self.layers.is_empty() && self.window_chrome.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkinManifest {
     pub schema: String,
@@ -503,8 +748,86 @@ pub struct SkinManifest {
     pub zones: SkinZones,
     #[serde(default)]
     pub decorations: SkinDecorations,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<SkinTokens>,
+    #[serde(default, skip_serializing_if = "SkinExtensions::is_empty")]
+    pub extensions: SkinExtensions,
     #[serde(default)]
     pub overrides: BTreeMap<String, Value>,
+}
+
+impl SkinManifest {
+    /// Explicit zones (including their recognized overrides) precede token defaults.
+    pub fn effective_zones(&self) -> SkinZones {
+        let mut zones = self.zones.clone();
+        let Some(tokens) = &self.tokens else {
+            return zones;
+        };
+        let accent = tokens.accent.as_ref().map(|fill| fill.sample(0.5));
+        let chrome_ink = tokens.ink_on_chrome.or(tokens.ink_primary);
+        macro_rules! defaults {
+            ($($zone:ident.$field:ident <- $value:expr),+ $(,)?) => {
+                $(zones.$zone.$field = zones.$zone.$field.or_else(|| $value);)+
+            };
+        }
+        defaults! {
+            sidebar.background <- tokens.surface_chrome.map(SkinFill::Solid),
+            sidebar.text <- chrome_ink, sidebar.muted <- tokens.ink_secondary,
+            sidebar.accent_icon <- accent, sidebar.active_rail <- tokens.accent.clone(),
+            sidebar.task_active_bg <- tokens.accent_soft, sidebar.divider <- tokens.border,
+            sidebar.unread_dot <- tokens.danger,
+            topbar.background <- tokens.surface_chrome, topbar.text <- chrome_ink,
+            topbar.muted <- tokens.ink_secondary, topbar.border <- tokens.border,
+            topbar.active_tab_bg <- tokens.accent_soft, topbar.icon_active_bg <- tokens.accent_soft,
+            topbar.icon_active_fg <- accent, topbar.tab_unread_dot <- tokens.danger,
+            topbar.window_controls_close_hover_bg <- tokens.danger,
+            canvas.background <- tokens.surface_base.map(SkinFill::Solid),
+            canvas.split_divider <- tokens.border, canvas.water_color <- accent,
+            card.header_bg <- tokens.surface_chrome, card.body_bg <- tokens.surface_elevated,
+            card.title_text <- chrome_ink, card.title_unread_text <- tokens.danger,
+            card.header_border_bottom <- tokens.border, card.provider_mark <- accent,
+            card.border_normal <- tokens.border_strong, card.border_focused <- accent,
+            card.radius <- tokens.radius_md,
+            terminal.background <- tokens.surface_base, terminal.foreground <- tokens.ink_primary,
+            terminal.cursor <- accent, terminal.selection_background <- tokens.accent_soft,
+            history.background <- tokens.surface_base, history.text <- tokens.ink_primary,
+            history.muted <- tokens.ink_secondary, history.code_bg <- tokens.surface_sunken,
+            history.quote_bg <- tokens.surface_sunken, history.quote_border <- tokens.border_strong,
+            history.divider <- tokens.border, history.link_text <- accent,
+            history.selection_bg <- tokens.accent_soft,
+            settings.background <- tokens.surface_base, settings.text <- tokens.ink_primary,
+            settings.muted <- tokens.ink_secondary, settings.nav_bg <- tokens.surface_chrome,
+            settings.nav_text <- chrome_ink, settings.nav_active_bg <- tokens.accent_soft,
+            settings.card_bg <- tokens.surface_elevated, settings.card_muted_bg <- tokens.surface_sunken,
+            settings.line <- tokens.border, settings.line_strong <- tokens.border_strong,
+            settings.primary_fill <- tokens.accent.clone(), settings.primary_text <- tokens.ink_on_accent,
+            settings.secondary_btn_bg <- tokens.surface_elevated,
+            settings.secondary_btn_border <- tokens.border,
+            settings.secondary_btn_text <- tokens.ink_primary,
+            settings.table_header_bg <- tokens.surface_chrome, settings.table_header_text <- chrome_ink,
+            settings.table_header_radius <- tokens.radius_sm,
+            settings.input_bg <- tokens.surface_sunken, settings.input_text <- tokens.ink_primary,
+            settings.input_border <- tokens.border_strong, settings.input_focus_border <- accent,
+            notification_drawer.background <- tokens.surface_chrome.map(SkinFill::Solid),
+            notification_drawer.title_text <- chrome_ink, notification_drawer.footer_text <- chrome_ink,
+            notification_drawer.outer_radius <- tokens.radius_lg,
+            notification_drawer.card_radius <- tokens.radius_md,
+            notification_drawer.card_bg <- tokens.surface_elevated,
+            notification_drawer.card_border <- tokens.border,
+            notification_drawer.card_title_text <- tokens.ink_primary,
+            notification_drawer.card_body_text <- tokens.ink_primary,
+            notification_drawer.card_source_text <- tokens.ink_secondary,
+            notification_drawer.card_time_text <- tokens.ink_secondary,
+            notification_drawer.switch_on_bg <- accent,
+            popover.background <- tokens.surface_elevated, popover.text <- tokens.ink_primary,
+            popover.muted <- tokens.ink_secondary, popover.border <- tokens.border,
+            popover.selected_bg <- tokens.accent_soft, popover.danger_text <- tokens.danger,
+            footer.background <- tokens.surface_chrome, footer.text <- chrome_ink,
+            footer.muted <- tokens.ink_secondary, footer.accent <- accent,
+            footer.divider <- tokens.border, footer.top_line <- tokens.border,
+        }
+        zones
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1096,7 +1419,8 @@ fn read_manifest(source: &str) -> Result<SkinManifest, SkinPackError> {
             .detail("the manifest must be a JSON object")
             .offset(source, source.len() - root.len()));
     }
-    let mut manifest: SkinManifest = serde_json::from_str(source).map_err(json_error)?;
+    let mut manifest: SkinManifest =
+        serde_json::from_str(source).map_err(|error| extension_json_error(source, error))?;
     if manifest.schema != SKIN_SCHEMA {
         return Err(locate_json_value(
             manifest_error()
@@ -1145,6 +1469,56 @@ fn read_manifest(source: &str) -> Result<SkinManifest, SkinPackError> {
         manifest.zones = serde_json::from_value(zones).map_err(json_error)?;
     }
     Ok(manifest)
+}
+
+// Keep serde's source location for general JSON errors. Add the slot and
+// index for malformed relative dimensions and focal coordinates.
+fn extension_json_error(source: &str, error: serde_json::Error) -> SkinPackError {
+    let original = json_error(error);
+    let Ok(root) = serde_json::from_str::<Value>(source) else {
+        return original;
+    };
+    for &slot in ExtendedLayersSpec::SLOTS {
+        let Some(layers) = root["extensions"]["layers"][slot].as_array() else {
+            continue;
+        };
+        for (index, layer) in layers.iter().enumerate() {
+            for (field, result) in [
+                (
+                    "width",
+                    serde_json::from_value::<Option<LayerDimension>>(layer["width"].clone())
+                        .map(|_| ()),
+                ),
+                (
+                    "height",
+                    serde_json::from_value::<Option<LayerDimension>>(layer["height"].clone())
+                        .map(|_| ()),
+                ),
+                (
+                    "focal_point",
+                    serde_json::from_value::<Option<[f32; 2]>>(layer["focal_point"].clone())
+                        .map(|_| ()),
+                ),
+            ] {
+                if let Err(error) = result {
+                    return manifest_field_error(
+                        source,
+                        &["extensions", "layers", slot, &index.to_string(), field],
+                        error,
+                    );
+                }
+            }
+        }
+    }
+    original
+}
+
+fn manifest_field_error(source: &str, path: &[&str], detail: impl fmt::Display) -> SkinPackError {
+    locate_json_value(
+        manifest_error().field(&path.join(".")).detail(detail),
+        source,
+        path,
+    )
 }
 
 fn override_parts(path: &str) -> Option<Vec<&str>> {
@@ -1588,28 +1962,49 @@ fn validate_assets(assets: &HashMap<String, Vec<u8>>) -> Result<Vec<AssetStatus>
     Ok(statuses)
 }
 
+fn validate_decoration_src(
+    source: &str,
+    field: &[&str],
+    src: &mut String,
+    assets: &HashMap<String, Vec<u8>>,
+) -> Result<(), SkinPackError> {
+    let path = normalize_archive_path(src).filter(|path| {
+        assets.contains_key(path)
+            && matches!(
+                extension(path).as_str(),
+                "png" | "webp" | "jpg" | "jpeg" | "svg"
+            )
+    });
+    let Some(path) = path else {
+        return Err(locate_json_value(
+            SkinPackError::new(
+                SkinPackErrorKind::InvalidAssetReference,
+                "装饰的 src 必须指向包内存在的位图或 SVG，路径大小写须一致。",
+                "A decoration src must point to a bitmap or SVG in the pack, with matching case.",
+            )
+            .entry(MANIFEST_FILE)
+            .field(&field.join("."))
+            .detail(src),
+            source,
+            field,
+        ));
+    };
+    *src = path;
+    Ok(())
+}
+
 fn validate_decorations(
     source: &str,
     decorations: &mut SkinDecorations,
     assets: &HashMap<String, Vec<u8>>,
 ) -> Result<(), SkinPackError> {
-    let check = |zone: &str, index: usize, src: &mut String| -> Result<(), SkinPackError> {
-        let path = normalize_archive_path(src).filter(|path| {
-            assets.contains_key(path)
-                && matches!(
-                    extension(path).as_str(),
-                    "png" | "webp" | "jpg" | "jpeg" | "svg"
-                )
-        });
-        let Some(path) = path else {
-            return Err(locate_json_value(SkinPackError::new(
-                SkinPackErrorKind::InvalidAssetReference,
-                "装饰的 src 必须指向包内存在的位图或 SVG，路径大小写须一致。",
-                "A decoration src must point to a bitmap or SVG in the pack, with matching case.",
-            ).entry(MANIFEST_FILE).field(&format!("decorations.{zone}.{index}.src")).detail(&src), source, &["decorations", zone, &index.to_string(), "src"]));
-        };
-        *src = path;
-        Ok(())
+    let check = |zone: &str, index: usize, src: &mut String| {
+        validate_decoration_src(
+            source,
+            &["decorations", zone, &index.to_string(), "src"],
+            src,
+            assets,
+        )
     };
     let check_layer = |zone: &str, index: usize, layer: &DecorationLayerSpec| {
         let valid_ratio = |value: f32| (0.0..=1.0).contains(&value);
@@ -1679,6 +2074,128 @@ fn validate_decorations(
     Ok(())
 }
 
+fn validate_extensions(
+    source: &str,
+    manifest: &mut SkinManifest,
+    assets: &HashMap<String, Vec<u8>>,
+) -> Result<(), SkinPackError> {
+    let nonnegative = |value: f32| value.is_finite() && value >= 0.;
+    let ratio = |value: f32| (0.0..=1.0).contains(&value);
+    if let Some(tokens) = &manifest.tokens {
+        for (field, value) in [
+            ("radius_sm", tokens.radius_sm),
+            ("radius_md", tokens.radius_md),
+            ("radius_lg", tokens.radius_lg),
+        ] {
+            if value.is_some_and(|value| !nonnegative(value)) {
+                return Err(manifest_field_error(
+                    source,
+                    &["tokens", field],
+                    "expected a finite, nonnegative radius",
+                ));
+            }
+        }
+    }
+    if let Some(frame) = &manifest.zones.notification_drawer.frame
+        && frame
+            .corner_radius
+            .is_some_and(|radius| !nonnegative(radius))
+    {
+        const FIELD: &str = "zones.notification_drawer.frame.corner_radius";
+        let path: Vec<_> = if manifest.overrides.contains_key(FIELD) {
+            vec!["overrides", FIELD]
+        } else {
+            FIELD.split('.').collect()
+        };
+        return Err(manifest_field_error(
+            source,
+            &path,
+            "expected a finite, nonnegative radius",
+        ));
+    }
+
+    for (slot, layers) in manifest.extensions.layers.slots_mut() {
+        for (index, layer) in layers.iter_mut().enumerate() {
+            let index = index.to_string();
+            let path = ["extensions", "layers", slot, &index];
+            let error = |suffix: &[&str], detail| {
+                manifest_field_error(source, &[path.as_slice(), suffix].concat(), detail)
+            };
+            validate_decoration_src(
+                source,
+                &[path.as_slice(), &["src"]].concat(),
+                &mut layer.src,
+                assets,
+            )?;
+            for (field, invalid, detail) in [
+                (
+                    "scale",
+                    layer
+                        .scale
+                        .is_some_and(|value| !value.is_finite() || value <= 0.),
+                    "expected a finite positive scale",
+                ),
+                (
+                    "offset",
+                    layer
+                        .offset
+                        .is_some_and(|offset| offset.iter().any(|value| !value.is_finite())),
+                    "expected two finite offsets",
+                ),
+                (
+                    "opacity",
+                    layer.opacity.is_some_and(|value| !ratio(value)),
+                    "expected an opacity between 0 and 1",
+                ),
+                (
+                    "focal_point",
+                    layer
+                        .focal_point
+                        .is_some_and(|point| !point.into_iter().all(ratio)),
+                    "expected two coordinates between 0 and 1",
+                ),
+                (
+                    "min_free_width",
+                    layer
+                        .min_free_width
+                        .is_some_and(|value| !nonnegative(value)),
+                    "expected a finite nonnegative width",
+                ),
+                (
+                    "margin_right",
+                    layer.margin_right.is_some_and(|value| !nonnegative(value)),
+                    "expected a finite nonnegative margin",
+                ),
+            ] {
+                if invalid {
+                    return Err(error(&[field], detail));
+                }
+            }
+            if layer.tint.is_some_and(|tint| !ratio(tint.strength)) {
+                return Err(error(
+                    &["tint", "strength"],
+                    "expected a tint strength between 0 and 1",
+                ));
+            }
+            let fade = layer.fade.unwrap_or_default();
+            for (field, value) in [
+                (&["fade", "top"][..], fade.top),
+                (&["fade", "bottom"], fade.bottom),
+                (&["fade", "left"], fade.left),
+                (&["fade", "right"], fade.right),
+                (&["fade_bottom"], layer.fade_bottom),
+            ] {
+                if value.is_some_and(|fade| {
+                    !ratio(fade.start) || !ratio(fade.end) || fade.start >= fade.end
+                }) {
+                    return Err(error(field, "expected 0 ≤ start < end ≤ 1"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_and_validate_skin_pack(
     id_hint: &str,
     bytes: &[u8],
@@ -1701,12 +2218,22 @@ pub fn parse_and_validate_skin_pack(
         SkinPackErrorKind::InvalidManifest,
     )?;
     let mut manifest = read_manifest(source)?;
-    let asset_statuses = validate_assets(&assets)?;
+    validate_extensions(source, &mut manifest, &assets)?;
+    let asset_statuses = validate_assets(&assets).map_err(|error| {
+        if let Some(path) = &error.entry {
+            for (slot, layers) in manifest.extensions.layers.slots() {
+                if let Some(index) = layers.iter().position(|layer| &layer.src == path) {
+                    return error.field(&format!("extensions.layers.{slot}.{index}.src"));
+                }
+            }
+        }
+        error
+    })?;
     validate_decorations(source, &mut manifest.decorations, &assets)?;
     let audit = SkinAuditReport {
         security_ok: true,
         zone_coverage: manifest.zones.coverage(),
-        contrast_warnings: contrast_pairs(&manifest.zones)
+        contrast_warnings: contrast_pairs(&manifest)
             .iter()
             .filter_map(ContrastPair::warning)
             .collect(),
@@ -1765,7 +2292,7 @@ pub fn contrast_ratio(foreground: u32, opaque_background: u32) -> f64 {
 }
 
 /// An opaque color or the continuous transition between two adjacent stops.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct BackgroundSpan(u32, u32);
 
 type Background = Vec<BackgroundSpan>;
@@ -1807,6 +2334,22 @@ fn over_fill(fill: Option<&SkinFill>, below: &[BackgroundSpan]) -> Background {
             spans
         }
     }
+}
+
+// A translucent gradient can expose either end of an underlying gradient.
+fn over_extended_fill(fill: &SkinFill, below: &[BackgroundSpan]) -> Background {
+    let mut backgrounds = over_fill(Some(fill), below);
+    if matches!(fill, SkinFill::LinearGradient { stops, .. } if stops.iter().any(|(color, _)| (*color as u8) < 255))
+    {
+        let far_ends: Vec<_> = below
+            .iter()
+            .filter_map(|&BackgroundSpan(start, end)| {
+                (start != end).then_some(BackgroundSpan(end, end))
+            })
+            .collect();
+        backgrounds.extend(over_fill(Some(fill), &far_ends));
+    }
+    backgrounds
 }
 
 #[derive(Clone, Copy)]
@@ -1886,14 +2429,44 @@ impl ContrastPair {
     }
 }
 
-fn contrast_pairs(zones: &SkinZones) -> Vec<ContrastPair> {
+fn contrast_pairs(manifest: &SkinManifest) -> Vec<ContrastPair> {
+    let zones = manifest.effective_zones();
+    let fills = &manifest.extensions.fills;
+    let extended = manifest.tokens.is_some() || !fills.is_empty();
+    let mut pairs = contrast_pairs_for_zones(&zones, fills, extended);
+    if !fills.is_empty() {
+        // A zone's explicit ink is shared by both clients. Retain the old
+        // fallback's contrast when repairing that ink for an extended fill.
+        for legacy in contrast_pairs_for_zones(&manifest.zones, &ExtendedFillsSpec::default(), true)
+        {
+            if let Some(pair) = pairs.iter_mut().find(|pair| pair.path == legacy.path)
+                && pair.backgrounds != legacy.backgrounds
+            {
+                pair.backgrounds.extend(legacy.backgrounds);
+            }
+        }
+    }
+    pairs
+}
+
+fn contrast_pairs_for_zones(
+    zones: &SkinZones,
+    fills: &ExtendedFillsSpec,
+    extended: bool,
+) -> Vec<ContrastPair> {
+    let surface = |fill: Option<&SkinFill>, color, below: &[BackgroundSpan]| {
+        fill.map_or_else(
+            || over_color(color, below),
+            |fill| over_extended_fill(fill, below),
+        )
+    };
     let window = stock_background(0xffffffff, 0x151515ff);
     let canvas = over_fill(zones.canvas.background.as_ref(), &window);
     let sidebar = over_fill(
         zones.sidebar.background.as_ref(),
         &stock_background(0xf2f2f5ff, 0x1b1f26ff),
     );
-    let card_body = over_color(zones.card.body_bg, &canvas);
+    let card_body = surface(fills.card_body_bg.as_ref(), zones.card.body_bg, &canvas);
     let drawer = match &zones.notification_drawer.background {
         Some(fill) => over_fill(Some(fill), &window),
         None => sidebar.clone(),
@@ -1902,7 +2475,17 @@ fn contrast_pairs(zones: &SkinZones) -> Vec<ContrastPair> {
         Some(color) => over_color(Some(color), &drawer),
         None => over_color(zones.card.body_bg, &drawer),
     };
-    let settings = over_color(zones.settings.background, &window);
+    let settings = surface(
+        fills.settings_bg.as_ref(),
+        zones.settings.background,
+        &window,
+    );
+    let settings_card = over_color(zones.settings.card_bg, &settings);
+    let header = surface(
+        fills.card_header_bg.as_ref(),
+        zones.card.header_bg,
+        &card_body,
+    );
     let mut pairs = Vec::new();
     let mut add = |path, foreground, backgrounds: Background| {
         if let Some(foreground) = foreground {
@@ -1916,27 +2499,74 @@ fn contrast_pairs(zones: &SkinZones) -> Vec<ContrastPair> {
     add(
         "zones.terminal.foreground",
         zones.terminal.foreground,
-        over_color(zones.terminal.background, &card_body),
+        surface(
+            fills.terminal_bg.as_ref(),
+            zones.terminal.background,
+            &card_body,
+        ),
     );
     add(
         "zones.card.title_text",
         zones.card.title_text,
-        over_color(zones.card.header_bg, &card_body),
+        header.clone(),
     );
     add("zones.sidebar.text", zones.sidebar.text, sidebar);
     add(
         "zones.topbar.text",
         zones.topbar.text,
-        over_color(zones.topbar.background, &window),
+        surface(fills.topbar_bg.as_ref(), zones.topbar.background, &window),
     );
-    if let Some(color) = zones.settings.table_header_bg {
+    if zones.settings.table_header_bg.is_some() || fills.settings_table_header_bg.is_some() {
         add(
             "zones.settings.table_header_text",
             zones.settings.table_header_text,
-            over_color(Some(color), &over_color(zones.settings.card_bg, &settings)),
+            surface(
+                fills.settings_table_header_bg.as_ref(),
+                zones.settings.table_header_bg,
+                &settings_card,
+            ),
         );
     }
-    add("zones.settings.text", zones.settings.text, settings);
+    let mut settings_text_backgrounds = settings.clone();
+    for fill in [
+        &fills.settings_provider_card_bg,
+        &fills.settings_allocation_card_bg,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        settings_text_backgrounds.extend(over_extended_fill(fill, &settings));
+    }
+    add(
+        "zones.settings.text",
+        zones.settings.text,
+        settings_text_backgrounds,
+    );
+    if extended {
+        add(
+            "zones.settings.nav_text",
+            zones.settings.nav_text,
+            surface(
+                fills.settings_nav_bg.as_ref(),
+                zones.settings.nav_bg,
+                &settings,
+            ),
+        );
+        add(
+            "zones.footer.text",
+            zones.footer.text,
+            surface(
+                fills.footer_bg.as_ref(),
+                zones.footer.background.or(zones.card.header_bg),
+                &card_body,
+            ),
+        );
+        add(
+            "zones.settings.primary_text",
+            zones.settings.primary_text,
+            over_fill(zones.settings.primary_fill.as_ref(), &settings),
+        );
+    }
     for (path, text) in [
         (
             "zones.notification_drawer.card_title_text",
@@ -1957,7 +2587,6 @@ fn contrast_pairs(zones: &SkinZones) -> Vec<ContrastPair> {
     ] {
         add(path, text, drawer_card.clone());
     }
-    let header = over_color(zones.card.header_bg, &card_body);
     if let Some(color) = zones.card.env_pill_bg {
         add(
             "zones.card.env_pill_text",
@@ -2055,7 +2684,7 @@ pub fn auto_brighten_skin_pack(
     pack: &ValidatedSkinPack,
 ) -> Result<ValidatedSkinPack, SkinPackError> {
     let mut changes = Vec::new();
-    for pair in contrast_pairs(&pack.manifest.zones) {
+    for pair in contrast_pairs(&pack.manifest) {
         if pair.warning().is_some() {
             changes.push((pair.path, repair_color(&pair)?));
         }
@@ -2503,10 +3132,14 @@ pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> Str
 }
 
 pub fn sync_skin_spec_doc(data_root: &Path) -> io::Result<PathBuf> {
+    let path = ensure_skins_directory(data_root)?.join(SKIN_SPEC_FILE);
+    atomic_write(&path, render_skin_spec(data_root).as_bytes(), true)?;
+    Ok(path)
+}
+
+pub fn render_skin_spec(data_root: &Path) -> String {
     use fmt::Write as _;
 
-    let directory = ensure_skins_directory(data_root)?;
-    let path = directory.join(SKIN_SPEC_FILE);
     let display_directory = display_path(data_root, None);
     let destination = display_path(data_root, Some("<slug>.matouskin"));
     let mut doc = format!(
@@ -2533,7 +3166,9 @@ Matou reads a single ZIP per skin. Put `skin.json` at the archive root and artwo
 | `author`, `version`, `description` | 可选字符串 / Optional strings |
 | `palette_summary` | 代表性色板，颜色数组 / Array of representative colors |
 | `zones` | 表面字段，见下表 / Surface fields below |
-| `decorations` | 装饰层对象 / Decoration layers |
+| `decorations` | 装饰层对象 / Legacy decoration layers |
+| `tokens` | 可选品牌色、语义色、圆角 / Optional brand and surface tokens |
+| `extensions` | 可选新版填充、装饰层和窗控提示 / Optional fills, layers, and window chrome hint |
 | `overrides` | `"zones.<zone>.<field>"` 到对应 JSON 值的对象。仅下表字段可覆盖。已知路径以覆盖值为准，未知路径产生警告 / Optional overrides of known zone fields only |
 
 文件名 stem 是权威 ID。用 1–64 位小写 ASCII 字母、数字、`_`、`-`，首位不能是 `-`。避开 con、prn、aux、nul、com1–com9、lpt1–lpt9 及其他系统保留名。
@@ -2566,13 +3201,15 @@ History inherits the terminal. Popover inherits the settings card. The drawer in
     }
 
     doc.push_str(r##"
-### 通知抽屉 45° 切角内框 / 45° chamfered drawer frame
+### 通知抽屉内框 / Drawer inner frame
 
 `zones.notification_drawer.frame` 位于圆角外壳里面。以下子字段可用完整路径单独覆盖。
 
 | 字段 / Field | 类型和用途 / Type and purpose |
 |---|---|
-| `enabled` | 布尔值，启用内框 / Enable the inner frame |
+| `enabled` | 旧客户端的切角内框开关 / Enable the legacy chamfer |
+| `style` | `"chamfer"` / `"rounded"` / `"none"`。新版优先使用。省略时 `enabled: true` 使用切角，其他情况不画框 / Explicit style wins |
+| `corner_radius` | 圆角内框使用的非负逻辑像素。默认外壳圆角减去内缩，最终受可用空间约束 / Rounded inner radius, defaults to outer radius minus inset |
 | `stroke` | 描边颜色 / Stroke color |
 | `stroke_width` | 线宽，逻辑像素 / Stroke width in logical px |
 | `inset` | 四边内缩，逻辑像素 / Insets in logical px |
@@ -2580,6 +3217,8 @@ History inherits the terminal. Popover inherits the settings card. The drawer in
 | `top_left_accent` | 布尔值，左上加强折线 / Top-left accent |
 | `header_divider_notch` | 布尔值，标题下短折线 / Header notch |
 | `footer_divider_gap` | 布尔值，底部横线缺口 / Footer divider gap |
+
+圆角内框沿用 `stroke`、`stroke_width` 和 `inset`，`header_divider_notch` 画水平分隔线，`footer_divider_gap` 画带缺口的分隔线。左上加强折线仅用于切角。
 
 窗口变窄时，切角限制为 `min(cut_size, width × 0.15, height × 0.15)`。高度变化时延长直边，保留 45° 斜边。通用浮层使用 `zones.popover`。
 
@@ -2605,6 +3244,110 @@ History inherits the terminal. Popover inherits the settings card. The drawer in
 | `tint` | `{"color":"#7F1C19","strength":0.25}`，强度 0–1 / Tint color and strength |
 
 用带透明底的立绘。淡出直接作用于图像 alpha，适配任意背景。用多色 SVG 绘制铭牌。给顶栏和设置页装饰留出 `min_free_width`，空间不足时装饰隐藏。
+
+## 双向兼容扩展 / Compatible extensions
+
+新旧包共用 `matou-skin/v2`。为旧客户端在 `zones` 和 `decorations` 中写好可读的单色和装饰，旧客户端会忽略 `tokens`、`extensions` 以及内框的新子字段。旧字段须保留原类型，例如 `zones.topbar.background` 只能用十六进制颜色，旧装饰尺寸只能用数字。原装饰的 `slot` 和 `kind` 枚举也保留原值。
+
+新版字段的优先级从高到低为：对应的 `extensions.fills`、`overrides` 白名单中的区域覆盖、显式 `zones`、`tokens`、宿主默认值。若旧包未提供 `tokens`，现有区域使用原版派生规则。新版客户端通过品牌色、区域实际颜色和对比度校正为新增组件提供五类标准表面：Chrome（外壳）、WorkspacePage（功能页）、Document（文档/终端）、Overlay（浮层）、Bar（工具条）。组件支持对应槽位后才会绘制该槽。区域的原填充也可作为新旧客户端共同的兜底。
+
+Ship readable legacy colors and art in `zones` and `decorations`. A v2 reader that predates the extensions ignores both new top-level sections and the new frame properties. The enhanced reader uses extension fills first, then eligible zone overrides, explicit zone fields, tokens, and regional defaults.
+
+### `tokens`
+
+| 字段 / Fields | 作用 / Use |
+|---|---|
+| `surface_base`, `surface_elevated`, `surface_sunken`, `surface_chrome` | 页面底、卡片和浮层、输入凹槽、外壳与工具条的颜色 |
+| `ink_primary`, `ink_secondary`, `ink_on_chrome`, `ink_on_accent` | 主文字、次文字、外壳文字、强调底上文字 |
+| `accent`, `accent_soft` | 主强调填充（颜色或渐变）、柔化强调底色 / Accent fill and tinted soft surface |
+| `border`, `border_strong` | 常规和高强调边线颜色 |
+| `success`, `warning`, `danger`, `info` | 四类状态色 |
+| `radius_sm`, `radius_md`, `radius_lg` | 非负逻辑像素，小、中、大圆角 |
+
+所有字段都可省略。除 `accent` 与三个圆角外，均用十六进制颜色。新的标准表面使用主强调填充的中点颜色，提供配套可读文字。实际按钮仍可使用作者给定的完整渐变。
+
+### `extensions.fills`
+
+每个值接受单色或渐变，可独立使用 alpha。
+
+| 字段 / Slot | 位置和旧色回退 / Placement and legacy fallback |
+|---|---|
+| `topbar_bg`, `footer_bg` | 顶栏与底栏 → 区域 `background` |
+| `card_header_bg`, `card_body_bg` | 任务卡头和卡身 → `card.header_bg`、`card.body_bg` |
+| `terminal_bg` | 终端默认背景 → `terminal.background` |
+| `settings_bg`, `settings_nav_bg`, `settings_table_header_bg` | 设置页视口、导航、表头 → 设置区对应颜色 |
+| `settings_provider_card_bg`, `settings_allocation_card_bg` | 通道卡片、模型分配卡片 → 设置区 `background`、`card_muted_bg`。与浮层、输入框独立 |
+
+### `extensions.layers`
+
+每个槽是按书写顺序从底到顶绘制的数组。图层位于填充之上、可交互内容之下。
+
+| 字段 / Slot | 位置 / Placement |
+|---|---|
+| `sidebar` | 侧栏 |
+| `topbar_bg` | 顶栏全宽，标签、路径、工具与窗控下方 |
+| `settings_bg` | 设置右侧视口固定背景 |
+| `settings_nav` | 设置左侧导航栏 |
+| `settings_cards` | 跟随设置主卡片内容滚动的背景，可透过半透明卡片 |
+| `card_header`, `footer` | 任务卡头与应用底栏 |
+| `drawer_bg` | 通知抽屉全高背景，圆角内裁切，内框和正文下方 |
+| `terminal_bg` | 活终端默认背景上方，文字和显式背景格下方 |
+
+`sidebar_replace: true` 仅在新版侧栏数组非空时用它代替旧侧栏层。`notification_drawer_replace: true` 仅在 `drawer_bg` 非空时停用旧抽屉的头尾装饰。两者默认 `false`，同时保留旧层和新版槽位。两者写在 `extensions.layers` 内。
+
+| 每项字段 / Field | 类型和用途 / Type and purpose |
+|---|---|
+| `src` | 必填，包内原始路径。新版槽沿用相同图片白名单、尺寸和整包像素预算 |
+| `anchor`, `offset`, `scale` | 原装饰的定位写法，默认左上角、零位移、1 倍。缩放必须大于 0 |
+| `width`, `height` | 可用大于 0 的逻辑像素数字或如 `"100%"` 的容器百分比，最大 `"500%"`。只填一边时按源图比例推导，皆省略时用源尺寸。两边均填 `"100%"` 可铺满 |
+| `fit` | 默认 `contain`（完整显示），`cover`（等比填满裁切），`fill`（拉伸填满） |
+| `focal_point` | `cover` 裁切对齐的 `[x,y]`，各项 0–1。默认 `[0.5,0.5]`，`[1,0]` 贴右上 |
+| `opacity`, `tint` | 0–1 不透明度与可选 `{"color":"#5C4A70","strength":0.25}` 染色 |
+| `fade` | `top`、`bottom`、`left`、`right` 可独立声明 `{"start":0.8,"end":1}`。每边按从对边到本边的可见坐标计算，0 ≤ start < end ≤ 1，四边 alpha 相乘 |
+| `fade_bottom` | 可沿用旧底部淡出写法。`fade.bottom` 同时存在时优先使用 |
+| `min_free_width`, `margin_right` | 可选非负逻辑像素。指定最小宽度时，空间不足或图层连同右边距放不下时隐藏 |
+
+`extensions.window_chrome.macos_traffic_lights` 可用 `"light"` 或 `"dark"` 为 macOS 窗控提供色调提示。省略时由客户端采样背景。
+
+### 双兼容例子 / Dual-compatible example
+
+```json
+{
+  "schema": "matou-skin/v2",
+  "name": "Evening Paper",
+  "zones": {
+    "sidebar": {"background":"#27213B","text":"#FFFFFF"},
+    "topbar": {"background":"#27213B","text":"#FFFFFF"},
+    "settings": {"background":"#FBF4E8","text":"#261F21"},
+    "notification_drawer": {
+      "outer_radius": 14,
+      "frame": {"enabled":true,"style":"rounded","corner_radius":9,"stroke":"#B7ABC4","stroke_width":1}
+    }
+  },
+  "decorations": {
+    "sidebar": [{"src":"assets/paper.png","width":200,"height":300,"fit":"cover","opacity":0.25}]
+  },
+  "tokens": {
+    "surface_base":"#FBF4E8","surface_elevated":"#FFFFFF","surface_sunken":"#F1E8DC",
+    "surface_chrome":"#27213B","ink_primary":"#261F21","ink_on_chrome":"#FFFFFF",
+    "ink_on_accent":"#FFFFFF","accent":"#694B80","radius_md":10
+  },
+  "extensions": {
+    "fills": {
+      "topbar_bg":{"type":"linear","angle":90,"stops":[["#27213B",0],["#423257",1]]},
+      "settings_provider_card_bg":"#FBF4E8C0"
+    },
+    "layers": {
+      "sidebar_replace":true,
+      "sidebar":[{"src":"assets/paper.png","width":"100%","height":"100%","fit":"cover","focal_point":[1,0],
+        "opacity":0.25,"fade":{"left":{"start":0.85,"end":1},"bottom":{"start":0.7,"end":1}}}]
+    },
+    "window_chrome":{"macos_traffic_lights":"dark"}
+  }
+}
+```
+
+导入体检会对声明或由品牌字段派生的文字检查色板和填充对比度。新版填充与旧色共用区域文字时，一键提亮同时检查两种背景。图像可能让局部背景变亮或变暗，需同时检查装饰下方的实际文字。
 
 ## 7/9 区撞色与可读性 / Contrast across seven of nine areas
 
@@ -2633,8 +3376,7 @@ Run from a staging directory containing only the skin files. Replace `<slug>` wi
 
     let (posix, powershell) = packaging_commands(&destination);
     writeln!(doc, "\nmacOS / Linux\n\n```sh\n{posix}\n```\n\nWindows PowerShell\n\n```powershell\n{powershell}\n```").unwrap();
-    atomic_write(&path, doc.as_bytes(), true)?;
-    Ok(path)
+    doc
 }
 #[cfg(test)]
 mod tests {
@@ -2694,6 +3436,326 @@ mod tests {
         append_chunk(&mut png, b"IDAT", &pixels.finish().unwrap());
         append_chunk(&mut png, b"IEND", &[]);
         png
+    }
+
+    fn dual_compatible_manifest() -> Value {
+        let mut skin = manifest(json!({
+            "topbar": {"background": "#FBF4E8", "text": "#22162D"},
+            "settings": {"background": "#FBF4E8", "text": "#22162D"},
+            "notification_drawer": {"frame": {"enabled": true, "stroke_width": 1, "style": "rounded", "corner_radius": 8}}
+        }));
+        skin["decorations"] = json!({
+            "sidebar": [{"src": "assets/art.png", "width": 260, "height": 240}],
+            "topbar": [{"src": "assets/art.png", "slot": "trailing-space", "height": 20}],
+            "notification_drawer": [{"src": "assets/art.png", "kind": "header-art"}]
+        });
+        skin["tokens"] = json!({
+            "surface_base": "#F2E9DF", "surface_elevated": "#FFFFFF", "surface_sunken": "#EEE6DB",
+            "surface_chrome": "#282032", "ink_primary": "#22162D", "ink_secondary": "#534B58",
+            "ink_on_chrome": "#FFFFFF", "ink_on_accent": "#FFFFFF",
+            "accent": {"type": "linear", "stops": [["#4C3568",0],["#574174",0.5],["#644B7D",1]]},
+            "accent_soft": "#EFDFEB", "border": "#53385F44", "border_strong": "#53385F99",
+            "success": "#265637", "warning": "#76520A", "danger": "#901C47", "info": "#104480",
+            "radius_sm": 6, "radius_md": 9, "radius_lg": 12
+        });
+        let layer = json!({
+            "src": "assets/art.png", "width": "100%", "height": "100%", "fit": "cover",
+            "focal_point": [1,0], "fade_bottom": {"start":0.25,"end":0.45},
+            "tint": {"color":"#564360","strength":0.1},
+            "fade": {
+                "top": {"start":0.75,"end":1}, "bottom": {"start":0.6,"end":1},
+                "left": {"start":0.7,"end":1}, "right": {"start":0.8,"end":1}
+            }
+        });
+        skin["extensions"] = json!({
+            "fills": {
+                "topbar_bg": {"type":"linear","stops":[["#F8F4F0",0],["#F0E8E5",0.5],["#ECE3E9",1]]},
+                "settings_provider_card_bg": "#FBF4E880"
+            },
+            "layers": {"sidebar_replace": true, "notification_drawer_replace": true,
+                       "sidebar": [layer], "drawer_bg": [layer]},
+            "window_chrome": {"macos_traffic_lights": "dark"},
+            "future_key": {"kept": "verbatim by repack"}
+        });
+        skin
+    }
+
+    #[test]
+    fn complete_new_skin_opens_with_frozen_v2_reader_and_usable_fallbacks() {
+        // Model the previous serde reader at the compatibility boundary.
+        // Deserializing the full manifest is stronger than removing keys first.
+        #[derive(Deserialize)]
+        struct LegacyManifest {
+            schema: String,
+            zones: LegacyZones,
+            decorations: SkinDecorations,
+        }
+        #[derive(Deserialize)]
+        struct LegacyZones {
+            topbar: LegacyTopbar,
+            settings: SettingsSpec,
+            notification_drawer: LegacyDrawer,
+        }
+        #[derive(Deserialize)]
+        struct LegacyTopbar {
+            #[serde(with = "optional_color")]
+            background: Option<u32>,
+            #[serde(with = "optional_color")]
+            text: Option<u32>,
+        }
+        #[derive(Deserialize)]
+        struct LegacyDrawer {
+            frame: LegacyFrame,
+        }
+        #[derive(Deserialize)]
+        struct LegacyFrame {
+            enabled: Option<bool>,
+            stroke_width: Option<f32>,
+        }
+        let skin = dual_compatible_manifest();
+        let png = png_pixel();
+        let pack =
+            parse_and_validate_skin_pack(ID, &archive(&skin, &[("assets/art.png", &png)])).unwrap();
+        let raw = original_manifest(&pack).unwrap();
+        let old: LegacyManifest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(old.schema, SKIN_SCHEMA);
+        assert_eq!(old.zones.notification_drawer.frame.enabled, Some(true));
+        assert_eq!(old.zones.notification_drawer.frame.stroke_width, Some(1.));
+        assert_eq!(old.decorations.sidebar[0].width, Some(260.));
+        assert_eq!(
+            old.decorations.topbar[0].slot,
+            Some(TopbarDecalSlot::TrailingSpace)
+        );
+        assert_eq!(
+            old.decorations.notification_drawer[0].kind,
+            DrawerDecorationKind::HeaderArt
+        );
+        for (ink, background) in [
+            (old.zones.topbar.text, old.zones.topbar.background),
+            (old.zones.settings.text, old.zones.settings.background),
+        ] {
+            assert!(contrast_ratio(ink.unwrap(), background.unwrap()) >= MIN_CONTRAST);
+        }
+
+        let new = &pack.manifest;
+        assert!(matches!(
+            new.tokens.as_ref().unwrap().accent,
+            Some(SkinFill::LinearGradient { .. })
+        ));
+        assert!(matches!(
+            new.extensions.fills.topbar_bg,
+            Some(SkinFill::LinearGradient { .. })
+        ));
+        let layer = &new.extensions.layers.sidebar[0];
+        assert_eq!(layer.width, Some(LayerDimension::Percent(100.)));
+        assert_eq!(layer.fade_edges().bottom.unwrap().start, 0.6);
+        assert_eq!(
+            new.zones
+                .notification_drawer
+                .frame
+                .as_ref()
+                .unwrap()
+                .effective_style(),
+            DrawerFrameStyle::Rounded
+        );
+        let serialized = serde_json::to_value(new).unwrap();
+        let round_trip: SkinManifest = serde_json::from_value(serialized).unwrap();
+        assert_eq!(round_trip, *new);
+
+        let mut legacy = raw.clone();
+        legacy.as_object_mut().unwrap().remove("tokens");
+        legacy.as_object_mut().unwrap().remove("extensions");
+        let frame = legacy["zones"]["notification_drawer"]["frame"]
+            .as_object_mut()
+            .unwrap();
+        frame.remove("style");
+        frame.remove("corner_radius");
+        let downgraded =
+            parse_and_validate_skin_pack(ID, &archive(&legacy, &[("assets/art.png", &png)]))
+                .unwrap();
+        assert!(downgraded.audit.contrast_warnings.is_empty());
+        assert!(downgraded.manifest.tokens.is_none());
+        assert!(downgraded.manifest.extensions.is_empty());
+        assert_eq!(
+            downgraded
+                .manifest
+                .zones
+                .notification_drawer
+                .frame
+                .unwrap()
+                .effective_style(),
+            DrawerFrameStyle::Chamfer
+        );
+        let mut broken = raw.clone();
+        broken["zones"]["topbar"]["background"] =
+            json!({"type":"linear","stops":[["#000000",0],["#FFFFFF",1]]});
+        assert!(serde_json::from_value::<LegacyManifest>(broken).is_err());
+        broken = raw;
+        broken["decorations"]["sidebar"][0]["width"] = json!("100%");
+        assert!(serde_json::from_value::<LegacyManifest>(broken).is_err());
+    }
+
+    #[test]
+    fn extension_validation_names_the_exact_layer_field() {
+        let png = png_pixel();
+        for (field, value) in [
+            ("width", json!("0%")),
+            ("width", json!("-2%")),
+            ("width", json!("501%")),
+            ("width", json!("wide%")),
+            ("height", json!(0)),
+            ("focal_point", json!([0.5, 1.01])),
+            ("focal_point", json!([0.5])),
+            ("fade.left", json!({"start":0.8,"end":0.7})),
+            ("fade.right", json!({"start":0.8,"end":1.1})),
+            ("tint.strength", json!(1.1)),
+            ("scale", json!(-1)),
+            ("src", json!("assets/missing.png")),
+        ] {
+            let mut skin = dual_compatible_manifest();
+            set_json_path(
+                &mut skin["extensions"]["layers"]["sidebar"][0],
+                &field.split('.').collect::<Vec<_>>(),
+                value,
+            );
+            let error =
+                parse_and_validate_skin_pack(ID, &archive(&skin, &[("assets/art.png", &png)]))
+                    .unwrap_err();
+            assert_eq!(
+                error.field_path.as_deref(),
+                Some(format!("extensions.layers.sidebar.0.{field}").as_str()),
+                "{error}"
+            );
+            assert_eq!(
+                error.kind,
+                if field == "src" {
+                    SkinPackErrorKind::InvalidAssetReference
+                } else {
+                    SkinPackErrorKind::InvalidManifest
+                }
+            );
+            assert!(error.line.is_some());
+        }
+        let mut skin = dual_compatible_manifest();
+        skin["extensions"]["layers"]["drawer_bg"][0]["src"] = json!("assets/second.png");
+        let large = png_header(2560, 2560);
+        let error = parse_and_validate_skin_pack(
+            ID,
+            &archive(
+                &skin,
+                &[("assets/art.png", &large), ("assets/second.png", &large)],
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, SkinPackErrorKind::ResourceLimit);
+        assert_eq!(error.entry.as_deref(), Some("assets/second.png"));
+        assert_eq!(
+            error.field_path.as_deref(),
+            Some("extensions.layers.drawer_bg.0.src")
+        );
+    }
+
+    #[test]
+    fn extended_fill_audit_and_copy_preserve_the_original_extensions() {
+        let mut skin = dual_compatible_manifest();
+        skin["zones"]["topbar"]["background"] = json!("#22162D");
+        skin["extensions"]["fills"]["topbar_bg"] = json!({
+            "type": "linear", "stops": [["#604E63",0],["#624F66",0.5],["#604B64",1]]
+        });
+        skin["overrides"]["zones.topbar.text"] = json!("#B28AA9");
+        let png = png_pixel();
+        let pack =
+            parse_and_validate_skin_pack(ID, &archive(&skin, &[("assets/art.png", &png)])).unwrap();
+        assert!(
+            pack.audit
+                .contrast_warnings
+                .iter()
+                .any(|warning| warning.field_path == "zones.topbar.text")
+        );
+        let repaired = auto_brighten_skin_pack(&pack).unwrap();
+        assert!(repaired.audit.contrast_warnings.is_empty());
+        let raw = original_manifest(&repaired).unwrap();
+        assert_eq!(raw["extensions"], skin["extensions"]);
+        assert_eq!(raw["tokens"], skin["tokens"]);
+        assert_eq!(raw["zones"], skin["zones"]);
+        assert_ne!(raw["overrides"], skin["overrides"]);
+        assert_eq!(repaired.assets, pack.assets);
+        assert!(
+            contrast_ratio(repaired.manifest.zones.topbar.text.unwrap(), 0x22162dff)
+                >= MIN_CONTRAST
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        install_skin_pack(
+            root.path(),
+            ID,
+            &repaired.raw_zip_bytes,
+            InstallConflictPolicy::Reject,
+        )
+        .unwrap();
+        let copy = install_skin_pack(
+            root.path(),
+            ID,
+            &repaired.raw_zip_bytes,
+            InstallConflictPolicy::KeepBoth,
+        )
+        .unwrap();
+        let copied = load_installed_skin(root.path(), &copy).unwrap();
+        assert_eq!(copied.manifest.id.as_deref(), Some(copy.as_str()));
+        assert_eq!(
+            original_manifest(&copied).unwrap()["extensions"],
+            skin["extensions"]
+        );
+        assert_eq!(copied.manifest.tokens, repaired.manifest.tokens);
+        assert_eq!(copied.assets, repaired.assets);
+
+        // A dark fallback and a modern gradient spanning midtones can
+        // rule out every shared ink color.
+        skin["zones"]["topbar"]["background"] = json!("#000000");
+        skin["extensions"]["fills"]["topbar_bg"] = json!({
+            "type": "linear", "stops": [["#777777", 0], ["#FFFFFF", 1]]
+        });
+        let impossible =
+            parse_and_validate_skin_pack(ID, &archive(&skin, &[("assets/art.png", &png)])).unwrap();
+        assert_eq!(
+            auto_brighten_skin_pack(&impossible).unwrap_err().kind,
+            SkinPackErrorKind::ContrastUnrepairable
+        );
+    }
+
+    #[test]
+    fn generated_guide_contains_a_valid_dual_compatible_manifest() {
+        let doc = render_skin_spec(Path::new("/matou"));
+        for slot in ExtendedLayersSpec::SLOTS {
+            assert!(doc.contains(&format!("`{slot}`")), "{slot}");
+        }
+        let example = doc
+            .split(
+                "```json
+",
+            )
+            .nth(1)
+            .unwrap()
+            .split(
+                "
+```",
+            )
+            .next()
+            .unwrap();
+        let png = png_pixel();
+        let pack = parse_and_validate_skin_pack(
+            "evening-paper",
+            &zip_entries(&[
+                (MANIFEST_FILE, example.as_bytes()),
+                ("assets/paper.png", &png),
+            ]),
+        )
+        .unwrap();
+        assert!(
+            pack.audit.contrast_warnings.is_empty(),
+            "{:?}",
+            pack.audit.contrast_warnings
+        );
     }
 
     #[test]

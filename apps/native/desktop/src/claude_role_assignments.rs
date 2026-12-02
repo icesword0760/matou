@@ -31,7 +31,8 @@ use matou_native_core::{
 use super::{FocusRingStyle, ProviderLogo, focus_ring_with, icon, shadow};
 use crate::rename_input::{RenameInput, RenameInputEvent};
 use matou_native_desktop::provider_context_editor::{compact_tokens, provider_context_mode};
-use matou_native_desktop::skin_engine::{ResolvedSkin, resolve_builtin_skin};
+use matou_native_desktop::skin_decorations::paint_skin_fill;
+use matou_native_desktop::skin_engine::{ResolvedSkin, SurfaceRole, resolve_builtin_skin};
 use matou_native_desktop::theme_tokens::AppTheme;
 use std::sync::Arc;
 
@@ -136,8 +137,8 @@ impl AssignmentColors {
             return Self {
                 panel: ext.card_bg,
                 panel_muted: ext.card_muted_bg,
-                input: palette.settings.input_background,
-                menu: palette.settings.dialog,
+                input: skin.opaque_settings_color(palette.settings.input_background),
+                menu: skin.opaque_settings_color(palette.settings.dialog),
                 focus_ring: palette.settings.input_focus_line,
                 text: palette.workspace.text,
                 muted: palette.workspace.muted,
@@ -222,7 +223,6 @@ impl AssignmentColors {
 
 #[derive(Debug, PartialEq)]
 struct TableHeaderStyle {
-    background: u32,
     text: u32,
     radius: f32,
 }
@@ -234,7 +234,6 @@ fn table_header_style(
 ) -> Option<TableHeaderStyle> {
     let ext = skin.settings_ext;
     (!narrow && !collapsed).then_some(TableHeaderStyle {
-        background: ext.table_header_bg,
         text: if skin.is_custom {
             ext.table_header_text
         } else {
@@ -254,13 +253,11 @@ mod table_header_tests {
         let mut skin = resolve_builtin_skin(AppTheme::Light, 0);
         let custom = Arc::get_mut(&mut skin).unwrap();
         custom.is_custom = true;
-        custom.settings_ext.table_header_bg = 0x482034ff;
         custom.settings_ext.table_header_text = 0xfff1dfff;
         custom.settings_ext.table_header_radius = 7.;
         assert_eq!(
             table_header_style(&skin, false, false),
             Some(TableHeaderStyle {
-                background: 0x482034ff,
                 text: 0xfff1dfff,
                 radius: 7.,
             })
@@ -627,7 +624,16 @@ impl AssignmentView {
             .rounded(px(10.))
             .border_1()
             .border_color(rgba(colors.line))
-            .bg(rgba(colors.panel_muted));
+            .relative()
+            .when(!self.skin.is_custom, |card| {
+                card.bg(rgba(colors.panel_muted))
+            })
+            .when(self.skin.is_custom, |card| {
+                card.child(div().absolute().inset_0().child(paint_skin_fill(
+                    &self.skin.fills.settings_allocation_card_bg,
+                    10.,
+                )))
+            });
 
         if status == AssignmentStatus::Ready {
             card = card.child(self.summary_bar(
@@ -660,7 +666,11 @@ impl AssignmentView {
                             .px(px(7.))
                             .py(px(7.))
                             .rounded(px(header.radius))
-                            .bg(rgba(header.background))
+                            .relative()
+                            .child(div().absolute().inset_0().child(paint_skin_fill(
+                                &self.skin.fills.settings_table_header_bg,
+                                header.radius,
+                            )))
                     })
                     .when(!self.skin.is_custom, |bar| {
                         bar.pt(px(10.))
@@ -1846,6 +1856,11 @@ impl AssignmentView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let colors = self.colors;
+        let popup = self
+            .skin
+            .has_extended_settings_popover_backdrop()
+            .then(|| self.skin.surface(SurfaceRole::Overlay));
+        let hover = popup.map_or(colors.menu_selected_bg, |palette| palette.hover_bg);
         let viewport = window.viewport_size();
         let width = f32::from(bounds.size.width)
             .max(open.column.menu_min_width())
@@ -1861,8 +1876,8 @@ impl AssignmentView {
             .p(px(4.))
             .rounded(px(8.))
             .border_1()
-            .border_color(rgba(colors.line))
-            .bg(rgba(colors.menu))
+            .border_color(rgba(popup.map_or(colors.line, |palette| palette.border)))
+            .bg(rgba(popup.map_or(colors.menu, |palette| palette.background)))
             .shadow(vec![shadow(0x1a304b, 0.16, 8., 24.)])
             .overflow_y_scroll()
             .track_scroll(&self.menu_scroll)
@@ -1873,11 +1888,11 @@ impl AssignmentView {
             let selected = option.value == open.selected;
             let active = index == open.active;
             let background = if selected {
-                colors.menu_selected_bg
+                popup.map_or(colors.menu_selected_bg, |palette| palette.selected_bg)
             } else if active {
-                colors.menu_active_bg
+                popup.map_or(colors.menu_active_bg, |palette| palette.hover_bg)
             } else {
-                colors.panel
+                popup.map_or(colors.panel, |palette| palette.background)
             };
             let label = if option.label.is_empty() {
                 option.value.clone()
@@ -1901,12 +1916,12 @@ impl AssignmentView {
                 .rounded(px(5.))
                 .text_size(px(12.))
                 .text_color(rgba(if selected {
-                    colors.menu_selected_text
+                    popup.map_or(colors.menu_selected_text, |palette| palette.selected_text)
                 } else {
-                    colors.text
+                    popup.map_or(colors.text, |palette| palette.text)
                 }))
                 .bg(rgba(background))
-                .hover(move |style| style.bg(rgba(colors.menu_selected_bg)))
+                .hover(move |style| style.bg(rgba(if selected { background } else { hover })))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()

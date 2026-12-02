@@ -142,7 +142,7 @@ impl DagWindow {
                 ..Default::default()
             },
             |window, cx| {
-                Workspace::apply_secondary_window_skin(&skin, window);
+                Workspace::apply_secondary_window_skin(&skin, window, false);
                 cx.new(|cx| {
                     let content_focus = cx.focus_handle();
                     let child = cx.weak_entity();
@@ -214,7 +214,7 @@ impl DagWindow {
         if Arc::ptr_eq(&self.skin, &skin) {
             return;
         }
-        Workspace::apply_secondary_window_skin(&skin, window);
+        Workspace::apply_secondary_window_skin(&skin, window, false);
         self.skin = skin.clone();
         self.canvas.update(cx, |view, cx| {
             let search_focused = view.search_focused(window, cx);

@@ -3168,6 +3168,28 @@ mod view {
                 .on_magnify(cx.listener(Self::magnify))
                 .child(measure)
                 .child(grid)
+                .when_some(
+                    self.skin
+                        .as_ref()
+                        .filter(|skin| skin.has_topbar_background()),
+                    |view, skin| {
+                        use crate::skin_decorations::{paint_skin_fill, render_decoration_layers};
+                        view.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(if cfg!(target_os = "windows") {
+                                    40.
+                                } else {
+                                    48.
+                                }))
+                                .child(paint_skin_fill(&skin.fills.topbar_bg, 0.))
+                                .child(render_decoration_layers(&skin.decorations.topbar_bg, true)),
+                        )
+                    },
+                )
                 .child(edge_layer)
                 .children(cards)
                 .children(aggregates)

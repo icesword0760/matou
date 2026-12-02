@@ -33,7 +33,8 @@ use matou_native_core::workspace_paths::WorkspacePathState;
 use matou_native_desktop::notification_sound::{ImportSoundError, NotificationSoundLibrary};
 use matou_native_desktop::provider_brand::ProviderBrand;
 use matou_native_desktop::skin_decorations::{
-    paint_skin_fill, render_decoration_layers, render_notification_drawer_frame,
+    paint_card_header_fill, paint_skin_fill, render_card_header_layers, render_decoration_layers,
+    render_notification_drawer_frame, render_rounded_decoration_layers,
     render_topbar_trailing_decal,
 };
 use matou_native_desktop::skin_engine::{ResolvedSkin, SkinLoadOutcome, SkinManager, SkinWatcher};
@@ -5538,17 +5539,19 @@ impl Workspace {
         }
     }
 
-    fn apply_secondary_window_skin(skin: &ResolvedSkin, window: &Window) {
+    fn apply_secondary_window_skin(skin: &ResolvedSkin, window: &Window, detached: bool) {
+        let tone = if detached {
+            ResolvedSkin::detached_header_is_dark
+        } else {
+            ResolvedSkin::topbar_is_dark
+        };
         #[cfg(target_os = "windows")]
-        matou_native_desktop::windows_theme::apply_window_skin_chrome(
-            window,
-            skin.topbar_is_dark(),
-        );
+        matou_native_desktop::windows_theme::apply_window_skin_chrome(window, tone(skin));
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::macos::apply_window_skin_backdrop(
             window,
             matou_native_desktop::skin_engine::SidebarBackdrop::Solid,
-            skin.is_custom.then(|| skin.topbar_is_dark()),
+            crate::macos::skin_traffic_lights(skin, tone),
         ) {
             eprintln!("Apply native child window chrome: {error:#}");
         }
@@ -5570,7 +5573,7 @@ impl Workspace {
         if let Err(error) = crate::macos::apply_window_skin_backdrop(
             window,
             self.skin().sidebar_backdrop,
-            self.skin().is_custom.then(|| self.skin().sidebar_is_dark()),
+            crate::macos::skin_traffic_lights(self.skin(), ResolvedSkin::sidebar_is_dark),
         ) {
             eprintln!("Apply native sidebar backdrop: {error:#}");
         }
@@ -16191,7 +16194,17 @@ impl Workspace {
             .px(px(8.))
             .flex()
             .items_center()
-            .bg(background)
+            .relative()
+            .when(!skin.is_custom, |bar| bar.bg(background))
+            .when(skin.is_custom, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(paint_skin_fill(&skin.fills.topbar_bg, 0.)),
+                )
+                .child(render_decoration_layers(&skin.decorations.topbar_bg, true))
+            })
             .children(workspace_wiring::wiring_probe_bounds("scene-bar".into()));
         #[cfg(not(target_os = "windows"))]
         let bar = bar.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
@@ -16815,15 +16828,27 @@ impl Workspace {
             .h(px(42.))
             .flex_none()
             .rounded_t(session_card_radius(skin))
+            .relative()
+            .when(!skin.is_custom, |header| header.bg(background))
             .when(skin.is_custom, |header| {
+                let radius = f32::from(session_card_radius(skin));
                 header
                     .border_b_1()
                     .border_color(rgba(skin.card_states.header_border_bottom))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(paint_card_header_fill(&skin.fills.card_header_bg, radius)),
+                    )
+                    .child(render_card_header_layers(
+                        &skin.decorations.card_header,
+                        radius,
+                    ))
             })
             .px(px(12.))
             .flex()
             .items_center()
-            .bg(background)
             .text_color(rgba(if skin.is_custom && unread {
                 skin.card_states.title_unread_text
             } else {
@@ -20407,7 +20432,18 @@ impl Workspace {
             }))
             .border_t_1()
             .border_color(rgba(palette.top_line))
-            .bg(background)
+            .relative()
+            .when(!skin.is_custom, |footer| footer.bg(background))
+            .when(skin.is_custom, |footer| {
+                footer
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(paint_skin_fill(&skin.fills.footer_bg, 0.)),
+                    )
+                    .child(render_decoration_layers(&skin.decorations.footer, true))
+            })
             .text_size(font_size)
             .text_color(rgba(palette.text))
             .when(!detached && self.graph.is_object(), |footer| {
@@ -21737,7 +21773,13 @@ impl Render for Workspace {
                 .flex_none()
                 .rounded(session_card_radius(&skin))
                 .overflow_hidden()
-                .bg(background)
+                .when(!skin.is_custom, |card| card.bg(background))
+                .when(skin.is_custom, |card| {
+                    card.child(div().absolute().inset_0().child(paint_skin_fill(
+                        &skin.fills.card_body_bg,
+                        session_card_radius(&skin).into(),
+                    )))
+                })
                 .flex()
                 .flex_col();
             let compact = !in_split && (narrow || self.read_only.is_some()) && !selected;
@@ -23514,10 +23556,17 @@ impl Workspace {
                         &skin.fills.notification_drawer_bg,
                         palette.outer_radius,
                     )))
-                    .child(render_notification_drawer_frame(&drawer.frame))
-                    .child(render_decoration_layers(
+                    .child(render_rounded_decoration_layers(
+                        &skin.decorations.drawer_bg,
+                        palette.outer_radius,
+                    ))
+                    .child(render_notification_drawer_frame(
+                        &drawer.frame,
+                        palette.outer_radius,
+                    ))
+                    .child(render_rounded_decoration_layers(
                         &skin.decorations.notification_drawer,
-                        true,
+                        palette.outer_radius,
                     ))
             })
             .child(header)

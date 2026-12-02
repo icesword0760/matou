@@ -42,6 +42,10 @@ use matou_native_desktop::provider_context_editor::{
     context_unknown_hint, context_window_badge_view, format_tokens, provider_window_badge_label,
     resolve_context_tokens,
 };
+use matou_native_desktop::skin_decorations::{
+    paint_skin_fill, render_decoration_layers, render_rounded_decoration_layers,
+};
+use matou_native_desktop::skin_engine::{ResolvedSkin, SurfaceRole, resolve_builtin_skin};
 use matou_native_desktop::system_notifications::{self, AlertStyle, Authorization};
 use matou_native_desktop::theme_tokens::{AppTheme, ThemePalette, ThemePreference};
 use matou_native_runtime::agent_readiness::{self, AgentReadiness, AgentStatus};
@@ -52,7 +56,6 @@ use matou_native_runtime::protocol::{
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
-use matou_native_desktop::skin_engine::{ResolvedSkin, resolve_builtin_skin};
 use self::skin_settings::{SkinSettings, primary_shadow, primary_surface, settings_header_decal};
 use crate::provider_settings::{DELETE_FAILED, ProviderDraft, ProviderSettings, ProviderUpdate};
 use crate::rename_input::{RenameInput, RenameInputEvent};
@@ -168,8 +171,8 @@ impl EditorColors {
             let settings = palette.settings;
             let ext = skin.settings_ext;
             return Self {
-                dialog: settings.dialog,
-                panel: ext.card_bg,
+                dialog: skin.opaque_settings_color(settings.dialog),
+                panel: skin.opaque_settings_color(ext.card_bg),
                 panel_muted: ext.card_muted_bg,
                 label: settings.dialog_label,
                 muted: ws.muted,
@@ -187,7 +190,7 @@ impl EditorColors {
                 footer_line: ws.line,
                 focus: settings.input_focus_line,
                 focus_ring: settings.input_focus_ring,
-                input_background: settings.input_background,
+                input_background: skin.opaque_settings_color(settings.input_background),
                 input_line: ext.input_border,
                 input_text: Some(settings.input_text),
                 input_placeholder: Some(ws.muted),
@@ -6093,7 +6096,22 @@ impl SettingsShell {
             .py(px(22.))
             .border_r_1()
             .border_color(rgba(palette.workspace.line))
-            .bg(rgba(palette.settings.nav));
+            .relative()
+            .when(!self.skin.is_custom, |nav| {
+                nav.bg(rgba(palette.settings.nav))
+            })
+            .when(self.skin.is_custom, |nav| {
+                nav.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(paint_skin_fill(&self.skin.fills.settings_nav_bg, 0.)),
+                )
+                .child(render_decoration_layers(
+                    &self.skin.decorations.settings_nav,
+                    true,
+                ))
+            });
 
         nav = nav.child(nav_section_label(
             self.locale.text("AI 服务", "AI services"),
@@ -8070,7 +8088,20 @@ impl SettingsShell {
             .overflow_hidden()
             .border_1()
             .border_color(rgba(palette.workspace.line))
-            .bg(rgba(palette.workspace.panel));
+            .relative()
+            .when(!self.skin.is_custom, |list| {
+                list.bg(rgba(palette.workspace.panel))
+            })
+            .when(self.skin.is_custom, |list| {
+                list.child(div().absolute().inset_0().child(paint_skin_fill(
+                    &self.skin.fills.settings_provider_card_bg,
+                    10.,
+                )))
+                .child(render_rounded_decoration_layers(
+                    &self.skin.decorations.settings_cards,
+                    10.,
+                ))
+            });
         for (index, provider) in providers.iter().enumerate() {
             let id = provider["id"].as_str().unwrap_or_default();
             let controls = self
@@ -10874,7 +10905,7 @@ impl SettingsShell {
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel))
-            .child(rename_field(
+.child(rename_field(
                 editor.model_query.clone(),
                 34.,
                 8.,
@@ -11435,6 +11466,13 @@ impl SettingsShell {
         let (select, cursor) = editor.select_open?;
         let bounds = (*editor.select_bounds.borrow())[select.slot()]?;
         let options = self.provider_select_options(&editor.working_draft(cx), select);
+        let popup = self
+            .skin
+            .has_extended_settings_popover_backdrop()
+            .then(|| self.skin.surface(SurfaceRole::Overlay));
+        let background = popup.map_or(colors.panel, |palette| palette.background);
+        let border = popup.map_or(colors.line, |palette| palette.border);
+        let hover = popup.map_or(colors.menu_selected_bg, |palette| palette.hover_bg);
         let mut menu = div()
             .id("provider-select-menu")
             .w(bounds.size.width.max(px(132.)))
@@ -11444,8 +11482,8 @@ impl SettingsShell {
             .p(px(4.))
             .rounded(px(8.))
             .border_1()
-            .border_color(rgba(colors.line))
-            .bg(rgba(colors.panel))
+            .border_color(rgba(border))
+            .bg(rgba(background))
             .shadow(vec![settings_menu_shadow(&self.skin)])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
@@ -11462,6 +11500,9 @@ impl SettingsShell {
                 option.detail.as_deref().unwrap_or_default()
             );
             let enabled = option.enabled;
+            let muted = popup.map_or(colors.muted, |palette| palette.muted);
+            let selected_bg = popup.map_or(colors.menu_selected_bg, |palette| palette.selected_bg);
+            let selected = option.selected;
             let mut item = div()
                 .id(SharedString::from(format!("provider-{marker}-{index}")))
                 .min_h(px(30.))
@@ -11474,16 +11515,18 @@ impl SettingsShell {
                 .rounded(px(5.))
                 .text_size(px(12.))
                 .text_color(rgba(if !enabled {
-                    colors.muted
+                    muted
                 } else if option.selected {
-                    colors.link
+                    popup.map_or(colors.link, |palette| palette.selected_text)
                 } else {
-                    colors.label
+                    popup.map_or(colors.label, |palette| palette.text)
                 }))
-                .bg(rgba(if cursor == index || option.selected {
-                    colors.menu_selected_bg
+                .bg(rgba(if option.selected {
+                    selected_bg
+                } else if cursor == index {
+                    hover
                 } else {
-                    colors.panel
+                    background
                 }))
                 .child(
                     div()
@@ -11496,7 +11539,7 @@ impl SettingsShell {
                             div()
                                 .truncate()
                                 .text_size(px(10.))
-                                .text_color(rgba(colors.muted))
+                                .text_color(rgba(if selected { popup.map_or(muted, |palette| palette.selected_text) } else { muted }))
                                 .child(detail)
                         })),
                 )
@@ -11505,7 +11548,7 @@ impl SettingsShell {
                 let choice = option.choice;
                 item = item
                     .cursor_pointer()
-                    .hover(move |style| style.bg(rgba(colors.menu_selected_bg)))
+                    .hover(move |style| style.bg(rgba(if selected { selected_bg } else { hover })))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_provider_option(select, &choice, window, cx);
                         cx.stop_propagation();
@@ -12388,7 +12431,7 @@ impl Render for SettingsShell {
         if self.page == SettingsPage::Appearance {
             main = self.appearance.drop_target(main, cx);
         }
-        let mut surface = div().relative().w_full().h_full().flex().bg(background);
+        let mut surface = div().relative().w_full().h_full().flex();
         if let Some(nav) = nav {
             surface = surface.child(nav);
         }
@@ -12430,7 +12473,22 @@ impl Render for SettingsShell {
             .flex_col()
             .font_family(".AppleSystemUIFont")
             .text_color(rgba(palette.workspace.text))
-            .bg(background)
+            .when(!self.skin.is_custom, |root| root.bg(background))
+            .when(self.skin.is_custom, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .left(px(nav_width))
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .child(paint_skin_fill(&self.skin.fills.settings_bg, 0.))
+                        .child(render_decoration_layers(
+                            &self.skin.decorations.settings_bg,
+                            true,
+                        )),
+                )
+            })
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
                 if this.keyboard_focus {
                     this.keyboard_focus = false;
@@ -12445,17 +12503,29 @@ impl Render for SettingsShell {
             }))
             .child(surface);
         #[cfg(target_os = "windows")]
-        let root = root.child(
-            div()
-                .id("settings-windows-drag")
-                .absolute()
-                .top_0()
-                .left_0()
-                .right(px(crate::windows_titlebar::WINDOWS_CAPTION_CONTROLS_WIDTH))
-                .h(px(48.))
-                .window_control_area(WindowControlArea::Drag)
-                .occlude(),
-        );
+        let root = root
+            .when(self.skin.is_custom && nav_width > 0., |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(nav_width))
+                        .h(px(48.))
+                        .child(paint_skin_fill(&self.skin.fills.settings_bg, 0.)),
+                )
+            })
+            .child(
+                div()
+                    .id("settings-windows-drag")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right(px(crate::windows_titlebar::WINDOWS_CAPTION_CONTROLS_WIDTH))
+                    .h(px(48.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .occlude(),
+            );
         root.children(appearance_modal)
             .children(dialog)
             .children(menu)
