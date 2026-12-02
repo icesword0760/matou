@@ -1,3 +1,6 @@
+use crate::skin_engine::{
+    HistoryStyles, PopoverInputStyles, PopoverSurfaceStyles, ResolvedSkin, SettingsExtendedStyles,
+};
 use crate::theme_tokens::{DARK, LIGHT, TabPalette};
 use crate::ui_text::ui_text;
 use gpui::{prelude::*, *};
@@ -179,25 +182,78 @@ pub fn tab_add(id: impl Into<ElementId>, enabled: bool, palette: &TabPalette) ->
 
 #[derive(Clone, Copy)]
 pub struct DialogColors {
-    dark: bool,
-    popover: Option<crate::skin_engine::PopoverSurfaceStyles>,
+    pub dark: bool,
+    pub custom: Option<CustomDialogColors>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CustomDialogColors {
+    pub popover: PopoverSurfaceStyles,
+    pub settings: SettingsExtendedStyles,
+    pub input: PopoverInputStyles,
+    pub history: HistoryStyles,
+    pub nav_bg: u32,
+    pub accent: u32,
+    pub primary_bg: u32,
+    pub primary_text: u32,
+    pub active_card_bg: u32,
+    pub active_card_border: u32,
 }
 
 impl From<bool> for DialogColors {
     fn from(dark: bool) -> Self {
+        Self { dark, custom: None }
+    }
+}
+
+impl From<&ResolvedSkin> for DialogColors {
+    fn from(skin: &ResolvedSkin) -> Self {
         Self {
-            dark,
-            popover: None,
+            dark: skin.popover_is_dark(),
+            custom: skin.is_custom.then(|| CustomDialogColors {
+                popover: skin.popover,
+                settings: skin.settings_ext,
+                input: skin.popover_input(),
+                history: skin.history,
+                nav_bg: skin.palette.settings.nav,
+                accent: skin.popover_accent(),
+                primary_bg: skin.popover_primary_bg(),
+                primary_text: skin.popover_primary_text(),
+                active_card_bg: skin.popover_card_active_bg(),
+                active_card_border: skin.popover_card_active_border(),
+            }),
         }
     }
 }
 
-impl From<&crate::skin_engine::ResolvedSkin> for DialogColors {
-    fn from(skin: &crate::skin_engine::ResolvedSkin) -> Self {
-        Self {
-            dark: skin.popover_is_dark(),
-            popover: skin.is_custom.then_some(skin.popover),
+impl DialogColors {
+    pub fn rgb(
+        self,
+        custom: impl FnOnce(CustomDialogColors) -> u32,
+        dark: u32,
+        light: u32,
+    ) -> Rgba {
+        self.rgba(custom, (dark << 8) | 0xff, (light << 8) | 0xff)
+    }
+
+    pub fn rgba(
+        self,
+        custom: impl FnOnce(CustomDialogColors) -> u32,
+        dark: u32,
+        light: u32,
+    ) -> Rgba {
+        rgba(
+            self.custom
+                .map_or_else(|| if self.dark { dark } else { light }, custom),
+        )
+    }
+
+    pub fn shadow(self, fallback: BoxShadow) -> BoxShadow {
+        let mut shadow = fallback;
+        if let Some(colors) = self.custom {
+            shadow.color = rgba(colors.popover.shadow).into();
         }
+        shadow
     }
 }
 
@@ -216,7 +272,8 @@ pub fn dialog_overlay(id: impl Into<ElementId>) -> Stateful<Div> {
 
 /// `.rename-dialog, [role="alertdialog"]` and its `.light-theme` override.
 pub fn dialog_panel(viewport_width: f32, colors: impl Into<DialogColors>) -> Div {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
+    let popover = custom.map(|colors| colors.popover);
     let width = 420.0_f32.min((viewport_width - 40.0).max(0.0));
     div()
         .flex()
@@ -254,7 +311,8 @@ pub fn dialog_header() -> Div {
 
 /// `.rename-dialog h2, [role="alertdialog"] h2` and its light override.
 pub fn dialog_title(text: impl Into<SharedString>, colors: impl Into<DialogColors>) -> Div {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
+    let popover = custom.map(|colors| colors.popover);
     div()
         .text_color(if dark {
             rgb(0xf4f4f4)
@@ -272,7 +330,8 @@ pub fn dialog_title(text: impl Into<SharedString>, colors: impl Into<DialogColor
 /// light panel; the light surface uses the same alpha over black so the close
 /// affordance stays legible.
 pub fn dialog_close(id: impl Into<ElementId>, colors: impl Into<DialogColors>) -> Stateful<Div> {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
+    let popover = custom.map(|colors| colors.popover);
     let (foreground, hover_text, hover_background) = if dark {
         (
             color_alpha(0xffffff, 0.34),
@@ -309,7 +368,8 @@ pub fn dialog_close(id: impl Into<ElementId>, colors: impl Into<DialogColors>) -
 
 /// `.rename-dialog-body` / `[role="alertdialog"] > p` in both themes.
 pub fn dialog_body(colors: impl Into<DialogColors>) -> Div {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
+    let popover = custom.map(|colors| colors.popover);
     div()
         .flex()
         .flex_col()
@@ -328,7 +388,7 @@ pub fn dialog_body(colors: impl Into<DialogColors>) -> Div {
 
 /// `.rename-input-wrap` + `input` container styling in both themes.
 pub fn rename_input_wrap(focused: bool, colors: impl Into<DialogColors>) -> Div {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
     let base = div()
         .relative()
         .w_full()
@@ -347,35 +407,38 @@ pub fn rename_input_wrap(focused: bool, colors: impl Into<DialogColors>) -> Div 
             color_alpha(0x000000, 0.04)
         })
         .text_size(px(14.))
-        .when_some(popover, |field, colors| {
+        .when_some(custom, |field, colors| {
             field
                 .border_1()
-                .border_color(rgba(colors.border))
-                .bg(rgba(colors.hover_bg))
-                .text_color(rgba(colors.text))
+                .border_color(rgba(if focused {
+                    colors.input.focus_border
+                } else {
+                    colors.input.border
+                }))
+                .bg(rgba(colors.input.background))
+                .text_color(rgba(colors.input.text))
         });
-    if focused {
-        base.shadow(vec![BoxShadow {
-            color: popover
+    base.when(focused, |field| {
+        field.shadow(vec![BoxShadow {
+            color: custom
                 .map_or_else(
                     || color_alpha(if dark { 0xffffff } else { 0x000000 }, 0.15),
-                    |colors| rgba(colors.selected_text),
+                    |colors| rgba(colors.input.focus_ring),
                 )
                 .into(),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(1.),
         }])
-    } else {
-        base
-    }
+    })
 }
 
 /// `.rename-input-wrap > span`. The frozen CSS only declares the white alpha
 /// used on the dark panel; the light panel uses the same alpha over black so
 /// the character counter remains readable on white.
 pub fn rename_counter(count: usize, colors: impl Into<DialogColors>) -> Div {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
+    let popover = custom.map(|colors| colors.popover);
     div()
         .absolute()
         .right(px(14.))
@@ -389,7 +452,8 @@ pub fn rename_counter(count: usize, colors: impl Into<DialogColors>) -> Div {
 
 /// `.rename-dialog-body [role="alert"]`.
 pub fn dialog_error(text: impl Into<SharedString>, colors: impl Into<DialogColors>) -> Div {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
+    let popover = custom.map(|colors| colors.popover);
     div()
         .mt(px(8.))
         .text_color(if dark { rgb(0xff7b72) } else { rgb(0xd94238) })
@@ -421,7 +485,7 @@ pub fn dialog_button(
     disabled: bool,
     colors: impl Into<DialogColors>,
 ) -> Stateful<Div> {
-    let DialogColors { dark, popover } = colors.into();
+    let DialogColors { dark, custom } = colors.into();
     let base = div()
         .id(id)
         .flex()
@@ -434,21 +498,31 @@ pub fn dialog_button(
         .text_size(px(14.))
         .whitespace_nowrap()
         .child(ui_text(label).normal_line_height());
-    let styled = if let Some(colors) = popover {
+    let styled = if let Some(colors) = custom {
         base.border_1()
-            .border_color(rgba(colors.border))
-            .bg(rgba(if primary {
-                colors.selected_bg
+            .border_color(rgba(if primary {
+                colors.primary_bg
             } else {
-                colors.background
+                colors.settings.secondary_btn_border
+            }))
+            .bg(rgba(if primary {
+                colors.primary_bg
+            } else {
+                colors.settings.secondary_btn_bg
             }))
             .text_color(rgba(if primary {
-                colors.selected_text
+                colors.primary_text
             } else {
-                colors.text
+                colors.settings.secondary_btn_text
             }))
             .when(!disabled, |button| {
-                button.hover(move |style| style.bg(rgba(colors.hover_bg)))
+                button.hover(move |style| {
+                    if primary {
+                        style.border_color(rgba(colors.accent))
+                    } else {
+                        style.bg(rgba(colors.settings.secondary_btn_hover_bg))
+                    }
+                })
             })
     } else if primary {
         let button = base.text_color(rgb(0xffffff)).bg(rgb(0x347fd6));

@@ -1798,7 +1798,7 @@ impl Workspace {
     ) -> Div {
         let locale = self.locale;
         let custom = self.skin().is_custom.then_some(self.skin().popover);
-        let accent = custom.map_or(0x58a6ffff, |colors| colors.selected_text);
+        let accent = custom.map_or(0x58a6ffff, |_| self.skin().popover_accent());
         let muted = custom.map_or(0x8b949eff, |colors| colors.muted);
         let viewport = window.viewport_size();
         let result = popup.result.as_ref().unwrap_or(&Value::Null);
@@ -1863,7 +1863,7 @@ impl Workspace {
                 colors.border,
                 colors.text,
                 colors.hover_bg,
-                colors.selected_bg,
+                self.skin().settings_ext.secondary_btn_bg,
             )
         } else if dark {
             (
@@ -1874,6 +1874,7 @@ impl Workspace {
                 0xffffffff, 0xd0d7deff, 0xd8dee4ff, 0x24292fff, 0xf6f8faff, 0xf6f8faff,
             )
         };
+        let path_action = environment_path_action_colors(self.skin());
         let focuses = window
             .use_keyed_state("environment-menu-focus", cx, |_, cx| {
                 [(); 6].map(|_| cx.focus_handle().tab_stop(true))
@@ -1932,6 +1933,9 @@ impl Workspace {
                 .border_1()
                 .border_color(rgba(border))
                 .bg(rgba(button_bg))
+                .when_some(path_action, |button, (background, text)| {
+                    button.bg(rgba(background)).text_color(rgba(text))
+                })
                 .child(ui_text(label))
                 .children(footer_bounds_probe(id));
             actions = actions.child(if let Some(path) = popup.cwd.clone().filter(|_| ready) {
@@ -2033,7 +2037,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .text_color(rgba(
-                                        custom.map_or(0x79c0ffff, |colors| colors.selected_text),
+                                        custom.map_or(0x79c0ffff, |_| self.skin().popover_accent()),
                                     ))
                                     .child(ui_text("▣")),
                             )
@@ -2557,9 +2561,14 @@ impl Workspace {
             .child(copy);
         if enabled {
             let focus = git_focus(window, cx, id);
+            let hover = if self.skin().is_custom && id == "hud-menu-git-create" {
+                colors.primary
+            } else {
+                colors.hover
+            };
             self.button(
                 row.cursor_pointer()
-                    .hover(move |style| style.bg(rgba(colors.hover))),
+                    .hover(move |style| style.bg(rgba(hover))),
                 &focus,
                 action,
                 cx,
@@ -3369,6 +3378,11 @@ impl Workspace {
     }
 }
 
+fn environment_path_action_colors(skin: &ResolvedSkin) -> Option<(u32, u32)> {
+    skin.is_custom
+        .then(|| (skin.popover_primary_bg(), skin.popover_primary_text()))
+}
+
 #[derive(Clone, Copy)]
 struct GitColors {
     panel: u32,
@@ -3395,9 +3409,9 @@ impl GitColors {
             muted: popover.muted,
             line: popover.border,
             hover: popover.hover_bg,
-            field: popover.hover_bg,
-            primary: popover.selected_bg,
-            primary_text: popover.selected_text,
+            field: skin.palette.settings.input_background,
+            primary: skin.popover_primary_bg(),
+            primary_text: skin.popover_primary_text(),
             current_tag: popover.selected_bg,
             current_text: popover.selected_text,
         }
@@ -3782,6 +3796,26 @@ mod tests {
     use super::*;
     use matou_native_runtime::claude_accounts::{AccountUsage, ClaudeAccount, UsageWindow};
     use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn footer_popovers_keep_legible_commands_and_path_actions() {
+        use matou_native_core::skin_pack::contrast_ratio;
+
+        let skin = crate::skin_engine::test_warm_popover_skin();
+        let git = GitColors::for_skin(&skin, false);
+        let (path_bg, path_text) = environment_path_action_colors(&skin).unwrap();
+        assert_eq!(path_bg, skin.popover_primary_bg());
+        assert_eq!(path_text, skin.settings_ext.primary_text);
+        for (text, background) in [
+            (path_text, path_bg),
+            (skin.popover_accent(), skin.popover.background),
+            (git.text, git.panel),
+            (git.primary_text, git.primary),
+            (git.current_text, git.current_tag),
+        ] {
+            assert!(contrast_ratio(text, background) >= 4.5);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn claude_quota_has_no_slot_without_usage() {

@@ -77,13 +77,15 @@ pub fn quick_skin_popover(
                     QuickSkinAction::Custom(entry.id.clone()),
                     selected,
                 )
-                .children(
-                    manifest
-                        .palette_summary
-                        .iter()
-                        .take(3)
-                        .map(|&swatch| div().size(px(8.)).rounded_full().bg(rgba(swatch))),
-                )
+                .children(manifest.palette_summary.iter().take(3).map(|&swatch| {
+                    div()
+                        .size(px(8.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(if selected { 0xffffff55 } else { colors.border }))
+                        .bg(rgba(swatch))
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -135,6 +137,8 @@ pub fn quick_skin_popover(
                     .flex()
                     .flex_col()
                     .border_t_1()
+                    .pt(px(6.))
+                    .gap(px(2.))
                     .border_color(rgba(colors.border))
                     .max_h(px(220.))
                     .overflow_y_scroll()
@@ -143,7 +147,11 @@ pub fn quick_skin_popover(
         })
         .child(
             div()
+                .flex()
+                .flex_col()
                 .border_t_1()
+                .pt(px(6.))
+                .gap(px(2.))
                 .border_color(rgba(colors.border))
                 .child(copy)
                 .child(manage),

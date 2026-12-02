@@ -87,7 +87,7 @@ pub struct RenameInput {
     pub text_color: Option<Rgba>,
     pub placeholder_color: Option<Rgba>,
     dialog_dark: Option<bool>,
-    popover_skin: Option<crate::skin_engine::PopoverSurfaceStyles>,
+    popover_skin: Option<crate::skin_engine::PopoverInputStyles>,
     session_loader_search_style: bool,
     selection: Range<usize>,
     reversed: bool,
@@ -152,10 +152,10 @@ impl RenameInput {
     }
 
     pub fn set_popover_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin) {
-        self.popover_skin = skin.is_custom.then_some(skin.popover);
+        self.popover_skin = skin.is_custom.then(|| skin.popover_input());
         if let Some(colors) = self.popover_skin {
             self.text_color = Some(rgba(colors.text));
-            self.placeholder_color = Some(rgba(colors.muted));
+            self.placeholder_color = Some(rgba(colors.placeholder));
         }
     }
 
@@ -644,7 +644,10 @@ impl RenameInput {
                             origin + point(x, y),
                             size((right - x).max(px(0.)), EDITOR_LINE_HEIGHT),
                         ),
-                        rgba(0x347fd64d),
+                        rgba(
+                            self.popover_skin
+                                .map_or(0x347fd64d, |colors| colors.selection),
+                        ),
                     ));
                     y += EDITOR_LINE_HEIGHT;
                 }
@@ -673,7 +676,8 @@ impl RenameInput {
                         origin + cursor + point(px(0.), px(2.)),
                         size(px(1.), EDITOR_LINE_HEIGHT - px(4.)),
                     ),
-                    color,
+                    self.popover_skin
+                        .map_or(color, |colors| rgba(colors.cursor)),
                 ));
             }
         });
@@ -791,7 +795,10 @@ impl RenameInput {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x347fd64d),
+                    rgba(
+                        self.popover_skin
+                            .map_or(0x347fd64d, |colors| colors.selection),
+                    ),
                 ));
             }
             let _ = line.paint(origin, bounds.size.height, window, cx);
@@ -801,13 +808,16 @@ impl RenameInput {
                         point(origin.x + cursor, bounds.top() + px(2.)),
                         size(px(1.), bounds.size.height - px(4.)),
                     ),
-                    self.text_color.unwrap_or_else(|| {
-                        rgba(if self.session_loader_search_style {
-                            0xe7eaf0ff
-                        } else {
-                            0x000000d9
-                        })
-                    }),
+                    self.popover_skin
+                        .map(|colors| rgba(colors.cursor))
+                        .or(self.text_color)
+                        .unwrap_or_else(|| {
+                            rgba(if self.session_loader_search_style {
+                                0xe7eaf0ff
+                            } else {
+                                0x000000d9
+                            })
+                        }),
                 ));
             }
         });
@@ -949,17 +959,38 @@ impl EntityInputHandler for RenameInput {
         Some(self.to_utf16(self.hit(p)))
     }
 }
+impl RenameInput {
+    fn input_frame(&self, focused: bool, document: bool) -> Div {
+        let mut frame = match (self.dialog_dark, self.popover_skin) {
+            (Some(dark), None) => crate::tab_dialog_style::rename_input_wrap(focused, dark),
+            _ => div(),
+        };
+        if !document && !self.search_style && self.dialog_dark.is_none() {
+            frame = frame.pl(px(14.)).pr(px(50.));
+            if let Some(colors) = self.popover_skin {
+                frame = frame
+                    .border_1()
+                    .border_color(rgba(if focused {
+                        colors.cursor
+                    } else {
+                        colors.border
+                    }))
+                    .bg(rgba(colors.background));
+            } else {
+                frame = frame.bg(rgba(0x0000000a));
+            }
+        }
+        frame
+    }
+}
+
 impl Render for RenameInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let document_padding = self.document.as_ref().map(|document| document.padding);
         let document = document_padding.is_some();
         let focused = self.focus.is_focused(window);
-        let field = match self.dialog_dark {
-            Some(dark) => crate::tab_dialog_style::rename_input_wrap(focused, dark),
-            None => div(),
-        };
-        field
+        self.input_frame(focused, document)
             .id(if document {
                 "instructions-native-input"
             } else {
@@ -975,27 +1006,7 @@ impl Render for RenameInput {
             .w_full()
             .relative()
             .rounded(px(8.))
-            .when_some(self.popover_skin, |el, colors| {
-                el.border_1()
-                    .border_color(rgba(if focused {
-                        colors.selected_text
-                    } else {
-                        colors.border
-                    }))
-                    .bg(rgba(colors.hover_bg))
-            })
-            .when(!document && self.dialog_dark.is_none(), |el| {
-                el.when(self.popover_skin.is_none(), |el| {
-                    el.bg(rgba(if self.search_style {
-                        0x00000000
-                    } else {
-                        0x0000000a
-                    }))
-                })
-                .pl(px(if self.search_style { 0. } else { 14. }))
-                .pr(px(if self.search_style { 0. } else { 50. }))
-            })
-            .when(document && focused, |el| {
+            .when(document && focused && self.popover_skin.is_none(), |el| {
                 el.border_1().border_color(rgba(0x58a6ff6b))
             })
             .cursor(CursorStyle::IBeam)
@@ -1075,16 +1086,65 @@ impl Render for RenameInput {
                         .mt(px(if self.search_style { 4. } else { 6. }))
                 }),
             )
-            .when(!document && !self.search_style, |el| {
-                el.child(
-                    crate::tab_dialog_style::rename_counter(
-                        self.text.encode_utf16().count(),
-                        self.dialog_dark.unwrap_or(true),
+            .when(
+                !document
+                    && !self.search_style
+                    && (self.dialog_dark.is_none() || self.popover_skin.is_none()),
+                |el| {
+                    el.child(
+                        crate::tab_dialog_style::rename_counter(
+                            self.text.encode_utf16().count(),
+                            self.dialog_dark.unwrap_or(true),
+                        )
+                        .when_some(self.popover_skin, |counter, colors| {
+                            counter.text_color(rgba(colors.placeholder))
+                        }),
                     )
-                    .when_some(self.popover_skin, |counter, colors| {
-                        counter.text_color(rgba(colors.muted))
-                    }),
-                )
-            })
+                },
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skin_engine::test_warm_popover_skin;
+    use matou_native_core::skin_pack::contrast_ratio;
+
+    #[::core::prelude::v1::test]
+    fn custom_input_draws_chrome_only_when_it_is_standalone() {
+        let skin = test_warm_popover_skin();
+        let colors = skin.popover_input();
+        let cx = TestAppContext::single();
+        cx.update(|app| {
+            let input = app.new(|cx| RenameInput::new("A branch".into(), cx));
+            input.update(app, |input, _| {
+                input.set_popover_skin(&skin);
+                let mut frame = input.input_frame(false, false);
+                assert_eq!(
+                    frame.style().background,
+                    Some(rgba(colors.background).into())
+                );
+                assert_eq!(frame.style().border_color, Some(rgba(colors.border).into()));
+                assert_eq!(
+                    input.input_frame(true, false).style().border_color,
+                    Some(rgba(colors.cursor).into())
+                );
+
+                input.search_style = true;
+                let mut frame = input.input_frame(true, false);
+                assert_eq!(frame.style().background, None);
+                assert_eq!(frame.style().border_color, None);
+
+                input.search_style = false;
+                input.set_dialog_skin(&skin);
+                let mut frame = input.input_frame(true, false);
+                assert_eq!(frame.style().background, None);
+                assert_eq!(frame.style().border_color, None);
+                for foreground in [input.text_color, input.placeholder_color] {
+                    assert!(contrast_ratio(foreground.unwrap().into(), colors.background) >= 4.5);
+                }
+            });
+        });
     }
 }

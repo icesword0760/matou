@@ -345,6 +345,18 @@ enum FileAction {
     SavePoster,
 }
 
+fn export_suggested_filename(id: &str, action: FileAction, layout: PosterLayout) -> String {
+    match (action, layout) {
+        (FileAction::Package, _) => format!("{id}.{SKIN_EXTENSION}"),
+        (FileAction::SavePoster | FileAction::CopyPoster, PosterLayout::Landscape16x9) => {
+            format!("{id}-poster-16x9.png")
+        }
+        (FileAction::SavePoster | FileAction::CopyPoster, PosterLayout::Portrait3x4) => {
+            format!("{id}-poster-3x4.png")
+        }
+    }
+}
+
 enum FileResult {
     Cancelled,
     Saved,
@@ -356,6 +368,7 @@ enum ButtonTone {
     Neutral,
     Primary,
     Selected,
+    PosterLayoutSelected,
     Danger,
 }
 
@@ -809,8 +822,10 @@ impl SkinSettings {
             FileAction::Package => SKIN_EXTENSION,
             _ => "png",
         };
-        let save_to = (!matches!(action, FileAction::CopyPoster))
-            .then(|| cx.prompt_for_new_path(Path::new(""), Some(&format!("{id}.{extension}"))));
+        let save_to = (!matches!(action, FileAction::CopyPoster)).then(|| {
+            let filename = export_suggested_filename(&id, action, layout);
+            cx.prompt_for_new_path(Path::new(""), Some(&filename))
+        });
         self.busy = true;
         self.notice = None;
         cx.notify();
@@ -1023,6 +1038,11 @@ impl SkinSettings {
                 .border_color(rgba(border))
                 .bg(rgba(styles.nav_active_bg))
                 .text_color(rgba(styles.nav_active_text)),
+            ButtonTone::PosterLayoutSelected => base
+                .border_1()
+                .border_color(rgba(skin.popover_primary_bg()))
+                .bg(rgba(skin.popover_primary_bg()))
+                .text_color(rgba(skin.popover_primary_text())),
             ButtonTone::Danger => base
                 .border_1()
                 .border_color(rgba(border))
@@ -2103,7 +2123,7 @@ impl SkinSettings {
                                     id,
                                     label,
                                     if choose == layout {
-                                        ButtonTone::Selected
+                                        ButtonTone::PosterLayoutSelected
                                     } else {
                                         ButtonTone::Neutral
                                     },
@@ -2481,6 +2501,23 @@ mod tests {
             "schema": "matou-skin/v2", "name": "Orbit", "id": "orbit",
             "zones": {"terminal": {"background": "#faf0e0", "foreground": "#c0b0a0"}}
         }))
+    }
+
+    #[::core::prelude::v1::test]
+    fn export_suggests_distinct_filenames_for_each_poster_layout() {
+        for (layout, name) in [
+            (PosterLayout::Landscape16x9, "unit-02-ref-poster-16x9.png"),
+            (PosterLayout::Portrait3x4, "unit-02-ref-poster-3x4.png"),
+        ] {
+            assert_eq!(
+                export_suggested_filename("unit-02-ref", FileAction::SavePoster, layout),
+                name
+            );
+            assert_eq!(
+                export_suggested_filename("unit-02-ref", FileAction::Package, layout),
+                "unit-02-ref.matouskin"
+            );
+        }
     }
 
     #[::core::prelude::v1::test]

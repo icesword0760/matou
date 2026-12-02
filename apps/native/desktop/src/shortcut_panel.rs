@@ -616,9 +616,9 @@ mod ui {
             model,
             colors: skin.popover,
             keycap_text: if skin.is_custom {
-                skin.popover.text
+                skin.popover_accent()
             } else {
-                skin.popover.selected_text
+                0x58a6ffff
             },
             focus: focus.clone(),
             on_close: on_close.clone(),

@@ -192,6 +192,7 @@ fn verified_skin() -> Arc<ResolvedSkin> {
         matches!(&skin.fills.sidebar_bg, SkinFill::LinearGradient { stops, .. } if stops.len() == 3)
     );
     assert!(skin.decorations.sidebar[0].spec.fade_bottom.is_some());
+    assert_eq!(skin.decorations.topbar[0].min_free_width, Some(140.));
     assert_eq!(skin.decorations.notification_drawer.len(), 2);
     let frame = &skin.notification_drawer.frame;
     assert_eq!(frame.enabled, Some(true));
@@ -207,7 +208,33 @@ fn verified_skin() -> Arc<ResolvedSkin> {
     assert_eq!(HashSet::from(borders).len(), borders.len());
     assert_eq!(skin.settings_ext.table_header_bg, 0x431e30ff);
     assert_eq!(skin.palette.terminal.background, 0xf8efe0);
+    assert_eq!(skin.palette.recovery_water.tint_rgb, 0xc9372a);
     skin
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_water_pixels_follow_the_installed_skin_tint_without_a_window() {
+    use matou_native_desktop::{
+        recovery_water::Fluid,
+        recovery_water_macos::{draw_fluid, draw_fluid_with_tint},
+    };
+
+    let tint = verified_skin().palette.recovery_water.tint_rgb;
+    let mut fluid = Fluid::default();
+    let frame = fluid.sample(2_400., 220., 160., 1., false);
+    let stock = draw_fluid(&frame).unwrap();
+    let skinned = draw_fluid_with_tint(&frame, Some(tint)).unwrap();
+    assert_eq!((stock.width, stock.height), (skinned.width, skinned.height));
+
+    let red_minus_blue = |pixels: &[u8]| {
+        pixels
+            .chunks_exact(4)
+            .map(|pixel| i64::from(pixel[0]) - i64::from(pixel[2]))
+            .sum::<i64>()
+    };
+    assert!(red_minus_blue(&stock.premult_rgba) < 0);
+    assert!(red_minus_blue(&skinned.premult_rgba) > 0);
 }
 
 #[test]

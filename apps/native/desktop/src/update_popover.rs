@@ -755,6 +755,8 @@ mod update_ui {
         button_bg: Rgba,
         button_hover: Rgba,
         quiet_text: Rgba,
+        primary_text: Rgba,
+        custom: bool,
         primary_from: Rgba,
         primary_to: Rgba,
         note_dot: Rgba,
@@ -799,20 +801,30 @@ mod update_ui {
                 palette.close_hover = rgba(colors.text);
                 palette.close_hover_bg = rgba(colors.hover_bg);
                 palette.button_text = rgba(colors.text);
-                palette.button_bg = rgba(colors.selected_bg);
-                palette.button_hover = rgba(colors.hover_bg);
+                palette.custom = true;
+                palette.button_bg = rgba(skin.settings_ext.secondary_btn_bg);
+                palette.button_hover = rgba(skin.settings_ext.secondary_btn_hover_bg);
                 palette.quiet_text = rgba(colors.muted);
-                palette.primary_from = rgba(colors.selected_text);
+                palette.primary_from = rgba(skin.popover_primary_bg());
+                palette.primary_text = rgba(skin.popover_primary_text());
                 palette.primary_to = palette.primary_from;
-                palette.note_dot = palette.primary_from;
+                palette.note_dot = rgba(skin.popover_accent());
                 palette.download_text = rgba(colors.text);
                 palette.download_rate = rgba(colors.muted);
                 palette.track = rgba(colors.hover_bg);
-                palette.bar_from = palette.primary_from;
-                palette.bar_to = palette.primary_from;
+                palette.bar_from = palette.note_dot;
+                palette.bar_to = palette.note_dot;
                 palette.error_hint = rgba(colors.danger_text);
                 palette.error_bg = rgba(colors.danger_hover_bg);
-                palette.waiting = palette.primary_from;
+                palette.waiting = palette.note_dot;
+                palette.session_text = rgba(skin.settings_ext.badge_warm_text);
+                palette.session_hint = palette.session_text;
+                palette.session_bg = rgba(skin.settings_ext.badge_warm_bg);
+                palette.session_dot = palette.session_text;
+                palette.toast_bg = palette.popover_bg;
+                palette.toast_border = palette.popover_border;
+                palette.toast_muted = palette.subtitle;
+                palette.toast_check = palette.primary_from;
             }
             palette
         }
@@ -840,6 +852,8 @@ mod update_ui {
                     button_bg: rgba(0xffffff12),
                     button_hover: rgba(0xffffff1a),
                     quiet_text: rgb(0x8992a0),
+                    custom: false,
+                    primary_text: rgb(0xffffff),
                     primary_from: rgb(0x3c97fa),
                     primary_to: rgb(0x287fe9),
                     note_dot: rgb(0x62aaff),
@@ -882,6 +896,8 @@ mod update_ui {
                     button_bg: rgba(0x5c6c8614),
                     button_hover: rgba(0x5c6c8624),
                     quiet_text: rgb(0x718096),
+                    custom: false,
+                    primary_text: rgb(0xffffff),
                     primary_from: rgb(0x3994fa),
                     primary_to: rgb(0x257eea),
                     note_dot: rgb(0x62aaff),
@@ -911,6 +927,41 @@ mod update_ui {
     pub(super) fn background_alpha_for_test(dark: bool) -> (f32, f32) {
         let palette = UpdatePalette::new(dark);
         (palette.popover_bg.a, palette.toast_bg.a)
+    }
+
+    #[cfg(test)]
+    #[::core::prelude::v1::test]
+    fn warm_update_popover_uses_secondary_check_and_legible_download_actions() {
+        use matou_native_core::skin_pack::contrast_ratio;
+
+        let skin = crate::skin_engine::test_warm_popover_skin();
+        let palette = UpdatePalette::for_skin(&skin);
+        let check = UpdateButton {
+            label: "Check for updates",
+            action: UpdateAction::Check,
+            enabled: true,
+            style: UpdateButtonStyle::Primary,
+            in_row: false,
+        };
+        let mut button = update_action_button(0, &check, palette, Rc::new(|_, _, _| {}));
+        let style = button.style();
+        assert_eq!(
+            style.background,
+            Some(rgba(skin.settings_ext.secondary_btn_bg).into())
+        );
+        assert_eq!(style.border_color, Some(rgba(skin.popover.border).into()));
+        assert_eq!(
+            style.text.as_ref().unwrap().color,
+            Some(rgba(skin.popover.text).into())
+        );
+        for (ink, fill) in [
+            (palette.button_text, palette.button_bg),
+            (palette.button_text, palette.button_hover),
+            (palette.primary_text, palette.primary_from),
+            (palette.note_dot, palette.popover_bg),
+        ] {
+            assert!(contrast_ratio(ink.into(), fill.into()) >= 4.5);
+        }
     }
 
     fn update_shadow(color: u32, alpha: f32, y: f32, blur: f32) -> BoxShadow {
@@ -1046,13 +1097,20 @@ mod update_ui {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(linear_gradient(
-                        145.,
-                        linear_color_stop(rgb(0x68b7ff), 0.),
-                        linear_color_stop(rgb(0x2b82f0), 1.),
-                    ))
-                    .shadow(vec![update_shadow(0x2881ef, 0.25, 7., 18.)])
-                    .child(update_download_icon(17., rgb(0xffffff))),
+                    .when_else(
+                        palette.custom,
+                        |badge| badge.bg(palette.primary_from),
+                        |badge| {
+                            badge
+                                .bg(linear_gradient(
+                                    145.,
+                                    linear_color_stop(rgb(0x68b7ff), 0.),
+                                    linear_color_stop(rgb(0x2b82f0), 1.),
+                                ))
+                                .shadow(vec![update_shadow(0x2881ef, 0.25, 7., 18.)])
+                        },
+                    )
+                    .child(update_download_icon(17., palette.primary_text)),
             )
             .child(
                 div()
@@ -1373,9 +1431,10 @@ mod update_ui {
         button: &UpdateButton,
         palette: UpdatePalette,
         on_action: Rc<dyn Fn(UpdateAction, &mut Window, &mut App)>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let quiet = matches!(button.style, UpdateButtonStyle::Quiet);
-        let primary = matches!(button.style, UpdateButtonStyle::Primary);
+        let primary = matches!(button.style, UpdateButtonStyle::Primary)
+            && !(palette.custom && matches!(button.action, UpdateAction::Check));
         let action = button.action;
         let enabled = button.enabled;
 
@@ -1394,14 +1453,22 @@ mod update_ui {
 
         if primary {
             element = element
-                .text_color(rgb(0xffffff))
+                .text_color(palette.primary_text)
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(palette.primary_from, 0.),
                     linear_color_stop(palette.primary_to, 1.),
                 ))
-                .shadow(vec![update_shadow(0x277eea, 0.2, 6., 16.)])
-                .when(enabled, |element| {
+                .when(!palette.custom, |element| {
+                    element.shadow(vec![update_shadow(0x277eea, 0.2, 6., 16.)])
+                })
+                .when(palette.custom, |element| {
+                    element.border_1().border_color(palette.primary_from)
+                        .when(enabled, |element| {
+                            element.hover(move |style| style.border_color(palette.note_dot))
+                        })
+                })
+                .when(enabled && !palette.custom, |element| {
                     element.hover(|style| style.opacity(0.96))
                 });
         } else if quiet {
@@ -1414,6 +1481,9 @@ mod update_ui {
             element = element
                 .text_color(palette.button_text)
                 .bg(palette.button_bg)
+                .when(palette.custom, |element| {
+                    element.border_1().border_color(palette.popover_border)
+                })
                 .when(enabled, |element| {
                     element
                         .cursor_pointer()
@@ -1469,7 +1539,7 @@ mod update_ui {
                     .justify_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight(700.))
-                    .text_color(rgb(0xffffff))
+                    .text_color(palette.primary_text)
                     .child("✓"),
             )
             .child(

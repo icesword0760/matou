@@ -215,7 +215,7 @@ impl ResolvedDecorations {
                 decal.height,
                 decal.opacity,
             ))?;
-            resolved.min_free_width = Some(decal.min_free_width.unwrap_or(160.));
+            resolved.min_free_width = decal.min_free_width;
             resolved.margin_right = decal.margin_right.unwrap_or(10.);
             topbar.push(resolved);
         }
@@ -774,6 +774,14 @@ pub fn render_decoration_layers(
     layers: &[ResolvedDecorationLayer],
     container_clip: bool,
 ) -> AnyElement {
+    render_layers(layers, container_clip, false)
+}
+
+fn render_layers(
+    layers: &[ResolvedDecorationLayer],
+    container_clip: bool,
+    fit_topbar: bool,
+) -> AnyElement {
     let layers = layers.to_vec();
     canvas(
         |_, _, _| (),
@@ -783,10 +791,21 @@ pub fn render_decoration_layers(
                 let dpi = window.scale_factor();
                 for layer in &layers {
                     let available = f32::from(bounds.size.width);
-                    if layer.min_free_width.is_some() && !fits_decal(layer, available) {
-                        continue;
-                    }
-                    let placed = snap_bounds(layer_bounds(layer, bounds), dpi);
+                    let placed = if fit_topbar {
+                        let Some(placed) = topbar_decal_bounds(layer, bounds) else {
+                            continue;
+                        };
+                        placed
+                    } else {
+                        if layer.min_free_width.is_some_and(|min| {
+                            available < min
+                                || available < layer.logical_size()[0] + layer.margin_right.max(0.)
+                        }) {
+                            continue;
+                        }
+                        layer_bounds(layer, bounds)
+                    };
+                    let placed = snap_bounds(placed, dpi);
                     if container_clip && !placed.intersects(&bounds) {
                         continue;
                     }
@@ -805,8 +824,30 @@ pub fn render_decoration_layers(
 }
 
 fn fits_decal(layer: &ResolvedDecorationLayer, free: f32) -> bool {
-    free >= layer.min_free_width.unwrap_or(0.)
-        && free >= layer.logical_size()[0] + layer.margin_right.max(0.)
+    free >= layer.min_free_width.unwrap_or(100.) && free > layer.margin_right.max(0.) + 48.
+}
+
+fn topbar_decal_bounds(
+    layer: &ResolvedDecorationLayer,
+    container: Bounds<Pixels>,
+) -> Option<Bounds<Pixels>> {
+    let free = f32::from(container.size.width);
+    if !fits_decal(layer, free) {
+        return None;
+    }
+    let [width, height] = layer.logical_size();
+    let margin = layer.margin_right.max(0.);
+    let scale = ((free - margin) / width)
+        .min(f32::from(container.size.height) / height)
+        .min(1.);
+    let placed = size(px(width * scale), px(height * scale));
+    Some(Bounds::new(
+        point(
+            container.right() - px(margin) - placed.width,
+            container.top() + (container.size.height - placed.height) / 2.,
+        ),
+        placed,
+    ))
 }
 
 /// The caller supplies actual free width after tabs, buttons and window controls.
@@ -820,7 +861,7 @@ pub fn render_topbar_trailing_decal(
         .filter(|layer| fits_decal(layer, free))
         .cloned()
         .collect();
-    (!visible.is_empty()).then(|| render_decoration_layers(&visible, true))
+    (!visible.is_empty()).then(|| render_layers(&visible, true, true))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1057,8 +1098,28 @@ mod tests {
         })));
         assert!((0..40).any(|y| (0..35).any(|x| pixel(&image, x, y, 280) == [0, 32, 223, 255])));
         assert!(render_topbar_trailing_decal(&[layer.clone()], px(139.)).is_none());
-        assert!(render_topbar_trailing_decal(&[layer.clone()], px(149.)).is_none());
+        assert!(render_topbar_trailing_decal(&[layer.clone()], px(149.)).is_some());
         assert!(render_topbar_trailing_decal(&[layer], px(150.)).is_some());
+    }
+
+    #[test]
+    fn topbar_decal_scales_proportionally_inside_the_free_gap() {
+        let layer = svg_layer(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="280" height="20">
+              <path d="M0 0H280V20H0Z"/>
+            </svg>"#,
+        );
+        let bounds = |width| Bounds::new(point(px(100.), px(16.)), size(px(width), px(32.)));
+        assert!(topbar_decal_bounds(&layer, bounds(139.)).is_none());
+        let fitted = topbar_decal_bounds(&layer, bounds(250.)).unwrap();
+        assert_eq!(fitted.origin.x, px(100.));
+        assert_eq!(fitted.right(), px(340.));
+        assert_eq!(fitted.center().y, bounds(250.).center().y);
+        assert!((f32::from(fitted.size.width / fitted.size.height) - 14.).abs() < 0.001);
+        assert_eq!(
+            topbar_decal_bounds(&layer, bounds(325.)).unwrap().size,
+            size(px(280.), px(20.)),
+        );
     }
 
     #[test]

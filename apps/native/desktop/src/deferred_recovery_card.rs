@@ -71,8 +71,8 @@ impl DeferredColors {
             card_shadow: colors.shadow >> 8,
             card_shadow_alpha: f32::from(colors.shadow as u8) / 255.,
             note: water.panel_muted >> 8,
-            badge_text: colors.selected_text >> 8,
-            badge_background: colors.selected_bg,
+            badge_text: skin.popover_primary_text() >> 8,
+            badge_background: skin.popover_primary_bg(),
             agent: colors.muted >> 8,
             time_cwd: colors.muted >> 8,
             title: colors.text >> 8,
@@ -91,8 +91,8 @@ impl DeferredColors {
             secondary_text: colors.text >> 8,
             secondary_background: colors.background,
             restore_border: colors.border,
-            restore_text: colors.selected_text,
-            restore_background: colors.selected_bg,
+            restore_text: skin.popover_primary_text(),
+            restore_background: skin.popover_primary_bg(),
         }
     }
 

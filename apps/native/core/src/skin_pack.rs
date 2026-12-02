@@ -282,6 +282,8 @@ skin_zones! {
     canvas: CanvasSpec, "主画布 / Canvas" {
         colors { split_divider }
         background: SkinFill => "填充 / Fill",
+        #[serde(default, with = "optional_color")]
+        water_color: u32 => "可选颜色，会话恢复水波纹主色，动效自带透明度。未填时取设置主按钮、侧栏背景或卡片强调色 / Optional recovery water tint. The animation controls opacity. Defaults to the primary button, sidebar fill, or card accent",
     }
     card: CardSpec, "任务卡片 / Task card" {
         colors {
@@ -2827,6 +2829,7 @@ mod tests {
         let doc = fs::read_to_string(&path).unwrap();
         assert!(doc.contains(custom.join("skins").to_str().unwrap()));
         assert!(doc.contains("Compress-Archive"));
+        assert!(doc.contains("`water_color` | 可选颜色，会话恢复水波纹主色"));
         let destination = custom.join("skins").join("<slug>.matouskin");
         for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
             let prompt = build_agent_skin_prompt(&custom, locale);
@@ -3019,6 +3022,22 @@ mod tests {
             error.field_path.as_deref(),
             Some("zones.canvas.split_divider")
         );
+    }
+
+    #[test]
+    fn canvas_water_tint_is_optional_and_can_be_overridden() {
+        let legacy = manifest(json!({"canvas": {"split_divider": "#AA22BB"}}));
+        let pack = parse_and_validate_skin_pack(ID, &archive(&legacy, &[])).unwrap();
+        assert_eq!(pack.manifest.zones.canvas.water_color, None);
+        assert!(OVERRIDE_PATHS.contains(&"zones.canvas.water_color"));
+
+        let mut skin = manifest(json!({"canvas": {"water_color": "#C9372A"}}));
+        let pack = parse_and_validate_skin_pack(ID, &archive(&skin, &[])).unwrap();
+        assert_eq!(pack.manifest.zones.canvas.water_color, Some(0xc9372aff));
+        skin["overrides"] = json!({"zones.canvas.water_color": "#8F201D80"});
+        let pack = parse_and_validate_skin_pack(ID, &archive(&skin, &[])).unwrap();
+        assert_eq!(pack.manifest.zones.canvas.water_color, Some(0x8f201d80));
+        assert!(pack.audit.unknown_override_paths.is_empty());
     }
 
     #[test]

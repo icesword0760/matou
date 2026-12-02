@@ -2699,7 +2699,11 @@ mod view {
                                     } else {
                                         rgba(0x00000000)
                                     })
-                                    .hover(|style| style.bg(rgba(p.search_result_selected)))
+                                    .when(p.search_result_selected_text.is_none(), |row| {
+                                        row.hover(move |style| {
+                                            style.bg(rgba(p.search_result_selected))
+                                        })
+                                    })
                                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                                         if *hovered && this.canvas.search.selected != index {
                                             this.canvas.search.hover(index);

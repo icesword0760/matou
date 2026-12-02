@@ -11,7 +11,7 @@ use matou_native_core::{
     sessions::InterfaceLocale,
     skin_pack::{
         InstalledSkinEntry, SKIN_EXTENSION, SkinCursorStyle, SkinPackError, SkinPackErrorKind,
-        ThemeConfig, ValidatedSkinPack, is_valid_skin_id, list_installed_skins,
+        ThemeConfig, ValidatedSkinPack, contrast_ratio, is_valid_skin_id, list_installed_skins,
         load_installed_skin, relative_luminance, skins_directory,
     },
 };
@@ -198,6 +198,18 @@ pub struct PopoverSurfaceStyles {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopoverInputStyles {
+    pub background: u32,
+    pub border: u32,
+    pub focus_border: u32,
+    pub focus_ring: u32,
+    pub text: u32,
+    pub placeholder: u32,
+    pub cursor: u32,
+    pub selection: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FooterExtendedStyles {
     pub branch_text: u32,
     pub cache_pill_bg: u32,
@@ -247,10 +259,97 @@ impl ResolvedSkin {
     }
 
     pub fn popover_is_dark(&self) -> bool {
-        is_dark(composite(
-            self.popover.background,
-            self.settings_ext.card_bg | 0xff,
-        ))
+        is_dark(self.popover_contrast_background())
+    }
+
+    fn popover_contrast_background(&self) -> u32 {
+        composite(self.popover.background, self.settings_ext.card_bg | 0xff)
+    }
+
+    /// Foreground accent on the popover surface, independent of selected-row ink.
+    pub fn popover_accent(&self) -> u32 {
+        let background = self.popover_contrast_background();
+        [
+            self.settings_ext.nav_active_text,
+            sample(&self.fills.settings_primary, 0.),
+            sample(&self.fills.settings_primary, 1.),
+            self.palette.workspace.accent,
+            self.popover.selected_bg,
+        ]
+        .into_iter()
+        .find(|&color| contrast_ratio(color, background) >= 4.5)
+        .unwrap_or_else(|| contrasting_ink(background))
+    }
+
+    /// A solid action fill lets the text contrast be guaranteed across the button.
+    pub fn popover_primary_bg(&self) -> u32 {
+        let background = self.popover_contrast_background();
+        let fill = &self.fills.settings_primary;
+        let first = composite(sample(fill, 0.), background);
+        let last = composite(sample(fill, 1.), background);
+        let last_contrast = contrast_ratio(self.settings_ext.primary_text, last);
+        // Keep the clearer endpoint when it preserves the authored button ink.
+        if last_contrast >= 4.5
+            && last_contrast > contrast_ratio(self.settings_ext.primary_text, first)
+        {
+            last
+        } else {
+            first
+        }
+    }
+
+    pub fn popover_primary_text(&self) -> u32 {
+        let background = self.popover_primary_bg();
+        let text = self.settings_ext.primary_text;
+        if contrast_ratio(text, background) >= 4.5 {
+            text
+        } else {
+            contrasting_ink(background)
+        }
+    }
+
+    pub fn popover_card_active_bg(&self) -> u32 {
+        let background = self.popover_contrast_background();
+        mix(
+            background,
+            composite(self.popover_accent(), background),
+            0.12,
+        )
+    }
+
+    pub fn popover_card_active_border(&self) -> u32 {
+        self.popover_accent()
+    }
+
+    pub fn popover_input(&self) -> PopoverInputStyles {
+        let settings = self.palette.settings;
+        let background = composite(
+            settings.input_background,
+            self.popover_contrast_background(),
+        );
+        let accent = self.popover_accent();
+        let readable = |preferred: u32| {
+            [preferred, self.popover.text]
+                .into_iter()
+                .find(|&color| contrast_ratio(color, background) >= 4.5)
+                .unwrap_or_else(|| contrasting_ink(background))
+        };
+        let text = readable(settings.input_text);
+        let selection = alpha(accent, 0x30);
+        PopoverInputStyles {
+            background: settings.input_background,
+            border: self.settings_ext.input_border,
+            focus_border: settings.input_focus_line,
+            focus_ring: settings.input_focus_ring,
+            text,
+            placeholder: readable(self.popover.muted),
+            cursor: readable(accent),
+            selection: if contrast_ratio(text, composite(selection, background)) >= 4.5 {
+                selection
+            } else {
+                alpha(contrasting_ink(text), 0x30)
+            },
+        }
     }
 }
 
@@ -312,6 +411,10 @@ fn tint_fill(fill: &SkinFill, tint: u32, amount: f32) -> SkinFill {
 fn is_dark(color: u32) -> bool {
     // The crossover point where opaque white and black have equal WCAG contrast.
     relative_luminance(color) < 0.179
+}
+
+fn contrasting_ink(background: u32) -> u32 {
+    if is_dark(background) { WHITE } else { BLACK }
 }
 
 #[derive(Clone, Copy)]
@@ -584,6 +687,7 @@ pub fn resolve_custom_skin(
     let popover = zones.popover;
     let stock = AppTheme::Light.palette();
 
+    let has_sidebar_fill = sidebar.background.is_some();
     let sidebar_bg = sidebar
         .background
         .unwrap_or(SkinFill::Solid(stock.sidebar.background));
@@ -710,10 +814,17 @@ pub fn resolve_custom_skin(
         .unwrap_or_else(|| setting.raised(0.05));
     let settings_line = settings.line.unwrap_or_else(|| setting.wash(0x24));
     let settings_line_strong = settings.line_strong.unwrap_or_else(|| setting.wash(0x3d));
+    let has_primary_fill = settings.primary_fill.is_some();
     let settings_primary = settings
         .primary_fill
         .unwrap_or(SkinFill::Solid(setting.accent()));
     let settings_accent = sample(&settings_primary, 0.5);
+    let water_color = zones
+        .canvas
+        .water_color
+        .or_else(|| has_primary_fill.then_some(settings_accent))
+        .or_else(|| has_sidebar_fill.then(|| sample(&sidebar_bg, 0.5)))
+        .unwrap_or(card_accent);
     let button = Surface::new(settings_accent, setting.bg, settings.primary_text, None);
     let settings_primary_hover = settings.primary_hover_fill.unwrap_or_else(|| {
         tint_fill(
@@ -853,7 +964,18 @@ pub fn resolve_custom_skin(
 
     let popover_bg = popover.background.unwrap_or(settings_card);
     let popup = Surface::new(popover_bg, setting.bg, popover.text, popover.muted);
-    let popup_accent = popover.selected_text.unwrap_or_else(|| popup.accent());
+    let popup_selected_bg = popover
+        .selected_bg
+        .unwrap_or_else(|| alpha(popup.accent(), 0x22));
+    let selected_surface = composite(popup_selected_bg, popup.bg);
+    let popup_selected_text = popover.selected_text.unwrap_or_else(|| {
+        let accent = popup.accent();
+        if contrast_ratio(accent, selected_surface) >= 4.5 {
+            accent
+        } else {
+            contrasting_ink(selected_surface)
+        }
+    });
     let popup_danger = popover.danger_text.unwrap_or_else(|| popup.danger());
     let popover_styles = PopoverSurfaceStyles {
         background: popover_bg,
@@ -862,10 +984,8 @@ pub fn resolve_custom_skin(
         text: popup.fg,
         muted: popup.muted,
         hover_bg: popover.hover_bg.unwrap_or_else(|| popup.raised(0.07)),
-        selected_bg: popover
-            .selected_bg
-            .unwrap_or_else(|| alpha(popup_accent, 0x22)),
-        selected_text: popup_accent,
+        selected_bg: popup_selected_bg,
+        selected_text: popup_selected_text,
         danger_text: popup_danger,
         danger_hover_bg: popover
             .danger_hover_bg
@@ -1035,12 +1155,12 @@ pub fn resolve_custom_skin(
         recovery_water: RecoveryWaterPalette {
             base: terminal_bg | 0xff,
             native_base: terminal_bg | 0xff,
-            tint_rgb: card_accent >> 8,
+            tint_rgb: water_color >> 8,
             tint_alpha: 0.07,
             center: [0.5, 0.35],
             fade_end: 0.48,
-            inner_border: alpha(card_accent, 0x16),
-            inner_shadow: alpha(card_accent, 0x12),
+            inner_border: alpha(water_color, 0x16),
+            inner_shadow: alpha(water_color, 0x12),
             overlay: alpha(terminal_bg, 0xeb),
             overlay_failed: popover_styles.danger_hover_bg,
             overlay_text: history_styles.text,
@@ -1495,11 +1615,161 @@ fn relevant_watch_event(event: &Event, directory: &Path) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn test_warm_popover_skin() -> Arc<ResolvedSkin> {
+    crate::quick_skin_popover::test_skin(serde_json::json!({
+        "popover": {
+            "background": "#FFF2E4", "border": "#DAB99E", "text": "#2D1B18",
+            "muted": "#5D483F", "hover_bg": "#F1DEC8", "selected_bg": "#781F1A",
+            "selected_text": "#FFFFFF", "danger_text": "#A5241C", "danger_hover_bg": "#F4D5C6"
+        },
+        "settings": {
+            "background": "#FCF0E2", "nav_bg": "#F6E7D7", "nav_active_text": "#321C18",
+            "card_bg": "#FCF1E2", "card_muted_bg": "#F7E8D7",
+            "primary_fill": {"type": "linear", "angle": 180, "stops": [
+                ["#D23A25", 0.0], ["#C62C18", 0.53], ["#AF2517", 1.0]
+            ]}, "primary_text": "#FFF8F0",
+            "secondary_btn_bg": "#FFF3E3", "secondary_btn_hover_bg": "#F0DDC7",
+            "secondary_btn_text": "#35251F", "input_bg": "#FDF3E6",
+            "input_border": "#D5B798", "input_text": "#251819", "input_focus_border": "#9B513C"
+        },
+        "history": {
+            "background": "#F8EFE0", "text": "#211A19", "muted": "#65554E",
+            "quote_bg": "#F2E5D5", "code_bg": "#EFDCCB", "code_text": "#452926"
+        }
+    }))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use matou_native_core::skin_pack::{ThemePreferenceValue, parse_and_validate_skin_pack};
     use serde_json::json;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn warm_popover_text_and_control_pairs_keep_wcag_contrast() {
+        let skin = test_warm_popover_skin();
+        let popover = skin.popover;
+        let settings = skin.settings_ext;
+        let history = skin.history;
+        let accent = skin.popover_accent();
+        let active = skin.popover_card_active_bg();
+        let input = skin.popover_input();
+        let pairs = [
+            ("popover text", popover.text, popover.background),
+            ("popover muted text", popover.muted, popover.background),
+            (
+                "popover selected row",
+                popover.selected_text,
+                popover.selected_bg,
+            ),
+            ("popover accent", accent, popover.background),
+            (
+                "primary action",
+                skin.popover_primary_text(),
+                skin.popover_primary_bg(),
+            ),
+            (
+                "secondary action",
+                settings.secondary_btn_text,
+                settings.secondary_btn_bg,
+            ),
+            (
+                "secondary action hovered",
+                settings.secondary_btn_text,
+                settings.secondary_btn_hover_bg,
+            ),
+            ("active card title", popover.text, active),
+            ("active card detail", popover.muted, active),
+            (
+                "active card border",
+                skin.popover_card_active_border(),
+                active,
+            ),
+            ("session card title", popover.text, settings.card_bg),
+            ("session card detail", popover.muted, settings.card_bg),
+            (
+                "session list labels",
+                popover.muted,
+                skin.palette.settings.nav,
+            ),
+            ("provider tab label", popover.muted, settings.card_muted_bg),
+            ("history message", history.text, history.background),
+            ("history quoted message", history.text, history.quote_bg),
+            ("history code", history.code_text, history.code_bg),
+            ("history code metadata", history.muted, history.code_bg),
+            ("input text", input.text, input.background),
+            ("input placeholder", input.placeholder, input.background),
+            ("input cursor", input.cursor, input.background),
+            (
+                "highlighted input text",
+                input.text,
+                composite(input.selection, input.background),
+            ),
+        ];
+        assert_eq!(accent, settings.nav_active_text);
+        assert_eq!(skin.popover_primary_bg(), 0xaf2517ff);
+        assert_eq!(skin.popover_primary_text(), settings.primary_text);
+        assert_ne!(active, popover.selected_bg);
+        assert_ne!(active, popover.background);
+        for (label, foreground, background) in pairs {
+            let ratio = contrast_ratio(foreground, background);
+            assert!(ratio >= 4.5, "{label} contrast is {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn popover_accent_and_primary_choose_readable_fallbacks() {
+        let mut skin = test_warm_popover_skin();
+        let skin = Arc::get_mut(&mut skin).unwrap();
+        // Neither an almost transparent accent nor pale text on a light
+        // surface should color interactive UI.
+        skin.popover.background = 0xfbf1e9ff;
+        skin.popover.selected_bg = 0xfffbf8ff;
+        skin.settings_ext.nav_active_text = 0x38181502;
+        skin.palette.workspace.accent = 0xffffff12;
+        skin.fills.settings_primary = SkinFill::Solid(0xfffbf8ff);
+        skin.settings_ext.primary_text = WHITE;
+        assert_eq!(skin.popover_accent(), BLACK);
+        assert_eq!(skin.popover_primary_text(), BLACK);
+        assert!(contrast_ratio(skin.popover_primary_text(), skin.popover_primary_bg()) >= 4.5);
+
+        skin.popover.background = 0x241918ff;
+        skin.popover.selected_bg = 0x341e1dff;
+        skin.fills.settings_primary = SkinFill::Solid(0x38181580);
+        skin.settings_ext.primary_text = BLACK;
+        assert_eq!(skin.popover_accent(), WHITE);
+        assert_eq!(skin.popover_primary_text(), WHITE);
+        assert_eq!(skin.popover_primary_bg() as u8, 0xff);
+    }
+
+    #[test]
+    fn recovery_water_uses_an_explicit_tint_then_authored_skin_colors() {
+        for (zones, expected) in [
+            (json!({
+                "canvas": {"water_color": "#C9372A"},
+                "settings": {"primary_fill": "#A83226"},
+                "sidebar": {"background": "#671C18"},
+                "card": {"provider_mark": "#573741"}
+            }), 0xc9372a),
+            (json!({
+                "settings": {"primary_fill": "#A83226"},
+                "sidebar": {"background": "#671C18"},
+                "card": {"provider_mark": "#573741"}
+            }), 0xa83226),
+            (json!({
+                "sidebar": {"background": "#671C18"},
+                "card": {"provider_mark": "#573741"}
+            }), 0x671c18),
+            (json!({"card": {"provider_mark": "#573741"}}), 0x573741),
+        ] {
+            let skin = crate::quick_skin_popover::test_skin(zones);
+            let water = skin.palette.recovery_water;
+            assert_eq!(water.tint_rgb, expected);
+            assert_eq!(water.inner_border >> 8, expected);
+            assert_eq!(water.inner_shadow >> 8, expected);
+        }
+    }
 
     struct SkinDir(PathBuf);
 

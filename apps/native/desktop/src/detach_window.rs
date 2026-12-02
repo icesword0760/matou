@@ -337,11 +337,11 @@ mod view {
         );
         let button_background = custom.map_or_else(
             || if light { rgb(0xf7f8fa) } else { rgb(0x1a2333) },
-            |skin| rgba(skin.popover.selected_bg),
+            |skin| rgba(skin.settings_ext.secondary_btn_bg),
         );
         let button_text = custom.map_or_else(
             || if light { rgb(0x2f3547) } else { rgb(0xcbd8f1) },
-            |skin| rgba(skin.popover.text),
+            |skin| rgba(skin.settings_ext.secondary_btn_text),
         );
         let button_hover = custom.map_or_else(
             || if light { rgb(0xf0f2f5) } else { rgb(0x202b42) },

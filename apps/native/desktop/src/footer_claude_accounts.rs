@@ -98,6 +98,27 @@ mod tests {
     use matou_native_core::sessions::InterfaceLocale;
     use matou_native_runtime::claude_accounts::ClaudeAccountsState;
 
+    #[::core::prelude::v1::test]
+    fn warm_account_popover_preserves_legibility_on_selected_cards() {
+        use super::Colors;
+        use gpui::rgba;
+        use matou_native_core::skin_pack::contrast_ratio;
+
+        let skin = crate::skin_engine::test_warm_popover_skin();
+        let colors = Colors::for_skin(&skin, false);
+        let (primary_bg, primary_text) = colors.primary.unwrap();
+        assert_eq!(colors.active_border, rgba(skin.popover_accent()));
+        assert_ne!(colors.active, rgba(skin.popover.selected_bg));
+        for (text, background) in [
+            (colors.text, colors.active),
+            (colors.muted, colors.active),
+            (colors.accent, colors.bg),
+            (primary_text, primary_bg),
+        ] {
+            assert!(contrast_ratio(text.into(), background.into()) >= 4.5);
+        }
+    }
+
     #[test]
     fn roster_read_does_not_disable_login() {
         let ui = AccountUi {
@@ -153,9 +174,11 @@ struct Colors {
     border: Rgba,
     line: Rgba,
     field: Rgba,
-    blue: Rgba,
+    accent: Rgba,
     active: Rgba,
     active_border: Rgba,
+    primary: Option<(Rgba, Rgba)>,
+    danger: Option<(Rgba, Rgba)>,
 }
 
 impl Colors {
@@ -170,10 +193,15 @@ impl Colors {
             muted: rgba(popover.muted),
             border: rgba(popover.border),
             line: rgba(popover.border),
-            field: rgba(popover.hover_bg),
-            blue: rgba(popover.selected_text),
-            active: rgba(popover.selected_bg),
-            active_border: rgba(popover.border),
+            field: rgba(skin.palette.settings.input_background),
+            accent: rgba(skin.popover_accent()),
+            active: rgba(skin.popover_card_active_bg()),
+            active_border: rgba(skin.popover_card_active_border()),
+            primary: Some((
+                rgba(skin.popover_primary_bg()),
+                rgba(skin.popover_primary_text()),
+            )),
+            danger: Some((rgba(popover.danger_hover_bg), rgba(popover.danger_text))),
         }
     }
 
@@ -186,9 +214,11 @@ impl Colors {
                 border: rgba(0x3c4858ff),
                 line: rgba(0x3c4858ff),
                 field: rgba(0x1f2835ff),
-                blue: rgba(0x83b7f4ff),
+                accent: rgba(0x83b7f4ff),
                 active: rgba(0x293549ff),
                 active_border: rgba(0x374c68ff),
+                primary: None,
+                danger: None,
             }
         } else {
             Self {
@@ -198,9 +228,11 @@ impl Colors {
                 border: rgba(0xd9e3f1ff),
                 line: rgba(0xe3ecf9ff),
                 field: rgba(0xf7f9fcff),
-                blue: rgba(0x287cddff),
+                accent: rgba(0x287cddff),
                 active: rgba(0xf4f8feff),
                 active_border: rgba(0xd3e3f8ff),
+                primary: None,
+                danger: None,
             }
         }
     }
@@ -208,6 +240,7 @@ impl Colors {
 
 enum AccountButtonStyle {
     Plain(Rgba),
+    Add,
     Primary,
     Destructive,
 }
@@ -662,7 +695,7 @@ impl Workspace {
                 self.ca_button(
                     "claude-account-refresh",
                     label,
-                    colors.blue,
+                    colors.accent,
                     window,
                     cx,
                     |this, _, cx| this.request_claude_account(Action::RefreshUsage, cx),
@@ -711,7 +744,9 @@ impl Workspace {
             .text_color(colors.text)
             .text_size(px(12.))
             .line_height(px(18.6))
-            .shadow(if dark {
+            .shadow(if self.skin().is_custom {
+                vec![super::skin_popover_colors(self.skin()).menu_shadow()]
+            } else if dark {
                 vec![shadow(0, 0.33, 16., 42.)]
             } else {
                 vec![
@@ -741,7 +776,7 @@ impl Workspace {
                                 self.ca_button(
                                     "claude-account-add",
                                     locale.text("＋ 添加账户", "＋ Add account"),
-                                    rgba(0xffffffff),
+                                    AccountButtonStyle::Add,
                                     window,
                                     cx,
                                     |this, _, cx| this.account_page(Page::Add, None, "", cx),
@@ -750,14 +785,13 @@ impl Workspace {
                                 .h(px(35.))
                                 .py_0()
                                 .justify_center()
-                                .font_weight(FontWeight(550.))
-                                .bg(rgba(0x3284edff)),
+                                .font_weight(FontWeight(550.)),
                             )
                             .child(
                                 self.ca_button(
                                     "footer-manage-accounts",
                                     locale.text("管理账户", "Manage accounts"),
-                                    colors.blue,
+                                    colors.accent,
                                     window,
                                     cx,
                                     |this, _, cx| this.account_page(Page::Manage, None, "", cx),
@@ -810,9 +844,9 @@ impl Workspace {
             let colors = self.skin().popover;
             match style {
                 AccountButtonStyle::Plain(color) => (color, None, rgba(colors.hover_bg)),
-                AccountButtonStyle::Primary => (
-                    rgba(colors.selected_text),
-                    Some(rgba(colors.selected_bg)),
+                AccountButtonStyle::Primary | AccountButtonStyle::Add => (
+                    rgba(self.skin().popover_primary_text()),
+                    Some(rgba(self.skin().popover_primary_bg())),
                     rgba(colors.hover_bg),
                 ),
                 AccountButtonStyle::Destructive => (
@@ -826,6 +860,9 @@ impl Workspace {
                 AccountButtonStyle::Plain(color) => (color, None, rgba(0x518ef01a)),
                 AccountButtonStyle::Primary => {
                     (rgba(0xffffffff), Some(rgba(0x2b72d0ff)), rgba(0x245facff))
+                }
+                AccountButtonStyle::Add => {
+                    (rgba(0xffffffff), Some(rgba(0x3284edff)), rgba(0x518ef01a))
                 }
                 AccountButtonStyle::Destructive => {
                     (rgba(0xffffffff), Some(rgba(0xb85452ff)), rgba(0xa94b4aff))
@@ -842,7 +879,11 @@ impl Workspace {
             .py(px(6.))
             .rounded(px(7.))
             .text_color(color)
-            .when_some(fill, |button, fill| button.justify_center().bg(fill))
+            .when_some(fill, |button, fill| {
+                button.justify_center().bg(fill).when(self.skin().is_custom, |button| {
+                    button.border_1().border_color(fill)
+                })
+            })
             .children(wiring_probe_bounds(id.to_string()))
             .when(id.as_ref() == "claude-account-refresh", |button| {
                 button.gap(px(6.)).child(account_refresh_icon(color))
@@ -851,8 +892,13 @@ impl Workspace {
         if disabled {
             button.opacity(0.55)
         } else {
+            let hover_border = rgba(self.skin().popover.border);
             self.button(
-                button.cursor_pointer().hover(move |style| style.bg(hover)),
+                button.cursor_pointer().when_else(
+                    self.skin().is_custom && fill.is_some(),
+                    |button| button.hover(move |style| style.border_color(hover_border)),
+                    |button| button.hover(move |style| style.bg(hover)),
+                ),
                 &focus,
                 activate,
                 cx,
@@ -890,7 +936,7 @@ impl Workspace {
                 .child(self.ca_button(
                     "claude-account-detected",
                     locale.text("保存当前账户", "Save current account"),
-                    colors.blue,
+                    colors.accent,
                     window,
                     cx,
                     move |this, _, cx| this.account_page(Page::Detected, None, &name, cx),
@@ -929,18 +975,14 @@ impl Workspace {
                                 "每个账户只需登录一次。以后在这里查看用量、选择账户。",
                                 "Sign in once per account. Check usage and choose an account here.",
                             ))))
-                            .child(
-                                self.ca_button(
-                                    "claude-account-first",
-                                    locale.text("添加第一个账户", "Add your first account"),
-                                    rgba(0xffffffff),
-                                    window,
-                                    cx,
-                                    |this, _, cx| this.account_page(Page::Add, None, "", cx),
-                                )
-                                .justify_center()
-                                .bg(rgba(0x3284edff)),
-                            ),
+                            .child(self.ca_button(
+                                "claude-account-first",
+                                locale.text("添加第一个账户", "Add your first account"),
+                                AccountButtonStyle::Add,
+                                window,
+                                cx,
+                                |this, _, cx| this.account_page(Page::Add, None, "", cx),
+                            )),
                     );
             }
         }
@@ -972,7 +1014,7 @@ impl Workspace {
                 .child(self.ca_button(
                     format!("claude-renewed-{id}"),
                     locale.text("继续处理", "Continue"),
-                    colors.blue,
+                    colors.accent,
                     window,
                     cx,
                     move |this, _, cx| {
@@ -996,24 +1038,24 @@ impl Workspace {
         let locale = self.locale;
         let a = account;
         let id = a.id.clone();
+        let (default_bg, default_text) = colors.primary.unwrap_or((
+            rgba(if dark { 0x344c6aff } else { 0xe5efffff }),
+            colors.accent,
+        ));
         let default = div()
             .px(px(9.))
             .py(px(3.))
             .rounded(px(7.))
             .text_size(px(10.))
-            .bg(if dark {
-                rgba(0x344c6aff)
-            } else {
-                rgba(0xe5efffff)
-            })
-            .text_color(colors.blue)
+            .bg(default_bg)
+            .text_color(default_text)
             .child(ui_text(locale.text("本机默认", "Default")));
         let renewed = self.wiring.accounts.state.renewed_ids.contains(&a.id);
         let identity = div()
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(account_avatar(index, format!("{:02}", index + 1)))
+            .child(account_avatar(index, format!("{:02}", index + 1), colors))
             .child(
                 div()
                     .min_w_0()
@@ -1046,7 +1088,7 @@ impl Workspace {
                 self.ca_button(
                     format!("claude-account-switch-{id}"),
                     locale.text("切换", "Switch"),
-                    colors.blue,
+                    colors.accent,
                     window,
                     cx,
                     move |this, _, cx| {
@@ -1066,11 +1108,17 @@ impl Workspace {
                     },
                 )
                 .border_1()
-                .border_color(rgba(0x70a6f0ff))
+                .border_color(
+                    colors
+                        .primary
+                        .map_or(rgba(0x70a6f0ff), |_| colors.active_border),
+                )
                 .bg(colors.bg)
             }));
         let quota = if a.needs_login {
-            let (bg, text) = if dark {
+            let (bg, text) = if let Some(danger) = colors.danger {
+                danger
+            } else if dark {
                 (rgba(0x382c22ff), rgba(0xf0b779ff))
             } else {
                 (rgba(0xfff6e9ff), rgba(0x9c581eff))
@@ -1088,8 +1136,8 @@ impl Workspace {
                         .size(px(17.))
                         .flex_none()
                         .rounded_full()
-                        .bg(rgba(0xec902fff))
-                        .text_color(rgba(0xffffffff))
+                        .bg(colors.primary.map_or(rgba(0xec902fff), |(bg, _)| bg))
+                        .text_color(colors.primary.map_or(rgba(0xffffffff), |(_, text)| text))
                         .font_weight(FontWeight::BOLD)
                         .flex()
                         .items_center()
@@ -1244,7 +1292,11 @@ impl Workspace {
             div()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(colors.line)
+                .border_color(if self.skin().is_custom {
+                    rgba(self.skin().settings_ext.input_border)
+                } else {
+                    colors.line
+                })
                 .bg(colors.field)
                 .px(px(10.))
                 .child(input.clone())
@@ -1274,6 +1326,7 @@ impl Workspace {
                             .child(account_avatar(
                                 index,
                                 account.name.chars().take(1).collect(),
+                                colors,
                             ))
                             .child(
                                 div()
@@ -1296,7 +1349,7 @@ impl Workspace {
                             .child(self.ca_button(
                                 format!("claude-account-edit-{id}"),
                                 t("编辑", "Edit"),
-                                colors.blue,
+                                colors.accent,
                                 window,
                                 cx,
                                 move |this, _, cx| {
@@ -1311,7 +1364,7 @@ impl Workspace {
                     .child(self.ca_button(
                         "claude-manage-add",
                         t("＋ 添加账户", "＋ Add account"),
-                        colors.blue,
+                        colors.accent,
                         window,
                         cx,
                         |this, _, cx| this.account_page(Page::Add, None, "", cx),
@@ -1379,7 +1432,7 @@ impl Workspace {
                 form = form.child(self.ca_button(
                     "claude-cancel-login",
                     t("取消本次登录", "Cancel sign-in"),
-                    colors.blue,
+                    colors.accent,
                     window,
                     cx,
                     |this, _, cx| this.request_claude_account(Action::CancelLogin, cx),
@@ -1416,7 +1469,7 @@ impl Workspace {
                     form = form.child(self.ca_button(
                         "claude-discard-login",
                         t("放弃本次登录", "Discard sign-in"),
-                        colors.blue,
+                        colors.accent,
                         window,
                         cx,
                         |this, _, cx| this.request_claude_account(Action::CancelLogin, cx),
@@ -1431,7 +1484,7 @@ impl Workspace {
                             .child(self.ca_button(
                                 "claude-edit-reauth",
                                 t("重新登录", "Sign in again"),
-                                colors.blue,
+                                colors.accent,
                                 window,
                                 cx,
                                 move |this, _, cx| {
@@ -1496,7 +1549,7 @@ impl Workspace {
                         .child(self.ca_button(
                             "claude-action-back",
                             t("暂不处理", "Not now"),
-                            colors.blue,
+                            colors.accent,
                             window,
                             cx,
                             back,
@@ -1588,12 +1641,14 @@ fn account_refresh_icon(color: Rgba) -> impl IntoElement {
     .flex_none()
 }
 
-fn account_avatar(index: usize, text: String) -> Div {
-    let (bg, fg) = [
-        (rgba(0xe9f1fcff), rgba(0x658fbeff)),
-        (rgba(0xedf4edff), rgba(0x75917aff)),
-        (rgba(0xf4eee6ff), rgba(0xa48660ff)),
-    ][index % 3];
+fn account_avatar(index: usize, text: String, colors: Colors) -> Div {
+    let (bg, fg) = colors.primary.unwrap_or(
+        [
+            (rgba(0xe9f1fcff), rgba(0x658fbeff)),
+            (rgba(0xedf4edff), rgba(0x75917aff)),
+            (rgba(0xf4eee6ff), rgba(0xa48660ff)),
+        ][index % 3],
+    );
     div()
         .size(px(30.))
         .flex_none()
@@ -1615,10 +1670,18 @@ fn account_quota(
     colors: Colors,
 ) -> Div {
     let percent = window.map(|usage| usage.used.clamp(0., 100.));
-    let tone = match percent {
-        Some(value) if value >= 100. => rgba(0xcf5856ff),
-        Some(value) if value >= 90. => rgba(0xbe822aff),
-        _ => rgba(0x526d91ff),
+    let tone = if let Some((_, danger)) = colors.danger {
+        if percent.is_some_and(|value| value >= 90.) {
+            danger
+        } else {
+            colors.accent
+        }
+    } else {
+        match percent {
+            Some(value) if value >= 100. => rgba(0xcf5856ff),
+            Some(value) if value >= 90. => rgba(0xbe822aff),
+            _ => rgba(0x526d91ff),
+        }
     };
     div()
         .flex_1()
@@ -1666,7 +1729,11 @@ fn account_quota(
                                 .h_full()
                                 .w(relative(value as f32 / 100.))
                                 .rounded(px(4.))
-                                .bg(if value >= 90. { tone } else { rgba(0x3284edff) }),
+                                .bg(if colors.primary.is_some() || value >= 90. {
+                                    tone
+                                } else {
+                                    rgba(0x3284edff)
+                                }),
                         ),
                 )
                 .child(

@@ -1794,6 +1794,25 @@ mod tests {
     use super::{HistoryColors, history_drag_offset};
     use gpui::{Bounds, point, px, rgb, rgba, size};
 
+    #[::core::prelude::v1::test]
+    fn offline_history_uses_the_history_surface_and_readable_chrome() {
+        use matou_native_core::skin_pack::contrast_ratio;
+
+        let skin = crate::skin_engine::test_warm_popover_skin();
+        let colors = HistoryColors::for_skin(&skin);
+        assert_eq!(colors.base, rgba(skin.history.background));
+        assert_eq!(colors.chrome, rgba(skin.history.quote_bg));
+        assert_eq!(colors.chrome_border, rgba(skin.history.divider));
+        for (color, surface) in [
+            (colors.text, colors.base),
+            (colors.muted, colors.chrome),
+            (colors.title, colors.chrome),
+            (colors.button_text, colors.button_background),
+        ] {
+            assert!(contrast_ratio(color.into(), surface.into()) >= 4.5);
+        }
+    }
+
     #[test]
     fn history_view_switches_skin_without_resetting_scroll_and_text_selection() {
         use super::{HistoryView, TextPoint, TextSelection};

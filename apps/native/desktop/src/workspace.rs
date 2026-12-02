@@ -2476,7 +2476,7 @@ impl SearchBarColors {
                 placeholder: colors.muted,
                 muted: colors.muted,
                 hover_background: colors.hover_bg,
-                selected: colors.selected_text,
+                selected: skin.popover_accent(),
                 error: colors.danger_text,
             };
         }
@@ -5392,9 +5392,9 @@ impl Workspace {
             palette.text = colors.text;
             palette.muted = colors.muted;
             palette.faint = colors.muted;
-            palette.accent = colors.selected_text;
-            palette.accent_soft = colors.selected_bg;
-            palette.accent_line = colors.border;
+            palette.accent = skin.popover_accent();
+            palette.accent_soft = skin.popover_card_active_bg();
+            palette.accent_line = skin.popover_card_active_border();
         }
         palette
     }
@@ -9276,14 +9276,11 @@ impl Workspace {
                             (pointer.y - bounds.top() + px(18.))
                                 .clamp(px(8.), (bounds.size.height - px(36.)).max(px(8.))),
                         )
-                        .children(Self::session_provider_mark_skinned(
+                        .children(Self::session_provider_mark(
                             session_id,
                             node["currentMode"].as_str(),
                             self.locale,
-                            self.wiring_dark(),
-                            self.skin()
-                                .is_custom
-                                .then_some(self.skin().card_states.provider_mark),
+                            self.skin().card_header_is_dark(),
                         ))
                         .child(
                             div()
@@ -16353,6 +16350,7 @@ impl Workspace {
             }
         };
         let selected = scope == selected;
+        let theme = tabs_ui::DialogColors::from(self.skin().as_ref());
         let choice = div()
             .id(id)
             .flex()
@@ -16382,6 +16380,17 @@ impl Workspace {
             } else {
                 rgba(0x00000005)
             })
+            .when_some(theme.custom, |choice, colors| {
+                if selected {
+                    choice
+                        .bg(rgba(colors.active_card_bg))
+                        .border_color(rgba(colors.active_card_border))
+                } else {
+                    choice
+                        .bg(rgba(colors.settings.card_bg))
+                        .border_color(rgba(colors.popover.border))
+                }
+            })
             .rounded(px(9.))
             .cursor_pointer()
             .child(
@@ -16391,7 +16400,9 @@ impl Workspace {
                     .flex_none()
                     .flex()
                     .justify_center()
-                    .child(
+                    .child(if theme.custom.is_some() {
+                        fork_worktree_radio(selected, theme).mt_0()
+                    } else {
                         div()
                             .size(px(13.))
                             .flex()
@@ -16411,8 +16422,8 @@ impl Workspace {
                             })
                             .when(selected, |radio| {
                                 radio.child(div().size(px(5.)).rounded_full().bg(rgb(0xffffff)))
-                            }),
-                    ),
+                            })
+                    }),
             )
             .child(
                 div()
@@ -16423,19 +16434,19 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(if dark { rgb(0xf0f1f3) } else { rgb(0x2f3547) })
+                            .text_color(theme.rgb(|s| s.popover.text, 0xf0f1f3, 0x2f3547))
                             .child(choice.title),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(if dark { rgb(0xb8c0ca) } else { rgb(0x596273) })
+                            .text_color(theme.rgb(|s| s.popover.muted, 0xb8c0ca, 0x596273))
                             .child(ui_text(choice.impact)),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(if dark { rgb(0x8e98a5) } else { rgb(0x77808e) })
+                            .text_color(theme.rgb(|s| s.popover.muted, 0x8e98a5, 0x77808e))
                             .child(ui_text(choice.description)),
                     ),
             )
@@ -16669,26 +16680,12 @@ impl Workspace {
         )
     }
 
-    #[cfg(debug_assertions)]
-    #[allow(
-        dead_code,
-        reason = "used by the source-including settings shell probe"
-    )]
+    // Use each agent's existing artwork and light/dark variant on session cards.
     fn session_provider_mark(
         id: &str,
         mode: Option<&str>,
         locale: InterfaceLocale,
         dark: bool,
-    ) -> Option<Stateful<Div>> {
-        Self::session_provider_mark_skinned(id, mode, locale, dark, None)
-    }
-
-    fn session_provider_mark_skinned(
-        id: &str,
-        mode: Option<&str>,
-        locale: InterfaceLocale,
-        dark: bool,
-        custom_color: Option<u32>,
     ) -> Option<Stateful<Div>> {
         let mode = mode?;
         let mark = div()
@@ -16701,9 +16698,7 @@ impl Workspace {
                 mark.child(icon(
                     "provider-claude",
                     16.,
-                    custom_color
-                        .map(rgba)
-                        .unwrap_or_else(|| rgb(if dark { 0xe08a6c } else { 0xd97757 })),
+                    rgb(if dark { 0xe08a6c } else { 0xd97757 }),
                 )),
                 locale.text("Claude Code 会话", "Claude Code session"),
             ),
@@ -16711,9 +16706,7 @@ impl Workspace {
                 mark.child(icon(
                     "provider-codex",
                     16.,
-                    custom_color
-                        .map(rgba)
-                        .unwrap_or_else(|| rgb(if dark { 0xededed } else { 0x20242a })),
+                    rgb(if dark { 0xededed } else { 0x20242a }),
                 )),
                 locale.text("Codex 会话", "Codex session"),
             ),
@@ -16722,19 +16715,14 @@ impl Workspace {
                 locale.text("Antigravity 会话", "Antigravity session"),
             ),
             "dsh" => (
-                mark.child(custom_color.map_or_else(
-                    || ProviderBrand::DeepSeek.mark(16., dark).into_any_element(),
-                    |color| icon("provider-deepseek", 16., rgba(color)).into_any_element(),
-                )),
+                mark.child(ProviderBrand::DeepSeek.mark(16., dark)),
                 locale.text("DSH 会话", "DSH session"),
             ),
             "shell" => (
                 mark.child(icon(
                     "provider-shell",
                     16.,
-                    custom_color
-                        .map(rgba)
-                        .unwrap_or_else(|| rgb(if dark { 0x98a1ae } else { 0x8a919b })),
+                    rgb(if dark { 0x98a1ae } else { 0x8a919b }),
                 )),
                 locale.text("Shell", "Shell"),
             ),
@@ -17067,14 +17055,11 @@ impl Workspace {
         let theme = self.skin().palette;
         let palette = theme.cards;
         let title = node["title"].as_str().unwrap_or("Shell");
-        let provider_mark = Self::session_provider_mark_skinned(
+        let provider_mark = Self::session_provider_mark(
             id,
             node["currentMode"].as_str(),
             self.locale,
             self.skin().card_header_is_dark(),
-            self.skin()
-                .is_custom
-                .then_some(self.skin().card_states.provider_mark),
         );
         let has_provider_mark = provider_mark.is_some();
         let remove = self.stopped_remove_visible(node).then(|| {
@@ -17619,11 +17604,15 @@ impl Workspace {
         item: usize,
         provider_name: &'static str,
         local_content_query: &str,
+        theme: tabs_ui::DialogColors,
         view: &WeakEntity<Self>,
     ) -> Div {
-        let dark = self.wiring_dark();
-        let tone = |dark_color, light_color| rgb(if dark { dark_color } else { light_color });
-        let wash = |dark_color, light_color| rgba(if dark { dark_color } else { light_color });
+        let tone = move |color: fn(tabs_ui::CustomDialogColors) -> u32, dark, light| {
+            theme.rgb(color, dark, light)
+        };
+        let wash = move |color: fn(tabs_ui::CustomDialogColors) -> u32, dark, light| {
+            theme.rgba(color, dark, light)
+        };
         let slots = state.current_preview_slots();
         if slots.status && item == 0 {
             let label = match self.locale {
@@ -17639,12 +17628,12 @@ impl Workspace {
                     .id("session-loader-history-status")
                     .rounded_full()
                     .border_1()
-                    .border_color(wash(0x5b9de926, 0x347bc82b))
-                    .bg(wash(0x181b20eb, 0xffffffeb))
+                    .border_color(wash(|s| s.history.divider, 0x5b9de926, 0x347bc82b))
+                    .bg(wash(|s| s.history.quote_bg, 0x181b20eb, 0xffffffeb))
                     .px(px(9.))
                     .py(px(5.))
                     .text_size(px(9.))
-                    .text_color(tone(0x8490a0, 0x748091))
+                    .text_color(tone(|s| s.history.muted, 0x8490a0, 0x748091))
                     .child(label),
             );
         }
@@ -17658,10 +17647,10 @@ impl Workspace {
                 .justify_center()
                 .rounded(px(999.))
                 .border_1()
-                .border_color(rgba(0x5b9de926))
-                .bg(wash(0x181b20eb, 0xffffffeb))
+                .border_color(wash(|s| s.history.divider, 0x5b9de926, 0x5b9de926))
+                .bg(wash(|s| s.history.quote_bg, 0x181b20eb, 0xffffffeb))
                 .text_size(px(9.))
-                .text_color(tone(0x8490a0, 0x748091))
+                .text_color(tone(|s| s.history.muted, 0x8490a0, 0x748091))
                 .child(
                     ui_text(if state.history && !state.loading_earlier {
                         self.locale.text("载入更早内容", "Load earlier content")
@@ -17677,9 +17666,9 @@ impl Workspace {
                 self.button_inner(
                     pill.cursor_pointer().hover(move |style| {
                         style
-                            .border_color(tone(0x3c4653, 0xcbd2dc))
-                            .text_color(tone(0xb5c0cd, 0x2d3542))
-                            .bg(wash(0xffffff0a, 0x3041570a))
+                            .border_color(tone(|s| s.history.quote_border, 0x3c4653, 0xcbd2dc))
+                            .text_color(tone(|s| s.history.text, 0xb5c0cd, 0x2d3542))
+                            .bg(wash(|s| s.history.background, 0xffffff0a, 0x3041570a))
                     }),
                     &self.dialog_controls[1],
                     |this, _, cx| this.load_earlier_session_events(cx),
@@ -17702,9 +17691,18 @@ impl Workspace {
                 "Consolas"
             };
             let (border, background) = match event.kind.as_str() {
-                "tool" => (tone(0x4c3d5a, 0xd8cae4), tone(0x241f2a, 0xf7f2fb)),
-                "user" => (tone(0x343b46, 0xd8dee6), tone(0x252b32, 0xeef2f6)),
-                _ => (tone(0x343b46, 0xd8dee6), tone(0x20242a, 0xf7f9fb)),
+                "tool" => (
+                    tone(|s| s.history.divider, 0x4c3d5a, 0xd8cae4),
+                    tone(|s| s.history.code_bg, 0x241f2a, 0xf7f2fb),
+                ),
+                "user" => (
+                    tone(|s| s.history.divider, 0x343b46, 0xd8dee6),
+                    tone(|s| s.history.quote_bg, 0x252b32, 0xeef2f6),
+                ),
+                _ => (
+                    tone(|s| s.history.divider, 0x343b46, 0xd8dee6),
+                    tone(|s| s.history.background, 0x20242a, 0xf7f9fb),
+                ),
             };
             let history_hit = state
                 .history_matches
@@ -17723,10 +17721,11 @@ impl Workspace {
                         state.search_revision,
                         active,
                         self.skin(),
-                        wash(
-                            if active { 0xb57821aa } else { 0xb578215c },
-                            if active { 0xffc262db } else { 0xffd888a8 },
-                        )
+                        rgba(if theme.dark {
+                            if active { 0xb57821aa } else { 0xb578215c }
+                        } else {
+                            if active { 0xffc262db } else { 0xffd888a8 }
+                        })
                         .into(),
                         state.history_matches[hit].ranges.clone(),
                     )
@@ -17751,7 +17750,11 @@ impl Workspace {
                         .w_full()
                         .max_w(px(760.))
                         .border_1()
-                        .border_color(if matches { rgb(0x5b9de9) } else { border })
+                        .border_color(if matches {
+                            tone(|s| s.history.quote_border, 0x5b9de9, 0x5b9de9)
+                        } else {
+                            border
+                        })
                         .rounded(px(11.))
                         .bg(background)
                         .px(px(13.))
@@ -17771,14 +17774,14 @@ impl Workspace {
                                         .text_ellipsis()
                                         .text_size(px(9.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(tone(0xb9c1cc, 0x475569))
+                                        .text_color(tone(|s| s.history.text, 0xb9c1cc, 0x475569))
                                         .child(ui_text(label.to_owned()).normal_line_height()),
                                 )
                                 .child(
                                     div()
                                         .flex_none()
                                         .text_size(px(9.))
-                                        .text_color(tone(0x8e98a5, 0x687587))
+                                        .text_color(tone(|s| s.history.muted, 0x8e98a5, 0x687587))
                                         .child(format!("#{}", event.index)),
                                 ),
                         )
@@ -17790,7 +17793,17 @@ impl Workspace {
                                 .font_family(mono)
                                 .text_size(px(10.))
                                 .line_height(px(16.))
-                                .text_color(tone(0xd9dde3, 0x394250))
+                                .text_color(theme.rgb(
+                                    |s| {
+                                        if event.kind == "tool" {
+                                            s.history.code_text
+                                        } else {
+                                            s.history.text
+                                        }
+                                    },
+                                    0xd9dde3,
+                                    0x394250,
+                                ))
                                 .whitespace_normal()
                                 .child(text),
                         ),
@@ -17806,7 +17819,7 @@ impl Workspace {
                 .p(px(18.))
                 .text_center()
                 .text_size(px(11.))
-                .text_color(tone(0x77818e, 0x687587))
+                .text_color(tone(|s| s.history.muted, 0x77818e, 0x687587))
                 .child(ui_text(message))
         } else {
             unreachable!("session loader preview slot out of bounds")
@@ -17819,9 +17832,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let dark = self.wiring_dark();
-        let tone = move |dark_color, light_color| rgb(if dark { dark_color } else { light_color });
-        let wash = move |dark_color, light_color| rgba(if dark { dark_color } else { light_color });
+        let theme = tabs_ui::DialogColors::from(self.skin().as_ref());
+        let dark = theme.dark;
+        let tone = move |color: fn(tabs_ui::CustomDialogColors) -> u32, dark, light| {
+            theme.rgb(color, dark, light)
+        };
+        let wash = move |color: fn(tabs_ui::CustomDialogColors) -> u32, dark, light| {
+            theme.rgba(color, dark, light)
+        };
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
@@ -17861,9 +17879,20 @@ impl Workspace {
         let can_submit = self.session_loader_can_submit(state);
         let mut focus_ring: Hsla = rgb(0x5b9de9).into();
         focus_ring.a = 0.13;
+        if let Some(colors) = theme.custom {
+            focus_ring = rgba(colors.input.focus_ring).into();
+        }
+        let input_border = |focused| {
+            if focused {
+                tone(|s| s.input.focus_border, 0x5b9de9, 0x5b9de9)
+            } else {
+                tone(|s| s.input.border, 0x414854, 0xcbd2dc)
+            }
+        };
 
         let filter = div()
             .id("session-loader-filter")
+            .debug_selector(|| "session-loader-filter".into())
             .h(px(34.))
             .w_full()
             .max_w(px(310.))
@@ -17873,13 +17902,9 @@ impl Workspace {
             .gap(px(7.))
             .px(px(9.))
             .border_1()
-            .border_color(if filter_focused {
-                rgb(0x5b9de9)
-            } else {
-                tone(0x414854, 0xcbd2dc)
-            })
+            .border_color(input_border(filter_focused))
             .rounded(px(9.))
-            .bg(tone(0x15181c, 0xffffff))
+            .bg(tone(|s| s.input.background, 0x15181c, 0xffffff))
             .when(filter_focused, |filter| {
                 filter.shadow(vec![BoxShadow {
                     color: focus_ring,
@@ -17888,7 +17913,11 @@ impl Workspace {
                     spread_radius: px(3.),
                 }])
             })
-            .child(icon("search", 15., rgb(0x858e9b)))
+            .child(icon(
+                "search",
+                15.,
+                tone(|s| s.input.placeholder, 0x858e9b, 0x858e9b),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -17909,7 +17938,7 @@ impl Workspace {
                         .justify_center()
                         .rounded(px(5.))
                         .text_size(px(14.))
-                        .text_color(rgb(0x7f8895))
+                        .text_color(tone(|s| s.input.placeholder, 0x7f8895, 0x7f8895))
                         .cursor_pointer()
                         .child("×"),
                     &self.dialog_controls[3],
@@ -17923,6 +17952,7 @@ impl Workspace {
         let content_search = div().flex_none().flex().items_center().gap(px(7.)).child(
             div()
                 .id("session-loader-content")
+                .debug_selector(|| "session-loader-content".into())
                 .w(px(if state.history { 190. } else { 220. }))
                 .h(px(if state.history { 30. } else { 34. }))
                 .flex()
@@ -17930,13 +17960,9 @@ impl Workspace {
                 .gap(px(7.))
                 .px(px(9.))
                 .border_1()
-                .border_color(if content_focused {
-                    rgb(0x5b9de9)
-                } else {
-                    tone(0x414854, 0xcbd2dc)
-                })
+                .border_color(input_border(content_focused))
                 .rounded(px(9.))
-                .bg(tone(0x15181c, 0xffffff))
+                .bg(tone(|s| s.input.background, 0x15181c, 0xffffff))
                 .children(workspace_wiring::wiring_probe_bounds(
                     "session-loader-content".into(),
                 ))
@@ -17948,7 +17974,11 @@ impl Workspace {
                         spread_radius: px(3.),
                     }])
                 })
-                .child(icon("search", 15., rgb(0x858e9b)))
+                .child(icon(
+                    "search",
+                    15.,
+                    tone(|s| s.input.placeholder, 0x858e9b, 0x858e9b),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -17973,7 +18003,7 @@ impl Workspace {
                         .child(
                             div()
                                 .text_size(px(9.))
-                                .text_color(tone(0x9aa4b1, 0x5b6675))
+                                .text_color(tone(|s| s.popover.muted, 0x9aa4b1, 0x5b6675))
                                 .child(
                                     ui_text(
                                         self.locale.text("搜索已加载内容", "Search loaded content"),
@@ -18029,7 +18059,11 @@ impl Workspace {
                                             .rounded(px(5.))
                                             .cursor_pointer()
                                             .hover(move |style| {
-                                                style.bg(wash(0xffffff12, 0x30415712))
+                                                style.bg(wash(
+                                                    |s| s.popover.hover_bg,
+                                                    0xffffff12,
+                                                    0x30415712,
+                                                ))
                                             })
                                             .tooltip(move |_, cx| {
                                                 cx.new(|_| CardTooltip(tooltip.into())).into()
@@ -18133,15 +18167,15 @@ impl Workspace {
                     .mb(px(6.))
                     .border_1()
                     .border_color(if is_selected {
-                        wash(0x5b9de999, 0x80b4efff)
+                        wash(|s| s.active_card_border, 0x5b9de999, 0x80b4efff)
                     } else {
-                        rgba(0x00000000)
+                        wash(|s| s.popover.border, 0, 0)
                     })
                     .rounded(px(10.))
                     .bg(if is_selected {
-                        wash(0x5b9de91a, 0xeaf3feff)
+                        wash(|s| s.active_card_bg, 0x5b9de91a, 0xeaf3feff)
                     } else {
-                        wash(0xffffff06, 0x30415706)
+                        wash(|s| s.settings.card_bg, 0xffffff06, 0x30415706)
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -18163,7 +18197,7 @@ impl Workspace {
                                     .text_ellipsis()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(tone(0xe8ebf0, 0x2d3542))
+                                    .text_color(tone(|s| s.popover.text, 0xe8ebf0, 0x2d3542))
                                     .child(ui_text(session.title.clone()).normal_line_height()),
                             )
                             .child(
@@ -18173,7 +18207,7 @@ impl Workspace {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .text_size(px(9.))
-                                    .text_color(tone(0x8a939f, 0x687587))
+                                    .text_color(tone(|s| s.popover.muted, 0x8a939f, 0x687587))
                                     .child(ui_text(meta).normal_line_height()),
                             )
                             .children(detail.map(|detail| {
@@ -18183,7 +18217,7 @@ impl Workspace {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .text_size(px(9.))
-                                    .text_color(tone(0x8a939f, 0x687587))
+                                    .text_color(tone(|s| s.popover.muted, 0x8a939f, 0x687587))
                                     .child(ui_text(detail).normal_line_height())
                             }))
                             .children(loaded.map(|loaded| {
@@ -18193,7 +18227,7 @@ impl Workspace {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .text_size(px(9.))
-                                    .text_color(tone(0x8a939f, 0x687587))
+                                    .text_color(tone(|s| s.popover.muted, 0x8a939f, 0x687587))
                                     .child(ui_text(loaded).normal_line_height())
                             })),
                     ),
@@ -18267,7 +18301,7 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .text_size(px(9.))
-                    .text_color(tone(0x8490a0, 0x748091))
+                    .text_color(tone(|s| s.popover.muted, 0x8490a0, 0x748091))
                     .child(
                         ui_text(
                             self.locale
@@ -18286,7 +18320,7 @@ impl Workspace {
                     .p(px(18.))
                     .text_center()
                     .text_size(px(11.))
-                    .text_color(tone(0x77818e, 0x687587))
+                    .text_color(tone(|s| s.popover.muted, 0x77818e, 0x687587))
                     .child(ui_text(if filter_empty {
                         if state.provider == "antigravity" {
                             self.locale.text(
@@ -18324,17 +18358,21 @@ impl Workspace {
                         .items_center()
                         .justify_center()
                         .border_1()
-                        .border_color(rgba(0x5b9de926))
+                        .border_color(wash(|s| s.popover.border, 0x5b9de926, 0x5b9de926))
                         .rounded(px(8.))
-                        .bg(wash(0xffffff08, 0x30415708))
+                        .bg(wash(
+                            |s| s.settings.secondary_btn_bg,
+                            0xffffff08,
+                            0x30415708,
+                        ))
                         .text_size(px(10.))
-                        .text_color(tone(0x9aa4b1, 0x5b6675))
+                        .text_color(tone(|s| s.popover.muted, 0x9aa4b1, 0x5b6675))
                         .cursor_pointer()
                         .hover(move |style| {
                             style
-                                .border_color(tone(0x3c4653, 0xcbd2dc))
-                                .text_color(tone(0xb5c0cd, 0x2d3542))
-                                .bg(wash(0xffffff0f, 0x3041570f))
+                                .border_color(tone(|s| s.popover.border, 0x3c4653, 0xcbd2dc))
+                                .text_color(tone(|s| s.popover.text, 0xb5c0cd, 0x2d3542))
+                                .bg(wash(|s| s.popover.hover_bg, 0xffffff0f, 0x3041570f))
                         })
                         .child(self.locale.text("载入更多会话", "Load more sessions")),
                     &self.dialog_controls[6],
@@ -18356,8 +18394,8 @@ impl Workspace {
             .pt(px(14.))
             .px(px(12.))
             .border_r_1()
-            .border_color(tone(0x333943, 0xd9dee6))
-            .bg(tone(0x1d2025, 0xf5f7f9))
+            .border_color(tone(|s| s.popover.border, 0x333943, 0xd9dee6))
+            .bg(tone(|s| s.nav_bg, 0x1d2025, 0xf5f7f9))
             .child(filter)
             .child(
                 div()
@@ -18366,7 +18404,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .text_size(px(9.))
-                    .text_color(tone(0x747e8c, 0x687587))
+                    .text_color(tone(|s| s.popover.muted, 0x747e8c, 0x687587))
                     .child(
                         ui_text(match self.locale {
                             InterfaceLocale::Chinese => {
@@ -18396,7 +18434,7 @@ impl Workspace {
                         .items_center()
                         .justify_center()
                         .text_size(px(9.))
-                        .text_color(tone(0x8490a0, 0x748091))
+                        .text_color(tone(|s| s.popover.muted, 0x8490a0, 0x748091))
                         .child(self.locale.text("已加载全部", "All loaded")),
                 )
             });
@@ -18456,7 +18494,10 @@ impl Workspace {
             .gap(px(12.))
             .px(px(16.))
             .border_b_1()
-            .border_color(tone(0x303640, 0xdce1e8))
+            .border_color(tone(|s| s.popover.border, 0x303640, 0xdce1e8))
+            .when_some(theme.custom, |header, colors| {
+                header.bg(rgba(colors.popover.background))
+            })
             .child(
                 div()
                     .flex_1()
@@ -18481,7 +18522,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(9.))
-                            .text_color(tone(0x818b98, 0x687587))
+                            .text_color(tone(|s| s.popover.muted, 0x818b98, 0x687587))
                             .child(ui_text(meta).normal_line_height())
                     })),
             )
@@ -18529,6 +18570,7 @@ impl Workspace {
                             item,
                             preview_provider_name,
                             &local_content_query,
+                            theme,
                             &view,
                         )
                         // The old scroll bounds ended at the last child's border,
@@ -18559,17 +18601,17 @@ impl Workspace {
                     .px(px(7.))
                     .py(px(5.))
                     .rounded(px(6.))
-                    .bg(rgba(0x5b9de914))
+                    .bg(wash(|s| s.settings.card_muted_bg, 0x5b9de914, 0x5b9de914))
                     .text_size(px(9.))
-                    .text_color(tone(0x9dbfe6, 0x276cc0))
+                    .text_color(tone(|s| s.accent, 0x9dbfe6, 0x276cc0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .cursor_pointer()
                     .hover(move |style| {
                         style
-                            .bg(rgba(0x5b9de926))
-                            .text_color(tone(0xd9dde3, 0x394250))
+                            .bg(wash(|s| s.popover.hover_bg, 0x5b9de926, 0x5b9de926))
+                            .text_color(tone(|s| s.popover.text, 0xd9dde3, 0x394250))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_loader_hit(index, cx);
@@ -18592,15 +18634,15 @@ impl Workspace {
             .max_h(px(150.))
             .overflow_y_scroll()
             .border_b_1()
-            .border_color(tone(0x303640, 0xdce1e8))
-            .bg(tone(0x1a1d22, 0xffffff))
+            .border_color(tone(|s| s.popover.border, 0x303640, 0xdce1e8))
+            .bg(tone(|s| s.popover.background, 0x1a1d22, 0xffffff))
             .px(px(12.))
             .py(px(8.))
             .child(
                 div()
                     .mb(px(6.))
                     .text_size(px(9.))
-                    .text_color(tone(0x8d96a3, 0x5b6675))
+                    .text_color(tone(|s| s.popover.muted, 0x8d96a3, 0x5b6675))
                     .child(ui_text(hit_status).normal_line_height()),
             )
             .children(hit_rows)
@@ -18617,14 +18659,18 @@ impl Workspace {
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(6.))
-                                .bg(wash(0xffffff08, 0x30415708))
+                                .bg(wash(
+                                    |s| s.settings.secondary_btn_bg,
+                                    0xffffff08,
+                                    0x30415708,
+                                ))
                                 .text_size(px(9.))
-                                .text_color(tone(0x9aa4b1, 0x5b6675))
+                                .text_color(tone(|s| s.popover.muted, 0x9aa4b1, 0x5b6675))
                                 .cursor_pointer()
                                 .hover(move |style| {
                                     style
-                                        .text_color(tone(0xb5c0cd, 0x2d3542))
-                                        .bg(wash(0xffffff0f, 0x3041570f))
+                                        .text_color(tone(|s| s.popover.text, 0xb5c0cd, 0x2d3542))
+                                        .bg(wash(|s| s.popover.hover_bg, 0xffffff0f, 0x3041570f))
                                 })
                                 .child(self.locale.text("载入更多命中", "Load more matches")),
                             &self.dialog_controls[7],
@@ -18638,12 +18684,13 @@ impl Workspace {
 
         let preview = div()
             .id("session-loader-preview")
+            .debug_selector(|| "session-loader-preview".into())
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(tone(0x181b20, 0xffffff))
+            .bg(tone(|s| s.history.background, 0x181b20, 0xffffff))
             .child(preview_header)
             .children(hits_panel)
             .child(events);
@@ -18687,10 +18734,10 @@ impl Workspace {
             .text_ellipsis()
             .px(px(14.))
             .border_1()
-            .border_color(rgb(0x4a8fdc))
+            .border_color(tone(|s| s.primary_bg, 0x4a8fdc, 0x4a8fdc))
             .rounded(px(8.))
-            .bg(rgb(0x347bc8))
-            .text_color(rgb(0xffffff))
+            .bg(tone(|s| s.primary_bg, 0x347bc8, 0x347bc8))
+            .text_color(tone(|s| s.primary_text, 0xffffff, 0xffffff))
             .text_size(px(12.))
             .child(ui_text(primary_label).normal_line_height());
         let primary = if can_submit {
@@ -18718,8 +18765,8 @@ impl Workspace {
             .gap(px(10.))
             .px(px(18.))
             .border_t_1()
-            .border_color(tone(0x343a44, 0xd9dee6))
-            .bg(tone(0x20242a, 0xf7f8fa))
+            .border_color(tone(|s| s.popover.border, 0x343a44, 0xd9dee6))
+            .bg(tone(|s| s.popover.background, 0x20242a, 0xf7f8fa))
             .child(
                 div()
                     .flex_1()
@@ -18736,7 +18783,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(10.))
-                            .text_color(tone(0xff8276, 0xa13d39))
+                            .text_color(tone(|s| s.popover.danger_text, 0xff8276, 0xa13d39))
                             .child(ui_text(error.clone()).normal_line_height())
                             .tooltip({
                                 let error = error.clone();
@@ -18748,7 +18795,7 @@ impl Workspace {
                             div()
                                 .id("session-loader-occupied")
                                 .text_size(px(10.))
-                                .text_color(tone(0xe5af52, 0x90601b))
+                                .text_color(tone(|s| s.popover.danger_text, 0xe5af52, 0x90601b))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -18764,7 +18811,7 @@ impl Workspace {
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_size(px(10.))
-                                .text_color(tone(0xe5af52, 0x90601b))
+                                .text_color(tone(|s| s.popover.danger_text, 0xe5af52, 0x90601b))
                                 .child(
                                     ui_text(self.locale.text(
                                         SESSION_LOADER_RUNNING_WARNING,
@@ -18776,9 +18823,10 @@ impl Workspace {
                     }),
             )
             .when(!state.history, |footer| footer.child(self.button(
-                div().id("session-loader-cancel").h(px(32.)).px(px(14.)).flex().items_center()
-                    .rounded(px(8.)).border_1().border_color(tone(0x424954, 0xcbd2dc))
-                    .text_color(tone(0xd9dde3, 0x394250)).bg(tone(0x292d33, 0xf1f3f6))
+                div().id("session-loader-cancel")
+            .debug_selector(|| "session-loader-cancel".into()).h(px(32.)).px(px(14.)).flex().items_center()
+                    .rounded(px(8.)).border_1().border_color(tone(|s| s.settings.secondary_btn_border, 0x424954, 0xcbd2dc))
+                    .text_color(tone(|s| s.settings.secondary_btn_text, 0xd9dde3, 0x394250)).bg(tone(|s| s.settings.secondary_btn_bg, 0x292d33, 0xf1f3f6))
                     .cursor_pointer().child(self.locale.text("取消", "Cancel")),
                 &self.dialog_controls[10], |this, window, cx| this.close_dialog(window, cx), cx,
             )).child(primary))
@@ -18812,8 +18860,16 @@ impl Workspace {
                     self.button(
                         div()
                             .id("session-history-close")
+            .debug_selector(|| "session-history-close".into())
                             .px(px(8.))
                             .py(px(5.))
+                            .when_some(theme.custom, |button, colors| {
+                                button.rounded(px(8.)).border_1()
+                                    .border_color(rgba(colors.settings.secondary_btn_border))
+                                    .bg(rgba(colors.settings.secondary_btn_bg))
+                                    .text_color(rgba(colors.settings.secondary_btn_text))
+                                    .hover(move |style| style.bg(rgba(colors.settings.secondary_btn_hover_bg)))
+                            })
                             .cursor_pointer()
                             .child(self.locale.text(
                                 "关闭会话历史",
@@ -18844,20 +18900,20 @@ impl Workspace {
                 .rounded(px(6.))
                 .text_size(px(11.))
                 .text_color(if active {
-                    rgb(0xffffff)
+                    tone(|s| s.popover.selected_text, 0xffffff, 0xffffff)
                 } else {
-                    tone(0x8d96a3, 0x5b6675)
+                    tone(|s| s.popover.muted, 0x8d96a3, 0x5b6675)
                 })
                 .bg(if active {
-                    rgb(0x347bc8)
+                    tone(|s| s.popover.selected_bg, 0x347bc8, 0x347bc8)
                 } else {
                     rgba(0x00000000)
                 })
                 .when(!active, |tab| {
                     tab.hover(move |style| {
                         style
-                            .text_color(tone(0xd9dde3, 0x394250))
-                            .bg(wash(0xffffff0d, 0x30415712))
+                            .text_color(tone(|s| s.popover.text, 0xd9dde3, 0x394250))
+                            .bg(wash(|s| s.popover.hover_bg, 0xffffff0d, 0x30415712))
                     })
                 })
                 .cursor_pointer()
@@ -18877,9 +18933,9 @@ impl Workspace {
                 .gap(px(4.))
                 .p(px(3.))
                 .border_1()
-                .border_color(tone(0x39404b, 0xcbd2dc))
+                .border_color(tone(|s| s.popover.border, 0x39404b, 0xcbd2dc))
                 .rounded(px(9.))
-                .bg(tone(0x16191e, 0xeef1f5))
+                .bg(tone(|s| s.settings.card_muted_bg, 0x16191e, 0xeef1f5))
                 .child(provider_tab(
                     "claude-code",
                     "Claude Code",
@@ -18905,8 +18961,8 @@ impl Workspace {
             .gap(px(10.))
             .px(px(18.))
             .border_b_1()
-            .border_color(tone(0x343a44, 0xd9dee6))
-            .bg(tone(0x20242a, 0xf7f8fa))
+            .border_color(tone(|s| s.popover.border, 0x343a44, 0xd9dee6))
+            .bg(tone(|s| s.popover.background, 0x20242a, 0xf7f8fa))
             .child(
                 div()
                     .flex_1()
@@ -18946,7 +19002,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(10.))
-                            .text_color(tone(0x8d96a3, 0x5b6675))
+                            .text_color(tone(|s| s.popover.muted, 0x8d96a3, 0x5b6675))
                             .child(
                                 ui_text(if state.history {
                                     target_title
@@ -18975,12 +19031,12 @@ impl Workspace {
                         .rounded(px(7.))
                         .text_size(px(20.))
                         .line_height(relative(1.))
-                        .text_color(tone(0x9fa7b3, 0x5b6675))
+                        .text_color(tone(|s| s.popover.muted, 0x9fa7b3, 0x5b6675))
                         .cursor_pointer()
                         .hover(move |style| {
                             style
-                                .text_color(rgb(0xffffff))
-                                .bg(wash(0xffffff12, 0xe9edf2ff))
+                                .text_color(tone(|s| s.popover.text, 0xffffff, 0xffffff))
+                                .bg(wash(|s| s.popover.hover_bg, 0xffffff12, 0xe9edf2ff))
                         })
                         .child("×"),
                     &self.dialog_controls[0],
@@ -18991,6 +19047,7 @@ impl Workspace {
 
         let panel = div()
             .id("session-loader-dialog")
+            .debug_selector(|| "session-loader-dialog".into())
             .w(px(panel_width))
             .h(px(panel_height))
             .flex()
@@ -18998,14 +19055,14 @@ impl Workspace {
             .overflow_hidden()
             .rounded(px(16.))
             .border_1()
-            .border_color(tone(0x3b424d, 0xcbd2dc))
-            .bg(tone(0x1a1d22, 0xffffff))
-            .text_color(tone(0xe8ebf0, 0x2d3542))
-            .shadow(vec![if dark {
+            .border_color(tone(|s| s.popover.border, 0x3b424d, 0xcbd2dc))
+            .bg(tone(|s| s.popover.background, 0x1a1d22, 0xffffff))
+            .text_color(tone(|s| s.popover.text, 0xe8ebf0, 0x2d3542))
+            .shadow(vec![theme.shadow(if dark {
                 shadow(0x000000, 0.48, 28., 90.)
             } else {
                 shadow(0x283445, 0.23, 26., 80.)
-            }])
+            })])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(body)
@@ -19020,7 +19077,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .p(px(backdrop_pad))
-            .bg(wash(0x0f12177a, 0xe2e7ee9e))
+            .bg(wash(|s| s.popover.shadow, 0x0f12177a, 0xe2e7ee9e))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -19190,7 +19247,7 @@ impl Workspace {
             _ => None,
         };
         let blocked = self.fork_repair_blocked_reason(id, node);
-        let dark = self.wiring_dark();
+        let theme = tabs_ui::DialogColors::from(self.skin().as_ref());
         let action = |remove: bool, cx: &mut Context<Self>| {
             let (role, label) = if remove {
                 ("remove", "移除节点…")
@@ -19203,7 +19260,7 @@ impl Workspace {
                 label,
                 blocked,
                 retry_pending,
-                dark,
+                theme,
             );
             let button = measure_card_action(button, action_bounds);
             if blocked.is_some() || retry_pending {
@@ -19229,7 +19286,7 @@ impl Workspace {
             error,
             action(false, cx).into_any_element(),
             action(true, cx).into_any_element(),
-            dark,
+            theme,
         ))
     }
 
@@ -19239,12 +19296,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let dark = self.wiring_dark();
+        let theme = tabs_ui::DialogColors::from(self.skin().as_ref());
         let (title, description, hint) = state.copy(self.locale);
         let input = state.input.read(cx);
         let focused = input.focus.is_focused(window);
         let count = trim_name(&input.text).chars().count();
         let input = div()
+            .debug_selector(|| "fork-dialog-input".into())
             .w_full()
             .h(px(38.))
             .flex()
@@ -19254,48 +19312,49 @@ impl Workspace {
             .rounded(px(9.))
             .border_1()
             .border_color(if focused {
-                rgb(0x5b9de9)
-            } else if dark {
-                rgb(0x414752)
+                theme.rgb(|s| s.input.focus_border, 0x5b9de9, 0x5b9de9)
             } else {
-                rgb(0xccd2dc)
+                theme.rgb(|s| s.input.border, 0x414752, 0xccd2dc)
             })
             .when(focused, |input| {
                 input.shadow(vec![BoxShadow {
-                    color: rgba(0x5b9de929).into(),
+                    color: theme
+                        .rgba(|s| s.input.focus_ring, 0x5b9de929, 0x5b9de929)
+                        .into(),
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(3.),
                 }])
             })
-            .bg(if dark { rgb(0x15171a) } else { rgb(0xf8f9fb) })
+            .bg(theme.rgb(|s| s.input.background, 0x15171a, 0xf8f9fb))
             .when_else(
                 state.submitting,
                 |field| {
                     field.child(
                         div()
                             .truncate()
-                            .text_color(if dark { rgb(0xf2f3f5) } else { rgb(0x252b36) })
+                            .text_color(theme.rgb(|s| s.input.text, 0xf2f3f5, 0x252b36))
                             .child(input.text.clone()),
                     )
                 },
                 |field| field.child(state.input.clone()),
             );
-        let close = fork_dialog_close(dark);
+        let close = fork_dialog_close(theme);
         let cancel = fork_dialog_button(
             "fork-dialog-cancel",
             self.locale.text("取消", "Cancel"),
             false,
             state.submitting,
-            dark,
+            theme,
         );
         let confirm = fork_dialog_button(
             "fork-dialog-confirm",
             self.locale.text("创建分支", "Create branch"),
             true,
             state.submitting,
-            dark,
-        );
+            theme,
+        )
+        .debug_selector(|| "fork-dialog-confirm".into());
         let (close, cancel, confirm) = if state.submitting {
             (close.opacity(0.55).cursor_default(), cancel, confirm)
         } else {
@@ -19326,7 +19385,7 @@ impl Workspace {
                 cancel.into_any_element(),
                 confirm.into_any_element(),
             ),
-            dark,
+            theme,
         );
         tabs_ui::dialog_overlay("fork-dialog-backdrop")
             .bg(rgba(0x00000070))
@@ -19351,19 +19410,34 @@ impl Workspace {
             return Some(self.render_session_loader(state, window, cx));
         }
         if let Some(dialog) = &self.dialog {
+            let theme = tabs_ui::DialogColors::from(self.skin().as_ref());
+            let rename_field = |input: &Entity<RenameInput>| {
+                if theme.custom.is_some() {
+                    let state = input.read(cx);
+                    tabs_ui::rename_input_wrap(state.focus.is_focused(window), theme)
+                        .child(input.clone())
+                        .child(tabs_ui::rename_counter(
+                            state.text.encode_utf16().count(),
+                            theme,
+                        ))
+                        .into_any_element()
+                } else {
+                    input.clone().into_any_element()
+                }
+            };
             let (title, body, confirm, show_cancel, disabled): (SharedString, _, SharedString, _, _) = match dialog {
                 TabDialog::SessionLoader(_) | TabDialog::Branch(_) => unreachable!("specialized dialog rendered above"),
                 TabDialog::RenameTask { task_id, input, empty_submitted, failure } => {
                     let value = trim_name(&input.read(cx).text);
                     let error = if *empty_submitted && value.is_empty() { Some("工作台名称不能为空".into()) }
                         else { self.task_rename_error(task_id, value).or_else(|| failure.as_ref().filter(|(title, _)| title == value).map(|(_, message)| message.clone())) };
-                    let mut body = tabs_ui::dialog_body(self.skin().as_ref()).child(input.clone());
-                    if let Some(error) = &error { body = body.child(tabs_ui::dialog_error(error.clone(), self.skin().as_ref())); }
+                    let mut body = tabs_ui::dialog_body(theme).child(rename_field(input));
+                    if let Some(error) = &error { body = body.child(tabs_ui::dialog_error(error.clone(), theme)); }
                     ("重命名".into(), body, "确定".into(), true, error.is_some() && !value.is_empty())
                 }
                 TabDialog::RemoveWorkspace { name, .. } => (
                     "移出工作空间".into(),
-                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(format!(
+                    tabs_ui::dialog_body(theme).child(ui_text(format!(
                         "移出 \"{name}\" 会关闭该空间下的事项和终端会话，本地文件保持原样。 是否继续？"
                     )).pre_line()),
                     "移出".into(),
@@ -19372,7 +19446,7 @@ impl Workspace {
                 ),
                 TabDialog::DeleteTask { title, .. } => (
                     self.locale.text("提示", "Notice").into(),
-                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(match self.locale {
+                    tabs_ui::dialog_body(theme).child(ui_text(match self.locale {
                         InterfaceLocale::Chinese => format!("删除 \"{title}\" 会丢失该事项下所有终端会话，但不会删除本地目录。 是否继续？"),
                         InterfaceLocale::English => format!("Deleting \"{title}\" discards every terminal session in this task, but does not delete the local directory. Continue?"),
                     }).pre_line()),
@@ -19385,7 +19459,7 @@ impl Workspace {
                     let (title, body, confirm) = state.copy();
                     (
                         title.into(),
-                        tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(body).pre_line()),
+                        tabs_ui::dialog_body(theme).child(ui_text(body).pre_line()),
                         confirm.into(),
                         true,
                         false,
@@ -19394,9 +19468,9 @@ impl Workspace {
                 TabDialog::Rename { scene_id, input } => {
                     let value = trim_name(&input.read(cx).text);
                     let error = self.rename_error(scene_id, value);
-                    let mut body = tabs_ui::dialog_body(self.skin().as_ref()).child(input.clone());
+                    let mut body = tabs_ui::dialog_body(theme).child(rename_field(input));
                     if let Some(error) = &error {
-                        body = body.child(tabs_ui::dialog_error(error.clone(), self.skin().as_ref()));
+                        body = body.child(tabs_ui::dialog_error(error.clone(), theme));
                     }
                     (
                         "重命名标签页".into(),
@@ -19408,11 +19482,11 @@ impl Workspace {
                 }
                 TabDialog::RenameSession { input, failure, .. } => {
                     let value = trim_name(&input.read(cx).text);
-                    let mut body = tabs_ui::dialog_body(self.skin().as_ref()).child(input.clone());
+                    let mut body = tabs_ui::dialog_body(theme).child(rename_field(input));
                     if failure.as_deref() == Some(value) {
                         body = body.child(tabs_ui::dialog_error(
                             self.locale.text("重命名失败，请稍后重试", "Could not rename the session. Try again."),
-                            self.skin().as_ref(),
+                            theme,
                         ));
                     }
                     (
@@ -19482,7 +19556,7 @@ impl Workspace {
                     };
                     (
                         if *is_last { self.locale.text("提示", "Notice") } else { self.locale.text("关闭画布", "Close canvas") }.into(),
-                        tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(text).pre_line()),
+                        tabs_ui::dialog_body(theme).child(ui_text(text).pre_line()),
                         if *is_last {
                             self.locale.text(LAST_TAB_CONFIRM, "Got it")
                         } else {
@@ -19494,14 +19568,14 @@ impl Workspace {
                 }
                 TabDialog::CloseSession { body, .. } => (
                     STOP_SESSION.into(),
-                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(body.clone()).pre_line()),
+                    tabs_ui::dialog_body(theme).child(ui_text(body.clone()).pre_line()),
                     STOP_SESSION.into(),
                     true,
                     false,
                 ),
                 TabDialog::EndStorageProcess { .. } => (
                     self.locale.text(STOP_SESSION, "Stop session").into(),
-                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(self.locale.text(
+                    tabs_ui::dialog_body(theme).child(ui_text(self.locale.text(
                         "停止后，原卡片和已保存的历史会保留。尚未写入的输出将丢失。",
                         "The card and saved history will be kept. Output that has not been written will be lost.",
                     )).pre_line()),
@@ -19511,7 +19585,7 @@ impl Workspace {
                 ),
                 TabDialog::LastSession { .. } => (
                     self.locale.text("提示", "Notice").into(),
-                    tabs_ui::dialog_body(self.skin().as_ref()).child(ui_text(last_tab_body(self.locale)).pre_line()),
+                    tabs_ui::dialog_body(theme).child(ui_text(last_tab_body(self.locale)).pre_line()),
                     self.locale.text(LAST_TAB_CONFIRM, "Got it").into(),
                     false,
                     false,
@@ -19525,6 +19599,7 @@ impl Workspace {
                         } else {
                             rgba(0x000000a6)
                         })
+                        .when_some(theme.custom, |body, colors| body.text_color(rgba(colors.popover.text)))
                         .text_size(px(13.))
                         .line_height(relative(1.5))
                         .flex()
@@ -19543,7 +19618,7 @@ impl Workspace {
                                 .child(self.remove_scope_choice(node, RemoveScope::NodeOnly, *scope, dark, cx))
                                 .child(self.remove_scope_choice(branch, RemoveScope::NodeAndDescendants, *scope, dark, cx))
                         }))
-                        .children(text.warning.map(|warning| div().mb(px(12.)).text_color(rgb(0xe7aa65)).child(ui_text(warning))));
+                        .children(text.warning.map(|warning| div().mb(px(12.)).text_color(theme.rgb(|s| s.popover.danger_text, 0xe7aa65, 0xe7aa65)).child(ui_text(warning))));
                     (text.title.into(), body, text.confirm.into(), true, false)
                 }
             };
@@ -19559,25 +19634,14 @@ impl Workspace {
                     "取消"
                 };
                 footer = footer.child(self.button(
-                    tabs_ui::dialog_button(
-                        "dialog-cancel",
-                        cancel,
-                        false,
-                        false,
-                        self.skin().as_ref(),
-                    ),
+                    tabs_ui::dialog_button("dialog-cancel", cancel, false, false, theme),
                     &self.dialog_controls[n - 2],
                     |this, window, cx| this.close_dialog(window, cx),
                     cx,
                 ));
             }
-            let confirm_button = tabs_ui::dialog_button(
-                "dialog-confirm",
-                confirm,
-                true,
-                disabled,
-                self.skin().as_ref(),
-            );
+            let confirm_button =
+                tabs_ui::dialog_button("dialog-confirm", confirm, true, disabled, theme);
             footer = footer.child(if disabled {
                 confirm_button
             } else {
@@ -19599,27 +19663,24 @@ impl Workspace {
                     )
                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
-                        tabs_ui::dialog_panel(
-                            f32::from(window.viewport_size().width),
-                            self.skin().as_ref(),
-                        )
-                        .id("tab-dialog-panel")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            tabs_ui::dialog_header()
-                                .child(tabs_ui::dialog_title(title, self.skin().as_ref()).when(
-                                    matches!(dialog, TabDialog::RemoveSession { .. }),
-                                    |title| title.min_w_0().whitespace_normal(),
-                                ))
-                                .child(self.button(
-                                    tabs_ui::dialog_close("dialog-close", self.skin().as_ref()),
-                                    &self.dialog_controls[0],
-                                    |this, window, cx| this.close_dialog(window, cx),
-                                    cx,
-                                )),
-                        )
-                        .child(body)
-                        .child(footer),
+                        tabs_ui::dialog_panel(f32::from(window.viewport_size().width), theme)
+                            .id("tab-dialog-panel")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                tabs_ui::dialog_header()
+                                    .child(tabs_ui::dialog_title(title, theme).when(
+                                        matches!(dialog, TabDialog::RemoveSession { .. }),
+                                        |title| title.min_w_0().whitespace_normal(),
+                                    ))
+                                    .child(self.button(
+                                        tabs_ui::dialog_close("dialog-close", theme),
+                                        &self.dialog_controls[0],
+                                        |this, window, cx| this.close_dialog(window, cx),
+                                        cx,
+                                    )),
+                            )
+                            .child(body)
+                            .child(footer),
                     )
                     .into_any_element(),
             );
@@ -19771,7 +19832,7 @@ impl Workspace {
                             .id("workspace-menu-remove")
                             .mt(px(4.))
                             .border_t_1()
-                            .border_color(rgb(0xeceef2))
+                            .border_color(custom_menu.map_or(rgb(0xeceef2), |colors| colors.border))
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -19877,7 +19938,7 @@ impl Workspace {
                         menu_item("task-delete", self.locale.text("删除", "Delete"), "trash-2")
                             .mt(px(4.))
                             .border_t_1()
-                            .border_color(rgb(0xeceef2))
+                            .border_color(custom_menu.map_or(rgb(0xeceef2), |colors| colors.border))
                             .text_color(danger),
                         &controls[2],
                         move |this, window, cx| {
@@ -19969,7 +20030,9 @@ impl Workspace {
                         tabs_ui::overflow_item(SharedString::from(format!("hidden-{id}")), active)
                             .when_some(custom_menu, |item, colors| {
                                 item.bg(if active { colors.active_bg } else { rgba(0) })
-                                    .hover(move |style| style.bg(colors.hover))
+                                    .when(!active, |item| {
+                                        item.hover(move |style| style.bg(colors.hover))
+                                    })
                             })
                             .child(
                                 tabs_ui::overflow_title(self.scene_title(scene), active).when_some(
@@ -22144,12 +22207,11 @@ impl Render for Workspace {
                         actions,
                         &skin,
                         unread,
-                        Self::session_provider_mark_skinned(
+                        Self::session_provider_mark(
                             id,
                             node.and_then(|node| node["currentMode"].as_str()),
                             self.locale,
                             skin.card_header_is_dark(),
-                            skin.is_custom.then_some(skin.card_states.provider_mark),
                         ),
                         header_loading,
                         node.filter(|_| !in_split)
@@ -22272,9 +22334,9 @@ impl Render for Workspace {
                                 })
                                 .map(|view| div().absolute().inset_0().child(view.clone())),
                         )
-                        .children(
-                            fork_progress.map(|progress| fork_progress_body(progress, now, dark)),
-                        )
+                        .children(fork_progress.map(|progress| {
+                            fork_progress_body(progress, now, self.skin().as_ref())
+                        }))
                         .children(self.deferred_card(id).map(|card| {
                             self.render_deferred_recovery_card(id, card, width, window, cx)
                         }))
@@ -22761,7 +22823,7 @@ impl Render for Workspace {
                 self.fork_readiness
                     .as_deref()
                     .filter(|_| self.dialog.is_none())
-                    .map(|message| fork_readiness_toast(message, dark)),
+                    .map(|message| fork_readiness_toast(message, self.skin().as_ref())),
             )
             .children(window_overlay)
             .children(self.project_instructions_overlay(window, cx))
@@ -25858,19 +25920,20 @@ fn set_branch_input_colors(input: &mut RenameInput, dark: bool) {
 }
 
 /// `.branch-dialog__field small`: `n/64`, bottom-right of the input wrapper.
-fn fork_dialog_name_counter(count: usize, dark: bool) -> Div {
+fn fork_dialog_name_counter(count: usize, theme: impl Into<tabs_ui::DialogColors>) -> Div {
+    let theme = theme.into();
     div()
         .absolute()
         .right(px(10.))
         .bottom(px(12.))
-        .text_color(if dark { rgb(0x747b86) } else { rgb(0x8c95a3) })
+        .text_color(theme.rgb(|s| s.input.placeholder, 0x747b86, 0x8c95a3))
         .text_size(px(12.))
         .child(format!("{count}/{FORK_NAME_LIMIT}"))
 }
 
 /// `.branch-worktree-card input` (dark accent `#5b9de9`, light `#458bd7`).
-fn fork_worktree_radio(selected: bool, dark: bool) -> Div {
-    let accent = if dark { 0x5b9de9 } else { 0x458bd7 };
+fn fork_worktree_radio(selected: bool, theme: tabs_ui::DialogColors) -> Div {
+    let accent = theme.rgb(|s| s.accent, 0x5b9de9, 0x458bd7);
     div()
         .flex_none()
         .mt(px(2.))
@@ -25881,12 +25944,12 @@ fn fork_worktree_radio(selected: bool, dark: bool) -> Div {
         .rounded_full()
         .border_1()
         .border_color(if selected {
-            rgb(accent)
+            accent
         } else {
-            rgb(if dark { 0x5a616c } else { 0xb4bcc8 })
+            theme.rgb(|s| s.input.border, 0x5a616c, 0xb4bcc8)
         })
         .when(selected, |radio| {
-            radio.child(div().size(px(6.)).rounded_full().bg(rgb(accent)))
+            radio.child(div().size(px(6.)).rounded_full().bg(accent))
         })
 }
 
@@ -25897,35 +25960,29 @@ fn fork_worktree_card(
     title: &'static str,
     hint: &str,
     note: Option<&'static str>,
-    dark: bool,
+    theme: impl Into<tabs_ui::DialogColors>,
 ) -> Div {
-    let border = if selected {
-        if dark { 0x5b9de9 } else { 0x458bd7 }
-    } else if dark {
-        0x343942
+    let theme = theme.into();
+    let (border, background) = if selected {
+        (
+            theme.rgb(|s| s.active_card_border, 0x5b9de9, 0x458bd7),
+            theme.rgba(|s| s.active_card_bg, 0x5b9de917, 0xeef6ffff),
+        )
     } else {
-        0xd8dde5
-    };
-    let background = if selected {
-        if dark {
-            rgba(0x5b9de917)
-        } else {
-            rgb(0xeef6ff)
-        }
-    } else if dark {
-        rgb(0x181a1e)
-    } else {
-        rgb(0xf7f8fa)
+        (
+            theme.rgb(|s| s.popover.border, 0x343942, 0xd8dde5),
+            theme.rgb(|s| s.settings.card_bg, 0x181a1e, 0xf7f8fa),
+        )
     };
     let card = div()
         .flex()
         .gap(px(10.))
         .p(px(12.))
         .border_1()
-        .border_color(rgb(border))
+        .border_color(border)
         .rounded(px(10.))
         .bg(background)
-        .child(fork_worktree_radio(selected, dark).when(disabled, |radio| radio.opacity(0.55)))
+        .child(fork_worktree_radio(selected, theme).when(disabled, |radio| radio.opacity(0.55)))
         .child(
             div()
                 .flex()
@@ -25940,14 +25997,14 @@ fn fork_worktree_card(
                 )
                 .child(
                     div()
-                        .text_color(if dark { rgb(0x8f96a1) } else { rgb(0x737b89) })
+                        .text_color(theme.rgb(|s| s.popover.muted, 0x8f96a1, 0x737b89))
                         .text_size(px(11.))
                         .child(ui_text(hint.to_owned()))
                         .when(disabled, |hint| hint.opacity(0.55)),
                 )
                 .children(note.map(|note| {
                     div()
-                        .text_color(if dark { rgb(0xe6a44a) } else { rgb(0x95591d) })
+                        .text_color(theme.rgb(|s| s.popover.muted, 0xe6a44a, 0x95591d))
                         .text_size(px(11.))
                         .whitespace_normal()
                         .child(ui_text(note))
@@ -25972,14 +26029,15 @@ fn fork_dialog_panel(
     submitting: bool,
     error: Option<&str>,
     so: (AnyElement, AnyElement, AnyElement, AnyElement),
-    dark: bool,
+    theme: impl Into<tabs_ui::DialogColors>,
 ) -> Div {
+    let theme = theme.into();
     let (close, input, cancel, confirm) = so;
     let panel_width = 520.0_f32.min((f32::from(viewport_width) - 48.0).max(0.0));
     // `.branch-dialog__header p`: #9298a3 dark, #737b89 light.
-    let muted = if dark { 0x9298a3 } else { 0x737b89 };
+    let muted = theme.rgb(|s| s.popover.muted, 0x9298a3, 0x737b89);
     // `.branch-dialog__field` / `legend`: #c9cdd4 dark, #4c5564 light.
-    let label = if dark { 0xc9cdd4 } else { 0x4c5564 };
+    let label = theme.rgb(|s| s.popover.text, 0xc9cdd4, 0x4c5564);
     let header = div()
         .flex()
         .items_start()
@@ -26000,7 +26058,7 @@ fn fork_dialog_panel(
                 .child(
                     div()
                         .mt(px(6.))
-                        .text_color(rgb(muted))
+                        .text_color(muted)
                         .text_size(px(12.))
                         .line_height(relative(1.45))
                         .child(ui_text(description.to_owned())),
@@ -26013,7 +26071,7 @@ fn fork_dialog_panel(
         .flex_col()
         .gap(px(7.))
         .mt(px(20.))
-        .text_color(rgb(label))
+        .text_color(label)
         .text_size(px(12.))
         .child(div().child(locale.text(FORK_DIALOG_NAME, "Branch name")))
         .child(
@@ -26021,7 +26079,7 @@ fn fork_dialog_panel(
                 .relative()
                 .w_full()
                 .child(input)
-                .child(fork_dialog_name_counter(count, dark)),
+                .child(fork_dialog_name_counter(count, theme)),
         );
     let worktrees = div()
         .flex()
@@ -26031,7 +26089,7 @@ fn fork_dialog_panel(
         .child(
             div()
                 .mb(px(8.))
-                .text_color(rgb(label))
+                .text_color(label)
                 .text_size(px(12.))
                 .child(locale.text(FORK_WORKTREE_SECTION, "Working directory")),
         )
@@ -26041,7 +26099,7 @@ fn fork_dialog_panel(
             locale.text(FORK_USE_CURRENT_WORKTREE, "Use current worktree"),
             current_hint,
             None,
-            dark,
+            theme,
         ))
         .child(fork_worktree_card(
             new_worktree,
@@ -26052,23 +26110,24 @@ fn fork_dialog_panel(
                 "Create an isolated Git worktree for parallel work",
             ),
             (!new_worktree).then_some(new_worktree_disabled),
-            dark,
+            theme,
         ));
     let mut panel = div()
+        .debug_selector(|| "fork-dialog-panel".into())
         .flex()
         .flex_col()
         .w(px(panel_width))
         .p(px(20.))
         .border_1()
-        .border_color(if dark { rgb(0x343942) } else { rgb(0xd7dbe2) })
+        .border_color(theme.rgb(|s| s.popover.border, 0x343942, 0xd7dbe2))
         .rounded(px(16.))
-        .text_color(if dark { rgb(0xe8eaed) } else { rgb(0x252b36) })
-        .bg(if dark { rgb(0x1d1f23) } else { rgb(0xffffff) })
-        .shadow(vec![if dark {
+        .text_color(theme.rgb(|s| s.popover.text, 0xe8eaed, 0x252b36))
+        .bg(theme.rgb(|s| s.popover.background, 0x1d1f23, 0xffffff))
+        .shadow(vec![theme.shadow(if theme.dark {
             shadow(0x000000, 0.46, 24., 40.)
         } else {
             shadow(0x232b38, 0.2, 24., 35.)
-        }])
+        })])
         .child(header)
         .child(field)
         .child(worktrees);
@@ -26076,7 +26135,7 @@ fn fork_dialog_panel(
         panel = panel.child(
             div()
                 .mt(px(12.))
-                .text_color(if dark { rgb(0xff8276) } else { rgb(0xd94238) })
+                .text_color(theme.rgb(|s| s.popover.danger_text, 0xff8276, 0xd94238))
                 .text_size(px(12.))
                 .child(ui_text(error.to_owned())),
         );
@@ -26085,7 +26144,7 @@ fn fork_dialog_panel(
         panel = panel.child(
             div()
                 .mt(px(12.))
-                .text_color(if dark { rgb(0x8ebcf4) } else { rgb(0x2b6cb8) })
+                .text_color(theme.rgb(|s| s.accent, 0x8ebcf4, 0x2b6cb8))
                 .text_size(px(12.))
                 .child(locale.text(FORK_DIALOG_CREATING, "Creating branch…")),
         );
@@ -26102,7 +26161,8 @@ fn fork_dialog_panel(
 }
 
 /// `.branch-dialog__header button`: the frozen 22px `×` close affordance.
-fn fork_dialog_close(dark: bool) -> Stateful<Div> {
+fn fork_dialog_close(theme: impl Into<tabs_ui::DialogColors>) -> Stateful<Div> {
+    let theme = theme.into();
     div()
         .id("fork-dialog-close")
         .flex_none()
@@ -26111,11 +26171,11 @@ fn fork_dialog_close(dark: bool) -> Stateful<Div> {
         .justify_center()
         .px(px(6.))
         .py(px(1.))
-        .text_color(if dark { rgb(0xa5abb4) } else { rgb(0x737b89) })
+        .text_color(theme.rgb(|s| s.popover.muted, 0xa5abb4, 0x737b89))
         .text_size(px(22.))
         .line_height(relative(1.))
         .cursor_pointer()
-        .hover(move |style| style.text_color(if dark { rgb(0xa5abb4) } else { rgb(0x252b36) }))
+        .hover(move |style| style.text_color(theme.rgb(|s| s.popover.text, 0xa5abb4, 0x252b36)))
         .child("×")
 }
 
@@ -26125,18 +26185,21 @@ fn fork_dialog_button(
     label: &'static str,
     primary: bool,
     disabled: bool,
-    dark: bool,
+    theme: impl Into<tabs_ui::DialogColors>,
 ) -> Stateful<Div> {
+    let theme = theme.into();
     let (border, text, background) = if primary {
         (
-            rgb(if dark { 0x4b8edc } else { 0x347bc8 }),
-            rgb(0xffffff),
-            rgb(0x347bc8),
+            theme.rgb(|s| s.primary_bg, 0x4b8edc, 0x347bc8),
+            theme.rgb(|s| s.primary_text, 0xffffff, 0xffffff),
+            theme.rgb(|s| s.primary_bg, 0x347bc8, 0x347bc8),
         )
-    } else if dark {
-        (rgb(0x3b414a), rgb(0xd9dce1), rgb(0x26292e))
     } else {
-        (rgb(0xccd2dc), rgb(0x394250), rgb(0xf4f5f7))
+        (
+            theme.rgb(|s| s.settings.secondary_btn_border, 0x3b414a, 0xccd2dc),
+            theme.rgb(|s| s.settings.secondary_btn_text, 0xd9dce1, 0x394250),
+            theme.rgb(|s| s.settings.secondary_btn_bg, 0x26292e, 0xf4f5f7),
+        )
     };
     let button = div()
         .id(id)
@@ -26157,7 +26220,17 @@ fn fork_dialog_button(
     if disabled {
         button.opacity(0.55).cursor(CursorStyle::Arrow)
     } else {
-        button.cursor_pointer()
+        button
+            .cursor_pointer()
+            .when_some(theme.custom, |button, colors| {
+                button.hover(move |style| {
+                    if primary {
+                        style.border_color(rgba(colors.accent))
+                    } else {
+                        style.bg(rgba(colors.settings.secondary_btn_hover_bg))
+                    }
+                })
+            })
     }
 }
 
@@ -26170,7 +26243,7 @@ fn fork_failure_body(
     retry_error: Option<&str>,
     retry: AnyElement,
     remove: AnyElement,
-    dark: bool,
+    theme: tabs_ui::DialogColors,
 ) -> Div {
     div()
         .flex_1()
@@ -26182,8 +26255,8 @@ fn fork_failure_body(
         .justify_center()
         .gap(px(14.))
         .p(px(28.))
-        .bg(if dark { rgb(0x181a1e) } else { rgb(0xf7f8fa) })
-        .text_color(if dark { rgb(0xd9dce2) } else { rgb(0x333b48) })
+        .bg(theme.rgb(|s| s.popover.background, 0x181a1e, 0xf7f8fa))
+        .text_color(theme.rgb(|s| s.popover.text, 0xd9dce2, 0x333b48))
         .text_center()
         .child(
             div()
@@ -26204,7 +26277,11 @@ fn fork_failure_body(
                             div()
                                 .max_w(px(520.))
                                 .mt(px(8.))
-                                .text_color(if dark { rgb(0xf08a80) } else { rgb(0xd94238) })
+                                .text_color(theme.rgb(
+                                    |s| s.popover.danger_text,
+                                    0xf08a80,
+                                    0xd94238,
+                                ))
                                 .text_size(px(12.))
                                 .line_height(relative(1.5))
                                 .child(ui_text(error.to_owned()))
@@ -26228,8 +26305,9 @@ fn fork_failure_button(
     label: &'static str,
     blocked_reason: Option<&'static str>,
     pending: bool,
-    dark: bool,
+    theme: impl Into<tabs_ui::DialogColors>,
 ) -> Stateful<Div> {
+    let theme = theme.into();
     let button = div()
         .id(id)
         .flex_none()
@@ -26239,10 +26317,10 @@ fn fork_failure_button(
         .h(px(30.))
         .px(px(13.))
         .border_1()
-        .border_color(if dark { rgb(0x434955) } else { rgb(0xcbd1da) })
+        .border_color(theme.rgb(|s| s.settings.secondary_btn_border, 0x434955, 0xcbd1da))
         .rounded(px(7.))
-        .text_color(if dark { rgb(0xd9dce2) } else { rgb(0x333b48) })
-        .bg(if dark { rgb(0x282b31) } else { rgb(0xffffff) })
+        .text_color(theme.rgb(|s| s.settings.secondary_btn_text, 0xd9dce2, 0x333b48))
+        .bg(theme.rgb(|s| s.settings.secondary_btn_bg, 0x282b31, 0xffffff))
         .text_size(px(12.))
         .whitespace_nowrap()
         .child(ui_text(label).normal_line_height());
@@ -26259,7 +26337,13 @@ fn fork_failure_button(
 }
 
 /// `.fork-progress-overlay` and its interactive variant for provider prompts.
-fn fork_progress_body(progress: ForkProgressCopy, now: f64, dark: bool) -> Stateful<Div> {
+fn fork_progress_body(
+    progress: ForkProgressCopy,
+    now: f64,
+    theme: impl Into<tabs_ui::DialogColors>,
+) -> Stateful<Div> {
+    let theme = theme.into();
+    let accent = theme.rgb(|s| s.accent, 0x7eb1f2, 0x7eb1f2);
     let fill = progress.fraction.unwrap_or(0.);
     let animate = !reduced_motion();
     let spinner_size = if progress.interactive { 12. } else { 20. };
@@ -26268,7 +26352,7 @@ fn fork_progress_body(progress: ForkProgressCopy, now: f64, dark: bool) -> State
         .size(px(spinner_size))
         .rounded_full()
         .border_2()
-        .border_color(rgba(0x7eb1f247))
+        .border_color(theme.rgba(|s| s.popover.border, 0x7eb1f247, 0x7eb1f247))
         .relative()
         .child(
             canvas(
@@ -26297,7 +26381,7 @@ fn fork_progress_body(progress: ForkProgressCopy, now: f64, dark: bool) -> State
                         at(start + std::f32::consts::FRAC_PI_2),
                     );
                     if let Ok(arc) = arc.build() {
-                        window.paint_path(arc, rgb(0x7eb1f2));
+                        window.paint_path(arc, accent);
                     }
                     if animate {
                         window.request_animation_frame();
@@ -26309,7 +26393,7 @@ fn fork_progress_body(progress: ForkProgressCopy, now: f64, dark: bool) -> State
             .left(px(-2.))
             .size(px(spinner_size)),
         );
-    let content = fork_progress_panel(dark).child(spinner).child(
+    let content = fork_progress_panel(theme).child(spinner).child(
         div()
             .text_size(px(if progress.interactive { 11. } else { 16. }))
             .font_weight(FontWeight::BOLD)
@@ -26325,7 +26409,7 @@ fn fork_progress_body(progress: ForkProgressCopy, now: f64, dark: bool) -> State
     }
     let detail = |label: SharedString| {
         div()
-            .text_color(if dark { rgb(0xaebdd1) } else { rgb(0x60748d) })
+            .text_color(theme.rgb(|s| s.popover.muted, 0xaebdd1, 0x60748d))
             .text_size(px(11.))
             .line_height(relative(1.5))
             .child(ui_text(label))
@@ -26343,14 +26427,8 @@ fn fork_progress_body(progress: ForkProgressCopy, now: f64, dark: bool) -> State
                 .h(px(4.))
                 .overflow_hidden()
                 .rounded_full()
-                .bg(rgba(0x7eb1f229))
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(fill))
-                        .rounded_full()
-                        .bg(rgb(0x7eb1f2)),
-                )
+                .bg(theme.rgba(|s| s.popover.hover_bg, 0x7eb1f229, 0x7eb1f229))
+                .child(div().h_full().w(relative(fill)).rounded_full().bg(accent))
         }))
         .children(progress.counter.map(|counter| detail(counter.into())));
     div()
@@ -26362,31 +26440,21 @@ fn fork_progress_body(progress: ForkProgressCopy, now: f64, dark: bool) -> State
         .items_center()
         .justify_center()
         .p(px(24.))
-        .bg(if dark {
-            rgba(0x111214c7)
-        } else {
-            rgba(0xf6f9fdd1)
-        })
+        .bg(theme.rgba(|s| s.popover.shadow, 0x111214c7, 0xf6f9fdd1))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(content)
 }
 
-fn fork_progress_panel(dark: bool) -> Div {
-    let (border, foreground, background, shadow_color) = if dark {
-        (
-            rgba(0x78abef57),
-            rgb(0xe7eef9),
-            rgba(0x1d222bf5),
-            shadow(0x000000, 0.34, 16., 22.),
-        )
+fn fork_progress_panel(theme: impl Into<tabs_ui::DialogColors>) -> Div {
+    let theme = theme.into();
+    let border = theme.rgba(|s| s.popover.border, 0x78abef57, 0xc7d9f2ff);
+    let foreground = theme.rgb(|s| s.popover.text, 0xe7eef9, 0x23364f);
+    let background = theme.rgba(|s| s.popover.background, 0x1d222bf5, 0xfffffff7);
+    let panel_shadow = theme.shadow(if theme.dark {
+        shadow(0x000000, 0.34, 16., 22.)
     } else {
-        (
-            rgb(0xc7d9f2),
-            rgb(0x23364f),
-            rgba(0xfffffff7),
-            shadow(0x204470, 0.13, 16., 22.),
-        )
-    };
+        shadow(0x204470, 0.13, 16., 22.)
+    });
     div()
         .flex()
         .items_center()
@@ -26396,7 +26464,7 @@ fn fork_progress_panel(dark: bool) -> Div {
         .rounded(px(12.))
         .text_color(foreground)
         .bg(background)
-        .shadow(vec![shadow_color])
+        .shadow(vec![panel_shadow])
         .text_center()
 }
 
@@ -26496,6 +26564,200 @@ mod fork_surface_tests {
     }
 
     #[test]
+    fn branch_dialog_uses_readable_custom_cards_and_actions() {
+        use matou_native_core::skin_pack::contrast_ratio;
+
+        let skin = crate::skin_engine::test_warm_popover_skin();
+        let theme = skin.as_ref();
+        let mut card = fork_worktree_card(true, false, "Current worktree", "", None, theme);
+        assert_eq!(
+            card.style().background,
+            Some(rgba(skin.popover_card_active_bg()).into())
+        );
+        assert_eq!(
+            card.style().border_color,
+            Some(rgba(skin.popover_card_active_border()).into())
+        );
+        for (primary, bg, text) in [
+            (true, skin.popover_primary_bg(), skin.popover_primary_text()),
+            (
+                false,
+                skin.settings_ext.secondary_btn_bg,
+                skin.settings_ext.secondary_btn_text,
+            ),
+        ] {
+            let mut button = super::fork_dialog_button("test", "Action", primary, false, theme);
+            let style = button.style();
+            assert_eq!(style.background, Some(rgba(bg).into()));
+            assert_eq!(style.text.as_ref().unwrap().color, Some(rgba(text).into()));
+            assert!(contrast_ratio(text, bg) >= 4.5);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn custom_dialogs_lay_out_search_preview_and_actions_headlessly() {
+        use super::*;
+        use gpui::TestAppContext;
+        use matou_native_core::skin_pack::{InstallConflictPolicy, install_skin_pack};
+        use serde_json::json;
+
+        struct DialogPreview(Entity<Workspace>);
+        impl Render for DialogPreview {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |workspace, cx| {
+                    div()
+                        .size_full()
+                        .relative()
+                        .children(workspace.tab_overlay(window, cx))
+                })
+            }
+        }
+
+        let skin = crate::skin_engine::test_warm_popover_skin();
+        let root = std::env::temp_dir().join(format!("matou-test-dialog-{}", uuid::Uuid::new_v4()));
+        install_skin_pack(
+            &root,
+            "orbit",
+            skin.raw_validated_zip.as_deref().unwrap(),
+            InstallConflictPolicy::Reject,
+        )
+        .unwrap();
+        let config = ThemeConfig {
+            active_skin: Some("orbit".into()),
+            ..ThemeConfig::default()
+        };
+        let (_messages, events) = async_channel::unbounded();
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            DialogPreview(cx.new(|cx| {
+                let mut workspace = Workspace::with_launch_options(
+                    RuntimeCommands::for_test(), events, window, cx, None,
+                );
+                let loaded = workspace
+                    .skins
+                    .request(&config, window.appearance())
+                    .scan(&root, 1.);
+                assert!(matches!(
+                    workspace.skins.apply(loaded),
+                    SkinLoadOutcome::Ready { changed: true, .. }
+                ));
+                let hierarchy = json!({
+                    "scene": {
+                        "id": "scene", "taskId": "task", "name": "Canvas", "mode": "free",
+                        "titlePinned": false, "sortKey": "", "layoutRevision": 0,
+                        "createdAt": 0, "updatedAt": 0
+                    },
+                    "navigation": {
+                        "windowId": "test", "taskByWorkspace": {},
+                        "sceneByTask": {}, "sessionByScene": {}
+                    }
+                });
+                workspace.hierarchy = Some(serde_json::from_value(hierarchy).unwrap());
+                workspace.graph = json!({"nodes": [{
+                    "sessionId": "card", "sceneId": "scene", "currentMode": "claude-code",
+                    "title": "Saved session", "cwd": "/project", "historyProviderSessionId": "saved"
+                }]});
+                workspace.order.push("card".into());
+                workspace.open_session_loader_mode("card", true, window, cx);
+                let Some(TabDialog::SessionLoader(state)) = &mut workspace.dialog else {
+                    panic!("history dialog did not open");
+                };
+                state.error = None;
+                state.loading_detail = false;
+                state.first_event = Some(0);
+                state.total_events = 3;
+                state.events = [
+                    ("user", "Review the first draft"),
+                    ("assistant", "The draft is ready"),
+                    ("tool", "cargo check"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (kind, text))| {
+                    LoaderEvent::from_graph(&json!({"index": index, "kind": kind, "text": text}))
+                        .unwrap()
+                })
+                .collect();
+                state.reset_preview(&workspace.dialog_controls[1]);
+                workspace
+            }))
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        cx.simulate_resize(size(px(1200.), px(850.)));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        let panel = cx.debug_bounds("session-loader-dialog").unwrap();
+        let history_search = cx.debug_bounds("session-loader-content").unwrap();
+        let history_close = cx.debug_bounds("session-history-close").unwrap();
+        assert!(panel.contains(&history_search.center()));
+        assert!(panel.contains(&history_close.center()));
+        assert!(history_search.bottom() < history_close.top());
+        assert!(cx.debug_bounds("session-loader-filter").is_none());
+
+        cx.update(|window, app| {
+            let workspace = view.read(app).0.clone();
+            workspace.update(app, |workspace, cx| {
+                let Some(TabDialog::SessionLoader(state)) = &mut workspace.dialog else {
+                    unreachable!();
+                };
+                state.history = false;
+                state.sessions.push(
+                    LoaderSession::from_graph(&json!({
+                        "providerSessionId":"saved", "title":"Saved session", "cwd":"/project",
+                        "permissionMode":"default", "eventCount":3, "updatedAt":0
+                    }))
+                    .unwrap(),
+                );
+                cx.notify();
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
+        let filter = cx.debug_bounds("session-loader-filter").unwrap();
+        let preview = cx.debug_bounds("session-loader-preview").unwrap();
+        let search = cx.debug_bounds("session-loader-content").unwrap();
+        let cancel = cx.debug_bounds("session-loader-cancel").unwrap();
+        assert!(filter.right() <= preview.left());
+        assert!(preview.contains(&search.center()));
+        assert!(panel.contains(&cancel.center()) && cancel.top() >= preview.bottom());
+
+        cx.update(|window, app| {
+            let workspace = view.read(app).0.clone();
+            workspace.update(app, |workspace, cx| {
+                let input = cx.new(|cx| {
+                    let mut field = RenameInput::session_loader_search("New branch", cx);
+                    field.set_popover_skin(workspace.skin());
+                    field
+                });
+                workspace.dialog = Some(TabDialog::Branch(BranchDialog {
+                    scene_id: "scene".into(),
+                    session_id: "card".into(),
+                    source_title: "Saved session".into(),
+                    binding_id: None,
+                    placement: ForkPlacement::Child,
+                    worktree_mode: ForkWorktreeMode::Current,
+                    input,
+                    submission_key: "test".into(),
+                    submitting: false,
+                    reveal_owner: None,
+                    error: None,
+                }));
+                cx.notify();
+            });
+            window.refresh();
+            window.draw(app).clear();
+        });
+        let branch = cx.debug_bounds("fork-dialog-panel").unwrap();
+        let field = cx.debug_bounds("fork-dialog-input").unwrap();
+        let confirm = cx.debug_bounds("fork-dialog-confirm").unwrap();
+        assert!(branch.contains(&field.center()) && branch.contains(&confirm.center()));
+        assert!(field.bottom() < confirm.top());
+    }
+
+    #[test]
     fn branch_progress_panel_and_scrim_follow_the_workspace_theme() {
         for (dark, scrim, surface, border, text) in [
             (false, 0xf6f9fdd1, 0xfffffff7, 0xc7d9f2ff, 0x23364f),
@@ -26550,8 +26812,9 @@ mod fork_surface_tests {
 }
 
 /// `.fork-readiness-toast`: the frozen dark base rule and its light override.
-fn fork_readiness_toast(message: &str, dark: bool) -> Div {
-    let (border, text, background, shadow_color, shadow_alpha) = if dark {
+fn fork_readiness_toast(message: &str, theme: impl Into<tabs_ui::DialogColors>) -> Div {
+    let theme = theme.into();
+    let (border, text, background, shadow_color, shadow_alpha) = if theme.dark {
         (
             rgba(0x6faaf061),
             rgb(0xc7daf2),
@@ -26582,11 +26845,13 @@ fn fork_readiness_toast(message: &str, dark: bool) -> Div {
                 .px(px(14.))
                 .py(px(9.))
                 .border_1()
-                .border_color(border)
+                .border_color(theme.custom.map_or(border, |s| rgba(s.popover.border)))
                 .rounded(px(8.))
-                .text_color(text)
-                .bg(background)
-                .shadow(vec![shadow(shadow_color, shadow_alpha, 10., 28.)])
+                .text_color(theme.custom.map_or(text, |s| rgba(s.popover.text)))
+                .bg(theme
+                    .custom
+                    .map_or(background, |s| rgba(s.popover.background)))
+                .shadow(vec![theme.shadow(shadow(shadow_color, shadow_alpha, 10., 28.))])
                 .text_size(px(12.))
                 .line_height(relative(1.45))
                 .child(ui_text(message.to_owned())),
