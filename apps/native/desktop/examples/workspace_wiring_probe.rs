@@ -4904,6 +4904,10 @@ mod workspace {
     }
 
     pub(super) fn run() {
+        if let Some(output) = std::env::var_os("MATOU_README_POSTERS") {
+            readme_capture::render_posters(std::path::Path::new(&output)).unwrap();
+            return;
+        }
         if let Some(output) = std::env::var_os("MATOU_README_CAPTURE") {
             readme_capture::run(output.into());
             return;

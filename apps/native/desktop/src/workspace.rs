@@ -27,8 +27,8 @@ use matou_native_core::sessions::{
     InterfaceLocale, LocalePreference, current_interface_locale, read_locale_preference,
 };
 use matou_native_core::skin_pack::{
-    SKIN_EXTENSION, ThemeConfig, read_theme_config, skin_repair_prompt, skins_directory,
-    sync_skin_spec_doc, write_theme_config,
+    SKIN_EXTENSION, ThemeConfig, read_theme_config, seed_bundled_default_skins, skin_repair_prompt,
+    skins_directory, sync_skin_spec_doc, write_theme_config,
 };
 use matou_native_core::workspace_paths::WorkspacePathState;
 use matou_native_desktop::notification_sound::{ImportSoundError, NotificationSoundLibrary};
@@ -5139,6 +5139,9 @@ impl Workspace {
             |root| {
                 if let Err(error) = sync_skin_spec_doc(root) {
                     eprintln!("Write skin specification: {error}");
+                }
+                if let Err(error) = seed_bundled_default_skins(root) {
+                    eprintln!("Seed bundled skins: {error}");
                 }
                 read_theme_config(root).unwrap_or_else(|error| {
                     eprintln!("Read theme configuration: {error}");
@@ -22155,6 +22158,9 @@ impl Render for Workspace {
                                 .bottom_0()
                                 .right(px(-4.))
                                 .w(px(8.))
+                                .children(workspace_wiring::wiring_probe_bounds(format!(
+                                    "card-resize-handle-{id}"
+                                )))
                                 .cursor(CursorStyle::ResizeLeftRight)
                                 .occlude()
                                 .capture_any_mouse_down(move |event, window, cx| {

@@ -5590,6 +5590,17 @@ impl SettingsShell {
     }
 
     #[cfg(debug_assertions)]
+    #[allow(dead_code)]
+    pub(crate) fn probe_notification_focus(&self, control: &str, window: &mut Window) {
+        window.focus(match control {
+            "always" => &self.system_notification_always_toggle_focus,
+            "sound" => &self.notification_sound_toggle_focus,
+            "test" => &self.system_notification_test_focus,
+            _ => panic!("Unknown notification control"),
+        });
+    }
+
+    #[cfg(debug_assertions)]
     pub(crate) fn probe_scroll_provider_body(&self, window: &mut Window) {
         self.editor.as_ref().expect("provider editor open").body_scroll.scroll_to_bottom();
         window.refresh();

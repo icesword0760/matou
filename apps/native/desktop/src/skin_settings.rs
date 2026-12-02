@@ -1242,6 +1242,12 @@ pub(crate) fn action_shadow(color: u32) -> BoxShadow {
 }
 
 impl SkinSettings {
+    #[cfg(debug_assertions)]
+    #[allow(dead_code)]
+    pub(crate) fn probe_focus_button(&self, id: &str, window: &mut Window) {
+        window.focus(&self.button_focus.borrow()[&ElementId::from(SharedString::from(id.to_owned()))]);
+    }
+
     fn button(
         &self,
         skin: &ResolvedSkin,

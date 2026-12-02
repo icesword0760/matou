@@ -30,6 +30,9 @@ pub const MIN_CRITICAL_CONTRAST: f64 = 2.0;
 pub const REPAIRED_CONTRAST: f64 = 7.0;
 
 const MANIFEST_FILE: &str = "skin.json";
+const BUNDLED_SKINS_SEEDED_FILE: &str = "bundled-skins-seeded.json";
+const STARRY_NIGHT_ID: &str = "starry-night";
+const STARRY_NIGHT_PACK: &[u8] = include_bytes!("../assets/bundled-skins/starry-night.matouskin");
 
 /// Straight-alpha RGBA in the same byte order as the manifest's hex strings.
 #[derive(Clone, Copy)]
@@ -3009,6 +3012,54 @@ fn require_regular_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Seeds the bundled skin once per profile. The marker outlives the installed pack.
+/// Returns true only when a new pack was written.
+pub fn seed_bundled_default_skins(data_root: &Path) -> io::Result<bool> {
+    let _guard = SKIN_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let marker = data_root.join(BUNDLED_SKINS_SEEDED_FILE);
+    let mut seeded: Vec<String> =
+        match require_regular_file(&marker).and_then(|()| fs::read(&marker)) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(seeded) => seeded,
+                // A damaged marker may be the only record of a prior deletion.
+                Err(_) => return Ok(false),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+    if seeded.iter().any(|id| id == STARRY_NIGHT_ID) {
+        return Ok(false);
+    }
+    seeded.push(STARRY_NIGHT_ID.into());
+    let marker_bytes = serde_json::to_vec(&seeded)?;
+
+    let directory = ensure_skins_directory(data_root)?;
+    let path = skin_path(&directory, STARRY_NIGHT_ID);
+    let installed = match fs::symlink_metadata(&path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match atomic_write(&path, STARRY_NIGHT_PACK, false) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+
+    if let Err(error) = atomic_write(&marker, &marker_bytes, true) {
+        // Avoid leaving a new pack that could return after deletion because
+        // its seed marker could not be saved.
+        if installed {
+            fs::remove_file(&path)?;
+        }
+        return Err(error);
+    }
+    Ok(installed)
+}
+
 pub fn read_skin_pack_file(path: &Path) -> Result<Vec<u8>, SkinPackError> {
     require_regular_file(path).map_err(SkinPackError::io)?;
     let mut options = OpenOptions::new();
@@ -3557,6 +3608,10 @@ pub fn build_agent_skin_prompt(data_root: &Path, locale: InterfaceLocale) -> Str
 如果我还没说清，先用 2~3 个简短问题确认我的喜好（想要的主题/作品风格、工作台和终端偏好浅纸面还是深沉浸、是否准备了参考图或由你生成配套插画，以及皮肤包保存到哪个目录——如果我没特别指定，就默认保存到桌面）；如果我已经给了参考图或明确描述，直接出简短的配色与构图方案让我确认后就开干。
 
 第 2 步 · 制作与防翻车检查
+视觉素材来源
+- 带插画、立绘或底纹的皮肤优先用我提供的本地图片或参考图。有 AI 生图工具、MCP 或 Skill 时，可按各区域的构图生成，经裁切、去字或透明抠图后放入 assets/。没有生图能力时，先给出各区域的生图提示词和建议比例，请我在外部生图工具生成后把图片路径发给你，再拼进皮肤包。不要用粗糙的手写 SVG 硬画写实人物或复杂油画。
+- 纯配色与矢量皮肤不需要生图工具，用分区撞色、多段渐变、几何边框和简洁的 SVG 铭牌就能做出耐看的效果。
+
 - 给皮肤起一个简短有氛围的 name（建议 4～14 字，避免版本号或测试字样）——它会直接用作皮肤列表名称和晒图海报大标题；同时在 palette_summary 填好 5 个代表色，用于快捷色点与海报底栏色卡；
 - 用 tokens 定好这套皮肤真正的全局主色，不要把某个点缀按钮色传染给全站弹窗和选中框；
 - 区分卡片的普通聚焦边和未读提醒边，逐区确认文字与按钮对比度达到 4.5:1 以上；
@@ -3583,6 +3638,10 @@ Step 1 · Agree on style and output folder
 If I haven’t already given you a direction, ask two or three short questions about the theme or art style, whether I prefer a light paper-like workspace and terminal or a dark immersive one, whether I have references or want you to generate matching artwork, and which folder to save the skin pack to (default to my Desktop if I don’t specify one). If I have given you references or a clear description, propose a short color and composition plan for me to approve before you start.
 
 Step 2 · Build and check the skin
+Visual asset sources
+- For a skin with illustrations, character art, or textures, start with local images or references I provide. If you have access to an AI image generator, MCP tool, or skill, generate artwork composed for each area. Crop it, remove stray lettering, or mask out the background as needed, then save it under assets/. If you can't generate images here, give me prompts and suggested aspect ratios for each area. Ask me to use an external image generator and send you the image paths so you can assemble the pack. Avoid crude hand-written SVG for realistic people or complex paintings.
+- For a color-and-vector skin, use color blocking across areas, multi-stop gradients, geometric borders, and simple SVG nameplates. This route works without image generation.
+
 - Pick a short, evocative name (avoid version numbers or test labels) — it is displayed in the skin list and rendered as the large headline on the showcase poster. Also provide 5 representative colors in palette_summary for the switcher swatches and poster footer bar.
 - Define the true global accent in tokens. Keep any one-off button accent local so it never colors every popover and selection outline.
 - Give focused cards and unread cards distinct borders. Check every area for at least 4.5:1 contrast for text and button labels.
@@ -4525,6 +4584,28 @@ mod tests {
             assert!(prompt.contains("focal_point"));
             assert!(prompt.contains("mt skin check"));
             assert!(prompt.contains(locale.text("导入皮肤", "Import Skin")));
+            for guidance in match locale {
+                InterfaceLocale::Chinese => [
+                    "视觉素材来源",
+                    "本地图片或参考图",
+                    "AI 生图工具、MCP 或 Skill",
+                    "生图提示词和建议比例",
+                    "外部生图工具生成后把图片路径发给你",
+                    "不要用粗糙的手写 SVG 硬画写实人物或复杂油画",
+                    "纯配色与矢量皮肤不需要生图工具",
+                ],
+                InterfaceLocale::English => [
+                    "Visual asset sources",
+                    "local images or references I provide",
+                    "AI image generator, MCP tool, or skill",
+                    "prompts and suggested aspect ratios",
+                    "external image generator and send you the image paths",
+                    "Avoid crude hand-written SVG for realistic people or complex paintings",
+                    "This route works without image generation",
+                ],
+            } {
+                assert!(prompt.contains(guidance), "missing guidance: {guidance}");
+            }
             let (first, second, third, import_step) = match locale {
                 InterfaceLocale::Chinese => ("第 1 步", "第 2 步", "第 3 步", "导入皮肤"),
                 InterfaceLocale::English => ("Step 1", "Step 2", "Step 3", "Import Skin"),
@@ -4957,6 +5038,118 @@ mod tests {
     }
 
     #[test]
+    fn bundled_starry_night_is_a_valid_skin_pack() {
+        let pack = parse_and_validate_skin_pack(STARRY_NIGHT_ID, STARRY_NIGHT_PACK).unwrap();
+        assert_eq!(pack.manifest.id.as_deref(), Some(STARRY_NIGHT_ID));
+        assert_eq!(pack.manifest.name, "梵高星空 · 星月夜");
+        assert_eq!(
+            pack.manifest.description.as_deref(),
+            Some("梵高《星月夜》灵感配色，夜空深蓝与暖纸终端的撞色皮肤。")
+        );
+    }
+
+    #[test]
+    fn bundled_skin_is_editable_and_stays_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        assert!(seed_bundled_default_skins(root).unwrap());
+        assert!(!root.join(THEME_PREFERENCE_FILE).exists());
+        assert!(!seed_bundled_default_skins(root).unwrap());
+        let entries = list_installed_skins(root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, STARRY_NIGHT_ID);
+        assert!(entries[0].error.is_none());
+        let pack = load_installed_skin(root, STARRY_NIGHT_ID).unwrap();
+        assert_eq!(pack.raw_zip_bytes.as_slice(), STARRY_NIGHT_PACK);
+        rename_skin_pack(root, STARRY_NIGHT_ID, "My Starry Night").unwrap();
+        assert_eq!(
+            load_installed_skin(root, STARRY_NIGHT_ID)
+                .unwrap()
+                .manifest
+                .name,
+            "My Starry Night"
+        );
+        delete_skin_pack(root, STARRY_NIGHT_ID).unwrap();
+        assert!(!seed_bundled_default_skins(root).unwrap());
+        assert!(list_installed_skins(root).is_empty());
+    }
+
+    #[test]
+    fn bundled_skin_seed_preserves_an_existing_pack_theme_and_marker_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut custom = manifest(json!({}));
+        custom["id"] = json!(STARRY_NIGHT_ID);
+        let bytes = archive(&custom, &[]);
+        install_skin_pack(root, STARRY_NIGHT_ID, &bytes, InstallConflictPolicy::Reject).unwrap();
+        let theme = ThemeConfig {
+            preference: ThemePreferenceValue::Dark,
+            active_skin: None,
+        };
+        write_theme_config(root, &theme).unwrap();
+        let marker = root.join(BUNDLED_SKINS_SEEDED_FILE);
+        fs::write(&marker, br#"["another-skin"]"#).unwrap();
+
+        assert!(!seed_bundled_default_skins(root).unwrap());
+        assert_eq!(read_theme_config(root).unwrap(), theme);
+        assert_eq!(
+            fs::read(skin_path(&skins_directory(root), STARRY_NIGHT_ID)).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&fs::read(&marker).unwrap()).unwrap(),
+            ["another-skin", STARRY_NIGHT_ID]
+        );
+        delete_skin_pack(root, STARRY_NIGHT_ID).unwrap();
+        assert!(!seed_bundled_default_skins(root).unwrap());
+        assert!(list_installed_skins(root).is_empty());
+    }
+
+    #[test]
+    fn damaged_seed_marker_does_not_restore_a_skin() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join(BUNDLED_SKINS_SEEDED_FILE);
+        let truncated = br#"["starry-night""#;
+        fs::write(&marker, truncated).unwrap();
+        assert!(!seed_bundled_default_skins(root.path()).unwrap());
+        assert!(!skins_directory(root.path()).exists());
+        assert_eq!(fs::read(&marker).unwrap(), truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_skin_seed_does_not_leave_an_unmarked_pack() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let directory = ensure_skins_directory(root.path()).unwrap();
+        let permissions = fs::metadata(root.path()).unwrap().permissions();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let result = seed_bundled_default_skins(root.path());
+        fs::set_permissions(root.path(), permissions).unwrap();
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!skin_path(&directory, STARRY_NIGHT_ID).exists());
+        assert!(!root.path().join(BUNDLED_SKINS_SEEDED_FILE).exists());
+        assert!(seed_bundled_default_skins(root.path()).unwrap());
+    }
+
+    #[test]
+    fn concurrent_bundled_skin_seeds_install_once() {
+        let root = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let seed = || seed_bundled_default_skins(root.path()).unwrap();
+            let first = scope.spawn(seed);
+            let second = scope.spawn(seed);
+            assert_ne!(first.join().unwrap(), second.join().unwrap());
+        });
+        assert_eq!(list_installed_skins(root.path()).len(), 1);
+    }
+
+    #[test]
     fn storage_reads_overwrites_and_deletes_without_traversal() {
         let root = tempfile::tempdir().unwrap();
         assert!(list_installed_skins(root.path()).is_empty());
@@ -5061,6 +5254,9 @@ mod tests {
         fs::write(&victim, b"untouched").unwrap();
         let directory = skins_directory(root.path());
         symlink(outside.path(), &directory).unwrap();
+        assert!(seed_bundled_default_skins(root.path()).is_err());
+        assert!(!root.path().join(BUNDLED_SKINS_SEEDED_FILE).exists());
+        assert!(!skin_path(outside.path(), STARRY_NIGHT_ID).exists());
         assert!(delete_skin_pack(root.path(), ID).is_err());
         assert!(list_installed_skins(root.path()).is_empty());
 

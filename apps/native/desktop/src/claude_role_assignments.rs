@@ -521,6 +521,7 @@ impl AssignmentView {
             "expand" => &self.expand_focus,
             "collapse" => &self.collapse_focus,
             "search" => &self.controls[SEARCH_INDEX][0],
+            "opus-model" => &self.controls[0][AssignmentColumn::Model.index()],
             _ => panic!("Unknown allocation control"),
         };
         window.focus(focus);

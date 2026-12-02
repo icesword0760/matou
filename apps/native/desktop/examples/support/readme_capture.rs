@@ -1,9 +1,7 @@
 // Offline README fixture. All pixels are painted by the desktop views.
 use super::*;
 use crate::runtime_bridge::ProbeReceiver;
-use crate::settings_shell::{
-    SettingsPage, claude_role_assignments::AssignmentAction, probe_provider_editor,
-};
+use crate::settings_shell::{SettingsPage, claude_role_assignments::AssignmentAction};
 use matou_native_core::dispatch_model_catalog::{CATALOG_FILENAME, DispatchModelCatalog};
 use matou_native_core::dispatch_roles::{DispatchRolesConfig, DispatchRolesStore};
 use matou_native_desktop::dag_canvas::{DagGraph, DagLayout};
@@ -19,9 +17,37 @@ const DSH: &str = "payment-audit";
 const PROJECT: &str = "~/projects/acme-payments";
 const REPO: &str = "~/projects/acme-payments/pay-service";
 
+pub(super) fn render_posters(output: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use matou_native_core::skin_pack::{parse_and_validate_skin_pack, read_skin_pack_file};
+    use matou_native_desktop::{
+        skin_engine::resolve_custom_skin,
+        skin_poster::{PosterLayout, render_skin_poster_png},
+    };
+
+    std::fs::create_dir_all(output)?;
+    for source in std::env::args_os().skip(1).map(PathBuf::from) {
+        let render = || -> anyhow::Result<()> {
+            let id = source
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .context("skin ID")?;
+            let bytes = read_skin_pack_file(&source)?;
+            let pack = parse_and_validate_skin_pack(id, &bytes)?;
+            let skin = resolve_custom_skin(pack, 1, 1.)?;
+            let poster = render_skin_poster_png(&skin, PosterLayout::Landscape16x9)?;
+            std::fs::write(output.join(format!("{id}.png")), poster)?;
+            Ok(())
+        };
+        render().with_context(|| format!("Rendering {}", source.display()))?;
+    }
+    Ok(())
+}
+
 struct Demo {
     locale: InterfaceLocale,
     output: PathBuf,
+    media: Option<PathBuf>,
 }
 
 impl Demo {
@@ -35,6 +61,19 @@ impl Demo {
         std::fs::write(root.join("notification-system"), b"0").unwrap();
         std::fs::write(root.join("notification-sound"), b"0").unwrap();
         write_theme_preference(&root, ThemePreference::Light).unwrap();
+        if let Some(media) = &self.media {
+            use matou_native_core::skin_pack::{
+                InstallConflictPolicy, install_skin_pack, read_skin_pack_file,
+            };
+
+            for id in ["starry-night", self.second_skin()] {
+                let source = media.join(format!("{id}.matouskin"));
+                let bytes = read_skin_pack_file(&source)
+                    .unwrap_or_else(|error| panic!("Read {}: {error}", source.display()));
+                install_skin_pack(&root, id, &bytes, InstallConflictPolicy::Reject)
+                    .unwrap_or_else(|error| panic!("Install {id}: {error}"));
+            }
+        }
         let mut dispatch = DispatchRolesConfig::default();
         let roles = [
             self.text(
@@ -107,6 +146,10 @@ impl Demo {
             (handle, sink)
         })
         .unwrap()
+    }
+
+    fn second_skin(&self) -> &'static str {
+        self.text("unit-02-ref", "tidal-paper")
     }
 
     fn install(&self, view: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -390,7 +433,12 @@ impl Demo {
                 "todos":[{"content":self.text("检查幂等性","Check idempotency"),"status":"completed"},
                     {"content":self.text("复核退款","Review refunds"),"status":"in_progress"}],
                 "contextGuard":{"contextPressure":if pressure { "critical" } else { "normal" },
-                    "savedNoiseBytes":96_000,"cache":{"hitRatioPercent":93,"warm":true}}
+                    "savedNoiseBytes":96_000,"cache":{
+                        "usedTokens":84000, "cacheReadTokens":78120, "newInputTokens":5880,
+                        "savedReadPercent":93, "hitRatioPercent":93, "warm":true,
+                        "timing":"precise", "remainingSec":if pressure { 42 } else { 235 },
+                        "expiringSoon":pressure, "manualWarmSupported":true, "manualWarmEnabled":true
+                    }}
             }),
             DSH => json!({
                 "model":"DeepSeek V4 Pro", "effort":"max",
@@ -485,26 +533,6 @@ fn hud_bounds(handle: Handle, cx: &mut AsyncApp) -> HashMap<&'static str, Bounds
     capture_hud(|| paint(handle.into(), cx))
 }
 
-fn context_card_alert(window: Handle, cx: &mut AsyncApp, critical: bool) {
-    window
-        .update(cx, |view, window, cx| {
-            let mut graph = view.graph.clone();
-            let node = graph["nodes"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|node| node["sessionId"] == CLAUDE)
-                .unwrap();
-            if critical {
-                node["contextCardAlert"] = json!("critical");
-            } else {
-                node.as_object_mut().unwrap().remove("contextCardAlert");
-            }
-            runtime_event(view, Event::Graph(graph), window, cx);
-        })
-        .unwrap();
-}
-
 fn tap(window: Handle, cx: &mut AsyncApp, position: Point<Pixels>) {
     click(window.into(), cx, MouseButton::Left, position);
 }
@@ -532,7 +560,20 @@ async fn capture(handle: AnyWindowHandle, cx: &mut AsyncApp, path: &Path) {
         let _: () = msg_send![view, displayLayer: nil];
     }
     settle(cx, 140).await;
-    crate::window_capture::capture_png(number, path).unwrap();
+    crate::window_capture::capture_png(number, path).expect("README window capture failed");
+    let frame = image::open(path)
+        .expect("README capture must be a valid PNG")
+        .to_rgb8();
+    assert!(
+        frame
+            .pixels()
+            .any(|pixel| pixel.0.iter().any(|&value| value > 5))
+            && frame
+                .pixels()
+                .any(|pixel| pixel.0.iter().any(|&value| value < 250)),
+        "README window capture produced a black or white frame: {}",
+        path.display()
+    );
     println!("Captured window {number}: {}", path.display());
 }
 
@@ -562,21 +603,6 @@ fn provider_reply(
             runtime_event(view, Event::Graph(graph), window, cx);
         })
         .unwrap();
-}
-
-fn provider_control(window: Handle, cx: &mut AsyncApp, control: &str) {
-    paint(window.into(), cx);
-    window
-        .update(cx, |view, window, cx| {
-            view.settings
-                .as_ref()
-                .unwrap()
-                .0
-                .read(cx)
-                .probe_provider_editor_focus(control, window);
-        })
-        .unwrap();
-    press(window, cx, "enter");
 }
 
 fn assignment_reply(window: Handle, cx: &mut AsyncApp, request_id: u64, assignments: &Value) {
@@ -629,6 +655,13 @@ async fn provider(demo: &Demo, window: Handle, sink: &ProbeReceiver, cx: &mut As
             _ => None,
         })
         .unwrap();
+    let compaction_request = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::GetClaudeModelPreferences { request_id } => Some(*request_id),
+            _ => None,
+        })
+        .unwrap();
     let assignment_request = commands
         .iter()
         .find_map(|command| match command {
@@ -653,37 +686,29 @@ async fn provider(demo: &Demo, window: Handle, sink: &ProbeReceiver, cx: &mut As
         "haiku":{"providerId":"kimi","model":"kimi-k2","effort":"low"},
         }),
     );
+    window
+        .update(cx, |view, window, cx| {
+            let mut graph = view.graph.clone();
+            graph["claudeRoleAssignmentsResult"] = json!({
+                "requestId":compaction_request,
+                "assignments":{},"compaction":{"mode":"follow","effort":"follow"}
+            });
+            runtime_event(view, Event::Graph(graph), window, cx);
+        })
+        .unwrap();
     demo.save(window, cx, "provider-01").await;
 
     window
         .update(cx, |view, window, cx| {
-            view.settings
-                .as_ref()
-                .unwrap()
-                .0
-                .read(cx)
-                .diagnostics_focus_provider_edit("deepseek", window);
+            let shell = view.settings.as_ref().unwrap().0.read(cx);
+            shell.probe_scroll_settings(380., window);
+            shell.probe_allocation_focus("opus-model", window, cx);
         })
         .unwrap();
-    press(window, cx, "enter");
     paint(window.into(), cx);
-    scroll_at(
-        window.into(),
-        cx,
-        point(px(850.), px(590.)),
-        core_graphics::event::ScrollEventUnit::PIXEL,
-        -550,
-        core_graphics::event::CGEventFlags::empty(),
-    );
-    provider_control(window, cx, "effort-0");
-    assert!(
-        probe_provider_editor(|| paint(window.into(), cx))
-            .bounds
-            .contains_key("effort-option-high")
-    );
+    press(window, cx, "enter");
     demo.save(window, cx, "provider-02").await;
     press(window, cx, "escape");
-    provider_control(window, cx, "close");
     window
         .update(cx, |view, _, cx| {
             view.settings.as_ref().unwrap().0.update(cx, |shell, cx| {
@@ -697,7 +722,7 @@ async fn provider(demo: &Demo, window: Handle, sink: &ProbeReceiver, cx: &mut As
         .unwrap();
     let (request, assignments) = std::iter::from_fn(|| sink.try_recv().ok())
         .find_map(|command| match command {
-            Command::SetClaudeRoleAssignments {
+            Command::SaveClaudeAllocation {
                 request_id,
                 assignments,
                 ..
@@ -707,15 +732,6 @@ async fn provider(demo: &Demo, window: Handle, sink: &ProbeReceiver, cx: &mut As
         .expect("role allocation sent its normal hot-switch command");
     assert_eq!(assignments["opus"]["model"], "deepseek-v4-pro");
     assignment_reply(window, cx, request, &assignments);
-    paint(window.into(), cx);
-    scroll_at(
-        window.into(),
-        cx,
-        point(px(950.), px(550.)),
-        core_graphics::event::ScrollEventUnit::PIXEL,
-        -390,
-        core_graphics::event::CGEventFlags::empty(),
-    );
     demo.save(window, cx, "provider-03").await;
     window
         .update(cx, |view, window, cx| view.toggle_settings(window, cx))
@@ -778,37 +794,93 @@ impl Demo {
 
     async fn context(&self, window: Handle, sink: &ProbeReceiver, cx: &mut AsyncApp) {
         settings(window, cx, SettingsPage::ContextOptimizer);
-        for command in std::iter::from_fn(|| sink.try_recv().ok()) {
-            if let Command::GetContextOptimizerStats { request_id } = command {
-                window
-                    .update(cx, |view, window, cx| {
-                        runtime_event(
-                            view,
-                            Event::Graph(json!({
-                                "type":"contextOptimizerStatsResult", "requestId":request_id,
-                                "result":{"agents":{"claude-code":{"bytes7d":131072,"events7d":15},
-                                    "antigravity":{"bytes7d":52428,"events7d":8}}}
-                            })),
-                            window,
-                            cx,
-                        );
-                    })
-                    .unwrap();
-            }
-        }
+        let request_id = std::iter::from_fn(|| sink.try_recv().ok())
+            .find_map(|command| match command {
+                Command::GetContextOptimizerStats { request_id } => Some(request_id),
+                _ => None,
+            })
+            .expect("context settings request seven-day statistics");
+        window
+            .update(cx, |view, window, cx| {
+                runtime_event(
+                    view,
+                    Event::Graph(json!({
+                        "type":"contextOptimizerStatsResult", "requestId":request_id,
+                        "result":{"agents":{
+                            "claude-code":{"bytes7d":131072,"events7d":15},
+                            "antigravity":{"bytes7d":52428,"events7d":8}
+                        }}
+                    })),
+                    window,
+                    cx,
+                );
+                view.settings
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .read(cx)
+                    .probe_context_optimizer(cx)
+                    .probe_focus(Some("claude-code"), window);
+            })
+            .unwrap();
         paint(window.into(), cx);
-        tap(window, cx, point(px(502.), px(320.)));
+        press(window, cx, "enter");
         self.save(window, cx, "context-01").await;
-        tap(window, cx, point(px(513.), px(100.)));
-        self.save(window, cx, "context-02").await;
         window
             .update(cx, |view, window, cx| view.toggle_settings(window, cx))
             .unwrap();
         settle(cx, 2200).await;
         self.respond(window, sink, cx, false, "Opus/deepseek-v4-pro", true);
-        context_card_alert(window, cx, true);
-        let target = hud_bounds(window, cx)["stats"].center();
+        let target = hud_bounds(window, cx)["cache"].center();
         tap(window, cx, target);
+        let target = wiring_bounds(window, cx)[&format!("footer-cache-warm-{CLAUDE}")].center();
+        self.save(window, cx, "context-02").await;
+        tap(window, cx, target);
+        let request_id = std::iter::from_fn(|| sink.try_recv().ok())
+            .find_map(|command| match command {
+                Command::WarmSessionCache {
+                    request_id,
+                    session_id,
+                } if session_id == CLAUDE => Some(request_id),
+                _ => None,
+            })
+            .expect("real cache control requested a refresh");
+        window
+            .update(cx, |view, window, cx| {
+                view.receive_wiring_reply(
+                    "warmSessionCacheResult",
+                    request_id,
+                    &json!({"result":{"refreshed":true,"cacheReadTokens":78120,"usedThisTurn":1}}),
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        let refresh_id = std::iter::from_fn(|| sink.try_recv().ok())
+            .find_map(|command| match command {
+                Command::GetAgentHud {
+                    request_id,
+                    session_id,
+                } if session_id == CLAUDE => Some(request_id),
+                _ => None,
+            })
+            .expect("cache refresh requested new HUD usage");
+        let mut refreshed = self.hud(CLAUDE, "Opus/deepseek-v4-pro", true);
+        let cache = &mut refreshed["contextGuard"]["cache"];
+        cache["remainingSec"] = json!(295);
+        cache["expiringSoon"] = json!(false);
+        cache["manualWarmUsedThisTurn"] = json!(1);
+        window
+            .update(cx, |view, window, cx| {
+                view.receive_wiring_reply(
+                    "agentHudResult",
+                    refresh_id,
+                    &json!({"result":{"hud":refreshed}}),
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
         self.save(window, cx, "context-03").await;
         press(window, cx, "escape");
         let target = hud_bounds(window, cx)["handoff"].center();
@@ -824,14 +896,31 @@ impl Demo {
         settle(cx, 850).await;
         self.save(window, cx, "context-04").await;
         tap(window, cx, target);
-        assert!(
-            std::iter::from_fn(|| sink.try_recv().ok()).any(|command| matches!(command,
-                Command::GetSessionHandoffBrief { session_id, .. } if session_id == CLAUDE
-            ))
-        );
-        context_card_alert(window, cx, false);
-        settle(cx, 1400).await;
-        self.respond(window, sink, cx, false, "Opus/deepseek-v4-pro", false);
+        let mut handoff = false;
+        while let Ok(command) = sink.try_recv() {
+            match command {
+                Command::GetSessionHandoffBrief { session_id, .. } if session_id == CLAUDE => {
+                    handoff = true;
+                }
+                Command::GetAgentHud {
+                    request_id,
+                    session_id,
+                } => window
+                    .update(cx, |view, window, cx| {
+                        let hud = self.hud(&session_id, "Opus/deepseek-v4-pro", false);
+                        view.receive_wiring_reply(
+                            "agentHudResult",
+                            request_id,
+                            &json!({"result":{"hud":hud}}),
+                            window,
+                            cx,
+                        );
+                    })
+                    .unwrap(),
+                _ => {}
+            }
+        }
+        assert!(handoff, "handoff shortcut requested a brief");
         dispatch_mouse(
             window,
             cx,
@@ -840,6 +929,230 @@ impl Demo {
                 ..Default::default()
             },
         );
+        settle(cx, 2200).await;
+        self.respond(window, sink, cx, false, "Opus/deepseek-v4-pro", false);
+    }
+
+    async fn card_width(&self, window: Handle, sink: &ProbeReceiver, cx: &mut AsyncApp) {
+        let order = window
+            .update(cx, |view, _, cx| {
+                view.configure_card_dynamic_sort(false, cx);
+                view.order.clone()
+            })
+            .unwrap();
+        assert_eq!(order, [CLAUDE, CODEX, GOOGLE]);
+        settle(cx, 420).await;
+        let handle = format!("card-resize-handle-{CLAUDE}");
+        let from = wiring_bounds(window, cx)[&handle].center();
+        self.save(window, cx, "card-width-01").await;
+        dispatch_mouse(window, cx, mouse_down(from, Modifiers::default()));
+        for (index, delta) in [45., 100., 165., 135.].into_iter().enumerate() {
+            let target = from + point(px(delta), px(0.));
+            dispatch_mouse(
+                window,
+                cx,
+                MouseMoveEvent {
+                    position: target,
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                },
+            );
+            let edge = wiring_bounds(window, cx)[&handle].center().x;
+            assert!(
+                (edge - target.x).abs() < px(3.),
+                "drag edge follows the pointer"
+            );
+            self.save(window, cx, &format!("card-width-{:02}", index + 2))
+                .await;
+        }
+        dispatch_mouse(window, cx, mouse_up(from + point(px(75.), px(0.))));
+        dispatch_mouse(
+            window,
+            cx,
+            MouseMoveEvent {
+                position: point(px(1.), px(1.)),
+                ..Default::default()
+            },
+        );
+        assert!(std::iter::from_fn(|| sink.try_recv().ok()).any(|command| matches!(command,
+            Command::SetSessionCardWidth { session_id, custom_width: Some(_), .. } if session_id == CLAUDE
+        )));
+        self.save(window, cx, "card-width-06").await;
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.order, order);
+                view.set_session_card_width(CLAUDE, None, cx);
+                view.configure_card_dynamic_sort(true, cx);
+            })
+            .unwrap();
+        settle(cx, 420).await;
+    }
+
+    fn skin_button(&self, window: Handle, cx: &mut AsyncApp, id: &str) {
+        paint(window.into(), cx);
+        window
+            .update(cx, |view, window, cx| {
+                view.settings
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .read(cx)
+                    .appearance
+                    .probe_focus_button(id, window);
+            })
+            .unwrap();
+        press(window, cx, "enter");
+    }
+
+    async fn wait_for_skin(&self, window: Handle, cx: &mut AsyncApp, id: Option<&str>) {
+        for _ in 0..100 {
+            if window
+                .update(cx, |view, _, cx| {
+                    if view.skin().id.as_deref() != id {
+                        return false;
+                    }
+                    for (index, id) in [CLAUDE, CODEX, GOOGLE].into_iter().enumerate() {
+                        self.feed(view, id, index, cx);
+                    }
+                    true
+                })
+                .unwrap()
+            {
+                return;
+            }
+            settle(cx, 50).await;
+        }
+        panic!("skin did not load: {id:?}");
+    }
+
+    async fn custom_skin(&self, window: Handle, cx: &mut AsyncApp) {
+        settings(window, cx, SettingsPage::Appearance);
+        self.save(window, cx, "skin-01").await;
+        let second = self.second_skin();
+        for (id, frame) in [("starry-night", "skin-02"), (second, "skin-03")] {
+            self.skin_button(window, cx, &format!("skin-apply-{id}"));
+            self.wait_for_skin(window, cx, Some(id)).await;
+            self.save(window, cx, frame).await;
+        }
+        // Use the native showcase preview without touching the system clipboard.
+        self.skin_button(window, cx, &format!("skin-share-true-{second}"));
+        settle(cx, 450).await;
+        self.save(window, cx, "skin-04").await;
+        press(window, cx, "escape");
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.settings.as_ref().unwrap().0.read(cx).can_close());
+                view.toggle_settings(window, cx);
+            })
+            .unwrap();
+        self.save(window, cx, "skin-05").await;
+        let target = wiring_bounds(window, cx)["quick-skin"].center();
+        tap(window, cx, target);
+        self.save(window, cx, "skin-06").await;
+        press(window, cx, "escape");
+        dispatch_mouse(
+            window,
+            cx,
+            MouseMoveEvent {
+                position: point(px(1.), px(1.)),
+                ..Default::default()
+            },
+        );
+        window
+            .update(cx, |view, _, cx| {
+                view.select_skin(
+                    ThemeConfig {
+                        preference: ThemePreference::Light.into(),
+                        active_skin: None,
+                    },
+                    cx,
+                );
+            })
+            .unwrap();
+        self.wait_for_skin(window, cx, None).await;
+    }
+
+    async fn notification_settings(&self, window: Handle, cx: &mut AsyncApp) {
+        use matou_native_desktop::{
+            notification_sound::SYSTEM_SOUND_ID, system_notifications::Authorization,
+        };
+
+        let media = self.media.as_ref().expect("isolated media directory");
+        let sound = media.join(self.text("明日香-你是笨蛋吗.wav", "asuka-anta-baka.wav"));
+        settings(window, cx, SettingsPage::Notifications);
+        let mut library = NotificationSoundLibrary::load(Some(self.output.join("profile")));
+        let custom = library.import_from_path(&sound).expect("import silent WAV");
+        assert!(library.select(SYSTEM_SOUND_ID));
+        window
+            .update(cx, |view, window, cx| {
+                assert!(!view.notifications.system_enabled && !view.notifications.sound_enabled);
+                view.settings.as_ref().unwrap().0.update(cx, |shell, cx| {
+                    // Only render an authorized settings projection. The workspace stays muted.
+                    shell.update_system_notification_access(
+                        true,
+                        Authorization::Authorized,
+                        window,
+                        cx,
+                    );
+                    shell.configure_system_notifications(true, false);
+                    shell.configure_notification_sound(false, library.snapshot(), None);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        self.save(window, cx, "notification-01").await;
+        window
+            .update(cx, |view, window, cx| {
+                view.settings
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .read(cx)
+                    .probe_notification_focus("always", window);
+            })
+            .unwrap();
+        press(window, cx, "enter");
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.notifications.system_always);
+                assert!(!view.notifications.system_enabled);
+                view.settings.as_ref().unwrap().0.update(cx, |shell, cx| {
+                    shell.configure_system_notifications(true, true);
+                    shell.configure_notification_sound(true, library.snapshot(), None);
+                    shell.prepare_tab_focus(window, cx);
+                    shell.probe_notification_focus("sound", window);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        self.save(window, cx, "notification-02").await;
+        assert!(library.select(&custom.id));
+        window
+            .update(cx, |view, _, cx| {
+                view.settings.as_ref().unwrap().0.update(cx, |shell, cx| {
+                    shell.configure_notification_sound(true, library.snapshot(), None);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        self.save(window, cx, "notification-03").await;
+        window
+            .update(cx, |view, window, cx| {
+                view.settings
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .read(cx)
+                    .probe_notification_focus("test", window);
+            })
+            .unwrap();
+        self.save(window, cx, "notification-04").await;
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_settings(window, cx);
+                view.notifications.set_system_always(false);
+            })
+            .unwrap();
     }
 
     fn navigate(
@@ -1137,7 +1450,8 @@ impl Demo {
                 3,
                 core_graphics::event::CGEventFlags::empty(),
             );
-            settle(cx, 180).await;
+            // The history seam recognizes two independent upward wheel gestures.
+            settle(cx, 320).await;
         }
         let (cwd, provider_session_id) = std::iter::from_fn(|| sink.try_recv().ok())
             .find_map(|command| match command {
@@ -1192,13 +1506,26 @@ pub(super) fn run(output: PathBuf) {
     );
     Application::new().with_assets(NativeAssets).run(move |cx| {
         cx.spawn(async move |cx| {
-            let demo = Demo { locale, output };
+            let media = std::env::var_os("MATOU_README_MEDIA").map(PathBuf::from);
+            let demo = Demo {
+                locale,
+                output,
+                media,
+            };
             let (window, sink) = demo.open(cx);
             demo.respond(window, &sink, cx, false, "Opus/deepseek-v4-flash", false);
+            if std::env::var_os("MATOU_README_SMOKE").is_some() {
+                demo.save(window, cx, "smoke").await;
+                cx.update(|cx| cx.quit()).unwrap();
+                return;
+            }
             demo.account(window, &sink, cx).await;
             demo.dispatch(window, cx).await;
             provider(&demo, window, &sink, cx).await;
             demo.context(window, &sink, cx).await;
+            demo.card_width(window, &sink, cx).await;
+            demo.custom_skin(window, cx).await;
+            demo.notification_settings(window, cx).await;
             demo.workspace(window, &sink, cx).await;
             demo.history(window, &sink, cx).await;
             cx.update(|cx| cx.quit()).unwrap();
