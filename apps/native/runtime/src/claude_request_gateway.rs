@@ -1587,6 +1587,7 @@ impl State {
             hud_scope: request_identity
                 .filter(|_| {
                     !marked
+                        && main_line_request(headers)
                         && message
                             .as_ref()
                             .is_some_and(|message| !pure_web_search(message))
@@ -1717,6 +1718,22 @@ fn pure_web_search(message: &Map<String, Value>) -> bool {
                         .is_some_and(|kind| kind.starts_with("web_search_"))
                 })
         })
+}
+
+fn main_line_request(headers: &HeaderMap) -> bool {
+    // Only the client request class identifies the parent conversation's main line.
+    // The 1p class can also be `main` for auxiliary side questions.
+    let mut classes = headers.get_all("x-claude-code-request-class").iter();
+    let is_main = |value: &HeaderValue| value.as_bytes().trim_ascii().eq_ignore_ascii_case(b"main");
+    classes.next().is_some_and(is_main)
+        && classes.all(is_main)
+        && ![
+            "x-claude-code-auxiliary-type",
+            "x-claude-code-agent-type",
+            "x-claude-code-agent-id",
+        ]
+        .into_iter()
+        .any(|name| headers.get_all(name).iter().any(|value| !value.is_empty()))
 }
 
 fn compaction_marked(headers: &HeaderMap) -> bool {

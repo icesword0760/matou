@@ -17,6 +17,7 @@ use super::*;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(8);
 const MESSAGES: &str = "/v1/messages";
 const COUNT: &str = "/v1/messages/count_tokens";
+pub(super) const MAIN_REQUEST_HEADERS: &str = "x-claude-code-request-class: main\r\n";
 const GZIP: &[u8] = &[
     31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16, 54, 5, 0, 0, 0,
 ];
@@ -513,6 +514,85 @@ pub(crate) fn record(
 }
 
 #[test]
+fn main_line_request_requires_consistent_client_class_without_child_or_auxiliary_hints() {
+    let class = "x-claude-code-request-class";
+    let first_party = "x-claude-1p-request-class";
+    let agent_type = "x-claude-code-agent-type";
+    let agent_id = "x-claude-code-agent-id";
+    let auxiliary_type = "x-claude-code-auxiliary-type";
+    let cases: &[(&[(&str, &str)], bool)] = &[
+        (&[(class, "main"), (first_party, "main")], true),
+        (&[(class, "main")], true),
+        (
+            &[(class, "main"), (first_party, "summary-extraction")],
+            true,
+        ),
+        (
+            &[(class, "auxiliary"), (first_party, "followup-generation")],
+            false,
+        ),
+        (
+            &[(class, "auxiliary"), (first_party, "summary-extraction")],
+            false,
+        ),
+        (&[(class, "auxiliary"), (first_party, "main")], false),
+        (
+            &[
+                (class, "subagent"),
+                (first_party, "blocking-subagent"),
+                (agent_type, "fixture-agent"),
+                (agent_id, "fixture-id"),
+            ],
+            false,
+        ),
+        (&[(class, "compaction"), (first_party, "main")], false),
+        (&[], false),
+        (&[(first_party, "main")], false),
+        (&[(class, "")], false),
+        (&[(class, "future-class")], false),
+        (&[(class, "main, main")], false),
+        (&[(class, "main"), (class, "auxiliary")], false),
+        (&[(class, "main"), (class, "")], false),
+        (
+            &[
+                (class, "main"),
+                ("X-Claude-Code-Request-Class", " \tMaIn\t "),
+            ],
+            true,
+        ),
+        (&[(class, "main"), (agent_id, "fixture-id")], false),
+        (&[(class, "main"), (agent_type, "fixture-agent")], false),
+        (
+            &[
+                (class, "main"),
+                (auxiliary_type, ""),
+                (auxiliary_type, "title"),
+            ],
+            false,
+        ),
+        (
+            &[
+                (class, "main"),
+                (agent_id, ""),
+                (agent_type, ""),
+                (auxiliary_type, ""),
+            ],
+            true,
+        ),
+    ];
+    for &(values, expected) in cases {
+        let mut headers = HeaderMap::new();
+        for &(name, value) in values {
+            headers.append(
+                header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        assert_eq!(main_line_request(&headers), expected, "{values:?}");
+    }
+}
+
+#[test]
 fn hud_usage_is_scoped_to_the_authenticated_session_without_changing_forwarding() -> Result<()> {
     const WITH_USAGE: &[u8] = br#"{"content":"fixture","usage":{"input_tokens":10000,"output_tokens":2000,"cache_read_input_tokens":40000,"cache_creation_input_tokens":20000,"cache_expires_at":"2026-11-25T05:00:00Z"}}"#;
     const WITHOUT_USAGE: &[u8] = br#"{"content":"fixture"}"#;
@@ -543,7 +623,10 @@ fn hud_usage_is_scoped_to_the_authenticated_session_without_changing_forwarding(
         "Content-Type: application/json\r\n",
         WITH_USAGE,
     );
-    assert_eq!(exchange(&first, MESSAGES, &first_body, "")?.2, WITH_USAGE);
+    assert_eq!(
+        exchange(&first, MESSAGES, &first_body, MAIN_REQUEST_HEADERS)?.2,
+        WITH_USAGE
+    );
     assert_eq!(recorded.recv_timeout(TIMEOUT)?.2, first_body);
     let sample = first
         .context_usage()
@@ -557,10 +640,16 @@ fn hud_usage_is_scoped_to_the_authenticated_session_without_changing_forwarding(
     assert!(sample.estimated_cache_ttl_sec.is_none());
     assert!(second.context_usage().is_none());
 
-    assert_eq!(exchange(&second, MESSAGES, &first_body, "")?.2, WITH_USAGE);
+    assert_eq!(
+        exchange(&second, MESSAGES, &first_body, MAIN_REQUEST_HEADERS)?.2,
+        WITH_USAGE
+    );
     assert_eq!(recorded.recv_timeout(TIMEOUT)?.2, first_body);
     assert!(second.context_usage().is_none());
-    assert_eq!(exchange(&second, MESSAGES, &second_body, "")?.2, WITH_USAGE);
+    assert_eq!(
+        exchange(&second, MESSAGES, &second_body, MAIN_REQUEST_HEADERS)?.2,
+        WITH_USAGE
+    );
     assert_eq!(recorded.recv_timeout(TIMEOUT)?.2, second_body);
     assert_eq!(second.context_usage().unwrap().tokens, sample.tokens);
     for task in tasks {
@@ -575,7 +664,7 @@ fn hud_usage_is_scoped_to_the_authenticated_session_without_changing_forwarding(
         WITHOUT_USAGE,
     );
     assert_eq!(
-        exchange(&first, MESSAGES, &first_body, "")?.2,
+        exchange(&first, MESSAGES, &first_body, MAIN_REQUEST_HEADERS)?.2,
         WITHOUT_USAGE
     );
     assert_eq!(recorded.recv_timeout(TIMEOUT)?.2, first_body);
@@ -626,7 +715,10 @@ fn hud_usage_reports_the_smallest_positive_session_or_target_window() -> Result<
         let gateway = Gateway::start(Arc::new(plan))?;
         gateway.bind_usage_identity(&session_id);
 
-        assert_eq!(exchange(&gateway, MESSAGES, &request, "")?.0, 200);
+        assert_eq!(
+            exchange(&gateway, MESSAGES, &request, MAIN_REQUEST_HEADERS)?.0,
+            200
+        );
         recorded.recv_timeout(TIMEOUT)?;
         let sample = gateway.context_usage().context("missing request usage")?;
         assert_eq!(
@@ -636,6 +728,212 @@ fn hud_usage_reports_the_smallest_positive_session_or_target_window() -> Result<
     }
     for worker in workers {
         worker.join().unwrap()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn non_main_requests_preserve_main_line_hud_usage_and_warm_state() -> Result<()> {
+    use crate::agent_hud_projection::{AgentHudProjection, HudProvider};
+
+    const JSON: &str = "Content-Type: application/json\r\n";
+    const SSE: &str = "Content-Type: text/event-stream\r\n";
+    const MAIN_USAGE: &[u8] = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3276,\"cache_read_input_tokens\":358000}}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    const AUX_USAGE: &[u8] = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3982}}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    const JSON_USAGE: &[u8] = br#"{"usage":{"input_tokens":3982}}"#;
+    const FOLLOWUP: &str = concat!(
+        "x-claude-code-request-class: auxiliary\r\n",
+        "x-claude-1p-request-class: followup-generation\r\n"
+    );
+    const SIDE_QUESTION: &str = concat!(
+        "x-claude-code-request-class: auxiliary\r\n",
+        "x-claude-1p-request-class: main\r\n"
+    );
+
+    let listener = listener()?;
+    let address = listener.local_addr()?;
+    let mut plan = projection(address, address)?;
+    plan.context_window = Some(872_000);
+    let gateway = Gateway::start(Arc::new(plan))?;
+    let session = Uuid::new_v4().to_string();
+    gateway.bind_usage_identity(&session);
+    let request = |prompt: &str| {
+        json!({
+            "model": "literal-model",
+            "stream": true,
+            "messages": [{"role":"user","content":prompt}],
+            "metadata": {"user_id": json!({"session_id": session}).to_string()}
+        })
+    };
+    // Hold the upstream socket so request arrival, response headers and body
+    // can be checked separately without relying on timing.
+    let open = |body: &Value, headers: &str| -> Result<(BufReader<TcpStream>, TcpStream)> {
+        let (accepted, pending) = mpsc::sync_channel(1);
+        let worker = upstream(listener.try_clone()?, move |mut io, _, headers| {
+            io.read_exact(&mut vec![0; length(&headers)?])?;
+            accepted.send(io.into_inner())?;
+            Ok(())
+        });
+        let client = open_request(&gateway, MESSAGES, body.to_string().as_bytes(), headers)?;
+        let server = pending.recv_timeout(TIMEOUT)?;
+        worker.join().unwrap()?;
+        Ok((BufReader::new(client), server))
+    };
+    let read_response = |client: &mut BufReader<TcpStream>, expected: &[u8]| -> Result<()> {
+        let (status, headers) = head(client)?;
+        assert!(status.starts_with("HTTP/1.1 200 "));
+        let mut received = vec![0; length(&headers)?];
+        client.read_exact(&mut received)?;
+        assert_eq!(received, expected);
+        Ok(())
+    };
+
+    let other = request("utility prompt");
+    let (mut headless_client, mut headless_server) = open(&other, "")?;
+    reply(&mut headless_server, "200 OK", JSON, JSON_USAGE)?;
+    read_response(&mut headless_client, JSON_USAGE)?;
+    assert!(gateway.context_observation().is_none());
+    assert!(!gateway.has_warm_snapshot());
+    let mut hud = AgentHudProjection::new(&session, HudProvider::ClaudeCode, 1.);
+    hud.ingest_provider(
+        &json!({"contextWindow":{
+            "contextWindowSize":872_000,
+            "currentUsage":{"input_tokens":218_000},
+            "usedPercentage":25
+        }}),
+        2.,
+    );
+    assert_eq!(
+        hud.context_metrics(gateway.context_usage()),
+        (Some(25.), Some(218_000), Some(872_000))
+    );
+
+    let (mut early_aux_client, mut early_aux_server) = open(&other, FOLLOWUP)?;
+    let main = request("main conversation prompt");
+    let (mut main_client, mut main_server) = open(&main, MAIN_REQUEST_HEADERS)?;
+    reply(&mut main_server, "200 OK", SSE, MAIN_USAGE)?;
+    read_response(&mut main_client, MAIN_USAGE)?;
+    let sample = gateway.context_usage().context("main request usage")?;
+    assert_eq!(sample.tokens.used_tokens(), Some(361_276.));
+    assert_eq!(sample.window, Some(872_000));
+    let (snapshot, started, revision) = {
+        let mut warm = gateway.state.warm.lock().unwrap();
+        // Simulate one prewarm already used this turn. The process contract
+        // separately exercises real prewarm replays.
+        warm.used_this_turn = 1;
+        let snapshot = Arc::clone(warm.snapshot.as_ref().context("main warm snapshot")?);
+        assert_eq!(serde_json::from_slice::<Value>(&snapshot.body)?, main);
+        (snapshot, warm.latest_main.unwrap().started, warm.revision)
+    };
+    let check_state = |case: &str, phase: &str| {
+        let warm = gateway.state.warm.lock().unwrap();
+        assert_eq!(gateway.context_usage(), Some(sample), "{case}: {phase}");
+        assert_eq!(
+            warm.latest_main.unwrap().started,
+            started,
+            "{case}: {phase}"
+        );
+        assert!(
+            Arc::ptr_eq(warm.snapshot.as_ref().unwrap(), &snapshot),
+            "{case}: {phase}"
+        );
+        assert_eq!(warm.revision, revision, "{case}: {phase}");
+        assert_eq!(warm.used_this_turn, 1, "{case}: {phase}");
+    };
+    let check_response = |case: &str,
+                          client: &mut BufReader<TcpStream>,
+                          server: &mut TcpStream,
+                          response_headers: &str,
+                          bytes: &[u8]|
+     -> Result<()> {
+        write!(
+            server,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n{response_headers}\r\n",
+            bytes.len()
+        )?;
+        let (status, _) = head(client)?;
+        assert!(status.starts_with("HTTP/1.1 200 "), "{case}: {status}");
+        check_state(case, "response headers");
+        server.write_all(bytes)?;
+        let mut received = vec![0; bytes.len()];
+        client.read_exact(&mut received)?;
+        assert_eq!(received, bytes, "{case}");
+        check_state(case, "response body");
+        Ok(())
+    };
+    check_response(
+        "earlier auxiliary request",
+        &mut early_aux_client,
+        &mut early_aux_server,
+        SSE,
+        AUX_USAGE,
+    )?;
+
+    let mut explicit_child = other.clone();
+    explicit_child["metadata"]["agent_id"] = json!("child");
+    let mut pure_search = other.clone();
+    pure_search["tools"] = json!([{"type":"web_search_20250305","name":"web_search"}]);
+    for (case, body, request_headers, response_headers, bytes) in [
+        ("later follow-up", &other, FOLLOWUP, SSE, AUX_USAGE),
+        (
+            "side question / JSON",
+            &other,
+            SIDE_QUESTION,
+            JSON,
+            JSON_USAGE,
+        ),
+        ("auxiliary without usage", &other, FOLLOWUP, JSON, b"{}"),
+        (
+            "auxiliary with opaque encoding",
+            &other,
+            FOLLOWUP,
+            "Content-Type: application/json\r\nContent-Encoding: br\r\n",
+            b"opaque fixture",
+        ),
+        (
+            "blocking subagent with parent UUID",
+            &other,
+            concat!(
+                "x-claude-code-request-class: subagent\r\n",
+                "x-claude-1p-request-class: blocking-subagent\r\n",
+                "x-claude-code-agent-type: fixture-agent\r\nx-claude-code-agent-id: fixture-id\r\n"
+            ),
+            JSON,
+            JSON_USAGE,
+        ),
+        (
+            "marked compaction",
+            &other,
+            "x-claude-code-request-class: main\r\nx-claude-code-compaction: manual\r\n",
+            JSON,
+            JSON_USAGE,
+        ),
+        (
+            "compaction class without marker",
+            &other,
+            "x-claude-code-request-class: compaction\r\nx-claude-1p-request-class: main\r\n",
+            JSON,
+            JSON_USAGE,
+        ),
+        ("no request class", &other, "", JSON, JSON_USAGE),
+        (
+            "explicit child metadata",
+            &explicit_child,
+            MAIN_REQUEST_HEADERS,
+            JSON,
+            JSON_USAGE,
+        ),
+        (
+            "pure web search",
+            &pure_search,
+            MAIN_REQUEST_HEADERS,
+            JSON,
+            JSON_USAGE,
+        ),
+    ] {
+        let (mut client, mut server) = open(body, request_headers)?;
+        check_state(case, "request forwarded");
+        check_response(case, &mut client, &mut server, response_headers, bytes)?;
     }
     Ok(())
 }
@@ -3028,19 +3326,30 @@ fn deepseek_gateway_reads_resumed_usage_from_hud_before_any_upstream_response() 
             catalog: None,
         }),
     )?;
-    let (requests, workers) = record(server, 2, "200 OK", "", b"ok");
-    let send = || -> Result<Value> {
-        let body = json!({"model":"deepseek-fixture","max_tokens":1000,"tools":[{"name":"Bash"}],
-            "messages":[{"role":"assistant","content":"earlier answer"},{"role":"user","content":"resume"}]}).to_string();
-        assert_eq!(exchange(&gateway, MESSAGES, body.as_bytes(), "")?.0, 200);
+    let (requests, workers) = record(server, 3, "200 OK", "", b"ok");
+    let body = json!({"model":"deepseek-fixture","max_tokens":1000,"tools":[{"name":"Bash"}],
+        "messages":[{"role":"assistant","content":"earlier answer"},{"role":"user","content":"resume"}]});
+    let send = |body: &Value| -> Result<Value> {
+        assert_eq!(
+            exchange(
+                &gateway,
+                MESSAGES,
+                body.to_string().as_bytes(),
+                MAIN_REQUEST_HEADERS
+            )?
+            .0,
+            200
+        );
         Ok(serde_json::from_slice(&requests.recv_timeout(TIMEOUT)?.2)?)
     };
+    let restored = send(&body)?;
     assert_eq!(
-        send()?["messages"][1]["content"][1]["text"],
+        restored["messages"][1]["content"][1]["text"],
         "<system-reminder>\nToken usage: 186500/511000; 324500 remaining\n</system-reminder>"
     );
+    assert_eq!(send(&restored)?["messages"], restored["messages"]);
     usage.lock().unwrap().0 = None;
-    assert_eq!(send()?["messages"][1]["content"], "resume");
+    assert_eq!(send(&body)?["messages"][1]["content"], "resume");
     for worker in workers {
         worker.join().unwrap()?;
     }

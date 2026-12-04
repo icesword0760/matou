@@ -83,7 +83,7 @@ fn main_request(card: &Card, upstream: &TcpListener, model: &str, usage: Value) 
     let bytes = body.to_string();
     write!(
         client,
-        "POST {}/v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAnthropic-Version: 2023-06-01\r\nAnthropic-Beta: fixture-beta\r\nAuthorization: Bearer client-placeholder\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bytes}",
+        "POST {}/v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAnthropic-Version: 2023-06-01\r\nAnthropic-Beta: fixture-beta\r\nX-Claude-Code-Request-Class: main\r\nAuthorization: Bearer client-placeholder\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bytes}",
         card.gateway.path(),
         bytes.len(),
     )?;

@@ -9,8 +9,8 @@ use std::{
 use super::{
     Gateway,
     tests::{
-        TIMEOUT, exchange, head, length, listener, open_request, projection, read_chunk, record,
-        upstream, write_chunk,
+        MAIN_REQUEST_HEADERS, TIMEOUT, exchange, head, length, listener, open_request, projection,
+        read_chunk, record, upstream, write_chunk,
     },
 };
 use anyhow::{Result, ensure};
@@ -91,6 +91,76 @@ const TEXT_REPLY: &[u8] = br#"{"content":[{"type":"thinking","signature":"sig-st
 const UNUSED_REPLY: (&str, &str, &[u8]) = ("200 OK", JSON, b"{}");
 
 #[test]
+fn deepseek_mixed_requests_keep_main_hud_usage_and_index_both_responses() -> Result<()> {
+    const AUXILIARY: &str = concat!(
+        "x-claude-code-request-class: auxiliary\r\n",
+        "x-claude-1p-request-class: summary-extraction\r\n"
+    );
+    let ordinary = listener()?;
+    let deepseek = listener()?;
+    let gateway = main_delta_gateway(ordinary.local_addr()?, deepseek.local_addr()?)?;
+    let session = uuid::Uuid::new_v4().to_string();
+    gateway.bind_usage_identity(&session);
+    let request = |messages: Value| {
+        json!({
+            "model":"matou-role/sonnet",
+            "max_tokens":1_000,
+            "metadata":{"user_id": json!({"session_id":session}).to_string()},
+            "messages":messages
+        })
+    };
+    forward(
+        &gateway,
+        &deepseek,
+        MESSAGES,
+        MAIN_REQUEST_HEADERS,
+        &request(json!([{"role":"user","content":"start work"}])),
+        (
+            "200 OK",
+            JSON,
+            br#"{"content":"main reply","usage":{"input_tokens":186500}}"#,
+        ),
+    )?;
+    let sample = gateway.context_usage().expect("main request usage");
+    assert_eq!(sample.tokens.used_tokens(), Some(186_500.));
+    forward(
+        &gateway,
+        &deepseek,
+        MESSAGES,
+        AUXILIARY,
+        &request(json!([{"role":"user","content":"summarize tool output"}])),
+        (
+            "200 OK",
+            JSON,
+            br#"{"content":"tool summary","usage":{"input_tokens":3982}}"#,
+        ),
+    )?;
+    assert_eq!(gateway.context_usage(), Some(sample));
+
+    for (class, history, used) in [
+        (AUXILIARY, "tool summary", 3_982),
+        (MAIN_REQUEST_HEADERS, "main reply", 186_500),
+    ] {
+        let continued = forward(
+            &gateway,
+            &deepseek,
+            MESSAGES,
+            class,
+            &request(json!([
+                {"role":"assistant","content":history},
+                {"role":"user","content":"continue"}
+            ])),
+            UNUSED_REPLY,
+        )?;
+        assert_eq!(
+            continued["messages"][1]["content"],
+            json!([{"type":"text","text":"continue"}, reminder(used, 1_047_576)])
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn deepseek_observes_actual_tokens_across_routes_and_honors_request_boundaries() -> Result<()> {
     let ordinary = listener()?;
     let deepseek = listener()?;
@@ -103,7 +173,7 @@ fn deepseek_observes_actual_tokens_across_routes_and_honors_request_boundaries()
         &gateway,
         &deepseek,
         MESSAGES,
-        "",
+        MAIN_REQUEST_HEADERS,
         &start,
         ("200 OK", SSE, OBSERVED_TOOL),
     )?;
@@ -127,7 +197,7 @@ fn deepseek_observes_actual_tokens_across_routes_and_honors_request_boundaries()
         &gateway,
         &deepseek,
         MESSAGES,
-        "",
+        MAIN_REQUEST_HEADERS,
         &continuation,
         UNUSED_REPLY,
     )?;
@@ -182,13 +252,20 @@ fn deepseek_observes_actual_tokens_across_routes_and_honors_request_boundaries()
         &gateway,
         &ordinary,
         MESSAGES,
-        "",
+        MAIN_REQUEST_HEADERS,
         &continuation,
         ("200 OK", JSON, TEXT_REPLY),
     )?;
     assert_eq!(switched["messages"], continuation["messages"]);
 
-    let mut stopped = forward(&gateway, &deepseek, MESSAGES, "", &stop, UNUSED_REPLY)?;
+    let mut stopped = forward(
+        &gateway,
+        &deepseek,
+        MESSAGES,
+        MAIN_REQUEST_HEADERS,
+        &stop,
+        UNUSED_REPLY,
+    )?;
     assert_eq!(
         stopped["messages"][1]["content"],
         json!([
@@ -198,7 +275,14 @@ fn deepseek_observes_actual_tokens_across_routes_and_honors_request_boundaries()
     );
     stopped["model"] = stop["model"].clone();
     assert_eq!(
-        forward(&gateway, &deepseek, MESSAGES, "", &stopped, UNUSED_REPLY)?["messages"],
+        forward(
+            &gateway,
+            &deepseek,
+            MESSAGES,
+            MAIN_REQUEST_HEADERS,
+            &stopped,
+            UNUSED_REPLY
+        )?["messages"],
         stopped["messages"]
     );
 
