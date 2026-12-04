@@ -26,6 +26,7 @@ impl AssetSource for NativeAssets {
             "icons/ellipsis.svg" => include_bytes!("../assets/icons/ellipsis.svg"),
             "icons/x.svg" => include_bytes!("../assets/icons/x.svg"),
             "icons/bell.svg" => include_bytes!("../assets/icons/bell.svg"),
+            "icons/message-circle.svg" => include_bytes!("../assets/icons/message-circle.svg"),
             "icons/folder.svg" => include_bytes!("../assets/icons/folder.svg"),
             "icons/pin.svg" => include_bytes!("../assets/icons/pin.svg"),
             "icons/columns-3.svg" => include_bytes!("../assets/icons/columns-3.svg"),

@@ -1346,6 +1346,7 @@ pub(crate) enum SettingsPage {
     ContextOptimizer,
     SessionCards,
     Notifications,
+    Feedback,
 }
 
 impl SettingsPage {
@@ -1359,6 +1360,7 @@ impl SettingsPage {
             Self::Notifications => locale.text("通知", "Notifications"),
             Self::Diagnostics => locale.text("诊断", "Diagnostics"),
             Self::ContextOptimizer => locale.text("上下文优化", "Context optimizer"),
+            Self::Feedback => locale.text("反馈", "Feedback"),
         }
     }
 
@@ -1392,6 +1394,10 @@ impl SettingsPage {
                 "让 AI 少读废话、少花额度。默认已经按推荐配置好。",
                 "Help AI read less and use less quota. The recommended settings are already in place.",
             ),
+            Self::Feedback => locale.text(
+                "加入 QQ 交流群，反馈问题或提出建议。",
+                "Join the QQ group to report problems or share suggestions.",
+            ),
         }
     }
 
@@ -1405,6 +1411,7 @@ impl SettingsPage {
             Self::SessionCards => 5,
             Self::Notifications => 6,
             Self::Appearance => 7,
+            Self::Feedback => 8,
         }
     }
 }
@@ -1420,6 +1427,7 @@ fn visible_settings_pages() -> &'static [SettingsPage] {
         #[cfg(any(target_os = "macos", windows))]
         SettingsPage::Notifications,
         SettingsPage::Diagnostics,
+        SettingsPage::Feedback,
     ]
 }
 
@@ -1439,6 +1447,19 @@ fn card_sort_description(locale: InterfaceLocale, enabled: bool) -> &'static str
 
 fn card_sort_title(locale: InterfaceLocale) -> &'static str {
     locale.text("按最近活动自动排序", "Auto-sort by recent activity")
+}
+
+const FEEDBACK_QQ_GROUP: &str = "454249629";
+
+fn feedback_qq_group_qr() -> Arc<Image> {
+    static QR: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
+    QR.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/qq-group.png").to_vec(),
+        ))
+    })
+    .clone()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1868,6 +1889,39 @@ mod navigation_tests {
     }
 
     #[test]
+    fn feedback_page_renders_the_qq_group_entry() {
+        use super::{RuntimeCommands, SettingsShell};
+        let mut app = gpui::TestAppContext::single();
+        let handle = app
+            .add_window(|window, cx| SettingsShell::new(RuntimeCommands::for_test(), window, cx));
+        let window_handle = gpui::AnyWindowHandle::from(handle);
+        let mut visual = gpui::VisualTestContext::from_window(window_handle, &app);
+        let mut show = |page| {
+            handle
+                .update(&mut app, |shell, window, cx| {
+                    shell.select_page(page, window, cx)
+                })
+                .unwrap();
+            window_handle
+                .update(&mut app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+        };
+        // The first frame only establishes layout; inspect the second one.
+        show(SettingsPage::Language);
+        show(SettingsPage::Feedback);
+        let page = handle.read_with(&app, |shell, _| shell.page()).unwrap();
+        assert_eq!(page, SettingsPage::Feedback);
+        assert!(
+            visual
+                .debug_bounds("settings-feedback-copy-group")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn custom_settings_background_is_independent_of_the_workbench() {
         use super::{AppTheme, resolve_builtin_skin, settings_background};
         use std::sync::Arc;
@@ -1896,6 +1950,7 @@ mod navigation_tests {
                 #[cfg(any(target_os = "macos", windows))]
                 SettingsPage::Notifications,
                 SettingsPage::Diagnostics,
+                SettingsPage::Feedback,
             ]
         );
         let mut indices = pages.iter().copied().map(SettingsPage::index).collect::<Vec<_>>();
@@ -2926,9 +2981,11 @@ pub struct SettingsShell {
     pub(crate) appearance: SkinSettings,
     keyboard_focus: bool,
     scroll: ScrollHandle,
-    nav_focus: [FocusHandle; 8],
+    nav_focus: [FocusHandle; 9],
     card_dynamic_sort: bool,
     card_dynamic_sort_focus: FocusHandle,
+    feedback_copied: bool,
+    feedback_copy_focus: FocusHandle,
     system_notifications_enabled: bool,
     system_notifications_always: bool,
     system_notifications_available: bool,
@@ -3007,6 +3064,8 @@ impl SettingsShell {
             nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             card_dynamic_sort: true,
             card_dynamic_sort_focus: cx.focus_handle().tab_stop(true),
+            feedback_copied: false,
+            feedback_copy_focus: cx.focus_handle().tab_stop(true),
             system_notifications_enabled: true,
             system_notifications_always: false,
             system_notifications_available: system_notifications::is_available(),
@@ -5808,7 +5867,7 @@ impl SettingsShell {
                     self.load_dispatch(cx);
                 }
             }
-            SettingsPage::Appearance | SettingsPage::SessionCards => {}
+            SettingsPage::Appearance | SettingsPage::SessionCards | SettingsPage::Feedback => {}
             SettingsPage::Notifications => system_notifications::refresh_authorization(),
             SettingsPage::Diagnostics => {
                 // Entering the page asks the host for fresh read-only
@@ -6536,6 +6595,9 @@ impl SettingsShell {
                 SettingsPage::Diagnostics => row
                     .child(icon("network", 15., icon_color))
                     .child(page.title(self.locale)),
+                SettingsPage::Feedback => row
+                    .child(icon("message-circle", 15., icon_color))
+                    .child(page.title(self.locale)),
             };
             nav = nav.child(row);
             if page == SettingsPage::ContextOptimizer {
@@ -6702,6 +6764,7 @@ impl SettingsShell {
                 let content = self.context_optimizer_content(cx);
                 body = body.child(content);
             }
+            SettingsPage::Feedback => body = body.child(self.feedback_content(cx)),
         }
         div().flex().flex_col().w_full().child(header).child(body)
     }
@@ -6761,6 +6824,109 @@ impl SettingsShell {
                     ),
             )
             .child(switch)
+    }
+
+    fn feedback_content(&self, cx: &mut Context<Self>) -> Div {
+        let palette = &self.skin.palette.workspace;
+        let copy_label = if self.feedback_copied {
+            self.locale.text("已复制", "Copied")
+        } else {
+            self.locale.text("复制群号", "Copy group number")
+        };
+        let copy = self
+            .notification_button("settings-feedback-copy-group".into(), copy_label)
+            .debug_selector(|| "settings-feedback-copy-group".into())
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(palette.line)));
+        let copy = wire_button_with_ring(
+            copy,
+            &self.feedback_copy_focus,
+            6.,
+            self.keyboard_focus,
+            FocusRingStyle::Themed(palette.accent),
+            |this, _, cx| this.copy_feedback_group(cx),
+            cx,
+        );
+        // The bundled card is portrait (277×383); keep its aspect ratio so the
+        // QR itself stays large enough to scan.
+        let qr = div()
+            .flex_none()
+            .w(px(190.))
+            .h(px(262.))
+            .p(px(6.))
+            .rounded(px(10.))
+            .bg(rgba(0xffffffff))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                img(feedback_qq_group_qr())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        let text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight(680.))
+                    .text_color(rgba(palette.text))
+                    .child(self.locale.text("QQ 交流群", "QQ group")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgba(palette.muted))
+                    .child(self.locale.text(
+                        "遇到问题、想提建议，或者想和其他用户交流，都欢迎进群。用手机 QQ 扫码即可加入。",
+                        "Questions, feedback, or a chat with other users — you're welcome to join. Scan the code with QQ on your phone.",
+                    )),
+            )
+            .child(
+                div()
+                    .mt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight(680.))
+                            .text_color(rgba(palette.text))
+                            .child(FEEDBACK_QQ_GROUP),
+                    )
+                    .child(copy),
+            );
+        div()
+            .w_full()
+            .mt(px(24.))
+            .pt(px(18.))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_start()
+            .gap(px(18.))
+            .child(qr)
+            .child(text)
+    }
+
+    fn copy_feedback_group(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(FEEDBACK_QQ_GROUP.to_owned()));
+        self.feedback_copied = true;
+        let timer = cx.background_executor().timer(Duration::from_secs(2));
+        cx.spawn(async move |shell, cx| {
+            timer.await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.feedback_copied = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn settings_switch(&self, id: &'static str, checked: bool) -> Stateful<Div> {
