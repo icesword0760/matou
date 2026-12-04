@@ -407,16 +407,23 @@ struct NewCardPlacement {
     interaction_seq: Option<i64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardFocusAnchorIntent {
+    KeepFocusVisible,
+    Browse,
+}
+
 struct CardFocusAnchor {
     session_id: String,
     viewport_offset: f64,
+    intent: CardFocusAnchorIntent,
 }
 
 impl CardFocusAnchor {
     fn scroll(&self, left: f64, width: f64, viewport: f64, maximum: f64) -> f64 {
         let desired = left - self.viewport_offset;
         let clamped = desired.clamp(0., maximum);
-        if desired != clamped {
+        if desired != clamped && self.intent == CardFocusAnchorIntent::KeepFocusVisible {
             let visible = fully_visible_scroll(left, width, clamped, viewport, maximum);
             if width <= viewport {
                 visible.clamp(
@@ -9138,6 +9145,13 @@ impl Workspace {
         }
         self.dismiss_session_notification(session_id, cx);
         if self.level_focus() == Some(session_id) {
+            if self
+                .card_focus_anchor
+                .as_ref()
+                .is_some_and(|anchor| anchor.intent == CardFocusAnchorIntent::Browse)
+            {
+                self.capture_card_focus_anchor(session_id, CardFocusAnchorIntent::KeepFocusVisible);
+            }
             return;
         }
         let Some(scene_id) = self.active_scene_id().map(str::to_owned) else {
@@ -9171,12 +9185,12 @@ impl Workspace {
         }
         self.refresh_level(cx);
         if self.level_focus() == Some(session_id) {
-            self.capture_card_focus_anchor(session_id);
+            self.capture_card_focus_anchor(session_id, CardFocusAnchorIntent::KeepFocusVisible);
         }
         cx.notify();
     }
 
-    fn capture_card_focus_anchor(&mut self, id: &str) {
+    fn capture_card_focus_anchor(&mut self, id: &str, intent: CardFocusAnchorIntent) {
         if self.dynamic_card_sort
             && self.carousel_owner.is_some()
             && self.active_split_tree().is_none()
@@ -9192,6 +9206,7 @@ impl Workspace {
                 session_id: id.to_owned(),
                 viewport_offset: left
                     + f64::from(f32::from(shift + self.carousel_scroll.offset().x)),
+                intent,
             });
         }
     }
@@ -10023,7 +10038,7 @@ impl Workspace {
         self.carousel_scroll
             .set_offset(point(px(next as f32), px(0.)));
         if let Some(id) = self.level_focus().map(str::to_owned) {
-            self.capture_card_focus_anchor(&id);
+            self.capture_card_focus_anchor(&id, CardFocusAnchorIntent::Browse);
         }
         self.record_carousel_pointer(position);
         if let Some(focused) = self
@@ -22078,6 +22093,14 @@ impl Render for Workspace {
             .collect();
         let previous_offset = self.carousel_scroll.offset().x;
         let previous_scroll = f64::from(-f32::from(previous_offset));
+        let previous_viewport_width = f64::from(f32::from(self.carousel_scroll.bounds().size.width));
+        let focus_fits_viewport = |id: &str, width| {
+            self.card_geometry.iter().any(|(card, left, card_width)| {
+                card == id
+                    && *left >= previous_scroll - 0.5
+                    && left + card_width <= previous_scroll + width + 0.5
+            })
+        };
         let can_anchor = self.dynamic_card_sort
             && !in_split
             && !self.wiring.board_open
@@ -22095,14 +22118,16 @@ impl Render for Workspace {
             if !revealing_new_card
                 && !self.restore_geometry
                 && let Some(id) = level_focus.as_deref()
-                && self.card_geometry.iter().any(|(card, left, width)| {
-                    card == id
-                        && *left >= previous_scroll - 0.5
-                        && left + width <= previous_scroll + viewport_width + 0.5
-                })
+                && focus_fits_viewport(id, viewport_width)
             {
-                self.capture_card_focus_anchor(id);
+                self.capture_card_focus_anchor(id, CardFocusAnchorIntent::KeepFocusVisible);
             }
+        } else if previous_viewport_width != viewport_width
+            && let Some(anchor) = self.card_focus_anchor.as_mut()
+            && anchor.intent == CardFocusAnchorIntent::Browse
+            && focus_fits_viewport(&anchor.session_id, previous_viewport_width)
+        {
+            anchor.intent = CardFocusAnchorIntent::KeepFocusVisible;
         }
         let focus_anchored = self.card_focus_anchor.is_some();
         if focus_anchored {
@@ -22372,6 +22397,7 @@ impl Render for Workspace {
             self.card_focus_anchor = Some(CardFocusAnchor {
                 session_id: id.clone(),
                 viewport_offset: left - carousel_left,
+                intent: CardFocusAnchorIntent::KeepFocusVisible,
             });
         }
         let mut reordering = false;

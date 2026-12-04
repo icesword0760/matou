@@ -27,6 +27,7 @@ fn focus_anchor_preserves_its_offset_and_shows_the_whole_card_at_both_limits() {
     let mut anchor = CardFocusAnchor {
         session_id: "focus".into(),
         viewport_offset: 150.,
+        intent: super::CardFocusAnchorIntent::KeepFocusVisible,
     };
     for left in [390., 411.5, 450.] {
         let scroll = anchor.scroll(left, 450., 800., 500.);
@@ -408,4 +409,399 @@ fn card_focus_stays_under_the_pointer_and_keeps_terminal_input_after_activity_re
     println!(
         "Maximum painted focus movement {max_painted_delta:?}; terminal B received x; wheel {wheel_delta:?}; drag {drag_delta:?}; edge cruise and new-card placement passed."
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn wheel_browsing_stays_at_the_right_edge_when_hover_width_shrinks() {
+    // With a fixed-width D, moving the pointer from expanded B to D collapses B
+    // without growing D. The settled right edge moves from 1028 to 888 px.
+    verify_wheel_browsing_at_right_edge(
+        "a",
+        1180.,
+        320.,
+        &[("d", 432.)],
+        &[(1_016, -100.), (1_500, -350.), (1_520, -560.)],
+        1028.,
+        888.,
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn wheel_browsing_stays_at_the_right_edge_when_scroll_rounds_up() {
+    // At viewport 901, the five fixed widths plus padding/gaps put the right
+    // edge at 1282.04. Storing that in Pixels rounds up to 1282.0400390625.
+    verify_wheel_browsing_at_right_edge(
+        "b",
+        1161.,
+        100.,
+        &[
+            ("a", 423.),
+            ("b", 423.),
+            ("c", 423.),
+            ("d", 423.),
+            ("e", 423.04),
+        ],
+        &[
+            (1_016, -300.),
+            (1_032, -300.),
+            (1_048, -300.),
+            (1_064, -300.),
+            (1_080, -40.),
+        ],
+        1282.04,
+        1282.04,
+    );
+}
+
+#[cfg(debug_assertions)]
+fn verify_wheel_browsing_at_right_edge(
+    focused: &str,
+    window_width: f32,
+    pointer_x: f32,
+    widths: &[(&str, f64)],
+    events: &[(u64, f32)],
+    edge_before_draw: f32,
+    settled_edge: f32,
+) {
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, recorded_commands) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let handle = add_wheel_browsing_window(&mut app, commands, incoming, focused, widths);
+    let window = AnyWindowHandle::from(handle);
+    app.simulate_window_resize(window, size(px(window_width), px(780.)));
+    let mut visual = VisualTestContext::from_window(window, &app);
+    let draw = |app: &mut TestAppContext, elapsed| draw_wheel_browsing_frame(app, handle, elapsed);
+    draw(&mut app, 1_000);
+    let pointer = handle
+        .update(&mut app, |view, _, cx| {
+            let viewport = view.carousel_scroll.bounds();
+            let terminal = view.terminals["a"].read(cx);
+            let point = point(
+                viewport.left() + px(pointer_x),
+                terminal.cell_center_for_link_probe(1, 18).y,
+            );
+            assert_eq!(view.active_level_focus(), Some(focused));
+            assert!(view.carousel_mounted_terminals.contains("a"));
+            assert!(terminal.contains_position(point));
+            point
+        })
+        .unwrap();
+    let scroll = |app: &mut TestAppContext| {
+        handle
+            .update(app, |view, _, _| -view.carousel_scroll.offset().x)
+            .unwrap()
+    };
+    let terminal_input = Rc::new(RefCell::new(Vec::new()));
+    handle
+        .update(&mut app, |view, _, cx| {
+            let terminal_input = Rc::clone(&terminal_input);
+            cx.subscribe(
+                &view.terminals["a"],
+                move |_, _, event: &SurfaceEvent, _| {
+                    if let SurfaceEventKind::Input(bytes) = &event.kind {
+                        terminal_input.borrow_mut().extend_from_slice(bytes);
+                    }
+                },
+            )
+            .detach();
+        })
+        .unwrap();
+    let wheel = |visual: &mut VisualTestContext, dx, dy| wheel_at(visual, pointer, dx, dy);
+
+    wheel(&mut visual, 0., 60.);
+    assert!(terminal_input.borrow().starts_with(b"\x1b[<64;"));
+    assert_eq!(scroll(&mut app), px(0.));
+    terminal_input.borrow_mut().clear();
+    wheel(&mut visual, -60., 0.);
+    draw(&mut app, 1_008);
+    assert_eq!(scroll(&mut app), px(60.));
+    assert!(terminal_input.borrow().is_empty());
+
+    if focused == "a" {
+        let reselect = handle
+            .update(&mut app, |view, _, cx| {
+                let terminal = view.terminals["a"].read(cx);
+                let reselect = terminal.cell_center_for_link_probe(20, 18);
+                assert!(view.carousel_scroll.bounds().contains(&reselect));
+                assert!(terminal.contains_position(reselect));
+                assert!(matches!(
+                    view.card_focus_anchor.as_ref().map(|anchor| anchor.intent),
+                    Some(super::CardFocusAnchorIntent::Browse)
+                ));
+                reselect
+            })
+            .unwrap();
+        visual.simulate_click(reselect, Modifiers::none());
+        draw(&mut app, 1_010);
+        assert_eq!(scroll(&mut app), px(60.));
+        handle
+            .update(&mut app, |view, _, _| {
+                assert_eq!(view.active_level_focus(), Some("a"));
+                assert!(matches!(
+                    view.card_focus_anchor.as_ref().map(|anchor| anchor.intent),
+                    Some(super::CardFocusAnchorIntent::KeepFocusVisible)
+                ));
+            })
+            .unwrap();
+    }
+
+    let (&(last_time, last_delta), earlier) = events.split_last().unwrap();
+    for &(elapsed, delta) in earlier {
+        wheel(&mut visual, delta, 0.);
+        draw(&mut app, elapsed);
+        // Let B's expansion settle before the next packet at 1500 ms.
+        if elapsed == 1_016 && focused == "a" {
+            draw(&mut app, 1_480);
+        }
+    }
+    let before_last_wheel = scroll(&mut app);
+    assert!(
+        before_last_wheel < px(edge_before_draw)
+            && before_last_wheel - px(last_delta) > px(edge_before_draw),
+        "final wheel packet must cross the right edge from {before_last_wheel:?}"
+    );
+    wheel(&mut visual, last_delta, 0.);
+    // Simulating a platform event can also run an immediate GPUI frame.
+    let after_wheel = scroll(&mut app);
+    assert!(
+        after_wheel >= px(settled_edge - 1.),
+        "carousel snapped back after scrolling past {edge_before_draw}px: {before_last_wheel:?} → {after_wheel:?}"
+    );
+
+    for elapsed in [
+        last_time,
+        last_time + 16,
+        last_time + 60,
+        last_time + 200,
+        last_time + 450,
+    ] {
+        draw(&mut app, elapsed);
+        let actual = scroll(&mut app);
+        assert!(
+            actual >= px(settled_edge - 1.) && actual <= px(edge_before_draw + 1.),
+            "carousel snapped back at {elapsed} ms: {after_wheel:?} → {actual:?}"
+        );
+        handle
+            .update(&mut app, |view, _, _| {
+                assert_eq!(view.active_level_focus(), Some(focused));
+            })
+            .unwrap();
+    }
+    let final_scroll = scroll(&mut app);
+    assert!(
+        (final_scroll - px(settled_edge)).abs() <= px(1.),
+        "{final_scroll:?}"
+    );
+    let rightmost = handle
+        .update(&mut app, |view, _, _| {
+            let viewport = view.carousel_scroll.bounds();
+            let rightmost = view.carousel_slot_bounds(4, "e").unwrap();
+            assert!(rightmost.left() >= viewport.left() && rightmost.right() <= viewport.right());
+            rightmost
+        })
+        .unwrap();
+
+    if focused == "a" {
+        let select = point(rightmost.center().x, rightmost.top() + px(18.));
+        visual.simulate_mouse_move(select, None, Modifiers::none());
+        visual.simulate_click(select, Modifiers::none());
+        assert!(recorded_commands().iter().any(|command| matches!(
+            command,
+            super::Command::FocusSession { session_id, .. } if session_id == "e"
+        )));
+        handle
+            .update(&mut app, |view, _, _| {
+                assert_eq!(view.active_level_focus(), Some("e"));
+                assert!(matches!(
+                    view.card_focus_anchor.as_ref().map(|anchor| anchor.intent),
+                    Some(super::CardFocusAnchorIntent::KeepFocusVisible)
+                ));
+            })
+            .unwrap();
+    } else {
+        handle
+            .update(&mut app, |view, _, cx| {
+                view.hierarchy.as_mut().unwrap().scene.as_mut().unwrap().id = "other-scene".into();
+                view.refresh_level(cx);
+                assert!(view.card_focus_anchor.is_none());
+                assert_eq!(view.carousel_scroll.offset().x, px(0.));
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn resizing_after_wheel_browsing_keeps_a_visible_focus_card_in_view() {
+    verify_resize_after_browsing("b", -612., 188.);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn resizing_after_wheel_browsing_does_not_pull_offscreen_focus_back() {
+    verify_resize_after_browsing("a", -2_000., 752.);
+}
+
+#[cfg(debug_assertions)]
+fn verify_resize_after_browsing(focused: &str, wheel_delta: f32, resized_scroll: f32) {
+    let (_events, incoming) = async_channel::unbounded();
+    let mut app = TestAppContext::single();
+    let handle = add_wheel_browsing_window(
+        &mut app,
+        RuntimeCommands::for_test(),
+        incoming,
+        focused,
+        &[("a", 800.), ("b", 700.)],
+    );
+    let window = AnyWindowHandle::from(handle);
+    app.simulate_window_resize(window, size(px(1180.), px(780.)));
+    let mut visual = VisualTestContext::from_window(window, &app);
+    draw_wheel_browsing_frame(&mut app, handle, 1_000);
+    let pointer = handle
+        .update(&mut app, |view, _, cx| {
+            let terminal = view.terminals["a"].read(cx);
+            let pointer = terminal.cell_center_for_link_probe(10, 18);
+            assert!(terminal.contains_position(pointer));
+            pointer
+        })
+        .unwrap();
+    wheel_at(&mut visual, pointer, wheel_delta, 0.);
+    draw_wheel_browsing_frame(&mut app, handle, 1_008);
+
+    let focus_is_visible = focused == "b";
+    let index = usize::from(focus_is_visible);
+    handle
+        .update(&mut app, |view, _, _| {
+            let viewport = view.carousel_scroll.bounds();
+            assert_eq!(viewport.size.width, px(920.));
+            let card = view.carousel_slot_bounds(index, focused).unwrap();
+            assert_eq!(view.active_level_focus(), Some(focused));
+            if focus_is_visible {
+                assert_eq!(-view.carousel_scroll.offset().x, px(612.));
+                assert_eq!(card.left() - viewport.left(), px(210.));
+                assert_eq!(card.right() - viewport.left(), px(910.));
+            } else {
+                assert!(card.right() <= viewport.left());
+            }
+        })
+        .unwrap();
+
+    app.simulate_window_resize(window, size(px(979.), px(780.)));
+    for elapsed in [1_016, 1_032, 1_100, 1_250, 1_450] {
+        draw_wheel_browsing_frame(&mut app, handle, elapsed);
+    }
+    handle
+        .update(&mut app, |view, _, _| {
+            let viewport = view.carousel_scroll.bounds();
+            assert_eq!(viewport.size.width, px(719.));
+            let card = view.carousel_slot_bounds(index, focused).unwrap();
+            let scroll = -view.carousel_scroll.offset().x;
+            assert_eq!(view.active_level_focus(), Some(focused));
+            if focus_is_visible {
+                assert!(
+                    card.left() >= viewport.left() && card.right() <= viewport.right(),
+                    "resize clipped the focused card: scroll {scroll:?}, card {card:?}, viewport {viewport:?}"
+                );
+            } else {
+                let rightmost = view.carousel_slot_bounds(4, "e").unwrap();
+                assert!(
+                    card.right() <= viewport.left() && rightmost.right() <= viewport.right(),
+                    "resize pulled the previously offscreen focus back: scroll {scroll:?}"
+                );
+            }
+            assert!((scroll - px(resized_scroll)).abs() <= px(1.), "{scroll:?}");
+        })
+        .unwrap();
+}
+
+#[cfg(debug_assertions)]
+fn add_wheel_browsing_window(
+    app: &mut TestAppContext,
+    commands: RuntimeCommands,
+    incoming: async_channel::Receiver<BridgeEvent>,
+    focused: &str,
+    widths: &[(&str, f64)],
+) -> gpui::WindowHandle<Workspace> {
+    app.add_window(|window, cx| {
+        let mut view = Workspace::with_launch_options(commands, incoming, window, cx, None);
+        view.hierarchy = Some(
+            serde_json::from_value(json!({
+                "scene": {
+                    "id": "scene", "taskId": "task", "name": "Canvas", "mode": "free",
+                    "titlePinned": false, "sortKey": "", "layoutRevision": 0,
+                    "createdAt": 0, "updatedAt": 0
+                },
+                "session": {
+                    "id": "a", "taskId": "task", "executionContextId": "context",
+                    "kind": "shell", "status": "running", "title": "A", "cwd": "/",
+                    "createdAt": 0, "updatedAt": 0, "lastActivityAt": 0, "version": 1
+                },
+                "navigation": { "windowId": "test", "taskByWorkspace": {},
+                    "sceneByTask": {}, "sessionByScene": {} }
+            }))
+            .unwrap(),
+        );
+        view.domain_ready = true;
+        view.transport_connected = true;
+        view.focused = Some(focused.into());
+        view.graph = fixture_graph(&["a", "b", "c", "d", "e"]);
+        view.custom_card_widths = widths
+            .iter()
+            .map(|(id, width)| ((*id).into(), *width))
+            .collect();
+        view.refresh_terminals(window, cx);
+        let mut terminal = Terminal::new(TerminalOptions::new(50, 20, 9, 18)).unwrap();
+        terminal.feed(b"\x1b[?1000h\x1b[?1006h$ ");
+        for (id, surface) in &view.terminals {
+            surface.update(cx, |surface, cx| {
+                surface.set_screen(
+                    terminal.screen().unwrap(),
+                    terminal.input_modes().unwrap(),
+                    None,
+                    0,
+                    cx,
+                );
+            });
+            view.session_frames.insert(id.clone());
+            view.first_frame_content.insert(id.clone());
+            view.recovery.insert(id.clone(), RecoveryState::Ready);
+        }
+        view.sync_terminal_input(window, cx);
+        view.refresh_level(cx);
+        view.restore_geometry = false;
+        view.focus_follow_until = None;
+        view
+    })
+}
+
+#[cfg(debug_assertions)]
+fn draw_wheel_browsing_frame(
+    app: &mut TestAppContext,
+    handle: gpui::WindowHandle<Workspace>,
+    elapsed: u64,
+) {
+    let window = AnyWindowHandle::from(handle);
+    handle
+        .update(app, |view, _, _| {
+            view.motion_clock = Instant::now() - Duration::from_millis(elapsed);
+        })
+        .unwrap();
+    window
+        .update(app, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        })
+        .unwrap();
+}
+
+#[cfg(debug_assertions)]
+fn wheel_at(visual: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>, dx: f32, dy: f32) {
+    visual.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
 }
