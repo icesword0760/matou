@@ -48,3 +48,6 @@ server.pid
 
 /.rw*/
 /.tmp*/
+
+# 本地验收证据与构建产物（不入库）
+/artifacts/
