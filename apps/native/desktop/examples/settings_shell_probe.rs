@@ -2019,6 +2019,58 @@ mod probe {
         None
     }
 
+    /// The provider list shows a standing account-safety note on Antigravity
+    /// rows only, placed to the left of the row actions.
+    fn verify_antigravity_risk_note(cx: &mut AsyncApp) {
+        let (window, sink) = cx.update(|cx| open_window(None, cx)).unwrap();
+        window
+            .update(cx, |view, window, cx| view.open_settings(window, cx))
+            .unwrap();
+        let read = request_id(&sink);
+        let allocation = assignment_request_id(&sink);
+        allocation_reply(window, cx, allocation, Some(json!({})));
+        let antigravity = json!({
+            "id": "antigravity", "name": "Antigravity", "cli": "claude-code", "kind": "subscription",
+            "subscription": {
+                "provider": "antigravity",
+                "account": {"status": "ready", "email": "note@example.invalid", "plan": "Google AI Pro"},
+                "modelMetadata": [{"id": "claude-opus", "contextWindow": 512000}],
+            },
+        });
+        let deepseek = json!({
+            "id": "deepseek", "name": "DeepSeek", "cli": "claude-code",
+            "endpoint": "https://api.deepseek.com/anthropic", "hasApiKey": true,
+        });
+        window
+            .update(cx, |view, window, cx| {
+                view.provider_reply(
+                    result(
+                        read,
+                        snapshot(vec![antigravity, deepseek], "antigravity"),
+                    ),
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        let probe = probe_provider_editor(|| draw(window, cx));
+        let note = &probe.bounds["provider-risk-note-antigravity"];
+        assert!(
+            probe.bounds.get("provider-risk-note-deepseek").is_none(),
+            "risk note must only render on Antigravity rows"
+        );
+        let name = &probe.bounds["provider-name-antigravity"];
+        let actions = &probe.bounds["provider-actions-antigravity"];
+        assert!(
+            note.right() <= actions.left() && note.left() >= name.right(),
+            "risk note {note:?} must sit between the identity {name:?} and actions {actions:?}"
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        println!("Hidden GPUI provider list: Antigravity risk note renders left of the row actions and is absent from other providers");
+    }
+
     fn verify_window(cx: &mut AsyncApp) {
         let (window, sink) = cx.update(|cx| open_window(None, cx)).unwrap();
         draw(window, cx);
@@ -4292,6 +4344,7 @@ mod probe {
             } else {
                 verify_commands();
                 cx.spawn(async |cx| {
+                    verify_antigravity_risk_note(cx);
                     verify_short_path_dispatch_layout(cx);
                     verify_tall_dispatch_footer(cx);
                     verify_dispatch_window(cx);

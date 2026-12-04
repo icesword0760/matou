@@ -8323,28 +8323,52 @@ impl SettingsShell {
             .min_w_0()
             .child(provider_row_logo(provider, &self.skin))
             .child(description);
+        // Antigravity rows carry a standing account-safety note; other
+        // providers stay unchanged.
+        let risk_note = (is_subscription && subscription_kind(provider) == Some("antigravity"))
+            .then(|| {
+                let label = self.locale.text(
+                    "反代反重力可能导致封号需谨慎",
+                    "Reverse proxying Antigravity may risk a ban",
+                );
+                mark_provider(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .line_height(px(15.4))
+                        .text_color(rgba(EditorColors::new(&self.skin).error_text))
+                        .whitespace_nowrap()
+                        .child(label),
+                    format!("provider-risk-note-{id}"),
+                    label,
+                    true,
+                )
+            });
         let actions = mark_provider(
             self.provider_actions(provider, is_subscription, status, controls, cx),
             format!("provider-actions-{id}"),
             "",
             true,
         );
+        let mut row = div()
+            .id(SharedString::from(format!("provider-card-{id}")))
+            .flex()
+            .w_full()
+            .min_h(px(62.))
+            .gap(px(PROVIDER_ROW_GAP))
+            .px(px(PROVIDER_ROW_PAD_X))
+            .py(px(10.))
+            .when(!is_last, |row| {
+                row.border_b_1().border_color(rgba(palette.workspace.line))
+            })
+            .when(stacked, |row| row.flex_col())
+            .when(!stacked, |row| row.items_center())
+            .child(content);
+        if let Some(note) = risk_note {
+            row = row.child(note);
+        }
         mark_provider(
-            div()
-                .id(SharedString::from(format!("provider-card-{id}")))
-                .flex()
-                .w_full()
-                .min_h(px(62.))
-                .gap(px(PROVIDER_ROW_GAP))
-                .px(px(PROVIDER_ROW_PAD_X))
-                .py(px(10.))
-                .when(!is_last, |row| {
-                    row.border_b_1().border_color(rgba(palette.workspace.line))
-                })
-                .when(stacked, |row| row.flex_col())
-                .when(!stacked, |row| row.items_center())
-                .child(content)
-                .child(actions.when(stacked, |actions| actions.w_full().flex_wrap())),
+            row.child(actions.when(stacked, |actions| actions.w_full().flex_wrap())),
             format!("provider-row-{id}"),
             "",
             true,
