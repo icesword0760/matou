@@ -457,7 +457,10 @@ fn assert_gateway_restarts(independent: Option<&str>) -> Result<()> {
     let mut preferences = json!({
         "contextWindows": {},
         "compaction": {"mode": "follow", "effort": "follow"},
-        "claudeRoleAssignments": {"sonnet": {"providerId": "a", "model": "first-sonnet"}}
+        "claudeRoleAssignments": {
+            "sonnet": {"providerId": "a", "model": "first-sonnet"},
+            "haiku": {"providerId": "a", "model": "first-haiku"}
+        }
     });
     if web_search {
         preferences["claudeWebSearch"] = json!({"providerId": "b", "model": "first-search"});
@@ -517,6 +520,8 @@ exec /bin/sleep 60
     };
     let mut parent = spawn()?;
     parent.connect()?;
+    // Two tiers share the source and there is no Opus row. The main model
+    // remains literal, while Sonnet still has its own gateway route.
     let (parent_session, initial) =
         started(&mut parent, &stub, "initial", &["--model", "initial-model"])?;
     assert_eq!(parent_session, seed.session);

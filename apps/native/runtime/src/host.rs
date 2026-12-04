@@ -11234,8 +11234,6 @@ fn prepare_launch(
             );
             let data_root = options.data_root.clone();
             let environment = owner.launch_environment();
-            let restart_environment =
-                (!fresh_launch && catalog_revision.is_none()).then(|| environment.clone());
             let subscriptions = owner.subscriptions.clone();
             let codex_exit = owner
                 .egress()
@@ -11345,6 +11343,7 @@ fn prepare_launch(
                                                 &preferences,
                                                 &native_role_catalog,
                                             )),
+                                            infer_unmatched_role: false,
                                         }),
                                     )?;
                                     matou_native_core::provider_launch::validate_claude_fork_model(
@@ -11373,32 +11372,38 @@ fn prepare_launch(
                                 })?
                             }
                         } else {
+                            let resume = continuation
+                                .as_ref()
+                                .map(|plan| plan.target_provider_session_id.as_str())
+                                .or(resume_id.as_deref());
                             let target = if fresh_launch {
                                 Some(ClaudeTarget::New {
                                     assignments: Some(&preferences.assignments),
                                     budget_preferences: Some((&preferences, &native_role_catalog)),
+                                    infer_unmatched_role: true,
                                 })
-                            } else if permission_fresh {
-                                Some(ClaudeTarget::PermissionRestart { remembered })
                             } else if catalog_revision.is_some() {
                                 Some(ClaudeTarget::CatalogLoad {
                                     id: resume_id.as_deref().expect("current catalog binding"),
                                     preferences: &preferences,
                                     native_catalog: &native_role_catalog,
                                 })
+                            } else if permission_fresh || resume.is_some() {
+                                Some(ClaudeTarget::Restart {
+                                    resume_id: resume,
+                                    remembered,
+                                    preferences: &preferences,
+                                    native_catalog: &native_role_catalog,
+                                })
                             } else {
-                                continuation
-                                    .as_ref()
-                                    .map(|plan| plan.target_provider_session_id.as_str())
-                                    .or(resume_id.as_deref())
-                                    .map(ClaudeTarget::Resume)
+                                None
                             };
                             let mut launch = prepare(&metadata, target)?;
-                            if let Some(environment) = &restart_environment {
+                            if target.is_none() {
                                 launch.capture_restart_gateway(
                                     &preferences,
                                     &native_role_catalog,
-                                    environment,
+                                    &environment,
                                 )?;
                             }
                             prepare_routes(launch)?

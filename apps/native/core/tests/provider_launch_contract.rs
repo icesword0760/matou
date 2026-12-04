@@ -349,6 +349,369 @@ fn prepare_new(
 }
 
 #[test]
+fn startup_tier_uses_the_table_when_the_provider_mapping_is_stale() -> Result<()> {
+    check_stale_startup_mapping("high", false)
+}
+
+#[test]
+fn restart_tier_uses_the_table_when_the_binding_has_no_tier() -> Result<()> {
+    check_stale_startup_mapping("high", true)
+}
+
+#[test]
+fn resolved_startup_tier_with_follow_omits_the_effort_flag() -> Result<()> {
+    check_stale_startup_mapping("follow", false)?;
+    check_stale_startup_mapping("follow", true)
+}
+
+fn check_stale_startup_mapping(effort: &str, restart: bool) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("provider-config.json"),
+        config(
+            json!([{
+                "id": "minimax",
+                "endpoint": "https://api.example.invalid/anthropic",
+                "apiKey": "fixture-key",
+                "model": "MiniMax-M4[1M]",
+                "modelMapping": {
+                    "opus": "MiniMax-M3[1M]",
+                    "sonnet": "MiniMax-M3[1M]",
+                    "haiku": "MiniMax-M3[1M]"
+                },
+                "effortMapping": {"opus": "follow", "sonnet": "follow", "haiku": "follow"},
+                "modelMetadata": [{"id": "MiniMax-M4"}]
+            }]),
+            "minimax",
+        )
+        .to_string(),
+    )?;
+    let mut preferences = ClaudeRoleLaunchPreferences::default();
+    preferences.assignments = parse_claude_role_assignments(&json!({
+        "opus": {"providerId": "minimax", "model": "MiniMax-M4", "effort": effort}
+    }))?;
+    let environment = BTreeMap::from([(
+        "MATOU_CLAUDE_COMMAND".into(),
+        std::env::current_exe()?.into_os_string(),
+    )]);
+    let permission = "bypassPermissions";
+    let launches = if restart {
+        let binding = json!({
+            "providerConfigId": "minimax",
+            "model": "MiniMax-M4[1M]",
+            "permissionMode": permission
+        });
+        vec![
+            (
+                "restart",
+                binding.clone(),
+                ClaudeTarget::Restart {
+                    resume_id: Some("original"),
+                    remembered: false,
+                    preferences: &preferences,
+                    native_catalog: &Vec::new,
+                },
+                Some("original"),
+            ),
+            (
+                "catalog restart",
+                binding.clone(),
+                ClaudeTarget::CatalogLoad {
+                    id: "original",
+                    preferences: &preferences,
+                    native_catalog: &Vec::new,
+                },
+                Some("original"),
+            ),
+            (
+                "permission restart",
+                binding,
+                ClaudeTarget::Restart {
+                    resume_id: None,
+                    remembered: false,
+                    preferences: &preferences,
+                    native_catalog: &Vec::new,
+                },
+                None,
+            ),
+        ]
+    } else {
+        vec![(
+            "new",
+            json!({"permissionMode": permission}),
+            ClaudeTarget::New {
+                assignments: Some(&preferences.assignments),
+                budget_preferences: Some((&preferences, &Vec::new)),
+                infer_unmatched_role: true,
+            },
+            None,
+        )]
+    };
+    let expected_effort = (effort != "follow").then_some(effort);
+    for (label, binding, target, resume_id) in launches {
+        let mut plan = prepare_managed_claude_launch(
+            root,
+            root,
+            &binding,
+            Some(target),
+            environment.clone(),
+            80,
+            24,
+        )?;
+        let mut expected = vec!["--model", "MiniMax-M4"];
+        if let Some(effort) = expected_effort {
+            expected.extend(["--effort", effort]);
+        }
+        if let Some(id) = resume_id {
+            expected.extend(["--resume", id]);
+        }
+        expected.push("--dangerously-skip-permissions");
+        println!("{label} plan argv = {:?}", plan.launch.argv);
+        assert_eq!(plan.launch.argv, expected);
+        assert_eq!(plan.provider_config_id, "minimax");
+        assert_eq!(plan.model_for_binding(), "MiniMax-M4");
+        assert_eq!(plan.assigned_role, Some("opus"));
+        assert_eq!(plan.effort.as_deref(), expected_effort);
+        let gateway = plan.gateway.as_ref().context("missing tier gateway")?;
+        gateway.project_environment(&mut plan.launch, "http://127.0.0.1");
+        println!("{label} gateway argv = {:?}", plan.launch.argv);
+        expected[1] = "matou-role/opus";
+        assert_eq!(plan.launch.argv, expected);
+        let role = gateway
+            .request_role(&plan.launch.argv[1])
+            .context("opus route")?;
+        let target = gateway.role_target(role).context("opus target")?;
+        assert_eq!(target.model, "MiniMax-M4");
+        assert_eq!(target.effort.as_deref(), expected_effort);
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_tier_preserves_exact_and_remembered_concrete_models() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("provider-config.json"),
+        role_providers().to_string(),
+    )?;
+    let mut preferences = ClaudeRoleLaunchPreferences::default();
+    preferences.assignments = parse_claude_role_assignments(&json!({
+        "opus": {"providerId": "source", "model": "source-main[1M]", "effort": "high"}
+    }))?;
+    let environment = BTreeMap::from([(
+        "MATOU_CLAUDE_COMMAND".into(),
+        std::env::current_exe()?.into_os_string(),
+    )]);
+    for exact in [true, false] {
+        let mut binding = json!({
+            "providerConfigId": "source", "model": "source-sonnet", "effort": "low"
+        });
+        if exact {
+            binding["modelSelection"] = json!("exact");
+        }
+        let plan = prepare_managed_claude_launch(
+            root,
+            root,
+            &binding,
+            Some(ClaudeTarget::Restart {
+                resume_id: exact.then_some("original"),
+                remembered: !exact,
+                preferences: &preferences,
+                native_catalog: &Vec::new,
+            }),
+            environment.clone(),
+            80,
+            24,
+        )?;
+        let mut expected = vec!["--model", "source-sonnet", "--effort", "low"];
+        if exact {
+            expected.extend(["--resume", "original"]);
+        }
+        assert_eq!(plan.launch.argv, expected);
+        assert_eq!(plan.provider_config_id, "source");
+        assert_eq!(plan.assigned_role, None);
+        assert_eq!(plan.exact_model, exact);
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_tier_uses_only_the_bound_providers_unique_row() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("provider-config.json"),
+        role_providers().to_string(),
+    )?;
+    let opus = json!({"providerId": "target", "model": "target-sonnet", "effort": "xhigh"});
+    let sonnet = json!({"providerId": "source", "model": "source-sonnet", "effort": "high"});
+    let haiku = json!({"providerId": "source", "model": "source-haiku", "effort": "medium"});
+    for (assignments, expected_role, expected_model, expected_effort) in [
+        (
+            json!({"opus": opus, "sonnet": sonnet}),
+            Some("sonnet"),
+            "source-sonnet",
+            "high",
+        ),
+        (json!({"opus": opus}), None, "old-model", "medium"),
+        (
+            json!({"opus": opus, "sonnet": sonnet, "haiku": haiku}),
+            None,
+            "old-model",
+            "medium",
+        ),
+        (json!({}), None, "old-model", "medium"),
+    ] {
+        let mut preferences = ClaudeRoleLaunchPreferences::default();
+        preferences.assignments = parse_claude_role_assignments(&assignments)?;
+        let mut plan = prepare_managed_claude_launch(
+            root,
+            root,
+            &json!({"providerConfigId": "source", "model": "old-model"}),
+            Some(ClaudeTarget::Restart {
+                resume_id: Some("original"),
+                remembered: false,
+                preferences: &preferences,
+                native_catalog: &Vec::new,
+            }),
+            BTreeMap::from([(
+                "MATOU_CLAUDE_COMMAND".into(),
+                std::env::current_exe()?.into_os_string(),
+            )]),
+            80,
+            24,
+        )?;
+        assert_eq!(plan.provider_config_id, "source");
+        assert_eq!(plan.assigned_role, expected_role);
+        assert_eq!(
+            plan.launch.argv,
+            [
+                "--model",
+                expected_model,
+                "--effort",
+                expected_effort,
+                "--resume",
+                "original"
+            ]
+        );
+        if let Some(role) = expected_role {
+            let gateway = plan
+                .gateway
+                .as_ref()
+                .context("missing recovered tier gateway")?;
+            gateway.project_environment(&mut plan.launch, "http://127.0.0.1");
+            assert_eq!(plan.launch.argv[1], format!("matou-role/{role}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unassigned_subscription_restart_preserves_its_existing_model_route() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut providers = role_providers();
+    providers["providers"]["claude-code"][0] = json!({
+        "id": "source", "model": "kept-model", "endpoint": "", "kind": "subscription",
+        "modelMapping": {"opus": "kept-model", "sonnet": "kept-model", "haiku": "kept-model"},
+        "subscription": {"provider": "codex", "modelMetadata": [
+            {"id": "kept-model"}, {"id": "assigned-model"}
+        ]}
+    });
+    fs::write(root.join("provider-config.json"), providers.to_string())?;
+    let mut preferences = ClaudeRoleLaunchPreferences::default();
+    preferences.assignments = parse_claude_role_assignments(&json!({
+        "opus": {"providerId": "target", "model": "target-sonnet", "effort": "xhigh"},
+        "sonnet": {"providerId": "source", "model": "assigned-model", "effort": "high"}
+    }))?;
+    let plan = prepare_managed_claude_launch(
+        root,
+        root,
+        &json!({"providerConfigId": "source", "model": "kept-model"}),
+        Some(ClaudeTarget::Restart {
+            resume_id: Some("original"),
+            remembered: false,
+            preferences: &preferences,
+            native_catalog: &Vec::new,
+        }),
+        BTreeMap::from([(
+            "MATOU_CLAUDE_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        )]),
+        80,
+        24,
+    )?;
+    assert_eq!(
+        plan.launch.argv,
+        ["--model", "kept-model", "--resume", "original"]
+    );
+    assert_eq!(plan.provider_config_id, "source");
+    assert_eq!(plan.assigned_role, None);
+    assert_eq!(plan.subscription_role, Some("opus"));
+    assert!(
+        plan.gateway
+            .context("subscription gateway")?
+            .subscription_providers()
+            .any(|kind| kind == "codex")
+    );
+    Ok(())
+}
+
+#[test]
+fn startup_tier_prefers_model_mapping_then_one_provider_row_then_opus() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut providers = role_providers();
+    let opus = json!({"providerId": "target", "model": "target-sonnet", "effort": "xhigh"});
+    let sonnet = json!({"providerId": "source", "model": "source-sonnet", "effort": "high"});
+    let haiku = json!({"providerId": "source", "model": "source-haiku", "effort": "medium"});
+    for (model, assignments, expected_role, expected_model, expected_effort) in [
+        (
+            "source-main[1M]",
+            json!({"opus": opus, "sonnet": sonnet}),
+            "opus",
+            "target-sonnet",
+            "xhigh",
+        ),
+        (
+            "unmatched",
+            json!({"opus": opus, "sonnet": sonnet}),
+            "sonnet",
+            "source-sonnet",
+            "high",
+        ),
+        (
+            "unmatched",
+            json!({"opus": opus, "sonnet": sonnet, "haiku": haiku}),
+            "opus",
+            "target-sonnet",
+            "xhigh",
+        ),
+        (
+            "unmatched",
+            json!({"opus": opus}),
+            "opus",
+            "target-sonnet",
+            "xhigh",
+        ),
+    ] {
+        providers["providers"]["claude-code"][0]["model"] = json!(model);
+        fs::write(
+            temp.path().join("provider-config.json"),
+            providers.to_string(),
+        )?;
+        let plan = prepare_new(temp.path(), &assignments)?;
+        assert_eq!(plan.assigned_role, Some(expected_role));
+        assert_eq!(
+            plan.launch.argv,
+            ["--model", expected_model, "--effort", expected_effort]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn new_role_assignment_projects_exact_provider_model_and_effort() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("provider-config.json");
@@ -594,25 +957,25 @@ fn startup_aliases_match_case_and_whitespace_exactly_except_for_the_context_suff
     let temp = tempfile::tempdir()?;
     let mut providers = role_providers();
     let assignments = json!({
-        "opus": {"providerId": "absent", "model": "unexpected-opus"},
+        "opus": {"providerId": "source", "model": "source-main", "effort": "low"},
         "sonnet": {"providerId": "target", "model": "target-sonnet", "effort": "follow"}
     });
     for (model, mapping, expected_provider, expected_model) in [
-        ("  ", "source-sonnet", "source", ""),
-        (" default ", "source-sonnet", "source", "default"),
-        (" CLI 默认 ", "source-sonnet", "source", "CLI 默认"),
+        ("  ", "source-sonnet", "source", "source-main"),
+        (" default ", "source-sonnet", "source", "source-main"),
+        (" CLI 默认 ", "source-sonnet", "source", "source-main"),
         (" default ", " default ", "target", "target-sonnet"),
-        ("OPUS", "source-sonnet", "source", "OPUS"),
-        (" Opus ", "source-sonnet", "source", "Opus"),
-        (" opus ", "source-sonnet", "source", "opus"),
+        ("OPUS", "source-sonnet", "source", "source-main"),
+        (" Opus ", "source-sonnet", "source", "source-main"),
+        (" opus ", "source-sonnet", "source", "source-main"),
         (
             "CLAUDE-SONNET-5[1m]",
             "source-sonnet",
             "source",
-            "CLAUDE-SONNET-5[1m]",
+            "source-main",
         ),
         ("OPUS[1M]", "OPUS[1m]", "target", "target-sonnet"),
-        ("OPUS", " OPUS ", "source", "OPUS"),
+        ("OPUS", " OPUS ", "source", "source-main"),
     ] {
         let source = &mut providers["providers"]["claude-code"][0];
         source["model"] = json!(model);
@@ -629,7 +992,7 @@ fn startup_aliases_match_case_and_whitespace_exactly_except_for_the_context_suff
 }
 
 #[test]
-fn unassigned_and_unmatched_startup_models_use_original_provider() -> Result<()> {
+fn a_missing_startup_tier_row_uses_the_original_provider() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut providers = role_providers();
     let broken = json!({"providerId": "unavailable", "model": "missing-model"});
@@ -640,28 +1003,23 @@ fn unassigned_and_unmatched_startup_models_use_original_provider() -> Result<()>
             json!({"sonnet": broken}),
             "low",
         ),
-        (
-            "claude-opus-current",
-            "source-sonnet",
-            json!({"opus": broken}),
-            "low",
-        ),
+        ("claude-opus-current", "source-sonnet", json!({}), "low"),
         (
             "another-model",
             "source-sonnet",
-            json!({"opus": broken, "sonnet": broken, "haiku": broken}),
+            json!({"sonnet": broken, "haiku": broken}),
             "medium",
         ),
         (
             "matou-antigravity/claude-sonnet-private",
             "source-sonnet",
-            json!({"opus": broken, "sonnet": broken, "haiku": broken}),
+            json!({"sonnet": broken, "haiku": broken}),
             "medium",
         ),
         (
             "other/matou-sonnet",
             "source-sonnet",
-            json!({"opus": broken, "sonnet": broken, "haiku": broken}),
+            json!({"sonnet": broken, "haiku": broken}),
             "medium",
         ),
     ] {
@@ -877,6 +1235,7 @@ fn invalid_selected_assignment_fails_without_using_the_source() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("provider-config.json");
     let mut providers = role_providers();
+    providers["providers"]["claude-code"][0]["model"] = json!("unmatched");
     providers["providers"]["claude-code"][1]["apiKey"] = json!("  ");
     fs::write(&path, providers.to_string())?;
     let providers_without_key = providers.to_string();

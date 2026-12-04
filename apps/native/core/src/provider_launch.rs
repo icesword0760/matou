@@ -1835,6 +1835,7 @@ pub fn prepare_new_claude_launch(
         Some(ClaudeTarget::New {
             assignments,
             budget_preferences: None,
+            infer_unmatched_role: true,
         }),
         environment,
         cols,
@@ -1859,6 +1860,7 @@ pub fn prepare_new_claude_launch_with_budget(
         Some(ClaudeTarget::New {
             assignments: Some(&preferences.0.assignments),
             budget_preferences: Some(preferences),
+            infer_unmatched_role: true,
         }),
         environment,
         cols,
@@ -1918,11 +1920,18 @@ pub enum ClaudeTarget<'a> {
     New {
         assignments: Option<&'a ClaudeRoleAssignments>,
         budget_preferences: Option<(&'a ClaudeRoleLaunchPreferences, &'a dyn Fn() -> Vec<Value>)>,
+        infer_unmatched_role: bool,
     },
     PermissionRestart {
         remembered: bool,
     },
     Resume(&'a str),
+    Restart {
+        resume_id: Option<&'a str>,
+        remembered: bool,
+        preferences: &'a ClaudeRoleLaunchPreferences,
+        native_catalog: &'a dyn Fn() -> Vec<Value>,
+    },
     CatalogLoad {
         id: &'a str,
         preferences: &'a ClaudeRoleLaunchPreferences,
@@ -2059,6 +2068,21 @@ fn prepare_claude(
     }
     validate_cwd(cwd)?;
     let config = read_provider_config(data_root)?;
+    let (managed_restart, target) = match target {
+        Some(ClaudeTarget::Restart {
+            resume_id,
+            remembered,
+            preferences,
+            native_catalog,
+        }) => (
+            Some((preferences, native_catalog)),
+            Some(resume_id.map_or(
+                ClaudeTarget::PermissionRestart { remembered },
+                ClaudeTarget::Resume,
+            )),
+        ),
+        _ => (None, target),
+    };
     let provider_binding = match target {
         Some(ClaudeTarget::New { .. }) => &Value::Null,
         _ => binding,
@@ -2135,6 +2159,7 @@ fn prepare_claude(
             Some(ClaudeTarget::New {
                 assignments: Some(&preferences.assignments),
                 budget_preferences: Some((preferences, native_catalog)),
+                infer_unmatched_role: false,
             }),
             &Value::Null,
         ),
@@ -2143,10 +2168,6 @@ fn prepare_claude(
             catalog_binding.as_ref().unwrap_or(provider_binding),
         ),
         None => (target, provider_binding),
-    };
-    let assignments = match target {
-        Some(ClaudeTarget::New { assignments, .. }) => assignments,
-        _ => None,
     };
     let exact_model = provider_binding["modelSelection"] == "exact"
         && provider_binding["model"].as_str().is_some_and(|model| {
@@ -2213,40 +2234,85 @@ fn prepare_claude(
         bail!("{}", service_unavailable());
     }
 
-    let assigned = match assignments {
-        Some(assignments) => resolve_startup_assignment(&config, &provider, assignments)?,
-        None => None,
+    let catalog_restart = catalog
+        .filter(|_| !catalog_uses_default)
+        .map(|(_, preferences, native_catalog)| (preferences, native_catalog));
+    let restart = managed_restart.or(catalog_restart);
+    let recover_restart_role = !provider.is_subscription()
+        && binding["providerConfigId"].as_str() == Some(provider.id.as_str())
+        && bound_role.is_none()
+        && binding["assignedRole"].as_str().is_none()
+        && binding["modelSelection"] != "exact"
+        && !(remembered
+            && binding["model"].as_str().is_some_and(|model| {
+                ClaudeModelSelection::new(&provider.id, model, None, None).is_some()
+            }));
+    let recovered_role = restart
+        .filter(|_| recover_restart_role)
+        .and_then(|(preferences, _)| {
+            sole_provider_assignment_role(&preferences.assignments, &provider.id)
+        });
+    let restarting_on_assignment = recovered_role.is_some();
+    let (assigned, assignments, budget_preferences) = match target {
+        Some(ClaudeTarget::New {
+            assignments,
+            budget_preferences,
+            infer_unmatched_role,
+        }) => {
+            let assigned = match assignments {
+                Some(assignments) => resolve_startup_assignment(
+                    &config,
+                    &provider,
+                    assignments,
+                    infer_unmatched_role,
+                )?,
+                None => None,
+            };
+            (assigned, assignments, budget_preferences)
+        }
+        _ => {
+            let budget_preferences = restart.filter(|_| restarting_on_assignment);
+            let assignments = budget_preferences.map(|(preferences, _)| &preferences.assignments);
+            let assigned = match (assignments, recovered_role) {
+                (Some(assignments), Some(role)) => {
+                    resolve_role_assignment(&config, assignments, role)?
+                }
+                _ => None,
+            };
+            (assigned, assignments, budget_preferences)
+        }
     };
+    let startup_role = recovered_role
+        .or_else(|| startup_role(&provider))
+        .or_else(|| assigned.as_ref().map(|(role, _, _)| *role));
+    let managed_restart_environment = managed_restart
+        .filter(|_| !restarting_on_assignment)
+        .map(|_| environment.clone());
     let official = OfficialCapture::new(&config, OfficialClaudeEnvironment::new(&environment));
     let mut exact_roles = false;
-    let (mut gateway, context_window) = match target {
-        Some(ClaudeTarget::New {
-            budget_preferences: Some((preferences, catalog)),
-            ..
-        }) if has_independent_target(preferences)
-            || requires_role_snapshot(&config, &provider, preferences, &official) =>
+    let (mut gateway, context_window) = match budget_preferences {
+        Some((preferences, catalog))
+            if has_independent_target(preferences)
+                || requires_role_snapshot(&config, &provider, preferences, &official) =>
         {
             exact_roles = has_role_snapshot(preferences);
             let (projection, context_window) = independent_gateway_projection(
                 &config,
                 &provider,
                 preferences,
-                startup_role(&provider),
+                startup_role,
                 data_root,
                 &official,
                 catalog,
             )?;
             (Some(projection), context_window)
         }
-        Some(ClaudeTarget::New {
-            budget_preferences: Some((preferences, _)),
-            ..
-        }) if assigned.is_some() => (
-            gateway_projection(&config, &provider, assignments, startup_role(&provider)),
+        Some((preferences, _)) if assigned.is_some() => (
+            gateway_projection(&config, &provider, assignments, startup_role),
             new_assigned_context_window(&config, &provider, preferences)?,
         ),
-        None | Some(ClaudeTarget::New { .. }) => (
-            gateway_projection(&config, &provider, assignments, startup_role(&provider)),
+        _ if target.is_none() || matches!(target, Some(ClaudeTarget::New { .. })) => (
+            gateway_projection(&config, &provider, assignments, startup_role),
             None,
         ),
         _ => (
@@ -2258,7 +2324,7 @@ fn prepare_claude(
     let gateway_refresh = gateway.as_ref().map(|_| ClaudeGatewayRefresh {
         config: config.clone(),
         source: provider.clone(),
-        startup_role: startup_role(&provider),
+        startup_role,
         exact_roles,
         official_environment: official.environment.clone(),
     });
@@ -2374,8 +2440,11 @@ fn prepare_claude(
         argv_target,
         binding["permissionMode"].as_str(),
     );
-    let catalog_restart = catalog.filter(|_| !catalog_uses_default);
-    let restart_environment = catalog_restart.map(|_| environment.clone());
+    let restart_environment = managed_restart_environment.or_else(|| {
+        catalog_restart
+            .filter(|_| !restarting_on_assignment)
+            .map(|_| environment.clone())
+    });
     for key in CALLER_SESSION_MARKERS {
         remove_var(&mut environment, OsStr::new(key));
     }
@@ -2385,12 +2454,7 @@ fn prepare_claude(
         // Keep a complete direct launch for targets outside the gateway scope.
         project_assigned_role(provider, role, model, &mut environment);
     }
-    let preferences = match target {
-        Some(ClaudeTarget::New {
-            budget_preferences, ..
-        }) => budget_preferences.map(|(preferences, _)| preferences),
-        _ => None,
-    };
+    let preferences = budget_preferences.map(|(preferences, _)| preferences);
     let context_window = context_window.or_else(|| {
         if !provider.is_subscription()
             && assigned_role.is_none()
@@ -2406,11 +2470,7 @@ fn prepare_claude(
     project_context_window(&mut environment, context_window);
     if let Some(projection) = &mut gateway {
         projection.context_window = context_window;
-        if let Some(ClaudeTarget::New {
-            budget_preferences: Some((preferences, _)),
-            ..
-        }) = target
-        {
+        if let Some(preferences) = preferences {
             projection.apply_context_preferences(&config, preferences);
         }
     }
@@ -2445,8 +2505,7 @@ fn prepare_claude(
         subscription_settings: None,
         subscription_role,
     };
-    if let (Some((_, preferences, native_catalog)), Some(environment)) =
-        (catalog_restart, restart_environment)
+    if let (Some((preferences, native_catalog)), Some(environment)) = (restart, restart_environment)
     {
         launch.capture_restart_gateway(preferences, native_catalog, &environment)?;
     }
@@ -3524,11 +3583,43 @@ fn resolve_startup_assignment<'a>(
     config: &Value,
     source: &Provider,
     assignments: &'a ClaudeRoleAssignments,
+    infer_unmatched_role: bool,
 ) -> Result<Option<(&'static str, &'a ClaudeRoleAssignment, Provider)>> {
-    let Some(role) = startup_role(source) else {
+    if assignments.is_empty() {
+        return Ok(None);
+    }
+    let role = startup_role(source).or_else(|| {
+        infer_unmatched_role
+            .then(|| sole_provider_assignment_role(assignments, &source.id).unwrap_or("opus"))
+    });
+    let Some(role) = role else {
         return Ok(None);
     };
-    let role = fallback_role(source, assignments, role);
+    resolve_role_assignment(
+        config,
+        assignments,
+        fallback_role(source, assignments, role),
+    )
+}
+
+fn sole_provider_assignment_role(
+    assignments: &ClaudeRoleAssignments,
+    provider_id: &str,
+) -> Option<&'static str> {
+    let mut matching = ROLES.into_iter().filter(|role| {
+        assignments
+            .get(*role)
+            .is_some_and(|assignment| assignment.provider_id == provider_id)
+    });
+    let role = matching.next()?;
+    matching.next().is_none().then_some(role)
+}
+
+fn resolve_role_assignment<'a>(
+    config: &Value,
+    assignments: &'a ClaudeRoleAssignments,
+    role: &'static str,
+) -> Result<Option<(&'static str, &'a ClaudeRoleAssignment, Provider)>> {
     let Some(assignment) = assignments.get(role) else {
         // Native has no built-in model catalog. Unassigned roles keep the source
         // launch without the frozen runtime's fallback target validation.

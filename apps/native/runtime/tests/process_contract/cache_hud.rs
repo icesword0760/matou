@@ -184,7 +184,10 @@ fn cache_hud_projects_multiple_cards_and_warms_only_the_bound_gateway_once_per_t
         "INSERT INTO preferences VALUES ('agent.modelPreferences', ?, 1)",
         [
             json!({"contextWindows": {}, "compaction":{"mode":"follow","effort":"follow"},
-            "claudeRoleAssignments":{"sonnet":{"providerId":"fixture","model":"fixture-default"}}})
+            "claudeRoleAssignments":{
+                "sonnet":{"providerId":"fixture","model":"fixture-default"},
+                "haiku":{"providerId":"fixture","model":"fixture-haiku"}
+            }})
             .to_string(),
         ],
     )?;
@@ -195,7 +198,7 @@ fn cache_hud_projects_multiple_cards_and_warms_only_the_bound_gateway_once_per_t
         &stub,
         r#"#!/bin/sh
 set -eu
-printf '%s\n' "$ANTHROPIC_BASE_URL" "$2" > "$0.$$"
+printf '%s\n' "$ANTHROPIC_BASE_URL" "$@" > "$0.$$"
 printf 'CACHE_READY_%s\n' "$$"
 while IFS= read -r line; do
   printf 'USER_INPUT=%s\n' "$line"
@@ -262,7 +265,9 @@ done
         let recorded = fs::read_to_string(stub.with_extension(pid.to_string()))?;
         let mut lines = recorded.lines();
         let gateway = url::Url::parse(lines.next().context("fixture gateway URL")?)?;
+        assert_eq!(lines.next(), Some("--settings"));
         let settings = PathBuf::from(lines.next().context("fixture settings path")?);
+        assert_eq!(lines.collect::<Vec<_>>(), ["--model", "fixture-main"]);
         let conversation = Uuid::new_v4();
         post_claude_identity(
             &settings,

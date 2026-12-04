@@ -5054,6 +5054,8 @@ exec /bin/sleep 60
         [
             "--model",
             "opus",
+            "--effort",
+            "high",
             "--resume",
             "fork-source",
             "--fork-session"
