@@ -32,7 +32,7 @@ use matou_native_core::claude_role_budget::{
 };
 use matou_native_core::context_optimizer_config::ContextOptimizerConfig;
 use matou_native_core::dispatch_roles::DispatchRolesStore;
-use matou_native_core::model_windows::catalog_model_metadata;
+use matou_native_core::model_windows::{catalog_model_metadata, without_context_suffix};
 use matou_native_core::sessions::{InterfaceLocale, LocalePreference};
 use matou_native_desktop::context_optimizer_settings::ContextOptimizerSettingsPanel;
 use matou_native_desktop::dispatch_roles_panel::DispatchRolesPanel;
@@ -60,7 +60,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use self::skin_settings::{
     SkinSettings, action_shadow, action_surface, primary_surface, settings_header_decal,
 };
-use crate::provider_settings::{DELETE_FAILED, ProviderDraft, ProviderSettings, ProviderUpdate};
+use crate::provider_settings::{
+    DELETE_FAILED, ProviderDraft, ProviderSettings, ProviderUpdate, suffix_context_window,
+};
 use crate::rename_input::{RenameInput, RenameInputEvent};
 use crate::runtime_bridge::{Command, ConnectionPhase, RuntimeCommands};
 use crate::terminal_input::read_clipboard_text;
@@ -1049,8 +1051,8 @@ const PRESETS: [ProviderPreset; 4] = [
         name: "智谱 GLM",
         endpoint: "https://open.bigmodel.cn/api/anthropic",
         key_url: "https://open.bigmodel.cn",
-        model: "glm-5.3",
-        mapping: ["glm-5.3", "", "glm-5.3", "glm-5.3"],
+        model: "glm-5.4[1m]",
+        mapping: ["glm-5.4[1m]", "", "glm-5.4[1m]", "glm-5.4[1m]"],
     },
     ProviderPreset {
         id: "kimi",
@@ -1058,8 +1060,8 @@ const PRESETS: [ProviderPreset; 4] = [
         name: "Kimi",
         endpoint: "https://api.moonshot.cn/anthropic",
         key_url: "https://platform.kimi.com/console/api-keys",
-        model: "kimi-k2.7-code",
-        mapping: ["kimi-k2.7-code", "", "kimi-k2.7-code", "kimi-k2.7-code"],
+        model: "kimi-k3[1m]",
+        mapping: ["kimi-k3[1m]", "", "kimi-k3[1m]", "kimi-k3[1m]"],
     },
     ProviderPreset {
         id: "minimax",
@@ -1080,11 +1082,14 @@ const CODEX_PRESETS: [ProviderPreset; 4] = [
     },
     ProviderPreset {
         endpoint: "https://open.bigmodel.cn/api/v1",
+        model: "glm-5.3",
+        mapping: ["glm-5.3", "", "glm-5.3", "glm-5.3"],
         ..PRESETS[1]
     },
     ProviderPreset {
         endpoint: "https://api.moonshot.cn/v1",
         model: "kimi-k3",
+        mapping: ["kimi-k2.7-code", "", "kimi-k2.7-code", "kimi-k2.7-code"],
         ..PRESETS[2]
     },
     ProviderPreset {
@@ -2338,6 +2343,8 @@ impl Editor {
 
     fn visible_fetched_models(&self, cx: &App) -> Vec<&Value> {
         let query = self.model_query.read(cx).text.trim().to_lowercase();
+        let model = self.model.read(cx).text.trim();
+        let selected = self.draft.model_metadata(model);
         let Some(rows) = self
             .draft
             .fetched_metadata
@@ -2352,8 +2359,13 @@ impl Editor {
                     return false;
                 };
                 let name = row["displayName"].as_str().unwrap_or_default();
+                let label = if selected.is_some_and(|selected| std::ptr::eq(selected, *row)) {
+                    displayed_model_id(id, model)
+                } else {
+                    id
+                };
                 query.is_empty()
-                    || id.to_lowercase().contains(&query)
+                    || label.to_lowercase().contains(&query)
                     || name.to_lowercase().contains(&query)
             })
             .collect()
@@ -2445,11 +2457,20 @@ fn editor_effort_name(effort: &str, locale: InterfaceLocale) -> &'static str {
     }
 }
 
-fn window_text(row: &Value, locale: InterfaceLocale) -> String {
+fn displayed_model_id<'a>(catalog_id: &'a str, configured: &'a str) -> &'a str {
+    if suffix_context_window(configured).is_some() && without_context_suffix(configured) == catalog_id {
+        configured
+    } else {
+        catalog_id
+    }
+}
+
+fn window_text(row: &Value, model: &str, locale: InterfaceLocale) -> String {
     row["contextWindow"]
         .as_u64()
         .or_else(|| row["maxContextWindow"].as_u64())
         .filter(|tokens| *tokens > 0)
+        .or_else(|| suffix_context_window(model))
         .map(|tokens| format!("{} tokens", format_tokens(tokens)))
         .unwrap_or_else(|| locale.text("窗口未知", "Window unknown").into())
 }
@@ -4248,7 +4269,7 @@ impl SettingsShell {
                 // Keep the series name readable when it distinguishes two choices.
                 item.child(div().flex_1().min_w_0().whitespace_normal().child(label))
             } else {
-                item.truncate().child(label)
+                item.child(div().flex_1().min_w_0().truncate().child(label))
             };
             if enabled {
                 item = item
@@ -10569,7 +10590,8 @@ impl SettingsShell {
                 cx,
             ));
         if let Some(row) = metadata {
-            model_field = model_field.child(self.model_details(row, "model-detail", true, colors));
+            let id = displayed_model_id(row["id"].as_str().unwrap_or_default(), model_id);
+            model_field = model_field.child(self.model_details(row, id, "model-detail", true, colors));
         }
         let confirmed = editor.fetch_error.is_none() && work.fetched_metadata.is_some();
         let source = if !fetching && native.is_some() {
@@ -10822,15 +10844,21 @@ impl SettingsShell {
         }
     }
 
-    fn model_details(&self, row: &Value, marker: &str, card: bool, colors: &EditorColors) -> Div {
-        let id = row["id"].as_str().unwrap_or_default();
+    fn model_details(
+        &self,
+        row: &Value,
+        id: &str,
+        marker: &str,
+        card: bool,
+        colors: &EditorColors,
+    ) -> Div {
         let name = row["displayName"].as_str().unwrap_or(id);
         let id_text = if row["displayName"].is_string() {
             id
         } else {
             self.locale.text("仅返回模型 ID", "Model ID only")
         };
-        let tokens = window_text(row, self.locale);
+        let tokens = window_text(row, id, self.locale);
         let mut view = div()
             .flex()
             .items_center()
@@ -10905,13 +10933,18 @@ impl SettingsShell {
         for (index, row) in rows.iter().enumerate() {
             let id = row["id"].as_str().unwrap_or_default().to_owned();
             let selected = selected_id == Some(id.as_str());
+            let display_id = if selected {
+                displayed_model_id(&id, work.model.trim())
+            } else {
+                &id
+            };
             let check = if selected { "✓" } else { "" };
             let marker = format!("option-{id}");
             let label = format!(
                 "{} {} {} {check}",
-                row["displayName"].as_str().unwrap_or(&id),
-                id,
-                window_text(row, self.locale)
+                row["displayName"].as_str().unwrap_or(display_id),
+                display_id,
+                window_text(row, display_id, self.locale)
             );
             let option = div()
                 .id(SharedString::from(format!("provider-model-option-{id}")))
@@ -10928,7 +10961,7 @@ impl SettingsShell {
                 }))
                 .hover(move |s| s.bg(rgba(colors.menu_selected_bg)))
                 .cursor_pointer()
-                .child(self.model_details(row, "model-option-details", false, colors))
+                .child(self.model_details(row, display_id, "model-option-details", false, colors))
                 .child(
                     div()
                         .w(px(12.))
@@ -11644,8 +11677,14 @@ fn mapping_label(
     } else if !work.ignore_model_efforts
         && let Some(row) = editor_model_metadata(work, native, id)
     {
-        let label = row["displayName"].as_str().or_else(|| row["id"].as_str());
-        (label.unwrap_or(id).into(), true)
+        let catalog_id = row["id"].as_str().unwrap_or(id);
+        let displayed_id = displayed_model_id(catalog_id, id);
+        let label = if displayed_id == catalog_id {
+            row["displayName"].as_str().unwrap_or(displayed_id)
+        } else {
+            displayed_id
+        };
+        (label.into(), true)
     } else if work.subscription_kind.is_some() {
         (
             format!("{id} · {}", locale.text("不可用", "Unavailable")),
@@ -11690,9 +11729,9 @@ fn mapping_select_options(
         options.extend(groups.choices.iter().map(|choice| {
             let detail = if let Some(variant) = choice.resolve_variant(effort) {
                 let metadata = editor_model_metadata(work, native, variant.id);
-                window_text(metadata.unwrap_or(choice.metadata), locale)
+                window_text(metadata.unwrap_or(choice.metadata), variant.id, locale)
             } else {
-                let window = window_text(choice.metadata, locale);
+                let window = window_text(choice.metadata, &choice.value, locale);
                 format!("{} · {window}", choice.value)
             };
             SelectOption {
@@ -11706,12 +11745,18 @@ fn mapping_select_options(
     } else {
         options.extend(models.iter().map(|row| {
             let model_id = row["id"].as_str().unwrap_or_default();
-            let window = window_text(row, locale);
             let selected = selected_row.is_some_and(|selected| std::ptr::eq(selected, *row));
+            let display_id = if selected { displayed_model_id(model_id, id) } else { model_id };
+            let window = window_text(row, display_id, locale);
+            let label = if display_id == model_id {
+                row["displayName"].as_str().unwrap_or(display_id)
+            } else {
+                display_id
+            };
             SelectOption {
                 choice: ProviderChoice::Model(if selected { id } else { model_id }.into()),
-                label: row["displayName"].as_str().unwrap_or(model_id).into(),
-                detail: Some(format!("{model_id} · {window}")),
+                label: label.into(),
+                detail: Some(format!("{display_id} · {window}")),
                 selected,
                 enabled: true,
             }
@@ -11772,11 +11817,35 @@ fn official_context_picker_models<'a>(
 #[cfg(test)]
 mod official_context_picker_tests {
     use super::{
-        InterfaceLocale, ProviderChoice, ProviderDraft, ROLES, SettingsShell, editor_model_metadata,
-        mapping_label, mapping_select_options, native_editor_models, official_context_picker_models,
-        window_text,
+        InterfaceLocale, ProviderChoice, ProviderDraft, ROLES, SettingsShell, displayed_model_id,
+        editor_model_metadata, mapping_label, mapping_select_options, native_editor_models,
+        official_context_picker_models, window_text,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn kimi_and_glm_editor_details_keep_the_configured_id_and_window() {
+        let locale = InterfaceLocale::Chinese;
+        for (base, saved) in [("kimi-k3", "kimi-k3[1m]"), ("glm-5.4", "glm-5.4[1M]")] {
+            let mut draft = ProviderDraft::from_provider(&json!({
+                "model": saved, "modelMapping": {"opus": saved},
+            }));
+            draft.fetched_metadata = Some(json!([{"id": base}]));
+            let row = editor_model_metadata(&draft, None, saved).unwrap();
+            assert_eq!(displayed_model_id(row["id"].as_str().unwrap(), saved), saved);
+            assert_eq!(window_text(row, saved, locale), "1,000,000 tokens");
+            assert_eq!(window_text(row, base, locale), "窗口未知");
+            assert_eq!(mapping_label(locale, &draft, 0, None), (saved.into(), true));
+            let options = mapping_select_options(locale, &draft, 0, None);
+            assert_eq!(options[0].label, saved);
+            assert_eq!(options[0].detail, Some(format!("{saved} · 1,000,000 tokens")));
+            assert!(matches!(&options[0].choice, ProviderChoice::Model(id) if id == saved));
+
+            let mut upstream = row.clone();
+            upstream["contextWindow"] = json!(930_000);
+            assert_eq!(window_text(&upstream, saved, locale), "930,000 tokens");
+        }
+    }
 
     #[test]
     fn minimax_fetched_catalog_resolves_default_model_and_saved_mappings() {
@@ -11793,7 +11862,7 @@ mod official_context_picker_tests {
         let metadata = editor_model_metadata(&draft, None, &draft.model);
         let row = metadata.unwrap();
         assert_eq!(row["id"], "MiniMax-M3");
-        assert_eq!(window_text(row, locale), "1,000,000 tokens");
+        assert_eq!(window_text(row, saved, locale), "1,000,000 tokens");
         assert_eq!(source(saved, metadata), "已在本次获取的模型列表中确认该 ID。");
         for role in ["opus", "sonnet", "haiku"] {
             let index = ROLES.iter().position(|candidate| *candidate == role).unwrap();
@@ -12038,6 +12107,22 @@ mod provider_row_layout_tests {
                 Some(preset.brand),
                 "{}",
                 preset.endpoint
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn claude_kimi_and_glm_presets_use_1m_and_codex_keeps_its_previous_models() {
+        for (index, claude_model, codex_model, codex_mapping) in [
+            (1, "glm-5.4[1m]", "glm-5.3", "glm-5.3"),
+            (2, "kimi-k3[1m]", "kimi-k3", "kimi-k2.7-code"),
+        ] {
+            assert_eq!(PRESETS[index].model, claude_model);
+            assert_eq!(PRESETS[index].mapping, [claude_model, "", claude_model, claude_model]);
+            assert_eq!(CODEX_PRESETS[index].model, codex_model);
+            assert_eq!(
+                CODEX_PRESETS[index].mapping,
+                [codex_mapping, "", codex_mapping, codex_mapping]
             );
         }
     }

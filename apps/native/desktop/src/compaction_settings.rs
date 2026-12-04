@@ -7,6 +7,7 @@
 use crate::provider_settings::antigravity_model_groups::{
     ModelGroups, concrete_effort, is_antigravity,
 };
+use crate::provider_settings::configured_long_context_models;
 use matou_native_core::model_windows::catalog_model_metadata;
 use matou_native_core::provider_launch::EFFORTS;
 use matou_native_core::sessions::InterfaceLocale;
@@ -237,7 +238,7 @@ pub(crate) fn model_options(provider: &Value) -> Vec<CompactionOption> {
     }
     if let Some(rows) = model_rows(provider) {
         let mut seen = Vec::new();
-        return rows
+        let options: Vec<_> = rows
             .iter()
             .filter_map(|row| {
                 let id = row["id"].as_str()?;
@@ -256,6 +257,19 @@ pub(crate) fn model_options(provider: &Value) -> Vec<CompactionOption> {
                 })
             })
             .collect();
+        let configured = configured_long_context_models(provider, rows).filter_map(|id| {
+            if !usable_model(id) || seen.contains(&id) {
+                return None;
+            }
+            seen.push(id);
+            Some(CompactionOption {
+                value: id.to_owned(),
+                label: id.to_owned(),
+                enabled: true,
+            })
+        });
+        // Selecting a compression provider uses the first available model.
+        return configured.chain(options).collect();
     }
     let mut seen = Vec::new();
     let mut options = Vec::new();

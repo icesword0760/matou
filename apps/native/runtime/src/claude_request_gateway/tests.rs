@@ -2340,6 +2340,103 @@ fn assert_gateway_502(response: (u16, HeaderMap, Vec<u8>), message: &str) -> Res
 }
 
 #[test]
+fn third_party_routed_models_forward_the_long_context_beta_once() -> Result<()> {
+    let root = within_workspace()?;
+    const CLI_BETA: &str = "anthropic-beta: client, context-1m-2025-08-07\r\n";
+    const LONG_BETA: &str = "context-1m-2025-08-07";
+    for (model, base, long) in [
+        ("kimi-k3[1M]", "kimi-k3", true),
+        ("kimi-k3", "kimi-k3", false),
+        ("glm-5.4[1m]", "glm-5.4", true),
+        ("MiniMax-M3[1M]", "MiniMax-M3", true),
+    ] {
+        let upstream = listener()?;
+        let config = json!({
+            "version": 1,
+            "activeProviderIds": {"claude-code": "fixture"},
+            "providers": {"claude-code": [{
+                "id": "fixture",
+                "endpoint": format!("http://{}/anthropic", upstream.local_addr()?),
+                "apiKey": "synthetic-key", "model": model,
+                "modelMapping": {"opus": model, "sonnet": model, "haiku": model},
+                "modelMetadata": [{"id": base}]
+            }]}
+        });
+        let target = json!({"providerId": "fixture", "model": model});
+        let preferences = json!({
+            "contextWindows": {},
+            "claudeRoleAssignments": {"opus": target},
+            "claudeWebSearch": target,
+            "compaction": {"mode": "custom", "providerId": "fixture", "model": model, "effort": "follow"}
+        });
+        persist_compaction(root.path(), &config, &preferences)?;
+        let gateway = Gateway::start(Arc::new(
+            prepare_compaction(root.path())?.gateway.context("missing gateway")?,
+        ))?;
+        let search = serde_json::to_vec(&search_payload(json!("matou-role/opus")))?;
+        let normal = br#"{"model":"matou-role/opus"}"#;
+        let literal = br#"{"model":"unmapped-literal"}"#;
+        let cases = [
+            (normal.as_slice(), "", base, long.then_some(LONG_BETA)),
+            (search.as_slice(), "", base, long.then_some(LONG_BETA)),
+            (normal.as_slice(), MANUAL, base, long.then_some(LONG_BETA)),
+            (normal.as_slice(), CLI_BETA, base, Some("client,context-1m-2025-08-07")),
+            (literal.as_slice(), "", "unmapped-literal", None),
+        ];
+        let (requests, workers) = record(upstream.try_clone()?, cases.len(), "200 OK", "", b"ok");
+        for (payload, headers, wire_model, beta) in cases {
+            let (status, _, response) = exchange(&gateway, MESSAGES, payload, headers)?;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+            let (_, headers, body) = requests.recv_timeout(TIMEOUT)?;
+            assert_eq!(serde_json::from_slice::<Value>(&body)?["model"], wire_model);
+            assert_eq!(
+                headers.get("anthropic-beta").map(HeaderValue::to_str).transpose()?,
+                beta,
+                "{model}",
+            );
+        }
+        for worker in workers {
+            worker.join().unwrap()?;
+        }
+
+        // With no allocated roles or search target, compaction resolves on demand.
+        let mut preferences = preferences;
+        preferences.as_object_mut().unwrap().remove("claudeRoleAssignments");
+        preferences.as_object_mut().unwrap().remove("claudeWebSearch");
+        persist_compaction(root.path(), &config, &preferences)?;
+        let gateway = Gateway::start(Arc::new(
+            prepare_compaction(root.path())?.gateway.context("missing compaction gateway")?,
+        ))?;
+        let (requests, workers) = record(upstream, 2, "200 OK", "", b"ok");
+        assert_eq!(exchange(&gateway, MESSAGES, literal, AUTO)?.0, 200);
+        let (_, headers, body) = requests.recv_timeout(TIMEOUT)?;
+        let compaction: Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            headers.get("anthropic-beta").map(HeaderValue::to_str).transpose()?,
+            long.then_some(LONG_BETA),
+        );
+        let alias = br#"{"model":"matou-api/opus"}"#;
+        let cli_beta = if long { CLI_BETA } else { "" };
+        assert_eq!(exchange(&gateway, MESSAGES, alias, cli_beta)?.0, 200);
+        let (_, headers, body) = requests.recv_timeout(TIMEOUT)?;
+        let alias: Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            headers.get("anthropic-beta").map(HeaderValue::to_str).transpose()?,
+            long.then_some("client,context-1m-2025-08-07"),
+        );
+        assert_eq!(
+            [compaction["model"].as_str(), alias["model"].as_str()],
+            [Some(base), Some(base)],
+            "{model}: lazy compaction and matou-api/opus wire models",
+        );
+        for worker in workers {
+            worker.join().unwrap()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn minimax_context_suffix_is_accepted_in_the_catalog_and_removed_on_the_wire() -> Result<()> {
     let root = within_workspace()?;
     let minimax = listener()?;
@@ -2380,8 +2477,9 @@ fn minimax_context_suffix_is_accepted_in_the_catalog_and_removed_on_the_wire() -
     ] {
         let (status, _, response) = exchange(&gateway, MESSAGES, payload, headers)?;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
-        let (start, _, body) = requests.recv_timeout(TIMEOUT)?;
+        let (start, headers, body) = requests.recv_timeout(TIMEOUT)?;
         assert!(start.starts_with("POST /anthropic/v1/messages "));
+        assert_eq!(headers["anthropic-beta"], "context-1m-2025-08-07");
         assert_eq!(
             serde_json::from_slice::<Value>(&body)?["model"],
             "MiniMax-M3"

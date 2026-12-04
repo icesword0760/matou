@@ -2183,6 +2183,65 @@ fn single_api_window_preferences_apply_to_fresh_and_restored_launches() -> Resul
 }
 
 #[test]
+fn glm_single_provider_context_uses_suffix_and_prefers_upstream_metadata() -> Result<()> {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let environment = BTreeMap::from([(
+        "MATOU_CLAUDE_COMMAND".into(),
+        std::env::current_exe()?.into_os_string(),
+    )]);
+    for (model, metadata, expected) in [
+        ("glm-5.4[1M]", json!([]), Some(1_000_000)),
+        ("glm-5.4", json!([]), None),
+        (
+            "glm-5.4[1M]",
+            json!([{"id": "glm-5.4", "contextWindow": 948_000}]),
+            Some(948_000),
+        ),
+    ] {
+        fs::write(
+            root.path().join("provider-config.json"),
+            config(
+                json!([{
+                    "id": "source", "model": model, "endpoint": "http://127.0.0.1:1",
+                    "apiKey": "fixture-key", "reasoningEffort": "high",
+                    "modelMapping": {"opus": model}, "modelMetadata": metadata
+                }]),
+                "source",
+            )
+            .to_string(),
+        )?;
+        let preferences = single_provider_preferences("source", json!("default"))?;
+        let mut launch = prepare_new_claude_launch_with_budget(
+            root.path(),
+            root.path(),
+            &Value::Null,
+            (&preferences, &Vec::new),
+            environment.clone(),
+            80,
+            24,
+        )?;
+        if let Some(window) = expected {
+            assert_single_provider_window(&launch.launch, window);
+        } else {
+            assert!(!launch.launch.env.contains_key(OsStr::new("CLAUDE_CODE_MAX_CONTEXT_TOKENS")));
+        }
+        assert_eq!(launch.launch.argv[1], model);
+        let gateway = launch.gateway.context("effort gateway")?;
+        assert_eq!(gateway.literal_context_window("matou-api/opus"), expected);
+        assert_eq!(
+            gateway.literal_context_window("glm-5.4"),
+            metadata.get(0).and_then(|row| row["contextWindow"].as_u64()),
+        );
+        let projected = gateway.project_environment(&mut launch.launch, "http://127.0.0.1:2");
+        assert_eq!(
+            projected["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+            if expected.is_some() { "matou-api/opus[1m]" } else { "matou-api/opus" },
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn minimax_windows_reach_single_provider_launch_and_literal_gateway_models() -> Result<()> {
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let root = root.path();

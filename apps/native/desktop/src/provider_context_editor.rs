@@ -946,6 +946,23 @@ mod tests {
     }
 
     #[test]
+    fn kimi_and_glm_editor_and_card_show_1m_only_for_configured_long_context_models() {
+        for (base, model) in [("kimi-k3", "kimi-k3[1m]"), ("glm-5.4", "glm-5.4[1M]")] {
+            let mut provider = json!({"model": model, "modelMetadata": [{"id": base}]});
+            let models = provider["modelMetadata"].as_array().unwrap();
+            let selected = provider_context_model_ids(&provider);
+            assert_eq!(context_mode_tokens("default", models, &selected, Chinese), "1,000,000 tokens");
+            assert_eq!(provider_window_badge_label(&provider, &[], Chinese), "默认 1M 窗口");
+
+            provider["model"] = json!(base);
+            assert_eq!(provider_window_badge_label(&provider, &[], Chinese), "默认窗口");
+            provider["model"] = json!(model);
+            provider["modelMetadata"][0]["contextWindow"] = json!(950_000);
+            assert_eq!(provider_window_badge_label(&provider, &[], Chinese), "默认 950K 窗口");
+        }
+    }
+
+    #[test]
     fn official_provider_badge_uses_native_windows_with_metadata_and_endpoint_guards() {
         let mut provider = json!({
             "builtIn": true, "endpoint": "https://api.anthropic.com/",

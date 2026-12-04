@@ -11,6 +11,7 @@ const OFFICIAL: &str = "api.anthropic.com";
 const OFFICIAL_ID: &str = "anthropic-official";
 const ACCOUNT_NAME: &str = "Official fixture";
 const OAUTH_MODEL: &str = "claude-fixture-resolved";
+const LONG_CONTEXT_MODEL: &str = "claude-fixture[1m]";
 const ORIGINAL_HEADERS: &str = "x-api-key: incoming-api-secret\r\nAuthorization: Bearer incoming-token\r\nanthropic-beta: caller-beta,oauth-2025-04-20\r\n";
 
 fn gateway_with(
@@ -277,7 +278,10 @@ fn socks4_and_socks4a_proxies_forward_requests() -> Result<()> {
 }
 
 fn official_catalog() -> Vec<Value> {
-    vec![json!({"id":"opus", "resolvedModel":OAUTH_MODEL, "contextWindow":200_000})]
+    vec![
+        json!({"id":"opus", "resolvedModel":OAUTH_MODEL, "contextWindow":200_000}),
+        json!({"id":LONG_CONTEXT_MODEL, "resolvedModel":OAUTH_MODEL, "contextWindow":1_000_000}),
+    ]
 }
 
 fn write_identity(root: &Path, id: &str) -> Result<()> {
@@ -381,12 +385,14 @@ fn official_oauth_routes_roles_search_and_both_compaction_modes_with_current_tok
     let upstream = listener()?;
     let addr = upstream.local_addr()?;
     let (requests, workers) = record(upstream, 5, "200 OK", "", b"ok");
+    let mut assignment = official_assignment();
+    assignment.model = LONG_CONTEXT_MODEL.into();
+    let mut compaction = official_compaction();
+    compaction["model"] = json!(LONG_CONTEXT_MODEL);
     let mut preferences = ClaudeRoleLaunchPreferences::default();
-    preferences
-        .assignments
-        .insert("opus".into(), official_assignment());
-    preferences.web_search = Some(official_assignment());
-    preferences.compaction = official_compaction();
+    preferences.assignments.insert("opus".into(), assignment.clone());
+    preferences.web_search = Some(assignment);
+    preferences.compaction = compaction.clone();
     let snapshot = official_gateway(
         official_plan(root, &preferences, false)?,
         addr,
@@ -395,7 +401,7 @@ fn official_oauth_routes_roles_search_and_both_compaction_modes_with_current_tok
     )?;
 
     let mut preferences = ClaudeRoleLaunchPreferences::default();
-    preferences.compaction = official_compaction();
+    preferences.compaction = compaction;
     let lazy = official_gateway(
         official_plan(root, &preferences, false)?,
         addr,
@@ -456,6 +462,42 @@ fn official_oauth_routes_roles_search_and_both_compaction_modes_with_current_tok
         worker.join().unwrap()?;
     }
     Ok(())
+}
+
+#[test]
+fn long_context_beta_is_not_added_to_subscription_router_requests() -> Result<()> {
+    let root = within_workspace()?;
+    write_identity(root.path(), "account-1")?;
+    let mut assignment = official_assignment();
+    assignment.model = LONG_CONTEXT_MODEL.into();
+    let mut preferences = ClaudeRoleLaunchPreferences::default();
+    preferences.assignments.insert("opus".into(), assignment.clone());
+    preferences.web_search = Some(assignment);
+    let mut plan = official_plan(root.path(), &preferences, false)?;
+    let target = plan.roles[0].as_mut().context("missing opus gateway target")?;
+    target.connection.endpoint = "http://127.0.0.1:1".parse()?;
+    target.connection.official_oauth = None;
+    target.connection.subscription = Some(PreparedSubscriptionTarget {
+        provider_id: "subscription-fixture".into(),
+        provider: "codex",
+        model: Some(LONG_CONTEXT_MODEL.into()),
+    });
+    let gateway = Gateway::start(Arc::new(plan.clone()))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(async {
+        let mut headers = HeaderMap::new();
+        let (_, connection, _, _, response) = gateway.state
+            .rewrite_json(&plan, Bytes::from_static(br#"{"model":"matou-role/opus"}"#),
+                MESSAGES, None, &headers)
+            .await
+            .map_err(|fault| anyhow!(fault.1.into_owned()))?;
+        assert!(!response.long_context);
+        gateway.state.authenticate_headers(connection, &mut headers, response.long_context)
+            .await
+            .map_err(|fault| anyhow!(fault.1.into_owned()))?;
+        assert!(!headers.contains_key("anthropic-beta"));
+        Ok(())
+    })
 }
 
 #[test]

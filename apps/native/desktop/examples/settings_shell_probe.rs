@@ -3881,31 +3881,71 @@ mod probe {
         cx.activate(true);
         let scene = scene.to_owned();
         cx.spawn(async move |cx| {
-            let read = request_id(&sink);
-            let assignments = assignment_request_id(&sink);
+            let long_context = scene.starts_with("provider-1m-");
+            let (read, assignments, compaction) = if long_context {
+                let (mut read, mut assignments, mut compaction) = (None, None, None);
+                while let Ok(command) = sink.try_recv() {
+                    match command {
+                        Command::GetProviderSettings { request_id } => read = Some(request_id),
+                        Command::GetClaudeRoleAssignments { request_id } => assignments = Some(request_id),
+                        Command::GetClaudeModelPreferences { request_id } => compaction = Some(request_id),
+                        _ => {}
+                    }
+                }
+                (read.unwrap(), assignments.unwrap(), compaction)
+            } else {
+                (request_id(&sink), assignment_request_id(&sink), None)
+            };
             let mut rows = [
                 ("deepseek", "主力 DeepSeek", "https://api.deepseek.com/anthropic/", "deepseek-v4-pro"),
                 ("anthropic-official", "Anthropic 官方", "https://api.anthropic.com", "Claude Opus"),
-                ("glm", "智谱 GLM", "https://open.bigmodel.cn/api/anthropic", "glm-5.3"),
-                ("kimi", "Kimi", "https://api.moonshot.cn/anthropic", "kimi-k2.7-code"),
+                ("glm", "智谱 GLM", "https://open.bigmodel.cn/api/anthropic", "glm-5.4[1m]"),
+                ("kimi", "Kimi", "https://api.moonshot.cn/anthropic", "kimi-k3[1m]"),
                 ("minimax", "MiniMax", "https://api.minimax.cn/anthropic", "MiniMax-M3"),
                 ("custom", "Relay · 私有中转", "https://relay.example.org/v1", "custom-model"),
             ].map(|(id, name, endpoint, model)| json!({
                 "id": id, "cli": "claude-code", "name": name, "endpoint": endpoint, "model": model,
                 "builtIn": id == "anthropic-official", "hasApiKey": id != "anthropic-official",
             })).to_vec();
-            rows.splice(2..2, [("codex", "ChatGPT"), ("antigravity", "Antigravity")].map(|(kind, name)| json!({
-                "id": kind, "cli": "claude-code", "name": name, "kind": "subscription",
-                "subscription": {"provider": kind, "account": {"status": "ready"}},
-            })));
+            if long_context {
+                rows.retain(|row| matches!(row["id"].as_str(), Some("kimi" | "glm")));
+                for row in &mut rows {
+                    let model = row["model"].as_str().unwrap().to_owned();
+                    let base = model.strip_suffix("[1m]").unwrap();
+                    row["modelMetadata"] = json!([{"id": base}]);
+                    row["modelMapping"] = json!({"opus": model, "sonnet": model, "haiku": model});
+                }
+            } else {
+                rows.splice(2..2, [("codex", "ChatGPT"), ("antigravity", "Antigravity")].map(|(kind, name)| json!({
+                    "id": kind, "cli": "claude-code", "name": name, "kind": "subscription",
+                    "subscription": {"provider": kind, "account": {"status": "ready"}},
+                })));
+            }
             window.update(cx, |view, window, cx| {
-                view.provider_reply(result(read, snapshot(rows, "deepseek")), window, cx);
+                let active = if long_context { "kimi" } else { "deepseek" };
+                view.provider_reply(result(read, snapshot(rows, active)), window, cx);
                 view.assignment_reply(ClaudeRoleAssignmentsReply {
                     request_id: assignments,
-                    assignments: Some(Default::default()),
+                    assignments: Some(if long_context {
+                        serde_json::from_value(json!({
+                            "opus": {"providerId": "kimi", "model": "kimi-k3[1m]"},
+                            "sonnet": {"providerId": "glm", "model": "glm-5.4[1m]"},
+                            "haiku": {"providerId": "kimi", "model": "kimi-k3[1m]"}
+                        })).unwrap()
+                    } else {
+                        Default::default()
+                    }),
                     web_search: None,
                     error: None,
                 }, window, cx);
+                if let Some(request_id) = compaction {
+                    view.compaction_reply(ClaudeModelPreferencesReply {
+                        roles: ClaudeRoleAssignmentsReply {
+                            request_id, assignments: Some(Default::default()), web_search: None, error: None,
+                        },
+                        compaction: Some(json!({"mode": "custom", "providerId": "glm", "model": "glm-5.4[1m]", "effort": "follow"})),
+                    }, window, cx);
+                }
             }).unwrap();
             draw(window, cx);
             match scene.as_str() {
@@ -3921,10 +3961,51 @@ mod probe {
                     });
                     press(window, "enter", cx);
                 }
+                "provider-1m-kimi" | "provider-1m-glm" => {
+                    let id = scene.strip_prefix("provider-1m-").unwrap();
+                    update_shell(window, cx, |shell, window, _| {
+                        shell.diagnostics_focus_provider_edit(id, window);
+                    });
+                    press(window, "enter", cx);
+                    update_shell(window, cx, |shell, window, _| {
+                        shell.probe_provider_editor_focus("recommendations", window);
+                    });
+                    press(window, "enter", cx);
+                    update_shell(window, cx, |shell, window, _| shell.probe_scroll_provider_body(window));
+                    let editor = probe_provider_editor(|| draw(window, cx));
+                    let model = if id == "kimi" { "kimi-k3[1m]" } else { "glm-5.4[1m]" };
+                    assert!(editor.labels["model-detail"].contains(model));
+                    assert!(editor.labels["model-detail"].contains("1,000,000 tokens"));
+                    assert_eq!(editor.labels["mapping-0"], model);
+                    assert_eq!(editor.labels["context-default-tokens"], "1,000,000 tokens");
+                }
                 "provider-login" => update_shell(window, cx, |shell, window, cx| {
                     shell.probe_open_subscription_flow("codex", window, cx);
                 }),
-                "provider-list" => {}
+                "provider-1m-allocation" => {
+                    check_shell(window, cx, |shell, _| {
+                        let (panel, _) = shell.diagnostics_assignments();
+                        assert_eq!(
+                            panel.session_window_note.unwrap().text,
+                            "当前会话生效窗口：1M",
+                        );
+                    });
+                    update_shell(window, cx, |shell, window, _| {
+                        shell.probe_scroll_settings(420., window);
+                    });
+                    draw(window, cx);
+                }
+                "provider-1m-compaction" => {
+                    update_shell(window, cx, |shell, window, _| shell.probe_scroll_settings(1200., window));
+                    draw(window, cx);
+                    update_shell(window, cx, |shell, window, cx| {
+                        assert_eq!(shell.probe_compaction_state().unwrap().3, "glm-5.4[1m]");
+                        shell.probe_compaction_focus("model", window, cx);
+                    });
+                    press(window, "enter", cx);
+                    draw(window, cx);
+                }
+                "provider-list" | "provider-1m-list" => {}
                 _ => unreachable!(),
             }
             capture_visible_window(window.into(), &capture_name, cx).await;
@@ -4135,6 +4216,11 @@ mod probe {
                                 | "provider-login-dark"
                                 | "provider-cards-light"
                                 | "provider-cards-dark"
+                                | "provider-1m-list-light"
+                                | "provider-1m-kimi-light"
+                                | "provider-1m-glm-light"
+                                | "provider-1m-allocation-light"
+                                | "provider-1m-compaction-light"
                         )) =>
             {
                 Some(state.clone())

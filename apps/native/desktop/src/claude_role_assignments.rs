@@ -16,6 +16,7 @@
 use crate::provider_settings::antigravity_model_groups::{
     ModelGroups, concrete_effort, is_antigravity,
 };
+use crate::provider_settings::configured_long_context_models;
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use gpui::{prelude::*, *};
@@ -2603,13 +2604,19 @@ fn available_models(provider: &Value, native: &[Value]) -> Vec<AssignmentOption>
             .collect();
     }
     if let Some(models) = catalog(provider, native) {
-        return models
+        let mut options: Vec<_> = models
             .iter()
             .filter_map(|model| {
                 let id = model["id"].as_str()?;
                 Some(option(id, model["displayName"].as_str().unwrap_or(id)))
             })
             .collect();
+        for id in configured_long_context_models(provider, models) {
+            if !options.iter().any(|entry| entry.value == id) {
+                options.push(option(id, id));
+            }
+        }
+        return options;
     }
     let mut models = Vec::new();
     if !subscription(provider) {
@@ -3943,7 +3950,7 @@ fn window_model_metadata<'a>(
     model: &str,
     lookup_id: &str,
 ) -> Option<&'a Value> {
-    let id = if known_context_window(lookup_id).is_some() {
+    let id = if known_context_window(model).is_some() {
         model
     } else {
         lookup_id
@@ -3999,7 +4006,7 @@ fn effective_session_window_note(
             provider_id,
             provider_name,
             context_window: metadata_tokens(metadata, "contextWindow")
-                .or_else(|| known_context_window(lookup_id)),
+                .or_else(|| known_context_window(effective_model)),
             max_context_window: metadata_tokens(metadata, "maxContextWindow"),
         };
         let label = CLAUDE_ROLE_LABELS[index];
@@ -4056,7 +4063,7 @@ fn effective_session_window_note(
             provider_id,
             provider_name,
             context_window: metadata_tokens(metadata, "contextWindow")
-                .or_else(|| known_context_window(lookup_id)),
+                .or_else(|| known_context_window(model)),
             max_context_window: metadata_tokens(metadata, "maxContextWindow"),
         };
         let label = locale.text("独立压缩", "Compaction");
@@ -4929,6 +4936,45 @@ mod assignment_validation_tests {
                     .into(),
                 is_error: false,
             })
+        );
+    }
+
+    #[test]
+    fn kimi_and_glm_long_context_options_survive_discovery_and_drive_the_session_window() {
+        let providers = [
+            json!({
+                "id": "kimi", "apiKey": "fixture-key", "hasApiKey": true, "model": "kimi-k3[1m]",
+                "modelMetadata": [{"id": "kimi-k3"}]
+            }),
+            json!({
+                "id": "glm", "apiKey": "fixture-key", "hasApiKey": true, "model": "glm-5.4[1M]",
+                "modelMetadata": [{"id": "glm-5.4"}]
+            }),
+        ];
+        for provider in &providers {
+            let model = provider["model"].as_str().unwrap();
+            let base = provider["modelMetadata"][0]["id"].as_str().unwrap();
+            let choices = available_models(provider, &[]);
+            assert_eq!(
+                choices.iter().map(|option| option.value.as_str()).collect::<Vec<_>>(),
+                [base, model],
+            );
+            assert_eq!(search_problem(Some(provider), model, "follow", &[]), None);
+            let options = super::super::compaction_settings::model_options(provider);
+            assert_eq!(
+                options.iter().map(|option| option.value.as_str()).collect::<Vec<_>>(),
+                [model, base],
+            );
+        }
+
+        let compaction = json!({"mode": "custom", "providerId": "glm", "model": "glm-5.4[1M]"});
+        let note = effective_session_window_note(
+            &ClaudeRoleAssignments::new(), &providers, Some("kimi"),
+            Some(&compaction), &[], InterfaceLocale::Chinese,
+        );
+        assert_eq!(
+            note,
+            Some(SessionWindowNote { text: "当前会话生效窗口：1M".into(), is_error: false }),
         );
     }
 

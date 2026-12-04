@@ -9,7 +9,8 @@ use std::{
 };
 
 use matou_native_core::{
-    claude_role_budget::CLAUDE_ROLES as ROLES, model_windows::catalog_model_metadata,
+    claude_role_budget::CLAUDE_ROLES as ROLES,
+    model_windows::{catalog_model_metadata, known_context_window, without_context_suffix},
     provider_launch::EFFORTS, sessions::InterfaceLocale,
 };
 use matou_native_runtime::{
@@ -30,6 +31,31 @@ const SAVE_FAILED: &str = "供应商配置保存失败";
 pub(crate) const DELETE_FAILED: &str = "删除失败";
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn suffix_context_window(model: &str) -> Option<u64> {
+    let base = without_context_suffix(model);
+    if base == model || known_context_window(base).is_some() {
+        return None;
+    }
+    known_context_window(model)
+}
+
+/// Keep configured long-context choices available when the directory lists their base IDs.
+pub(crate) fn configured_long_context_models<'a>(
+    provider: &'a Value,
+    catalog: &'a [Value],
+) -> impl Iterator<Item = &'a str> {
+    let mapped = ROLES.into_iter().map(|role| &provider["modelMapping"][role]);
+    std::iter::once(&provider["model"])
+        .chain(mapped)
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(move |id| {
+            provider["kind"] != "subscription"
+                && provider["builtIn"] != true
+                && suffix_context_window(id).is_some()
+                && catalog_model_metadata(catalog, id).is_some()
+        })
+}
 fn subscription_models_refreshed_title(locale: InterfaceLocale, count: usize) -> String {
     match locale {
         InterfaceLocale::Chinese => format!("模型列表已更新（{count} 个模型）"),

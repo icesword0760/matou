@@ -544,7 +544,8 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
              {"id":"MiniMax-M4","display_name":"MiniMax M4","created_at":"2026-12-04"},
              {"id":"MiniMax-M2.7","display_name":"MiniMax M2.7"},
              {"id":"MiniMax-M2.7","context_window":196000},
-             {"id":"MiniMax-Text-01"}]}"#,
+             {"id":"MiniMax-Text-01"}, {"id":"glm-5.4"}, {"id":"kimi-k3"},
+             {"id":"glm-5.3[1M]","context_window":900000}, {"id":"kimi-k3[1m]"}]}"#,
         CLAUDE,
     )?;
     runtime.send([save(
@@ -568,7 +569,8 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
     assert_eq!(
         found["models"],
         json!({
-            "models": ["MiniMax-M2.7", "MiniMax-M4", "MiniMax-Text-01", "a", "z"],
+            "models": ["MiniMax-M2.7", "MiniMax-M4", "MiniMax-Text-01", "a",
+                       "glm-5.3[1M]", "glm-5.4", "kimi-k3", "kimi-k3[1m]", "z"],
             "modelMetadata": [{
                 "id": "MiniMax-M2.7", "displayName": "MiniMax M2.7", "contextWindow": 196000
             }, {
@@ -577,7 +579,8 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
                 "id": "a", "displayName": "Discovery A", "contextWindow": 200000,
                 "maxContextWindow": 1000000, "maxOutputTokens": 4096,
                 "supportedEfforts": ["high", "low"]
-            }, {"id": "z"}]
+            }, {"id": "glm-5.3[1M]", "contextWindow": 900000}, {"id": "glm-5.4"},
+            {"id": "kimi-k3"}, {"id": "kimi-k3[1m]", "contextWindow": 1000000}, {"id": "z"}]
         })
     );
     let closed = TcpListener::bind(("127.0.0.1", 0))?;
@@ -603,6 +606,12 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
             r#"{"data":[{"id":"only-id"}]}"#,
             json!({"models":["only-id"]}),
         ),
+        (9, "200 OK", r#"{"code":401}"#, json!({"error": "auth"})),
+        (
+            10, "200 OK", r#"{"code":500,"msg":"404 NOT_FOUND"}"#,
+            json!({"error": "unsupported"}),
+        ),
+        (11, "200 OK", "not JSON", json!({"error": "unsupported"})),
     ] {
         let (endpoint, server) = model_endpoint(status, body, CODEX)?;
         runtime.send([fetch_models(

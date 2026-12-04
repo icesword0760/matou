@@ -807,6 +807,10 @@ impl ClaudeLazyCompaction {
                 .and_then(|model| model["resolvedModel"].as_str())
                 .unwrap_or(&target.catalog_model)
                 .to_owned()
+        } else if target.connection.official_oauth.is_none()
+            && target.connection.endpoint.host_str() != Some("api.anthropic.com")
+        {
+            without_context_suffix(&target.catalog_model).to_owned()
         } else {
             target.catalog_model.clone()
         };
@@ -936,6 +940,14 @@ pub struct ClaudeGatewayRole {
 }
 
 impl ClaudeGatewayRole {
+    /// The CLI routes by alias here, so the gateway must request the longer window.
+    pub fn requests_long_context(&self) -> bool {
+        self.connection.subscription.is_none()
+            && self.connection.official_oauth.is_none()
+            && self.connection.endpoint.host_str() != Some("api.anthropic.com")
+            && without_context_suffix(&self.catalog_model) != self.catalog_model
+    }
+
     fn budget_target(&self) -> ClaudeBudgetTarget<'_> {
         ClaudeBudgetTarget {
             provider_id: &self.provider_id,
@@ -1194,9 +1206,15 @@ impl ClaudeGatewayProjection {
 
     pub fn literal_context_window(&self, model: &str) -> Option<u64> {
         let model = self.literal_model_override(model).unwrap_or(model);
-        self.source_context_windows
-            .get(without_context_suffix(model))
-            .copied()
+        let base = without_context_suffix(model);
+        if known_context_window(model).is_some() && known_context_window(base).is_none() {
+            return self
+                .source_context_windows
+                .get(model)
+                .or_else(|| self.source_context_windows.get(base))
+                .copied();
+        }
+        self.source_context_windows.get(base).copied()
     }
 
     pub fn literal_stream_keep_alive(&self, model: &str) -> bool {
@@ -1270,7 +1288,17 @@ impl ClaudeGatewayProjection {
             };
             let key = role_model_env_key(role);
             projected.insert(format!("{key}_NAME"), name.into());
-            projected.insert(key, format!("{prefix}/{role}"));
+            // A single-provider tier keeps its CLI context hint even when
+            // the gateway needs an alias for reasoning effort or compaction.
+            let suffix = if prefix == "matou-api"
+                && known_context_window(name).is_some()
+                && known_context_window(without_context_suffix(name)).is_none()
+            {
+                "[1m]"
+            } else {
+                ""
+            };
+            projected.insert(key, format!("{prefix}/{role}{suffix}"));
         }
         for (name, value) in &projected {
             set_var(&mut launch.env, name.into(), value.into());
@@ -2615,10 +2643,17 @@ fn source_context_windows(
         let Some(known) = known_context_window(model) else {
             continue;
         };
-        let id = without_context_suffix(model);
+        let base = without_context_suffix(model);
+        // A configured 1M variant says nothing about the bare model's window.
+        let id = if known_context_window(base).is_some() {
+            base
+        } else {
+            model
+        };
         if let Some(window) = windows
             .get(model)
             .copied()
+            .or_else(|| windows.get(base).copied())
             .or_else(|| effective_context_window(Some(known), None, preference))
         {
             windows.entry(id.to_owned()).or_insert(window);

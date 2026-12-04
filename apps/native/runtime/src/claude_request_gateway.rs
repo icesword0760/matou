@@ -545,6 +545,7 @@ struct WarmRequestSnapshot {
     connection: ClaudeGatewayConnection,
     destination: Uri,
     headers: HeaderMap,
+    long_context: bool,
     subscriptions: Option<Arc<SessionSubscriptions>>,
     scope: HudUsageScope,
 }
@@ -593,6 +594,7 @@ struct MessageResponse {
     hud_scope: Option<HudUsageScope>,
     gemini_stream: bool,
     lazy_compaction: bool,
+    long_context: bool,
     authentication_label: Option<&'static str>,
 }
 
@@ -787,6 +789,7 @@ impl State {
                         connection: connection.clone(),
                         destination: destination.clone(),
                         headers,
+                        long_context: message_response.long_context,
                         subscriptions: routes.subscriptions.clone(),
                         scope,
                     })
@@ -802,8 +805,12 @@ impl State {
         {
             return Err(Fault::new(StatusCode::NOT_FOUND, PATH_ERROR));
         }
-        self.authenticate_headers(connection, &mut parts.headers)
-            .await?;
+        self.authenticate_headers(
+            connection,
+            &mut parts.headers,
+            message_response.long_context,
+        )
+        .await?;
         let track_deepseek = message_response.track_usage && deepseek_tools::matches(&destination);
         if track_deepseek {
             remove_brotli(&mut parts.headers);
@@ -947,6 +954,7 @@ impl State {
         &self,
         connection: &ClaudeGatewayConnection,
         headers: &mut HeaderMap,
+        long_context: bool,
     ) -> Result<(), Fault> {
         if connection.subscription.is_some() {
             request_headers(headers, []);
@@ -985,7 +993,12 @@ impl State {
             key.set_sensitive(true);
             request_headers(
                 headers,
-                [(header::HeaderName::from_static("x-api-key"), key)],
+                [(header::HeaderName::from_static("x-api-key"), key)]
+                    .into_iter()
+                    .chain(long_context.then_some((
+                        header::HeaderName::from_static("anthropic-beta"),
+                        HeaderValue::from_static("context-1m-2025-08-07"),
+                    ))),
             );
         }
         Ok(())
@@ -1019,7 +1032,7 @@ impl State {
             .body(full_body(bytes.clone()))?
             .into_parts();
         parts.headers = snapshot.headers.clone();
-        self.authenticate_headers(connection, &mut parts.headers)
+        self.authenticate_headers(connection, &mut parts.headers, snapshot.long_context)
             .await
             .map_err(|fault| anyhow!(fault.1.into_owned()))?;
         parts.headers.insert(
@@ -1504,6 +1517,14 @@ impl State {
             rewritten = true;
         } else if let Some(message) = message.as_mut() {
             if let Some(model) = literal_model {
+                let model = if connection.subscription.is_none()
+                    && connection.official_oauth.is_none()
+                    && connection.endpoint.host_str() != Some("api.anthropic.com")
+                {
+                    matou_native_core::model_windows::without_context_suffix(model)
+                } else {
+                    model
+                };
                 message.insert("model".into(), json!(model));
                 rewritten = true;
             }
@@ -1586,6 +1607,7 @@ impl State {
                     ),
                 }),
             lazy_compaction: matches!(compaction, Some(ClaudeGatewayCompaction::OnFirstRequest(_))),
+            long_context: target.is_some_and(ClaudeGatewayRole::requests_long_context),
             authentication_label,
             gemini_stream: is_message
                 && message.as_ref().is_some_and(|message| {
@@ -1804,9 +1826,9 @@ fn filter_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-fn request_headers<const N: usize>(
+fn request_headers(
     headers: &mut HeaderMap,
-    target: [(header::HeaderName, HeaderValue); N],
+    target: impl IntoIterator<Item = (header::HeaderName, HeaderValue)>,
 ) {
     static AUTH_HEADER: OnceLock<regex::Regex> = OnceLock::new();
     let auth = AUTH_HEADER.get_or_init(|| {
