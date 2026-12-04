@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, StatusCode, body::Bytes};
@@ -116,9 +116,35 @@ fn authentication_error(body: &Value) -> bool {
             || auth_error(&body["error"]["type"]))
 }
 
+fn model_created_at(row: &Value) -> Option<i64> {
+    ["created_at", "created", "createdAt"]
+        .into_iter()
+        .filter_map(|field| row[field].as_str())
+        .find_map(creation_time_ms)
+}
+
+fn creation_time_ms(text: &str) -> Option<i64> {
+    let date = text.get(..10)?;
+    let year = date.get(..4)?.parse::<u16>().ok()?;
+    let month = date.get(5..7)?.parse::<usize>().ok()?;
+    let day = date.get(8..10)?.parse::<u8>().ok()?;
+    let leap_year = year.is_multiple_of(4)
+        && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let month_days = [31, 28 + u8::from(leap_year), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > *month_days.get(month.checked_sub(1)?)? {
+        return None;
+    }
+    let timestamp = if text == date {
+        json!(format!("{date}T00:00:00Z"))
+    } else {
+        json!(text)
+    };
+    crate::agent_hud_projection::timestamp_ms(&timestamp).map(|millis| millis as i64)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{authentication_error, discover_candidates, models_urls};
+    use super::{authentication_error, discover_candidates, discovery_result, models_urls};
     use serde_json::json;
 
     #[test]
@@ -190,7 +216,7 @@ mod tests {
 
         for (first, second, expected) in [
             (r#"{"code":500}"#, Some(r#"{"data":[{"id":"glm-5.4"}]}"#),
-             Ok(json!({"models": ["glm-5.4"]}))),
+             Ok(json!({"models": ["glm-5.4"], "modelCandidates": [{"id":"glm-5.4"}]}))),
             (r#"{"code":500}"#, Some(r#"{"code":500}"#), Err("unsupported")),
             (r#"{"code":401}"#, None, Err("auth")),
             (r#"{"data":[]}"#, None, Err("empty")),
@@ -266,6 +292,59 @@ mod tests {
             assert_eq!(actual, expected);
         }
     }
+
+    #[test]
+    fn preserves_response_order_for_candidates_without_reordering_the_catalog() {
+        let discovery = discovery_result(&json!({
+            "data": [{"id":"z-first"}, {"id":false}, {"id":"a-last"}]
+        }))
+        .unwrap();
+        assert_eq!(discovery["models"], json!(["a-last", "z-first"]));
+        assert_eq!(
+            discovery["modelCandidates"],
+            json!([{"id":"z-first"}, {"id":"a-last"}])
+        );
+    }
+
+    #[test]
+    fn carries_zoned_creation_times_from_each_supported_field() {
+        let discovery = discovery_result(&json!({
+            "data": [
+                {"id":"utc", "created_at":"2026-12-04T01:00:00Z"},
+                {"id":"offset", "created":"2026-12-04T03:00:00+02:00"},
+                {"id":"early", "createdAt":"2026-12-04T00:59:59Z"},
+                {"id":"undated", "createdAt":null}
+            ]
+        }))
+        .unwrap();
+        let candidates = discovery["modelCandidates"].as_array().unwrap();
+        assert_eq!(candidates[0]["createdAt"], candidates[1]["createdAt"]);
+        assert_eq!(
+            candidates[0]["createdAt"].as_i64().unwrap() - candidates[2]["createdAt"].as_i64().unwrap(),
+            1000
+        );
+        assert!(candidates[3].get("createdAt").is_none());
+    }
+
+    #[test]
+    fn carries_valid_date_only_times_at_utc_midnight() {
+        let discovery = discovery_result(&json!({
+            "data": [
+                {"id":"date", "created_at":"2026-12-04"},
+                {"id":"midnight", "createdAt":"2026-12-04T00:00:00Z"},
+                {"id":"previous-day", "created":"2026-12-03"},
+                {"id":"invalid", "created_at":"2026-02-29"},
+                {"id":"leap-day", "created_at":"2024-02-29"}
+            ]
+        }))
+        .unwrap();
+        let candidates = discovery["modelCandidates"].as_array().unwrap();
+        let date = candidates[0]["createdAt"].as_i64().unwrap();
+        assert_eq!(candidates[1]["createdAt"], date);
+        assert_eq!(candidates[2]["createdAt"], date - 86_400_000);
+        assert!(candidates[3].get("createdAt").is_none());
+        assert!(candidates[4]["createdAt"].is_i64());
+    }
 }
 
 async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str> {
@@ -306,11 +385,15 @@ async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str>
     }
     let body: Value =
         serde_json::from_str(&String::from_utf8_lossy(&bytes)).map_err(|_| "unsupported")?;
-    if authentication_error(&body) {
+    discovery_result(&body)
+}
+
+fn discovery_result(body: &Value) -> Result<Value, &'static str> {
+    if authentication_error(body) {
         return Err("auth");
     }
-    let rows = body["data"].as_array().ok_or("unsupported")?;
-    let upstream: Vec<_> = rows
+    let upstream = body["data"].as_array().ok_or("unsupported")?;
+    let metadata_input: Vec<_> = upstream
         .iter()
         .map(|row| {
             let name = row["name"].as_str().filter(|name| {
@@ -328,19 +411,33 @@ async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str>
             })
         })
         .collect();
-    let metadata = ProviderConfigStore::normalize_model_metadata(&Value::Array(upstream))
+    let metadata = ProviderConfigStore::normalize_model_metadata(&Value::Array(metadata_input))
         .expect("upstream models are an array");
     let rows = metadata.as_array().expect("normalized models are an array");
     if rows.is_empty() {
         return Err("empty");
     }
     let models: Vec<_> = rows.iter().map(|row| &row["id"]).collect();
+    // The catalog is sorted by ID. Keep response order alongside it for
+    // choosing a default without changing the order of the displayed catalog.
+    let valid_ids: HashSet<_> = models.iter().filter_map(|id| id.as_str()).collect();
+    let model_candidates: Vec<_> = upstream
+        .iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str().filter(|id| valid_ids.contains(id))?;
+            let mut candidate = json!({"id": id});
+            if let Some(created_at) = model_created_at(row) {
+                candidate["createdAt"] = json!(created_at);
+            }
+            Some(candidate)
+        })
+        .collect();
+    let mut result = json!({"models": models, "modelCandidates": model_candidates});
     if rows
         .iter()
         .any(|row| row.as_object().is_some_and(|row| row.len() > 1))
     {
-        Ok(json!({ "models": models, "modelMetadata": metadata }))
-    } else {
-        Ok(json!({ "models": models }))
+        result["modelMetadata"] = metadata;
     }
+    Ok(result)
 }

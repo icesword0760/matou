@@ -571,6 +571,10 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
         json!({
             "models": ["MiniMax-M2.7", "MiniMax-M4", "MiniMax-Text-01", "a",
                        "glm-5.3[1M]", "glm-5.4", "kimi-k3", "kimi-k3[1m]", "z"],
+            "modelCandidates": [{"id":"z"}, {"id":"a"}, {"id":"a"},
+                {"id":"MiniMax-M4","createdAt":1_796_342_400_000_i64},
+                {"id":"MiniMax-M2.7"}, {"id":"MiniMax-M2.7"}, {"id":"MiniMax-Text-01"},
+                {"id":"glm-5.4"}, {"id":"kimi-k3"}, {"id":"glm-5.3[1M]"}, {"id":"kimi-k3[1m]"}],
             "modelMetadata": [{
                 "id": "MiniMax-M2.7", "displayName": "MiniMax M2.7", "contextWindow": 196000
             }, {
@@ -604,7 +608,7 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
             7,
             "200 OK",
             r#"{"data":[{"id":"only-id"}]}"#,
-            json!({"models":["only-id"]}),
+            json!({"models":["only-id"], "modelCandidates":[{"id":"only-id"}]}),
         ),
         (9, "200 OK", r#"{"code":401}"#, json!({"error": "auth"})),
         (
@@ -636,6 +640,34 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
         before,
         "discovery must not change settings"
     );
+    runtime.finish()
+}
+
+#[test]
+fn codex_discovery_preserves_upstream_order_for_numeric_creation_times() -> Result<()> {
+    let (temp, path) = isolated()?;
+    let mut runtime = RuntimeChild::start(temp.path(), "en")?;
+    let (endpoint, server) = model_endpoint(
+        "200 OK",
+        r#"{"data":[{"id":"z-first","created":1796342400},
+            {"id":"b-middle","created_at":1796256000000},
+            {"id":"a-last","createdAt":1796169600}]}"#,
+        CODEX,
+    )?;
+    runtime.send([fetch_models(
+        1,
+        json!({"cli": CODEX, "endpoint": endpoint, "apiKey": KEY}),
+    )])?;
+    let found = runtime.reply(1)?;
+    server.join().expect("model endpoint panicked")?;
+    assert_eq!(
+        found["models"],
+        json!({
+            "models":["a-last","b-middle","z-first"],
+            "modelCandidates":[{"id":"z-first"},{"id":"b-middle"},{"id":"a-last"}]
+        })
+    );
+    assert!(!path.exists(), "discovery must not create provider settings");
     runtime.finish()
 }
 

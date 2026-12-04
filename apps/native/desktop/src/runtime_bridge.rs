@@ -178,6 +178,23 @@ impl RuntimeCommands {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn recording_for_test() -> (Self, impl Fn() -> Vec<Command>) {
+        let commands = Self::for_test();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        commands.shared.state.lock().unwrap().sender = Some(sender);
+        let drain = move || {
+            receiver
+                .try_iter()
+                .filter_map(|outgoing| match outgoing {
+                    Outgoing::Business(command) => Some(command),
+                    _ => None,
+                })
+                .collect()
+        };
+        (commands, drain)
+    }
+
     /// The producer supplies its original connection, never the connection at completion time.
     pub fn send_at(
         &self,

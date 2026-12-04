@@ -1532,6 +1532,77 @@ mod tests {
     }
 
     #[test]
+    fn preset_save_requires_an_explicit_model_and_persists_that_model() -> anyhow::Result<()> {
+        use crate::settings_shell::preset_draft;
+        use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+        use std::fs;
+
+        let root =
+            std::env::temp_dir().join(format!("matou-provider-preset-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| -> anyhow::Result<()> {
+            let store = ProviderConfigStore::new(&root, ProviderConfigLocale::En);
+            let path = root.join("provider-config.json");
+            let mut settings = ProviderSettings::new(RuntimeCommands::for_test());
+            for cli in ["claude-code", "codex"] {
+                let mut draft = preset_draft(Some("minimax"));
+                draft.cli = cli.into();
+                if draft.is_codex() {
+                    draft.endpoint = "https://api.minimax.cn/v1".into();
+                }
+                draft.api_key = "fixture-key".into();
+                let before_save = fs::read(&path).ok();
+                for metadata in [
+                    None,
+                    Some(json!([{"id":"fixture-first"}, {"id":"fixture-selected"}])),
+                ] {
+                    draft.fetched_metadata = metadata;
+                    let error = settings.save(&draft, false).unwrap_err();
+                    assert_eq!(error, "请选择或填写默认模型。");
+                    println!("{cli} missing model: {error}");
+                }
+                assert_eq!(fs::read(&path).ok(), before_save);
+
+                draft.model = "fixture-selected".into();
+                assert!(draft.validation_error().is_none());
+                let saved = store.upsert(&draft.input())?;
+                let state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+                let row = state["providers"][cli]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["id"] == saved["id"])
+                    .unwrap();
+                assert_eq!(row["model"], "fixture-selected");
+                if draft.is_codex() {
+                    assert!(row.get("modelMapping").is_none());
+                    assert!(row.get("effortMapping").is_none());
+                    assert_eq!(row["reasoningEffort"], "follow");
+                } else {
+                    assert_eq!(
+                        row["modelMapping"],
+                        json!({"opus":"","sonnet":"","haiku":""})
+                    );
+                    assert_eq!(
+                        row["effortMapping"],
+                        json!({"opus":"follow","sonnet":"follow","haiku":"follow"})
+                    );
+                }
+                let mut fields = json!({"model": row["model"]});
+                for key in ["modelMapping", "effortMapping", "reasoningEffort"] {
+                    if let Some(value) = row.get(key) {
+                        fields[key] = value.clone();
+                    }
+                }
+                println!("{cli} provider-config.json: {fields}");
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    #[test]
     fn save_uses_frozen_validation_order_and_blocks_credentials_in_url() {
         let mut draft = api_draft();
         draft.name.clear();

@@ -1266,11 +1266,8 @@ struct ProviderPreset {
     name: &'static str,
     endpoint: &'static str,
     key_url: &'static str,
-    model: &'static str,
-    mapping: [&'static str; ROLES.len()],
 }
 
-/// `PROVIDER_PRESETS['claude-code']` from the frozen contracts source.
 const PRESETS: [ProviderPreset; 4] = [
     ProviderPreset {
         id: "deepseek",
@@ -1278,8 +1275,6 @@ const PRESETS: [ProviderPreset; 4] = [
         name: "DeepSeek",
         endpoint: "https://api.deepseek.com/anthropic",
         key_url: "https://platform.deepseek.com/api_keys",
-        model: "deepseek-v4-pro",
-        mapping: ["deepseek-v4-pro", "", "deepseek-v4-pro", "deepseek-flash"],
     },
     ProviderPreset {
         id: "glm",
@@ -1287,8 +1282,6 @@ const PRESETS: [ProviderPreset; 4] = [
         name: "智谱 GLM",
         endpoint: "https://open.bigmodel.cn/api/anthropic",
         key_url: "https://open.bigmodel.cn",
-        model: "glm-5.4[1m]",
-        mapping: ["glm-5.4[1m]", "", "glm-5.4[1m]", "glm-5.4[1m]"],
     },
     ProviderPreset {
         id: "kimi",
@@ -1296,8 +1289,6 @@ const PRESETS: [ProviderPreset; 4] = [
         name: "Kimi",
         endpoint: "https://api.moonshot.cn/anthropic",
         key_url: "https://platform.kimi.com/console/api-keys",
-        model: "kimi-k3[1m]",
-        mapping: ["kimi-k3[1m]", "", "kimi-k3[1m]", "kimi-k3[1m]"],
     },
     ProviderPreset {
         id: "minimax",
@@ -1305,32 +1296,24 @@ const PRESETS: [ProviderPreset; 4] = [
         name: "MiniMax",
         endpoint: "https://api.minimax.cn/anthropic",
         key_url: "https://platform.minimax.cn/subscribe/token-plan",
-        model: "MiniMax-M3[1M]",
-        mapping: ["MiniMax-M3[1M]", "", "MiniMax-M3[1M]", "MiniMax-M3[1M]"],
     },
 ];
 
 const CODEX_PRESETS: [ProviderPreset; 4] = [
     ProviderPreset {
         endpoint: "https://api.deepseek.com",
-        model: "deepseek-flash",
         ..PRESETS[0]
     },
     ProviderPreset {
         endpoint: "https://open.bigmodel.cn/api/v1",
-        model: "glm-5.3",
-        mapping: ["glm-5.3", "", "glm-5.3", "glm-5.3"],
         ..PRESETS[1]
     },
     ProviderPreset {
         endpoint: "https://api.moonshot.cn/v1",
-        model: "kimi-k3",
-        mapping: ["kimi-k2.7-code", "", "kimi-k2.7-code", "kimi-k2.7-code"],
         ..PRESETS[2]
     },
     ProviderPreset {
         endpoint: "https://api.minimax.cn/v1",
-        model: "MiniMax-M3",
         ..PRESETS[3]
     },
 ];
@@ -2033,6 +2016,7 @@ struct Editor {
     manual_mappings: [bool; ROLES.len()],
     model_query: Entity<RenameInput>,
     model_chooser: bool,
+    model_preselection: Option<ModelPreselection>,
     recommendations_open: bool,
     fetch_error: Option<String>,
     fetch_snapshot: Option<(String, String)>,
@@ -2049,6 +2033,45 @@ struct Editor {
     focus: EditorFocus,
     body_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+enum ModelPreselection {
+    Newest,
+    LastInList,
+}
+
+impl ModelPreselection {
+    fn from_candidates(candidates: &Value) -> Option<(&str, Self)> {
+        let candidates = candidates.as_array()?;
+        let last = candidates.last()?;
+        let latest = candidates.iter().try_fold(last, |latest, candidate| {
+            let latest_time = latest["createdAt"].as_i64()?;
+            let candidate_time = candidate["createdAt"].as_i64()?;
+            Some(if candidate_time >= latest_time {
+                candidate
+            } else {
+                latest
+            })
+        });
+        if let Some(latest) = latest {
+            return Some((latest["id"].as_str()?, Self::Newest));
+        }
+        Some((last["id"].as_str()?, Self::LastInList))
+    }
+
+    fn message(self, model: &str, locale: InterfaceLocale) -> String {
+        match (self, locale) {
+            (Self::Newest, InterfaceLocale::Chinese) => format!("已预选最新模型 {model}，可改。"),
+            (Self::Newest, _) => format!("Preselected the newest model {model}. You can change it."),
+            (Self::LastInList, InterfaceLocale::Chinese) => {
+                format!("已预选列表最后一个模型 {model}（不是每个模型都有可比较的创建时间），可改。")
+            }
+            (Self::LastInList, _) => format!(
+                "Preselected the last model in the list, {model} (not every model has a comparable creation time). You can change it."
+            ),
+        }
+    }
 }
 
 /// UI-only state of one subscription dialog. Risk acceptance and the current
@@ -2239,8 +2262,8 @@ fn subscribe_rename(
     subscriptions: &mut Vec<Subscription>,
 ) {
     subscriptions.push(
-        cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
-            RenameInputEvent::Changed => this.clear_editor_error(cx),
+        cx.subscribe_in(input, window, |this, input, event, window, cx| match event {
+            RenameInputEvent::Changed => this.editor_input_changed(input, cx),
             RenameInputEvent::Cancel => this.escape(window, cx),
             RenameInputEvent::Confirm => {}
         }),
@@ -2492,6 +2515,7 @@ impl Editor {
             manual_mappings: [false; ROLES.len()],
             model_query,
             model_chooser: false,
+            model_preselection: None,
             recommendations_open: false,
             fetch_error: None,
             fetch_snapshot: None,
@@ -2633,6 +2657,7 @@ impl Editor {
         let model_focus = input.focus.clone();
         let current = self.draft.model_metadata(input.text.trim());
         if current.and_then(|row| row["id"].as_str()) != Some(id.as_str()) {
+            self.model_preselection = None;
             self.model.update(cx, |input, cx| {
                 input.text.clone_from(&id);
                 cx.notify();
@@ -2654,15 +2679,14 @@ impl Editor {
     }
 }
 
-fn preset_draft(preset_id: Option<&'static str>) -> ProviderDraft {
+pub(super) fn preset_draft(preset_id: Option<&'static str>) -> ProviderDraft {
     let Some(preset) = preset_id.and_then(preset_by_id) else {
         return ProviderDraft::default();
     };
     ProviderDraft {
         name: preset.name.into(),
         endpoint: preset.endpoint.into(),
-        model: preset.model.into(),
-        model_mapping: preset.mapping.map(str::to_owned),
+        reasoning_effort: "follow".into(),
         effort_mapping: ROLES.map(|_| "follow".into()),
         ..Default::default()
     }
@@ -5420,14 +5444,25 @@ impl SettingsShell {
             input.text.clear();
             cx.notify();
         });
-        let search = editor.focus.model_search.clone();
-        window.focus(&search);
-        cx.notify();
+        let preselection = (editor.draft.id.is_none() && editor.model.read(cx).text.trim().is_empty())
+            .then(|| ModelPreselection::from_candidates(&result["modelCandidates"]))
+            .flatten();
+        if let Some((id, reason)) = preselection {
+            editor.choose_model(id.to_owned(), window, cx);
+            editor.model_preselection = Some(reason);
+        } else {
+            let search = editor.focus.model_search.clone();
+            window.focus(&search);
+            cx.notify();
+        }
     }
 
-    fn clear_editor_error(&mut self, cx: &mut Context<Self>) {
+    fn editor_input_changed(&mut self, input: &Entity<RenameInput>, cx: &mut Context<Self>) {
         if let Some(editor) = &mut self.editor {
             editor.error = None;
+            if input.entity_id() == editor.model.entity_id() {
+                editor.model_preselection = None;
+            }
             cx.notify();
         }
     }
@@ -5439,6 +5474,7 @@ impl SettingsShell {
             editor.fetch_snapshot = None;
             editor.fetch_error = None;
             editor.model_chooser = false;
+            editor.model_preselection = None;
             editor.draft.fetched_metadata = None;
             editor.draft.model_metadata = json!([]);
             editor.connection_changed = true;
@@ -10830,7 +10866,12 @@ impl SettingsShell {
             model_field = model_field.child(self.model_details(row, id, "model-detail", true, colors));
         }
         let confirmed = editor.fetch_error.is_none() && work.fetched_metadata.is_some();
-        let source = if !fetching && native.is_some() {
+        let source = if let Some(reason) = editor
+            .model_preselection
+            .filter(|_| confirmed && !fetching)
+        {
+            reason.message(model_id, self.locale)
+        } else if !fetching && native.is_some() {
             if model_id.is_empty() || metadata.is_some() {
                 self.locale.text(
                     "显示官方模型目录中的名称与上下文窗口。",
@@ -10853,7 +10894,6 @@ impl SettingsShell {
                 models.len(),
                 model_id,
                 metadata,
-                preset,
             )
         };
         model_field = model_field.child(mark_provider(
@@ -10986,7 +11026,6 @@ impl SettingsShell {
         count: usize,
         model: &str,
         metadata: Option<&Value>,
-        preset: Option<&ProviderPreset>,
     ) -> String {
         let text = if fetching {
             locale.text(
@@ -11026,13 +11065,13 @@ impl SettingsShell {
             } else {
                 locale.text("手动填写的模型 ID 不在已保存的模型信息中；名称与窗口未知。", "The manually entered ID is not in the saved model information; its name and window are unknown.")
             }
+        } else if model.is_empty() {
+            locale.text("尚未选择模型。", "No model selected.")
         } else if editing {
             locale.text(
                 "当前仅有模型 ID；尚未获取名称或窗口信息。",
                 "Only a model ID is available; its name and window have not been fetched.",
             )
-        } else if preset.is_some_and(|preset| preset.model == model) {
-            locale.text("预设模型尚未向服务验证名称、窗口或对话能力。", "The preset model has not been verified against the service for its name, window, or inference.")
         } else {
             locale.text(
                 "手动填写模型 ID；名称与窗口未知。",
@@ -11458,6 +11497,7 @@ impl SettingsShell {
         };
         let draft = editor.working_draft(cx);
         editor.model_chooser = false;
+        editor.model_preselection = None;
         editor.select_open = None;
         editor.fetch_error = None;
         match self.providers.fetch_models(&draft) {
@@ -12093,7 +12133,7 @@ mod official_context_picker_tests {
         draft.fetched_metadata = Some(json!([{"id": "MiniMax-M3", "contextWindow": 1_000_000}]));
         let locale = InterfaceLocale::Chinese;
         let source = |id: &str, metadata: Option<&Value>| {
-            SettingsShell::model_source(locale, false, false, true, true, 1, id, metadata, None)
+            SettingsShell::model_source(locale, false, false, true, true, 1, id, metadata)
         };
         let metadata = editor_model_metadata(&draft, None, &draft.model);
         let row = metadata.unwrap();
@@ -12240,6 +12280,350 @@ mod official_context_picker_tests {
 }
 
 #[cfg(test)]
+mod provider_model_preselection_tests {
+    use super::*;
+    use gpui::{AnyWindowHandle, TestAppContext, WindowHandle};
+
+    fn open_editor(
+        app: &mut TestAppContext,
+        commands: RuntimeCommands,
+        cli: &str,
+        id: Option<&str>,
+        model: &str,
+    ) -> WindowHandle<SettingsShell> {
+        app.add_window(|window, cx| {
+            let mut shell = SettingsShell::new(commands, window, cx);
+            // The test drives model discovery directly, with no settings load in flight.
+            shell.providers.reset_for_page();
+            shell.locale = InterfaceLocale::Chinese;
+            let draft = ProviderDraft {
+                id: id.map(str::to_owned),
+                cli: cli.into(),
+                model: model.into(),
+                name: "Fixture provider".into(),
+                endpoint: "https://fixture.example.invalid/v1".into(),
+                ..Default::default()
+            };
+            let mut editor = Editor::from_draft(
+                shell.locale,
+                draft,
+                shell.new_provider_focus.clone(),
+                window,
+                cx,
+            );
+            editor.step = EditorStep::Form;
+            editor
+                .key
+                .update(cx, |input, _| input.text = "fixture-key".into());
+            shell.editor = Some(editor);
+            shell
+        })
+    }
+
+    fn apply_response(
+        app: &mut TestAppContext,
+        handle: WindowHandle<SettingsShell>,
+        response: Value,
+    ) {
+        handle
+            .update(app, |shell, window, cx| {
+                let editor = shell.editor.as_mut().unwrap();
+                editor.fetch_snapshot = Some((
+                    editor.key.read(cx).text().into(),
+                    editor.endpoint.read(cx).text.clone(),
+                ));
+                shell.apply_model_fetch(response, window, cx);
+            })
+            .unwrap();
+    }
+
+    fn draft(app: &TestAppContext, handle: WindowHandle<SettingsShell>) -> ProviderDraft {
+        handle
+            .read_with(app, |shell, cx| {
+                shell.editor.as_ref().unwrap().working_draft(cx)
+            })
+            .unwrap()
+    }
+
+    fn model_hint(app: &mut TestAppContext, handle: WindowHandle<SettingsShell>) -> String {
+        let handle = AnyWindowHandle::from(handle);
+        handle
+            .update(app, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+                let probe = probe_provider_editor(|| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                });
+                probe.labels["model-source"].clone()
+            })
+            .unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn selects_the_newest_timestamp_and_uses_the_last_tie_for_both_protocols() {
+        for cli in ["claude-code", "codex"] {
+            let mut app = TestAppContext::single();
+            let handle = open_editor(&mut app, RuntimeCommands::for_test(), cli, None, "");
+            apply_response(
+                &mut app,
+                handle,
+                json!({
+                    "models": ["a-later-tie", "b-earliest", "c-older", "z-first-tie"],
+                    "modelCandidates": [
+                        {"id":"z-first-tie", "createdAt":2000},
+                        {"id":"a-later-tie", "createdAt":2000},
+                        {"id":"c-older", "createdAt":1000},
+                        {"id":"b-earliest", "createdAt":500}
+                    ]
+                }),
+            );
+            let selected = draft(&app, handle);
+            assert_eq!(selected.model, "a-later-tie");
+            assert!(selected.model_mapping.iter().all(String::is_empty));
+            assert_eq!(selected.effort_mapping, ROLES.map(|_| "follow"));
+            assert_eq!(selected.reasoning_effort, "follow");
+            assert_eq!(
+                model_hint(&mut app, handle),
+                "已预选最新模型 a-later-tie，可改。"
+            );
+            handle
+                .update(&mut app, |shell, _, cx| {
+                    shell.locale = InterfaceLocale::English;
+                    cx.notify();
+                })
+                .unwrap();
+            assert_eq!(
+                model_hint(&mut app, handle),
+                "Preselected the newest model a-later-tie. You can change it."
+            );
+        }
+    }
+
+    fn undated_models() -> Value {
+        json!({
+            "models": ["a-last", "z-first"],
+            "modelCandidates": [{"id":"z-first"}, {"id":"a-last"}]
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn comparable_utc_dates_choose_the_latest_day_and_the_last_same_day_model() {
+        let mut app = TestAppContext::single();
+        let handle = open_editor(&mut app, RuntimeCommands::for_test(), "claude-code", None, "");
+        apply_response(
+            &mut app,
+            handle,
+            json!({
+                "models": ["a-later-tie", "b-old-last", "z-first-tie"],
+                "modelCandidates": [
+                    {"id":"z-first-tie", "createdAt":1_796_342_400_000_i64},
+                    {"id":"a-later-tie", "createdAt":1_796_342_400_000_i64},
+                    {"id":"b-old-last", "createdAt":1_796_256_000_000_i64}
+                ]
+            }),
+        );
+        assert_eq!(draft(&app, handle).model, "a-later-tie");
+        assert_eq!(
+            model_hint(&mut app, handle),
+            "已预选最新模型 a-later-tie，可改。"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn partially_dated_models_use_the_last_upstream_row_even_when_it_is_older() {
+        let mut app = TestAppContext::single();
+        let handle = open_editor(&mut app, RuntimeCommands::for_test(), "codex", None, "");
+        apply_response(
+            &mut app,
+            handle,
+            json!({
+                "models": ["a-last", "b-undated", "z-newest"],
+                "modelCandidates": [
+                    {"id":"z-newest", "createdAt":2000},
+                    {"id":"b-undated"},
+                    {"id":"a-last", "createdAt":1000}
+                ]
+            }),
+        );
+        assert_eq!(draft(&app, handle).model, "a-last");
+        assert_eq!(
+            model_hint(&mut app, handle),
+            "已预选列表最后一个模型 a-last（不是每个模型都有可比较的创建时间），可改。"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn undated_models_use_the_last_upstream_row_and_clear_the_hint_after_editing() {
+        let mut app = TestAppContext::single();
+        let handle = open_editor(
+            &mut app,
+            RuntimeCommands::for_test(),
+            "claude-code",
+            None,
+            "",
+        );
+        apply_response(&mut app, handle, undated_models());
+        assert_eq!(draft(&app, handle).model, "a-last");
+        assert_eq!(
+            model_hint(&mut app, handle),
+            "已预选列表最后一个模型 a-last（不是每个模型都有可比较的创建时间），可改。"
+        );
+        handle
+            .update(&mut app, |shell, _, cx| {
+                shell.locale = InterfaceLocale::English;
+                cx.notify();
+            })
+            .unwrap();
+        assert_eq!(
+            model_hint(&mut app, handle),
+            "Preselected the last model in the list, a-last (not every model has a comparable creation time). You can change it."
+        );
+        handle
+            .update(&mut app, |shell, _, cx| {
+                shell
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .model
+                    .update(cx, |input, cx| {
+                        input.text = "z-first".into();
+                        cx.emit(RenameInputEvent::Changed);
+                        cx.notify();
+                    });
+            })
+            .unwrap();
+        assert_eq!(
+            model_hint(&mut app, handle),
+            "This ID was confirmed in the models fetched in this request."
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn fetch_does_not_overwrite_a_model_already_in_the_draft() {
+        let mut app = TestAppContext::single();
+        let handle = open_editor(
+            &mut app,
+            RuntimeCommands::for_test(),
+            "claude-code",
+            None,
+            "manual-model",
+        );
+        apply_response(&mut app, handle, undated_models());
+        assert_eq!(draft(&app, handle).model, "manual-model");
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_or_empty_fetch_still_requires_a_default_model_before_saving() {
+        for response in [json!({"error":"network"}), json!({"models":[]})] {
+            let mut app = TestAppContext::single();
+            let (commands, drain) = RuntimeCommands::recording_for_test();
+            let handle = open_editor(&mut app, commands, "claude-code", None, "");
+            apply_response(&mut app, handle, response);
+            assert!(draft(&app, handle).model.is_empty());
+            handle
+                .update(&mut app, |shell, window, cx| {
+                    shell.editor_save(false, window, cx);
+                    assert_eq!(
+                        shell.editor.as_ref().unwrap().error.as_deref(),
+                        Some("请选择或填写默认模型。")
+                    );
+                })
+                .unwrap();
+            assert!(
+                !drain()
+                    .iter()
+                    .any(|command| matches!(command, Command::SaveProvider { .. }))
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn preselection_only_fills_the_draft_and_saving_uses_the_users_final_choice()
+    -> anyhow::Result<()> {
+        use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+        use std::fs;
+
+        let target =
+            std::env::temp_dir().join(format!("matou-model-preselection-{}", uuid::Uuid::new_v4()));
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let handle = open_editor(&mut app, commands, "claude-code", None, "");
+        apply_response(&mut app, handle, undated_models());
+        assert_eq!(draft(&app, handle).model, "a-last");
+        let path = target.join("provider-config.json");
+        assert!(!path.exists());
+        assert!(
+            !drain()
+                .iter()
+                .any(|command| matches!(command, Command::SaveProvider { .. }))
+        );
+        handle
+            .update(&mut app, |shell, window, cx| {
+                shell
+                    .editor
+                    .as_mut()
+                    .unwrap()
+                    .choose_model("z-first".into(), window, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            model_hint(&mut app, handle),
+            "已在本次获取的模型列表中确认该 ID。"
+        );
+        handle
+            .update(&mut app, |shell, window, cx| {
+                shell.editor_save(false, window, cx);
+            })
+            .unwrap();
+        let saves: Vec<_> = drain()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::SaveProvider { input, .. } => Some(input),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saves.len(), 1);
+        let saved =
+            ProviderConfigStore::new(&target, ProviderConfigLocale::En).upsert(&saves[0])?;
+        let config: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let row = config["providers"]["claude-code"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == saved["id"])
+            .unwrap();
+        assert_eq!(row["model"], "z-first");
+        assert_eq!(
+            row["modelMapping"],
+            json!({"opus":"","sonnet":"","haiku":""})
+        );
+        assert_eq!(
+            row["effortMapping"],
+            json!({"opus":"follow","sonnet":"follow","haiku":"follow"})
+        );
+        fs::remove_dir_all(target)?;
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn refreshing_a_saved_provider_does_not_preselect_even_with_an_empty_model() {
+        for model in ["", "saved-model"] {
+            let mut app = TestAppContext::single();
+            let handle = open_editor(
+                &mut app,
+                RuntimeCommands::for_test(),
+                "codex",
+                Some("saved"),
+                model,
+            );
+            apply_response(&mut app, handle, undated_models());
+            assert_eq!(draft(&app, handle).model, model);
+        }
+    }
+}
+
+#[cfg(test)]
 mod provider_row_layout_tests {
     use super::*;
     use gpui::Rgba;
@@ -12336,30 +12720,31 @@ mod provider_row_layout_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn preset_tiles_match_saved_provider_tiles_for_both_protocols() {
-        for preset in PRESETS.into_iter().chain(CODEX_PRESETS) {
-            assert_eq!(
-                ProviderBrand::identify(None, None, preset.endpoint),
-                Some(preset.brand),
-                "{}",
-                preset.endpoint
-            );
+    fn provider_presets_only_contain_connection_details() {
+        for ProviderPreset {
+            id,
+            brand,
+            name,
+            endpoint,
+            key_url,
+        } in PRESETS.into_iter().chain(CODEX_PRESETS)
+        {
+            assert!(!id.is_empty() && !name.is_empty());
+            assert!(endpoint.starts_with("https://") && key_url.starts_with("https://"));
+            assert_eq!(ProviderBrand::identify(None, None, endpoint), Some(brand));
         }
     }
 
     #[::core::prelude::v1::test]
-    fn claude_kimi_and_glm_presets_use_1m_and_codex_keeps_its_previous_models() {
-        for (index, claude_model, codex_model, codex_mapping) in [
-            (1, "glm-5.4[1m]", "glm-5.3", "glm-5.3"),
-            (2, "kimi-k3[1m]", "kimi-k3", "kimi-k2.7-code"),
-        ] {
-            assert_eq!(PRESETS[index].model, claude_model);
-            assert_eq!(PRESETS[index].mapping, [claude_model, "", claude_model, claude_model]);
-            assert_eq!(CODEX_PRESETS[index].model, codex_model);
-            assert_eq!(
-                CODEX_PRESETS[index].mapping,
-                [codex_mapping, "", codex_mapping, codex_mapping]
-            );
+    fn preset_drafts_leave_models_unset_and_follow_session_effort() {
+        for preset in PRESETS {
+            let draft = preset_draft(Some(preset.id));
+            assert_eq!(draft.name, preset.name);
+            assert_eq!(draft.endpoint, preset.endpoint);
+            assert!(draft.model.is_empty());
+            assert!(draft.model_mapping.iter().all(String::is_empty));
+            assert_eq!(draft.reasoning_effort, "follow");
+            assert!(draft.effort_mapping.iter().all(|effort| effort == "follow"));
         }
     }
 
@@ -12384,7 +12769,7 @@ fn provider_editor_can_save(draft: &ProviderDraft) -> bool {
     efforts_valid && draft.subscription_models_valid()
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Default)]
 pub(crate) struct ProviderEditorProbe {
     pub bounds: HashMap<String, Bounds<Pixels>>,
@@ -12393,12 +12778,12 @@ pub(crate) struct ProviderEditorProbe {
     pub context_mode: Option<String>,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static PROVIDER_EDITOR_PROBE: RefCell<Option<ProviderEditorProbe>> = const { RefCell::new(None) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 #[allow(dead_code)]
 pub(crate) fn probe_provider_editor(draw: impl FnOnce()) -> ProviderEditorProbe {
     PROVIDER_EDITOR_PROBE.set(Some(ProviderEditorProbe::default()));
@@ -12412,7 +12797,7 @@ fn mark_provider<E: ParentElement + Styled>(
     label: impl Into<String>,
     enabled: bool,
 ) -> E {
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     if PROVIDER_EDITOR_PROBE.with_borrow(|probe| probe.is_some()) {
         let marker = marker.into();
         let label = label.into();
