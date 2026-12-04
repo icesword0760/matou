@@ -588,7 +588,9 @@ impl SecretInput {
     }
 
     fn to_utf16(&self, offset: usize) -> usize {
-        self.text[..offset].encode_utf16().count()
+        self.text[..self.text.floor_char_boundary(offset)]
+            .encode_utf16()
+            .count()
     }
 
     fn bytes(&self, range: Range<usize>) -> Range<usize> {
@@ -654,10 +656,9 @@ impl SecretInput {
         self.bounds
             .zip(self.layout.as_ref())
             .map(|(bounds, layout)| {
-                let index = layout
-                    .closest_index_for_x(position.x - bounds.left() + self.scroll)
-                    .min(self.display().len());
-                let bullets = self.display()[..index].chars().count();
+                let display = self.display();
+                let index = layout.closest_index_for_x(position.x - bounds.left() + self.scroll);
+                let bullets = display[..display.floor_char_boundary(index)].chars().count();
                 self.byte_for_grapheme(bullets)
             })
             .unwrap_or(0)
@@ -845,7 +846,8 @@ impl EntityInputHandler for SecretInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.bytes(range);
+        let mut range = self.bytes(range);
+        range.end = range.end.max(range.start);
         *actual = Some(self.to_utf16(range.start)..self.to_utf16(range.end));
         if self.revealed {
             return Some(self.text[range].to_owned());
@@ -875,8 +877,13 @@ impl EntityInputHandler for SecretInput {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(range) = self.marked.clone() {
-            let text = self.text[range].to_owned();
-            self.replace_text_in_range(None, &text, window, cx);
+            // Windows sends this when clearing preedit; AppKit can use it to accept preedit.
+            if cfg!(target_os = "windows") {
+                self.replace_and_mark_text_in_range(None, "", None, window, cx);
+            } else {
+                let text = self.text[range].to_owned();
+                self.replace_text_in_range(None, &text, window, cx);
+            }
         }
     }
 
@@ -924,9 +931,9 @@ impl EntityInputHandler for SecretInput {
         self.text.replace_range(range.clone(), text);
         self.marked = Some(range.start..range.start + text.len());
         self.selection = selected
-            .map(|range| {
-                range.start + Self::to_byte(text, range.start)
-                    ..range.start + Self::to_byte(text, range.end)
+            .map(|selected_range| {
+                range.start + Self::to_byte(text, selected_range.start)
+                    ..range.start + Self::to_byte(text, selected_range.end)
             })
             .unwrap_or(range.start + text.len()..range.start + text.len());
         self.reversed = false;
@@ -1016,6 +1023,235 @@ impl Render for SecretInput {
                 .h(px(20.))
                 .mt(px(2.)),
             )
+    }
+}
+
+#[cfg(test)]
+mod secret_input_tests {
+    use super::SecretInput;
+    use gpui::{Bounds, EntityInputHandler, TestAppContext, TextRun, point, px, rgb, size};
+
+    #[test]
+    fn ime_unmark_restores_windows_selection_and_accepts_appkit_preedit() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| SecretInput::new(cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace(0..0, "a中Z", cx);
+                input.move_to(4, false, cx);
+                input.move_to(1, true, cx);
+                input.replace_and_mark_text_in_range(None, "🙂", Some(2..2), window, cx);
+                input.unmark_text(window, cx);
+
+                let selection = input.selected_text_range(false, window, cx).unwrap();
+                if cfg!(target_os = "windows") {
+                    assert_eq!(input.text(), "a中Z");
+                    assert_eq!(selection.range, 1..2);
+                    assert!(selection.reversed);
+                    assert_eq!(input.cursor(), 1);
+                } else {
+                    assert_eq!(input.text(), "a🙂Z");
+                    assert_eq!(selection.range, 3..3);
+                    assert!(!selection.reversed);
+                }
+                assert_eq!(input.marked, None);
+                assert!(input.before_composition.is_none());
+
+                input.replace_text_in_range(Some(0..1), "b", window, cx);
+                let text_before = input.text().to_owned();
+                input.replace_and_mark_text_in_range(None, "s", Some(1..1), window, cx);
+                if cfg!(target_os = "windows") {
+                    input.unmark_text(window, cx);
+                } else {
+                    input.replace_and_mark_text_in_range(None, "", None, window, cx);
+                }
+                assert_eq!(input.text(), text_before);
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    1..1
+                );
+                assert_eq!(input.marked, None);
+                assert!(input.before_composition.is_none());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ime_unmark_after_commit_preserves_committed_text_and_caret() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| SecretInput::new(cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace(0..0, "ab", cx);
+                input.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+                input.replace_text_in_range(None, "你", window, cx);
+                input.unmark_text(window, cx);
+                assert_eq!(input.text(), "ab你");
+                assert_eq!(input.marked, None);
+                assert!(input.before_composition.is_none());
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    3..3
+                );
+
+                // A pending range without a rollback snapshot has nothing to restore.
+                if cfg!(target_os = "windows") {
+                    input.marked = Some(0..1);
+                    input.unmark_text(window, cx);
+                    assert_eq!(input.text(), "ab你");
+                    assert_eq!(input.marked, Some(0..1));
+                    assert_eq!(
+                        input.selected_text_range(false, window, cx).unwrap().range,
+                        3..3
+                    );
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn first_preedit_character_places_caret_after_the_character() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| SecretInput::new(cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace_and_mark_text_in_range(None, "s", Some(1..1), window, cx);
+
+                assert_eq!(input.text(), "s");
+                assert_eq!(input.selection, 1..1);
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    1..1
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn unicode_preedit_uses_the_replacement_start_and_restores_selection_on_cancel() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| SecretInput::new(cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace(0..0, "ab字YZ", cx);
+                input.move_to(5, false, cx);
+                input.move_to(2, true, cx);
+
+                input.replace_and_mark_text_in_range(None, "中🙂", Some(3..3), window, cx);
+                assert_eq!(input.text(), "ab中🙂YZ");
+                assert_eq!(input.selection, 9..9);
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    5..5
+                );
+                assert_eq!(input.marked_text_range(window, cx), Some(2..5));
+
+                input.replace_and_mark_text_in_range(None, "文🙂", Some(1..1), window, cx);
+                assert_eq!(input.text(), "ab文🙂YZ");
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    3..3
+                );
+
+                input.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(input.text(), "ab字YZ");
+                let selection = input.selected_text_range(false, window, cx).unwrap();
+                assert_eq!(selection.range, 2..3);
+                assert!(selection.reversed);
+                assert_eq!(input.cursor(), 2);
+                assert_eq!(input.marked_text_range(window, cx), None);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn normal_input_clears_the_composition_snapshot() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| SecretInput::new(cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace(0..0, "ab", cx);
+                input.replace_and_mark_text_in_range(None, "中", Some(1..1), window, cx);
+                input.replace_text_in_range(None, "s", window, cx);
+                input.replace_and_mark_text_in_range(None, "", None, window, cx);
+
+                assert_eq!(input.text(), "abs");
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    3..3
+                );
+                assert_eq!(input.marked_text_range(window, cx), None);
+                assert!(input.before_composition.is_none());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn text_queries_handle_invalid_offsets_and_keep_masked_utf16_length() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| SecretInput::new(cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace(0..0, "a中🙂", cx);
+                assert_eq!(input.to_utf16(usize::MAX), 4);
+                assert_eq!(input.to_utf16(2), 1);
+
+                let mut actual = None;
+                assert_eq!(
+                    input
+                        .text_for_range(1..4, &mut actual, window, cx)
+                        .as_deref(),
+                    Some("•••")
+                );
+                assert_eq!(actual, Some(1..4));
+
+                for revealed in [false, true] {
+                    input.revealed = revealed;
+                    assert_eq!(
+                        input
+                            .text_for_range(4..1, &mut actual, window, cx)
+                            .as_deref(),
+                        Some("")
+                    );
+                    assert_eq!(actual, Some(4..4));
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hit_and_bounds_accept_layout_from_before_text_shortened() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| SecretInput::new(cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace(0..0, "a", cx);
+                let display = input.display();
+                let run = TextRun {
+                    len: display.len(),
+                    font: window.text_style().font(),
+                    color: rgb(0).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let layout = window
+                    .text_system()
+                    .shape_line(display.into(), px(12.), &[run], None);
+                let position = point(layout.width + px(1.), px(0.));
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(20.)));
+                input.layout = Some(layout);
+                input.bounds = Some(bounds);
+
+                input.replace(0..1, "🙂", cx);
+                input.revealed = true;
+                assert_eq!(input.hit(position), 0);
+
+                input.replace(0.."🙂".len(), "", cx);
+                assert_eq!(input.hit(position), 0);
+                assert!(input.bounds_for_range(0..4, bounds, window, cx).is_some());
+            })
+            .unwrap();
     }
 }
 

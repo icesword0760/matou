@@ -252,7 +252,9 @@ impl RenameInput {
         text.len()
     }
     fn to_utf16(&self, offset: usize) -> usize {
-        self.text[..offset].encode_utf16().count()
+        self.text[..self.text.floor_char_boundary(offset)]
+            .encode_utf16()
+            .count()
     }
     fn bytes(&self, r: Range<usize>) -> Range<usize> {
         Self::to_byte(&self.text, r.start)..Self::to_byte(&self.text, r.end)
@@ -399,24 +401,23 @@ impl RenameInput {
             .unwrap_or(self.text.len())
     }
     fn hit(&self, position: Point<Pixels>) -> usize {
-        if let Some(document) = &self.document {
-            return self
-                .bounds
+        let index = if let Some(document) = &self.document {
+            self.bounds
                 .zip(document.layout.as_ref())
                 .map_or(0, |(bounds, layout)| {
                     layout.index(
                         position - bounds.origin + point(px(0.), document.scroll),
                         self.text.len(),
                     )
-                });
-        }
-        self.bounds
-            .zip(self.layout.as_ref())
-            .map(|(b, l)| {
-                l.closest_index_for_x(position.x - b.left() + self.scroll)
-                    .min(self.text.len())
-            })
-            .unwrap_or(0)
+                })
+        } else {
+            self.bounds
+                .zip(self.layout.as_ref())
+                .map_or(0, |(bounds, layout)| {
+                    layout.closest_index_for_x(position.x - bounds.left() + self.scroll)
+                })
+        };
+        self.text.floor_char_boundary(index)
     }
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = &e.keystroke.key;
@@ -833,7 +834,8 @@ impl EntityInputHandler for RenameInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.bytes(range);
+        let mut range = self.bytes(range);
+        range.end = range.end.max(range.start);
         *actual = Some(self.to_utf16(range.start)..self.to_utf16(range.end));
         Some(self.text[range].to_owned())
     }
@@ -855,8 +857,15 @@ impl EntityInputHandler for RenameInput {
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(range) = self.marked.clone() {
-            let text = self.text[range].to_owned();
-            self.replace_text_in_range(None, &text, window, cx);
+            // Windows sends this when clearing preedit; AppKit can use it to accept preedit.
+            if cfg!(target_os = "windows") {
+                if let Some(previous) = self.before_composition.take() {
+                    self.restore_edit_state(previous, cx);
+                }
+            } else {
+                let text = self.text[range].to_owned();
+                self.replace_text_in_range(None, &text, window, cx);
+            }
         }
     }
     fn replace_text_in_range(
@@ -1110,6 +1119,175 @@ mod tests {
     use super::*;
     use crate::skin_engine::test_warm_popover_skin;
     use matou_native_core::skin_pack::contrast_ratio;
+
+    #[::core::prelude::v1::test]
+    fn ime_unmark_restores_windows_selection_and_accepts_appkit_preedit() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| RenameInput::new("a中Z".into(), cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.move_to(4, false, cx);
+                input.move_to(1, true, cx);
+                input.replace_and_mark_text_in_range(None, "🙂", Some(2..2), window, cx);
+                input.unmark_text(window, cx);
+
+                let selection = input.selected_text_range(false, window, cx).unwrap();
+                if cfg!(target_os = "windows") {
+                    assert_eq!(input.text, "a中Z");
+                    assert_eq!(selection.range, 1..2);
+                    assert!(selection.reversed);
+                    assert_eq!(input.cursor(), 1);
+                } else {
+                    assert_eq!(input.text, "a🙂Z");
+                    assert_eq!(selection.range, 3..3);
+                    assert!(!selection.reversed);
+                }
+                assert_eq!(input.marked, None);
+                assert!(input.before_composition.is_none());
+
+                input.replace_text_in_range(Some(0..1), "b", window, cx);
+                let text_before = input.text.clone();
+                input.replace_and_mark_text_in_range(None, "s", Some(1..1), window, cx);
+                if cfg!(target_os = "windows") {
+                    input.unmark_text(window, cx);
+                } else {
+                    input.replace_and_mark_text_in_range(None, "", None, window, cx);
+                }
+                assert_eq!(input.text, text_before);
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    1..1
+                );
+                assert_eq!(input.marked, None);
+                assert!(input.before_composition.is_none());
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn ime_unmark_after_commit_preserves_committed_text_and_caret() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| RenameInput::new("ab".into(), cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                input.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+                input.replace_text_in_range(None, "你", window, cx);
+                input.unmark_text(window, cx);
+                assert_eq!(input.text, "ab你");
+                assert_eq!(input.marked, None);
+                assert!(input.before_composition.is_none());
+                assert_eq!(
+                    input.selected_text_range(false, window, cx).unwrap().range,
+                    3..3
+                );
+
+                if cfg!(target_os = "windows") {
+                    input.marked = Some(0..1);
+                    input.unmark_text(window, cx);
+                    assert_eq!(input.text, "ab你");
+                    assert_eq!(input.marked, Some(0..1));
+                    assert_eq!(
+                        input.selected_text_range(false, window, cx).unwrap().range,
+                        3..3
+                    );
+                }
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn hit_uses_current_character_boundaries_with_stale_layouts() {
+        let mut app = TestAppContext::single();
+        for multiline in [false, true] {
+            let handle = app.add_window(|_, cx| {
+                if multiline {
+                    RenameInput::instructions("abcd".into(), cx.focus_handle(), cx)
+                } else {
+                    RenameInput::new("abcd".into(), cx)
+                }
+            });
+            handle
+                .update(&mut app, |input, window, cx| {
+                    let run = TextRun {
+                        len: input.text.len(),
+                        font: window.text_style().font(),
+                        color: rgb(0).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(30.)));
+                    input.bounds = Some(bounds);
+                    let x = if let Some(document) = &mut input.document {
+                        let lines = window
+                            .text_system()
+                            .shape_text(input.text.clone().into(), px(13.), &[run], None, None)
+                            .unwrap()
+                            .into_vec();
+                        let layout = DocumentLayout {
+                            lines,
+                            height: EDITOR_LINE_HEIGHT,
+                        };
+                        let x = layout.position(3).x;
+                        document.layout = Some(layout);
+                        document.scroll = px(0.);
+                        x
+                    } else {
+                        let layout = window.text_system().shape_line(
+                            input.text.clone().into(),
+                            px(13.),
+                            &[run],
+                            None,
+                        );
+                        let x = layout.x_for_index(3);
+                        input.layout = Some(layout);
+                        input.scroll = px(0.);
+                        x
+                    };
+
+                    let position = bounds.origin + point(x, px(0.));
+                    assert_eq!(input.hit(position), 3, "multiline={multiline}");
+                    input.replace_text_in_range(Some(0..4), "a🙂c", window, cx);
+                    let index = input.hit(position);
+                    assert_eq!(index, 1, "multiline={multiline}");
+                    input.move_to(index, false, cx);
+                    input.replace_text_in_range(None, "x", window, cx);
+                    assert_eq!(input.text, "ax🙂c");
+
+                    input.replace_text_in_range(Some(0..usize::MAX), "é", window, cx);
+                    assert_eq!(input.hit(position), "é".len(), "multiline={multiline}");
+                })
+                .unwrap();
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn text_queries_handle_invalid_offsets_and_preserve_valid_ranges() {
+        let mut app = TestAppContext::single();
+        let handle = app.add_window(|_, cx| RenameInput::new("a中🙂".into(), cx));
+        handle
+            .update(&mut app, |input, window, cx| {
+                assert_eq!(input.to_utf16(usize::MAX), 4);
+                assert_eq!(input.to_utf16(2), 1);
+
+                let mut actual = None;
+                assert_eq!(
+                    input
+                        .text_for_range(1..4, &mut actual, window, cx)
+                        .as_deref(),
+                    Some("中🙂")
+                );
+                assert_eq!(actual, Some(1..4));
+                assert_eq!(
+                    input
+                        .text_for_range(4..1, &mut actual, window, cx)
+                        .as_deref(),
+                    Some("")
+                );
+                assert_eq!(actual, Some(4..4));
+            })
+            .unwrap();
+    }
 
     #[::core::prelude::v1::test]
     fn custom_input_draws_chrome_only_when_it_is_standalone() {
