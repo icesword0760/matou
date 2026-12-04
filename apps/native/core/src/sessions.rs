@@ -807,7 +807,10 @@ pub fn pending_provider_fork(
                         "model": binding["model"],
                         "permissionMode": permission,
                         });
-                        if provider == "claude-code" && binding["modelSelection"] == "exact" {
+                        if provider == "claude-code"
+                            && (binding["modelSelection"] == "exact"
+                                || binding["assignedRole"].is_string())
+                        {
                             for key in CLAUDE_MODEL_FIELDS {
                                 metadata[key] = binding[key].clone();
                             }
@@ -2249,21 +2252,25 @@ pub fn record_claude_model_selection(
         return Ok(None);
     };
     let selected = input.selected;
+    let exact = !selected.follows_role;
     // Effort can vary independently. Only a change of target or tier owns
     // a model-selection commit and its accompanying effort.
     if current.metadata["providerConfigId"] == selected.provider_id
         && current.metadata["model"] == selected.model
         && current.metadata["assignedRole"].as_str() == selected.role
+        && (current.metadata["modelSelection"] == "exact") == exact
     {
         return Ok(None);
     }
-    let fields = json!({
+    let mut fields = json!({
         "providerConfigId": selected.provider_id,
         "model": selected.model,
         "assignedRole": selected.role,
         "effort": selected.effort,
-        "modelSelection": "exact",
     });
+    if exact {
+        fields["modelSelection"] = json!("exact");
+    }
     execute(db, command, now, |tx, events| {
         let session = require_session(tx, input.session_id)?;
         let owns_run: bool = tx.query_row(
@@ -2280,7 +2287,11 @@ pub fn record_claude_model_selection(
         let current = binding(tx)?.context("Claude model selection no longer owns its binding")?;
         let mut metadata = current.metadata.as_object().cloned().unwrap_or_default();
         for key in CLAUDE_MODEL_FIELDS {
-            metadata.insert(key.into(), fields[key].clone());
+            if let Some(value) = fields.get(key) {
+                metadata.insert(key.into(), value.clone());
+            } else {
+                metadata.remove(key);
+            }
         }
         tx.execute(
             "UPDATE provider_bindings SET metadata_json = ?, updated_at = ? WHERE id = ?",
@@ -2425,9 +2436,10 @@ fn write_claude_continuation(
             metadata.remove(key);
         }
         if let Some(observation) = observation {
-            let exact = metadata.get("modelSelection") == Some(&json!("exact"));
+            let has_model_binding = metadata.get("modelSelection") == Some(&json!("exact"))
+                || metadata.get("assignedRole").is_some_and(Value::is_string);
             for key in ["cwd", "permissionMode", "model"] {
-                if (key != "model" || !exact)
+                if (key != "model" || !has_model_binding)
                     && let Some(value) = observation.metadata.get(key)
                 {
                     metadata.insert(key.into(), value.clone());
@@ -2792,6 +2804,10 @@ fn record_provider_identity(
         let claude_exact = provider == "claude-code"
             && (input.launch_metadata["modelSelection"] == "exact"
                 || metadata.get("modelSelection") == Some(&json!("exact")));
+        let claude_launch_role =
+            provider == "claude-code" && input.launch_metadata["assignedRole"].is_string();
+        let claude_bound_role =
+            provider == "claude-code" && metadata.get("assignedRole").is_some_and(Value::is_string);
         // The first hook can still echo the old transcript model. Commit
         // the route that actually launched before it can be resumed again.
         let catalog_model_changed = claude_catalog_load
@@ -2803,6 +2819,7 @@ fn record_provider_identity(
                     !model.is_empty() && metadata.get("model") != Some(&json!(model))
                 });
         if catalog_model_changed
+            || (claude_launch_role && input.first_for_run)
             || (claude_exact
                 && input.first_for_run
                 && (input.launch_metadata["modelSelection"] == "exact"
@@ -2810,6 +2827,12 @@ fn record_provider_identity(
                         != input.launch_metadata.get("providerConfigId")))
         {
             for key in CLAUDE_MODEL_FIELDS {
+                if key == "model"
+                    && claude_launch_role
+                    && input.launch_metadata[key].as_str().is_none_or(str::is_empty)
+                {
+                    continue;
+                }
                 if let Some(value) = input.launch_metadata.get(key) {
                     metadata.insert(key.into(), value.clone());
                 } else {
@@ -2817,7 +2840,8 @@ fn record_provider_identity(
                 }
             }
         }
-        let keep_launch_model_fields = claude_exact || catalog_model_changed;
+        let keep_launch_model_fields =
+            claude_exact || claude_launch_role || claude_bound_role || catalog_model_changed;
         for (key, value) in input.launch_metadata.as_object().into_iter().flatten() {
             if keep_launch_model_fields && CLAUDE_MODEL_FIELDS.contains(&key.as_str()) {
                 continue;

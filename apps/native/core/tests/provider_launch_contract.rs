@@ -1436,6 +1436,76 @@ fn permission_restart_and_assigned_resume_preserve_omitted_effort() -> Result<()
 }
 
 #[test]
+fn restored_tier_resolves_the_current_provider_and_model() -> Result<()> {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let root = root.path();
+    fs::write(
+        root.join("provider-config.json"),
+        role_providers().to_string(),
+    )?;
+    let environment = BTreeMap::from([(
+        "MATOU_CLAUDE_COMMAND".into(),
+        std::env::current_exe()?.into_os_string(),
+    )]);
+    let mut preferences = ClaudeRoleLaunchPreferences::default();
+    preferences.assignments = parse_claude_role_assignments(&json!({
+        "sonnet": {"providerId": "source", "model": "source-sonnet", "effort": "medium"}
+    }))?;
+    let mut binding = json!({"providerConfigId": "target", "model": "target-sonnet"});
+    for follow_role in [true, false] {
+        if follow_role {
+            binding["assignedRole"] = json!("sonnet");
+        } else {
+            binding.as_object_mut().unwrap().remove("assignedRole");
+        }
+        let mut plan = prepare_managed_claude_launch(
+            root,
+            root,
+            &binding,
+            Some(ClaudeTarget::Resume("original")),
+            environment.clone(),
+            80,
+            24,
+        )?;
+        plan.capture_restart_gateway(&preferences, &Vec::new, &environment)?;
+        let gateway = plan.gateway.as_ref().context("restored gateway")?;
+        gateway.project_environment(&mut plan.launch, "http://127.0.0.1");
+        if follow_role {
+            assert_eq!(
+                plan.launch.argv,
+                [
+                    "--model",
+                    "matou-role/sonnet",
+                    "--effort",
+                    "medium",
+                    "--resume",
+                    "original"
+                ]
+            );
+            assert_eq!(plan.provider_config_id, "source");
+            assert_eq!(plan.model_for_binding(), "source-sonnet");
+            assert_eq!(plan.assigned_role, Some("sonnet"));
+            let role = gateway
+                .role_target(gateway.request_role("matou-role/sonnet").unwrap())
+                .context("sonnet route")?;
+            assert_eq!(
+                role.connection.endpoint.host_str(),
+                Some("source.example.invalid")
+            );
+            assert_eq!(role.model, "source-sonnet");
+            let rebuilt = plan.for_fork_rebuild("parent", "child")?;
+            assert_eq!(&rebuilt.launch.argv[..2], ["--model", "matou-role/sonnet"]);
+        } else {
+            assert_eq!(&plan.launch.argv[..2], ["--model", "target-sonnet"]);
+            assert_eq!(plan.provider_config_id, "target");
+            assert_eq!(plan.model_for_binding(), "target-sonnet");
+        }
+        assert!(!plan.exact_model);
+    }
+    Ok(())
+}
+
+#[test]
 fn resume_id_follows_model_and_effort_and_precedes_permission_flags() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

@@ -517,8 +517,8 @@ impl RunHook {
         payload: &Value,
         gateway: Option<&Gateway>,
     ) -> bool {
-        let requested = payload["requested_model"].as_str();
         let explicit = !observation.statusline;
+        let requested = explicit.then(|| payload["requested_model"].as_str()).flatten();
         if explicit {
             self.claude_has_model_switch_hook = true;
             if !matches!(payload["source"].as_str(), Some("picker" | "command"))

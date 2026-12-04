@@ -8348,7 +8348,10 @@ fn run_writable(
             match event {
                 OwnerEvent::Domain(mut commit) => {
                     graph_dirty = true;
-                    if commit.result["metadata"]["modelSelection"] == "exact"
+                    let metadata = &commit.result["metadata"];
+                    if commit.result["provider"] == "claude-code"
+                        && (metadata["modelSelection"] == "exact"
+                            || metadata["assignedRole"].is_string())
                         && let Some(id) = commit.result["sessionId"].as_str()
                         && let Some(target) = claude_launch_targets.get_mut(id)
                     {
@@ -8359,7 +8362,7 @@ fn run_writable(
                             "effort",
                             "modelSelection",
                         ] {
-                            target[key] = commit.result["metadata"][key].clone();
+                            target[key] = metadata[key].clone();
                         }
                     }
                     // The persisted exit arrives even when terminal delivery is paused.
@@ -11312,15 +11315,15 @@ fn prepare_launch(
                                         &fork.metadata,
                                         Some(ClaudeTarget::Fork(source_id)),
                                     )?;
-                                    matou_native_core::provider_launch::validate_claude_fork_model(
-                                        &launch,
-                                        &fork.metadata,
-                                        &native_role_catalog,
-                                    )?;
                                     launch.capture_restart_gateway(
                                         &preferences,
                                         &native_role_catalog,
                                         &environment,
+                                    )?;
+                                    matou_native_core::provider_launch::validate_claude_fork_model(
+                                        &launch,
+                                        &fork.metadata,
+                                        &native_role_catalog,
                                     )?;
                                     prepare_routes(launch)
                                 })

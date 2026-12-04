@@ -426,6 +426,7 @@ pub struct ClaudeModelSelection {
     pub(crate) model: String,
     pub(crate) role: Option<&'static str>,
     pub(crate) effort: Option<String>,
+    pub(crate) follows_role: bool,
 }
 
 impl ClaudeModelSelection {
@@ -450,6 +451,7 @@ impl ClaudeModelSelection {
             provider_id: provider_id.to_owned(),
             model: model.to_owned(),
             role,
+            follows_role: false,
             effort: effort
                 .filter(|effort| EFFORTS.contains(effort) && *effort != "follow")
                 .map(str::to_owned),
@@ -479,8 +481,12 @@ impl ClaudeLaunch {
     pub fn for_fork_rebuild(&self, parent: &str, child: &str) -> Result<Self> {
         validate_fork_rebuild_ids(parent, child)?;
         let original = &self.launch;
+        let model = match original.argv.as_slice() {
+            [flag, model, ..] if flag == "--model" => model,
+            _ => &self.model,
+        };
         let argv = claude_argv(
-            &self.model,
+            model,
             self.effort.as_deref(),
             Some(ClaudeTarget::RebuildFork { parent, child }),
             Some(&self.permission_mode),
@@ -946,35 +952,34 @@ impl ClaudeGatewayProjection {
         requested: Option<&str>,
     ) -> Option<ClaudeModelSelection> {
         let plain = without_context_suffix(model);
-        let role = requested
-            .filter(|value| !value.contains('/'))
-            .and_then(startup_role_alias)
-            .and_then(|role| ROLES.iter().position(|candidate| *candidate == role))
-            .filter(|&index| {
-                self.has_role_assignments
-                    && self.role_target(index).is_some_and(|target| {
-                        plain == without_context_suffix(&target.model)
-                            || plain == without_context_suffix(&target.catalog_model)
-                            || self.request_role(plain) == Some(index)
-                            || (ROLES[index] == "fable"
-                                && self.roles[index].is_none()
-                                && self.request_role(plain) == Some(0))
-                    })
-            })
-            .or_else(|| self.request_role(model));
-        if let Some(index) = role {
+        let requested_role = requested
+            .filter(|_| self.has_role_assignments)
+            .and_then(|role| ROLES.iter().position(|candidate| *candidate == role));
+        if let Some(index) = requested_role.or_else(|| self.request_role(model)) {
             let target = self.role_target(index)?;
+            if requested_role.is_some()
+                && !(plain == without_context_suffix(&target.model)
+                    || plain == without_context_suffix(&target.catalog_model)
+                    || self.request_role(plain) == Some(index)
+                    || (ROLES[index] == "fable"
+                        && self.roles[index].is_none()
+                        && self.request_role(plain) == Some(0)))
+            {
+                return None;
+            }
             let model = if target.connection.subscription.is_some() {
                 &target.catalog_model
             } else {
                 &target.model
             };
-            return ClaudeModelSelection::new(
+            let mut selection = ClaudeModelSelection::new(
                 &target.provider_id,
                 model,
                 Some(ROLES[index]),
                 target.effort.as_deref(),
-            );
+            )?;
+            selection.follows_role = requested_role.is_some();
+            return Some(selection);
         }
         if let Some(source) = self
             .source
@@ -1525,19 +1530,21 @@ impl ClaudeLaunch {
     ) -> Result<()> {
         let data_root = &self.launch.data_root;
         let config = read_provider_config(data_root)?;
-        // The bound launch determines the conversation and restored model.
-        // The legacy compaction gateway only adds a route to that launch.
         let independent = has_independent_target(preferences);
         let role_snapshot = has_role_snapshot(preferences);
+        let follow_role = self
+            .assigned_role
+            .filter(|_| !self.exact_model && !preferences.assignments.is_empty());
         let bound_subscription = self
             .gateway
             .as_ref()
             .and_then(|gateway| gateway.source.as_ref())
             .filter(|source| {
-                source
-                    .subscription
-                    .as_ref()
-                    .is_some_and(|target| target.provider_id == self.provider_config_id)
+                follow_role.is_none()
+                    && source
+                        .subscription
+                        .as_ref()
+                        .is_some_and(|target| target.provider_id == self.provider_config_id)
             })
             .cloned();
         let source_binding = if !role_snapshot || bound_subscription.is_some() {
@@ -1570,11 +1577,11 @@ impl ClaudeLaunch {
                     // An exact role or search route can coexist with the restored
                     // conversation's original subscription and model.
                     projection.source = Some(source);
-                    projection.startup_role = None;
                 }
                 Some(projection)
             } else {
                 gateway_projection(&config, &source, Some(&preferences.assignments), role)
+                    .or_else(|| follow_role.and_then(|_| self.gateway.take()))
             };
         if !independent
             && !role_snapshot
@@ -1601,6 +1608,38 @@ impl ClaudeLaunch {
             }
         }
         if let Some(projection) = &mut self.gateway {
+            // Only a saved tier may redirect the main model through the
+            // current allocation. Direct fallbacks still use their original argv.
+            projection.startup_role = None;
+            if let Some(role) = follow_role
+                && let Some(index) = ROLES.iter().position(|candidate| *candidate == role)
+                && let Some(target) = projection.role_target(index)
+            {
+                self.provider_config_id.clone_from(&target.provider_id);
+                self.model.clone_from(&target.catalog_model);
+                self.effort.clone_from(&target.effort);
+                self.subscription_role = None;
+                let context_window = if exact {
+                    projection.context_window
+                } else {
+                    new_assigned_context_window(&config, &source, preferences)?
+                };
+                clear_assigned_environment(&source, &mut self.launch.env);
+                project_context_window(&mut self.launch.env, context_window);
+                let model = format!("matou-role/{role}");
+                let flags = self
+                    .launch
+                    .argv
+                    .chunks_exact(2)
+                    .take_while(|pair| matches!(pair[0].as_str(), "--model" | "--effort"))
+                    .count()
+                    * 2;
+                self.launch.argv.splice(
+                    ..flags,
+                    claude_argv(&model, self.effort.as_deref(), None, None),
+                );
+                projection.startup_role = Some(role);
+            }
             if self.exact_model {
                 let bound = read_provider(
                     data_root,
@@ -1624,9 +1663,9 @@ impl ClaudeLaunch {
                 projection.source_effort = bound_projection.source_effort;
                 projection.source_model = bound_projection.source_model;
                 projection.exact_source_model = Some(self.model.clone());
-                projection.startup_role = None;
             }
-            if let Some(role) = self.assigned_role
+            if projection.startup_role.is_none()
+                && let Some(role) = self.assigned_role
                 && let Some(source) = projection
                     .source
                     .as_ref()
@@ -1910,6 +1949,17 @@ pub fn validate_claude_fork_model(
     binding: &Value,
     native_catalog: &dyn Fn() -> Vec<Value>,
 ) -> Result<()> {
+    if binding["assignedRole"].as_str().is_some()
+        && binding["assignedRole"].as_str() == launch.assigned_role
+        && !launch.exact_model
+        && launch
+            .gateway
+            .as_ref()
+            .is_some_and(|gateway| gateway.startup_role == launch.assigned_role)
+    {
+        // The current tier's provider and model were validated while building its route.
+        return Ok(());
+    }
     let config = read_provider_config(&launch.launch.data_root)?;
     if let Some(id) = binding["providerConfigId"]
         .as_str()
@@ -2099,7 +2149,7 @@ fn prepare_claude(
                 | ClaudeTarget::RebuildFork { .. }
                 | ClaudeTarget::PermissionRestart { .. }
         )
-    ) || ((exact_model || legacy_role.is_some())
+    ) || ((exact_model || legacy_role.is_some() || provider_binding["assignedRole"].is_string())
         && matches!(target, Some(ClaudeTarget::Fork(_))))
     {
         ROLES
@@ -4510,7 +4560,7 @@ mod tests {
     }
 
     #[test]
-    fn restored_subscription_preserves_the_exact_model_bound_to_another_role() -> Result<()> {
+    fn restored_subscription_without_an_allocation_keeps_the_direct_launch() -> Result<()> {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         fs::write(
             root.path().join("provider-config.json"),
@@ -4535,7 +4585,7 @@ mod tests {
                 "model": stored_model,
                 "assignedRole": bound_role,
             });
-            let launch = prepare_managed_claude_launch(
+            let mut launch = prepare_managed_claude_launch(
                 root.path(),
                 root.path(),
                 &binding,
@@ -4544,6 +4594,7 @@ mod tests {
                 80,
                 24,
             )?;
+            launch.capture_restart_gateway(&Default::default(), &Vec::new, &environment)?;
             assert_eq!(launch.provider_config_id, "antigravity");
             assert_eq!(launch.model, "gemini-4-neon-high");
             assert_eq!(launch.assigned_role, bound_role);
@@ -4577,8 +4628,9 @@ mod tests {
             root.path(),
             &json!({
                 "providerConfigId": "antigravity",
-                "model": "matou-antigravity/gemini-4-neon-high",
+                "model": "gemini-4-neon-high",
                 "assignedRole": "opus",
+                "modelSelection": "exact",
             }),
             Some(ClaudeTarget::Resume("original")),
             environment.clone(),

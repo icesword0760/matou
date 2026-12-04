@@ -1032,10 +1032,14 @@ fn claude_catalog_incompatible_model_uses_current_startup_allocation_and_survive
         assert_eq!(restarted.session, launch.session);
         assert_eq!(restarted.args[2..], launch.args[2..]);
         let requested = &restarted.args[1];
-        assert!(requested == model || requested == routed, "{requested}");
+        if role.is_some() {
+            assert_eq!(requested, "matou-role/opus");
+        } else {
+            assert!(requested == model || requested == routed, "{requested}");
+        }
         assert_upstream_model(&host, &restarted, requested, "catalog-default-cold", routed)?;
         confirm(&mut host, &restarted, PARENT, "default", requested)?;
-        report_restored_model(&restarted, routed)?;
+        report_restored_model(&restarted, requested)?;
         let restarted_hud = if role.is_none() {
             model
         } else {
@@ -1200,6 +1204,11 @@ fn subscription_resume_keeps_exact_model_and_hud_through_allocation_refresh() ->
     let binding = claude_binding(&db, &initial.session)?.context("assigned binding")?;
     assert_eq!(binding.metadata["model"], gemini);
     assert_eq!(binding.metadata["assignedRole"], "opus");
+    // Simulate a binding pinned by an older release.
+    db.execute(
+        "UPDATE provider_bindings SET metadata_json = json_set(metadata_json, '$.modelSelection', 'exact') WHERE id = ?",
+        [&binding.id],
+    )?;
     stop(&mut host)?;
 
     let mut host = fixture.spawn(None)?;
@@ -1404,7 +1413,7 @@ fn claude_model_switch_persists_exact_target_through_resume_permission_and_fork(
             post_claude_hook(
                 &initial.settings,
                 json!({
-                    "hook_event_name":"PostModelSwitch", "source":source, "requested_model":"fable",
+                    "hook_event_name":"PostModelSwitch", "source":source,
                     "to_model":to_model, "from_model":"matou-role/haiku",
                     "session_id":PARENT, "transcript_path":transcript
                 })
@@ -1516,6 +1525,164 @@ fn claude_model_switch_persists_exact_target_through_resume_permission_and_fork(
 }
 
 #[test]
+fn claude_model_switch_back_to_a_tier_follows_allocation_on_live_and_restored_runs() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.cli.with_extension("skip-messages"), "")?;
+    let mut host = fixture.spawn(None)?;
+    host.hello()?;
+    let mut agy = antigravity();
+    let chatgpt = codex(false);
+    write_config(&host, "api", &[api(), agy.clone(), chatgpt.clone()])?;
+    credential(
+        &host,
+        &agy,
+        &["agy-opus", "agy-sonnet", "agy-haiku", "agy-extra"],
+    )?;
+    credential(
+        &host,
+        &chatgpt,
+        &["codex-opus", "codex-sonnet", "codex-haiku"],
+    )?;
+    let mut assignments = json!({
+        "opus": target("api", "api-primary"),
+        "fable": target(ANTIGRAVITY_ID, "agy-extra"),
+        "sonnet": target("api", "api-primary"),
+        "haiku": target("api", "api-primary"),
+    });
+    preferences(&mut host, assignments.clone(), None, None)?;
+    host.input("claude")?;
+    let initial = fixture.launch(&mut host, "initial")?;
+    confirm(&mut host, &initial, PARENT, "default", "matou-role/opus")?;
+    let db = Connection::open(host.data.join("matou.sqlite"))?;
+    let alias = "matou-role/fable";
+    let transcript = host.workspace.join(format!("{PARENT}.jsonl"));
+    let pick = |requested: Option<&str>, model: &str| -> Result<()> {
+        assert_eq!(
+            post_claude_hook(
+                &initial.settings,
+                json!({
+                    "hook_event_name":"PostModelSwitch", "source":"picker",
+                    "requested_model":requested, "to_model":model,
+                    "session_id":PARENT, "transcript_path":transcript
+                })
+            )?,
+            200
+        );
+        Ok(())
+    };
+    let binding = || claude_binding(&db, &initial.session)?.context("fable binding");
+    // Older observations cannot establish user intent, so this selection is exact.
+    pick(None, alias)?;
+    let deadline = Instant::now() + TIMEOUT;
+    while binding()?.metadata["modelSelection"] != "exact" {
+        host.event(deadline, true)?;
+    }
+    let pinned = binding()?.metadata;
+    pick(Some("fable"), "matou-role/haiku")?;
+    pick(Some("fable"), alias)?;
+    for event in ["UserPromptSubmit", "Stop"] {
+        assert_eq!(
+            post_claude_hook(
+                &initial.settings,
+                json!({"hook_event_name":event, "session_id":PARENT, "model":"api-primary"})
+            )?,
+            200
+        );
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while binding()?.metadata["canFork"] != true {
+        host.event(deadline, true)?;
+    }
+    let following = binding()?.metadata;
+    assert!(following.get("modelSelection").is_none());
+    for field in ["providerConfigId", "assignedRole", "model", "effort"] {
+        assert_eq!(following[field], pinned[field], "{field}");
+    }
+    assert_eq!(following["providerConfigId"], ANTIGRAVITY_ID);
+    assert_eq!(following["assignedRole"], "fable");
+    assert_eq!(following["model"], "agy-extra");
+    let writes: i64 = db.query_row(
+        "SELECT count(*) FROM command_deduplication WHERE command_type='provider-hook.model-selection'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(writes, 2, "a tier report with a mismatched model must be ignored");
+
+    assignments["fable"] = target(CODEX_ID, "codex-opus");
+    preferences(&mut host, assignments.clone(), None, None)?;
+    assert_upstream_model(
+        &host,
+        &initial,
+        alias,
+        "live-tier",
+        "matou-chatgpt/codex-opus",
+    )?;
+    stop(&mut host)?;
+    agy["subscription"]["account"]["status"] = json!("needs-sign-in");
+    write_config(&host, "api", &[api(), agy, chatgpt])?;
+
+    let mut host = fixture.spawn(None)?;
+    host.connect()?;
+    let resumed = fixture.launch(&mut host, "resume")?;
+    assert_eq!(&resumed.args[..2], ["--model", alias]);
+    confirm(&mut host, &resumed, PARENT, "default", alias)?;
+    assert_upstream_model(
+        &host,
+        &resumed,
+        alias,
+        "cold-tier",
+        "matou-chatgpt/codex-opus",
+    )?;
+    assert_eq!(binding()?.metadata["providerConfigId"], CODEX_ID);
+    assert_eq!(binding()?.metadata["model"], "codex-opus");
+
+    assignments["fable"] = target(CODEX_ID, "codex-sonnet");
+    preferences(&mut host, assignments.clone(), None, None)?;
+    host.send(Command::SetProviderPermissionMode {
+        session_id: resumed.session.clone(),
+        mode: "plan".into(),
+    })?;
+    let permission = fixture.launch(&mut host, "permission")?;
+    assert_eq!(&permission.args[..2], ["--model", alias]);
+    confirm(&mut host, &permission, PARENT, "plan", alias)?;
+    assert_upstream_model(
+        &host,
+        &permission,
+        alias,
+        "permission-tier",
+        "matou-chatgpt/codex-sonnet",
+    )?;
+
+    assignments["fable"] = target(CODEX_ID, "codex-haiku");
+    preferences(&mut host, assignments, None, None)?;
+    host.send(Command::ForkSession {
+        scene_id: host.scene.clone(),
+        source_session_id: permission.session.clone(),
+        expected_binding_id: None,
+        placement: ForkPlacement::Child,
+        name: "Tier model fork".into(),
+        worktree_mode: ForkWorktreeMode::Current,
+        submission_key: "tier-model-fork".into(),
+    })?;
+    let forked = fixture.launch(&mut host, "fork")?;
+    assert_eq!(&forked.args[..2], ["--model", alias]);
+    confirm(&mut host, &forked, "tier-model-child", "plan", alias)?;
+    assert_upstream_model(
+        &host,
+        &forked,
+        alias,
+        "fork-tier",
+        "matou-chatgpt/codex-haiku",
+    )?;
+    let child = claude_binding(&db, &forked.session)?.context("fork tier binding")?;
+    assert_eq!(child.metadata["providerConfigId"], CODEX_ID);
+    assert_eq!(child.metadata["assignedRole"], "fable");
+    assert_eq!(child.metadata["model"], "codex-haiku");
+    assert!(child.metadata.get("modelSelection").is_none());
+    stop(&mut host)
+}
+
+#[test]
 fn claude_single_subscription_switch_stores_the_directory_model() -> Result<()> {
     let fixture = Fixture::new()?;
     fs::write(fixture.cli.with_extension("skip-messages"), "")?;
@@ -1547,7 +1714,7 @@ fn claude_single_subscription_switch_stores_the_directory_model() -> Result<()> 
             &initial.settings,
             json!({
                 "hook_event_name":"PostModelSwitch", "source":"command",
-                "requested_model":"haiku", "to_model":alias("HAIKU"),
+                "requested_model":"matou-antigravity/agy-haiku", "to_model":"matou-antigravity/agy-haiku",
                 "session_id":PARENT, "transcript_path":transcript,
             })
         )?,
