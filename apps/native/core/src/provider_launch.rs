@@ -18,6 +18,7 @@ use crate::{
         CLAUDE_ROLE_LABELS, CLAUDE_ROLES as ROLES, ClaudeBudgetCompaction, ClaudeBudgetTarget,
         ClaudeRoleBudget, claude_role_budget, disables_1m_context,
     },
+    model_windows::{catalog_model_metadata, known_context_window, without_context_suffix},
     provider_config::custom_context_window,
     pty::{CALLER_SESSION_MARKERS, LaunchProfile, ShellLaunch, get_var, remove_var, set_var},
     sessions::{ClaudeRoleLaunchPreferences, current_interface_locale, read_locale_preference},
@@ -2489,11 +2490,7 @@ fn gateway_projection(
                     entry["modelMetadata"].as_array()
                 }
             })
-            .and_then(|models| {
-                models
-                    .iter()
-                    .find(|item| item["id"].as_str() == Some(model.trim()))
-            });
+            .and_then(|models| catalog_model_metadata(models, model.trim()));
         gateway_target(
             gateway_connection(provider)?,
             provider,
@@ -2589,19 +2586,45 @@ fn source_context_windows(
     provider_id: &str,
     preference: Option<&Value>,
 ) -> BTreeMap<String, u64> {
-    provider_entry(config, provider_id)
-        .and_then(|provider| provider["modelMetadata"].as_array())
+    let Some(provider) = provider_entry(config, provider_id) else {
+        return BTreeMap::new();
+    };
+    let mut windows: BTreeMap<_, _> = provider["modelMetadata"]
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(|metadata| {
+            let id = metadata["id"].as_str()?;
             let window = effective_context_window(
                 context_tokens(Some(metadata), "contextWindow"),
                 context_tokens(Some(metadata), "maxContextWindow"),
                 preference,
             )?;
-            Some((metadata["id"].as_str()?.to_owned(), window))
+            Some((id.to_owned(), window))
         })
-        .collect()
+        .collect();
+    let mapped = provider["modelMapping"]
+        .as_object()
+        .into_iter()
+        .flat_map(|mapping| mapping.values());
+    for model in std::iter::once(&provider["model"])
+        .chain(mapped)
+        .filter_map(Value::as_str)
+    {
+        let model = model.trim();
+        let Some(known) = known_context_window(model) else {
+            continue;
+        };
+        let id = without_context_suffix(model);
+        if let Some(window) = windows
+            .get(model)
+            .copied()
+            .or_else(|| effective_context_window(Some(known), None, preference))
+        {
+            windows.entry(id.to_owned()).or_insert(window);
+        }
+    }
+    windows
 }
 
 fn source_display_names(config: &Value, provider_id: &str) -> BTreeMap<String, String> {
@@ -2640,10 +2663,17 @@ fn gateway_target(
     let model = if let Some(subscription) = &connection.subscription {
         format!("{}/{catalog_model}", subscription.prefix())
     } else {
+        let wire_model = if provider.id == OFFICIAL_ID
+            || provider.endpoint.trim_end_matches('/') == OFFICIAL_ENDPOINT
+        {
+            catalog_model
+        } else {
+            without_context_suffix(catalog_model)
+        };
         metadata
             .and_then(|item| item["resolvedModel"].as_str())
             .filter(|model| !model.is_empty())
-            .unwrap_or(catalog_model)
+            .unwrap_or(wire_model)
             .to_owned()
     };
     let effort = effort
@@ -2676,7 +2706,8 @@ fn gateway_target(
         max_output_tokens: metadata
             .and_then(|item| item["maxOutputTokens"].as_u64())
             .filter(|tokens| *tokens > 0),
-        context_window: context_tokens(metadata, "contextWindow"),
+        context_window: context_tokens(metadata, "contextWindow")
+            .or_else(|| known_context_window(catalog_model)),
         max_context_window: context_tokens(metadata, "maxContextWindow"),
     })
 }
@@ -2991,10 +3022,7 @@ fn exact_model_metadata<'a>(
         return Ok(None);
     };
     ensure!(!models.is_empty(), "模型目录暂不可用");
-    let metadata = models
-        .iter()
-        .find(|item| item["id"].as_str() == Some(model))
-        .context("模型已不可用")?;
+    let metadata = catalog_model_metadata(models, model).context("模型已不可用")?;
     Ok(Some(metadata))
 }
 
@@ -3354,9 +3382,7 @@ fn validate_assignment_model(
                 provider.id
             )
         })?;
-    let model = models
-        .iter()
-        .find(|model| model["id"].as_str() == Some(&assignment.model))
+    let model = catalog_model_metadata(models, &assignment.model)
         .context("Assignment model is unavailable")?;
     validate_assignment_effort(Some(model), assignment)
 }
@@ -3537,19 +3563,22 @@ fn single_provider_context_window(
     }
 
     let metadata = |model: &str| {
-        let model = without_context_suffix(model.trim());
-        entry?["modelMetadata"]
-            .as_array()?
-            .iter()
-            .find(|metadata| metadata["id"].as_str() == Some(model))
+        let model = model.trim();
+        let models = entry?["modelMetadata"].as_array()?;
+        if known_context_window(model).is_some() {
+            catalog_model_metadata(models, model)
+        } else {
+            catalog_model_metadata(models, without_context_suffix(model))
+        }
     };
     match mode.and_then(Value::as_str) {
         Some("512k") => Some(512_000),
         Some("maximum") => {
             let maximum = |model: &str| {
-                let model = metadata(model);
-                context_tokens(model, "maxContextWindow")
-                    .or_else(|| context_tokens(model, "contextWindow"))
+                let row = metadata(model);
+                context_tokens(row, "maxContextWindow")
+                    .or_else(|| context_tokens(row, "contextWindow"))
+                    .or_else(|| known_context_window(model))
             };
             let main = maximum(model)?;
             provider
@@ -3563,7 +3592,7 @@ fn single_provider_context_window(
             && provider.endpoint.trim_end_matches('/') != OFFICIAL_ENDPOINT
             && !is_builtin_claude_model(model.trim()) =>
         {
-            context_tokens(metadata(model), "contextWindow")
+            context_tokens(metadata(model), "contextWindow").or_else(|| known_context_window(model))
         }
         _ => None,
     }
@@ -3606,17 +3635,15 @@ fn budget_target<'a>(
                 .or_else(|| provider["modelMetadata"].as_array())
         })
         .and_then(|models| {
-            let model = model.filter(|model| !model.is_empty())?;
-            models
-                .iter()
-                .find(|item| item["id"].as_str() == Some(model))
+            catalog_model_metadata(models, model.filter(|model| !model.is_empty())?)
         });
     ClaudeBudgetTarget {
         provider_id,
         provider_name: provider
             .and_then(|provider| provider["name"].as_str())
             .unwrap_or(provider_id),
-        context_window: context_tokens(metadata, "contextWindow"),
+        context_window: context_tokens(metadata, "contextWindow")
+            .or_else(|| model.and_then(known_context_window)),
         max_context_window: context_tokens(metadata, "maxContextWindow"),
     }
 }
@@ -3660,13 +3687,6 @@ fn claude_argv(
         _ => {}
     }
     argv
-}
-
-fn without_context_suffix(model: &str) -> &str {
-    model
-        .split_at_checked(model.len().saturating_sub(4))
-        .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("[1m]"))
-        .map_or(model, |(base, _)| base)
 }
 
 fn mapped_role_model<'a>(provider: &'a Provider, role: &str) -> Option<&'a str> {

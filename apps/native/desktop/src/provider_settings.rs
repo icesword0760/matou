@@ -9,7 +9,8 @@ use std::{
 };
 
 use matou_native_core::{
-    claude_role_budget::CLAUDE_ROLES as ROLES, provider_launch::EFFORTS, sessions::InterfaceLocale,
+    claude_role_budget::CLAUDE_ROLES as ROLES, model_windows::catalog_model_metadata,
+    provider_launch::EFFORTS, sessions::InterfaceLocale,
 };
 use matou_native_runtime::{
     protocol::{
@@ -116,7 +117,7 @@ impl ProviderDraft {
         })
     }
 
-    pub(crate) fn available_models(&self) -> Vec<&Value> {
+    fn model_catalog(&self) -> &[Value] {
         let metadata = if self.subscription_kind.is_some() {
             &self.model_metadata
         } else if let Some(metadata) = &self.fetched_metadata {
@@ -124,24 +125,32 @@ impl ProviderDraft {
         } else if !self.endpoint_changed() && self.api_key.trim().is_empty() {
             &self.model_metadata
         } else {
-            return Vec::new();
+            return &[];
         };
-        metadata
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|model| {
-                model["id"].as_str().is_some_and(|id| {
-                    !id.is_empty()
-                        && (self.subscription_kind.is_none() || {
-                            let id = id.to_ascii_lowercase();
-                            !["image", "video", "codex-auto-review"]
-                                .iter()
-                                .any(|part| id.contains(part))
-                        })
+        metadata.as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn model_available(&self, model: &Value) -> bool {
+        model["id"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && (self.subscription_kind.is_none() || {
+                    let id = id.to_ascii_lowercase();
+                    !["image", "video", "codex-auto-review"]
+                        .iter()
+                        .any(|part| id.contains(part))
                 })
-            })
+        })
+    }
+
+    pub(crate) fn available_models(&self) -> Vec<&Value> {
+        self.model_catalog()
+            .iter()
+            .filter(|model| self.model_available(model))
             .collect()
+    }
+
+    pub(crate) fn model_metadata(&self, id: &str) -> Option<&Value> {
+        catalog_model_metadata(self.model_catalog(), id).filter(|model| self.model_available(model))
     }
 
     pub(crate) fn is_antigravity(&self) -> bool {
@@ -198,21 +207,19 @@ impl ProviderDraft {
         }
     }
 
-    pub(crate) fn effort_metadata_known(&self, index: usize, models: &[&Value]) -> bool {
+    pub(crate) fn effort_metadata_known(&self, index: usize) -> bool {
         self.folded_effort(index).is_some()
             || (!self.ignore_model_efforts
-                && models.iter().any(|row| {
-                    row["id"] == self.model_mapping[index].trim()
-                        && row["supportedEfforts"].is_array()
-                }))
+                && self
+                    .model_metadata(self.model_mapping[index].trim())
+                    .is_some_and(|row| row["supportedEfforts"].is_array()))
     }
 
     pub(crate) fn subscription_models_valid(&self) -> bool {
         self.subscription_kind.is_none() || {
-            let models = self.available_models();
             self.model_mapping.iter().zip(ROLES).all(|(id, role)| {
                 let id = id.trim();
-                (role == "fable" && id.is_empty()) || models.iter().any(|model| model["id"] == id)
+                (role == "fable" && id.is_empty()) || self.model_metadata(id).is_some()
             })
         }
     }
@@ -271,10 +278,7 @@ impl ProviderDraft {
         } else {
             &self.model_mapping[index]
         };
-        let selected = self
-            .available_models()
-            .into_iter()
-            .find(|row| row["id"] == model.trim());
+        let selected = self.model_metadata(model.trim());
         let mut choices = vec!["follow".into()];
         if !self.ignore_model_efforts
             && let Some(efforts) = selected.and_then(|row| row["supportedEfforts"].as_array())
@@ -1389,6 +1393,30 @@ impl Drop for ProviderSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimax_mapping_uses_catalog_efforts_when_present() {
+        let mut draft = ProviderDraft::from_provider(&json!({
+            "model": "MiniMax-M3[1M]",
+            "modelMapping": {"opus": "MiniMax-M3[1M]"},
+            "modelMetadata": [{"id": "MiniMax-M3", "contextWindow": 1_000_000}]
+        }));
+        assert_eq!(
+            draft.model_metadata("MiniMax-M3[1M]").unwrap()["id"],
+            "MiniMax-M3"
+        );
+        assert!(!draft.effort_metadata_known(0));
+        assert_eq!(
+            draft.effort_choices(0),
+            ["follow", "low", "medium", "high", "xhigh", "max"]
+        );
+
+        draft.model_metadata[0]["supportedEfforts"] = json!(["high"]);
+        assert!(draft.effort_metadata_known(0));
+        assert_eq!(draft.effort_choices(0), ["follow", "high"]);
+        assert_eq!(draft.input()["model"], "MiniMax-M3[1M]");
+        assert_eq!(draft.input()["modelMapping"]["opus"], "MiniMax-M3[1M]");
+    }
 
     #[test]
     fn antigravity_details_edit_and_save_concrete_variants() {

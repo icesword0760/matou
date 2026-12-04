@@ -2340,6 +2340,60 @@ fn assert_gateway_502(response: (u16, HeaderMap, Vec<u8>), message: &str) -> Res
 }
 
 #[test]
+fn minimax_context_suffix_is_accepted_in_the_catalog_and_removed_on_the_wire() -> Result<()> {
+    let root = within_workspace()?;
+    let minimax = listener()?;
+    let config = json!({
+        "version": 1,
+        "activeProviderIds": {"claude-code": "minimax"},
+        "providers": {"claude-code": [{
+            "id": "minimax", "endpoint": format!("http://{}/anthropic", minimax.local_addr()?),
+            "apiKey": "synthetic-minimax", "model": "MiniMax-M3[1M]",
+            "modelMapping": {"opus": "MiniMax-M3[1M]", "sonnet": "MiniMax-M3[1m]", "haiku": "MiniMax-M3[1M]"},
+            "modelMetadata": [{"id": "MiniMax-M3"}]
+        }]}
+    });
+    let preferences = json!({
+        "contextWindows": {},
+        "claudeRoleAssignments": {"opus": {"providerId": "minimax", "model": "MiniMax-M3[1M]"}},
+        "claudeWebSearch": {"providerId": "minimax", "model": "MiniMax-M3[1m]"},
+        "compaction": {"mode": "custom", "providerId": "minimax", "model": "MiniMax-M3[1M]", "effort": "follow"}
+    });
+    persist_compaction(root.path(), &config, &preferences)?;
+    let plan = prepare_compaction(root.path())?;
+    assert_eq!(
+        plan.launch
+            .env
+            .get(std::ffi::OsStr::new(CONTEXT_ENV))
+            .unwrap(),
+        "1000000"
+    );
+    let projection = plan.gateway.context("missing MiniMax gateway")?;
+    let gateway = Gateway::start(Arc::new(projection))?;
+    let (requests, workers) = record(minimax, 3, "200 OK", "", b"ok");
+    let search = serde_json::to_vec(&search_payload(json!("matou-role/opus")))?;
+    let normal = br#"{"model":"matou-role/opus"}"#;
+    for (payload, headers) in [
+        (normal.as_slice(), ""),
+        (search.as_slice(), ""),
+        (normal.as_slice(), MANUAL),
+    ] {
+        let (status, _, response) = exchange(&gateway, MESSAGES, payload, headers)?;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+        let (start, _, body) = requests.recv_timeout(TIMEOUT)?;
+        assert!(start.starts_with("POST /anthropic/v1/messages "));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?["model"],
+            "MiniMax-M3"
+        );
+    }
+    for worker in workers {
+        worker.join().unwrap()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn compaction_marker_matrix_keeps_search_count_history_and_authentication() -> Result<()> {
     let root = within_workspace()?;
     let work = listener()?;

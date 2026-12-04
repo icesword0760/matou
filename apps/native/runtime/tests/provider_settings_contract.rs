@@ -540,7 +540,11 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
         "200 OK",
         r#"{"data":[{"id":"z"},{"id":"a"},{"id":"a","name":"Discovery A",
              "context_window":200000,"max_context_window":1000000,"max_output_tokens":4096,
-             "effort":{"supported_levels":["high","bogus","high","low"]}},{"id":42}]}"#,
+             "effort":{"supported_levels":["high","bogus","high","low"]}},{"id":42},
+             {"id":"MiniMax-M4","display_name":"MiniMax M4","created_at":"2026-12-04"},
+             {"id":"MiniMax-M2.7","display_name":"MiniMax M2.7"},
+             {"id":"MiniMax-M2.7","context_window":196000},
+             {"id":"MiniMax-Text-01"}]}"#,
         CLAUDE,
     )?;
     runtime.send([save(
@@ -564,8 +568,12 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
     assert_eq!(
         found["models"],
         json!({
-            "models": ["a", "z"],
+            "models": ["MiniMax-M2.7", "MiniMax-M4", "MiniMax-Text-01", "a", "z"],
             "modelMetadata": [{
+                "id": "MiniMax-M2.7", "displayName": "MiniMax M2.7", "contextWindow": 196000
+            }, {
+                "id": "MiniMax-M4", "displayName": "MiniMax M4", "contextWindow": 1000000
+            }, {"id": "MiniMax-Text-01"}, {
                 "id": "a", "displayName": "Discovery A", "contextWindow": 200000,
                 "maxContextWindow": 1000000, "maxOutputTokens": 4096,
                 "supportedEfforts": ["high", "low"]

@@ -7,6 +7,7 @@
 use crate::provider_settings::antigravity_model_groups::{
     ModelGroups, concrete_effort, is_antigravity,
 };
+use matou_native_core::model_windows::catalog_model_metadata;
 use matou_native_core::provider_launch::EFFORTS;
 use matou_native_core::sessions::InterfaceLocale;
 use serde_json::{Map, Value, json};
@@ -292,9 +293,7 @@ pub(crate) fn model_name(provider: &Value, id: &str) -> String {
         return choice.label.clone();
     }
     model_rows(provider)
-        .into_iter()
-        .flatten()
-        .find(|row| row["id"] == id)
+        .and_then(|rows| catalog_model_metadata(rows, id))
         .and_then(|row| row["displayName"].as_str())
         .filter(|name| !name.is_empty())
         .unwrap_or(id)
@@ -302,9 +301,7 @@ pub(crate) fn model_name(provider: &Value, id: &str) -> String {
 }
 
 fn metadata_efforts(provider: &Value, model: &str) -> Option<Vec<String>> {
-    model_rows(provider)?
-        .iter()
-        .find(|row| row["id"] == model)?
+    catalog_model_metadata(model_rows(provider)?, model)?
         .get("supportedEfforts")
         .and_then(Value::as_array)
         .map(|levels| {
@@ -478,6 +475,21 @@ mod tests {
             "id": "api", "name": "API", "hasApiKey": true,
             "modelMetadata": [{"id": "claude-sonnet", "displayName": "Sonnet", "supportedEfforts": ["medium"]}]
         })
+    }
+
+    #[test]
+    fn minimax_compaction_uses_catalog_name_and_efforts_for_saved_id() {
+        let provider = json!({
+            "modelMetadata": [{
+                "id": "MiniMax-M3", "displayName": "MiniMax M3", "supportedEfforts": ["high"]
+            }]
+        });
+        assert_eq!(model_name(&provider, "MiniMax-M3[1m]"), "MiniMax M3");
+        assert_eq!(
+            metadata_efforts(&provider, "MiniMax-M3[1m]"),
+            Some(vec!["high".into()])
+        );
+        assert_eq!(metadata_efforts(&provider, "MiniMax-Text-01[1M]"), None);
     }
 
     #[test]

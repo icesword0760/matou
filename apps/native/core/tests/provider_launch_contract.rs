@@ -9,11 +9,11 @@ use anyhow::{Context, Result};
 use matou_native_core::{
     provider_config::{ProviderConfigLocale, ProviderConfigStore},
     provider_launch::{
-        ClaudeTarget, attach_claude_settings, parse_claude_role_assignments, prepare_claude_fork,
-        prepare_claude_fork_rebuild, prepare_claude_launch, prepare_claude_permission_restart,
-        prepare_managed_claude_launch, prepare_new_claude_launch,
-        prepare_new_claude_launch_with_budget, validate_claude_role_assignments,
-        validate_claude_web_search,
+        ClaudeRoleAssignment, ClaudeTarget, attach_claude_settings, parse_claude_role_assignments,
+        prepare_claude_fork, prepare_claude_fork_rebuild, prepare_claude_launch,
+        prepare_claude_permission_restart, prepare_managed_claude_launch,
+        prepare_new_claude_launch, prepare_new_claude_launch_with_budget,
+        validate_claude_role_assignments, validate_claude_web_search,
     },
     pty::ShellLaunch,
     sessions::{
@@ -2178,6 +2178,137 @@ fn single_api_window_preferences_apply_to_fresh_and_restored_launches() -> Resul
             restored.gateway.context("effort gateway")?.context_window,
             Some(expected)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn minimax_windows_reach_single_provider_launch_and_literal_gateway_models() -> Result<()> {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let root = root.path();
+    let environment = BTreeMap::from([(
+        "MATOU_CLAUDE_COMMAND".into(),
+        std::env::current_exe()?.into_os_string(),
+    )]);
+    for (mode, model, metadata, expected) in [
+        ("default", "MiniMax-M4[1M]", json!([]), 1_000_000),
+        ("default", "MiniMax-M2.7", json!([]), 204_800),
+        ("maximum", "MiniMax-M4[1M]", json!([]), 204_800),
+        (
+            "default",
+            "MiniMax-M4[1M]",
+            json!([{"id": "MiniMax-M4", "contextWindow": 950_000}]),
+            950_000,
+        ),
+    ] {
+        fs::write(
+            root.join("provider-config.json"),
+            config(
+                json!([{
+                    "id": "source", "model": model, "endpoint": "http://127.0.0.1:1",
+                    "apiKey": "fixture-key", "reasoningEffort": "high",
+                    "modelMapping": {"opus": "MiniMax-M3[1m]", "haiku": "MiniMax-M2.7"},
+                    "modelMetadata": metadata
+                }]),
+                "source",
+            )
+            .to_string(),
+        )?;
+        let preferences = single_provider_preferences("source", json!(mode))?;
+        let launch = prepare_new_claude_launch_with_budget(
+            root,
+            root,
+            &Value::Null,
+            (&preferences, &Vec::new),
+            environment.clone(),
+            80,
+            24,
+        )?;
+        assert_single_provider_window(&launch.launch, expected);
+        let gateway = launch.gateway.context("effort gateway")?;
+        assert_eq!(
+            gateway.literal_context_window("matou-api/opus"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            gateway.literal_context_window("MiniMax-M3[1M]"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            gateway.literal_context_window("matou-api/haiku"),
+            Some(204_800)
+        );
+        if model == "MiniMax-M4[1M]" {
+            assert_eq!(
+                gateway.literal_context_window(model),
+                metadata[0]["contextWindow"].as_u64().or(Some(1_000_000))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn minimax_assigned_tiers_use_known_windows_and_preserve_catalog_values() -> Result<()> {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let root = root.path();
+    let environment = BTreeMap::from([(
+        "MATOU_CLAUDE_COMMAND".into(),
+        std::env::current_exe()?.into_os_string(),
+    )]);
+    let mut preferences = single_provider_preferences("source", json!("default"))?;
+    preferences.assignments.insert(
+        "haiku".into(),
+        ClaudeRoleAssignment {
+            provider_id: "target".into(),
+            model: "MiniMax-M2.7[1m]".into(),
+            effort: None,
+        },
+    );
+    for (metadata, expected) in [
+        (None, 204_800),
+        (
+            Some(json!([{"id": "MiniMax-M2.7", "contextWindow": 196_000}])),
+            196_000,
+        ),
+    ] {
+        let mut target = json!({
+            "id": "target", "model": "MiniMax-M2.7", "endpoint": "http://127.0.0.1:2",
+            "apiKey": "fixture-key"
+        });
+        if let Some(metadata) = metadata {
+            target["modelMetadata"] = metadata;
+        }
+        fs::write(
+            root.join("provider-config.json"),
+            config(
+                json!([
+                    {"id": "source", "model": "MiniMax-M4[1M]", "endpoint": "http://127.0.0.1:1",
+                     "apiKey": "fixture-key",
+                     "modelMapping": {"opus": "MiniMax-M3[1M]", "haiku": "MiniMax-M4[1m]"}},
+                    target
+                ]),
+                "source",
+            )
+            .to_string(),
+        )?;
+        let launch = prepare_new_claude_launch_with_budget(
+            root,
+            root,
+            &Value::Null,
+            (&preferences, &Vec::new),
+            environment.clone(),
+            80,
+            24,
+        )?;
+        assert_single_provider_window(&launch.launch, expected);
+        let gateway = launch.gateway.context("role gateway")?;
+        let haiku_index = gateway
+            .request_role("matou-role/haiku")
+            .context("Haiku role")?;
+        let haiku = gateway.role_target(haiku_index).context("Haiku target")?;
+        assert_eq!(haiku.context_window, Some(expected));
+        assert_eq!(haiku.model, "MiniMax-M2.7");
     }
     Ok(())
 }

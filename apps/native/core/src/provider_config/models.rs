@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use super::{copy_present, copy_strings, copy_truthy, trim};
-use crate::provider_launch::EFFORTS;
+use crate::{model_windows::known_context_window, provider_launch::EFFORTS};
 
 const MAX_MODELS: usize = 1500;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -42,6 +42,11 @@ pub(super) fn normalize_metadata(value: &Value) -> Option<Value> {
         let existing = by_id.entry(id).or_default();
         if existing.is_empty() || (existing.len() == 1 && model.len() > 1) {
             *existing = model;
+        } else if known_context_window(id).is_some()
+            && !existing.contains_key("contextWindow")
+            && let Some(window) = model.remove("contextWindow")
+        {
+            existing.insert("contextWindow".into(), window);
         }
     }
     let mut models: Vec<_> = by_id.into_iter().collect();
@@ -50,7 +55,14 @@ pub(super) fn normalize_metadata(value: &Value) -> Option<Value> {
         models
             .into_iter()
             .take(MAX_MODELS)
-            .map(|(_, model)| Value::Object(model))
+            .map(|(id, mut model)| {
+                if !model.contains_key("contextWindow")
+                    && let Some(window) = known_context_window(id)
+                {
+                    model.insert("contextWindow".into(), json!(window));
+                }
+                Value::Object(model)
+            })
             .collect(),
     ))
 }

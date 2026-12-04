@@ -24,6 +24,10 @@ use matou_native_core::{
         CLAUDE_ROLE_LABELS, CLAUDE_ROLES as ROLES, ClaudeBudgetTarget, MAXIMUM_CONTEXT,
         resolve_target_window,
     },
+    model_windows::{
+        catalog_model_metadata as model_metadata, known_context_window,
+        without_context_suffix as strip_context_suffix,
+    },
     provider_config::claude_effective_role,
     sessions::InterfaceLocale,
 };
@@ -2274,10 +2278,6 @@ pub(crate) fn catalog<'a>(provider: &'a Value, native: &'a [Value]) -> Option<&'
     models
 }
 
-fn model_metadata<'a>(models: &'a [Value], id: &str) -> Option<&'a Value> {
-    models.iter().find(|model| model["id"] == id)
-}
-
 fn model_name<'a>(models: &'a [Value], id: &'a str) -> &'a str {
     model_metadata(models, id)
         .and_then(|model| model["displayName"].as_str())
@@ -3827,13 +3827,6 @@ struct ResolvedWindowTarget {
     dedup_with_opus: bool,
 }
 
-fn strip_context_suffix(model: &str) -> &str {
-    model
-        .split_at_checked(model.len().saturating_sub(4))
-        .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("[1m]"))
-        .map_or(model, |(base, _)| base)
-}
-
 fn assignment_provider<'a>(providers: &'a [Value], id: &str) -> Option<&'a Value> {
     providers
         .iter()
@@ -3945,6 +3938,21 @@ fn metadata_tokens(row: Option<&Value>, field: &str) -> Option<u64> {
         .filter(|tokens| *tokens > 0)
 }
 
+fn window_model_metadata<'a>(
+    models: &'a [Value],
+    model: &str,
+    lookup_id: &str,
+) -> Option<&'a Value> {
+    let id = if known_context_window(lookup_id).is_some() {
+        model
+    } else {
+        lookup_id
+    };
+    (!id.is_empty())
+        .then(|| model_metadata(models, id))
+        .flatten()
+}
+
 fn effective_session_window_note(
     draft: &ClaudeRoleAssignments,
     providers: &[Value],
@@ -3986,17 +3994,12 @@ fn effective_session_window_note(
         let provider_name = provider["name"].as_str().unwrap_or(provider_id);
         let models = catalog(provider, native).unwrap_or_default();
         let lookup_id = strip_context_suffix(effective_model.trim());
-        let metadata = (!lookup_id.is_empty())
-            .then(|| {
-                models
-                    .iter()
-                    .find(|item| item["id"].as_str() == Some(lookup_id))
-            })
-            .flatten();
+        let metadata = window_model_metadata(models, effective_model.trim(), lookup_id);
         let target = ClaudeBudgetTarget {
             provider_id,
             provider_name,
-            context_window: metadata_tokens(metadata, "contextWindow"),
+            context_window: metadata_tokens(metadata, "contextWindow")
+                .or_else(|| known_context_window(lookup_id)),
             max_context_window: metadata_tokens(metadata, "maxContextWindow"),
         };
         let label = CLAUDE_ROLE_LABELS[index];
@@ -4048,17 +4051,12 @@ fn effective_session_window_note(
         let models = catalog(provider, native).unwrap_or_default();
         let model = compaction["model"].as_str().unwrap_or_default();
         let lookup_id = strip_context_suffix(model.trim());
-        let metadata = (!lookup_id.is_empty())
-            .then(|| {
-                models
-                    .iter()
-                    .find(|item| item["id"].as_str() == Some(lookup_id))
-            })
-            .flatten();
+        let metadata = window_model_metadata(models, model.trim(), lookup_id);
         let target = ClaudeBudgetTarget {
             provider_id,
             provider_name,
-            context_window: metadata_tokens(metadata, "contextWindow"),
+            context_window: metadata_tokens(metadata, "contextWindow")
+                .or_else(|| known_context_window(lookup_id)),
             max_context_window: metadata_tokens(metadata, "maxContextWindow"),
         };
         let label = locale.text("独立压缩", "Compaction");
@@ -4875,6 +4873,62 @@ mod assignment_validation_tests {
         assert_eq!(
             tokenizer_family(&other_provider, "o13"),
             Some("other-relay")
+        );
+    }
+
+    #[test]
+    fn minimax_role_and_search_accept_a_catalog_id_without_the_context_suffix() {
+        let provider = json!({
+            "id": "minimax",
+            "hasApiKey": true,
+            "modelMetadata": [{"id": "MiniMax-M3", "supportedEfforts": ["high"]}]
+        });
+        let model = "MiniMax-M3[1M]";
+        assert_eq!(row_problem(Some(&provider), model, "high", true, &[]), None);
+        assert_eq!(search_problem(Some(&provider), model, "high", &[]), None);
+        assert_eq!(
+            search_problem(Some(&provider), "MiniMax-M4[1M]", "follow", &[]),
+            Some(Problem::Model)
+        );
+    }
+
+    #[test]
+    fn minimax_session_note_shows_known_tier_and_compaction_windows() {
+        let providers = [json!({
+            "id": "minimax",
+            "model": "MiniMax-M4[1M]",
+            "modelMapping": {
+                "opus": "MiniMax-M3[1M]", "sonnet": "MiniMax-M3[1m]", "haiku": "MiniMax-M3.1-Flash"
+            }
+        })];
+        let draft = ClaudeRoleAssignments::new();
+        let note = |compaction: Option<&Value>, locale| {
+            effective_session_window_note(
+                &draft,
+                &providers,
+                Some("minimax"),
+                compaction,
+                &[],
+                locale,
+            )
+        };
+        assert_eq!(
+            note(None, InterfaceLocale::Chinese),
+            Some(SessionWindowNote {
+                text: "当前会话生效窗口：1M".into(),
+                is_error: false
+            })
+        );
+        let compaction = json!({
+            "mode": "custom", "providerId": "minimax", "model": "MiniMax-M2.7[1m]"
+        });
+        assert_eq!(
+            note(Some(&compaction), InterfaceLocale::English),
+            Some(SessionWindowNote {
+                text: "Effective session window: 200K (set by Compaction · MiniMax-M2.7[1m])"
+                    .into(),
+                is_error: false,
+            })
         );
     }
 

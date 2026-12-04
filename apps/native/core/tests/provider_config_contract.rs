@@ -438,6 +438,40 @@ fn fable_mappings_round_trip_and_clear_for_api_and_subscription() -> Result<()> 
 }
 
 #[test]
+fn minimax_metadata_fills_missing_windows_on_save_and_snapshot() -> Result<()> {
+    let temp = temp();
+    let root = root(&temp);
+    let store = store(&root);
+    let mut input = api();
+    input["apiKey"] = json!(KEY);
+    input["modelMetadata"] = json!([
+        {"id": "MiniMax-M3", "displayName": "MiniMax M3"},
+        {"id": "MiniMax-M2.7", "contextWindow": 196_000},
+        {"id": "MiniMax-Text-01"}
+    ]);
+    let view = store.upsert(&input)?;
+    let expected = json!([
+        {"id": "MiniMax-M2.7", "contextWindow": 196_000},
+        {"id": "MiniMax-M3", "displayName": "MiniMax M3", "contextWindow": 1_000_000},
+        {"id": "MiniMax-Text-01"}
+    ]);
+    assert_eq!(view["modelMetadata"], expected);
+
+    let mut legacy = state(&root);
+    let rows = legacy["providers"][CLAUDE].as_array_mut().unwrap();
+    let provider = rows.iter_mut().find(|row| row["id"] == view["id"]).unwrap();
+    provider["modelMetadata"] = input["modelMetadata"].clone();
+    edit_disk(&root, &legacy)?;
+    let before = file(&root);
+    let snapshot = store.snapshot()?;
+    let rows = snapshot["providers"][CLAUDE].as_array().unwrap();
+    let provider = rows.iter().find(|row| row["id"] == view["id"]).unwrap();
+    assert_eq!(provider["modelMetadata"], expected);
+    assert_eq!(file(&root), before);
+    Ok(())
+}
+
+#[test]
 fn model_directory_and_role_settings_follow_whitelists_and_replacement_rules() -> Result<()> {
     let temp = temp();
     let root = root(&temp);

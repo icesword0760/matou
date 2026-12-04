@@ -64,13 +64,56 @@ fn models_url(endpoint: &str) -> Result<Url, &'static str> {
     {
         return Err("invalid");
     }
-    if url.as_str().trim_end_matches('/') == "https://api.deepseek.com/anthropic" {
-        url.set_path("/models");
-    } else {
-        let path = url.path().strip_suffix('/').unwrap_or(url.path());
-        url.set_path(&format!("{path}/models"));
+    match (url.host_str(), url.path().trim_end_matches('/')) {
+        (Some("api.minimax.cn" | "api.minimax.io" | "api.minimaxi.com"), "/anthropic") => {
+            url.set_path("/anthropic/v1/models");
+        }
+        (Some("api.moonshot.cn" | "api.moonshot.ai"), "/anthropic") => {
+            url.set_path("/v1/models");
+        }
+        (Some("open.bigmodel.cn"), "/api/anthropic") => {
+            url.set_path("/api/anthropic/v1/models");
+        }
+        (Some("api.deepseek.com"), "/anthropic") => {
+            url.set_path("/models");
+        }
+        _ => {
+            let path = url.path().strip_suffix('/').unwrap_or(url.path());
+            url.set_path(&format!("{path}/models"));
+        }
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::models_url;
+
+    #[test]
+    fn maps_only_the_known_anthropic_endpoints() {
+        for (endpoint, path) in [
+            ("https://api.minimax.cn/anthropic", "/anthropic/v1/models"),
+            ("https://api.minimax.io/anthropic/", "/anthropic/v1/models"),
+            ("https://api.minimaxi.com/anthropic", "/anthropic/v1/models"),
+            ("https://api.moonshot.cn/anthropic", "/v1/models"),
+            ("https://api.moonshot.ai/anthropic/", "/v1/models"),
+            (
+                "https://open.bigmodel.cn/api/anthropic",
+                "/api/anthropic/v1/models",
+            ),
+            ("https://api.deepseek.com/anthropic/", "/models"),
+            (
+                "https://api.minimax.cn/anthropic-proxy",
+                "/anthropic-proxy/models",
+            ),
+            ("http://127.0.0.1:8080/anthropic/", "/anthropic/models"),
+        ] {
+            let url = models_url(endpoint).unwrap();
+            let base = url::Url::parse(endpoint).unwrap();
+            assert_eq!(url.path(), path, "{endpoint}");
+            assert_eq!(url.origin(), base.origin(), "{endpoint}");
+        }
+    }
 }
 
 async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str> {

@@ -32,6 +32,7 @@ use matou_native_core::claude_role_budget::{
 };
 use matou_native_core::context_optimizer_config::ContextOptimizerConfig;
 use matou_native_core::dispatch_roles::DispatchRolesStore;
+use matou_native_core::model_windows::catalog_model_metadata;
 use matou_native_core::sessions::{InterfaceLocale, LocalePreference};
 use matou_native_desktop::context_optimizer_settings::ContextOptimizerSettingsPanel;
 use matou_native_desktop::dispatch_roles_panel::DispatchRolesPanel;
@@ -2380,11 +2381,15 @@ impl Editor {
     }
 
     fn choose_model(&mut self, id: String, window: &mut Window, cx: &mut Context<SettingsShell>) {
-        let model_focus = self.model.read(cx).focus.clone();
-        self.model.update(cx, |input, cx| {
-            input.text.clone_from(&id);
-            cx.notify();
-        });
+        let input = self.model.read(cx);
+        let model_focus = input.focus.clone();
+        let current = self.draft.model_metadata(input.text.trim());
+        if current.and_then(|row| row["id"].as_str()) != Some(id.as_str()) {
+            self.model.update(cx, |input, cx| {
+                input.text.clone_from(&id);
+                cx.notify();
+            });
+        }
         self.model_chooser = false;
         window.focus(&model_focus);
         cx.notify();
@@ -10073,7 +10078,8 @@ impl SettingsShell {
         let busy = self.editor_busy();
         let editing = work.id.is_some();
         let subscription = work.subscription_kind.is_some();
-        let models = self.effective_editor_models(work);
+        let native = self.native_editor_models(work);
+        let models = editor_models(work, native);
         let mut body = div().flex().flex_col().w_full();
         if !subscription {
             body = body.child(self.render_api_fields(editor, work, &models, window, &colors, cx));
@@ -10137,7 +10143,7 @@ impl SettingsShell {
                 let mut roles = div().flex().flex_col().gap(px(10.)).mt(px(4.));
                 for index in 0..ROLES.len() {
                     let current = work.model_mapping[index].trim();
-                    let known = models.iter().any(|row| row["id"] == current);
+                    let known = editor_model_metadata(work, native, current).is_some();
                     let model = if editor.manual_mappings[index] {
                         let label = self.locale.text("从列表选择", "Choose from list");
                         div()
@@ -10222,9 +10228,8 @@ impl SettingsShell {
                     }
                     roles = roles.child(column);
                 }
-                let effort_models = work.available_models();
                 let known_efforts = (0..ROLES.len())
-                    .filter(|&index| work.effort_metadata_known(index, &effort_models))
+                    .filter(|&index| work.effort_metadata_known(index))
                     .count();
                 if known_efforts < ROLES.len() {
                     let hint = if known_efforts > 0 && !subscription {
@@ -10534,7 +10539,8 @@ impl SettingsShell {
         };
         let model_label = self.locale.text("默认模型", "Default model");
         let model_id = work.model.trim();
-        let metadata = models.iter().find(|row| row["id"] == model_id).copied();
+        let native = self.native_editor_models(work);
+        let metadata = editor_model_metadata(work, native, model_id);
         let mut model_field = field_container(colors)
             .child(
                 div()
@@ -10566,7 +10572,7 @@ impl SettingsShell {
             model_field = model_field.child(self.model_details(row, "model-detail", true, colors));
         }
         let confirmed = editor.fetch_error.is_none() && work.fetched_metadata.is_some();
-        let source = if !fetching && self.native_editor_models(work).is_some() {
+        let source = if !fetching && native.is_some() {
             if model_id.is_empty() || metadata.is_some() {
                 self.locale.text(
                     "显示官方模型目录中的名称与上下文窗口。",
@@ -10580,7 +10586,8 @@ impl SettingsShell {
             }
             .into()
         } else {
-            self.model_source(
+            Self::model_source(
+                self.locale,
                 fetching,
                 editor.fetch_error.is_some(),
                 confirmed,
@@ -10713,7 +10720,7 @@ impl SettingsShell {
     }
 
     fn model_source(
-        &self,
+        locale: InterfaceLocale,
         fetching: bool,
         failed: bool,
         confirmed: bool,
@@ -10723,7 +10730,6 @@ impl SettingsShell {
         metadata: Option<&Value>,
         preset: Option<&ProviderPreset>,
     ) -> String {
-        let locale = self.locale;
         let text = if fetching {
             locale.text(
                 "正在向当前地址获取模型信息…",
@@ -10881,6 +10887,10 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows = editor.visible_fetched_models(cx);
+        let selected_id = editor
+            .draft
+            .model_metadata(work.model.trim())
+            .and_then(|row| row["id"].as_str());
         let mut list = div()
             .id("provider-model-options")
             .max_h(px(190.))
@@ -10894,7 +10904,7 @@ impl SettingsShell {
         }
         for (index, row) in rows.iter().enumerate() {
             let id = row["id"].as_str().unwrap_or_default().to_owned();
-            let selected = id == work.model.trim();
+            let selected = selected_id == Some(id.as_str());
             let check = if selected { "✓" } else { "" };
             let marker = format!("option-{id}");
             let label = format!(
@@ -11218,14 +11228,8 @@ impl SettingsShell {
         )
     }
 
-    fn effective_editor_models<'a>(&'a self, work: &'a ProviderDraft) -> Vec<&'a Value> {
-        self.native_editor_models(work)
-            .map_or_else(|| work.available_models(), |models| models.iter().collect())
-    }
-
     fn mapping_label(&self, work: &ProviderDraft, index: usize) -> (String, bool) {
-        let models = self.effective_editor_models(work);
-        mapping_label(self.locale, work, index, &models)
+        mapping_label(self.locale, work, index, self.native_editor_models(work))
     }
 
     fn provider_select_options(
@@ -11235,7 +11239,7 @@ impl SettingsShell {
     ) -> Vec<SelectOption> {
         match select {
             ProviderSelect::Mapping(index) => {
-                mapping_select_options(self.locale, work, index, self.effective_editor_models(work))
+                mapping_select_options(self.locale, work, index, self.native_editor_models(work))
             }
             ProviderSelect::Effort(index) => {
                 let current = work.selected_effort(index);
@@ -11608,11 +11612,26 @@ impl SettingsShell {
     }
 }
 
+fn editor_models<'a>(work: &'a ProviderDraft, native: Option<&'a [Value]>) -> Vec<&'a Value> {
+    native.map_or_else(|| work.available_models(), |models| models.iter().collect())
+}
+
+fn editor_model_metadata<'a>(
+    work: &'a ProviderDraft,
+    native: Option<&'a [Value]>,
+    id: &str,
+) -> Option<&'a Value> {
+    match native {
+        Some(models) => catalog_model_metadata(models, id),
+        None => work.model_metadata(id),
+    }
+}
+
 fn mapping_label(
     locale: InterfaceLocale,
     work: &ProviderDraft,
     index: usize,
-    models: &[&Value],
+    native: Option<&[Value]>,
 ) -> (String, bool) {
     let id = work.model_mapping[index].trim();
     if let Some(groups) = work.model_groups()
@@ -11623,15 +11642,16 @@ fn mapping_label(
     if id.is_empty() {
         (locale.text("请选择模型", "Select a model").into(), true)
     } else if !work.ignore_model_efforts
-        && let Some(row) = models.iter().find(|row| row["id"] == id)
+        && let Some(row) = editor_model_metadata(work, native, id)
     {
-        (row["displayName"].as_str().unwrap_or(id).into(), true)
+        let label = row["displayName"].as_str().or_else(|| row["id"].as_str());
+        (label.unwrap_or(id).into(), true)
     } else if work.subscription_kind.is_some() {
         (
             format!("{id} · {}", locale.text("不可用", "Unavailable")),
             false,
         )
-    } else if work.ignore_model_efforts || models.is_empty() {
+    } else if work.ignore_model_efforts || editor_models(work, native).is_empty() {
         (
             format!(
                 "{id} {}",
@@ -11651,22 +11671,26 @@ fn mapping_select_options(
     locale: InterfaceLocale,
     work: &ProviderDraft,
     index: usize,
-    mut models: Vec<&Value>,
+    native: Option<&[Value]>,
 ) -> Vec<SelectOption> {
     let id = work.model_mapping[index].trim();
     let subscription = work.subscription_kind.is_some();
-    if work.ignore_model_efforts && !subscription {
-        models.clear();
-    }
-    let known = models.iter().any(|row| row["id"] == id);
+    let models = if work.ignore_model_efforts && !subscription {
+        Vec::new()
+    } else {
+        editor_models(work, native)
+    };
+    let selected_row = (!models.is_empty())
+        .then(|| editor_model_metadata(work, native, id))
+        .flatten();
     let mut options = Vec::with_capacity(models.len() + 2);
     if let Some(groups) = work.model_groups() {
         let selected = groups.for_model(id);
         let effort = work.selected_effort(index);
         options.extend(groups.choices.iter().map(|choice| {
             let detail = if let Some(variant) = choice.resolve_variant(effort) {
-                let metadata = models.iter().find(|row| row["id"] == variant.id);
-                window_text(metadata.copied().unwrap_or(choice.metadata), locale)
+                let metadata = editor_model_metadata(work, native, variant.id);
+                window_text(metadata.unwrap_or(choice.metadata), locale)
             } else {
                 let window = window_text(choice.metadata, locale);
                 format!("{} · {window}", choice.value)
@@ -11683,17 +11707,18 @@ fn mapping_select_options(
         options.extend(models.iter().map(|row| {
             let model_id = row["id"].as_str().unwrap_or_default();
             let window = window_text(row, locale);
+            let selected = selected_row.is_some_and(|selected| std::ptr::eq(selected, *row));
             SelectOption {
-                choice: ProviderChoice::Model(model_id.into()),
+                choice: ProviderChoice::Model(if selected { id } else { model_id }.into()),
                 label: row["displayName"].as_str().unwrap_or(model_id).into(),
                 detail: Some(format!("{model_id} · {window}")),
-                selected: model_id == id,
+                selected,
                 enabled: true,
             }
         }));
     }
-    if !known && !id.is_empty() {
-        let (label, enabled) = mapping_label(locale, work, index, &models);
+    if selected_row.is_none() && !id.is_empty() {
+        let (label, enabled) = mapping_label(locale, work, index, native);
         options.push(SelectOption {
             choice: ProviderChoice::Model(id.into()),
             label,
@@ -11747,28 +11772,88 @@ fn official_context_picker_models<'a>(
 #[cfg(test)]
 mod official_context_picker_tests {
     use super::{
-        InterfaceLocale, ProviderChoice, ProviderDraft, ROLES, mapping_select_options,
-        native_editor_models, official_context_picker_models,
+        InterfaceLocale, ProviderChoice, ProviderDraft, ROLES, SettingsShell, editor_model_metadata,
+        mapping_label, mapping_select_options, native_editor_models, official_context_picker_models,
+        window_text,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn minimax_fetched_catalog_resolves_default_model_and_saved_mappings() {
+        let saved = "MiniMax-M3[1M]";
+        let mut draft = ProviderDraft::from_provider(&json!({
+            "model": saved,
+            "modelMapping": {"opus": saved, "sonnet": saved, "haiku": saved}
+        }));
+        draft.fetched_metadata = Some(json!([{"id": "MiniMax-M3", "contextWindow": 1_000_000}]));
+        let locale = InterfaceLocale::Chinese;
+        let source = |id: &str, metadata: Option<&Value>| {
+            SettingsShell::model_source(locale, false, false, true, true, 1, id, metadata, None)
+        };
+        let metadata = editor_model_metadata(&draft, None, &draft.model);
+        let row = metadata.unwrap();
+        assert_eq!(row["id"], "MiniMax-M3");
+        assert_eq!(window_text(row, locale), "1,000,000 tokens");
+        assert_eq!(source(saved, metadata), "已在本次获取的模型列表中确认该 ID。");
+        for role in ["opus", "sonnet", "haiku"] {
+            let index = ROLES.iter().position(|candidate| *candidate == role).unwrap();
+            assert_eq!(
+                mapping_label(locale, &draft, index, None),
+                ("MiniMax-M3".into(), true)
+            );
+            let options = mapping_select_options(locale, &draft, index, None);
+            assert_eq!(options.len(), 2);
+            assert!(options[0].selected);
+            assert_eq!(
+                options[0].detail.as_deref(),
+                Some("MiniMax-M3 · 1,000,000 tokens")
+            );
+            assert!(matches!(&options[0].choice, ProviderChoice::Model(id) if id == saved));
+            assert_eq!(draft.model_mapping[index], saved);
+        }
+        assert_eq!(draft.model, saved);
+
+        let unknown = "other-custom[1M]";
+        draft.fetched_metadata.as_mut().unwrap()[0]["displayName"] = json!("MiniMax M3");
+        assert_eq!(
+            mapping_label(locale, &draft, 0, None),
+            ("MiniMax M3".into(), true)
+        );
+        let rows = draft.fetched_metadata.as_mut().unwrap().as_array_mut().unwrap();
+        rows.push(json!({
+            "id": saved, "displayName": "MiniMax M3 Exact", "contextWindow": 950_000
+        }));
+        let options = mapping_select_options(locale, &draft, 0, None);
+        assert!(!options[0].selected);
+        assert!(options[1].selected);
+        assert_eq!(options[1].label, "MiniMax M3 Exact");
+        draft.fetched_metadata.as_mut().unwrap()[0]["id"] = json!("other-custom");
+        draft.model_mapping[0] = unknown.into();
+        let metadata = editor_model_metadata(&draft, None, unknown);
+        assert_eq!(metadata, None);
+        assert!(source(unknown, metadata).contains("名称与窗口未知"));
+        assert_eq!(
+            mapping_label(locale, &draft, 0, None),
+            (format!("{unknown} （未在列表中）"), true)
+        );
+    }
 
     #[test]
     fn antigravity_details_picker_marks_the_series_and_preserves_other_catalogs() {
-        use super::{mapping_label, provider_editor_can_save};
+        use super::provider_editor_can_save;
         use crate::provider_settings::antigravity_model_groups::antigravity_provider_fixture;
 
         let mut provider = antigravity_provider_fixture();
         let draft = ProviderDraft::from_provider(&provider);
-        let models = draft.available_models();
         assert!(provider_editor_can_save(&draft));
-        let options = mapping_select_options(InterfaceLocale::English, &draft, 2, models.clone());
+        let options = mapping_select_options(InterfaceLocale::English, &draft, 2, None);
         let selected = options.iter().find(|option| option.selected).unwrap();
         assert_eq!(selected.label, "Gemini 4 Hydrogen");
         assert!(
             matches!(&selected.choice, ProviderChoice::Model(key) if key == "gemini-4-hydrogen")
         );
         assert_eq!(
-            mapping_label(InterfaceLocale::Chinese, &draft, 2, &models),
+            mapping_label(InterfaceLocale::Chinese, &draft, 2, None),
             ("Gemini 4 Hydrogen".into(), true)
         );
         assert!(
@@ -11784,12 +11869,7 @@ mod official_context_picker_tests {
 
         provider["subscription"]["provider"] = json!("codex");
         let draft = ProviderDraft::from_provider(&provider);
-        let options = mapping_select_options(
-            InterfaceLocale::English,
-            &draft,
-            2,
-            draft.available_models(),
-        );
+        let options = mapping_select_options(InterfaceLocale::English, &draft, 2, None);
         let selected = options.iter().find(|option| option.selected).unwrap();
         assert_eq!(selected.label, "Gemini 4 Hydrogen (XHigh)");
         assert!(!provider_editor_can_save(&draft));
@@ -11842,7 +11922,7 @@ mod official_context_picker_tests {
                 InterfaceLocale::English,
                 &draft,
                 index,
-                models.iter().collect(),
+                Some(models),
             );
             assert_eq!(options[0].label, "Claude Opus");
             assert!(matches!(&options[0].choice, ProviderChoice::Model(id) if id == "opus"));

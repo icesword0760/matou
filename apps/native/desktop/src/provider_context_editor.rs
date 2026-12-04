@@ -16,7 +16,10 @@ use crate::{
     rename_input::{RenameInput, RenameInputEvent},
 };
 
-use matou_native_core::sessions::InterfaceLocale;
+use matou_native_core::{
+    model_windows::{catalog_model_metadata, known_context_window},
+    sessions::InterfaceLocale,
+};
 
 /// The frozen launch path rejects context windows smaller than 100K.
 pub const MIN_CONTEXT_TOKENS: u64 = 100_000;
@@ -228,6 +231,7 @@ fn mode_tokens(mode: &str, row: &Value) -> Option<u64> {
     } else {
         default
     }
+    .or_else(|| row["id"].as_str().and_then(known_context_window))
 }
 
 /// `resolveProviderWindow` from `context-window-ui.tsx:19–45`: only a window
@@ -243,11 +247,14 @@ pub fn resolve_context_tokens(mode: &str, models: &[Value], selected: &[String])
             ids.push(id);
         }
     }
-    let pick = |id: &str| models.iter().find(|row| row["id"] == id);
     if !ids.is_empty() {
         let resolved = ids
             .iter()
-            .map(|id| pick(id).and_then(|row| mode_tokens(mode, row)))
+            .map(|id| {
+                catalog_model_metadata(models, id)
+                    .and_then(|row| mode_tokens(mode, row))
+                    .or_else(|| known_context_window(id))
+            })
             .collect::<Vec<_>>();
         return resolved
             .into_iter()
@@ -890,6 +897,51 @@ mod tests {
         assert_eq!(
             context_mode_tokens("maximum", &models, &["unknown-a".into()], Chinese),
             "未提供（沿用默认）"
+        );
+    }
+
+    #[test]
+    fn minimax_picker_and_card_use_known_windows_for_manual_models() {
+        let mut provider = json!({
+            "model": "MiniMax-M4[1M]",
+            "modelMapping": {"opus": "MiniMax-M3[1m]", "sonnet": "MiniMax-M3.1-Flash"}
+        });
+        let selected = provider_context_model_ids(&provider);
+        assert_eq!(
+            context_mode_tokens("default", &[], &selected, Chinese),
+            "1,000,000 tokens"
+        );
+        assert_eq!(
+            provider_window_badge_label(&provider, &[], Chinese),
+            "默认 1M 窗口"
+        );
+
+        provider["modelMapping"]["haiku"] = json!("MiniMax-M2.7[1M]");
+        let selected = provider_context_model_ids(&provider);
+        assert_eq!(
+            resolve_context_tokens("maximum", &[], &selected),
+            Some(204_800)
+        );
+        assert_eq!(
+            context_mode_tokens("default", &[], &selected, Chinese),
+            "204,800 tokens"
+        );
+        assert_eq!(
+            provider_window_badge_label(&provider, &[], Chinese),
+            "默认 200K 窗口"
+        );
+        assert_eq!(
+            resolve_context_tokens("default", &[json!({"id": "MiniMax-M2.7"})], &selected),
+            Some(204_800)
+        );
+        provider["modelMetadata"] = json!([{"id": "MiniMax-M2.7", "contextWindow": 196_000}]);
+        assert_eq!(
+            provider_window_badge_label(&provider, &[], English),
+            "Default 196K"
+        );
+        assert_eq!(
+            resolve_context_tokens("default", &[], &["MiniMax-Text-01".into()]),
+            None
         );
     }
 
