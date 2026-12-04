@@ -15,6 +15,7 @@ pub mod journal;
 pub mod link_routing;
 pub mod model_windows;
 pub mod ownership;
+pub mod panic_log;
 pub mod provider_config;
 pub mod provider_launch;
 pub mod pty;

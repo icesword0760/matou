@@ -23,6 +23,7 @@ fn main() -> Result<()> {
         return matou_native_runtime::model_router::run_watchdog(std::path::Path::new(&directory));
     }
     let options = LaunchOptions::from_args(args)?;
+    matou_native_core::panic_log::install(&options.data_root);
     // Move this same persistent parser to the reader thread after Hello. Creating
     // another parser would lose any commands already buffered alongside Hello.
     let mut messages = read_messages::<ClientMessage>(io::stdin());

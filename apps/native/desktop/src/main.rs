@@ -39,6 +39,7 @@ fn main() -> Result<()> {
         let uri = args.next().unwrap();
         if args.next().is_none() {
             let root = DesktopOptions::from_args([])?.runtime.data_root;
+            matou_native_core::panic_log::install(&root);
             return instance_open::forward_notification_uri(&root, uri.to_str().unwrap());
         }
         return Ok(());
@@ -47,6 +48,7 @@ fn main() -> Result<()> {
         runtime: options,
         paths,
     } = DesktopOptions::from_args(args)?;
+    matou_native_core::panic_log::install(&options.data_root);
     let dag_probe = cfg!(all(target_os = "macos", debug_assertions))
         && std::env::var("MATOU_DAG_WINDOW_PROBE").as_deref() == Ok("hidden");
     if dag_probe {
