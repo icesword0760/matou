@@ -175,6 +175,93 @@ fn protected_card_stays_painted_and_receives_input_with_three_cards() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn protected_click_on_second_card_keeps_natural_scroll_when_ranks_are_unchanged() {
+    use super::Command;
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, drain) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let handle = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    let window = AnyWindowHandle::from(handle);
+    app.simulate_window_resize(window, size(px(1776.), px(780.)));
+    let mut visual = VisualTestContext::from_window(window, &app);
+    let order = ["a", "b", "c", "d"];
+    install_protected_fixture(&mut app, handle, &order, None);
+    handle
+        .update(&mut app, |view, _, _| {
+            view.card_motion.clear();
+            view.card_geometry.clear();
+        })
+        .unwrap();
+    draw_wheel_browsing_frame(&mut app, handle, 1_000);
+    click_card(&mut app, &mut visual, handle, "a");
+    draw_wheel_browsing_frame(&mut app, handle, 1_010);
+    handle
+        .update(&mut app, |view, _, _| {
+            let viewport = view.carousel_scroll.bounds();
+            let a = drawn_bounds(view, "a");
+            let b = drawn_bounds(view, "b");
+            assert_eq!(viewport.size.width, px(1516.));
+            assert_eq!(view.carousel_logical_scroll(), 0.);
+            assert!(!view.carousel_scroll_space.has_padding());
+            assert_eq!(a.left() - viewport.left(), px(10.));
+            assert_eq!(a.size.width, px(620.));
+            assert_eq!(b.left() - viewport.left(), px(642.));
+            assert_eq!(b.size.width, px(365.));
+        })
+        .unwrap();
+
+    let pointer = click_card(&mut app, &mut visual, handle, "b");
+    handle
+        .update(&mut app, |view, window, cx| {
+            let request = view.pending_card_focus_request().unwrap();
+            let mut ranked = protected_fixture(&order, None);
+            ranked["nodes"][0]["lastUserInteractionSeq"] = json!(12);
+            reply_to_card_click(view, window, cx, "b", request, ranked);
+            assert_eq!(view.order, order);
+        })
+        .unwrap();
+    let mut frames = Vec::new();
+    for elapsed in [1_020, 1_080, 1_220, 1_450, 1_650] {
+        draw_wheel_browsing_frame(&mut app, handle, elapsed);
+        handle
+            .update(&mut app, |view, window, cx| {
+                let viewport = view.carousel_scroll.bounds();
+                assert_eq!(view.carousel_hit(pointer, false).as_deref(), Some("b"));
+                assert!(view.terminals["b"].read(cx).focus.is_focused(window));
+                frames.push((
+                    view.carousel_logical_scroll(),
+                    view.carousel_scroll_space.leading,
+                    view.carousel_scroll_space.trailing,
+                    f32::from(drawn_bounds(view, "b").left() - viewport.left()),
+                ));
+            })
+            .unwrap();
+    }
+    // The fixture also emits terminal mouse reports for both accepted clicks.
+    let _ = drain();
+    app.simulate_input(window, "x");
+    let input: Vec<_> = drain()
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::Input {
+                session_id, bytes, ..
+            } => Some((session_id, bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(input, [("b".into(), b"x".to_vec())]);
+    assert!(
+        frames.iter().all(|&(scroll, leading, trailing, _)| {
+            scroll.abs() <= 0.05 && leading == 0. && trailing == 0.
+        }),
+        "unchanged order should not scroll or add padding: (scroll, leading, trailing, B left) {frames:?}"
+    );
+    assert!((frames.last().unwrap().3 - 387.).abs() <= 1., "{frames:?}");
+    println!("(scroll, leading, trailing, B left): {frames:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn legacy_activity_sort_moves_the_card_when_the_normal_scroll_range_is_too_short() {
     three_cards_follow_selected_order_strategy(super::CardSortMode::RecentActivity);
 }
@@ -388,6 +475,18 @@ fn click_card(
             position
         })
         .unwrap();
+    click_card_at(app, visual, handle, id, pointer);
+    pointer
+}
+
+#[cfg(debug_assertions)]
+fn click_card_at(
+    app: &mut TestAppContext,
+    visual: &mut VisualTestContext,
+    handle: gpui::WindowHandle<Workspace>,
+    id: &str,
+    pointer: gpui::Point<gpui::Pixels>,
+) {
     visual.simulate_mouse_move(pointer, None, Modifiers::none());
     visual.simulate_click(pointer, Modifiers::none());
     handle
@@ -396,7 +495,6 @@ fn click_card(
             assert!(view.terminals[id].read(cx).focus.is_focused(window));
         })
         .unwrap();
-    pointer
 }
 
 #[cfg(debug_assertions)]
@@ -540,10 +638,30 @@ fn protected_colliding_focus_replies_leave_the_latest_click_and_animated_frame_i
             }
         })
         .unwrap();
-    draw_wheel_browsing_frame(&mut app, handle, 1_015);
-    click_card(&mut app, &mut visual, handle, "a");
-    click_card(&mut app, &mut visual, handle, "b");
-    let pointer = click_card(&mut app, &mut visual, handle, "a");
+    let mut latest_click = None;
+    for (id, time) in [("a", 1_015), ("b", 1_019), ("a", 1_023)] {
+        draw_wheel_browsing_frame(&mut app, handle, time);
+        // The center can lie under another card while the order animation is interrupted.
+        let (pointer, scroll) = handle
+            .update(&mut app, |view, _, _| {
+                let card = drawn_bounds(view, id);
+                let pointer = [0.5, 0.25, 0.75, 0.1, 0.9]
+                    .into_iter()
+                    .map(|fraction| {
+                        point(
+                            card.left() + card.size.width * fraction,
+                            card.top() + px(110.),
+                        )
+                    })
+                    .find(|pointer| view.carousel_hit(*pointer, false).as_deref() == Some(id))
+                    .unwrap_or_else(|| panic!("{id} must remain clickable at {time}: {card:?}"));
+                (pointer, view.carousel_logical_scroll())
+            })
+            .unwrap();
+        click_card_at(&mut app, &mut visual, handle, id, pointer);
+        latest_click = Some((pointer, scroll));
+    }
+    let (pointer, click_scroll) = latest_click.unwrap();
     inputs.borrow_mut().clear();
     let requests: Vec<_> = drain()
         .into_iter()
@@ -591,9 +709,22 @@ fn protected_colliding_focus_replies_leave_the_latest_click_and_animated_frame_i
     });
     handle
         .update(&mut app, |view, window, cx| {
-            assert!(view.carousel_scroll_space.leading > 1_100.);
+            let (_, left, width) = view.card_geometry[0];
+            let x = f64::from(f32::from(pointer.x - view.carousel_scroll.bounds().left()));
+            let closest = click_scroll.clamp(left - x + 1., left + width - x - 1.);
+            assert!(
+                closest < -36.,
+                "this click needs leading padding: {closest}"
+            );
+            assert!((view.carousel_logical_scroll() - closest).abs() <= 0.1);
+            assert!((view.carousel_scroll_space.leading + closest).abs() <= 0.1);
             assert_eq!(view.carousel_scroll.offset().x, px(0.));
-            assert_eq!(view.carousel_hit(pointer, false).as_deref(), Some("a"));
+            assert_eq!(
+                view.carousel_hit(pointer, false).as_deref(),
+                Some("a"),
+                "point {pointer:?} must hit the pixel-rounded A at {:?}",
+                drawn_bounds(view, "a")
+            );
             assert_eq!(view.card_motion["a"].drawn_shift, px(0.));
             reply_to_card_click(view, window, cx, "a", requests[2].1, ranked());
             assert!(view.pending_card_focus_request().is_none());
@@ -1208,15 +1339,20 @@ fn protected_width_and_lift_keep_rounded_and_exclusive_edges_under_the_click() {
         let anchor = CardInteractionAnchor {
             owner: "scene".into(),
             session_id: "a".into(),
+            scroll: 0.,
+            rank: 0,
             viewport_left: px(10.),
             pointer,
             rebase: false,
         };
-        let (x, lift) = anchor
-            .position(viewport, 612., px(-4.), super::CARD_RADIUS)
+        let (scroll, lift) = anchor
+            .position(viewport, (0, 10., 612.), px(-4.), super::CARD_RADIUS)
             .unwrap();
         let frame = Bounds::new(
-            point(viewport.left() + px(x as f32), old.top() + lift),
+            point(
+                viewport.left() + px((10. - scroll) as f32),
+                old.top() + lift,
+            ),
             size(px(612.), old.size.height),
         );
         assert!(
@@ -1224,12 +1360,32 @@ fn protected_width_and_lift_keep_rounded_and_exclusive_edges_under_the_click() {
             "click {pointer:?} missed {frame:?}"
         );
         if x_from_left == 280. {
-            assert_eq!((x, lift), (10., px(-4.)));
+            assert_eq!((scroll, lift), (0., px(-4.)));
         }
         if y_from_top == 678. {
-            assert_eq!(x, 10.);
+            assert_eq!(scroll, 0.);
             assert!(lift > px(-2.));
         }
+    }
+}
+
+#[test]
+fn protected_scroll_moves_only_as_far_as_the_nearest_inside_edge() {
+    let viewport = gpui::Bounds::new(point(px(260.), px(30.)), size(px(1200.), px(700.)));
+    let anchor = super::CardInteractionAnchor {
+        owner: "scene".into(),
+        session_id: "b".into(),
+        scroll: 120.,
+        rank: 1,
+        viewport_left: px(190.),
+        pointer: point(viewport.left() + px(210.), viewport.center().y),
+        rebase: false,
+    };
+    for (left, width, expected) in [(310., 365., 120.), (425., 150., 216.), (10., 150., -51.)] {
+        let (scroll, _) = anchor
+            .position(viewport, (1, left, width), px(0.), super::CARD_RADIUS)
+            .unwrap();
+        assert_eq!(scroll, expected);
     }
 }
 

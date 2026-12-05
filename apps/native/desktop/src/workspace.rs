@@ -443,17 +443,19 @@ impl CardFocusAnchor {
 struct CardInteractionAnchor {
     owner: String,
     session_id: String,
+    scroll: f64,
+    rank: usize,
     viewport_left: Pixels,
     pointer: Point<Pixels>,
     rebase: bool,
 }
 
 impl CardInteractionAnchor {
-    /// Return the closest frame position that still contains the accepted click.
+    /// Keep the accepted click inside the card, starting at the click's scroll offset.
     fn position(
         &self,
         viewport: Bounds<Pixels>,
-        width: f64,
+        card: (usize, f64, f64),
         lift: Pixels,
         radius: Pixels,
     ) -> Option<(f64, Pixels)> {
@@ -462,31 +464,49 @@ impl CardInteractionAnchor {
         }
         let base_top = viewport.top() + px(10.);
         let height = viewport.size.height - px(20.);
-        // The lower and right edges are exclusive. Leave room for layout rounding.
+        // The lower edge is exclusive.
         let margin = px(0.0625).min(height / 2.);
         let lift = lift.clamp(
             self.pointer.y - (base_top + height) + margin,
             self.pointer.y - base_top,
         );
+        let (rank, left, width) = card;
         let mut bounds = Bounds::new(
-            point(viewport.left() + self.viewport_left, base_top + lift),
+            point(
+                viewport.left() + px((left - self.scroll) as f32),
+                base_top + lift,
+            ),
             size(px(width as f32), height),
         );
-        if !session_card_hit_with_radius(&bounds, self.pointer, radius) {
-            let radius = radius.min(bounds.size.width / 2.).min(height / 2.);
-            let dy = ((bounds.top() + radius - self.pointer.y)
-                .max(self.pointer.y - (bounds.bottom() - radius)))
-            .clamp(px(0.), radius);
-            let radius = f32::from(radius);
-            let dy = f32::from(dy);
-            let inset = px(radius - (radius * radius - dy * dy).max(0.).sqrt());
-            // At the tip of a rounded corner the interval can collapse to a point.
-            let min = self.pointer.x - bounds.size.width + inset;
-            let max = self.pointer.x - inset;
-            let margin = margin.min((max - min) / 2.);
-            bounds.origin.x = bounds.left().clamp(min + margin, max - margin);
+        if session_card_hit_with_radius(&bounds, self.pointer, radius) {
+            return Some((self.scroll, lift));
         }
-        Some((f64::from(f32::from(bounds.left() - viewport.left())), lift))
+        if rank != self.rank {
+            // When a real rank change would displace the click, keep the entire
+            // card where it was clicked if its new shape still fits there.
+            let mut reordered = bounds;
+            reordered.origin.x = viewport.left() + self.viewport_left;
+            if session_card_hit_with_radius(&reordered, self.pointer, radius) {
+                return Some((left - f64::from(f32::from(self.viewport_left)), lift));
+            }
+        }
+        let radius = radius.min(bounds.size.width / 2.).min(height / 2.);
+        let dy = ((bounds.top() + radius - self.pointer.y)
+            .max(self.pointer.y - (bounds.bottom() - radius)))
+        .clamp(px(0.), radius);
+        let radius = f32::from(radius);
+        let dy = f32::from(dy);
+        let inset = px(radius - (radius * radius - dy * dy).max(0.).sqrt());
+        // At the tip of a rounded corner the interval can collapse to a point.
+        let min = self.pointer.x - bounds.size.width + inset;
+        let max = self.pointer.x - inset;
+        // Flex slots use pixel-rounded edges. Keep the pointer one pixel inside.
+        let margin = px(1.).min((max - min) / 2.);
+        bounds.origin.x = bounds.left().clamp(min + margin, max - margin);
+        Some((
+            left - f64::from(f32::from(bounds.left() - viewport.left())),
+            lift,
+        ))
     }
 }
 
@@ -9435,6 +9455,13 @@ impl Workspace {
         let Some(owner) = self.carousel_owner.clone() else {
             return;
         };
+        let Some(rank) = self
+            .card_geometry
+            .iter()
+            .position(|(id, _, _)| id == session_id)
+        else {
+            return;
+        };
         // The click takes over even when it lands on the card being revealed.
         self.new_card_reveal = None;
         let viewport_left = drawn.left() - self.carousel_scroll.bounds().left();
@@ -9445,6 +9472,8 @@ impl Workspace {
         self.card_interaction_anchor = Some(CardInteractionAnchor {
             owner,
             session_id: session_id.to_owned(),
+            scroll: self.carousel_logical_scroll(),
+            rank,
             viewport_left,
             pointer,
             rebase,
@@ -22651,15 +22680,16 @@ impl Render for Workspace {
         let mut protected = None;
         if let Some(anchor) = &self.card_interaction_anchor
             && let Some((left, width)) = active_geometry
+            && let Some(rank) = display_order.iter().position(|id| id == &anchor.session_id)
             && let Some(motion) = self.card_motion.get_mut(&anchor.session_id)
         {
             let mut viewport = previous_viewport;
             viewport.size.width = px(viewport_width as f32);
-            if let Some((viewport_left, lift)) =
-                anchor.position(viewport, width, motion.drawn_lift, hit_radius)
+            if let Some((scroll, lift)) =
+                anchor.position(viewport, (rank, left, width), motion.drawn_lift, hit_radius)
             {
                 motion.drawn_lift = lift;
-                protected = Some(left - viewport_left);
+                protected = Some(scroll);
             } else {
                 self.card_interaction_anchor = None;
             }

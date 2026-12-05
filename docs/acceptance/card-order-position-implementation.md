@@ -57,3 +57,19 @@ macOS 与 Windows 的前台安装版视觉、浅色和深色及自定义皮肤�
 ## 独立审查后的回归
 
 五项问题的修复前失败、修复后结果和代码位置见[独立审查修复验收](card-position-review-fixes.md)。原规格与三种排序方式保持一致。
+
+## 点第二张卡后左侧留白
+
+以 `d4219435` 的四卡布局复现。视口宽 1516 px，A 当前选中，B 未选中，宽度分别为 620 px 和 365 px。点击 B 后，Runtime 回执提交 A 的活动顺序，四张卡仍按 A、B、C、D 排列。测试从同一个点击落点验证各帧都命中 B，后续键入也只收到 B 的输入事件。
+
+| 验证 | 修复前 | 修复后 |
+| --- | --- | --- |
+| B 在视口内的左缘 | 固定在 642 px | 随 A 收起从 642 px 移到 387 px |
+| 逻辑滚动及左右留白 | 最后两帧滚动 −255 px，左侧 255 px，右侧 0 px | 五帧滚动与两侧留白均为 0 px |
+| 原三卡真实换序 | B 的命中与左缘稳定 | B 左缘 ±1 px、鼠标命中与终端输入均通过，减弱动态用例也通过 |
+
+每一帧先按点击时的逻辑滚动检查命中。若真实换序会丢失命中，且原画面位置仍能容纳点击，则保留三卡用例所需的原位置。其余会丢失命中的情形按新卡体的有效区间做最近调整，补偿落点留 1 px 给布局取整。快速点回的用例从实际露出的卡体找落点，继续核对回执、命中和输入归属。[命中计算](../../apps/native/desktop/src/workspace.rs)、[桌面回归](../../apps/native/desktop/src/workspace_card_focus_tests.rs)
+
+本轮日志位于 Foreman 的 `logs` 目录。`nonfirst-card-red.log` 保存修前的失败和逐帧数值，`nonfirst-card-green.log` 保存修后的逐帧数值及卡片回归，`nonfirst-card-terminal.log`、`nonfirst-card-core.log`、`nonfirst-card-runtime.log` 保存其余回归。安装版视觉与交互仍待实机验收。
+
+卡片 32 条、终端 64 条、Core 5 条、Runtime 3 条均通过。四卡与快速点回用例各复跑五次，见 `nonfirst-card-repeat.log`。差异空白、改动范围内的 Rust 格式与品牌标识检查均通过。
