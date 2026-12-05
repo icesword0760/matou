@@ -15,6 +15,33 @@ const STRUCTURAL_PARENT_JOIN: &str = "LEFT JOIN session_relations_current AS str
          ON structural.from_session_id = membership.session_id
         AND structural.relation_kind IN ('derived-from', 'forked-from')";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CardSortMode {
+    Manual,
+    #[default]
+    RecentActivity,
+    KeepInteractionPosition,
+}
+
+impl CardSortMode {
+    pub fn is_dynamic(self) -> bool {
+        self != Self::Manual
+    }
+
+    pub fn from_dynamic(enabled: bool) -> Self {
+        if enabled {
+            Self::RecentActivity
+        } else {
+            Self::Manual
+        }
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        Self::deserialize(value).ok()
+    }
+}
+
 /// Ordering within a sibling group. Queries must alias the card rows as `membership`.
 pub fn card_order_sql(dynamic: bool) -> &'static str {
     if dynamic {
@@ -28,12 +55,19 @@ pub fn card_order_sql(dynamic: bool) -> &'static str {
 }
 
 pub fn read_dynamic_card_sort(connection: &Connection) -> Result<bool> {
-    Ok(read_card_sort_preference(connection)? || !has_card_layout(connection)?)
+    Ok(read_card_sort_mode(connection)?.is_dynamic())
 }
 
-fn read_card_sort_preference(connection: &Connection) -> Result<bool> {
+pub fn read_card_sort_mode(connection: &Connection) -> Result<CardSortMode> {
+    if !has_card_layout(connection)? {
+        return Ok(CardSortMode::default());
+    }
+    read_card_sort_preference(connection)
+}
+
+fn read_card_sort_preference(connection: &Connection) -> Result<CardSortMode> {
     if !has_table(connection, "preferences")? {
-        return Ok(true);
+        return Ok(CardSortMode::default());
     }
     let preference: Option<String> = connection
         .query_row(
@@ -42,10 +76,16 @@ fn read_card_sort_preference(connection: &Connection) -> Result<bool> {
             |row| row.get(0),
         )
         .optional()?;
-    Ok(preference
+    let preference = preference
         .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-        .and_then(|value| value["enabled"].as_bool())
-        .unwrap_or(true))
+        .unwrap_or_default();
+    Ok(CardSortMode::from_json(&preference["mode"])
+        .or_else(|| {
+            preference["enabled"]
+                .as_bool()
+                .map(CardSortMode::from_dynamic)
+        })
+        .unwrap_or_default())
 }
 
 pub fn set_dynamic_card_sort(
@@ -55,8 +95,33 @@ pub fn set_dynamic_card_sort(
     now: i64,
     committed_at: i64,
 ) -> Result<bool> {
+    let mode = CardSortMode::from_dynamic(enabled);
+    let result =
+        write_card_sort_mode(connection, command, mode, now, committed_at, json!(enabled))?;
+    Ok(serde_json::from_value(result)?)
+}
+
+pub fn set_card_sort_mode(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    mode: CardSortMode,
+    now: i64,
+    committed_at: i64,
+) -> Result<CardSortMode> {
+    let result = write_card_sort_mode(connection, command, mode, now, committed_at, json!(mode))?;
+    Ok(serde_json::from_value(result)?)
+}
+
+fn write_card_sort_mode(
+    connection: &mut Connection,
+    command: &CommandMetadata,
+    mode: CardSortMode,
+    now: i64,
+    committed_at: i64,
+    receipt: Value,
+) -> Result<Value> {
     let result = execute(connection, command, committed_at, |tx, _| {
-        if !enabled && read_dynamic_card_sort(tx)? {
+        if mode == CardSortMode::Manual && read_dynamic_card_sort(tx)? {
             let order = card_order_sql(true);
             // Snapshot the displayed interaction order, leaving pending input alone.
             tx.execute(
@@ -82,13 +147,13 @@ pub fn set_dynamic_card_sort(
                updated_at = excluded.updated_at",
             params![
                 DYNAMIC_CARD_SORT_PREFERENCE_KEY,
-                json!({"enabled": enabled}).to_string(),
+                json!({"enabled": mode.is_dynamic(), "mode": mode}).to_string(),
                 now
             ],
         )?;
-        Ok(json!(enabled))
+        Ok(receipt)
     })?;
-    Ok(serde_json::from_value(result.result)?)
+    Ok(result.result)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -413,7 +478,12 @@ pub fn project_scene_graph(
     let has_environment = has_table(connection, "session_environment_bindings")?;
     let has_git = has_table(connection, "execution_context_git_states")?;
     let has_card_layout = has_card_layout(connection)?;
-    let dynamic_sort = !has_card_layout || read_card_sort_preference(connection)?;
+    let card_sort_mode = if has_card_layout {
+        read_card_sort_preference(connection)?
+    } else {
+        CardSortMode::default()
+    };
+    let dynamic_sort = card_sort_mode.is_dynamic();
     let has_fork_progress: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('session_fork_intents') WHERE name = 'operation_id')",
         [],
@@ -484,6 +554,7 @@ pub fn project_scene_graph(
 
     let mut graph = json!({
         "sceneId": scene_id,
+        "cardSortMode": card_sort_mode,
         "dynamicCardSort": dynamic_sort,
         "layoutRevision": layout_revision,
         "nodes": nodes,

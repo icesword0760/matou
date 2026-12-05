@@ -195,6 +195,13 @@ impl RuntimeCommands {
         (commands, drain)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_connection(&self, generation: u64, phase: ConnectionPhase) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.generation = generation;
+        state.phase = phase;
+    }
+
     /// The producer supplies its original connection, never the connection at completion time.
     pub fn send_at(
         &self,

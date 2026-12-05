@@ -33,6 +33,7 @@ use matou_native_core::claude_role_budget::{
 use matou_native_core::context_optimizer_config::ContextOptimizerConfig;
 use matou_native_core::dispatch_roles::DispatchRolesStore;
 use matou_native_core::model_windows::{catalog_model_metadata, without_context_suffix};
+use matou_native_core::session_graph::CardSortMode;
 use matou_native_core::sessions::{InterfaceLocale, LocalePreference};
 use matou_native_desktop::context_optimizer_settings::ContextOptimizerSettingsPanel;
 use matou_native_desktop::dispatch_roles_panel::DispatchRolesPanel;
@@ -1431,22 +1432,33 @@ fn visible_settings_pages() -> &'static [SettingsPage] {
     ]
 }
 
-fn card_sort_description(locale: InterfaceLocale, enabled: bool) -> &'static str {
-    if enabled {
-        locale.text(
-            "开启后，最近交互过的卡片会自动移到最左侧。关闭后将按当前顺序固定，新卡片排在末尾，并可拖动标题栏调整顺序。",
-            "When enabled, recently active cards move to the far left automatically. Turn off to freeze the current order, append new cards at the end, and drag card headers to reorder.",
-        )
-    } else {
-        locale.text(
-            "已固定当前顺序。新创建的卡片会按创建顺序排在末尾，按住卡片标题栏可左右拖动调整位置。",
-            "Current card order is locked. Newly created cards append in creation order, and you can drag card headers left or right to reorder.",
-        )
-    }
-}
+const CARD_SORT_OPTIONS: [CardSortMode; 3] = [
+    CardSortMode::Manual,
+    CardSortMode::RecentActivity,
+    CardSortMode::KeepInteractionPosition,
+];
 
-fn card_sort_title(locale: InterfaceLocale) -> &'static str {
-    locale.text("按最近活动自动排序", "Auto-sort by recent activity")
+fn card_sort_copy(locale: InterfaceLocale, mode: CardSortMode) -> (&'static str, &'static str) {
+    match mode {
+        CardSortMode::Manual => (
+            locale.text("手动排序", "Manual order"),
+            locale.text("保持卡片顺序，拖动调整位置。", "Keep the card order and drag to rearrange."),
+        ),
+        CardSortMode::RecentActivity => (
+            locale.text("按最近活动排序", "Sort by recent activity"),
+            locale.text("使用现有的自动排序方式。", "Use the existing automatic order."),
+        ),
+        CardSortMode::KeepInteractionPosition => (
+            locale.text(
+                "活动排序 · 保持操作位置",
+                "Activity order · Keep interaction position",
+            ),
+            locale.text(
+                "自动换序时，保持你点中的卡片位置，可能暂时留白。重新打开应用时，按活动顺序重新排满。",
+                "Keep the card you clicked in place when cards reorder automatically. This may temporarily leave empty space. Reopen the app to fill the layout in activity order.",
+            ),
+        ),
+    }
 }
 
 const FEEDBACK_QQ_GROUP: &str = "454249629";
@@ -1804,8 +1816,8 @@ mod navigation_tests {
     }
 
     #[test]
-    fn session_cards_page_titles_and_toggle_copy_match_spec() {
-        use super::{InterfaceLocale, card_sort_description, card_sort_title};
+    fn session_cards_page_titles_and_radio_copy_match_spec() {
+        use super::{CARD_SORT_OPTIONS, InterfaceLocale, card_sort_copy};
         assert_eq!(
             SettingsPage::SessionCards.title(InterfaceLocale::Chinese),
             "会话卡片"
@@ -1823,28 +1835,23 @@ mod navigation_tests {
             "Control how session cards are ordered on the canvas."
         );
         assert_eq!(
-            card_sort_title(InterfaceLocale::Chinese),
-            "按最近活动自动排序"
+            CARD_SORT_OPTIONS.map(|mode| card_sort_copy(InterfaceLocale::Chinese, mode)),
+            [
+                ("手动排序", "保持卡片顺序，拖动调整位置。"),
+                ("按最近活动排序", "使用现有的自动排序方式。"),
+                (
+                    "活动排序 · 保持操作位置",
+                    "自动换序时，保持你点中的卡片位置，可能暂时留白。重新打开应用时，按活动顺序重新排满。"
+                ),
+            ],
         );
         assert_eq!(
-            card_sort_title(InterfaceLocale::English),
-            "Auto-sort by recent activity"
-        );
-        assert_eq!(
-            card_sort_description(InterfaceLocale::Chinese, true),
-            "开启后，最近交互过的卡片会自动移到最左侧。关闭后将按当前顺序固定，新卡片排在末尾，并可拖动标题栏调整顺序。"
-        );
-        assert_eq!(
-            card_sort_description(InterfaceLocale::Chinese, false),
-            "已固定当前顺序。新创建的卡片会按创建顺序排在末尾，按住卡片标题栏可左右拖动调整位置。"
-        );
-        assert_eq!(
-            card_sort_description(InterfaceLocale::English, true),
-            "When enabled, recently active cards move to the far left automatically. Turn off to freeze the current order, append new cards at the end, and drag card headers to reorder."
-        );
-        assert_eq!(
-            card_sort_description(InterfaceLocale::English, false),
-            "Current card order is locked. Newly created cards append in creation order, and you can drag card headers left or right to reorder."
+            CARD_SORT_OPTIONS.map(|mode| card_sort_copy(InterfaceLocale::English, mode).0),
+            [
+                "Manual order",
+                "Sort by recent activity",
+                "Activity order · Keep interaction position"
+            ],
         );
     }
 
@@ -2936,7 +2943,7 @@ pub enum SettingsShellEvent {
     PreviewNotificationSound(String),
     ImportNotificationSound,
     DeleteNotificationSound(String),
-    SetCardDynamicSort(bool),
+    SetCardSortMode(CardSortMode),
     OpenProviderKeyPage(&'static str),
     AgentReadinessChanged(Vec<AgentStatus>),
 }
@@ -2982,8 +2989,8 @@ pub struct SettingsShell {
     keyboard_focus: bool,
     scroll: ScrollHandle,
     nav_focus: [FocusHandle; 9],
-    card_dynamic_sort: bool,
-    card_dynamic_sort_focus: FocusHandle,
+    card_sort_mode: CardSortMode,
+    card_sort_focus: [FocusHandle; 3],
     feedback_copied: bool,
     feedback_copy_focus: FocusHandle,
     system_notifications_enabled: bool,
@@ -3062,8 +3069,8 @@ impl SettingsShell {
             keyboard_focus: false,
             scroll: ScrollHandle::new(),
             nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            card_dynamic_sort: true,
-            card_dynamic_sort_focus: cx.focus_handle().tab_stop(true),
+            card_sort_mode: CardSortMode::default(),
+            card_sort_focus: CARD_SORT_OPTIONS.map(|_| cx.focus_handle().tab_stop(true)),
             feedback_copied: false,
             feedback_copy_focus: cx.focus_handle().tab_stop(true),
             system_notifications_enabled: true,
@@ -4757,8 +4764,8 @@ impl SettingsShell {
         );
     }
 
-    pub(crate) fn configure_card_dynamic_sort(&mut self, enabled: bool) {
-        self.card_dynamic_sort = enabled;
+    pub(crate) fn configure_card_sort_mode(&mut self, mode: CardSortMode) {
+        self.card_sort_mode = mode;
     }
 
     pub(crate) fn configure_system_notifications(&mut self, enabled: bool, always: bool) {
@@ -6057,10 +6064,15 @@ impl SettingsShell {
         window.focus(&self.nav_focus[page.index()]);
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn test_card_sort_selection(&self) -> CardSortMode {
+        self.card_sort_mode
+    }
+
     #[cfg(debug_assertions)]
     #[allow(dead_code)]
-    pub(crate) fn probe_card_sort_focus(&self, window: &mut Window) {
-        window.focus(&self.card_dynamic_sort_focus);
+    pub(crate) fn probe_card_sort_focus(&self, index: usize, window: &mut Window) {
+        window.focus(&self.card_sort_focus[index]);
     }
 
     #[cfg(debug_assertions)]
@@ -6770,60 +6782,75 @@ impl SettingsShell {
     }
 
     fn session_cards_content(&self, cx: &mut Context<Self>) -> Div {
-        let palette = self.skin.palette.workspace;
-        let checked = self.card_dynamic_sort;
-        let switch = self.settings_switch("settings-card-dynamic-sort-toggle", checked);
-        let switch = if matches!(
-            self.commands.connection().1,
-            ConnectionPhase::ReadOnly { .. }
-        ) {
-            switch.opacity(0.55)
-        } else {
-            wire_button(
-                switch.cursor_pointer(),
-                &self.card_dynamic_sort_focus,
-                13.,
-                true,
-                |this, _, cx| {
-                    cx.emit(SettingsShellEvent::SetCardDynamicSort(
-                        !this.card_dynamic_sort,
-                    ))
-                },
-                cx,
-            )
-        };
+        let palette = &self.skin.palette;
+        let read_only = self.notification_settings_read_only();
         div()
             .w_full()
             .mt(px(24.))
             .pt(px(18.))
             .border_t_1()
-            .border_color(rgba(palette.line))
+            .border_color(rgba(palette.workspace.line))
             .flex()
-            .items_start()
-            .justify_between()
-            .gap(px(18.))
+            .flex_col()
+            .gap(px(5.))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight(650.))
-                            .text_color(rgba(palette.text))
-                            .child(card_sort_title(self.locale)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(rgba(palette.muted))
-                            .child(card_sort_description(self.locale, checked)),
-                    ),
+                    .text_size(px(12.))
+                    .font_weight(FontWeight(650.))
+                    .text_color(rgba(palette.workspace.text))
+                    .child(self.locale.text("排列方式", "Card order")),
             )
-            .child(switch)
+            .children(
+                CARD_SORT_OPTIONS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mode)| {
+                        let (title, description) = card_sort_copy(self.locale, mode);
+                        let option = div()
+                            .id(("settings-card-sort", index))
+                            .w_full()
+                            .rounded(px(6.))
+                            .p(px(8.))
+                            .flex()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(div().mt(px(2.)).child(settings_radio_indicator(
+                                self.card_sort_mode == mode,
+                                palette,
+                            )))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .text_size(px(12.))
+                                    .child(
+                                        div().text_color(rgba(palette.workspace.text)).child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .line_height(px(17.))
+                                            .text_color(rgba(palette.workspace.muted))
+                                            .child(description),
+                                    ),
+                            );
+                        if read_only {
+                            option.opacity(0.55)
+                        } else {
+                            wire_button(
+                                option
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(palette.workspace.line))),
+                                &self.card_sort_focus[index],
+                                6.,
+                                true,
+                                move |_, _, cx| cx.emit(SettingsShellEvent::SetCardSortMode(mode)),
+                                cx,
+                            )
+                        }
+                    }),
+            )
     }
 
     fn feedback_content(&self, cx: &mut Context<Self>) -> Div {
@@ -13840,7 +13867,7 @@ fn language_zone_status(id: &'static str, text: &'static str, palette: &ThemePal
     )
 }
 
-fn language_zone_radio(selected: bool, palette: &ThemePalette) -> Div {
+fn settings_radio_indicator(selected: bool, palette: &ThemePalette) -> Div {
     let mut radio = div()
         .flex_none()
         .size(px(13.))
@@ -13952,7 +13979,7 @@ fn language_option_row(
         row = row.hover(move |style| style.bg(rgba(palette.settings.language_hover)));
     }
     row = row
-        .child(language_zone_radio(selected, &palette))
+        .child(settings_radio_indicator(selected, &palette))
         .child(language_zone_label(label));
 
     if !enabled {

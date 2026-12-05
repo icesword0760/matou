@@ -1715,9 +1715,17 @@ pub(super) fn click(
     action: Action,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let surface = surface.clone();
-    move |_, _, cx| {
-        let _ = surface.update(cx, |surface, cx| surface.history_action(action, cx));
-        cx.stop_propagation();
+    move |event, window, cx| {
+        let handled = surface.update(cx, |surface, cx| {
+            if !surface.accepts_click(event, window, cx) {
+                return false;
+            }
+            surface.history_action(action, cx);
+            true
+        });
+        if handled.unwrap_or(false) {
+            cx.stop_propagation();
+        }
     }
 }
 
@@ -1750,6 +1758,64 @@ pub(super) fn error_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_controls_keep_visible_keyboard_and_detached_actions() {
+        use gpui::{
+            AnyWindowHandle, MouseClickEvent, MouseDownEvent, MouseUpEvent, TestAppContext, point,
+        };
+
+        let mut app = TestAppContext::single();
+        let canvas = app.add_window(|window, cx| {
+            TerminalSurface::new(cx)
+                .with_canvas_inset(window.window_handle())
+                .with_canvas_pointer_filter(|point, _| point.x > px(30.))
+        });
+        let detached = app.add_window(|_, cx| TerminalSurface::new(cx));
+        let terminal = canvas
+            .update(&mut app, |surface, _, cx| {
+                surface.session_history = Some(HistoryView::new(None, cx.focus_handle()));
+                cx.entity().downgrade()
+            })
+            .unwrap();
+        let dispatch = |app: &mut TestAppContext, window: AnyWindowHandle, event, action| {
+            window
+                .update(app, |_, window, cx| {
+                    click(&terminal, action)(&event, window, cx)
+                })
+                .unwrap();
+        };
+        let mouse = |down, up| {
+            ClickEvent::Mouse(MouseClickEvent {
+                down: MouseDownEvent {
+                    position: point(px(down), px(0.)),
+                    ..Default::default()
+                },
+                up: MouseUpEvent {
+                    position: point(px(up), px(0.)),
+                    ..Default::default()
+                },
+            })
+        };
+        dispatch(&mut app, canvas.into(), mouse(45., 45.), Action::Text(1));
+        dispatch(&mut app, canvas.into(), mouse(45., 45.), Action::Tool(2));
+        dispatch(&mut app, canvas.into(), mouse(15., 45.), Action::Text(3));
+        dispatch(&mut app, canvas.into(), mouse(45., 15.), Action::Tool(4));
+        dispatch(
+            &mut app,
+            canvas.into(),
+            ClickEvent::default(),
+            Action::Text(5),
+        );
+        dispatch(&mut app, detached.into(), mouse(15., 15.), Action::Tool(6));
+        canvas
+            .update(&mut app, |surface, _, _| {
+                let history = surface.session_history.as_ref().unwrap();
+                assert_eq!(history.full_text, [1, 5].into_iter().collect());
+                assert_eq!(history.expanded, [2, 6].into_iter().collect());
+            })
+            .unwrap();
+    }
 
     #[test]
     fn search_prefers_a_unique_full_line_over_an_earlier_keyword() {

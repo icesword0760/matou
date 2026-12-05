@@ -1877,6 +1877,19 @@ impl ShellOwner {
         session_graph::set_dynamic_card_sort(&mut self.connection, &command, enabled, time, time)
     }
 
+    pub fn set_card_sort_mode(
+        &mut self,
+        mode: session_graph::CardSortMode,
+    ) -> Result<session_graph::CardSortMode> {
+        let time = now();
+        let command = command(
+            (self.next_id)(),
+            "canvas.set-card-sort-mode",
+            serde_json::to_string(&mode)?,
+        );
+        session_graph::set_card_sort_mode(&mut self.connection, &command, mode, time, time)
+    }
+
     pub fn reorder_session_cards(
         &mut self,
         scene_id: String,

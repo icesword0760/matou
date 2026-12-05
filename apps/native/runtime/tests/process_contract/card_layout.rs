@@ -119,3 +119,106 @@ fn card_sort_reorder_and_width_survive_runtime_restart() -> Result<()> {
     assert!(restored["nodes"][position].get("customWidth").is_none());
     shutdown(&mut child)
 }
+
+#[test]
+fn third_card_sort_mode_acknowledges_and_survives_runtime_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut child = RuntimeChild::spawn(root.path())?;
+    child.hello()?;
+    use matou_native_core::session_graph::CardSortMode;
+    child.send(Command::SetCardSortMode {
+        request_id: 27,
+        mode: CardSortMode::KeepInteractionPosition,
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Event::CardSortModeResult {
+            request_id,
+            mode,
+            error,
+        } = child.event(deadline, true)?
+        {
+            assert_eq!(
+                (request_id, mode, error),
+                (27, CardSortMode::KeepInteractionPosition, None)
+            );
+            break;
+        }
+    }
+    let graph = graph_after(&mut child, |graph| {
+        graph["cardSortMode"] == "keep-interaction-position"
+    })?;
+    assert_eq!(graph["dynamicCardSort"], true);
+    shutdown(&mut child)?;
+
+    let mut child = RuntimeChild::spawn(root.path())?;
+    let restored = child.connect_graph()?;
+    assert_eq!(restored["cardSortMode"], "keep-interaction-position");
+    assert_eq!(restored["dynamicCardSort"], true);
+    shutdown(&mut child)
+}
+
+#[test]
+fn protected_card_focus_echoes_each_request_and_identifies_a_failed_focus() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut child = RuntimeChild::spawn(root.path())?;
+    child.hello()?;
+    let scene_id = child.scene.clone();
+    let a = child.session.clone();
+    child.send(Command::CreateShellSibling {
+        scene_id: scene_id.clone(),
+        source_session_id: a.clone(),
+        parent_session_id: None,
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    let b = loop {
+        if let Event::Navigation { graph, .. } = child.event(deadline, true)?
+            && card_ids(&graph).len() == 2
+        {
+            break card_ids(&graph)
+                .into_iter()
+                .find(|id| *id != a)
+                .unwrap()
+                .to_owned();
+        }
+    };
+    for (request_id, session_id) in [
+        (31, a.clone()),
+        (32, b.clone()),
+        (33, a.clone()),
+        (34, "missing-card".into()),
+    ] {
+        child.send(Command::FocusSessionCard {
+            scene_id: scene_id.clone(),
+            session_id,
+            request_id,
+        })?;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let mut replies = Vec::new();
+    let mut missing = false;
+    while replies.len() < 3 || !missing {
+        match child.event(deadline, true)? {
+            Event::Navigation { graph, .. } => {
+                if let Some(request_id) = graph["cardFocusRequestId"].as_u64() {
+                    replies.push((
+                        request_id,
+                        graph["focusedSessionId"].as_str().unwrap().to_owned(),
+                    ));
+                }
+            }
+            Event::CardFocusFailed {
+                request_id,
+                message,
+            } => {
+                assert_eq!(request_id, 34);
+                assert!(!message.is_empty());
+                missing = true;
+            }
+            Event::Diagnostic(message) => bail!("{message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(replies, [(31, a.clone()), (32, b), (33, a)]);
+    shutdown(&mut child)
+}

@@ -341,6 +341,43 @@ impl CardWidth {
     }
 }
 
+/// The logical offset excludes any temporary padding; GPUI's offset includes it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CarouselScrollSpace {
+    pub leading: f64,
+    pub trailing: f64,
+}
+
+impl CarouselScrollSpace {
+    pub fn for_scroll(scroll: f64, content: f64, viewport: f64) -> Self {
+        Self {
+            leading: (-scroll).max(0.),
+            trailing: if scroll > (content - viewport).max(0.) {
+                viewport + scroll - content
+            } else {
+                0.
+            },
+        }
+    }
+
+    pub fn has_padding(self) -> bool {
+        self.leading > 0. || self.trailing > 0.
+    }
+
+    pub fn logical_scroll(self, native_offset: f64) -> f64 {
+        -native_offset - self.leading
+    }
+
+    pub fn native_offset(self, scroll: f64) -> f64 {
+        -(scroll + self.leading)
+    }
+}
+
+/// While navigating, allow steps from the current position toward the natural range.
+pub(crate) fn browse_scroll(desired: f64, current: f64, maximum: f64) -> f64 {
+    desired.clamp(current.min(0.), current.max(maximum))
+}
+
 pub fn centered_scroll(
     card_left: f64,
     card_width: f64,
