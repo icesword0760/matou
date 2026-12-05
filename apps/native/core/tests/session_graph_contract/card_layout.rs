@@ -7,9 +7,10 @@ use matou_native_core::{
         workspaces::{CreateWorkspaceInput, create_workspace},
     },
     session_graph::{
-        DYNAMIC_CARD_SORT_PREFERENCE_KEY, RecordInteractionInput, ReorderSessionCardsInput,
-        SetSessionCardWidthInput, read_dynamic_card_sort, record_interaction,
-        reorder_session_cards, set_dynamic_card_sort, set_session_card_width,
+        CardSortMode, DYNAMIC_CARD_SORT_PREFERENCE_KEY, RecordInteractionInput,
+        ReorderSessionCardsInput, SetSessionCardWidthInput, read_card_sort_mode,
+        read_dynamic_card_sort, record_interaction, reorder_session_cards, set_card_sort_mode,
+        set_dynamic_card_sort, set_session_card_width,
     },
     storage::migrate,
 };
@@ -175,6 +176,39 @@ fn migration_v37_upgrades_v36_and_enforces_minimum_width() -> Result<()> {
 }
 
 #[test]
+fn card_sort_mode_projects_legacy_and_explicit_preferences() -> Result<()> {
+    let mut db = layout_db()?;
+    seed_scene(&mut db, "a")?;
+    for (preference, mode, enabled) in [
+        (None, "recent-activity", true),
+        (Some(r#"{"enabled":true}"#), "recent-activity", true),
+        (Some(r#"{"enabled":false}"#), "manual", false),
+        (
+            Some(r#"{"enabled":false,"mode":"unrecognized"}"#),
+            "manual",
+            false,
+        ),
+        (
+            Some(r#"{"enabled":false,"mode":"keep-interaction-position"}"#),
+            "keep-interaction-position",
+            true,
+        ),
+    ] {
+        if let Some(preference) = preference {
+            db.execute(
+                "INSERT OR REPLACE INTO preferences VALUES (?, ?, 2)",
+                params![DYNAMIC_CARD_SORT_PREFERENCE_KEY, preference],
+            )?;
+        }
+        let graph = project_scene_graph(&db, "a", None)?;
+        assert_eq!(graph["cardSortMode"], mode);
+        assert_eq!(graph["dynamicCardSort"], enabled);
+        assert_eq!(read_dynamic_card_sort(&db)?, enabled);
+    }
+    Ok(())
+}
+
+#[test]
 fn disabling_dynamic_sort_freezes_all_scenes_levels_and_archived_cards_without_flushing_pending()
 -> Result<()> {
     let mut db = layout_db()?;
@@ -214,14 +248,35 @@ fn disabling_dynamic_sort_freezes_all_scenes_levels_and_archived_cards_without_f
     let other = project_scene_graph(&db, "b", None)?;
     assert_eq!(ids(&other), ["b-recent", "b-first"]);
 
+    assert_eq!(
+        set_card_sort_mode(
+            &mut db,
+            &command("keep-position"),
+            CardSortMode::KeepInteractionPosition,
+            5,
+            5
+        )?,
+        CardSortMode::KeepInteractionPosition,
+    );
+    assert_eq!(
+        read_card_sort_mode(&db)?,
+        CardSortMode::KeepInteractionPosition
+    );
+    let protected = project_scene_graph(&db, "a", Some("window-a"))?;
+    let other_protected = project_scene_graph(&db, "b", None)?;
+    assert_eq!(ids(&protected), ids(&before));
+    assert_eq!(ids(&other_protected), ids(&other));
+    assert_eq!(protected["cardSortMode"], "keep-interaction-position");
+    assert_eq!(protected["dynamicCardSort"], true);
+
     db.execute_batch(
         "CREATE TEMP TRIGGER fail_freeze_preference BEFORE INSERT ON preferences
          BEGIN SELECT RAISE(ABORT, 'preference write failed'); END;",
     )?;
     let failure = set_dynamic_card_sort(&mut db, &command("failed-freeze"), false, 5, 5);
     assert_eq!(failure.unwrap_err().to_string(), "preference write failed");
-    assert_eq!(project_scene_graph(&db, "a", Some("window-a"))?, before);
-    assert_eq!(project_scene_graph(&db, "b", None)?, other);
+    assert_eq!(project_scene_graph(&db, "a", Some("window-a"))?, protected);
+    assert_eq!(project_scene_graph(&db, "b", None)?, other_protected);
     db.execute_batch("DROP TRIGGER fail_freeze_preference;")?;
 
     assert!(!set_dynamic_card_sort(
@@ -233,6 +288,7 @@ fn disabling_dynamic_sort_freezes_all_scenes_levels_and_archived_cards_without_f
     )?);
     let frozen = project_scene_graph(&db, "a", None)?;
     assert_eq!(frozen["dynamicCardSort"], false);
+    assert_eq!(frozen["cardSortMode"], "manual");
     assert_eq!(ids(&frozen), ids(&before));
     let ranks: Vec<_> = frozen["nodes"]
         .as_array()

@@ -936,7 +936,7 @@ impl Demo {
     async fn card_width(&self, window: Handle, sink: &ProbeReceiver, cx: &mut AsyncApp) {
         let order = window
             .update(cx, |view, _, cx| {
-                view.configure_card_dynamic_sort(false, cx);
+                view.configure_card_sort_mode(CardSortMode::Manual, cx);
                 view.order.clone()
             })
             .unwrap();
@@ -982,7 +982,7 @@ impl Demo {
             .update(cx, |view, _, cx| {
                 assert_eq!(view.order, order);
                 view.set_session_card_width(CLAUDE, None, cx);
-                view.configure_card_dynamic_sort(true, cx);
+                view.configure_card_sort_mode(CardSortMode::RecentActivity, cx);
             })
             .unwrap();
         settle(cx, 420).await;

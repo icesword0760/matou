@@ -11,6 +11,7 @@ use project_session_catalog::{ProjectCatalogRequest, project_scope};
 pub use project_session_catalog::{ProjectSessionCatalogOperation, ProjectSessionProvider};
 
 use matou_native_core::fork_source::{ForkDisabledReason, read_stored_failure, stored_failure};
+use matou_native_core::session_graph::CardSortMode;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -622,6 +623,10 @@ pub enum Command {
         request_id: u64,
         enabled: bool,
     },
+    SetCardSortMode {
+        request_id: u64,
+        mode: CardSortMode,
+    },
     ReorderSessionCards {
         scene_id: String,
         parent_session_id: Option<String>,
@@ -1169,6 +1174,11 @@ pub enum Command {
         scene_id: String,
         session_id: String,
     },
+    FocusSessionCard {
+        scene_id: String,
+        session_id: String,
+        request_id: u64,
+    },
     PutGeometry {
         sequence: u64,
         update: matou_native_core::geometry::GeometryUpdate,
@@ -1530,6 +1540,11 @@ pub enum Event {
         enabled: bool,
         error: Option<String>,
     },
+    CardSortModeResult {
+        request_id: u64,
+        mode: CardSortMode,
+        error: Option<String>,
+    },
     SearchResults {
         session_id: String,
         sequence: u64,
@@ -1579,6 +1594,10 @@ pub enum Event {
     NavigationFailed {
         message: String,
         attempted_focus: Option<(String, String)>,
+    },
+    CardFocusFailed {
+        request_id: u64,
+        message: String,
     },
     /// Session IDs retired by a navigation command, before its projection.
     ScenesDisposed(Vec<String>),
@@ -4030,6 +4049,19 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
             json!({"type": kind, "requestId": request_id, "code": code, "error": message}),
         );
     }
+    if let Command::SetCardSortMode { request_id, mode } = command {
+        return Event::CardSortModeResult {
+            request_id,
+            mode,
+            error: Some(message.into()),
+        };
+    }
+    if let Command::FocusSessionCard { request_id, .. } = command {
+        return Event::CardFocusFailed {
+            request_id,
+            message: message.into(),
+        };
+    }
     let request_id = match &command {
         Command::GetClaudeModelCatalog { request_id }
         | Command::GetClaudeRoleAssignments { request_id }
@@ -6104,6 +6136,7 @@ fn run_writable(
                     | Command::CloseSessionCard { .. }
                     | Command::RemoveSessionBranch { .. }
                     | Command::FocusSession { .. }
+                    | Command::FocusSessionCard { .. }
             ) {
                 // Each command mutates the authoritative domain before the view changes.
                 // A failed launch leaves its real created structure available for recovery.
@@ -6112,6 +6145,10 @@ fn run_writable(
                         scene_id,
                         session_id,
                     } => Some((scene_id.clone(), session_id.clone())),
+                    _ => None,
+                };
+                let card_focus_request = match &command {
+                    Command::FocusSessionCard { request_id, .. } => Some(*request_id),
                     _ => None,
                 };
                 let rename = match &command {
@@ -6366,6 +6403,9 @@ fn run_writable(
                             }
                             graph["sessionCardAction"] = action;
                         }
+                        if let Some(request_id) = card_focus_request {
+                            graph["cardFocusRequestId"] = json!(request_id);
+                        }
                         let event = Event::Navigation {
                             hierarchy,
                             scenes,
@@ -6432,6 +6472,11 @@ fn run_writable(
                                 task_id,
                                 title,
                                 error: Some(format!("{error:#}")),
+                            })?;
+                        } else if let Some(request_id) = card_focus_request {
+                            send.send_blocking(Event::CardFocusFailed {
+                                request_id,
+                                message: format!("{error:#}"),
                             })?;
                         } else {
                             send.send_blocking(Event::NavigationFailed {
@@ -7817,6 +7862,26 @@ fn run_writable(
                     })?;
                     continue;
                 }
+                Command::SetCardSortMode { request_id, mode } => {
+                    let result = owner.set_card_sort_mode(mode);
+                    graph_dirty |= result.is_ok() && scene_id.is_some();
+                    let (mode, error) = match result {
+                        Ok(saved) => (saved, None),
+                        Err(error) => (mode, Some(format!("{error:#}"))),
+                    };
+                    let event = Event::CardSortModeResult {
+                        request_id,
+                        mode,
+                        error,
+                    };
+                    if navigation_publications.is_empty() {
+                        send.send_blocking(event)?;
+                    } else {
+                        // Earlier navigation snapshots still carry the old preference.
+                        navigation_publications.push_back((Vec::new(), false, event));
+                    }
+                    continue;
+                }
                 Command::ReorderSessionCards {
                     scene_id: target_scene,
                     parent_session_id,
@@ -7922,7 +7987,8 @@ fn run_writable(
                 | Command::CloseScene { .. }
                 | Command::CloseSessionCard { .. }
                 | Command::RemoveSessionBranch { .. }
-                | Command::FocusSession { .. } => unreachable!("navigation handled above"),
+                | Command::FocusSession { .. }
+                | Command::FocusSessionCard { .. } => unreachable!("navigation handled above"),
                 #[cfg(all(test, target_os = "macos"))]
                 Command::TestPause { paused, resume } => {
                     paused.send(())?;
@@ -12311,6 +12377,11 @@ fn navigate(
         Command::FocusSession {
             scene_id,
             session_id,
+        }
+        | Command::FocusSessionCard {
+            scene_id,
+            session_id,
+            ..
         } => {
             owner.focus_session(
                 window_id,

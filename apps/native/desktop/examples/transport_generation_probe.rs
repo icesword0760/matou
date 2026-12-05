@@ -303,11 +303,12 @@ mod workspace {
             self.pending_focus = Some(("old-scene".into(), id.clone()));
             self.pending_close = Some("old-scene".into());
             self.creating_workspace = true;
-            self.save_geometry(123., None, None, false, cx);
+            // The probe writes fixed logical scrolls; matching ceilings keep clamping a no-op.
+            self.save_geometry(123., 123., None, None, false, cx);
             let current_hierarchy = self.hierarchy.clone();
             self.hierarchy.as_mut().unwrap().scene.as_mut().unwrap().id =
                 "probe-background-scene".into();
-            self.save_geometry(456., None, None, false, cx);
+            self.save_geometry(456., 456., None, None, false, cx);
             self.hierarchy = current_hierarchy;
             let background_owner = "session-group:probe-background-scene:root";
             self.handle_surface_event(

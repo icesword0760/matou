@@ -146,6 +146,7 @@ pub(crate) fn probe_terminal_background(draw: impl FnOnce()) -> Option<u32> {
 }
 
 type LinkHandler = dyn Fn(&str, &mut Window, &mut App);
+type CanvasPointerFilter = dyn Fn(Point<Pixels>, &App) -> bool;
 
 pub struct SurfaceEvent {
     pub generation: u64,
@@ -425,6 +426,7 @@ pub struct TerminalSurface {
     screen: Option<Screen>,
     resize_frames: Option<ResizeFrames>,
     open_link: Option<std::rc::Rc<LinkHandler>>,
+    canvas_pointer_filter: Option<std::rc::Rc<CanvasPointerFilter>>,
     modes: InputModes,
     skin: Arc<ResolvedSkin>,
     grid: Option<VisibleGrid>,
@@ -601,6 +603,7 @@ impl TerminalSurface {
             screen: None,
             resize_frames: None,
             open_link: None,
+            canvas_pointer_filter: None,
             modes: InputModes {
                 application_cursor_keys: false,
                 bracketed_paste: false,
@@ -673,6 +676,37 @@ impl TerminalSurface {
     ) -> Self {
         self.open_link = Some(std::rc::Rc::new(handler));
         self
+    }
+
+    pub(crate) fn with_canvas_pointer_filter(
+        mut self,
+        filter: impl Fn(Point<Pixels>, &App) -> bool + 'static,
+    ) -> Self {
+        self.canvas_pointer_filter = Some(std::rc::Rc::new(filter));
+        self
+    }
+
+    fn accepts_pointer(&self, position: Point<Pixels>, window: &Window, cx: &App) -> bool {
+        self.canvas_window != Some(window.window_handle())
+            || self
+                .canvas_pointer_filter
+                .as_ref()
+                .is_none_or(|filter| filter(position, cx))
+    }
+
+    pub(super) fn accepts_click(
+        &self,
+        event: &gpui::ClickEvent,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        match event {
+            gpui::ClickEvent::Mouse(event) => {
+                self.accepts_pointer(event.down.position, window, cx)
+                    && self.accepts_pointer(event.up.position, window, cx)
+            }
+            gpui::ClickEvent::Keyboard(_) => true,
+        }
     }
 
     pub fn set_input_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
@@ -980,6 +1014,7 @@ impl TerminalSurface {
         Some(
             div()
                 .id("terminal-input-footer")
+                .debug_selector(|| "terminal-input-footer".into())
                 .absolute()
                 .left(px(14.))
                 .right(px(14.))
@@ -987,11 +1022,21 @@ impl TerminalSurface {
                 .h(self.input_footer_height())
                 .bg(rgb(background))
                 .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        if this.accepts_pointer(event.position, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .when(reviewing_output, |footer| {
                     footer
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(|this, event, window, cx| {
+                            if !this.accepts_click(event, window, cx) {
+                                return;
+                            }
                             this.focus.focus(window);
                             this.scroll_on_input(cx);
                             cx.stop_propagation();
@@ -1472,9 +1517,10 @@ impl TerminalSurface {
             a: 0.19,
             ..foreground
         };
-        let button = |id, label, action| {
+        let button = |id: &'static str, label, action| {
             div()
                 .id(id)
+                .debug_selector(|| id.into())
                 .flex_shrink_0()
                 .px(px(4.))
                 .rounded(px(3.))
@@ -1493,7 +1539,14 @@ impl TerminalSurface {
                 .h(HISTORY_FAILURE_HEIGHT)
                 .occlude()
                 .cursor(PointerStyle::Arrow)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        if this.accepts_pointer(event.position, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1526,6 +1579,29 @@ impl TerminalSurface {
                     HistoryAction::DismissFailure,
                 )),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_live_history_failure(&mut self, cx: &mut Context<Self>) {
+        let mut history = HistoryView::new(self.screen.as_ref(), cx.focus_handle());
+        history.fail(HistoryPage::Latest);
+        assert!(history.live_latest_failed());
+        self.session_history = Some(history);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_live_history_failure_for_test(&self) -> bool {
+        self.session_history
+            .as_ref()
+            .is_some_and(|history| history.live_latest_failed() && history.pending.is_none())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_history_failure_for_test(&self) -> bool {
+        self.session_history
+            .as_ref()
+            .is_some_and(HistoryView::live_latest_failed)
     }
 
     fn render_session_history(
@@ -1726,7 +1802,11 @@ impl TerminalSurface {
             .line_height(height)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !this.accepts_pointer(event.position, window, cx) {
+                        window.prevent_default();
+                        return;
+                    }
                     if let Some(history) = &this.session_history {
                         history.focus.focus(window);
                     }
@@ -1734,6 +1814,9 @@ impl TerminalSurface {
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                if !this.accepts_pointer(event.position, window, cx) {
+                    return;
+                }
                 if let Some(zoom) =
                     font_zoom_for_wheel(event.delta, event.modifiers, cfg!(target_os = "macos"))
                 {
@@ -1810,7 +1893,10 @@ impl TerminalSurface {
                                     style.tool_background
                                 })
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(|this, event, window, cx| {
+                                    if !this.accepts_click(event, window, cx) {
+                                        return;
+                                    }
                                     let ready = this
                                         .session_history
                                         .as_ref()
@@ -3123,6 +3209,11 @@ impl Render for TerminalSurface {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !this.accepts_pointer(event.position, window, cx) {
+                        // Also decline the automatic focus from track_focus.
+                        window.prevent_default();
+                        return;
+                    }
                     if this.transport_generation != generation || this.transport_suspended {
                         return;
                     }
@@ -3208,7 +3299,10 @@ impl Render for TerminalSurface {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    if this.transport_generation != generation || this.transport_suspended {
+                    if this.transport_generation != generation
+                        || this.transport_suspended
+                        || !this.accepts_pointer(event.position, window, cx)
+                    {
                         return;
                     }
                     if this.scrollbar_down(event, cx) {
@@ -3221,7 +3315,10 @@ impl Render for TerminalSurface {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    if this.transport_generation != generation || this.transport_suspended {
+                    if this.transport_generation != generation
+                        || this.transport_suspended
+                        || !this.accepts_pointer(event.position, window, cx)
+                    {
                         return;
                     }
                     if this.scrollbar_down(event, cx) {
@@ -3231,13 +3328,16 @@ impl Render for TerminalSurface {
                     this.mouse_down(event, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |this, event, _, cx| {
-                if this.transport_generation == generation
-                    && (!this.transport_suspended || this.terminal_active == Some(false))
-                {
-                    this.on_scroll(event, cx);
-                }
-            }))
+            .on_scroll_wheel(
+                cx.listener(move |this, event: &ScrollWheelEvent, window, cx| {
+                    if this.transport_generation == generation
+                        && (!this.transport_suspended || this.terminal_active == Some(false))
+                        && this.accepts_pointer(event.position, window, cx)
+                    {
+                        this.on_scroll(event, cx);
+                    }
+                }),
+            )
             .child(
                 canvas(
                     move |bounds, _, _| measured_bounds.set(bounds),
@@ -3319,7 +3419,8 @@ impl Render for TerminalSurface {
                                         let reporting_hover = event.pressed_button.is_none()
                                             && this.modes.mouse_protocol == MouseProtocol::Any
                                             && this.contains_position(event.position)
-                                            && !this.history_covers(event.position);
+                                            && !this.history_covers(event.position)
+                                            && this.accepts_pointer(event.position, window, cx);
                                         if reporting_drag || reporting_hover {
                                             this.report_mouse(
                                                 event.position,

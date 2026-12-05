@@ -23,6 +23,7 @@ use matou_native_core::hierarchy::cards::RemoveScope;
 use matou_native_core::hierarchy::{HierarchyResult, Scene, Task, Workspace as HierarchyWorkspace};
 use matou_native_core::link_routing::{LinkRejection, LinkSource, route_link};
 use matou_native_core::pty::LaunchProfile;
+use matou_native_core::session_graph::CardSortMode;
 use matou_native_core::sessions::{
     InterfaceLocale, LocalePreference, current_interface_locale, read_locale_preference,
 };
@@ -115,9 +116,9 @@ mod project_instructions;
 
 use crate::{
     carousel_motion::{
-        CardElevation, CardWidth, CarouselLayout, Curve, HOVER_RESTORE_DELAY_MS, Transition,
-        centered_scroll, focus_scroll_step, fully_visible_scroll, hover_restore_step,
-        new_card_scroll_step, new_card_scroll_target,
+        CardElevation, CardWidth, CarouselLayout, CarouselScrollSpace, Curve,
+        HOVER_RESTORE_DELAY_MS, Transition, browse_scroll, centered_scroll, focus_scroll_step,
+        fully_visible_scroll, hover_restore_step, new_card_scroll_step, new_card_scroll_target,
     },
     rename_input::{RenameInput, RenameInputEvent, trim_name},
     runtime_bridge::{
@@ -439,6 +440,76 @@ impl CardFocusAnchor {
     }
 }
 
+struct CardInteractionAnchor {
+    owner: String,
+    session_id: String,
+    scroll: f64,
+    rank: usize,
+    viewport_left: Pixels,
+    pointer: Point<Pixels>,
+    rebase: bool,
+}
+
+impl CardInteractionAnchor {
+    /// Keep the accepted click inside the card, starting at the click's scroll offset.
+    fn position(
+        &self,
+        viewport: Bounds<Pixels>,
+        card: (usize, f64, f64),
+        lift: Pixels,
+        radius: Pixels,
+    ) -> Option<(f64, Pixels)> {
+        if !viewport.contains(&self.pointer) || viewport.size.height <= px(20.) {
+            return None;
+        }
+        let base_top = viewport.top() + px(10.);
+        let height = viewport.size.height - px(20.);
+        // The lower edge is exclusive.
+        let margin = px(0.0625).min(height / 2.);
+        let lift = lift.clamp(
+            self.pointer.y - (base_top + height) + margin,
+            self.pointer.y - base_top,
+        );
+        let (rank, left, width) = card;
+        let mut bounds = Bounds::new(
+            point(
+                viewport.left() + px((left - self.scroll) as f32),
+                base_top + lift,
+            ),
+            size(px(width as f32), height),
+        );
+        if session_card_hit_with_radius(&bounds, self.pointer, radius) {
+            return Some((self.scroll, lift));
+        }
+        if rank != self.rank {
+            // When a real rank change would displace the click, keep the entire
+            // card where it was clicked if its new shape still fits there.
+            let mut reordered = bounds;
+            reordered.origin.x = viewport.left() + self.viewport_left;
+            if session_card_hit_with_radius(&reordered, self.pointer, radius) {
+                return Some((left - f64::from(f32::from(self.viewport_left)), lift));
+            }
+        }
+        let radius = radius.min(bounds.size.width / 2.).min(height / 2.);
+        let dy = ((bounds.top() + radius - self.pointer.y)
+            .max(self.pointer.y - (bounds.bottom() - radius)))
+        .clamp(px(0.), radius);
+        let radius = f32::from(radius);
+        let dy = f32::from(dy);
+        let inset = px(radius - (radius * radius - dy * dy).max(0.).sqrt());
+        // At the tip of a rounded corner the interval can collapse to a point.
+        let min = self.pointer.x - bounds.size.width + inset;
+        let max = self.pointer.x - inset;
+        // Flex slots use pixel-rounded edges. Keep the pointer one pixel inside.
+        let margin = px(1.).min((max - min) / 2.);
+        bounds.origin.x = bounds.left().clamp(min + margin, max - margin);
+        Some((
+            left - f64::from(f32::from(bounds.left() - viewport.left())),
+            lift,
+        ))
+    }
+}
+
 fn insert_card_after(order: &mut Vec<String>, session: &str, after: &str) {
     if session != after
         && let Some(card_index) = order.iter().position(|id| id == session)
@@ -522,6 +593,127 @@ fn reordered_cards(order: &[String], source: &str, target: usize) -> Option<Vec<
     Some(order)
 }
 
+const LEFT_CARD_FLIGHT_MS: f64 = 300.;
+const LEFT_CARD_HINT_MS: f64 = 180.;
+const LEFT_CARD_FLIGHT_LIMIT: usize = 3;
+const LEFT_CARD_TAB_WIDTH: f32 = 7.;
+
+#[derive(Default)]
+struct LeftCardCues {
+    viewport: Option<(Size<Pixels>, f64)>,
+    departures: HashMap<String, Bounds<Pixels>>,
+    flights: Vec<CardFlyCue>,
+    hint_since: Option<f64>,
+}
+
+struct CardFlyCue {
+    session_id: String,
+    title: String,
+    subtitle: String,
+    start: Bounds<Pixels>,
+    started_at: f64,
+}
+
+impl CardFlyCue {
+    fn element(&self, now: f64, radius: Pixels, palette: &ThemePalette) -> Div {
+        let time = ((now - self.started_at) / LEFT_CARD_FLIGHT_MS).clamp(0., 1.);
+        let progress = Curve::LeftCardFlight.ease(time) as f32;
+        let scale = 1. - 0.28 * progress;
+        let width = self.start.size.width * scale;
+        let end = px(LEFT_CARD_TAB_WIDTH) - width;
+        let left = self.start.left() + (end - self.start.left()) * progress;
+        let lift = px(12. * (std::f64::consts::PI * time).sin() as f32);
+        // Only styled elements in this layer. GPUI creates no pointer hitboxes for them.
+        div()
+            .absolute()
+            .left(left)
+            .top(self.start.top() - lift)
+            .w(width)
+            .h(self.start.size.height * scale)
+            .overflow_hidden()
+            .rounded(radius * scale)
+            .bg(rgba(palette.cards.background))
+            .border_1()
+            .border_color(rgba(palette.workspace.accent_line))
+            .opacity(1. - 0.88 * progress)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8. * scale))
+                    .p(px(12. * scale))
+                    .bg(rgba(palette.cards.header))
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(5. * scale))
+                            .size(px(6. * scale))
+                            .rounded_full()
+                            .bg(rgba(palette.workspace.accent)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13. * scale))
+                                    .text_color(rgba(palette.cards.title))
+                                    .child(self.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11. * scale))
+                                    .text_color(rgba(palette.workspace.muted))
+                                    .child(self.subtitle.clone()),
+                            ),
+                    ),
+            )
+            .children(workspace_wiring::wiring_probe_bounds(format!(
+                "left-card-flight-{}",
+                self.session_id
+            )))
+    }
+}
+
+fn left_card_hint(count: usize, left: Pixels, progress: f32, palette: &ThemePalette) -> [Div; 2] {
+    // GPUI rounds the layout before applying the fractional scroll offset.
+    let left = left.ceil();
+    [
+        div()
+            .absolute()
+            .left(left)
+            .top_0()
+            .w(px(LEFT_CARD_TAB_WIDTH))
+            .h_full()
+            .rounded_tr(px(5.))
+            .rounded_br(px(5.))
+            .bg(rgba(palette.workspace.accent))
+            .opacity(progress)
+            .children(workspace_wiring::wiring_probe_bounds(
+                "left-card-tab".into(),
+            )),
+        // The capsule sits in the viewport's bottom gutter, below the card bodies.
+        div()
+            .absolute()
+            .left(left + px(3. * (1. - progress)))
+            .bottom(px(-10.))
+            .h(px(10.))
+            .px(px(5.))
+            .rounded_full()
+            .bg(rgba(palette.workspace.accent_soft))
+            .text_color(rgba(palette.workspace.accent))
+            .text_size(px(10.))
+            .line_height(px(10.))
+            .opacity(progress)
+            .child(format!("‹{count}"))
+            .children(workspace_wiring::wiring_probe_bounds(format!(
+                "left-card-hint-{count}"
+            ))),
+    ]
+}
+
 struct CardMotion {
     width: Option<CardWidth>,
     reorder_shift: Transition,
@@ -574,7 +766,7 @@ impl CardMotion {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LevelFocusRequest {
-    Card,
+    Card(Option<u64>),
     CardOnReady,
     OpenChildren,
     ReturnParent,
@@ -600,6 +792,14 @@ fn measure_card_action<E: Styled + ParentElement>(button: E, actions: &CardActio
 
 /// The card's activation area uses a half-open rectangle with four rounded corners.
 pub fn session_card_hit(bounds: &Bounds<Pixels>, position: Point<Pixels>) -> bool {
+    session_card_hit_with_radius(bounds, position, CARD_RADIUS)
+}
+
+fn session_card_hit_with_radius(
+    bounds: &Bounds<Pixels>,
+    position: Point<Pixels>,
+    radius: Pixels,
+) -> bool {
     if position.x < bounds.left()
         || position.y < bounds.top()
         || position.x >= bounds.right()
@@ -609,7 +809,7 @@ pub fn session_card_hit(bounds: &Bounds<Pixels>, position: Point<Pixels>) -> boo
     }
     let width = bounds.size.width;
     let height = bounds.size.height;
-    let radius = CARD_RADIUS.min(width / 2.).min(height / 2.);
+    let radius = radius.min(width / 2.).min(height / 2.);
     let nearest_side = (position.x - bounds.left()).min(bounds.right() - position.x);
     let dx = f32::from((radius - nearest_side).max(px(0.)));
     let top_inset = radius - (position.y - bounds.top());
@@ -4108,9 +4308,9 @@ pub struct Workspace {
     pending_close: Option<String>,
     carousel_scroll: ScrollHandle,
     carousel_drag: Option<(Point<Pixels>, Pixels)>,
-    dynamic_card_sort: bool,
+    card_sort_mode: CardSortMode,
     card_sort_request_id: u64,
-    pending_card_sort: Option<(u64, bool)>,
+    pending_card_sort: Option<(u64, CardSortMode)>,
     // Keep the optimistic order through focus-only refreshes until Runtime publishes a graph.
     pending_card_order: bool,
     custom_card_widths: HashMap<String, f64>,
@@ -4125,7 +4325,10 @@ pub struct Workspace {
     #[cfg(debug_assertions)]
     motion_trace: Option<MotionTrace>,
     card_motion: HashMap<String, CardMotion>,
+    left_card_cues: LeftCardCues,
     card_focus_anchor: Option<CardFocusAnchor>,
+    card_interaction_anchor: Option<CardInteractionAnchor>,
+    carousel_scroll_space: CarouselScrollSpace,
     new_card_reveal: Option<NewCardReveal>,
     new_card_placements: Vec<NewCardPlacement>,
     focus_follow_until: Option<f64>,
@@ -4143,6 +4346,7 @@ pub struct Workspace {
     edge_cruising: bool,
     card_geometry: Vec<(String, f64, f64)>,
     drawn_session_count: usize,
+    drawn_card_radius: Pixels,
     carousel_mounted_terminals: HashSet<String>,
     geometry: HashMap<String, GeometryUpdate>,
     geometry_dirty: HashSet<String>,
@@ -4186,6 +4390,7 @@ pub struct Workspace {
     order: Vec<String>,
     focused: Option<String>,
     pending_focus: Option<(String, String)>,
+    card_focus_request_id: u64,
     pending_card_action: Option<(String, String)>,
     level_focus_request: Option<LevelFocusRequest>,
     copy_request_id: u64,
@@ -5368,7 +5573,7 @@ impl Workspace {
             pending_close: None,
             carousel_scroll: ScrollHandle::new(),
             carousel_drag: None,
-            dynamic_card_sort: true,
+            card_sort_mode: CardSortMode::default(),
             card_sort_request_id: 0,
             pending_card_sort: None,
             pending_card_order: false,
@@ -5384,7 +5589,10 @@ impl Workspace {
             #[cfg(debug_assertions)]
             motion_trace: open_motion_trace(),
             card_motion: HashMap::new(),
+            left_card_cues: LeftCardCues::default(),
             card_focus_anchor: None,
+            card_interaction_anchor: None,
+            carousel_scroll_space: CarouselScrollSpace::default(),
             new_card_reveal: None,
             new_card_placements: Vec::new(),
             focus_follow_until: None,
@@ -5402,6 +5610,7 @@ impl Workspace {
             edge_cruising: false,
             card_geometry: Vec::new(),
             drawn_session_count: 0,
+            drawn_card_radius: CARD_RADIUS,
             carousel_mounted_terminals: HashSet::new(),
             geometry: HashMap::new(),
             geometry_dirty: HashSet::new(),
@@ -5445,6 +5654,7 @@ impl Workspace {
             order: Vec::new(),
             focused: None,
             pending_focus: None,
+            card_focus_request_id: 0,
             pending_card_action: None,
             level_focus_request: None,
             copy_request_id: 0,
@@ -5561,7 +5771,7 @@ impl Workspace {
                 self.notifications.sound_library.snapshot(),
                 None,
             );
-            settings.configure_card_dynamic_sort(self.dynamic_card_sort);
+            settings.configure_card_sort_mode(self.displayed_card_sort_mode());
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
@@ -5706,8 +5916,8 @@ impl Workspace {
                         this.sync_notification_sound_settings(error, cx);
                     }
                 }
-                SettingsShellEvent::SetCardDynamicSort(enabled) => {
-                    this.set_card_dynamic_sort(*enabled, cx);
+                SettingsShellEvent::SetCardSortMode(mode) => {
+                    this.set_card_sort_mode(*mode, cx);
                 }
                 SettingsShellEvent::OpenProviderKeyPage(url) => {
                     this.open_external_link(
@@ -6794,6 +7004,16 @@ impl Workspace {
                 | Command::CloseScene { .. }
         );
         if changing_canvas
+            || matches!(
+                &command,
+                Command::FocusSession { .. }
+                    | Command::CreateShellSibling { .. }
+                    | Command::ForkSession { .. }
+            )
+        {
+            self.cancel_pending_protected_click();
+        }
+        if changing_canvas
             || matches!(&command, Command::FocusSession { scene_id, .. }
                 if Some(scene_id.as_str()) != self.active_scene_id())
         {
@@ -6866,8 +7086,10 @@ impl Workspace {
                 }
             }
             Err(_) => {
-                self.pending_focus = None;
-                self.level_focus_request = None;
+                if !self.has_pending_protected_click() {
+                    self.pending_focus = None;
+                    self.level_focus_request = None;
+                }
                 // Offline/reconnecting rejection is expected; do not stack a fault per key.
                 cx.notify();
             }
@@ -7007,6 +7229,7 @@ impl Workspace {
     }
 
     fn retire_transport(&mut self, generation: u64, cx: &mut Context<Self>) {
+        self.left_card_cues = LeftCardCues::default();
         if let Some(recovery) = &mut self.database_recovery {
             recovery.disconnect();
         }
@@ -7021,9 +7244,7 @@ impl Workspace {
         self.retire_wiring_commands(cx);
         self.cancel_card_drag(cx);
         self.pending_card_order = false;
-        if let Some((_, previous)) = self.pending_card_sort.take() {
-            self.configure_card_dynamic_sort(previous, cx);
-        }
+        self.cancel_pending_card_sort(cx);
         self.environment_actions.clear();
         self.transport_connected = false;
         self.domain_ready = false;
@@ -7049,12 +7270,19 @@ impl Workspace {
         self.pending_geometry = None;
         self.geometry_writes.clear();
         self.last_geometry_write.clear();
-        if self.level_focus_request != Some(LevelFocusRequest::CardOnReady) {
-            self.pending_focus = None;
-            self.level_focus_request = None;
+        if self.has_pending_protected_click() {
+            self.level_focus_request = Some(LevelFocusRequest::CardOnReady);
+            let saved_scene = self.pending_focus.as_ref().map(|(scene, _)| scene);
+            self.level_parent_by_scene
+                .retain(|scene, _| Some(scene) == saved_scene);
+        } else {
+            if self.level_focus_request != Some(LevelFocusRequest::CardOnReady) {
+                self.pending_focus = None;
+                self.level_focus_request = None;
+            }
+            self.level_parent_by_scene.clear();
         }
         self.pending_card_action = None;
-        self.level_parent_by_scene.clear();
         self.refresh_level(cx);
         self.pending_close = None;
         self.creating_workspace = false;
@@ -7331,6 +7559,7 @@ impl Workspace {
                 self.reconcile_permission_overlay(window, cx);
                 self.fail_pending_loader_commands(message.clone());
                 self.retire_wiring_commands(cx);
+                self.cancel_pending_card_sort(cx);
                 self.transport_fault = Some((generation, message));
                 cx.notify();
                 return;
@@ -7393,6 +7622,7 @@ impl Workspace {
                 }
                 self.transport_connected = matches!(phase, ConnectionPhase::Ready);
                 if !self.transport_connected {
+                    self.cancel_pending_card_sort(cx);
                     if matches!(self.dialog, Some(TabDialog::EndStorageProcess { .. })) {
                         self.close_dialog(window, cx);
                     }
@@ -7417,7 +7647,7 @@ impl Workspace {
                         ConnectionPhase::Stopped | ConnectionPhase::Blocked(_)
                     ) && matches!(
                         self.level_focus_request,
-                        Some(LevelFocusRequest::Card | LevelFocusRequest::CardOnReady)
+                        Some(LevelFocusRequest::Card(_) | LevelFocusRequest::CardOnReady)
                     ) {
                         self.pending_focus = None;
                         self.level_focus_request = None;
@@ -7459,7 +7689,7 @@ impl Workspace {
                 self.database_recovery = None;
                 if matches!(
                     self.level_focus_request,
-                    Some(LevelFocusRequest::Card | LevelFocusRequest::CardOnReady)
+                    Some(LevelFocusRequest::Card(_) | LevelFocusRequest::CardOnReady)
                 ) {
                     self.pending_focus = None;
                     self.level_focus_request = None;
@@ -7513,6 +7743,45 @@ impl Workspace {
                     }
                 }
             }
+            Event::CardFocusFailed {
+                request_id,
+                message,
+            } if self.pending_card_focus_request() == Some(request_id) => {
+                self.level_focus_request = Some(LevelFocusRequest::Card(None));
+                self.card_interaction_anchor = None;
+                if self.carousel_scroll_space.has_padding() {
+                    self.card_focus_anchor = None;
+                    let now = self.motion_clock.elapsed().as_secs_f64() * 1000.;
+                    self.focus_follow_until = Some(now + 440.);
+                }
+                if self
+                    .pending_focus
+                    .as_ref()
+                    .and_then(|(_, id)| self.terminals.get(id))
+                    .is_some_and(|terminal| terminal.read(cx).focus.is_focused(window))
+                {
+                    let terminal = self
+                        .focused
+                        .as_deref()
+                        .filter(|id| {
+                            !self.is_stopped_session(id)
+                                && !self.wiring.is_detached(id)
+                                && !self.recovery_blocked(id)
+                                && !self.provider_restore_hides_terminal(id)
+                        })
+                        .and_then(|id| self.terminals.get(id));
+                    if let Some(terminal) = terminal {
+                        window.focus(&terminal.read(cx).focus);
+                    } else {
+                        window.blur();
+                    }
+                }
+                Event::NavigationFailed {
+                    message,
+                    attempted_focus: self.pending_focus.clone(),
+                }
+            }
+            Event::CardFocusFailed { .. } => return,
             Event::ReadOnlyQueryResult { request_id, result } => {
                 if self
                     .dag_read_only_request
@@ -7574,21 +7843,23 @@ impl Workspace {
                 }
                 return;
             }
-            Event::CardDynamicSortResult {
+            Event::CardDynamicSortResult { .. } => return,
+            Event::CardSortModeResult {
                 request_id,
-                enabled,
+                mode,
                 error,
             } => {
-                if let Some((pending, previous)) = self.pending_card_sort
-                    && request_id == pending
+                if self
+                    .pending_card_sort
+                    .is_some_and(|(pending, _)| pending == request_id)
                 {
                     self.pending_card_sort = None;
                     if let Some(error) = error {
                         eprintln!("Save session card sorting: {error}");
-                        self.configure_card_dynamic_sort(previous, cx);
+                        self.update_card_sort_selection(cx);
                         self.show_card_sort_save_error(cx);
                     } else {
-                        self.configure_card_dynamic_sort(enabled, cx);
+                        self.configure_card_sort_mode(mode, cx);
                     }
                 }
                 return;
@@ -7627,7 +7898,9 @@ impl Workspace {
                 self.creating_workspace = false;
             }
             Event::DatabaseRecoveryRequired(_) => {}
-            Event::ReadOnlyReady { .. } | Event::ReadOnlyQueryResult { .. } => unreachable!(),
+            Event::ReadOnlyReady { .. }
+            | Event::ReadOnlyQueryResult { .. }
+            | Event::CardFocusFailed { .. } => unreachable!(),
             Event::Workspaces(workspaces) => {
                 if self.notifications.mark_read(|entry| {
                     entry.workspace_id.as_ref().is_some_and(|id| {
@@ -7789,18 +8062,20 @@ impl Workspace {
                 }
                 let focus_changed = self.focused != next_focus;
                 let initializing = self.hierarchy.is_none();
+                let card_focus_reply = graph["cardFocusRequestId"].as_u64();
                 let focus_confirmed = self.level_focus_request
                     != Some(LevelFocusRequest::CardOnReady)
+                    && card_focus_reply == self.pending_card_focus_request()
                     && self.pending_focus.as_ref().is_some_and(|(scene, session)| {
                         Some(scene) == next_scene && Some(session) == next_focus.as_ref()
                     });
-                let card_focus_confirmed =
-                    focus_confirmed && self.level_focus_request == Some(LevelFocusRequest::Card);
+                let card_focus_confirmed = focus_confirmed
+                    && matches!(self.level_focus_request, Some(LevelFocusRequest::Card(_)));
                 let level_focus_request = if scene_changed || focus_confirmed {
                     self.pending_focus = None;
-                    self.level_focus_request
-                        .take()
-                        .filter(|request| focus_confirmed && *request != LevelFocusRequest::Card)
+                    self.level_focus_request.take().filter(|request| {
+                        focus_confirmed && !matches!(request, LevelFocusRequest::Card(_))
+                    })
                 } else {
                     None
                 };
@@ -7843,7 +8118,12 @@ impl Workspace {
                             && matches!(&self.dialog, Some(TabDialog::Branch(state))
                                 if state.submitting && graph["forkSessionResult"]["submissionKey"] == state.submission_key)
                     });
-                if scene_changed || (focus_changed && !card_focus_confirmed && !created_focus) {
+                if scene_changed
+                    || (focus_changed
+                        && !card_focus_confirmed
+                        && !created_focus
+                        && self.pending_card_focus_request().is_none())
+                {
                     let at = self.motion_clock.elapsed().as_secs_f64() * 1000.;
                     self.focus_follow_until = Some(at + 440.);
                     self.hovered = None;
@@ -7971,14 +8251,28 @@ impl Workspace {
                     self.restore_split_focus(cx);
                 }
                 if fresh_ready && self.level_focus_request == Some(LevelFocusRequest::CardOnReady) {
+                    let protected = self.has_pending_protected_click();
+                    let compatible_canvas = !protected
+                        || (!self.wiring.board_open && self.active_split_tree().is_none());
                     self.level_focus_request = None;
                     if let Some((scene_id, session_id)) = self.pending_focus.take()
+                        && compatible_canvas
                         && self.active_scene_id() == Some(scene_id.as_str())
                         && self.active_path_valid()
                         && self.order.contains(&session_id)
                         && !self.is_stopped_session(&session_id)
+                        && (!protected || !self.wiring.is_detached(&session_id))
                     {
-                        self.send_card_focus(&scene_id, &session_id, cx);
+                        let needs_focus =
+                            !protected || self.focused.as_deref() != Some(session_id.as_str());
+                        if needs_focus
+                            && !self.send_clicked_card_focus(&scene_id, &session_id, cx)
+                            && protected
+                        {
+                            // A second disconnection can race this Ready.
+                            self.pending_focus = Some((scene_id, session_id));
+                            self.level_focus_request = Some(LevelFocusRequest::CardOnReady);
+                        }
                     }
                     self.refresh_level(cx);
                 }
@@ -8046,6 +8340,13 @@ impl Workspace {
                 }
             }
             Event::ScenesDisposed(ids) => {
+                if self
+                    .pending_focus
+                    .as_ref()
+                    .is_some_and(|(_, id)| ids.contains(id))
+                {
+                    self.cancel_pending_protected_click();
+                }
                 // The replacement graph may arrive on a later frame. Drop these
                 // cards from the layout before removing their view state.
                 self.order.retain(|id| !ids.contains(id));
@@ -8192,12 +8493,15 @@ impl Workspace {
                     self.pending_card_action = None;
                     self.pending_close = None;
                 }
-                if attempted_focus.is_some() && self.pending_focus == attempted_focus {
+                if attempted_focus.is_some()
+                    && self.pending_card_focus_request().is_none()
+                    && self.pending_focus == attempted_focus
+                {
                     self.pending_focus = None;
                     let request = self.level_focus_request.take();
                     if matches!(
                         request,
-                        Some(LevelFocusRequest::Card | LevelFocusRequest::CardOnReady)
+                        Some(LevelFocusRequest::Card(_) | LevelFocusRequest::CardOnReady)
                     ) {
                         self.refresh_level(cx);
                     }
@@ -8735,9 +9039,20 @@ impl Workspace {
             let disabled = !self.active_path_valid();
             let theme = self.theme_palette().terminal;
             let owner = cx.weak_entity();
+            let pointer_owner = owner.clone();
+            let pointer_card = id.to_owned();
             let terminal = cx.new(|cx| {
                 let mut surface = TerminalSurface::new(cx)
                     .with_canvas_inset(self.main_theme_window)
+                    .with_canvas_pointer_filter(move |position, cx| {
+                        pointer_owner.upgrade().is_some_and(|workspace| {
+                            let workspace = workspace.read(cx);
+                            workspace.card_sort_mode != CardSortMode::KeepInteractionPosition
+                                || workspace.active_split_tree().is_some()
+                                || workspace.carousel_hit(position, false).as_deref()
+                                    == Some(&pointer_card)
+                        })
+                    })
                     .with_link_handler(move |url, window, cx| {
                         // Terminal output can contain either a reference or an OAuth link.
                         let source = if matches!(
@@ -9130,9 +9445,64 @@ impl Workspace {
         );
         let sent = self.pending_focus.is_some();
         if sent {
-            self.level_focus_request = Some(LevelFocusRequest::Card);
+            self.level_focus_request = Some(LevelFocusRequest::Card(None));
         }
         sent
+    }
+
+    fn send_clicked_card_focus(
+        &mut self,
+        scene_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.card_sort_mode != CardSortMode::KeepInteractionPosition
+            || self.read_only.is_some()
+            || self.active_split_tree().is_some()
+        {
+            return self.send_card_focus(scene_id, session_id, cx);
+        }
+        self.card_focus_request_id += 1;
+        let request_id = self.card_focus_request_id;
+        let command = Command::FocusSessionCard {
+            scene_id: scene_id.to_owned(),
+            session_id: session_id.to_owned(),
+            request_id,
+        };
+        if self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_err()
+        {
+            return false;
+        }
+        self.pending_focus = Some((scene_id.to_owned(), session_id.to_owned()));
+        self.level_focus_request = Some(LevelFocusRequest::Card(Some(request_id)));
+        true
+    }
+
+    fn has_pending_protected_click(&self) -> bool {
+        self.card_sort_mode == CardSortMode::KeepInteractionPosition
+            && self.pending_focus.is_some()
+            && matches!(
+                self.level_focus_request,
+                Some(LevelFocusRequest::Card(Some(_)) | LevelFocusRequest::CardOnReady)
+            )
+    }
+
+    fn cancel_pending_protected_click(&mut self) {
+        if self.has_pending_protected_click() {
+            self.pending_focus = None;
+            self.level_focus_request = None;
+            self.card_interaction_anchor = None;
+        }
+    }
+
+    fn pending_card_focus_request(&self) -> Option<u64> {
+        match self.level_focus_request {
+            Some(LevelFocusRequest::Card(request_id)) => request_id,
+            _ => None,
+        }
     }
 
     fn activate_session_card(&mut self, session_id: &str, window: &Window, cx: &mut Context<Self>) {
@@ -9173,7 +9543,7 @@ impl Workspace {
             && (!self.domain_ready
                 || !self.transport_connected
                 || self.commands.connection() != (self.runtime_generation, ConnectionPhase::Ready));
-        let sent = !wait_for_ready && self.send_card_focus(&scene_id, session_id, cx);
+        let sent = !wait_for_ready && self.send_clicked_card_focus(&scene_id, session_id, cx);
         if can_defer && !sent {
             if let Some(update) = self.pending_geometry.take() {
                 self.reconnect_geometry.insert(update.owner_key);
@@ -9190,8 +9560,67 @@ impl Workspace {
         cx.notify();
     }
 
+    fn capture_card_interaction(
+        &mut self,
+        session_id: &str,
+        pointer: Point<Pixels>,
+        drawn: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.card_sort_mode != CardSortMode::KeepInteractionPosition
+            || self.level_focus() != Some(session_id)
+            || self.active_split_tree().is_some()
+            || self.wiring.is_detached(session_id)
+            || !self.carousel_scroll.bounds().contains(&pointer)
+            || !session_card_hit_with_radius(&drawn, pointer, self.drawn_card_radius)
+        {
+            return;
+        }
+        let Some(owner) = self.carousel_owner.clone() else {
+            return;
+        };
+        let Some(rank) = self
+            .card_geometry
+            .iter()
+            .position(|(id, _, _)| id == session_id)
+        else {
+            return;
+        };
+        // The click takes over even when it lands on the card being revealed.
+        self.new_card_reveal = None;
+        let viewport_left = drawn.left() - self.carousel_scroll.bounds().left();
+        let rebase = self
+            .card_interaction_anchor
+            .as_ref()
+            .is_none_or(|current| current.rebase || current.session_id != session_id);
+        self.card_interaction_anchor = Some(CardInteractionAnchor {
+            owner,
+            session_id: session_id.to_owned(),
+            scroll: self.carousel_logical_scroll(),
+            rank,
+            viewport_left,
+            pointer,
+            rebase,
+        });
+        self.capture_card_focus_anchor(session_id, CardFocusAnchorIntent::KeepFocusVisible);
+        self.stop_edge_browse(true);
+        self.hover_baseline = None;
+        self.hover_restore_at = None;
+        self.hover_follow_until = None;
+        cx.notify();
+    }
+
+    fn carousel_logical_scroll(&self) -> f64 {
+        self.carousel_scroll_space
+            .logical_scroll(f64::from(f32::from(self.carousel_scroll.offset().x)))
+    }
+
+    fn carousel_drag_offset(&self) -> Pixels {
+        px(-self.carousel_logical_scroll() as f32)
+    }
+
     fn capture_card_focus_anchor(&mut self, id: &str, intent: CardFocusAnchorIntent) {
-        if self.dynamic_card_sort
+        if self.card_sort_mode.is_dynamic()
             && self.carousel_owner.is_some()
             && self.active_split_tree().is_none()
             && !self.wiring.board_open
@@ -9204,8 +9633,8 @@ impl Workspace {
                 .map_or(px(0.), |motion| motion.drawn_shift);
             self.card_focus_anchor = Some(CardFocusAnchor {
                 session_id: id.to_owned(),
-                viewport_offset: left
-                    + f64::from(f32::from(shift + self.carousel_scroll.offset().x)),
+                viewport_offset: left + f64::from(f32::from(shift))
+                    - self.carousel_logical_scroll(),
                 intent,
             });
         }
@@ -9219,22 +9648,25 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let viewport = self.carousel_viewport_width(window);
-        let maximum = self
-            .card_geometry
-            .last()
-            .map(|(_, left, width)| (left + width + 10. - viewport).max(0.))
-            .unwrap_or(0.);
+        let maximum = (self.carousel_content_width() - viewport).max(0.);
         let left = focused
             .as_ref()
             .and_then(|id| self.card_geometry.iter().find(|(card, _, _)| card == id))
             .map(|(_, left, _)| *left);
         self.save_geometry(
-            f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., maximum),
+            self.carousel_logical_scroll(),
+            maximum,
             left,
             focused,
             continuous,
             cx,
         );
+    }
+
+    fn carousel_content_width(&self) -> f64 {
+        self.card_geometry
+            .last()
+            .map_or(20., |(_, left, width)| left + width + 10.)
     }
 
     fn carousel_viewport_width(&self, window: &Window) -> f64 {
@@ -9244,43 +9676,58 @@ impl Workspace {
         f64::from(f32::from(width.max(px(0.))))
     }
 
-    fn configure_card_dynamic_sort(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.dynamic_card_sort == enabled {
-            return;
-        }
-        self.dynamic_card_sort = enabled;
-        if enabled && self.card_reorder_drag.is_some() {
-            self.cancel_card_drag(cx);
-        }
+    fn displayed_card_sort_mode(&self) -> CardSortMode {
+        self.pending_card_sort
+            .map_or(self.card_sort_mode, |(_, mode)| mode)
+    }
+
+    fn update_card_sort_selection(&self, cx: &mut Context<Self>) {
         if let Some((settings, _)) = &self.settings {
+            let mode = self.displayed_card_sort_mode();
             settings.update(cx, |settings, cx| {
-                settings.configure_card_dynamic_sort(enabled);
+                settings.configure_card_sort_mode(mode);
                 cx.notify();
             });
         }
+    }
+
+    fn cancel_pending_card_sort(&mut self, cx: &mut Context<Self>) {
+        if self.pending_card_sort.take().is_some() {
+            self.update_card_sort_selection(cx);
+        }
+    }
+
+    fn configure_card_sort_mode(&mut self, mode: CardSortMode, cx: &mut Context<Self>) {
+        if mode != self.card_sort_mode {
+            self.left_card_cues = LeftCardCues::default();
+            self.cancel_pending_protected_click();
+            self.card_interaction_anchor = None;
+        }
+        self.card_sort_mode = mode;
+        if mode.is_dynamic() && self.card_reorder_drag.is_some() {
+            self.cancel_card_drag(cx);
+        }
+        self.update_card_sort_selection(cx);
         cx.notify();
     }
 
-    fn set_card_dynamic_sort(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    fn set_card_sort_mode(&mut self, mode: CardSortMode, cx: &mut Context<Self>) {
         if self.read_only.is_some()
             || self.pending_card_sort.is_some()
-            || self.dynamic_card_sort == enabled
+            || self.card_sort_mode == mode
         {
             return;
         }
         self.card_sort_request_id += 1;
         let request_id = self.card_sort_request_id;
-        let command = Command::SetCardDynamicSort {
-            request_id,
-            enabled,
-        };
+        let command = Command::SetCardSortMode { request_id, mode };
         if self
             .commands
             .send_at(self.runtime_generation, command)
             .is_ok()
         {
-            self.pending_card_sort = Some((request_id, self.dynamic_card_sort));
-            self.configure_card_dynamic_sort(enabled, cx);
+            self.pending_card_sort = Some((request_id, mode));
+            self.update_card_sort_selection(cx);
         } else {
             self.show_card_sort_save_error(cx);
         }
@@ -9384,7 +9831,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button != MouseButton::Left || !self.can_drag_card_layout(id, window) {
+        if event.button != MouseButton::Left
+            || !self.can_drag_card_layout(id, window)
+            || (self.card_sort_mode == CardSortMode::KeepInteractionPosition
+                && self
+                    .carousel_hit(event.position, false)
+                    .is_some_and(|card| card != id))
+        {
             return;
         }
         window.prevent_default();
@@ -9412,7 +9865,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.dynamic_card_sort || self.has_card_drag() || !self.can_drag_card_layout(id, window)
+        if self.card_sort_mode.is_dynamic()
+            || self.has_card_drag()
+            || !self.can_drag_card_layout(id, window)
         {
             return false;
         }
@@ -9533,7 +9988,7 @@ impl Workspace {
             }
             Some(CardReorderDrag::Active { session_id, .. }) => {
                 let target = self.card_reorder_index(event.position);
-                if !self.dynamic_card_sort
+                if !self.card_sort_mode.is_dynamic()
                     && self.can_drag_card_layout(&session_id, window)
                     && let Some(order) = reordered_cards(&self.order, &session_id, target)
                     && let Some(scene_id) = self.active_scene_id()
@@ -9573,7 +10028,13 @@ impl Workspace {
     }
 
     fn resize_card_at(&self, position: Point<Pixels>, window: &Window) -> Option<String> {
+        let hit = (self.card_sort_mode == CardSortMode::KeepInteractionPosition)
+            .then(|| self.carousel_hit(position, false))
+            .flatten();
         self.drawn_session_cards().find_map(|(index, id)| {
+            if hit.as_deref().is_some_and(|card| card != id) {
+                return None;
+            }
             let card = self.carousel_slot_bounds(index, id)?;
             let edge = Bounds::new(
                 point(card.right() - px(4.), card.top()),
@@ -9609,7 +10070,7 @@ impl Workspace {
 
     fn card_drag_feedback(&self, viewport: f64, palette: &ThemePalette) -> Option<Div> {
         let bounds = self.carousel_scroll.bounds();
-        let offset = self.carousel_scroll.offset().x;
+        let offset = self.carousel_drag_offset();
         let accent = rgba(palette.workspace.accent);
         let width = px(220.).min((px(viewport as f32) - px(16.)).max(px(0.)));
         let pill = || {
@@ -9744,7 +10205,7 @@ impl Workspace {
             let Some(bounds) = self.carousel_slot_bounds(index, id) else {
                 continue;
             };
-            if session_card_hit(&bounds, position) {
+            if session_card_hit_with_radius(&bounds, position, self.drawn_card_radius) {
                 let elevation = self.card_motion[id].shadow_target;
                 if hit.is_none_or(|(current, _)| elevation >= current) {
                     hit = Some((elevation, id));
@@ -9814,7 +10275,7 @@ impl Workspace {
     }
 
     fn place_revealed_card(&mut self, previous_focus: Option<&str>) {
-        if !self.dynamic_card_sort || self.active_split_tree().is_some() {
+        if !self.card_sort_mode.is_dynamic() || self.active_split_tree().is_some() {
             return;
         }
         let Some(reveal) = self.new_card_reveal.as_mut().filter(|reveal| {
@@ -9871,7 +10332,8 @@ impl Workspace {
 
     fn save_geometry(
         &mut self,
-        scroll: f64,
+        logical_scroll: f64,
+        maximum: f64,
         focused_left: Option<f64>,
         focused: Option<String>,
         continuous: bool,
@@ -9881,7 +10343,8 @@ impl Workspace {
             return;
         };
         let owner_key = session_levels::owner_key(&scene.id, self.level_parent());
-        let mut geometry = serde_json::json!({"scrollLeft":scroll});
+        let scroll = logical_scroll.clamp(0., maximum);
+        let mut geometry = serde_json::json!({"scrollLeft": scroll});
         if let Some(id) = &focused {
             geometry["focusedSessionId"] = id.clone().into();
             if let Some(left) = focused_left {
@@ -9985,10 +10448,16 @@ impl Workspace {
         let delta = event.delta.pixel_delta(px(16.));
         let horizontal = event.modifiers.shift || delta.x.abs() >= delta.y.abs();
         let compact = self.carousel_viewport_width(window) < 720. || self.read_only.is_some();
+        let hit = (self.card_sort_mode == CardSortMode::KeepInteractionPosition)
+            .then(|| self.carousel_hit(event.position, false));
         let over_terminal = self
             .carousel_mounted_terminals
             .iter()
             .filter(|id| !compact || self.level_focus() == Some(id.as_str()))
+            .filter(|id| {
+                hit.as_ref()
+                    .is_none_or(|hit| hit.as_deref() == Some(id.as_str()))
+            })
             .any(|id| {
                 self.terminals
                     .get(id)
@@ -10006,7 +10475,7 @@ impl Workspace {
             return;
         }
         self.move_carousel(
-            self.carousel_scroll.offset().x + amount,
+            self.carousel_drag_offset() + amount,
             event.position,
             window,
             cx,
@@ -10021,22 +10490,26 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.left_card_cues.departures.clear();
         self.cancel_new_card_reveal();
+        self.card_interaction_anchor = None;
         self.stop_edge_browse(true);
         self.restore_geometry = false;
         self.focus_follow_until = None;
         self.hover_follow_until = None;
         self.hover_baseline = None;
         self.hover_restore_at = None;
-        let max_scroll = self
-            .card_geometry
-            .last()
-            .map(|(_, left, width)| left + width + 10. - self.carousel_viewport_width(window))
-            .unwrap_or(0.)
-            .max(0.);
-        let next = f64::from(f32::from(offset)).clamp(-max_scroll, 0.);
+        let max_scroll =
+            (self.carousel_content_width() - self.carousel_viewport_width(window)).max(0.);
+        let wanted = -f64::from(f32::from(offset));
+        let next = if self.card_sort_mode == CardSortMode::KeepInteractionPosition {
+            browse_scroll(wanted, self.carousel_logical_scroll(), max_scroll)
+        } else {
+            wanted.clamp(0., max_scroll)
+        };
+        let native = self.carousel_scroll_space.native_offset(next);
         self.carousel_scroll
-            .set_offset(point(px(next as f32), px(0.)));
+            .set_offset(point(px(native as f32), px(0.)));
         if let Some(id) = self.level_focus().map(str::to_owned) {
             self.capture_card_focus_anchor(&id, CardFocusAnchorIntent::Browse);
         }
@@ -10076,7 +10549,24 @@ impl Workspace {
     }
 
     fn nearest_hidden_card(&self, direction: i8, viewport_width: f64) -> Option<String> {
-        let scroll = f64::from(-f32::from(self.carousel_scroll.offset().x));
+        if self.card_sort_mode == CardSortMode::KeepInteractionPosition {
+            let viewport = self.carousel_scroll.bounds();
+            let hidden = |(index, id)| {
+                let card = self.carousel_slot_bounds(index, id)?;
+                let edge = if direction < 0 {
+                    (card.left() < viewport.left() + px(9.5)).then_some(card.right())
+                } else {
+                    (card.right() > viewport.right() - px(9.5)).then_some(-card.left())
+                }?;
+                Some((edge, id))
+            };
+            return self
+                .drawn_session_cards()
+                .filter_map(hidden)
+                .max_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(_, id)| id.to_owned());
+        }
+        let scroll = self.carousel_logical_scroll();
         if direction < 0 {
             self.card_geometry
                 .iter()
@@ -10153,6 +10643,11 @@ impl Workspace {
             .filter(|id| self.card_geometry.iter().any(|(card, _, _)| card == id))
             .or_else(|| self.nearest_hidden_card(self.edge_direction, viewport_width));
         if let Some(id) = target {
+            if self.card_interaction_anchor.take().is_some()
+                && let Some(focus) = self.level_focus().map(str::to_owned)
+            {
+                self.capture_card_focus_anchor(&focus, CardFocusAnchorIntent::Browse);
+            }
             // Dwelling at an edge is navigation intent: unlike ordinary
             // preview, this new position remains after pointer exit.
             self.hover_baseline = None;
@@ -10193,7 +10688,10 @@ impl Workspace {
                 &serde_json::json!({"kind":"hover","at":now,"session":self.hovered,"baseline":self.hover_baseline}),
             );
         }
-        if self.card_focus_anchor.is_some() && self.edge_cruising {
+        if self.card_interaction_anchor.is_some()
+            || (self.card_focus_anchor.is_some() && self.edge_cruising)
+        {
+            // Keep ordinary preview width separate from explicit edge scrolling.
             // Cruising owns its target and leaves the viewport at its new position.
             cx.notify();
             return;
@@ -10210,8 +10708,12 @@ impl Workspace {
                 } else {
                     self.focus_follow_until = None;
                     if !self.edge_blocked || self.card_focus_anchor.is_none() {
-                        self.hover_baseline
-                            .get_or_insert(f64::from(-f32::from(self.carousel_scroll.offset().x)));
+                        self.hover_baseline.get_or_insert(
+                            self.carousel_scroll_space
+                                .logical_scroll(f64::from(f32::from(
+                                    self.carousel_scroll.offset().x,
+                                ))),
+                        );
                     }
                 }
                 self.hover_follow_until = if self.edge_blocked {
@@ -10222,17 +10724,6 @@ impl Workspace {
             }
         }
         cx.notify();
-    }
-
-    fn apply_hover_scroll(&mut self, next: f64, maximum: f64, focus_left: Option<f64>) {
-        let offset = px(-next.clamp(0., maximum) as f32);
-        if self.carousel_scroll.offset().x != offset {
-            self.carousel_scroll.set_offset(point(offset, px(0.)));
-            if let (Some(anchor), Some(left)) = (&mut self.card_focus_anchor, focus_left) {
-                let actual = f64::from(-f32::from(self.carousel_scroll.offset().x));
-                anchor.viewport_offset = left - actual;
-            }
-        }
     }
 
     fn active_path_valid(&self) -> bool {
@@ -13617,9 +14108,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = graph
-            .as_object_mut()
-            .and_then(|object| object.remove("forkSessionResult"));
+        let result = graph.as_object_mut().and_then(|object| {
+            object.remove("cardFocusRequestId");
+            object.remove("forkSessionResult")
+        });
         let permission_results = graph
             .as_object_mut()
             .and_then(|object| object.remove("providerPermissionModeResults"));
@@ -13631,10 +14123,19 @@ impl Workspace {
             &self.graph,
             &graph,
         );
-        if self.pending_card_sort.is_none()
-            && let Some(enabled) = graph["dynamicCardSort"].as_bool()
-        {
-            self.configure_card_dynamic_sort(enabled, cx);
+        if self.pending_card_sort.is_none() {
+            let mode = CardSortMode::from_json(&graph["cardSortMode"]).or_else(|| {
+                // A legacy projection cannot describe a previously confirmed third mode.
+                graph["dynamicCardSort"]
+                    .as_bool()
+                    .filter(|_| self.card_sort_mode != CardSortMode::KeepInteractionPosition)
+                    .map(CardSortMode::from_dynamic)
+            });
+            if let Some(mode) = mode
+                && mode != self.card_sort_mode
+            {
+                self.configure_card_sort_mode(mode, cx);
+            }
         }
         self.custom_card_widths = session_levels::nodes(&graph)
             .iter()
@@ -15417,6 +15918,9 @@ impl Workspace {
             _ => unreachable!("expected a session card action"),
         };
         let target = (scene_id.clone(), session_id.clone());
+        if self.pending_focus.as_ref() == Some(&target) {
+            self.cancel_pending_protected_click();
+        }
         if self
             .commands
             .send_at(self.runtime_generation, command)
@@ -15650,13 +16154,24 @@ impl Workspace {
         let card_focus = self.pending_focus.as_ref().filter(|(scene_id, id)| {
             matches!(
                 self.level_focus_request,
-                Some(LevelFocusRequest::Card | LevelFocusRequest::CardOnReady)
+                Some(LevelFocusRequest::Card(_) | LevelFocusRequest::CardOnReady)
             ) && self.active_scene_id() == Some(scene_id.as_str())
                 && self.order.contains(id)
                 && !self.is_stopped_session(id)
         });
         card_focus
             .map(|(_, id)| id)
+            .or_else(|| {
+                self.card_interaction_anchor
+                    .as_ref()
+                    .filter(|anchor| {
+                        !self.transport_connected
+                            && self.carousel_owner.as_ref() == Some(&anchor.owner)
+                            && self.order.contains(&anchor.session_id)
+                            && !self.is_stopped_session(&anchor.session_id)
+                    })
+                    .map(|anchor| &anchor.session_id)
+            })
             .or(self.focused.as_ref())
             .filter(|id| self.order.contains(id))
             .or_else(|| self.order.first())
@@ -15751,7 +16266,17 @@ impl Workspace {
                 .filter_map(|node| node["sessionId"].as_str().map(str::to_owned))
                 .collect();
         }
+        if owner_changed
+            || self.pending_focus.as_ref().is_some_and(|(_, id)| {
+                !self.order.contains(id)
+                    || self.is_stopped_session(id)
+                    || self.wiring.is_detached(id)
+            })
+        {
+            self.cancel_pending_protected_click();
+        }
         if owner_changed {
+            self.left_card_cues = LeftCardCues::default();
             self.flush_geometry(cx);
             // A child fork can already be armed for the incoming level.
             let reveal = self
@@ -15761,6 +16286,8 @@ impl Workspace {
             self.cancel_new_card_reveal();
             self.carousel_owner = owner;
             self.card_focus_anchor = None;
+            self.card_interaction_anchor = None;
+            self.carousel_scroll_space = CarouselScrollSpace::default();
             self.new_card_placements.clear();
             self.new_card_reveal = reveal;
             self.restore_geometry = true;
@@ -15797,7 +16324,7 @@ impl Workspace {
         if self.sync_split_layout() && !owner_changed && self.pending_focus.is_none() {
             self.restore_split_focus(cx);
         }
-        if !self.dynamic_card_sort || self.active_split_tree().is_some() {
+        if !self.card_sort_mode.is_dynamic() || self.active_split_tree().is_some() {
             self.new_card_placements.clear();
         } else {
             let nodes = session_levels::nodes(&self.graph);
@@ -22066,8 +22593,20 @@ impl Render for Workspace {
         if in_split && self.new_card_in_order() {
             self.new_card_reveal = None;
         }
+        let keep_position = self.card_sort_mode == CardSortMode::KeepInteractionPosition
+            && !in_split
+            && !self.wiring.board_open
+            && !self.order.is_empty();
+        let radius = session_card_radius(&skin);
+        let hit_radius = if keep_position { radius } else { CARD_RADIUS };
+        self.drawn_card_radius = hit_radius;
+        let mounting_carousel = keep_position && self.card_geometry.is_empty();
         let revealing_new_card = self.new_card_in_order();
         if revealing_new_card {
+            if keep_position {
+                self.card_interaction_anchor = None;
+                self.card_focus_anchor = None;
+            }
             self.restore_geometry = false;
             self.focus_follow_until = None;
             self.hovered = None;
@@ -22077,7 +22616,7 @@ impl Render for Workspace {
             self.stop_edge_browse(false);
         }
         let was_cruising = self.edge_cruising;
-        if !was_cruising {
+        if keep_position || !was_cruising {
             self.advance_edge_browse(now, viewport_width, cx);
         }
         let team_cards = if in_split || self.wiring.board_open {
@@ -22091,9 +22630,10 @@ impl Render for Workspace {
             .cloned()
             .chain(team_cards.iter().map(|member| member.id.clone()))
             .collect();
-        let previous_offset = self.carousel_scroll.offset().x;
-        let previous_scroll = f64::from(-f32::from(previous_offset));
-        let previous_viewport_width = f64::from(f32::from(self.carousel_scroll.bounds().size.width));
+        let previous_scroll = self.carousel_logical_scroll();
+        let scroll_had_padding = keep_position && self.carousel_scroll_space.has_padding();
+        let previous_viewport = self.carousel_scroll.bounds();
+        let previous_viewport_width = f64::from(f32::from(previous_viewport.size.width));
         let focus_fits_viewport = |id: &str, width| {
             self.card_geometry.iter().any(|(card, left, card_width)| {
                 card == id
@@ -22101,11 +22641,23 @@ impl Render for Workspace {
                     && left + card_width <= previous_scroll + width + 0.5
             })
         };
-        let can_anchor = self.dynamic_card_sort
+        let can_anchor = self.card_sort_mode.is_dynamic()
             && !in_split
             && !self.wiring.board_open
             && self.carousel_owner.is_some()
             && active_level_focus.is_some();
+        if self.card_interaction_anchor.as_ref().is_some_and(|anchor| {
+            !keep_position
+                || Some(&anchor.owner) != self.carousel_owner.as_ref()
+                || Some(anchor.session_id.as_str()) != active_level_focus.as_deref()
+                || self.wiring.is_detached(&anchor.session_id)
+        }) {
+            self.card_interaction_anchor = None;
+            self.card_focus_anchor = None;
+            if scroll_had_padding && active_level_focus.is_some() {
+                self.focus_follow_until.get_or_insert(now + 440.);
+            }
+        }
         if !can_anchor {
             self.card_focus_anchor = None;
         } else if self
@@ -22117,19 +22669,22 @@ impl Render for Workspace {
             self.card_focus_anchor = None;
             if !revealing_new_card
                 && !self.restore_geometry
+                && !(scroll_had_padding && self.focus_follow_until.is_some())
                 && let Some(id) = level_focus.as_deref()
                 && focus_fits_viewport(id, viewport_width)
             {
                 self.capture_card_focus_anchor(id, CardFocusAnchorIntent::KeepFocusVisible);
             }
-        } else if previous_viewport_width != viewport_width
+        } else if !scroll_had_padding
+            && previous_viewport_width != viewport_width
             && let Some(anchor) = self.card_focus_anchor.as_mut()
             && anchor.intent == CardFocusAnchorIntent::Browse
             && focus_fits_viewport(&anchor.session_id, previous_viewport_width)
         {
             anchor.intent = CardFocusAnchorIntent::KeepFocusVisible;
         }
-        let focus_anchored = self.card_focus_anchor.is_some();
+        let focus_anchored =
+            self.card_focus_anchor.is_some() || self.card_interaction_anchor.is_some();
         if focus_anchored {
             self.restore_geometry = false;
             self.focus_follow_until = None;
@@ -22140,25 +22695,70 @@ impl Render for Workspace {
             focus_anchored && !reduce_motion && !card_dragging && !revealing_new_card;
         let order_changed = focus_anchored
             && self.card_geometry.iter().map(|(id, _, _)| id).ne(&display_order);
+        let cue_viewport = (window.viewport_size(), viewport_width);
+        let left_cues_enabled = keep_position && self.transport_connected && self.domain_ready;
+        if !left_cues_enabled || self.left_card_cues.viewport != Some(cue_viewport) {
+            self.left_card_cues = LeftCardCues {
+                viewport: left_cues_enabled.then_some(cue_viewport),
+                ..Default::default()
+            };
+        } else if reduce_motion || card_dragging || self.edge_cruising || revealing_new_card {
+            self.left_card_cues.departures.clear();
+        } else if self
+            .drawn_session_cards()
+            .map(|(_, id)| id)
+            .ne(self.order.iter().map(String::as_str))
+        {
+            let ranks: HashMap<_, _> = self
+                .order
+                .iter()
+                .map(String::as_str)
+                .enumerate()
+                .map(|(rank, id)| (id, rank))
+                .collect();
+            let departures = self
+                .drawn_session_cards()
+                .filter_map(|(previous_rank, id)| {
+                    let &rank = ranks.get(id)?;
+                    let bounds = self.carousel_slot_bounds(previous_rank, id)?;
+                    (rank < previous_rank
+                        && bounds.right() > previous_viewport.left() + px(0.5)
+                        && bounds.left() < previous_viewport.right())
+                    .then(|| {
+                        (
+                            id.to_owned(),
+                            Bounds::new(bounds.origin - previous_viewport.origin, bounds.size),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Save the last painted position before this reorder carries the card away.
+            self.left_card_cues.departures.extend(departures);
+        }
         if order_changed && !self.edge_cruising {
             // A new order is not pointer intent. Keep the exit restore baseline.
             self.hover_follow_until = None;
         }
-        let reorder_from: HashMap<_, _> = if animate_reorder && order_changed {
-            // Retarget from the last painted positions, including an interrupted slide.
-            self.card_geometry
-                .iter()
-                .filter_map(|(id, left, _)| {
-                    let motion = self.card_motion.get(id)?;
-                    Some((
-                        id.clone(),
-                        left + f64::from(f32::from(motion.drawn_shift)) - previous_scroll,
-                    ))
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let rebase_interaction = self
+            .card_interaction_anchor
+            .as_mut()
+            .is_some_and(|anchor| std::mem::take(&mut anchor.rebase));
+        let reorder_from: HashMap<_, _> =
+            if animate_reorder && (order_changed || rebase_interaction) {
+                // Retarget from the last painted positions, including an interrupted slide.
+                self.card_geometry
+                    .iter()
+                    .filter_map(|(id, left, _)| {
+                        let motion = self.card_motion.get(id)?;
+                        Some((
+                            id.clone(),
+                            left + f64::from(f32::from(motion.drawn_shift)) - previous_scroll,
+                        ))
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         let mut widths = HashMap::new();
         let mut positions = HashMap::new();
         let mut left = 10.;
@@ -22223,43 +22823,62 @@ impl Render for Workspace {
             moving |= motion.lift.is_running(now) || motion.hover_elevation.is_running(now);
         }
         moving |= widths_moving;
-        let total = self
-            .card_geometry
-            .last()
-            .map_or(20., |(_, left, width)| left + width + 10.);
+        let total = self.carousel_content_width();
         let max_scroll = (total - viewport_width).max(0.);
         let resize_trailing_space = self
             .card_resize_drag
             .as_ref()
             .filter(|drag| drag.moved)
             .map_or(0., |_| {
-                let scroll = f64::from(-f32::from(self.carousel_scroll.offset().x));
-                if scroll > max_scroll {
+                if previous_scroll > max_scroll {
                     // Preserve the card's left edge if shrinking reduces the scroll limit.
-                    viewport_width + scroll - total
+                    viewport_width + previous_scroll - total
                 } else {
                     0.
                 }
             });
         self.advance_card_reorder(max_scroll, window);
-        if was_cruising {
-            // The next cruise target depends on this frame's hidden cards.
+        if was_cruising && !keep_position {
+            // Legacy cruise targets follow the newly laid out slots.
             self.advance_edge_browse(now, viewport_width, cx);
         }
         moving |= self.edge_next_at.is_some();
-        if let Some(anchor) = &mut self.card_focus_anchor
+        let mut scroll = self.carousel_logical_scroll();
+        let mut protected = None;
+        if let Some(anchor) = &self.card_interaction_anchor
+            && let Some((left, width)) = active_geometry
+            && let Some(rank) = display_order.iter().position(|id| id == &anchor.session_id)
+            && let Some(motion) = self.card_motion.get_mut(&anchor.session_id)
+        {
+            let mut viewport = previous_viewport;
+            viewport.size.width = px(viewport_width as f32);
+            if let Some((scroll, lift)) =
+                anchor.position(viewport, (rank, left, width), motion.drawn_lift, hit_radius)
+            {
+                motion.drawn_lift = lift;
+                protected = Some(scroll);
+            } else {
+                self.card_interaction_anchor = None;
+            }
+        }
+        if let Some(next) = protected {
+            scroll = next;
+        } else if let Some(anchor) = &mut self.card_focus_anchor
             && let Some((left, width)) = active_geometry
         {
-            if card_dragging {
+            if card_dragging
+                || (scroll_had_padding && anchor.intent == CardFocusAnchorIntent::Browse)
+            {
                 anchor.viewport_offset = left - previous_scroll;
             } else {
-                let next = anchor.scroll(left, width, viewport_width, max_scroll);
-                let offset = px(-next as f32);
-                self.carousel_scroll.set_offset(point(offset, px(0.)));
-                if let Some((_, start_offset)) = self.carousel_drag.as_mut() {
-                    *start_offset += offset - previous_offset;
-                }
+                scroll = anchor.scroll(left, width, viewport_width, max_scroll);
             }
+        }
+        if !card_dragging
+            && focus_anchored
+            && let Some((_, start_offset)) = self.carousel_drag.as_mut()
+        {
+            *start_offset += px((previous_scroll - scroll) as f32);
         }
         if split_tree.is_none() && self.restore_geometry {
             self.restore_geometry = moving;
@@ -22273,18 +22892,33 @@ impl Render for Workspace {
                     .as_str()
                     .and_then(|id| positions.get(id));
                 let offset = value["anchorViewportOffset"].as_f64();
-                let scroll = match (anchor, offset) {
+                let restored = match (anchor, offset) {
                     (Some(left), Some(offset)) => left - offset,
                     _ => value["scrollLeft"].as_f64().unwrap_or(0.),
                 };
-                self.carousel_scroll
-                    .set_offset(point(px(-scroll.clamp(0., max_scroll) as f32), px(0.)));
-                if scroll > 0. || anchor.is_some() {
+                scroll = restored.clamp(0., max_scroll);
+                if restored > 0. || anchor.is_some() {
                     self.focus_follow_until = None;
                 }
             }
+            if mounting_carousel {
+                // The first frame uses the natural range and restores the selected
+                // card's visibility immediately, without a second scrolling pass.
+                if let Some((left, width)) = active_geometry
+                    && (left < scroll || left + width > scroll + viewport_width)
+                {
+                    scroll = fully_visible_scroll(left, width, scroll, viewport_width, max_scroll);
+                }
+                self.restore_geometry = false;
+                self.focus_follow_until = None;
+            }
         }
-        let cruising = focus_anchored && self.edge_cruising;
+        let cruising = self.edge_cruising && (focus_anchored || keep_position);
+        if scroll_had_padding && !cruising {
+            self.hover_follow_until = None;
+            self.hover_baseline = None;
+            self.hover_restore_at = None;
+        }
         let hover_scroll_geometry = if cruising {
             self.edge_scroll_card
                 .as_ref()
@@ -22293,11 +22927,15 @@ impl Render for Workspace {
             preview_geometry
         };
         if !in_split
+            && protected.is_none()
             && let (Some(until), Some((left, width))) =
                 (self.hover_follow_until, hover_scroll_geometry)
         {
-            let current =
-                f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
+            let current = if scroll_had_padding && cruising {
+                scroll
+            } else {
+                scroll.clamp(0., max_scroll)
+            };
             let target = if focus_anchored
                 && !cruising
                 && left >= current
@@ -22307,12 +22945,19 @@ impl Render for Workspace {
             } else {
                 fully_visible_scroll(left, width, current, viewport_width, max_scroll)
             };
-            let next = if reduce_motion {
+            let next = if reduce_motion || (keep_position && (target - current).abs() <= 0.5) {
                 target
             } else {
                 focus_scroll_step(current, target)
             };
-            self.apply_hover_scroll(next, max_scroll, active_geometry.map(|(left, _)| left));
+            if scroll != next {
+                scroll = next;
+                if let (Some(anchor), Some((left, _))) =
+                    (&mut self.card_focus_anchor, active_geometry)
+                {
+                    anchor.viewport_offset = left - scroll;
+                }
+            }
             if now < until || (target - next).abs() > 0.5 {
                 moving = true;
             } else {
@@ -22320,17 +22965,22 @@ impl Render for Workspace {
             }
         }
         if split_tree.is_none()
+            && protected.is_none()
             && let (Some(at), Some(baseline)) = (self.hover_restore_at, self.hover_baseline)
         {
-            let current =
-                f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
+            let current = scroll.clamp(0., max_scroll);
             let (next, settled) = if reduce_motion && now >= at {
                 (baseline.clamp(0., max_scroll), true)
             } else {
                 hover_restore_step(now, at, current, baseline, max_scroll)
             };
             if next != current {
-                self.apply_hover_scroll(next, max_scroll, active_geometry.map(|(left, _)| left));
+                scroll = next;
+                if let (Some(anchor), Some((left, _))) =
+                    (&mut self.card_focus_anchor, active_geometry)
+                {
+                    anchor.viewport_offset = left - scroll;
+                }
             }
             if settled && (!focus_anchored || !widths_moving) {
                 self.hover_restore_at = None;
@@ -22343,15 +22993,17 @@ impl Render for Workspace {
             && let (Some(until), Some((left, width))) = (self.focus_follow_until, active_geometry)
         {
             let target = centered_scroll(left, width, viewport_width, max_scroll);
-            let current =
-                f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
-            let next = if reduce_motion {
+            let current = if scroll_had_padding {
+                scroll
+            } else {
+                scroll.clamp(0., max_scroll)
+            };
+            let next = if reduce_motion || (keep_position && (target - current).abs() <= 0.5) {
                 target
             } else {
                 focus_scroll_step(current, target)
             };
-            self.carousel_scroll
-                .set_offset(point(px(-next as f32), px(0.)));
+            scroll = next;
             if now < until || (target - next).abs() > 0.5 {
                 moving = true;
             } else {
@@ -22363,8 +23015,11 @@ impl Render for Workspace {
         } else if revealing_new_card && let Some(reveal) = self.new_card_reveal.as_mut() {
             let left = positions[&reveal.session_id];
             let width = widths[&reveal.session_id];
-            let current =
-                f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
+            let current = if scroll_had_padding {
+                scroll
+            } else {
+                scroll.clamp(0., max_scroll)
+            };
             let target = new_card_scroll_target(left, width, current, viewport_width, max_scroll);
             let (started, previous) = reveal.animation.get_or_insert((now, 0.));
             let elapsed = now - *started;
@@ -22374,16 +23029,33 @@ impl Render for Workspace {
                 new_card_scroll_step(current, target, *previous, elapsed)
             };
             *previous = elapsed;
-            self.carousel_scroll
-                .set_offset(point(px(-next as f32), px(0.)));
+            scroll = next;
             if !widths_moving && (next - target).abs() <= 0.5 {
                 self.new_card_reveal = None;
             } else {
                 moving = true;
             }
         }
-        let carousel_left =
-            f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
+        let carousel_left = if keep_position
+            && (protected.is_some() || scroll_had_padding || resize_trailing_space > 0.)
+        {
+            scroll
+        } else {
+            scroll.clamp(0., max_scroll)
+        };
+        self.carousel_scroll_space = if keep_position {
+            CarouselScrollSpace::for_scroll(carousel_left, total, viewport_width)
+        } else {
+            CarouselScrollSpace::default()
+        };
+        // The native scroll offset and the actual flex padding are committed together.
+        let offset = if keep_position {
+            self.carousel_scroll_space.native_offset(carousel_left)
+        } else {
+            -scroll
+        };
+        self.carousel_scroll
+            .set_offset(point(px(offset as f32), px(0.)));
         if can_anchor
             && self.card_focus_anchor.is_none()
             && !self.restore_geometry
@@ -22415,6 +23087,74 @@ impl Render for Workspace {
             reordering |= motion.reorder_shift.is_running(now);
         }
         moving |= reordering;
+        let mut left_hint = None;
+        let mut left_flights = Vec::new();
+        if left_cues_enabled {
+            let hidden: Vec<_> = self.card_geometry[..self.drawn_session_count]
+                .iter()
+                .filter_map(|(id, left, width)| {
+                    let right =
+                        left + width + f64::from(f32::from(self.card_motion[id].drawn_shift));
+                    (right <= carousel_left + 0.5).then_some(id.as_str())
+                })
+                .collect();
+            let cues = &mut self.left_card_cues;
+            cues.flights.retain(|flight| {
+                !reduce_motion
+                    && now < flight.started_at + LEFT_CARD_FLIGHT_MS
+                    && hidden.contains(&flight.session_id.as_str())
+            });
+            for id in &hidden {
+                if let Some(start) = cues.departures.remove(*id)
+                    && !reduce_motion
+                    && cues.flights.len() < LEFT_CARD_FLIGHT_LIMIT
+                    && !cues.flights.iter().any(|flight| flight.session_id == *id)
+                {
+                    let node = session_levels::node(session_levels::nodes(&self.graph), id);
+                    let title = node.and_then(|node| node["title"].as_str()).unwrap_or(id);
+                    let subtitle = node
+                        .and_then(|node| node["subtitle"].as_str().or(node["cwd"].as_str()))
+                        .unwrap_or_else(|| self.locale.text("活动会话", "Recent session"));
+                    cues.flights.push(CardFlyCue {
+                        session_id: (*id).to_owned(),
+                        title: title.replace(['\r', '\n'], " "),
+                        subtitle: subtitle.replace(['\r', '\n'], " "),
+                        start,
+                        started_at: now,
+                    });
+                }
+            }
+            cues.departures.retain(|id, _| {
+                self.card_motion
+                    .get(id)
+                    .is_some_and(|motion| motion.reorder_shift.is_running(now))
+            });
+            let count = hidden.len();
+            if count == 0 {
+                cues.hint_since = None;
+            } else if cues.hint_since.is_some() || count > cues.flights.len() {
+                let since = *cues.hint_since.get_or_insert(now);
+                let progress = if reduce_motion {
+                    1.
+                } else {
+                    Curve::Ease.ease((now - since) / LEFT_CARD_HINT_MS) as f32
+                };
+                moving |= progress < 1.;
+                // The stack sits 10 px inside the scrolling viewport.
+                left_hint = Some(left_card_hint(
+                    count,
+                    px((carousel_left - 10.) as f32),
+                    progress,
+                    &palette,
+                ));
+            }
+            moving |= !cues.flights.is_empty();
+            left_flights.extend(
+                cues.flights
+                    .iter()
+                    .map(|flight| flight.element(now, radius, &palette)),
+            );
+        }
         if !self.wiring.board_open
             && split_tree.is_none()
             && self.hover_baseline.is_none()
@@ -22427,10 +23167,9 @@ impl Render for Workspace {
             && self.pending_focus.is_none()
             && active_level_focus.is_some()
         {
-            let scroll =
-                f64::from(-f32::from(self.carousel_scroll.offset().x)).clamp(0., max_scroll);
             self.save_geometry(
-                scroll,
+                carousel_left,
+                max_scroll,
                 active_geometry.map(|(left, _)| left),
                 active_level_focus,
                 false,
@@ -22454,7 +23193,10 @@ impl Render for Workspace {
             .flex()
             .gap(px(12.))
             .p(px(10.))
-            .pr(px(10. + resize_trailing_space as f32))
+            .pl(px(10. + self.carousel_scroll_space.leading as f32))
+            .pr(px(10.
+                + resize_trailing_space.max(self.carousel_scroll_space.trailing)
+                    as f32))
             .overflow_x_scroll()
             .track_scroll(&self.carousel_scroll)
             .relative()
@@ -22467,7 +23209,7 @@ impl Render for Workspace {
                     && !this.carousel_has_overlay(window)
                     && this.carousel_hit(event.position, false).is_none()
                 {
-                    this.carousel_drag = Some((event.position, this.carousel_scroll.offset().x));
+                    this.carousel_drag = Some((event.position, this.carousel_drag_offset()));
                 }
                 cx.notify();
             }));
@@ -22527,7 +23269,7 @@ impl Render for Workspace {
                 && self.read_only.is_none()
                 && (!narrow || selected)
                 && index < self.order.len();
-            let fixed_order_header = allow_resize && !self.dynamic_card_sort;
+            let fixed_order_header = allow_resize && !self.card_sort_mode.is_dynamic();
             let allow_reorder = fixed_order_header && self.order.len() > 1;
             let reorder_source = matches!(
                 &self.card_reorder_drag,
@@ -22540,7 +23282,6 @@ impl Render for Workspace {
                     .is_some_and(|drag| &drag.session_id == id);
             let resize_owner = cx.weak_entity();
             let place_card = |card: Stateful<Div>| {
-                let radius = session_card_radius(&skin);
                 let (card, shadows) = if skin.is_custom {
                     let (border, shadow) = skin_card_edge(&skin, selected, unread);
                     let card = card.child(
@@ -22644,7 +23385,7 @@ impl Render for Workspace {
                 .w_full()
                 .h_full()
                 .flex_none()
-                .rounded(session_card_radius(&skin))
+                .rounded(radius)
                 .overflow_hidden()
                 .when(!skin.is_custom, |card| card.bg(background))
                 .when(skin.is_custom, |card| {
@@ -22792,10 +23533,15 @@ impl Render for Workspace {
             let measure_bounds = card_bounds.clone();
             let action_bounds = CardActionBounds::default();
             let capture_actions = action_bounds.clone();
+            let recovery_left = if keep_position {
+                drawn_left
+            } else {
+                positions[id]
+            };
             let water = if recovery_water_available
                 && (!narrow || selected)
-                && positions[id] < carousel_left + viewport_width
-                && positions[id] + widths[id] > carousel_left
+                && recovery_left < carousel_left + viewport_width
+                && recovery_left + widths[id] > carousel_left
                 && node.is_some_and(|node| self.recovery_water_needed(id, node))
             {
                 mounted_water.insert(id.clone());
@@ -22858,10 +23604,14 @@ impl Render for Workspace {
                         if event.button != MouseButton::Left
                             || this.carousel_has_overlay(window)
                             || this.is_stopped_session(&capture_session)
-                            || !capture_bounds
-                                .get()
-                                .is_some_and(|bounds| session_card_hit(&bounds, event.position))
-                            || (reordering
+                            || !capture_bounds.get().is_some_and(|bounds| {
+                                session_card_hit_with_radius(&bounds, event.position, hit_radius)
+                            })
+                            || (keep_position
+                                && this.carousel_hit(event.position, false).as_deref()
+                                    != Some(&capture_session))
+                            || (!keep_position
+                                && reordering
                                 && this
                                     .carousel_hit(event.position, false)
                                     .is_some_and(|id| id != capture_session))
@@ -22886,6 +23636,7 @@ impl Render for Workspace {
                             return;
                         }
                         if !in_split
+                            && !keep_position
                             && click_requires_confirm(
                                 this.level_focus(),
                                 this.pointer_in_carousel,
@@ -22910,19 +23661,31 @@ impl Render for Workspace {
                             })
                         {
                             this.carousel_drag =
-                                Some((event.position, this.carousel_scroll.offset().x));
+                                Some((event.position, this.carousel_drag_offset()));
                         }
                         this.activate_session_card(&capture_session, window, cx);
+                        if let Some(drawn) = capture_bounds.get() {
+                            this.capture_card_interaction(
+                                &capture_session,
+                                event.position,
+                                drawn,
+                                cx,
+                            );
+                        }
                     },
                 ))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, _| {
                         if this.is_stopped_session(&session_id)
-                            || !card_bounds
-                                .get()
-                                .is_some_and(|bounds| session_card_hit(&bounds, event.position))
-                            || (reordering
+                            || !card_bounds.get().is_some_and(|bounds| {
+                                session_card_hit_with_radius(&bounds, event.position, hit_radius)
+                            })
+                            || (keep_position
+                                && this.carousel_hit(event.position, false).as_deref()
+                                    != Some(&session_id))
+                            || (!keep_position
+                                && reordering
                                 && this
                                     .carousel_hit(event.position, false)
                                     .is_some_and(|id| id != session_id))
@@ -23323,6 +24086,7 @@ impl Render for Workspace {
                 .left_0()
                 .w(px((total - 20.) as f32))
                 .h_full()
+                .children(left_hint.into_iter().flatten())
                 .children(stacked_cards.into_iter().map(|(_, card)| card));
             // GPUI tracks the direct children as logical scroll items. The
             // first slot hosts the painted stack without sizing or clipping it.
@@ -23538,6 +24302,7 @@ impl Render for Workspace {
                                 .then(|| carousel_shadow_fade(rgba(palette.cards.canvas))),
                         )
                         .child(indicator)
+                        .children(left_flights)
                         .children(self.card_drag_feedback(viewport_width, &palette))
                 }
             })
@@ -26719,7 +27484,16 @@ fn notification_card_badge(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REDUCED_MOTION: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 fn reduced_motion() -> bool {
+    #[cfg(test)]
+    if let Some(reduced) = TEST_REDUCED_MOTION.get() {
+        return reduced;
+    }
     #[cfg(target_os = "macos")]
     {
         crate::macos::reduced_motion()

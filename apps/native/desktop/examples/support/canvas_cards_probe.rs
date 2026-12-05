@@ -534,59 +534,63 @@ async fn check_card_layout_drag(cx: &mut AsyncApp) {
                 .0
                 .update(cx, |settings, cx| {
                     settings.select_page(SettingsPage::SessionCards, window, cx);
-                    settings.probe_card_sort_focus(window);
+                    settings.probe_card_sort_focus(0, window);
                 });
         })
         .unwrap();
     paint(cx);
     save("settings-enabled-light").await;
     press(window, cx, "enter");
-    let request = take_command(|command| matches!(command, Command::SetCardDynamicSort { .. }));
-    let Some(Command::SetCardDynamicSort {
+    let request = take_command(|command| matches!(command, Command::SetCardSortMode { .. }));
+    let Some(Command::SetCardSortMode {
         request_id,
-        enabled: false,
+        mode: CardSortMode::Manual,
     }) = request
     else {
-        panic!("switch did not send sort command");
+        panic!("radio did not send sort command");
     };
     window
         .update(cx, |view, window, cx| {
-            assert!(!view.dynamic_card_sort);
+            assert_eq!(view.displayed_card_sort_mode(), CardSortMode::Manual);
+            assert_eq!(view.card_sort_mode, CardSortMode::RecentActivity);
             view.apply(
                 BridgeEvent::Runtime {
                     generation: 1,
-                    event: Event::CardDynamicSortResult {
+                    event: Event::CardSortModeResult {
                         request_id,
-                        enabled: false,
+                        mode: CardSortMode::Manual,
                         error: Some("probe persistence failure".into()),
                     },
                 },
                 window,
                 cx,
             );
-            assert!(view.dynamic_card_sort);
+            assert_eq!(
+                view.displayed_card_sort_mode(),
+                CardSortMode::RecentActivity
+            );
             assert!(view.task_toast_error);
             view.task_toast = None;
         })
         .unwrap();
     paint(cx);
     press(window, cx, "enter");
-    let request = take_command(|command| matches!(command, Command::SetCardDynamicSort { .. }));
-    let Some(Command::SetCardDynamicSort {
+    let request = take_command(|command| matches!(command, Command::SetCardSortMode { .. }));
+    let Some(Command::SetCardSortMode {
         request_id,
-        enabled: false,
+        mode: CardSortMode::Manual,
     }) = request
     else {
-        panic!("switch did not retry the sort command");
+        panic!("radio did not retry the sort command");
     };
     window
         .update(cx, |view, window, cx| {
             view.apply(
                 BridgeEvent::Runtime {
                     generation: 1,
-                    event: Event::CardDynamicSortResult {
+                    event: Event::CardSortModeResult {
                         request_id,
-                        enabled: false,
+                        mode: CardSortMode::Manual,
                         error: None,
                     },
                 },
@@ -1024,7 +1028,7 @@ async fn check_new_card_reveal(
         .update(cx, |view, window, cx| {
             assert_eq!(view.order.len(), 7, "{entry}");
             assert_eq!(view.order.last().map(String::as_str), Some(NEW));
-            assert_eq!(view.dynamic_card_sort, dynamic);
+            assert_eq!(view.card_sort_mode.is_dynamic(), dynamic);
             seed(view, cx, vec![NEW.into()]);
             view.sync_terminal_input(window, cx);
         })
