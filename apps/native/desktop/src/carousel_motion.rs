@@ -6,6 +6,7 @@ pub enum Curve {
     Width,
     Lift,
     Edge,
+    LeftCardFlight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,28 +43,24 @@ impl Curve {
             return 1.0;
         }
 
-        // Both curves have the same monotonically increasing X coordinate.
-        // Solve X(t) for elapsed time before evaluating the distinct Y curves.
-        let x_control = if matches!(self, Self::Edge | Self::Ease) {
-            0.25
-        } else {
-            0.2
+        // Solve X(t) for elapsed time before evaluating Y(t).
+        let (x1, x2, y1) = match self {
+            Self::Edge => (0.25, 0.25, 0.8),
+            Self::Ease => (0.25, 0.25, 0.1),
+            Self::Width => (0.2, 0.2, 0.8),
+            Self::Lift => (0.2, 0.2, 0.82),
+            Self::LeftCardFlight => (0.3, 0.2, 0.6),
         };
         let mut low = 0.0;
         let mut high = 1.0;
         for _ in 0..30 {
             let middle = (low + high) * 0.5;
-            if cubic_coordinate(middle, x_control, x_control) < elapsed_fraction {
+            if cubic_coordinate(middle, x1, x2) < elapsed_fraction {
                 low = middle;
             } else {
                 high = middle;
             }
         }
-        let y1 = match self {
-            Self::Width | Self::Edge => 0.8,
-            Self::Lift => 0.82,
-            Self::Ease => 0.1,
-        };
         cubic_coordinate((low + high) * 0.5, y1, 1.0)
     }
 }

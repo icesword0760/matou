@@ -593,6 +593,127 @@ fn reordered_cards(order: &[String], source: &str, target: usize) -> Option<Vec<
     Some(order)
 }
 
+const LEFT_CARD_FLIGHT_MS: f64 = 300.;
+const LEFT_CARD_HINT_MS: f64 = 180.;
+const LEFT_CARD_FLIGHT_LIMIT: usize = 3;
+const LEFT_CARD_TAB_WIDTH: f32 = 7.;
+
+#[derive(Default)]
+struct LeftCardCues {
+    viewport: Option<(Size<Pixels>, f64)>,
+    departures: HashMap<String, Bounds<Pixels>>,
+    flights: Vec<CardFlyCue>,
+    hint_since: Option<f64>,
+}
+
+struct CardFlyCue {
+    session_id: String,
+    title: String,
+    subtitle: String,
+    start: Bounds<Pixels>,
+    started_at: f64,
+}
+
+impl CardFlyCue {
+    fn element(&self, now: f64, radius: Pixels, palette: &ThemePalette) -> Div {
+        let time = ((now - self.started_at) / LEFT_CARD_FLIGHT_MS).clamp(0., 1.);
+        let progress = Curve::LeftCardFlight.ease(time) as f32;
+        let scale = 1. - 0.28 * progress;
+        let width = self.start.size.width * scale;
+        let end = px(LEFT_CARD_TAB_WIDTH) - width;
+        let left = self.start.left() + (end - self.start.left()) * progress;
+        let lift = px(12. * (std::f64::consts::PI * time).sin() as f32);
+        // Only styled elements in this layer. GPUI creates no pointer hitboxes for them.
+        div()
+            .absolute()
+            .left(left)
+            .top(self.start.top() - lift)
+            .w(width)
+            .h(self.start.size.height * scale)
+            .overflow_hidden()
+            .rounded(radius * scale)
+            .bg(rgba(palette.cards.background))
+            .border_1()
+            .border_color(rgba(palette.workspace.accent_line))
+            .opacity(1. - 0.88 * progress)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8. * scale))
+                    .p(px(12. * scale))
+                    .bg(rgba(palette.cards.header))
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(5. * scale))
+                            .size(px(6. * scale))
+                            .rounded_full()
+                            .bg(rgba(palette.workspace.accent)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13. * scale))
+                                    .text_color(rgba(palette.cards.title))
+                                    .child(self.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11. * scale))
+                                    .text_color(rgba(palette.workspace.muted))
+                                    .child(self.subtitle.clone()),
+                            ),
+                    ),
+            )
+            .children(workspace_wiring::wiring_probe_bounds(format!(
+                "left-card-flight-{}",
+                self.session_id
+            )))
+    }
+}
+
+fn left_card_hint(count: usize, left: Pixels, progress: f32, palette: &ThemePalette) -> [Div; 2] {
+    // GPUI rounds the layout before applying the fractional scroll offset.
+    let left = left.ceil();
+    [
+        div()
+            .absolute()
+            .left(left)
+            .top_0()
+            .w(px(LEFT_CARD_TAB_WIDTH))
+            .h_full()
+            .rounded_tr(px(5.))
+            .rounded_br(px(5.))
+            .bg(rgba(palette.workspace.accent))
+            .opacity(progress)
+            .children(workspace_wiring::wiring_probe_bounds(
+                "left-card-tab".into(),
+            )),
+        // The capsule sits in the viewport's bottom gutter, below the card bodies.
+        div()
+            .absolute()
+            .left(left + px(3. * (1. - progress)))
+            .bottom(px(-10.))
+            .h(px(10.))
+            .px(px(5.))
+            .rounded_full()
+            .bg(rgba(palette.workspace.accent_soft))
+            .text_color(rgba(palette.workspace.accent))
+            .text_size(px(10.))
+            .line_height(px(10.))
+            .opacity(progress)
+            .child(format!("‹{count}"))
+            .children(workspace_wiring::wiring_probe_bounds(format!(
+                "left-card-hint-{count}"
+            ))),
+    ]
+}
+
 struct CardMotion {
     width: Option<CardWidth>,
     reorder_shift: Transition,
@@ -4204,6 +4325,7 @@ pub struct Workspace {
     #[cfg(debug_assertions)]
     motion_trace: Option<MotionTrace>,
     card_motion: HashMap<String, CardMotion>,
+    left_card_cues: LeftCardCues,
     card_focus_anchor: Option<CardFocusAnchor>,
     card_interaction_anchor: Option<CardInteractionAnchor>,
     carousel_scroll_space: CarouselScrollSpace,
@@ -5467,6 +5589,7 @@ impl Workspace {
             #[cfg(debug_assertions)]
             motion_trace: open_motion_trace(),
             card_motion: HashMap::new(),
+            left_card_cues: LeftCardCues::default(),
             card_focus_anchor: None,
             card_interaction_anchor: None,
             carousel_scroll_space: CarouselScrollSpace::default(),
@@ -7106,6 +7229,7 @@ impl Workspace {
     }
 
     fn retire_transport(&mut self, generation: u64, cx: &mut Context<Self>) {
+        self.left_card_cues = LeftCardCues::default();
         if let Some(recovery) = &mut self.database_recovery {
             recovery.disconnect();
         }
@@ -9575,6 +9699,7 @@ impl Workspace {
 
     fn configure_card_sort_mode(&mut self, mode: CardSortMode, cx: &mut Context<Self>) {
         if mode != self.card_sort_mode {
+            self.left_card_cues = LeftCardCues::default();
             self.cancel_pending_protected_click();
             self.card_interaction_anchor = None;
         }
@@ -10365,6 +10490,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.left_card_cues.departures.clear();
         self.cancel_new_card_reveal();
         self.card_interaction_anchor = None;
         self.stop_edge_browse(true);
@@ -16150,6 +16276,7 @@ impl Workspace {
             self.cancel_pending_protected_click();
         }
         if owner_changed {
+            self.left_card_cues = LeftCardCues::default();
             self.flush_geometry(cx);
             // A child fork can already be armed for the incoming level.
             let reveal = self
@@ -22568,6 +22695,46 @@ impl Render for Workspace {
             focus_anchored && !reduce_motion && !card_dragging && !revealing_new_card;
         let order_changed = focus_anchored
             && self.card_geometry.iter().map(|(id, _, _)| id).ne(&display_order);
+        let cue_viewport = (window.viewport_size(), viewport_width);
+        let left_cues_enabled = keep_position && self.transport_connected && self.domain_ready;
+        if !left_cues_enabled || self.left_card_cues.viewport != Some(cue_viewport) {
+            self.left_card_cues = LeftCardCues {
+                viewport: left_cues_enabled.then_some(cue_viewport),
+                ..Default::default()
+            };
+        } else if reduce_motion || card_dragging || self.edge_cruising || revealing_new_card {
+            self.left_card_cues.departures.clear();
+        } else if self
+            .drawn_session_cards()
+            .map(|(_, id)| id)
+            .ne(self.order.iter().map(String::as_str))
+        {
+            let ranks: HashMap<_, _> = self
+                .order
+                .iter()
+                .map(String::as_str)
+                .enumerate()
+                .map(|(rank, id)| (id, rank))
+                .collect();
+            let departures = self
+                .drawn_session_cards()
+                .filter_map(|(previous_rank, id)| {
+                    let &rank = ranks.get(id)?;
+                    let bounds = self.carousel_slot_bounds(previous_rank, id)?;
+                    (rank < previous_rank
+                        && bounds.right() > previous_viewport.left() + px(0.5)
+                        && bounds.left() < previous_viewport.right())
+                    .then(|| {
+                        (
+                            id.to_owned(),
+                            Bounds::new(bounds.origin - previous_viewport.origin, bounds.size),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Save the last painted position before this reorder carries the card away.
+            self.left_card_cues.departures.extend(departures);
+        }
         if order_changed && !self.edge_cruising {
             // A new order is not pointer intent. Keep the exit restore baseline.
             self.hover_follow_until = None;
@@ -22920,6 +23087,74 @@ impl Render for Workspace {
             reordering |= motion.reorder_shift.is_running(now);
         }
         moving |= reordering;
+        let mut left_hint = None;
+        let mut left_flights = Vec::new();
+        if left_cues_enabled {
+            let hidden: Vec<_> = self.card_geometry[..self.drawn_session_count]
+                .iter()
+                .filter_map(|(id, left, width)| {
+                    let right =
+                        left + width + f64::from(f32::from(self.card_motion[id].drawn_shift));
+                    (right <= carousel_left + 0.5).then_some(id.as_str())
+                })
+                .collect();
+            let cues = &mut self.left_card_cues;
+            cues.flights.retain(|flight| {
+                !reduce_motion
+                    && now < flight.started_at + LEFT_CARD_FLIGHT_MS
+                    && hidden.contains(&flight.session_id.as_str())
+            });
+            for id in &hidden {
+                if let Some(start) = cues.departures.remove(*id)
+                    && !reduce_motion
+                    && cues.flights.len() < LEFT_CARD_FLIGHT_LIMIT
+                    && !cues.flights.iter().any(|flight| flight.session_id == *id)
+                {
+                    let node = session_levels::node(session_levels::nodes(&self.graph), id);
+                    let title = node.and_then(|node| node["title"].as_str()).unwrap_or(id);
+                    let subtitle = node
+                        .and_then(|node| node["subtitle"].as_str().or(node["cwd"].as_str()))
+                        .unwrap_or_else(|| self.locale.text("活动会话", "Recent session"));
+                    cues.flights.push(CardFlyCue {
+                        session_id: (*id).to_owned(),
+                        title: title.replace(['\r', '\n'], " "),
+                        subtitle: subtitle.replace(['\r', '\n'], " "),
+                        start,
+                        started_at: now,
+                    });
+                }
+            }
+            cues.departures.retain(|id, _| {
+                self.card_motion
+                    .get(id)
+                    .is_some_and(|motion| motion.reorder_shift.is_running(now))
+            });
+            let count = hidden.len();
+            if count == 0 {
+                cues.hint_since = None;
+            } else if cues.hint_since.is_some() || count > cues.flights.len() {
+                let since = *cues.hint_since.get_or_insert(now);
+                let progress = if reduce_motion {
+                    1.
+                } else {
+                    Curve::Ease.ease((now - since) / LEFT_CARD_HINT_MS) as f32
+                };
+                moving |= progress < 1.;
+                // The stack sits 10 px inside the scrolling viewport.
+                left_hint = Some(left_card_hint(
+                    count,
+                    px((carousel_left - 10.) as f32),
+                    progress,
+                    &palette,
+                ));
+            }
+            moving |= !cues.flights.is_empty();
+            left_flights.extend(
+                cues.flights
+                    .iter()
+                    .map(|flight| flight.element(now, radius, &palette)),
+            );
+        }
         if !self.wiring.board_open
             && split_tree.is_none()
             && self.hover_baseline.is_none()
@@ -23851,6 +24086,7 @@ impl Render for Workspace {
                 .left_0()
                 .w(px((total - 20.) as f32))
                 .h_full()
+                .children(left_hint.into_iter().flatten())
                 .children(stacked_cards.into_iter().map(|(_, card)| card));
             // GPUI tracks the direct children as logical scroll items. The
             // first slot hosts the painted stack without sizing or clipping it.
@@ -24066,6 +24302,7 @@ impl Render for Workspace {
                                 .then(|| carousel_shadow_fade(rgba(palette.cards.canvas))),
                         )
                         .child(indicator)
+                        .children(left_flights)
                         .children(self.card_drag_feedback(viewport_width, &palette))
                 }
             })
