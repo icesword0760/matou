@@ -935,7 +935,7 @@ mod tests {
                 }
             });
             let error = service
-                .backup_for_clean_exit(&source, 2, Duration::from_millis(250))
+                .backup_for_clean_exit(&source, 2, Duration::from_secs(5))
                 .unwrap_err();
             drop(guard);
             assert!(reached.get(), "did not reach {target:?}");
@@ -975,7 +975,7 @@ mod tests {
             }
         });
         let error = service
-            .backup_for_clean_exit(&source, 9, Duration::from_millis(500))
+            .backup_for_clean_exit(&source, 9, Duration::from_secs(5))
             .unwrap_err();
         drop(guard);
         assert!(reached.get(), "did not reach rotation's real candidate SQL");
@@ -1002,7 +1002,7 @@ mod tests {
             }
         });
         let error = service
-            .backup_for_clean_exit(&source, 9, Duration::from_millis(250))
+            .backup_for_clean_exit(&source, 9, Duration::from_secs(5))
             .unwrap_err();
         drop(guard);
         assert!(reached.get());

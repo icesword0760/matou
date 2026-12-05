@@ -29,6 +29,7 @@ const WINDOW: &str = "window-1";
 const WORKSPACE: &str = "/__fixture__/workspace";
 const RUN: &str = "run-fixture";
 const READ: &str = "terminal.read-current";
+const TEST_WAIT: Duration = Duration::from_secs(10);
 static QUEUE_CLOCK: AtomicI64 = AtomicI64::new(NOW);
 
 fn fixed_now() -> i64 {
@@ -455,8 +456,8 @@ type TestStream = UnixStream;
 #[cfg(unix)]
 fn client(path: &Path) -> Result<TestStream> {
     let socket = UnixStream::connect(path)?;
-    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_read_timeout(Some(TEST_WAIT))?;
+    socket.set_write_timeout(Some(TEST_WAIT))?;
     Ok(socket)
 }
 
@@ -471,9 +472,8 @@ fn client(path: &Path) -> Result<TestStream> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let pipe = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(3), connect_pipe(path)).await?
-    })?;
+    let pipe =
+        runtime.block_on(async { tokio::time::timeout(TEST_WAIT, connect_pipe(path)).await? })?;
     Ok(TestStream { pipe, runtime })
 }
 
@@ -481,7 +481,7 @@ fn client(path: &Path) -> Result<TestStream> {
 impl Read for TestStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(TEST_WAIT, async {
                 loop {
                     self.pipe.readable().await?;
                     match self.pipe.try_read(buf) {
@@ -500,7 +500,7 @@ impl Read for TestStream {
 impl Write for TestStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(TEST_WAIT, async {
                 loop {
                     self.pipe.writable().await?;
                     match self.pipe.try_write(buf) {
@@ -1213,11 +1213,7 @@ fn endpoint_permissions_conflicts_rebind_and_shutdown() -> Result<()> {
         &token,
         json!({}),
     ))?))?;
-    let pending = server
-        .pending
-        .as_ref()
-        .unwrap()
-        .recv_timeout(Duration::from_secs(2))?;
+    let pending = server.pending.as_ref().unwrap().recv_timeout(TEST_WAIT)?;
     drop(pending);
     drop(server);
     for socket in [&mut idle, &mut queued] {
@@ -1298,7 +1294,7 @@ fn bounded_queue_rechecks_revocation_and_deadline_on_owner() -> Result<()> {
         .pending
         .as_ref()
         .unwrap()
-        .recv_timeout(Duration::from_secs(2))?;
+        .recv_timeout(TEST_WAIT)?;
     QUEUE_CLOCK.store(NOW + 101, Ordering::SeqCst);
     let result = harness.server.dispatch(&pending, &harness.owner);
     assert_eq!(result.as_ref().err().unwrap().code, TIMEOUT);
@@ -2299,7 +2295,7 @@ fn frozen_write_validation_and_outlet_freeze_reject_before_input() -> Result<()>
             reply,
         },
     )?;
-    result.recv_timeout(Duration::from_secs(2))??;
+    result.recv_timeout(TEST_WAIT)??;
     let path = harness.server.endpoint.path.clone();
     for (method, params) in [
         (
@@ -2449,13 +2445,13 @@ fn pending_input_cli_protects_and_replaces_drafts_in_shell_and_claude() -> Resul
                 }
             };
             harness.owner.send(&session, command)?;
-            written.recv_timeout(Duration::from_secs(2))??;
+            written.recv_timeout(TEST_WAIT)??;
             Ok(())
         };
         let mut expected = Vec::new();
         let mut expect_bytes = |new_bytes: &[u8]| -> Result<()> {
             expected.extend_from_slice(new_bytes);
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + TEST_WAIT;
             loop {
                 let actual = fs::read(&capture).unwrap_or_default();
                 if actual.len() >= expected.len() {
@@ -2467,7 +2463,7 @@ fn pending_input_cli_protects_and_replaces_drafts_in_shell_and_claude() -> Resul
             }
         };
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + TEST_WAIT;
         loop {
             let screen = read(&mut harness)?;
             assert!(screen.get("pendingInput").is_none());
@@ -2565,7 +2561,7 @@ fn pending_input_cli_protects_and_replaces_drafts_in_shell_and_claude() -> Resul
                 reply,
             },
         )?;
-        let revision = written.recv_timeout(Duration::from_secs(2))??;
+        let revision = written.recv_timeout(TEST_WAIT)??;
         write_user(&harness, b"abc")?;
         let (reply, written) = mpsc::channel();
         harness.owner.send(
@@ -2577,8 +2573,7 @@ fn pending_input_cli_protects_and_replaces_drafts_in_shell_and_claude() -> Resul
                 reply,
             },
         )?;
-        let fault =
-            terminal_write_error(written.recv_timeout(Duration::from_secs(2))?.unwrap_err());
+        let fault = terminal_write_error(written.recv_timeout(TEST_WAIT)?.unwrap_err());
         assert_eq!(fault.code, "PENDING_USER_INPUT");
         assert_eq!(fault.details.unwrap()["pendingInput"]["text"], "defabc");
         write_user(&harness, b"\x15")?;

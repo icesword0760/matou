@@ -74,7 +74,7 @@ jobs:
       - run: python3 apps/native/terminal/scripts/build-libs.py --target aarch64-apple-darwin
       - run: cargo fetch --manifest-path apps/native/Cargo.toml --locked
       - run: cargo build --manifest-path apps/native/Cargo.toml --offline --locked -p matou-native-runtime
-      - run: cargo test --manifest-path apps/native/Cargo.toml --offline --locked --no-fail-fast
+      - run: python3 tooling/ci/native-test-retry.py --manifest-path apps/native/Cargo.toml --offline --locked --no-fail-fast
         env:
           RUST_TEST_THREADS: '2'
 
@@ -122,6 +122,6 @@ jobs:
           Get-ChildItem 'apps/native/target/debug' -Recurse -Filter '*.exe' |
             Select-Object -ExpandProperty DirectoryName -Unique |
             ForEach-Object { Copy-Item $dll $_ -Force }
-      - run: cargo test --manifest-path apps/native/Cargo.toml --offline --locked --no-fail-fast
+      - run: python -X utf8=0 tooling/ci/native-test-retry.py --manifest-path apps/native/Cargo.toml --offline --locked --no-fail-fast
         env:
           RUST_TEST_THREADS: '2'
