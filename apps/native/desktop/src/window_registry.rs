@@ -21,6 +21,7 @@ impl WindowRegistry {
                 self.reopen = true;
                 return;
             }
+            OpenRequest::QuitForUpdate => return,
             #[cfg(windows)]
             OpenRequest::Notification(_) => return,
         };

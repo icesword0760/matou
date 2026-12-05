@@ -58,6 +58,8 @@ chinesesimplified.MatouInstallLocation=安装位置
 english.MatouInstallLocation=Installation location
 chinesesimplified.MatouOtherArchitecture=已有的码头安装与此安装包架构不同，或无法核对架构。请使用原架构的安装包更新。若要切换架构，请先从 Windows 设置卸载码头。工作区和会话数据会保留。
 english.MatouOtherArchitecture=Setup could not confirm that this installer matches the existing Matou architecture. Use the installer for the current architecture to update. To switch architectures, uninstall Matou in Windows Settings first. Your workspaces and sessions will be kept.
+chinesesimplified.MatouExitBeforeUpdate=请先退出码头，然后重新运行安装程序。
+english.MatouExitBeforeUpdate=Please quit Matou, then run Setup again.
 
 [Files]
 #include MatouPayloadFiles
@@ -74,6 +76,13 @@ Root: HKCU; Subkey: "Software\Classes\matou-notification\shell\open\command"; Va
 Filename: "{app}\码头.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,码头}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\com.matou.desktop_is1';
+
+type
+  TMatouRunState = (mrsNotRunning, mrsRunning, mrsUnknown);
+  TMatouUpdateSupport = (musUnknown, musLegacy, musSupported);
+
 var
   InstallLocation: TNewStaticText;
 
@@ -152,19 +161,112 @@ begin
     HasMatchingMachine(Directory + 'matou-native-runtime.exe');
 end;
 
+function SameMatouPath(FirstPath, SecondPath: String): Boolean;
+begin
+  Result := CompareText(AddBackslash(FirstPath), AddBackslash(SecondPath)) = 0;
+end;
+
+function GetMatouRunState(AppExe: String): TMatouRunState;
+var
+  Locator, Services, Processes, Process, ProcessPath: Variant;
+  FileName: String;
+  Index: Integer;
+begin
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Services := Locator.ConnectServer('.', 'root\cimv2');
+    Processes := Services.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''码头.exe''');
+    Result := mrsNotRunning;
+    for Index := 0 to Processes.Count - 1 do begin
+      Process := Processes.ItemIndex(Index);
+      ProcessPath := Process.ExecutablePath;
+      if VarIsNull(ProcessPath) then
+        FileName := ''
+      else
+        FileName := ProcessPath;
+      if Trim(FileName) = '' then
+        Result := mrsUnknown
+      else if SameMatouPath(FileName, AppExe) then begin
+        Result := mrsRunning;
+        exit;
+      end;
+    end;
+    if Result = mrsUnknown then
+      Log('A Matou process has no verifiable executable path');
+  except
+    Result := mrsUnknown;
+    Log('Unable to check whether the existing Matou executable is running: ' + GetExceptionMessage);
+  end;
+end;
+
+function GetMatouUpdateSupport(RegisteredDir, InstallDir: String): TMatouUpdateSupport;
+var
+  InstalledVersion: String;
+  Version: Int64;
+begin
+  Result := musUnknown;
+  if (RegisteredDir = '') or
+     not SameMatouPath(AddBackslash(RegisteredDir), AddBackslash(InstallDir)) then begin
+    Log('Unable to match the registered Matou installation directory');
+    exit;
+  end;
+  if not RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', InstalledVersion) or
+     not StrToVersion(InstalledVersion, Version) then begin
+    Log('Unable to determine the installed Matou version');
+    exit;
+  end;
+  if ComparePackedVersion(Version, PackVersionComponents(0, 3, 11, 0)) < 0 then
+    Result := musLegacy
+  else
+    Result := musSupported;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  RegisteredDir: String;
+  RegisteredDir, AppExe: String;
+  RunState: TMatouRunState;
+  HelperStarted: Boolean;
+  ResultCode: Integer;
 begin
   Result := '';
-  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\com.matou.desktop_is1',
-      'Inno Setup: App Path', RegisteredDir) and (RegisteredDir <> '') then
+  if RegQueryStringValue(HKCU, UninstallKey, 'Inno Setup: App Path', RegisteredDir) and
+     (RegisteredDir <> '') then
     if not HasMatchingPayload(RegisteredDir) then begin
       Result := CustomMessage('MatouOtherArchitecture');
       exit;
     end;
-  if not HasMatchingPayload(WizardDirValue) then
+  if not HasMatchingPayload(WizardDirValue) then begin
     Result := CustomMessage('MatouOtherArchitecture');
+    exit;
+  end;
+
+  AppExe := ExpandConstant('{app}\码头.exe');
+  if not FileExists(AppExe) then
+    exit;
+  RunState := GetMatouRunState(AppExe);
+  if RunState = mrsNotRunning then
+    exit;
+  if (RunState = mrsUnknown) or
+     (GetMatouUpdateSupport(RegisteredDir, WizardDirValue) <> musSupported) then begin
+    Result := CustomMessage('MatouExitBeforeUpdate');
+    exit;
+  end;
+
+  HelperStarted := Exec(AppExe, '--quit-for-update', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not HelperStarted then
+    Log('Unable to launch the Matou update quit request: ' + SysErrorMessage(ResultCode))
+  else if ResultCode <> 0 then
+    Log('Matou update quit request exited with code ' + IntToStr(ResultCode));
+
+  // A successful helper may have found no owner for its data root. Check the process itself.
+  RunState := GetMatouRunState(AppExe);
+  if HelperStarted and (ResultCode = 0) and (RunState = mrsRunning) then begin
+    // Instance ownership can be released just before the process finishes exiting.
+    Sleep(250);
+    RunState := GetMatouRunState(AppExe);
+  end;
+  if RunState <> mrsNotRunning then
+    Result := CustomMessage('MatouExitBeforeUpdate');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

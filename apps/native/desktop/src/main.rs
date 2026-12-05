@@ -47,8 +47,12 @@ fn main() -> Result<()> {
     let DesktopOptions {
         runtime: options,
         paths,
+        quit_for_update,
     } = DesktopOptions::from_args(args)?;
     matou_native_core::panic_log::install(&options.data_root);
+    if quit_for_update {
+        return instance_open::forward_quit_for_update(&options.data_root);
+    }
     let dag_probe = cfg!(all(target_os = "macos", debug_assertions))
         && std::env::var("MATOU_DAG_WINDOW_PROBE").as_deref() == Ok("hidden");
     if dag_probe {
@@ -311,14 +315,35 @@ impl Desktop {
         }
     }
 
+    fn quit_for_update(&self, cx: &mut App) {
+        if self.quitting.get() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(window) = self.live_window(cx) {
+            let result = cx.update_window(window.into(), |view, window, cx| {
+                if let Ok(workspace) = view.downcast::<Workspace>() {
+                    self.finish_windows_main_close(&workspace, window, true, cx);
+                    return true;
+                }
+                false
+            });
+            if matches!(result, Ok(true)) {
+                return;
+            }
+        }
+        self.begin_quit(cx);
+        cx.quit();
+    }
+
     #[cfg(target_os = "windows")]
     fn finish_windows_main_close(
         &self,
         workspace: &Entity<Workspace>,
         window: &Window,
+        confirmed: bool,
         cx: &mut App,
     ) {
-        let confirmed = workspace.read(cx).is_quit_confirmed();
         if confirmed && !self.stop_forwarding_for_quit() {
             return;
         }
@@ -475,7 +500,7 @@ impl Desktop {
                             &workspace,
                             cx,
                             move |workspace, _: &QuitConfirmed, window, cx| {
-                                desktop.finish_windows_main_close(&workspace, window, cx);
+                                desktop.finish_windows_main_close(&workspace, window, true, cx);
                             },
                         )
                         .detach();
@@ -486,14 +511,12 @@ impl Desktop {
                     let Some(workspace) = workspace.upgrade() else {
                         return true;
                     };
-                    if should_confirm_main_window_close(
-                        desktop.probe,
-                        workspace.read(cx).is_quit_confirmed(),
-                    ) {
+                    let confirmed = workspace.read(cx).is_quit_confirmed();
+                    if should_confirm_main_window_close(desktop.probe, confirmed) {
                         workspace.update(cx, |view, cx| view.open_quit_confirmation(window, cx));
                         return false;
                     }
-                    desktop.finish_windows_main_close(&workspace, window, cx);
+                    desktop.finish_windows_main_close(&workspace, window, confirmed, cx);
                     true
                 });
             }
@@ -601,6 +624,13 @@ async fn run_requests(
     while !desktop.quitting.get() {
         while let Ok(request) = inbox.try_recv() {
             batch.push(request);
+        }
+        if batch
+            .iter()
+            .any(|request| matches!(request, OpenRequest::QuitForUpdate))
+        {
+            let _ = cx.update(|cx| desktop.quit_for_update(cx));
+            break;
         }
         if !batch.is_empty() {
             // Checking a directory may touch a mounted volume. Keep it off the UI thread.

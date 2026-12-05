@@ -19,15 +19,21 @@ use crate::runtime_bridge::LaunchOptions;
 pub struct DesktopOptions {
     pub runtime: LaunchOptions,
     pub paths: Vec<String>,
+    pub quit_for_update: bool,
 }
 
 impl DesktopOptions {
     pub fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
         let mut paths = Vec::new();
         let mut runtime = Vec::new();
+        let mut quit_for_update = false;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             if flag.as_encoded_bytes().starts_with(b"-psn_") {
+                continue;
+            }
+            if flag == "--quit-for-update" {
+                quit_for_update = true;
                 continue;
             }
             let value = args
@@ -47,6 +53,7 @@ impl DesktopOptions {
         Ok(Self {
             runtime: LaunchOptions::from_args(runtime)?,
             paths,
+            quit_for_update,
         })
     }
 }
@@ -81,7 +88,112 @@ mod tests {
         assert_eq!(options.runtime.workspace, workspace);
         assert_eq!(options.runtime.shell_home, shell_home);
         assert_eq!(options.runtime.shell, shell);
+        assert!(!options.quit_for_update);
         Ok(())
+    }
+
+    #[test]
+    fn quit_for_update_accepts_no_value() -> Result<()> {
+        let options = DesktopOptions::from_args(["--quit-for-update".into()])?;
+        assert!(options.quit_for_update);
+        assert!(options.paths.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn quit_for_update_preserves_adjacent_runtime_options() -> Result<()> {
+        let fixture = std::env::temp_dir().join("matou-desktop-update-argument-fixture");
+        let data = fixture.join("data");
+        let workspace = fixture.join("workspace");
+        let options = DesktopOptions::from_args([
+            "--data-root".into(),
+            data.clone().into(),
+            "--quit-for-update".into(),
+            "--workspace".into(),
+            workspace.clone().into(),
+        ])?;
+        assert!(options.quit_for_update);
+        assert_eq!(options.runtime.data_root, data);
+        assert_eq!(options.runtime.workspace, workspace);
+        Ok(())
+    }
+
+    #[test]
+    fn quit_for_update_does_not_allow_missing_paths() {
+        for args in [
+            ["--quit-for-update", "--data-root"],
+            ["--quit-for-update", "--open-workspace"],
+        ] {
+            let Err(error) = DesktopOptions::from_args(args.map(OsString::from)) else {
+                panic!("a missing path must be rejected");
+            };
+            assert_eq!(
+                error.to_string(),
+                "native launcher requires a path after each flag"
+            );
+        }
+    }
+
+    #[test]
+    fn quit_for_update_requires_a_true_flag_and_matching_data_root() -> Result<()> {
+        let root = std::env::temp_dir();
+        let mut message = serde_json::json!({
+            "dataRoot": root.as_os_str().as_encoded_bytes(),
+            "quitForUpdate": true,
+            "targetExe": update_executable()?,
+        });
+        assert!(matches!(
+            parse_control_request(&serde_json::to_vec(&message)?, &root)?,
+            OpenRequest::QuitForUpdate
+        ));
+        assert!(parse_control_request(&serde_json::to_vec(&message)?, &root.join("other")).is_err());
+        for invalid in [serde_json::json!(false), serde_json::json!("true")] {
+            message["quitForUpdate"] = invalid;
+            assert!(parse_control_request(&serde_json::to_vec(&message)?, &root).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quit_for_update_rejects_a_missing_or_different_executable_without_ack() -> Result<()> {
+        let root = std::env::temp_dir();
+        let mut message = serde_json::json!({
+            "dataRoot": root.as_os_str().as_encoded_bytes(),
+            "quitForUpdate": true,
+        });
+        let missing = serde_json::to_vec(&message)?;
+        message["targetExe"] =
+            serde_json::to_value(update_executable()?.with_file_name("different-executable"))?;
+        let different = serde_json::to_vec(&message)?;
+
+        for (body, expected_error) in [
+            (missing, "desktop update request is missing its target executable"),
+            (different, "desktop update request targets a different executable"),
+        ] {
+            let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+            frame.extend(body);
+            let frame_len = frame.len();
+            let mut stream = io::Cursor::new(frame);
+            let (sender, requests) = async_channel::bounded(1);
+            let error = receive(&mut stream, &root, &sender).unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
+            assert_eq!(stream.get_ref().len(), frame_len);
+            assert!(requests.is_empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compares_update_executable_paths_without_case() {
+        assert!(same_update_executable(
+            Path::new(r"C:\Matou\Édition\码头.exe"),
+            Path::new(r"c:\matou\édition\码头.EXE"),
+        ));
+        assert!(!same_update_executable(
+            Path::new(r"C:\Matou\码头.exe"),
+            Path::new(r"C:\Other\码头.exe"),
+        ));
     }
 }
 
@@ -108,6 +220,7 @@ pub enum OpenRequest {
     SecondLaunch(Vec<String>),
     Directories(Vec<String>),
     Reopen,
+    QuitForUpdate,
     #[cfg(windows)]
     Notification(String),
 }
@@ -118,7 +231,7 @@ impl OpenRequest {
             Self::Directories(paths) | Self::SecondLaunch(paths) => {
                 paths.retain(|path| Path::new(path).is_dir());
             }
-            Self::Reopen => {}
+            Self::Reopen | Self::QuitForUpdate => {}
             #[cfg(windows)]
             Self::Notification(_) => {}
         }
@@ -180,6 +293,7 @@ const ACK: u8 = 1;
 const RETRY: Duration = Duration::from_millis(20);
 const FORWARD_LIMIT: Duration = Duration::from_secs(2);
 const REQUEST_LIMIT: Duration = Duration::from_millis(500);
+const UPDATE_QUIT_LIMIT: Duration = Duration::from_secs(20);
 
 pub enum Instance {
     Primary(InstanceOwner),
@@ -229,13 +343,7 @@ pub fn claim(
         .canonicalize()
         .context("locate native data root")?;
     let endpoint = transport::Endpoint::new(&root)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(endpoint.lock_path())
-        .context("open desktop instance lock")?;
+    let lock = open_lock(endpoint.lock_path()).context("open desktop instance lock")?;
     let deadline = Instant::now() + FORWARD_LIMIT;
     loop {
         match lock.try_lock() {
@@ -293,6 +401,132 @@ pub fn claim(
     }
 }
 
+fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+/// Request a graceful quit without taking ownership or starting a Runtime.
+pub fn forward_quit_for_update(data_root: &Path) -> Result<()> {
+    let root = match data_root.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("locate native data root"),
+    };
+    let endpoint = transport::Endpoint::new(&root)?;
+    // The first updater handles shutdown and waiting. Concurrent requests return immediately.
+    let update_lock = open_lock(&endpoint.lock_path().with_extension("quit-for-update.lock"))
+        .context("open desktop update request lock")?;
+    match update_lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Error(error)) => return Err(error).context("lock desktop update request"),
+    }
+    let lock = open_lock(endpoint.lock_path()).context("open desktop instance lock")?;
+    let deadline = Instant::now() + UPDATE_QUIT_LIMIT;
+    let mut acknowledged = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("lock native desktop instance");
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for desktop to quit for update"
+        );
+        if !acknowledged {
+            match endpoint.connect() {
+                Ok(mut stream) => {
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "dataRoot": root.as_os_str().as_encoded_bytes(),
+                        "quitForUpdate": true,
+                        "targetExe": serde_json::to_value(update_executable()?)?,
+                    }))?;
+                    ensure!(
+                        body.len() <= MAX_REQUEST,
+                        "desktop update request is too large"
+                    );
+                    stream
+                        .write_all(&(body.len() as u32).to_be_bytes())
+                        .context("send desktop update request length")?;
+                    stream
+                        .write_all(&body)
+                        .context("send desktop update request")?;
+                    let mut reply = [0];
+                    stream
+                        .read_exact(&mut reply)
+                        .context("wait for desktop update acknowledgement")?;
+                    ensure!(reply == [ACK], "primary desktop rejected the update request");
+                    acknowledged = true;
+                }
+                Err(error) if transport::retryable(&error) => {}
+                Err(error) => return Err(error).context("forward update to primary desktop"),
+            }
+        }
+        thread::sleep(RETRY);
+    }
+}
+
+fn update_executable() -> Result<PathBuf> {
+    std::env::current_exe()
+        .context("locate desktop update executable")?
+        .canonicalize()
+        .context("normalize desktop update executable")
+}
+
+#[cfg(windows)]
+fn same_update_executable(target: &Path, own: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let target: Vec<_> = target.as_os_str().encode_wide().collect();
+    let own: Vec<_> = own.as_os_str().encode_wide().collect();
+    // The slices remain valid for the duration of this read-only Windows API call.
+    unsafe { CompareStringOrdinal(&target, &own, true) == CSTR_EQUAL }
+}
+
+#[cfg(not(windows))]
+fn same_update_executable(target: &Path, own: &Path) -> bool {
+    target == own
+}
+
+fn parse_control_request(body: &[u8], root: &Path) -> Result<OpenRequest> {
+    let mut value: serde_json::Value = serde_json::from_slice(body)?;
+    let data_root: Vec<u8> = serde_json::from_value(value["dataRoot"].take())?;
+    ensure!(
+        root.as_os_str().as_encoded_bytes() == data_root,
+        "desktop control request data root differs"
+    );
+    if value["quitForUpdate"].as_bool() == Some(true) {
+        let target = value["targetExe"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .context("desktop update request is missing its target executable")?;
+        // Both peers normalize their own executable path. The receiver never opens a
+        // path supplied over IPC.
+        ensure!(
+            same_update_executable(Path::new(target), &update_executable()?),
+            "desktop update request targets a different executable"
+        );
+        return Ok(OpenRequest::QuitForUpdate);
+    }
+    #[cfg(windows)]
+    if let Some(id) = value["notification"]
+        .as_str()
+        .filter(|id| crate::system_notifications::valid_notification_event_id(id))
+    {
+        return Ok(OpenRequest::Notification(id.to_owned()));
+    }
+    anyhow::bail!("invalid desktop control request")
+}
+
 fn receive(
     stream: &mut (impl Read + Write),
     root: &Path,
@@ -304,29 +538,22 @@ fn receive(
     ensure!(length <= MAX_REQUEST, "desktop open request is too large");
     let mut body = vec![0; length];
     stream.read_exact(&mut body)?;
-    #[cfg(windows)]
-    if body.first() == Some(&b'{') {
-        let mut value: serde_json::Value = serde_json::from_slice(&body)?;
-        let data_root: Vec<u8> = serde_json::from_value(value["dataRoot"].take())?;
-        ensure!(root.as_os_str().as_encoded_bytes() == data_root, "notification data root differs");
-        let id = value["notification"].as_str()
-            .filter(|id| crate::system_notifications::valid_notification_event_id(id))
-            .context("invalid notification activation")?;
-        sender.try_send(OpenRequest::Notification(id.to_owned()))?;
-        stream.write_all(&[ACK])?;
-        return Ok(());
-    }
-    let (data_root, paths): (Vec<u8>, Vec<String>) = serde_json::from_slice(&body)?;
-    ensure!(
-        root.as_os_str().as_encoded_bytes() == data_root,
-        "desktop open request data root differs"
-    );
-    ensure!(
-        paths.iter().all(|path| Path::new(path).is_absolute()),
-        "workspace path is relative"
-    );
+    let request = if body.first() == Some(&b'{') {
+        parse_control_request(&body, root)?
+    } else {
+        let (data_root, paths): (Vec<u8>, Vec<String>) = serde_json::from_slice(&body)?;
+        ensure!(
+            root.as_os_str().as_encoded_bytes() == data_root,
+            "desktop open request data root differs"
+        );
+        ensure!(
+            paths.iter().all(|path| Path::new(path).is_absolute()),
+            "workspace path is relative"
+        );
+        OpenRequest::SecondLaunch(paths)
+    };
     sender
-        .try_send(OpenRequest::SecondLaunch(paths))
+        .try_send(request)
         .context("queue desktop open request")?;
     stream.write_all(&[ACK])?;
     Ok(())
@@ -497,7 +724,7 @@ mod transport {
 
     #[cfg(test)]
     #[test]
-    fn claims_and_forwards_with_a_readonly_data_root() -> Result<()> {
+    fn forwards_open_and_update_quit_with_a_readonly_data_root() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         struct Fixture {
@@ -509,6 +736,7 @@ mod transport {
             fn drop(&mut self) {
                 if let Some(lock) = &self.lock {
                     let _ = fs::remove_file(lock);
+                    let _ = fs::remove_file(lock.with_extension("quit-for-update.lock"));
                 }
                 let _ = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
                 let _ = fs::remove_dir_all(&self.root);
@@ -523,7 +751,7 @@ mod transport {
         let modified = fs::metadata(&fixture.root)?.modified()?;
 
         let (sender, requests) = async_channel::bounded(1);
-        let Instance::Primary(_owner) = claim(&fixture.root, &[], sender)? else {
+        let Instance::Primary(owner) = claim(&fixture.root, &[], sender)? else {
             panic!("first claim must become the primary instance");
         };
         fixture.lock = Some(
@@ -542,6 +770,29 @@ mod transport {
         assert!(
             matches!(requests.try_recv()?, OpenRequest::SecondLaunch(received) if received == paths)
         );
+        thread::scope(|scope| -> Result<()> {
+            let updater = scope.spawn(|| forward_quit_for_update(&fixture.root));
+            let result = (|| -> Result<()> {
+                let deadline = Instant::now() + FORWARD_LIMIT;
+                let request = loop {
+                    match requests.try_recv() {
+                        Ok(request) => break request,
+                        Err(async_channel::TryRecvError::Empty) if Instant::now() < deadline => {
+                            thread::sleep(RETRY);
+                        }
+                        Err(error) => return Err(error).context("receive test update request"),
+                    }
+                };
+                assert!(matches!(request, OpenRequest::QuitForUpdate));
+                forward_quit_for_update(&fixture.root)?;
+                assert!(!updater.is_finished(), "the first updater must wait for the owner lock");
+                Ok(())
+            })();
+            drop(owner);
+            updater.join().unwrap()?;
+            result
+        })?;
+        forward_quit_for_update(&fixture.root)?;
         assert!(fs::read_dir(&fixture.root)?.next().is_none());
         let metadata = fs::metadata(&fixture.root)?;
         assert_eq!(metadata.permissions().mode() & 0o777, 0o500);
