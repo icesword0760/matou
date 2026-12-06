@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+gpui-component = { version = "=0.5.1", default-features = false }
 matou-native-core = { path = "../core" }
 matou-native-terminal = { path = "../terminal" }
 matou-native-runtime = { path = "../runtime" }

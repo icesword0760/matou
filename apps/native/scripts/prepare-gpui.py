@@ -18,14 +18,15 @@ ATLAS_PATCH = Path("patches/gpui-macos-atlas-retirement.patch")
 WINDOWS_PATCH = Path("patches/gpui-windows-ime.patch")
 PINCH_PATCH = Path("patches/gpui-macos-pinch-magnify.patch")
 TOUCHPAD_PATCH = Path("patches/gpui-windows-precision-touchpad.patch")
-PATCHES = (FONT_PATCH, ATLAS_PATCH, WINDOWS_PATCH, PINCH_PATCH, TOUCHPAD_PATCH)
+HOST_MANIFEST_PATCH = Path("patches/gpui-windows-host-manifest.patch")
+PATCHES = (FONT_PATCH, ATLAS_PATCH, WINDOWS_PATCH, PINCH_PATCH, TOUCHPAD_PATCH, HOST_MANIFEST_PATCH)
 DESTINATION = ROOT / "vendor/gpui"
 FONT_SOURCE = Path("src/platform/mac/text_system.rs")
 ATLAS_SOURCE = Path("src/platform/mac/metal_atlas.rs")
 PATCHED_SHA256 = {
     "src/platform/windows.rs": "91c7f49b891cd82aa09b64ff4fe4ba67fb0ac8e6bc23bd0e6628bdc2c1b2f50d",
     "src/platform/windows/touchpad.rs": "5a472a1a39606d7d985daa6534dabc4bb840df6d78af918d93091d9d626e9b2d",
-    "Cargo.toml": "39fe2b5b8e078c2ee3919fd9868c11e596e45e4ded74786e3cde3f64c2ec1294",
+    "Cargo.toml": "166cafae589ffef3c4a10b831f69d27a3fb153b477f4a1ca69ac4c53917c98c3",
     "src/text_system/line_wrapper.rs": "14dc21e1551608e7346ee408adc4ecf87f7de7503d01d5117fc71ffb0b9e7bac",
     "src/elements/text.rs": "0b98368c20454743a9ffe821fac1d2de2b9e1740c062fe6ff24faef9a9dabfe2",
     FONT_SOURCE.as_posix(): "784e9e1fa80eac701935e1689a2d693dae186489614c2b0ad0c42d0878dcd261",
@@ -61,6 +62,7 @@ ORIGINAL_SHA256 = {
     "src/platform/windows/window.rs": "e8d8ce5c589e72ed3d6b86d8008b8e1cc0d4c471c272fd8e6c6f38351a714493",
 }
 PREVIOUS_SHA256 = {
+    "Cargo.toml": ("39fe2b5b8e078c2ee3919fd9868c11e596e45e4ded74786e3cde3f64c2ec1294",),
     "src/platform/windows/touchpad.rs": (
         "de130cbc964f307d8cddfe26950fc99719ae196322eccf2226737803bfb39312",
     ),

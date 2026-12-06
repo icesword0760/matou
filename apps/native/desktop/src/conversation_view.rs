@@ -1,0 +1,453 @@
+use std::{collections::HashSet, sync::Arc};
+
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+    text::TextView,
+    theme::Theme,
+};
+use matou_native_runtime::conversation::{
+    EventEnvelope, Timeline, TimelineItem, TimelineItemId, TimelineKind, ToolStatus,
+};
+
+use crate::skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette};
+
+const TAIL_THRESHOLD: Pixels = px(24.);
+
+pub struct ConversationView {
+    timeline: Timeline,
+    skin: Arc<ResolvedSkin>,
+    follow_tail: bool,
+    scroll_anchor: Option<TimelineItemId>,
+    list: ListState,
+    expanded_tools: HashSet<TimelineItemId>,
+}
+
+impl ConversationView {
+    pub fn new(skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) -> Self {
+        let list = ListState::new(0, ListAlignment::Bottom, px(360.));
+        let view = cx.weak_entity();
+        list.set_scroll_handler(move |_, _, cx| {
+            let view = view.clone();
+            // The list is still mutably borrowed while dispatching the scroll callback.
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |this, cx| this.record_user_scroll(cx));
+            });
+        });
+        Self {
+            timeline: Timeline::default(),
+            skin,
+            follow_tail: true,
+            scroll_anchor: None,
+            list,
+            expanded_tools: HashSet::new(),
+        }
+    }
+
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
+    pub fn apply(&mut self, envelope: EventEnvelope, cx: &mut Context<Self>) {
+        let old_len = self.timeline.items().len();
+        let previous_last = self.timeline.items().last().map(|item| item.id.clone());
+        let offset = self.list.logical_scroll_top();
+        self.timeline.apply(envelope);
+        let new_len = self.timeline.items().len();
+        if new_len != old_len {
+            if previous_last
+                .as_ref()
+                .is_none_or(|id| self.timeline.anchor_after(id) == Some(old_len))
+            {
+                self.list.splice(old_len..old_len, new_len - old_len);
+            } else {
+                self.list.reset(new_len);
+            }
+        }
+
+        if self.follow_tail {
+            self.list.scroll_to(ListOffset {
+                item_ix: new_len,
+                offset_in_item: px(0.),
+            });
+        } else if let Some(index) = self
+            .scroll_anchor
+            .as_ref()
+            .and_then(|id| self.timeline.anchor_after(id))
+        {
+            self.list.scroll_to(ListOffset {
+                item_ix: index - 1,
+                offset_in_item: offset.offset_in_item,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn set_follow_tail(&mut self, follow: bool) {
+        self.follow_tail = follow;
+        if follow {
+            self.scroll_anchor = None;
+            self.list.scroll_to(ListOffset {
+                item_ix: self.timeline.items().len(),
+                offset_in_item: px(0.),
+            });
+        } else {
+            let offset = self.list.logical_scroll_top();
+            self.scroll_anchor = self
+                .timeline
+                .items()
+                .get(offset.item_ix)
+                .map(|item| item.id.clone());
+        }
+    }
+
+    fn record_user_scroll(&mut self, cx: &mut Context<Self>) {
+        let top = self.list.logical_scroll_top();
+        let distance = self.list.max_offset_for_scrollbar().height
+            + self.list.scroll_px_offset_for_scrollbar().y;
+        self.set_follow_tail(
+            top.item_ix == self.timeline.items().len() || distance < TAIL_THRESHOLD,
+        );
+        cx.notify();
+    }
+
+    fn colors(&self) -> SurfaceRolePalette {
+        self.skin.surface(SurfaceRole::Document)
+    }
+
+    fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = self.colors();
+        let row = div().min_w_0().w_full().px(px(12.)).py(px(6.));
+        let item_key = SharedString::from(format!("{:?}:{:?}", cx.entity_id(), item.id));
+        match &item.kind {
+            TimelineKind::UserText { text } => row.flex().justify_end().child(
+                div()
+                    .max_w(relative(0.9))
+                    .min_w_0()
+                    .rounded(px(colors.radius_md))
+                    .bg(rgba(colors.accent_soft))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(conversation_text(text)),
+            ),
+            TimelineKind::AssistantText { text, streaming } => row
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.muted))
+                        .child(if *streaming {
+                            "助手 · 正在回复"
+                        } else {
+                            "助手"
+                        }),
+                )
+                .child(
+                    TextView::markdown(item_key, text.clone(), window, cx)
+                        .style(
+                            gpui_component::text::TextViewStyle::default()
+                                .paragraph_gap(rems(0.35)),
+                        )
+                        .w_full()
+                        .min_w_0(),
+                ),
+            TimelineKind::Tool {
+                name,
+                status,
+                detail,
+                collapsed,
+                ..
+            } => {
+                let expanded = !collapsed || self.expanded_tools.contains(&item.id);
+                let id = item.id.clone();
+                row.child(
+                    framed_panel(colors)
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(conversation_text(name)),
+                                )
+                                .child(
+                                    Button::new(item_key)
+                                        .ghost()
+                                        .small()
+                                        .label(if expanded { "收起" } else { "详情" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.expanded_tools.remove(&id) {
+                                                this.expanded_tools.insert(id.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(colors.muted))
+                                .child(tool_status(*status)),
+                        )
+                        .when(expanded, |panel| {
+                            panel
+                                .child(conversation_text(&detail.input.to_string()))
+                                .when(!detail.stream.is_empty(), |panel| {
+                                    panel.child(conversation_text(&detail.stream))
+                                })
+                                .when_some(detail.output.as_ref(), |panel, output| {
+                                    panel.child(conversation_text(&output.to_string()))
+                                })
+                        }),
+                )
+            }
+            TimelineKind::BackgroundTask { task_id, status } => row.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgba(colors.muted))
+                    .child(conversation_text(&format!(
+                        "后台任务 {task_id} · {}",
+                        tool_status(*status)
+                    ))),
+            ),
+            TimelineKind::CompactionBoundary => row.child(
+                div()
+                    .border_t_1()
+                    .border_color(rgba(colors.border))
+                    .pt(px(6.))
+                    .text_size(px(11.))
+                    .text_color(rgba(colors.muted))
+                    .child("会话上下文已整理"),
+            ),
+            _ => row,
+        }
+    }
+}
+
+impl Render for ConversationView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        apply_component_colors(colors, cx);
+        let view = cx.weak_entity();
+        div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .text_color(rgba(colors.text))
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .child(
+                list(self.list.clone(), move |index, window, cx| {
+                    view.update(cx, |view, cx| {
+                        apply_component_colors(view.colors(), cx);
+                        view.timeline
+                            .items()
+                            .get(index)
+                            .map(|item| view.render_row(item, window, cx).into_any_element())
+                            .unwrap_or_else(|| div().into_any_element())
+                    })
+                    .unwrap_or_else(|_| div().into_any_element())
+                })
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            )
+    }
+}
+
+pub(super) fn framed_panel(colors: SurfaceRolePalette) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(9.))
+        .rounded(px(colors.radius_md))
+        .border_1()
+        .border_color(rgba(colors.border))
+        .bg(rgba(colors.surface_elevated))
+}
+
+pub(super) fn conversation_text(text: &str) -> Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .child(SharedString::from(text.to_owned()))
+}
+
+fn tool_status(status: Option<ToolStatus>) -> &'static str {
+    match status {
+        None => "运行中",
+        Some(ToolStatus::Succeeded) => "已完成",
+        Some(ToolStatus::Failed) => "未完成",
+        Some(ToolStatus::Cancelled) => "已取消",
+    }
+}
+
+fn apply_component_colors(colors: SurfaceRolePalette, cx: &mut App) {
+    if !cx.has_global::<Theme>() {
+        // TextView requires the component registry, independent of any window root.
+        gpui_component::init(cx);
+    }
+    let theme = Theme::global_mut(cx);
+    theme.foreground = rgba(colors.text).into();
+    theme.muted_foreground = rgba(colors.muted).into();
+    theme.background = rgba(colors.background).into();
+    theme.border = rgba(colors.border).into();
+    theme.accent = rgba(colors.hover_bg).into();
+    theme.accent_foreground = rgba(colors.text).into();
+    theme.primary = rgba(colors.accent).into();
+    theme.primary_foreground = rgba(colors.accent_text).into();
+    theme.radius = px(colors.radius_sm);
+    theme.shadow = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+    use gpui::*;
+    use matou_native_runtime::conversation::{
+        ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+    };
+
+    fn event(sequence: u64, event: ConversationEvent) -> EventEnvelope {
+        EventEnvelope {
+            meta: EventMeta {
+                provider: ProviderId::Codex,
+                card_id: "view-test-card".into(),
+                session_id: "view-test-session".into(),
+                generation: 1,
+                sequence,
+            },
+            event,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_view_follows_real_scroll_and_keeps_its_history_anchor() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(320.), px(300.)));
+        host.update(&mut cx, |view, _, cx| {
+            for sequence in 1..=18 {
+                view.apply(event(sequence, ConversationEvent::MessageDelta {
+                    turn_id: "turn".into(),
+                    item_id: sequence.to_string(),
+                    text: "整理现有会话历史，并检查这条较长的中文消息能否在狭窄卡片内自然换行。".into(),
+                }), cx);
+            }
+        }).unwrap();
+
+        window.update(|window, cx| window.draw(cx).clear());
+        let scroll = |y| ScrollWheelEvent {
+            position: point(px(140.), px(120.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+            ..Default::default()
+        };
+        window.simulate_event(scroll(180.));
+
+        let anchor = host
+            .update(&mut cx, |view, _, cx| {
+                assert!(!view.follow_tail);
+                let anchor = view
+                    .scroll_anchor
+                    .clone()
+                    .expect("history anchor after scrolling up");
+                view.apply(
+                    event(
+                        19,
+                        ConversationEvent::MessageDelta {
+                            turn_id: "turn".into(),
+                            item_id: "18".into(),
+                            text: "接着检查下一段输出。".repeat(5),
+                        },
+                    ),
+                    cx,
+                );
+                assert_eq!(view.timeline().items().len(), 18);
+                assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
+                anchor
+            })
+            .unwrap();
+
+        window.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
+            let row = view.timeline().anchor_after(&anchor).unwrap() - 1;
+            let bounds = view.list.bounds_for_item(row).unwrap();
+            assert!(
+                bounds.size.height > px(42.),
+                "wrapped message should span more than one line"
+            );
+        })
+        .unwrap();
+        window.simulate_event(scroll(-2000.));
+
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.follow_tail);
+            assert_eq!(view.scroll_anchor, None);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_view_updates_the_same_tool_row_in_a_window() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::ToolStarted {
+                        tool_id: "review".into(),
+                        item_id: "review-tool".into(),
+                        name: "检查文件".into(),
+                        input: serde_json::json!({"path": "工作目录/完整报告.md"}),
+                    },
+                ),
+                cx,
+            );
+            let id = view.timeline().items()[0].id.clone();
+            view.apply(
+                event(
+                    2,
+                    ConversationEvent::ToolEnded {
+                        tool_id: "review".into(),
+                        status: matou_native_runtime::conversation::ToolStatus::Succeeded,
+                        output: Some(serde_json::json!("完成")),
+                    },
+                ),
+                cx,
+            );
+            let items = view.timeline().items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, id);
+            assert!(matches!(
+                items[0].kind,
+                TimelineKind::Tool {
+                    status: Some(matou_native_runtime::conversation::ToolStatus::Succeeded),
+                    ..
+                }
+            ));
+        })
+        .unwrap();
+        VisualTestContext::from_window(host.into(), &cx)
+            .update(|window, cx| window.draw(cx).clear());
+    }
+}

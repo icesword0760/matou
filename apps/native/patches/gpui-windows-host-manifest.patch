@@ -1,0 +1,12 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -38,7 +38,6 @@
+ default = [
+     "font-kit",
+     "wayland",
+     "x11",
+-    "windows-manifest",
+ ]
+ inspector = ["gpui_macros/inspector"]
+ leak-detection = ["backtrace"]
