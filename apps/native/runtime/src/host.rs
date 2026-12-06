@@ -12014,7 +12014,7 @@ fn launch_terminal_relaunch(
     ensure!(
         matches!(
             session.kind.as_str(),
-            "claude-code" | "codex" | "antigravity"
+            "claude-code" | "codex" | "antigravity" | "dsh"
         ),
         "The saved provider cannot be relaunched from the conversation view"
     );
@@ -12032,6 +12032,7 @@ fn launch_terminal_relaunch(
         "claude-code" => crate::conversation::ProviderId::Claude,
         "codex" => crate::conversation::ProviderId::Codex,
         "antigravity" => crate::conversation::ProviderId::Antigravity,
+        "dsh" => crate::conversation::ProviderId::Dsh,
         _ => unreachable!("provider kind was checked above"),
     };
     crate::conversation::terminal_relaunch::validate_terminal_relaunch(
@@ -12107,7 +12108,24 @@ fn launch_terminal_relaunch(
                 LaunchActivity::Preserve,
             )?;
         }
-        PreparedLaunch::Shell(_) | PreparedLaunch::Dsh(_) | PreparedLaunch::CodexFork => {
+        PreparedLaunch::Dsh(launch) => {
+            let prepared = owner
+                .dsh_binding(session_id)?
+                .map(|binding| binding.provider_session_id);
+            ensure!(
+                prepared.as_deref() == Some(binding.provider_session_id.as_str()),
+                "DSH relaunch plan does not resume the saved session"
+            );
+            owner.launch_dsh(
+                session_id,
+                terminal,
+                &options.data_root,
+                launch,
+                false,
+                LaunchActivity::Preserve,
+            )?;
+        }
+        PreparedLaunch::Shell(_) | PreparedLaunch::CodexFork => {
             bail!("The saved provider cannot be relaunched from the conversation view")
         }
         PreparedLaunch::ClaudeCode { .. } => {

@@ -49,6 +49,7 @@ fn environment(root: &Path, command: &Path) -> BTreeMap<OsString, OsString> {
         ("MATOU_CLAUDE_COMMAND".into(), command.into()),
         ("MATOU_CODEX_COMMAND".into(), command.into()),
         ("MATOU_ANTIGRAVITY_COMMAND".into(), command.into()),
+        ("MATOU_DSH_COMMAND".into(), command.into()),
         (
             "CODEX_HOME".into(),
             root.join("codex-home").into_os_string(),
@@ -80,6 +81,7 @@ fn each_provider_plan_keeps_the_saved_cwd_and_identity() -> Result<()> {
         (ProviderId::Claude, "claude-code", "claude-session"),
         (ProviderId::Codex, "codex", CODEX_ID),
         (ProviderId::Antigravity, "antigravity", "agy-session"),
+        (ProviderId::Dsh, "dsh", "dsh-session"),
     ];
     for (provider, kind, id) in cases {
         let binding = binding(kind, id, &cwd);
@@ -105,7 +107,9 @@ fn each_provider_plan_keeps_the_saved_cwd_and_identity() -> Result<()> {
             ProviderId::Antigravity => {
                 assert!(argv.windows(2).any(|pair| pair == ["--conversation", id]))
             }
-            ProviderId::Dsh => unreachable!(),
+            ProviderId::Dsh => {
+                assert!(argv.windows(2).any(|pair| pair == ["--resume", id]))
+            }
         }
         assert_eq!(
             plan.environment().get(OsStr::new("PATH")),
@@ -172,27 +176,32 @@ fn relaunch_rejects_identity_provider_and_working_directory_mismatches() -> Resu
 }
 
 #[test]
-fn dsh_and_unresumable_bindings_fail_before_any_cli_plan_is_built() -> Result<()> {
+fn dsh_relaunch_uses_the_same_session_and_unresumable_bindings_fail_before_any_cli_plan_is_built() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("project");
     fs::create_dir(&cwd)?;
     let terminal = TerminalOptions::new(80, 24, 7, 14);
     let mut binding = binding("dsh", "dsh-session", &cwd);
-    let error = resolve_terminal_relaunch_with_environment(
+    let command = executable(root.path(), "fake-dsh")?;
+    let plan = resolve_terminal_relaunch_with_environment(
         ProviderId::Dsh,
         root.path(),
         "card",
         "dsh-session",
         &terminal,
         &binding,
-        BTreeMap::new(),
-    )
-    .err()
-    .context("DSH should fail")?;
-    assert!(matches!(
-        error,
-        RelaunchError::UnsupportedProvider(ProviderId::Dsh)
-    ));
+        BTreeMap::from([(
+            OsString::from("MATOU_DSH_COMMAND"),
+            command.into_os_string(),
+        )]),
+    )?;
+    assert_eq!(plan.provider(), ProviderId::Dsh);
+    let argv = plan
+        .argv()
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(argv, ["dsh-tui", "--resume", "dsh-session"]);
     binding.resumable = false;
     let error = resolve_terminal_relaunch_with_environment(
         ProviderId::Claude,

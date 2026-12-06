@@ -823,7 +823,16 @@ impl ShellOwner {
                 .as_ref()
                 .and_then(|run| run.run.conversation_id())
                 == Some(expected),
-            LaunchProfile::Shell | LaunchProfile::Dsh => false,
+            LaunchProfile::Dsh => matches!(
+                hook.dsh.as_ref().map(|observation| observation),
+                Some(crate::owner::DshObservation::Resume(resume, _))
+                    if matches!(
+                        resume.state(),
+                        crate::dsh_resume::ResumeState::Ready { session_id, .. }
+                            if session_id == expected
+                    )
+            ),
+            LaunchProfile::Shell => false,
         }
     }
 

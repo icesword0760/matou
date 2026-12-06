@@ -21,6 +21,7 @@ use crate::{
     },
     codex_launch::CodexLaunch,
     codex_resume::Resume as CodexResume,
+    dsh_launch::{self, DshLaunchInput, DshLaunchPlan},
     subscription_service::PreparedClaudeLaunch,
 };
 
@@ -29,6 +30,7 @@ pub enum TerminalRelaunch {
     Claude(PreparedClaudeLaunch),
     Codex(CodexLaunch, Option<CodexResume>),
     Antigravity(antigravity_launch::LaunchPlan, AntigravityPermission),
+    Dsh(DshLaunchPlan),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +99,7 @@ impl TerminalRelaunch {
             Self::Claude(_) => ProviderId::Claude,
             Self::Codex(_, _) => ProviderId::Codex,
             Self::Antigravity(_, _) => ProviderId::Antigravity,
+            Self::Dsh(_) => ProviderId::Dsh,
         }
     }
 
@@ -105,6 +108,7 @@ impl TerminalRelaunch {
             Self::Claude(plan) => &plan.launch.launch.cwd,
             Self::Codex(plan, _) => &plan.launch.cwd,
             Self::Antigravity(plan, _) => &plan.cwd,
+            Self::Dsh(plan) => &plan.cwd,
         }
     }
 
@@ -135,6 +139,7 @@ impl TerminalRelaunch {
                 argv
             }
             Self::Antigravity(plan, _) => plan.argv.clone(),
+            Self::Dsh(plan) => plan.argv.clone(),
         }
     }
 
@@ -143,6 +148,7 @@ impl TerminalRelaunch {
             Self::Claude(plan) => plan.launch.launch.env.clone(),
             Self::Codex(plan, _) => plan.launch.env.clone(),
             Self::Antigravity(plan, _) => plan.environment.clone(),
+            Self::Dsh(plan) => plan.environment.clone(),
         }
     }
 }
@@ -239,7 +245,17 @@ pub fn resolve_terminal_relaunch_with_environment(
             .map_err(|error| RelaunchError::PreparationFailed(error.to_string()))?;
             Ok(TerminalRelaunch::Antigravity(plan, permission))
         }
-        ProviderId::Dsh => Err(RelaunchError::UnsupportedProvider(provider)),
+        ProviderId::Dsh => {
+            let plan = dsh_launch::prepare(DshLaunchInput {
+                cwd: &cwd,
+                patch_path: None,
+                resume_session_id: Some(session_id),
+                inherited_environment: environment,
+                run_environment: Default::default(),
+            })
+            .map_err(|error| RelaunchError::PreparationFailed(error.to_string()))?;
+            Ok(TerminalRelaunch::Dsh(plan))
+        }
     }
 }
 

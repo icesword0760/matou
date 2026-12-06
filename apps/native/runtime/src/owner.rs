@@ -105,7 +105,7 @@ pub(crate) struct DshLaunch {
     pub environment_handoff: bool,
 }
 
-enum DshObservation {
+pub(crate) enum DshObservation {
     Fresh(DshEvents),
     Resume(DshResume, String),
 }
