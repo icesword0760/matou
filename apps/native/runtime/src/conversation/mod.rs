@@ -2,6 +2,7 @@ mod adapter;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod dsh;
 mod controller;
 mod events;
 #[cfg(any(test, feature = "conversation-fake"))]
