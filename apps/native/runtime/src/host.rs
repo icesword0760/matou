@@ -8524,8 +8524,13 @@ fn run_writable_domain(
             }
         }
         for session_id in owner.advance_conversation_switches(&data_root, |owner, id| {
-            let card = owner.session(id)?.context("Conversation card was removed")?;
-            launch_shell(owner, &options, id, card.cwd, &terminal_layouts, LaunchActivity::Preserve)
+            launch_terminal_relaunch(
+                owner,
+                &options,
+                id,
+                &terminal_layouts,
+                &role_requests,
+            )
         }) {
             pending_launch.remove(&session_id);
             startup_order.remove(&session_id);
@@ -11109,6 +11114,9 @@ enum LaunchIntent<'a> {
         revision: i64,
     },
     Environment,
+    /// Resume the binding owned by a conversation card when returning to the
+    /// terminal. This skips continuation and fresh-start behavior.
+    TerminalRelaunch,
     FreshCodex,
     ShellPromotion(InteractiveLaunch),
     PermissionRestart {
@@ -11817,6 +11825,7 @@ fn prepare_launch(
                 } => Some(mode),
                 LaunchIntent::Start { .. }
                 | LaunchIntent::Environment
+                | LaunchIntent::TerminalRelaunch
                 | LaunchIntent::FreshCodex
                 | LaunchIntent::PermissionRestart {
                     fresh_mode: None, ..
@@ -11979,6 +11988,133 @@ fn launch_shell(
         "──────── 会话已恢复 ────────",
         activity,
     )
+}
+
+fn launch_terminal_relaunch(
+    owner: &mut ShellOwner,
+    options: &LaunchOptions,
+    session_id: &str,
+    terminal_layouts: &HashMap<String, TerminalOptions>,
+    role_requests: &Sender<RoleAssignmentsRequest>,
+) -> Result<()> {
+    let session = owner
+        .session(session_id)?
+        .context("Conversation card was removed")?;
+    #[cfg(feature = "conversation-fake")]
+    if crate::conversation::provider::fixtures_enabled() && session.kind == "shell" {
+        return launch_shell(
+            owner,
+            options,
+            session_id,
+            session.cwd,
+            terminal_layouts,
+            LaunchActivity::Preserve,
+        );
+    }
+    ensure!(
+        matches!(
+            session.kind.as_str(),
+            "claude-code" | "codex" | "antigravity"
+        ),
+        "The saved provider cannot be relaunched from the conversation view"
+    );
+    let mut binding = owner
+        .environment_provider_binding(session_id, &session.kind)?
+        .context("The conversation has no saved provider binding")?;
+    ensure!(
+        binding.resumable && !binding.provider_session_id.is_empty(),
+        "The saved provider binding cannot be resumed"
+    );
+    if binding.metadata["cwd"].as_str().is_none() {
+        binding.metadata["cwd"] = session.cwd.clone().into();
+    }
+    let provider = match session.kind.as_str() {
+        "claude-code" => crate::conversation::ProviderId::Claude,
+        "codex" => crate::conversation::ProviderId::Codex,
+        "antigravity" => crate::conversation::ProviderId::Antigravity,
+        _ => unreachable!("provider kind was checked above"),
+    };
+    crate::conversation::terminal_relaunch::validate_terminal_relaunch(
+        provider,
+        &options.data_root,
+        session_id,
+        &binding.provider_session_id,
+        &binding,
+    )
+    .map_err(|error| anyhow!(error))?;
+    let terminal = terminal_layouts
+        .get(session_id)
+        .copied()
+        .unwrap_or_else(default_terminal_options);
+    let prepared = prepare_launch(
+        owner,
+        options,
+        session_id,
+        LaunchIntent::TerminalRelaunch,
+        role_requests,
+    )?
+    .recv()
+    .context("Provider launch preparation stopped")??;
+    match prepared {
+        PreparedLaunch::ClaudeCode {
+            launch,
+            fork_source: None,
+            rebuild: None,
+            continuation: None,
+            catalog_revision: None,
+        } => {
+            ensure!(
+                launch.launch.launch.argv.windows(2).any(|argv| {
+                    argv[0] == "--resume" && argv[1] == binding.provider_session_id
+                }),
+                "Claude relaunch plan does not resume the saved session"
+            );
+            owner.launch_claude(
+                session_id.to_owned(),
+                terminal,
+                launch,
+                Some(&binding),
+                LaunchActivity::Preserve,
+            )?;
+        }
+        PreparedLaunch::Codex(launch, resume) => {
+            let resume = resume.context("Codex relaunch plan is missing its resume identity")?;
+            ensure!(
+                resume.provider_session_id == binding.provider_session_id,
+                "Codex relaunch plan does not resume the saved session"
+            );
+            owner.launch_codex(
+                session_id,
+                terminal,
+                launch,
+                Some(resume),
+                false,
+                LaunchActivity::Preserve,
+            )?;
+        }
+        PreparedLaunch::Antigravity(plan, permission) => {
+            ensure!(
+                plan.mode.conversation_id() == Some(binding.provider_session_id.as_str()),
+                "Antigravity relaunch plan does not resume the saved session"
+            );
+            owner.launch_antigravity(
+                session_id,
+                terminal,
+                &options.data_root,
+                plan,
+                permission,
+                false,
+                LaunchActivity::Preserve,
+            )?;
+        }
+        PreparedLaunch::Shell(_) | PreparedLaunch::Dsh(_) | PreparedLaunch::CodexFork => {
+            bail!("The saved provider cannot be relaunched from the conversation view")
+        }
+        PreparedLaunch::ClaudeCode { .. } => {
+            bail!("The provider relaunch plan does not own this conversation")
+        }
+    }
+    Ok(())
 }
 
 fn active_graph(

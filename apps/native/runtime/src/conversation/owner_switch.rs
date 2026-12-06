@@ -53,6 +53,7 @@ enum SwitchPhase {
     ReadyConversation,
     CleanupConversation,
     CleanupTerminal(mpsc::Receiver<Result<()>>),
+    AwaitTerminalIdentity,
     Unconfirmed,
 }
 
@@ -273,7 +274,7 @@ impl ShellOwner {
         );
         let unavailable = if !self.conversation_fixtures {
             Some(match mode {
-                ConversationMode::Terminal => "暂不可切回终端：原 CLI 的恢复尚未接入",
+                ConversationMode::Terminal => "暂不可切回终端：原 CLI 恢复需要可用的会话引擎",
                 ConversationMode::Conversation => "会话界面目前仅开放离线夹具",
             })
         } else if card.kind != "shell"
@@ -709,30 +710,46 @@ impl ShellOwner {
                             }
                             return self.start_failed(root, id, switch, format!("{error:#}"));
                         }
-                        switch.terminal_ready = true;
-                        let backfill = if switch.record.backfill.is_none() {
-                            BackfillStatus::NotNeeded
-                        } else if self.recovery_history_gap(id).is_some() {
-                            BackfillStatus::HistoryAvailable
-                        } else {
-                            BackfillStatus::Applied
-                        };
-                        if let Err(error) = self
-                            .verify_switch_tail(root, id, switch)
-                            .and_then(|()| self.commit_switch(root, id, switch, backfill))
-                        {
-                            switch.terminal_ready = false;
-                            switch.terminal_session =
-                                self.shells.get(id).map(|shell| shell.worker.process_id());
-                            switch.note_failed_start(format!("{error:#}"));
-                            switch.phase =
-                                SwitchPhase::CleanupTerminal(self.stop_for_catalog_load(id)?);
-                            switch.deadline = Instant::now() + SWITCH_TIMEOUT;
-                            return Ok(false);
-                        }
-                        return Ok(true);
+                        switch.phase = SwitchPhase::AwaitTerminalIdentity;
+                        switch.deadline = Instant::now() + SWITCH_TIMEOUT;
+                        return Ok(false);
                     }
                 }
+            }
+            SwitchPhase::AwaitTerminalIdentity => {
+                if !self.terminal_relaunch_identity_confirmed(id, switch.record.identity.as_deref()) {
+                    if expired {
+                        return self.start_failed(
+                            root,
+                            id,
+                            switch,
+                            "The provider did not confirm the saved session identity".into(),
+                        );
+                    }
+                    return Ok(false);
+                }
+                switch.terminal_ready = true;
+                let backfill = if switch.record.backfill.is_none() {
+                    BackfillStatus::NotNeeded
+                } else if self.recovery_history_gap(id).is_some() {
+                    BackfillStatus::HistoryAvailable
+                } else {
+                    BackfillStatus::Applied
+                };
+                if let Err(error) = self
+                    .verify_switch_tail(root, id, switch)
+                    .and_then(|()| self.commit_switch(root, id, switch, backfill))
+                {
+                    switch.terminal_ready = false;
+                    switch.terminal_session =
+                        self.shells.get(id).map(|shell| shell.worker.process_id());
+                    switch.note_failed_start(format!("{error:#}"));
+                    switch.phase =
+                        SwitchPhase::CleanupTerminal(self.stop_for_catalog_load(id)?);
+                    switch.deadline = Instant::now() + SWITCH_TIMEOUT;
+                    return Ok(false);
+                }
+                return Ok(true);
             }
             SwitchPhase::ReadyConversation => {
                 let card = self
@@ -775,6 +792,39 @@ impl ShellOwner {
             SwitchPhase::Unconfirmed => {}
         }
         Ok(!switch.record.switching && !matches!(switch.phase, SwitchPhase::Check(..)))
+    }
+
+    fn terminal_relaunch_identity_confirmed(&self, id: &str, expected: Option<&str>) -> bool {
+        let Some(shell) = self.shells.get(id).filter(|shell| {
+            !shell.ended && !shell.retiring && !shell.worker.is_finished()
+        }) else {
+            return false;
+        };
+        let Some(expected) = expected else {
+            return false;
+        };
+        let Some(hook) = shell.hook.as_ref() else {
+            return self.conversation_fixtures && shell.is_shell;
+        };
+        match hook.profile {
+            LaunchProfile::ClaudeCode => hook
+                .last_observation
+                .as_ref()
+                .and_then(|observation| observation.identity.as_deref())
+                == Some(expected),
+            LaunchProfile::Codex => hook
+                .last_observation
+                .as_ref()
+                .and_then(|observation| observation.identity.as_deref())
+                == Some(expected)
+                && hook.codex_resume.is_none(),
+            LaunchProfile::Antigravity => hook
+                .antigravity
+                .as_ref()
+                .and_then(|run| run.run.conversation_id())
+                == Some(expected),
+            LaunchProfile::Shell | LaunchProfile::Dsh => false,
+        }
     }
 
     fn verify_switch_tail(&self, root: &Path, id: &str, switch: &ModeSwitch) -> Result<()> {
