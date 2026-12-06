@@ -14,6 +14,8 @@
 //! GPUI has no ARIA surface; keyboard-operable buttons and the selected/pressed
 //! visual state stand in for `aria-pressed` / `aria-current` and this limitation
 //! is reported to the integrator.
+#[cfg(feature = "conversation-fake")]
+use matou_native_desktop::conversation_wiring::ConversationMode;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -2944,6 +2946,11 @@ pub enum SettingsShellEvent {
     ImportNotificationSound,
     DeleteNotificationSound(String),
     SetCardSortMode(CardSortMode),
+    #[cfg(feature = "conversation-fake")]
+    SetConversationMode {
+        card: String,
+        mode: ConversationMode,
+    },
     OpenProviderKeyPage(&'static str),
     AgentReadinessChanged(Vec<AgentStatus>),
 }
@@ -2991,6 +2998,10 @@ pub struct SettingsShell {
     nav_focus: [FocusHandle; 9],
     card_sort_mode: CardSortMode,
     card_sort_focus: [FocusHandle; 3],
+    #[cfg(feature = "conversation-fake")]
+    conversation_mode: Option<(String, String, ConversationMode)>,
+    #[cfg(feature = "conversation-fake")]
+    conversation_mode_focus: [FocusHandle; 2],
     feedback_copied: bool,
     feedback_copy_focus: FocusHandle,
     system_notifications_enabled: bool,
@@ -3071,6 +3082,10 @@ impl SettingsShell {
             nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             card_sort_mode: CardSortMode::default(),
             card_sort_focus: CARD_SORT_OPTIONS.map(|_| cx.focus_handle().tab_stop(true)),
+            #[cfg(feature = "conversation-fake")]
+            conversation_mode: None,
+            #[cfg(feature = "conversation-fake")]
+            conversation_mode_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             feedback_copied: false,
             feedback_copy_focus: cx.focus_handle().tab_stop(true),
             system_notifications_enabled: true,
@@ -6766,7 +6781,13 @@ impl SettingsShell {
                 body = body.child(self.appearance.render(&self.skin, self.locale, width, cx));
             }
             SettingsPage::Dispatch => unreachable!("dispatch renders its own page"),
-            SettingsPage::SessionCards => body = body.child(self.session_cards_content(cx)),
+            SettingsPage::SessionCards => {
+                body = body.child(self.session_cards_content(cx));
+                #[cfg(feature = "conversation-fake")]
+                if let Some(mode) = self.conversation_mode_content(cx) {
+                    body = body.child(mode);
+                }
+            }
             SettingsPage::Notifications => body = body.child(self.notifications_content(cx)),
             SettingsPage::Diagnostics => {
                 let content = self.diagnostics_content(cx);
@@ -6779,6 +6800,98 @@ impl SettingsShell {
             SettingsPage::Feedback => body = body.child(self.feedback_content(cx)),
         }
         div().flex().flex_col().w_full().child(header).child(body)
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    pub(crate) fn configure_conversation_mode(
+        &mut self,
+        id: String,
+        title: String,
+        mode: ConversationMode,
+    ) {
+        self.conversation_mode = Some((id, title, mode));
+    }
+
+    #[cfg(all(test, feature = "conversation-fake"))]
+    pub(crate) fn focus_conversation_mode_option(&self, index: usize, window: &mut Window) {
+        window.focus(&self.conversation_mode_focus[index]);
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn conversation_mode_content(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (id, title, selected) = self.conversation_mode.as_ref()?;
+        let palette = &self.skin.palette;
+        let read_only = self.notification_settings_read_only();
+        Some(
+            div()
+                .w_full()
+                .mt(px(24.))
+                .pt(px(18.))
+                .border_t_1()
+                .border_color(rgba(palette.workspace.line))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight(650.))
+                        .text_color(rgba(palette.workspace.text))
+                        .child(self.locale.text("当前会话的显示方式", "Current card view")),
+                )
+                .child(
+                    div()
+                        .text_color(rgba(palette.workspace.muted))
+                        .child(title.clone()),
+                )
+                .children(
+                    [
+                        (
+                            ConversationMode::Terminal,
+                            self.locale.text("终端", "Terminal"),
+                        ),
+                        (
+                            ConversationMode::Conversation,
+                            self.locale
+                                .text("会话界面（演示）", "Conversation view (demo)"),
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (mode, label))| {
+                        let id = id.clone();
+                        let option = div()
+                            .id(("settings-conversation-mode", index))
+                            .w_full()
+                            .rounded(px(6.))
+                            .p(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(settings_radio_indicator(*selected == mode, palette))
+                            .child(div().text_color(rgba(palette.workspace.text)).child(label));
+                        if read_only {
+                            option.opacity(0.55)
+                        } else {
+                            wire_button(
+                                option
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(palette.workspace.line))),
+                                &self.conversation_mode_focus[index],
+                                6.,
+                                true,
+                                move |_, _, cx| {
+                                    cx.emit(SettingsShellEvent::SetConversationMode {
+                                        card: id.clone(),
+                                        mode,
+                                    })
+                                },
+                                cx,
+                            )
+                        }
+                    }),
+                ),
+        )
     }
 
     fn session_cards_content(&self, cx: &mut Context<Self>) -> Div {

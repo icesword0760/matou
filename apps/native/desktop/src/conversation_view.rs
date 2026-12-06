@@ -259,7 +259,7 @@ impl ConversationView {
 
     fn render_pinned_request(&self, cx: &mut Context<Self>) -> Option<Div> {
         let current = self.pinned_request.as_ref()?;
-        let panel = conversation_cards::render(self, current, self.colors(), cx)?;
+        let (panel, actions) = conversation_cards::render(self, current, self.colors(), cx)?;
         let go_to = self
             .timeline
             .items()
@@ -292,6 +292,7 @@ impl ConversationView {
                         .min_h_0()
                         .child(panel),
                 )
+                .child(actions)
                 .when_some(go_to, |area, id| {
                     area.child(
                         Button::new(("next-request", cx.entity_id()))
@@ -445,7 +446,7 @@ impl ConversationView {
                                     .text_size(px(11.))
                                     .text_color(rgba(colors.muted))
                                     .text_ellipsis()
-                                    .child(detail.input.to_string()),
+                                    .child(conversation_cards::describe_arguments(&detail.input)),
                             )
                         })
                         .when(expanded, |panel| {

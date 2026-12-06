@@ -1,4 +1,7 @@
 use matou_native_core::fork_source::{ForkDisabledReason, RestoreFailure};
+use matou_native_desktop::conversation_view::ConversationView;
+#[cfg(feature = "conversation-fake")]
+use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -4403,6 +4406,8 @@ pub struct Workspace {
     carousel_owner: Option<String>,
     hovered_child_badge: Option<String>,
     terminals: HashMap<String, Entity<TerminalSurface>>,
+    #[cfg(feature = "conversation-fake")]
+    conversation: ConversationWiring,
     recovery: HashMap<String, RecoveryState>,
     restoring_sessions: HashSet<String>,
     recovery_controls: HashMap<String, FocusHandle>,
@@ -5667,6 +5672,8 @@ impl Workspace {
             carousel_owner: None,
             hovered_child_badge: None,
             terminals: HashMap::new(),
+            #[cfg(feature = "conversation-fake")]
+            conversation: ConversationWiring::default(),
             recovery: HashMap::new(),
             restoring_sessions: HashSet::new(),
             recovery_controls: HashMap::new(),
@@ -5810,6 +5817,18 @@ impl Workspace {
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
+            #[cfg(feature = "conversation-fake")]
+            if let Some(id) = self.active_level_focus() {
+                let title = self
+                    .graph_node(id)
+                    .and_then(|node| node["title"].as_str())
+                    .unwrap_or(id);
+                settings.configure_conversation_mode(
+                    id.to_owned(),
+                    title.to_owned(),
+                    self.conversation.mode(id),
+                );
+            }
             settings
         });
         let subscription = cx.subscribe_in(
@@ -5950,6 +5969,10 @@ impl Workspace {
                             });
                         this.sync_notification_sound_settings(error, cx);
                     }
+                }
+                #[cfg(feature = "conversation-fake")]
+                SettingsShellEvent::SetConversationMode { card, mode } => {
+                    this.set_conversation_mode(card, *mode, window, cx);
                 }
                 SettingsShellEvent::SetCardSortMode(mode) => {
                     this.set_card_sort_mode(*mode, cx);
@@ -6214,6 +6237,8 @@ impl Workspace {
     fn apply_theme_palette(&self, cx: &mut Context<Self>) {
         let dark = self.skin().popover_is_dark();
         cx.set_global(WorkspaceThemeGlobal(self.skin().clone()));
+        #[cfg(feature = "conversation-fake")]
+        self.conversation.set_skin(self.skin(), cx);
         if let Some(logo) = &self.startup_logo {
             logo.update(cx, |logo, cx| logo.set_skin(self.skin(), cx));
         }
@@ -6382,8 +6407,15 @@ impl Workspace {
         self.sync_terminal_input(window, cx);
         let focus = self
             .active_level_focus()
-            .and_then(|id| self.terminals.get(id))
-            .map(|terminal| &terminal.read(cx).focus)
+            .and_then(|id| {
+                self.conversation_view(id)
+                    .map(|view| view.read(cx).focus())
+                    .or_else(|| {
+                        self.terminals
+                            .get(id)
+                            .map(|terminal| &terminal.read(cx).focus)
+                    })
+            })
             .unwrap_or(&self.control_focus["settings"]);
         window.focus(focus);
         cx.notify();
@@ -8405,6 +8437,8 @@ impl Workspace {
                     }
                     self.clear_start_failure_focus(&id, window);
                     self.terminals.remove(&id);
+                    #[cfg(feature = "conversation-fake")]
+                    self.conversation.remove(&id);
                     self.recovery.remove(&id);
                     self.deferred_previews.remove(&id);
                     self.deferred_controls.remove(&id);
@@ -8988,7 +9022,104 @@ impl Workspace {
         cx.notify();
     }
 
+    fn conversation_view(&self, id: &str) -> Option<&Entity<ConversationView>> {
+        #[cfg(feature = "conversation-fake")]
+        return self.conversation.visible_view(id);
+        #[cfg(not(feature = "conversation-fake"))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn mount_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
+        let cwd = self
+            .graph_node(id)
+            .and_then(|node| node["cwd"].as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let skin = self.skin().clone();
+        let surface = self
+            .conversation
+            .mount(self.data_root.as_deref(), id, &cwd, skin, cx);
+        let parent = cx.weak_entity();
+        surface.update(cx, |view, _| {
+            view.open_settings = Some(std::rc::Rc::new(move |window, cx| {
+                let _ = parent.update(cx, |this, cx| {
+                    if this.settings.is_none() {
+                        this.toggle_settings(window, cx);
+                    }
+                    if let Some((settings, _)) = &this.settings {
+                        settings.update(cx, |settings, cx| {
+                            settings.select_page(SettingsPage::SessionCards, window, cx);
+                        });
+                    }
+                });
+            }));
+        });
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn set_conversation_mode(
+        &mut self,
+        id: &str,
+        mode: ConversationMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() || self.active_level_focus() != Some(id) || self.settings.is_none() {
+            return;
+        }
+        if mode == ConversationMode::Conversation && self.wiring.is_detached(id) {
+            self.show_error_toast(
+                self.locale.text(
+                    "会话界面目前只在主工作台中显示",
+                    "Conversation view is currently available in the main workspace only",
+                ),
+                cx,
+            );
+            return;
+        }
+        if let Err(error) = self
+            .conversation
+            .set_mode(self.data_root.as_deref(), id, mode)
+        {
+            eprintln!("Save conversation mode: {error}");
+            self.show_error_toast(
+                self.locale
+                    .text(
+                        "没能保存会话界面设置。请稍后重试。",
+                        "Could not save the conversation view setting. Try again.",
+                    )
+                    .to_owned(),
+                cx,
+            );
+            return;
+        }
+        if mode == ConversationMode::Conversation {
+            self.mount_conversation(id, cx);
+        }
+        self.close_settings(window, cx);
+    }
+
     fn refresh_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "conversation-fake")]
+        {
+            let live_cards = session_levels::nodes(&self.graph)
+                .iter()
+                .filter(|node| node["archivedAt"].is_null() && !Self::team_member_node(node))
+                .filter_map(|node| node["sessionId"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            for id in live_cards {
+                let mode = self.conversation.load(self.data_root.as_deref(), &id);
+                if mode == ConversationMode::Conversation
+                    && self.conversation.visible_view(&id).is_none()
+                {
+                    self.mount_conversation(&id, cx);
+                }
+            }
+        }
         let nodes = session_levels::nodes(&self.graph);
         self.pending_provider_restores.retain(|id, pending| {
             session_levels::node(nodes, id).is_some_and(|node| {
@@ -9030,6 +9161,8 @@ impl Workspace {
             }
             if !node["archivedAt"].is_null() {
                 let terminal = self.terminals.remove(id);
+                #[cfg(feature = "conversation-fake")]
+                self.conversation.remove(id);
                 let retry = self.recovery_controls.remove(id);
                 self.clear_start_failure_focus(id, window);
                 self.start_failure_controls.remove(id);
@@ -10803,6 +10936,7 @@ impl Workspace {
                 || restore_hidden
                 || (self.settings.is_some() && !self.wiring.is_detached(id))
                 || self.egress_frozen(id)
+                || self.conversation_view(id).is_some()
                 || self
                     .history_request
                     .as_ref()
@@ -23602,13 +23736,22 @@ impl Render for Workspace {
                 }
                 Some(self.child_badge_button(id, badge, badge_bounds.clone(), &focus, cx))
             });
-            let focus = terminal
-                .as_ref()
-                .map(|surface| surface.read(cx).focus.clone());
+            let conversation = self
+                .conversation_view(id)
+                .cloned()
+                .filter(|_| !compact && (selected || mount_terminal || in_split));
+            let conversation_active = conversation.is_some();
+            let focus = if conversation_active {
+                None
+            } else {
+                terminal
+                    .as_ref()
+                    .map(|surface| surface.read(cx).focus.clone())
+            };
             let restore_hidden = self.provider_restore_hides_terminal(id);
             let capture_terminal = terminal
                 .clone()
-                .filter(|_| mount_terminal && !compact && !restore_hidden);
+                .filter(|_| mount_terminal && !compact && !restore_hidden && !conversation_active);
             let capture_session = id.clone();
             let session_id = id.clone();
             // Read the bounds from the frame that registered the handlers, including lift and scroll.
@@ -23740,6 +23883,9 @@ impl Render for Workspace {
                             return;
                         }
                         if !in_split
+                            && (!conversation_active || capture_bounds.get().is_some_and(|bounds| {
+                                event.position.y < bounds.top() + px(42.)
+                            }))
                             && !capture_terminal.as_ref().is_some_and(|surface| {
                                 surface.read(cx).contains_position(event.position)
                             })
@@ -23810,6 +23956,7 @@ impl Render for Workspace {
                 })
                 .and_then(|node| self.provider_restore_banner(id, node));
             let card = if !compact
+                && !conversation_active
                 && terminal.is_some()
                 && !self.environment_unavailable(id)
                 && fork_failure.is_none()
@@ -24030,7 +24177,8 @@ impl Render for Workspace {
                     self.render_provider_restore_banner(id, banner, &action_bounds, cx)
                 }))
                 .children(
-                    (terminal.is_some()
+                    (!conversation_active
+                        && terminal.is_some()
                         && self.read_only.is_none()
                         && fork_failure.is_none()
                         && fork_progress.is_none())
@@ -24043,7 +24191,8 @@ impl Render for Workspace {
                     .flatten(),
                 )
                 .children(
-                    (terminal.is_some()
+                    (!conversation_active
+                        && terminal.is_some()
                         && !restore_hidden
                         && fork_failure.is_none()
                         && fork_progress.is_none()
@@ -24054,7 +24203,13 @@ impl Render for Workspace {
                     .then(|| self.render_history_gap_notice(id, &action_bounds, window, cx))
                     .flatten(),
                 )
-                .child(if terminal.is_none() && has_water {
+                .child(if let Some(view) = conversation {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(view)
+                } else if terminal.is_none() && has_water {
                     div().flex_1().min_h_0()
                 } else if terminal.is_none() {
                     self.canvas_empty_message(
@@ -24133,7 +24288,7 @@ impl Render for Workspace {
                     body
                 })
             };
-            let card = card.children(water);
+            let card = card.children(water.filter(|_| !conversation_active));
             #[cfg(all(test, debug_assertions))]
             let card = card.children(card_focus_tests::left_card_paint_probe(id));
             let card = card.when(!compact && !skin.is_custom, |card| {
@@ -28728,5 +28883,173 @@ mod card_layout_tests {
         assert_eq!(drag.custom_width(620.), None);
         drag.update(50., (620., 980.));
         assert_eq!(drag.custom_width(620.), None);
+    }
+}
+#[cfg(all(test, feature = "conversation-fake"))]
+mod conversation_workspace_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use serde_json::json;
+
+    fn open(
+        app: &mut TestAppContext,
+        root: &std::path::Path,
+        card: &str,
+    ) -> WindowHandle<Workspace> {
+        let (_events, incoming) = async_channel::unbounded();
+        let (commands, _) = RuntimeCommands::recording_for_test();
+        app.add_window(|window, cx| {
+            let mut view = Workspace::with_launch_options(commands, incoming, window, cx, None);
+            view.data_root = Some(root.to_path_buf());
+            view.hierarchy = Some(
+                serde_json::from_value(json!({
+                    "scene": {
+                        "id": "scene", "taskId": "task", "name": "测试场景", "mode": "free",
+                        "titlePinned": false, "sortKey": "", "layoutRevision": 0,
+                        "createdAt": 0, "updatedAt": 0
+                    },
+                    "session": {
+                        "id": card, "taskId": "task", "executionContextId": "context",
+                        "kind": "shell", "status": "running", "title": "原卡片标题", "cwd": "/",
+                        "createdAt": 0, "updatedAt": 0, "lastActivityAt": 0, "version": 1
+                    },
+                    "navigation": { "windowId": "conversation-test", "taskByWorkspace": {},
+                        "sceneByTask": {}, "sessionByScene": {} }
+                }))
+                .unwrap(),
+            );
+            view.domain_ready = true;
+            view.transport_connected = true;
+            view.focused = Some(card.into());
+            view.graph = json!({ "nodes": [
+                { "sessionId": card, "currentMode": "shell", "title": "原卡片标题",
+                    "workStatus": "idle", "terminalActive": true, "lastUserInteractionSeq": 0 }
+            ]});
+            view.refresh_terminals(window, cx);
+            let mut terminal = matou_native_terminal::Terminal::new(
+                matou_native_terminal::TerminalOptions::new(50, 20, 9, 18),
+            ).unwrap();
+            terminal.feed(b"$ ");
+            view.terminals[card].update(cx, |surface, cx| {
+                surface.set_screen(terminal.screen().unwrap(), terminal.input_modes().unwrap(), None, 0, cx);
+            });
+            view.session_frames.insert(card.to_owned());
+            view.first_frame_content.insert(card.to_owned());
+            view.recovery.insert(card.to_owned(), RecoveryState::Ready);
+            view.sync_terminal_input(window, cx);
+            view.refresh_level(cx);
+            view.restore_geometry = false;
+            view.focus_follow_until = None;
+            view
+        })
+    }
+
+    fn setting(app: &mut TestAppContext, host: WindowHandle<Workspace>, index: usize) {
+        host.update(app, |view, window, cx| {
+            view.toggle_settings(window, cx);
+            view.settings
+                .as_ref()
+                .unwrap()
+                .0
+                .update(cx, |settings, cx| {
+                    settings.select_page(SettingsPage::SessionCards, window, cx);
+                    settings.focus_conversation_mode_option(index, window);
+                });
+        })
+        .unwrap();
+        let mut visual = VisualTestContext::from_window(host.into(), app);
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("enter");
+        visual.update(|window, cx| window.draw(cx).clear());
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_workspace_settings_switch_the_same_card_and_restore_saved_mode() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!(
+                "conversation-workspace-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+        let card = format!("conversation-{}", uuid::Uuid::new_v4());
+        let mut app = TestAppContext::single();
+        let host = open(&mut app, &root, &card);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear());
+        let (terminal, order, bounds) = host
+            .update(&mut app, |view, _, _| {
+                assert!(view.conversation_view(&card).is_none());
+                let bounds = view.carousel_slot_bounds(0, &card).expect("card is laid out");
+                (view.terminals[&card].clone(), view.order.clone(), bounds)
+            })
+            .unwrap();
+
+        setting(&mut app, host, 1);
+        host.update(&mut app, |view, window, cx| {
+            assert!(view.settings.is_none());
+            assert_eq!(view.order, order);
+            assert_eq!(view.carousel_slot_bounds(0, &card), Some(bounds));
+            assert_eq!(view.graph_node(&card).unwrap()["title"], "原卡片标题");
+            assert_eq!(view.terminals[&card], terminal);
+            let menu = view.wiring_card_menu(&card);
+            let detach = menu
+                .items
+                .iter()
+                .find(|item| item.action == crate::card_context_menu::CardMenuAction::OpenDetached)
+                .unwrap();
+            assert_eq!(
+                detach.disabled_reason.as_deref(),
+                view.conversation_detach_notice(&card)
+            );
+            let conversation = view.conversation_view(&card).unwrap();
+            assert!(conversation.read(cx).focus().is_focused(window));
+            conversation.update(cx, |view, cx| {
+                view.input.draft.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "还没有发送的草稿", window, cx);
+                });
+            });
+        })
+        .unwrap();
+
+        visual.simulate_keystrokes("tab shift-tab");
+        host.update(&mut app, |view, window, cx| {
+            assert!(
+                view.conversation_view(&card)
+                    .unwrap()
+                    .read(cx)
+                    .focus()
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+
+        setting(&mut app, host, 0);
+        host.update(&mut app, |view, window, cx| {
+            assert!(view.conversation_view(&card).is_none());
+            assert!(terminal.read(cx).focus.is_focused(window));
+            let menu = view.wiring_card_menu(&card);
+            let detach = menu
+                .items
+                .iter()
+                .find(|item| item.action == crate::card_context_menu::CardMenuAction::OpenDetached)
+                .unwrap();
+            assert!(detach.disabled_reason.is_none());
+            assert_eq!(view.order, order);
+        })
+        .unwrap();
+
+        setting(&mut app, host, 1);
+        host.update(&mut app, |view, _, cx| {
+            let card_view = view.conversation_view(&card).unwrap().read(cx);
+            assert_eq!(card_view.input.draft.read(cx).text, "还没有发送的草稿");
+        })
+        .unwrap();
+        let restarted = open(&mut app, &root, &card);
+        restarted
+            .update(&mut app, |view, _, _| {
+                assert!(view.conversation_view(&card).is_some());
+            })
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

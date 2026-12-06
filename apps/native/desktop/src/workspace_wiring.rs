@@ -1422,6 +1422,14 @@ impl Workspace {
             },
             self.locale,
         );
+        if let Some(reason) = self.conversation_detach_notice(id)
+            && let Some(item) = menu
+                .items
+                .iter_mut()
+                .find(|item| item.action == CardMenuAction::OpenDetached)
+        {
+            item.disabled_reason = Some(reason.into());
+        }
         if let Some(index) = menu
             .items
             .iter()
@@ -1743,7 +1751,20 @@ impl Workspace {
         }
     }
 
+    pub(super) fn conversation_detach_notice(&self, id: &str) -> Option<&'static str> {
+        self.conversation_view(id).is_some().then(|| {
+            self.locale.text(
+                "会话界面目前只在主工作台中显示",
+                "Conversation view is currently available in the main workspace only",
+            )
+        })
+    }
+
     fn detach_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reason) = self.conversation_detach_notice(id) {
+            self.show_error_toast(reason, cx);
+            return;
+        }
         let Some(hierarchy) = &self.hierarchy else {
             return;
         };

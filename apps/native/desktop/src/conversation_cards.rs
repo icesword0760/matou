@@ -337,7 +337,7 @@ pub(super) fn render(
     id: &TimelineItemId,
     colors: SurfaceRolePalette,
     cx: &mut Context<ConversationView>,
-) -> Option<Stateful<Div>> {
+) -> Option<(Stateful<Div>, Div)> {
     let item = view.timeline.item(id)?;
     let state = request_state(&item.kind)?;
     let request = view.timeline.request(id)?;
@@ -356,7 +356,7 @@ pub(super) fn render(
             let id = id.clone();
             Button::new(SharedString::from(format!("{item_key}:{suffix}")))
                 .small()
-                .w_full()
+                .max_w_full()
                 .h_auto()
                 .min_h(px(26.))
                 .py(px(5.))
@@ -372,6 +372,7 @@ pub(super) fn render(
                 }))
         };
 
+    let mut actions = div().flex_none().flex().flex_wrap().gap(px(6.));
     let mut panel = framed_panel(colors)
         .id(SharedString::from(format!("{item_key}:request")))
         .child(
@@ -407,7 +408,7 @@ pub(super) fn render(
             panel = panel.child(conversation_text(card.tool)).child(
                 div()
                     .text_size(px(12.))
-                    .child(conversation_text(&card.input.to_string())),
+                    .child(conversation_text(&describe_arguments(card.input))),
             );
             if let Some(editor) = &controls.editor {
                 if enabled {
@@ -418,7 +419,7 @@ pub(super) fn render(
             } else if request.supports_updated_input && enabled {
                 panel = panel.child(button("edit", "修改参数", RequestAction::Edit, true, false));
             }
-            panel = panel.children(card.options.iter().enumerate().map(|(index, option)| {
+            actions = actions.children(card.options.iter().enumerate().map(|(index, option)| {
                 button(
                     &format!("option-{index}"),
                     &option.label,
@@ -476,7 +477,7 @@ pub(super) fn render(
                             )
                         },
                     )
-                    .children(choices);
+                    .child(div().flex().flex_wrap().gap(px(5.)).children(choices));
                 if let Some(editor) = card.free_text.get(&question.id) {
                     if enabled {
                         group = group.child(editor.clone());
@@ -486,7 +487,7 @@ pub(super) fn render(
                 }
                 panel = panel.child(group);
             }
-            panel = panel
+            actions = actions
                 .child(button(
                     "answer",
                     "提交答案",
@@ -504,7 +505,7 @@ pub(super) fn render(
         }
     }
 
-    Some(panel.capture_key_down(cx.listener({
+    let panel = panel.capture_key_down(cx.listener({
         let id = id.clone();
         move |view, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape"
@@ -523,7 +524,29 @@ pub(super) fn render(
                 cx.notify();
             }
         }
-    })))
+    }));
+    Some((panel, actions))
+}
+
+pub(super) fn describe_arguments(input: &Value) -> String {
+    if let Some(arguments) = input.as_object() {
+        return arguments
+            .iter()
+            .map(|(key, value)| {
+                let name = if key == "path" { "路径" } else { key };
+                let value = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                format!("{name}  {value}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    input
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| input.to_string())
 }
 
 #[cfg(test)]
@@ -728,5 +751,50 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_cards_escape_closes_parameter_editor_and_restores_focus_without_sending() {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&commands);
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_command = Some(Arc::new(move |command| {
+                log.lock().unwrap().push(command);
+                true
+            }));
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::ApprovalRequested {
+                        request_id: "edit".into(),
+                        tool: "读取目录".into(),
+                        input: json!({"路径":"报告"}),
+                        options: vec![],
+                        supports_updated_input: true,
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        host.update(&mut cx, |view, window, cx| {
+            window.focus(view.focus());
+            let id = view.timeline.items()[0].id.clone();
+            act(view, &id, RequestAction::Edit, window, cx);
+            assert!(view.request_controls[&id].editor.is_some());
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("escape");
+        host.update(&mut cx, |view, window, _| {
+            let id = &view.timeline.items()[0].id;
+            assert!(view.request_controls[id].editor.is_none());
+            assert!(view.focus().is_focused(window));
+        })
+        .unwrap();
+        assert!(commands.lock().unwrap().is_empty());
     }
 }
