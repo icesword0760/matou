@@ -628,6 +628,7 @@ fn question_cards(events: &[EventEnvelope]) -> Vec<(&EventMeta, &str, &[Question
             ConversationEvent::QuestionRequested {
                 request_id,
                 questions,
+                ..
             } => Some((&frame.meta, request_id.as_str(), questions.as_slice())),
             _ => None,
         })
@@ -655,6 +656,11 @@ fn routes_native_questions_and_typed_forms_without_swallowing_an_unsupported_req
     assert_eq!(approvals(&events).len(), 1);
     let cards = question_cards(&events);
     assert_eq!(cards.len(), 3);
+    let cancellations: Vec<_> = events.iter().filter_map(|frame| match &frame.event {
+        ConversationEvent::QuestionRequested { cancel_supported, .. } => Some(*cancel_supported),
+        _ => None,
+    }).collect();
+    assert_eq!(cancellations, [false, true, true]);
     assert!(events.iter().any(|frame| matches!(&frame.event,
         ConversationEvent::Error { code, .. } if code == "unsupported"
     )));

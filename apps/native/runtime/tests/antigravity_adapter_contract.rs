@@ -393,7 +393,11 @@ fn forms_validate_required_fields_and_keep_unsupported_schema_diagnostic() {
             Event::QuestionRequested {
                 request_id,
                 questions,
-            } => Some((e.meta, request_id, questions)),
+                cancel_supported,
+            } => {
+                assert!(cancel_supported);
+                Some((e.meta, request_id, questions))
+            },
             _ => None,
         })
         .unwrap()

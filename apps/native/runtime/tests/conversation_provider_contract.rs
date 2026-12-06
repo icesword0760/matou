@@ -36,6 +36,10 @@ fn conversation_provider_factory_binds_each_fixture_and_constructs_each_real_ada
         let mut wrong = spec.clone();
         wrong.card_id = "other-card".into();
         assert_eq!(fake.start(wrong).unwrap_err().code, "wrong_identity");
+        let mut wrong_provider = spec.clone();
+        wrong_provider.provider = ProviderId::Dsh;
+        assert_eq!(fake.start(wrong_provider).unwrap_err().code, "wrong_identity");
+        assert!(profile.messages_and_tools);
         let session_id = fake.start(spec.clone()).unwrap();
         let ready = fake.poll(Duration::ZERO).unwrap().remove(0);
         assert_eq!(ready.event, ConversationEvent::Ready);
@@ -60,4 +64,12 @@ fn conversation_provider_factory_binds_each_fixture_and_constructs_each_real_ada
     assert!(ProviderProfile::for_card_kind("dsh").is_err());
     assert!(fixture_adapter(&spec(ProviderId::Dsh), None, Vec::new()).is_err());
     assert!(real_adapter(spec(ProviderId::Dsh)).is_err());
+}
+
+#[test]
+fn old_question_envelopes_without_a_cancel_field_remain_readable() {
+    let question: ConversationEvent = serde_json::from_value(serde_json::json!({
+        "QuestionRequested": {"request_id":"old", "questions":[]}
+    })).unwrap();
+    assert!(matches!(question, ConversationEvent::QuestionRequested { cancel_supported: false, .. }));
 }

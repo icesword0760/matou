@@ -43,6 +43,7 @@ impl Runtime {
             .env("PATH", "/usr/bin:/bin")
             .env("CLAUDE_CONFIG_DIR", home.join("absent"))
             .env("MATOU_DISABLE_LIVE_EGRESS", "1")
+            .env("MATOU_CONVERSATION_FIXTURES", "1")
             .args(["--shell", "/bin/zsh", "--data-root"])
             .arg(root.path().join("d"))
             .arg("--workspace")
@@ -450,15 +451,80 @@ fn incomplete_save_blocks_launch_but_backfill_failure_keeps_the_target_live() ->
 }
 
 #[test]
-fn unsupported_provider_is_refused_before_any_worker_starts() -> Result<()> {
+fn unsupported_provider_is_refused_before_the_existing_terminal_stops() -> Result<()> {
     let mut fixture = SwitchFixture::new()?;
-    fixture.change_kind("claude-code")?;
+    fixture.switch(Conversation)?;
+    fixture.switch(Terminal)?;
+    let terminal = fixture.terminal_pid().context("missing terminal")?;
+    fixture.change_kind("dsh")?;
     fixture.action(ConversationAction::SetMode { mode: Conversation });
     assert!(matches!(
         fixture_failure(&mut fixture)?,
         SwitchError::Unavailable(_)
     ));
-    assert_eq!(fixture.active_writers(), (false, false));
+    assert_eq!(fixture.active_writers(), (true, false));
+    assert_eq!(fixture.terminal_pid(), Some(terminal));
+    Ok(())
+}
+
+#[test]
+fn provider_cards_select_their_fixture_and_round_trip_with_the_same_identity() -> Result<()> {
+    for (kind, provider) in [
+        ("claude-code", ProviderId::Claude),
+        ("codex", ProviderId::Codex),
+        ("antigravity", ProviderId::Antigravity),
+    ] {
+        let mut fixture = SwitchFixture::new()?;
+        fixture.change_kind(kind)?;
+        fixture.switch(Conversation)?;
+        let identity = fixture.identity().clone();
+        assert_eq!(identity.provider, provider);
+        assert_eq!(identity.card_id, fixture.card());
+        assert!(!identity.session_id.is_empty());
+        fixture.switch(Terminal)?;
+        assert_eq!(fixture.active_writers(), (true, false));
+        fixture.switch(Conversation)?;
+        let resumed = fixture.identity();
+        assert_eq!(resumed.provider, provider);
+        assert_eq!(resumed.session_id, identity.session_id);
+        assert_ne!(resumed.generation, identity.generation);
+    }
+    Ok(())
+}
+
+#[test]
+fn provider_mismatch_and_production_terminal_restore_are_refused() -> Result<()> {
+    let mut production = SwitchFixture::new()?;
+    production.disable_conversation_fixtures();
+    production.change_kind("codex")?;
+    let error = production.start_plain_terminal().unwrap_err();
+    assert!(error.to_string().contains("launch profile differs"));
+    assert_eq!(production.active_writers(), (false, false));
+
+    let mut fixture = SwitchFixture::new()?;
+    fixture.change_kind("codex")?;
+    fixture.switch(Conversation)?;
+    let original = fixture.identity().clone();
+    fixture.disable_conversation_fixtures();
+    fixture.action(ConversationAction::SetMode { mode: Terminal });
+    assert!(matches!(
+        fixture_failure(&mut fixture)?,
+        SwitchError::Unavailable(reason) if reason.contains("原 CLI")
+    ));
+    assert_eq!(fixture.active_writers(), (false, true));
+
+    let mut fixture = SwitchFixture::new()?;
+    fixture.change_kind("codex")?;
+    fixture.switch(Conversation)?;
+    fixture.switch(Terminal)?;
+    fixture.change_kind("antigravity")?;
+    fixture.action(ConversationAction::SetMode { mode: Conversation });
+    assert!(matches!(
+        fixture_failure(&mut fixture)?,
+        SwitchError::Unavailable(reason) if reason.contains("does not match")
+    ));
+    assert_eq!(fixture.active_writers(), (true, false));
+    assert_eq!(fixture.identity().provider, original.provider);
     Ok(())
 }
 
@@ -554,6 +620,7 @@ fn a_question_without_a_root_turn_still_requires_approval_to_stop() -> Result<()
     let mut fixture = SwitchFixture::new()?;
     fixture.inject_start(FakeAdapter::scripted(vec![
         ConversationEvent::QuestionRequested {
+            cancel_supported: true,
             request_id: "which-report".into(),
             questions: vec![Question {
                 id: "scope".into(),

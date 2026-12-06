@@ -10,7 +10,7 @@ use std::{
 
 use super::{
     Adapter, AdapterError, ApprovalDecision, ControllerError, ConversationEvent, EngineState,
-    EventEnvelope, EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendInput, SendReceipt,
+    EventEnvelope, EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendInput, SendIntent, SendReceipt,
     StartSpec, SwitchTarget, controller::SessionController,
 };
 
@@ -255,13 +255,12 @@ impl ConversationWorker {
                 let state = *self.controller.state();
                 let result = if generation != self.controller.generation() {
                     Err(ControllerError::StaleGeneration)
+                } else if input.intent == SendIntent::QueueNext {
+                    Err(AdapterError::unsupported("Queueing a message for the next turn").into())
                 } else if !matches!(
                     state,
-                    EngineState::Ready {
-                        waiting: false,
-                        root_running: false,
-                        ..
-                    }
+                    EngineState::Ready { waiting: false, root_running, .. }
+                        if root_running == (input.intent == SendIntent::SteerCurrent)
                 ) {
                     Err(ControllerError::NotReady(state))
                 } else {
@@ -616,5 +615,90 @@ impl CardOwner {
 impl Drop for CardOwner {
     fn drop(&mut self) {
         ACTIVE_CARDS.get().unwrap().lock().unwrap().remove(&self.0);
+    }
+}
+
+
+#[cfg(test)]
+mod checked_send_tests {
+    use super::*;
+    use crate::conversation::{
+        ApprovalOption, ApprovalOptionKind, SendDestination, fake::FakeAdapter,
+    };
+
+    #[test]
+    fn checked_send_matches_intent_to_live_turn_and_keeps_waiting_and_generation_guards() {
+        let card_id = "checked-send-card";
+        let fake = FakeAdapter::scripted(Vec::new());
+        let calls = fake.calls();
+        let inject = fake.event_sender();
+        let (worker, events) = ConversationWorker::spawn(card_id.into(), ProviderId::Codex, Box::new(fake));
+        worker.send_command(WorkerCommand::Start(StartSpec {
+            provider: ProviderId::Codex,
+            card_id: card_id.into(),
+            generation: 0,
+            cwd: std::env::current_dir().unwrap(),
+        })).unwrap();
+        let meta = loop {
+            if let WorkerEvent::Envelope(EventEnvelope { meta, event: ConversationEvent::Ready }) =
+                events.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                break meta;
+            }
+        };
+        let send = |generation, intent| {
+            worker.send_checked(generation, SendInput {
+                text: "checked draft".into(),
+                attachments: Vec::new(),
+                intent,
+            }).unwrap().recv_timeout(Duration::from_secs(2)).unwrap()
+        };
+
+        assert!(matches!(
+            send(meta.generation, SendIntent::SteerCurrent),
+            Err(ControllerError::NotReady(EngineState::Ready { root_running: false, .. }))
+        ));
+        assert_eq!(
+            send(meta.generation, SendIntent::NewTurn).unwrap().destination,
+            SendDestination::NewTurn
+        );
+        assert!(matches!(
+            send(meta.generation, SendIntent::NewTurn),
+            Err(ControllerError::NotReady(EngineState::Ready { root_running: true, .. }))
+        ));
+        assert_eq!(
+            send(meta.generation, SendIntent::SteerCurrent).unwrap().destination,
+            SendDestination::CurrentTurn
+        );
+        assert!(matches!(
+            send(meta.generation, SendIntent::QueueNext),
+            Err(ControllerError::Adapter(error)) if error.code == "unsupported"
+        ));
+
+        inject.send(EventEnvelope {
+            meta: EventMeta { sequence: 100, ..meta.clone() },
+            event: ConversationEvent::ApprovalRequested {
+                request_id: "pending".into(),
+                tool: "check".into(),
+                input: serde_json::Value::Null,
+                options: vec![ApprovalOption {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    kind: ApprovalOptionKind::Allow,
+                }],
+                supports_updated_input: false,
+            },
+        }).unwrap();
+        assert!(matches!(
+            send(meta.generation, SendIntent::SteerCurrent),
+            Err(ControllerError::NotReady(EngineState::Ready { waiting: true, .. }))
+        ));
+        assert_eq!(
+            send(meta.generation + 1, SendIntent::SteerCurrent),
+            Err(ControllerError::StaleGeneration)
+        );
+        let log = calls.lock().unwrap();
+        assert_eq!(log.sent.iter().map(|input| input.intent).collect::<Vec<_>>(),
+                   [SendIntent::NewTurn, SendIntent::SteerCurrent]);
     }
 }

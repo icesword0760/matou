@@ -271,16 +271,31 @@ impl ShellOwner {
             Path::new(&card.cwd).is_dir(),
             "The card's working directory is unavailable"
         );
-        if !cfg!(feature = "conversation-fake") || card.kind != "shell" {
-            self.publish_switch(
-                id,
-                ConversationUpdate::SwitchFailed(SwitchError::Unavailable(
-                    "This card does not have both switch engines available".into(),
-                )),
-            );
+        let unavailable = if !self.conversation_fixtures {
+            Some(match mode {
+                ConversationMode::Terminal => "暂不可切回终端：原 CLI 的恢复尚未接入",
+                ConversationMode::Conversation => "会话界面目前仅开放离线夹具",
+            })
+        } else if card.kind != "shell"
+            && conversation::provider::ProviderProfile::for_card_kind(&card.kind).is_err()
+        {
+            Some("此类卡片尚未接入会话界面")
+        } else {
+            None
+        };
+        if let Some(reason) = unavailable {
+            self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(reason.into())));
             return Ok(());
         }
-        let record = ConversationModeRecord::load(root, id)?;
+        let mut record = ConversationModeRecord::load(root, id)?;
+        #[cfg(feature = "conversation-fake")]
+        if let Err(error) = record.check_fixture_kind(&card.kind) {
+            self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(error.to_string())));
+            return Ok(());
+        }
+        if record.fixture_kind.is_none() {
+            record.fixture_kind = Some(card.kind);
+        }
         if let Some(error) = record.switch_error() {
             self.publish_switch(id, ConversationUpdate::SwitchFailed(error));
             return Ok(());
@@ -928,7 +943,7 @@ impl ShellOwner {
             let path = fake_conversation_history_path(root, id);
             let adapter = self.switch_test_adapter.take();
             let mut card =
-                ConversationCard::local_demo(id, PathBuf::from(stored.cwd), path, record, adapter)?;
+                ConversationCard::local_fixture(stored, path, record, adapter)?;
             card.deliveries = self
                 .parked_conversation_deliveries
                 .remove(id)

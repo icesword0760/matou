@@ -220,6 +220,7 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
     }
 
     let form = script.emit(ConversationEvent::QuestionRequested {
+        cancel_supported: true,
         request_id: "report-form".into(),
         questions: vec![Question {
             id: "scope".into(),

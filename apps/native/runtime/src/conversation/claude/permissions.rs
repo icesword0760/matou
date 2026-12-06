@@ -83,6 +83,7 @@ impl ToolRequest {
             Action::Question { questions, .. } => ConversationEvent::QuestionRequested {
                 request_id: self.request_id.clone(),
                 questions: questions.clone(),
+                cancel_supported: true,
             },
             Action::Approval {
                 input,

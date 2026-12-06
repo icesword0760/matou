@@ -683,6 +683,8 @@ struct ConversationModeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<ConversationDraft>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     switching: bool,
@@ -712,6 +714,14 @@ impl ConversationModeRecord {
         } else {
             self.switch_failure.clone()
         }
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn check_fixture_kind(&self, kind: &str) -> Result<()> {
+        let saved = self.fixture_kind.as_deref().or_else(|| self.identity.as_ref().map(|_| "shell"));
+        ensure!(saved.is_none_or(|saved| saved == kind),
+            "The card provider does not match the saved conversation fixture");
+        Ok(())
     }
 
     fn save(&self, root: &Path, card_id: &str) -> Result<()> {
@@ -892,7 +902,7 @@ struct ConversationDelivery {
 
 struct PendingConversationSend {
     key: Option<String>,
-    original_version: u64,
+    original_version: Option<u64>,
     reply: mpsc::Receiver<Result<SendReceipt, ControllerError>>,
 }
 
@@ -914,33 +924,52 @@ struct ConversationCard {
     #[cfg(feature = "conversation-fake")]
     history_path: PathBuf,
     #[cfg(feature = "conversation-fake")]
-    demo_sender: mpsc::Sender<conversation::EventEnvelope>,
+    demo_sender: Option<mpsc::Sender<conversation::EventEnvelope>>,
     #[cfg(feature = "conversation-fake")]
     demo_calls: Arc<Mutex<conversation::fake::FakeCalls>>,
 }
 
 impl ConversationCard {
     #[cfg(feature = "conversation-fake")]
-    fn local_demo(card_id: &str, cwd: PathBuf, history_path: PathBuf, record: &ConversationModeRecord,
-        adapter: Option<conversation::fake::FakeAdapter>) -> Result<Self> {
-        std::fs::create_dir_all(history_path.parent().context("Missing history directory")?)?;
-        let provider = conversation::ProviderId::Codex;
-        let resume = record.identity.clone().or_else(|| history_path.is_file().then(|| "session-a".into()));
-        let fake = adapter.unwrap_or_else(|| match &resume {
-            Some(id) => conversation::fake::FakeAdapter::bound(provider, card_id.into(), id.clone()),
-            None => conversation::fake::FakeAdapter::scripted(demo_events())
-                .initial_id(Uuid::new_v4().to_string()),
-        });
-        let demo_sender = fake.event_sender();
-        let demo_calls = fake.calls();
-        let (worker, events) =
-            conversation::ConversationWorker::spawn(card_id.into(), provider, Box::new(fake));
+    fn local_fixture(
+        stored: StoredSession,
+        history_path: PathBuf,
+        record: &ConversationModeRecord,
+        adapter: Option<conversation::fake::FakeAdapter>,
+    ) -> Result<Self> {
+        use conversation::{ProviderId, provider::{ProviderProfile, fixture_adapter}};
+
+        record.check_fixture_kind(&stored.kind)?;
+        let profile = if stored.kind == "shell" {
+            None // Explicit local shell fixture used by the existing handoff contracts.
+        } else {
+            Some(ProviderProfile::for_card_kind(&stored.kind)?)
+        };
+        let provider = profile.map_or(ProviderId::Codex, ProviderProfile::id);
         let spec = ConversationStartSpec {
             provider,
-            card_id: card_id.into(),
+            card_id: stored.id,
             generation: 0,
-            cwd,
+            cwd: PathBuf::from(stored.cwd),
         };
+        std::fs::create_dir_all(history_path.parent().context("Missing history directory")?)?;
+        let resume = record.identity.clone()
+            .or_else(|| (profile.is_none() && history_path.is_file()).then(|| "session-a".into()));
+        let use_legacy_replies = adapter.is_some() || profile.is_none();
+        let fake = match (adapter, profile) {
+            (Some(adapter), None) => adapter,
+            (Some(_), Some(_)) => anyhow::bail!("The injected adapter belongs to the shell fixture"),
+            (None, Some(profile)) => fixture_adapter(&spec, resume.as_deref(), demo_events(Some(profile)))?,
+            (None, None) => match &resume {
+                Some(id) => conversation::fake::FakeAdapter::bound(provider, spec.card_id.clone(), id.clone()),
+                None => conversation::fake::FakeAdapter::scripted(demo_events(None))
+                    .initial_id(Uuid::new_v4().to_string()),
+            },
+        };
+        let demo_sender = use_legacy_replies.then(|| fake.event_sender());
+        let demo_calls = fake.calls();
+        let (worker, events) =
+            conversation::ConversationWorker::spawn(spec.card_id.clone(), provider, Box::new(fake));
         match &resume {
             Some(identity) => worker.resume(spec.clone(), identity.clone())?,
             None => worker.send_command(ConversationWorkerCommand::Start(spec.clone()))?,
@@ -988,15 +1017,20 @@ impl ConversationCard {
             if let Some(fault) = ConversationFault::state(self.state) {
                 return Err(fault);
             }
-            if self.composing {
-                return Err(ConversationFault(
-                    "DRAFT_CONFLICT",
-                    "The target card is composing text",
-                ));
-            }
-            if self.pending.is_some() {
-                return Err(ConversationFault::BUSY);
-            }
+            self.validate_send()?;
+        }
+        Ok(())
+    }
+
+    fn validate_send(&self) -> Result<(), ConversationFault> {
+        if self.composing {
+            return Err(ConversationFault(
+                "DRAFT_CONFLICT",
+                "The target card is composing text",
+            ));
+        }
+        if self.pending.is_some() {
+            return Err(ConversationFault::BUSY);
         }
         Ok(())
     }
@@ -1014,7 +1048,13 @@ impl ConversationCard {
         }
     }
 
-    fn submit(&mut self, text: String, key: Option<String>) -> Result<(), ConversationFault> {
+    fn submit(
+        &mut self,
+        text: String,
+        key: Option<String>,
+        intent: SendIntent,
+        clear_draft: bool,
+    ) -> Result<(), ConversationFault> {
         let reply = self
             .worker
             .send_checked(
@@ -1022,14 +1062,14 @@ impl ConversationCard {
                 SendInput {
                     text,
                     attachments: Vec::new(),
-                    intent: SendIntent::NewTurn,
+                    intent,
                 },
             )
             .map_err(|_| ConversationFault::NOT_READY)?;
         self.submitted = true;
         self.pending = Some(PendingConversationSend {
             key,
-            original_version: self.draft.version,
+            original_version: clear_draft.then_some(self.draft.version),
             reply,
         });
         Ok(())
@@ -1097,7 +1137,7 @@ impl ConversationCard {
             .expect("completed conversation delivery is pending");
         let status = match &result {
             Ok(receipt) if receipt.accepted => {
-                if self.draft.version == pending.original_version {
+                if pending.original_version == Some(self.draft.version) {
                     self.set_draft(String::new());
                     updates.push(ConversationUpdate::Draft(self.draft.clone()));
                 }
@@ -1123,6 +1163,8 @@ impl ConversationCard {
             {
                 delivery.receipt = Some(status);
             }
+        } else if let Err(fault) = status && fault.0 != ConversationFault::STALE.0 {
+            updates.push(fault.update());
         } else {
             updates.push(ConversationUpdate::Receipt(result.unwrap_or(SendReceipt {
                 accepted: false,
@@ -1168,7 +1210,9 @@ impl ConversationCard {
 
     #[cfg(feature = "conversation-fake")]
     fn advance_demo(&self, envelope: &conversation::EventEnvelope) {
-        if let conversation::ConversationEvent::TurnStarted { turn_id } = &envelope.event {
+        if let Some(sender) = &self.demo_sender
+            && let conversation::ConversationEvent::TurnStarted { turn_id } = &envelope.event
+        {
             let text = self.demo_calls.lock().ok().and_then(|calls| {
                 calls
                     .sent
@@ -1180,9 +1224,9 @@ impl ConversationCard {
             if let Some(text) = text {
                 let mut reply = demo_reply(&envelope.meta, turn_id, text).into_iter();
                 for event in reply.by_ref().take(2) {
-                    let _ = self.demo_sender.send(event);
+                    let _ = sender.send(event);
                 }
-                let sender = self.demo_sender.clone();
+                let sender = sender.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(550));
                     for event in reply {
@@ -1434,7 +1478,7 @@ fn demo_reply(
 }
 
 #[cfg(feature = "conversation-fake")]
-fn demo_events() -> Vec<conversation::ConversationEvent> {
+fn demo_events(profile: Option<conversation::provider::ProviderProfile>) -> Vec<conversation::ConversationEvent> {
     use conversation::{
         ApprovalOption, ApprovalOptionKind, ConversationEvent, MessageRole, Question,
         QuestionOption, ToolStatus,
@@ -1444,7 +1488,27 @@ fn demo_events() -> Vec<conversation::ConversationEvent> {
         id: id.into(),
         label: label.into(),
     };
-    vec![
+    let options: &[(&str, &str, ApprovalOptionKind)] = match profile.map(|profile| profile.id()) {
+        Some(conversation::ProviderId::Codex) => &[
+            ("accept", "仅允许这一次", ApprovalOptionKind::Allow),
+            ("acceptForSession", "本次会话内允许", ApprovalOptionKind::Allow),
+            ("decline", "拒绝", ApprovalOptionKind::Deny),
+            ("cancel", "取消回合", ApprovalOptionKind::Cancel),
+        ],
+        Some(conversation::ProviderId::Antigravity) => &[
+            ("once", "仅允许这一次", ApprovalOptionKind::Allow),
+            ("always", "始终允许", ApprovalOptionKind::Allow),
+            ("reject", "拒绝这一次", ApprovalOptionKind::Deny),
+        ],
+        _ => &[
+            ("once", "仅允许这一次", ApprovalOptionKind::Allow),
+            ("session", "本次会话内允许", ApprovalOptionKind::Allow),
+            ("resource", "允许读取这一目录", ApprovalOptionKind::Allow),
+            ("deny", "拒绝", ApprovalOptionKind::Deny),
+            ("cancel", "取消", ApprovalOptionKind::Cancel),
+        ],
+    };
+    let mut events = vec![
         ConversationEvent::MessageDone {
             turn_id: turn_id.clone(),
             item_id: "demo-user".into(),
@@ -1482,24 +1546,19 @@ fn demo_events() -> Vec<conversation::ConversationEvent> {
             request_id: "demo-approval".into(),
             tool: "读取会议记录".into(),
             input: json!({"路径": "项目资料/会议记录/本周/第一轮评审和后续事项/完整会议记录.md"}),
-            options: [
-                ("once", "仅允许这一次", ApprovalOptionKind::Allow),
-                ("session", "本次会话内允许", ApprovalOptionKind::Allow),
-                ("resource", "允许读取这一目录", ApprovalOptionKind::Allow),
-                ("deny", "拒绝", ApprovalOptionKind::Deny),
-                ("cancel", "取消", ApprovalOptionKind::Cancel),
-            ]
-            .into_iter()
-            .map(|(id, label, kind)| ApprovalOption {
-                id: id.into(),
-                label: label.into(),
-                kind,
-            })
-            .collect(),
-            supports_updated_input: true,
+            options: options
+                .iter()
+                .map(|&(id, label, kind)| ApprovalOption {
+                    id: id.into(),
+                    label: label.into(),
+                    kind,
+                })
+                .collect(),
+            supports_updated_input: profile.is_none_or(|p| p.approval_input_edit),
         },
         ConversationEvent::QuestionRequested {
             request_id: "demo-question".into(),
+            cancel_supported: profile.is_none_or(|p| p.native_question_cancel),
             questions: vec![
                 Question {
                     id: "scope".into(),
@@ -1519,7 +1578,22 @@ fn demo_events() -> Vec<conversation::ConversationEvent> {
                 },
             ],
         },
-    ]
+    ];
+    if profile.is_some_and(|profile| profile.id() == conversation::ProviderId::Codex) {
+        events.push(ConversationEvent::QuestionRequested {
+            request_id: "demo-form".into(),
+            cancel_supported: true,
+            questions: vec![Question {
+                id: "note".into(),
+                prompt: "需要补充哪些验收说明？".into(),
+                options: vec![],
+                multiple: false,
+                required: true,
+                allow_free_text: true,
+            }],
+        });
+    }
+    events
 }
 
 /// Serialized database-side owner, used on the runtime thread, never the UI thread.
@@ -1543,6 +1617,7 @@ pub struct ShellOwner {
     parked_conversation_deliveries: HashMap<String, VecDeque<ConversationDelivery>>,
     #[cfg(feature = "conversation-fake")]
     switch_test_adapter: Option<conversation::fake::FakeAdapter>,
+    conversation_fixtures: bool,
     shells: HashMap<String, RunningShell>,
     catalog_exit_retries: HashMap<String, CatalogExit>,
     summaries: HashMap<String, Summary>,
@@ -1637,6 +1712,7 @@ impl ShellOwner {
             parked_conversation_deliveries: HashMap::new(),
             #[cfg(feature = "conversation-fake")]
             switch_test_adapter: None,
+            conversation_fixtures: conversation::provider::fixtures_enabled(),
             shells: HashMap::new(),
             catalog_exit_retries: HashMap::new(),
             summaries: HashMap::new(),
@@ -1734,6 +1810,7 @@ impl ShellOwner {
     }
 
     fn conversation_card(&mut self, root: &Path, card_id: &str) -> Result<&mut ConversationCard> {
+        ensure!(self.conversation_fixtures, "Conversation fixtures are disabled");
         if !self.conversation_cards.contains_key(card_id) {
             ensure!(!self.has_shell_worker(card_id), "The terminal still owns the card");
             #[cfg(feature = "conversation-fake")]
@@ -1745,9 +1822,8 @@ impl ShellOwner {
                     stored.archived_at.is_none(),
                     "Conversation card was removed"
                 );
-                let card = ConversationCard::local_demo(
-                    card_id,
-                    PathBuf::from(stored.cwd),
+                let card = ConversationCard::local_fixture(
+                    stored,
                     fake_conversation_history_path(root, card_id),
                     &ConversationModeRecord::load(root, card_id)?,
                     None,
@@ -1842,6 +1918,12 @@ impl ShellOwner {
             }
             if mode == ConversationMode::Conversation {
                 self.conversation_modes.insert(card_id.into());
+                if !self.conversation_fixtures {
+                    updates.push(ConversationUpdate::SwitchFailed(SwitchError::Unavailable(
+                        "当前会话使用离线夹具，暂不可恢复或切回原 CLI".into(),
+                    )));
+                    return Ok(updates);
+                }
                 let card = self.conversation_card(root, card_id)?;
                 updates.push(ConversationUpdate::Draft(card.draft.clone()));
                 updates.push(ConversationUpdate::State(card.state));
@@ -1893,12 +1975,28 @@ impl ShellOwner {
                 generation,
                 version,
             } => {
-                card.validate_draft(Some(&generation), Some(version), true)?;
+                card.validate_draft(Some(&generation), Some(version), false)?;
+                card.validate_send()?;
+                let intent = match card.state {
+                    EngineState::Ready { waiting: false, root_running, .. } => {
+                        match conversation::provider::ProviderProfile::for_provider(card.spec.provider)?
+                            .send_intent(root_running)
+                        {
+                            Ok(intent) => intent,
+                            Err(error) => return Ok(vec![ConversationUpdate::Error {
+                                code: error.code,
+                                message: error.message,
+                            }]),
+                        }
+                    }
+                    state => return Ok(vec![ConversationFault::state(state)
+                        .unwrap_or(ConversationFault::NOT_READY).update()]),
+                };
                 ensure!(
                     !card.draft.text.trim().is_empty(),
                     "Conversation draft is empty"
                 );
-                card.submit(card.draft.text.clone(), None)?;
+                card.submit(card.draft.text.clone(), None, intent, true)?;
                 Ok(Vec::new())
             }
             ConversationAction::Retry => {
@@ -1910,6 +2008,19 @@ impl ShellOwner {
             }
             ConversationAction::Worker(command) => {
                 let command = match command {
+                    #[cfg(feature = "conversation-fake")]
+                    ConversationWorkerCommand::Send(input) => {
+                        card.validate_draft(None, None, true)?;
+                        let profile = conversation::provider::ProviderProfile::for_provider(card.spec.provider)?;
+                        let allowed = input.intent == SendIntent::NewTurn
+                            && input.attachments.is_empty()
+                            && profile.fixture_commands().iter().any(|command| {
+                                input.text.strip_prefix('/') == Some(command.name.as_str())
+                            });
+                        ensure!(allowed, "The command is not in this provider's fixture directory");
+                        card.submit(input.text, None, SendIntent::NewTurn, false)?;
+                        return Ok(Vec::new());
+                    }
                     command @ (ConversationWorkerCommand::Stop
                     | ConversationWorkerCommand::AnswerApproval { .. }
                     | ConversationWorkerCommand::AnswerQuestion { .. }
@@ -1974,7 +2085,7 @@ impl ShellOwner {
             ));
         }
         let receipt = if request.submit {
-            card.submit(text, Some(key.clone()))?;
+            card.submit(text, Some(key.clone()), SendIntent::NewTurn, true)?;
             None
         } else {
             card.set_draft(text);
@@ -5310,16 +5421,23 @@ impl ShellOwner {
         activity: LaunchActivity,
     ) -> Result<()> {
         ensure!(!self.closing, "Runtime is shutting down");
-        let switch_launch = self.switch_terminal_authority.as_ref().filter(|(id, _)| id == &options.session_id);
-        if let Some((_, Some(identity))) = switch_launch {
-            set_var(&mut options.launch.env, "MATOU_FAKE_SESSION_ID".into(), identity.into());
-        }
-        let switch_launch = switch_launch.is_some();
+        let switch_authority = self.switch_terminal_authority.as_ref()
+            .filter(|(id, _)| id == &options.session_id);
+        let switch_launch = switch_authority.is_some();
         ensure!(
             switch_launch || !self.suppress_terminal_launch(&options.launch.data_root, &options.session_id),
             "This card is owned by the conversation handoff"
         );
         let profile = options.launch.profile;
+        let fixture_shell = cfg!(all(feature = "conversation-fake", debug_assertions))
+            && self.conversation_fixtures
+            && switch_launch
+            && profile == LaunchProfile::Shell
+            && provider.is_none()
+            && special.is_none();
+        if fixture_shell && let Some((_, Some(identity))) = switch_authority {
+            set_var(&mut options.launch.env, "MATOU_FAKE_SESSION_ID".into(), identity.into());
+        }
         // Classify the upstream before a managed gateway replaces its endpoint
         // with our own loopback URL.
         let launch_environment = options
@@ -5358,7 +5476,8 @@ impl ShellOwner {
             .session(&options.session_id)?
             .context("read the authoritative session")?;
         ensure!(
-            stored.kind == profile.kind(),
+            stored.kind == profile.kind()
+                || (fixture_shell && conversation::provider::ProviderProfile::for_card_kind(&stored.kind).is_ok()),
             "launch profile differs from its stored session"
         );
         ensure!(

@@ -51,6 +51,7 @@ impl Fixture {
             .env("MATOU_TEST_IDENTITY", identity)
             .env("CLAUDE_CONFIG_DIR", home.join("absent"))
             .env("MATOU_DISABLE_LIVE_EGRESS", "1")
+            .env("MATOU_CONVERSATION_FIXTURES", "1")
             .args(["--shell", "/bin/zsh"])
             .arg("--data-root")
             .arg(root.path().join("d"))

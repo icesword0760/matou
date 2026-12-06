@@ -97,6 +97,7 @@ pub struct TimelineRequest {
     pub meta: EventMeta,
     pub kind: RequestKind,
     pub supports_updated_input: bool,
+    pub cancel_supported: bool,
 }
 
 #[derive(Default)]
@@ -260,11 +261,13 @@ impl Timeline {
                         options,
                     },
                     supports_updated_input,
+                    cancel_supported: false,
                 });
             }
             QuestionRequested {
                 request_id,
                 questions,
+                cancel_supported,
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Question, request_id.clone());
                 self.insert(id.clone(), sequence, || TimelineKind::Question {
@@ -275,6 +278,7 @@ impl Timeline {
                     meta,
                     kind: RequestKind::Question { questions },
                     supports_updated_input: false,
+                    cancel_supported,
                 });
             }
             BackgroundTaskStarted { task_id, .. } => {

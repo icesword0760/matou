@@ -320,6 +320,7 @@ fn parse(
     let event = Event::QuestionRequested {
         request_id: id.into(),
         questions: fields.iter().map(|field| field.question.clone()).collect(),
+        cancel_supported: true,
     };
     Ok((Interaction::Form(fields), event))
 }

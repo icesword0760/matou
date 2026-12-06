@@ -95,7 +95,7 @@ impl ProviderProfile {
 
 /// The feature alone makes fixtures available. The local test process must also opt in.
 pub fn fixtures_enabled() -> bool {
-    cfg!(feature = "conversation-fake")
+    cfg!(all(feature = "conversation-fake", debug_assertions))
         && std::env::var_os("MATOU_CONVERSATION_FIXTURES").is_some_and(|value| value == "1")
 }
 

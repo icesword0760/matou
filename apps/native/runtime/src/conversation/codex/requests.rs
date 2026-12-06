@@ -75,6 +75,7 @@ impl Prompt {
             Self::Question(questions) => ConversationEvent::QuestionRequested {
                 request_id,
                 questions: questions.cards(),
+                cancel_supported: matches!(questions, Questions::Mcp(_)),
             },
         }
     }

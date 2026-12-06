@@ -69,7 +69,8 @@ impl SwitchFixture {
             "Fixture",
             1,
         )?;
-        let owner = ShellOwner::new(connection, ownership, || Uuid::new_v4().to_string())?;
+        let mut owner = ShellOwner::new(connection, ownership, || Uuid::new_v4().to_string())?;
+        owner.conversation_fixtures = true;
         Ok(Self {
             owner,
             card,
@@ -112,6 +113,23 @@ impl SwitchFixture {
             self.owner.has_shell_worker(&self.card),
             self.owner.conversation_cards.contains_key(&self.card),
         )
+    }
+
+    pub fn disable_conversation_fixtures(&mut self) {
+        self.owner.conversation_fixtures = false;
+    }
+
+    pub fn start_plain_terminal(&mut self) -> Result<()> {
+        launch_fixture_shell(&mut self.owner, self.root.path(), &self.card)
+    }
+
+    pub fn take_updates(&mut self) -> Result<Vec<ConversationUpdate>> {
+        self.tick()?;
+        Ok(self.events.drain(..).collect())
+    }
+
+    pub fn terminal_pid(&self) -> Option<u32> {
+        self.owner.shells.get(&self.card).map(|shell| shell.worker.process_id())
     }
 
     pub fn terminal_starts(&self) -> usize {
@@ -176,36 +194,7 @@ impl SwitchFixture {
                 failures -= 1;
                 anyhow::bail!("Injected terminal launch failure");
             }
-            let home = root.join("home");
-            owner.launch(
-                SessionOptions {
-                    session_id: id.to_owned(),
-                    launch: ShellLaunch {
-                        profile: LaunchProfile::Shell,
-                        executable: "/bin/zsh".into(),
-                        argv: Vec::new(),
-                        cwd: root.join("workspace"),
-                        data_root: root.into(),
-                        inherited_env: BTreeMap::from([
-                            ("HOME".into(), home.clone().into_os_string()),
-                            ("ZDOTDIR".into(), home.into_os_string()),
-                            ("PATH".into(), "/usr/bin:/bin".into()),
-                            ("SHELL".into(), "/bin/zsh".into()),
-                            ("LANG".into(), "en_US.UTF-8".into()),
-                        ]),
-                        env: BTreeMap::new(),
-                        cols: 80,
-                        rows: 24,
-                    },
-                    terminal: matou_native_terminal::TerminalOptions::new(80, 24, 9, 18),
-                    journal: matou_native_core::journal::JournalOptions::default(),
-                    restored_history: Vec::new(),
-                    screen_recovery: None,
-                    collect_history: true,
-                },
-                true,
-                "Restored shell",
-            )?;
+            launch_fixture_shell(owner, root, id)?;
             if std::mem::take(&mut change_tail_on_start) {
                 use std::io::Write;
                 let path = fake_conversation_history_path(root, id);
@@ -291,4 +280,37 @@ impl SwitchFixture {
             through = Some(tail);
         }
     }
+}
+
+fn launch_fixture_shell(owner: &mut ShellOwner, root: &Path, id: &str) -> Result<()> {
+    let home = root.join("home");
+    owner.launch(
+        SessionOptions {
+            session_id: id.to_owned(),
+            launch: ShellLaunch {
+                profile: LaunchProfile::Shell,
+                executable: "/bin/zsh".into(),
+                argv: Vec::new(),
+                cwd: root.join("workspace"),
+                data_root: root.into(),
+                inherited_env: BTreeMap::from([
+                    ("HOME".into(), home.clone().into_os_string()),
+                    ("ZDOTDIR".into(), home.into_os_string()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("SHELL".into(), "/bin/zsh".into()),
+                    ("LANG".into(), "en_US.UTF-8".into()),
+                ]),
+                env: BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+            },
+            terminal: matou_native_terminal::TerminalOptions::new(80, 24, 9, 18),
+            journal: matou_native_core::journal::JournalOptions::default(),
+            restored_history: Vec::new(),
+            screen_recovery: None,
+            collect_history: true,
+        },
+        true,
+        "Restored shell",
+    )
 }

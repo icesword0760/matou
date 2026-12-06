@@ -453,6 +453,7 @@ impl Adapter for ProbeAdapter {
 fn question_request() -> ConversationEvent {
     use matou_native_runtime::conversation::Question;
     ConversationEvent::QuestionRequested {
+        cancel_supported: true,
         request_id: "question".into(),
         questions: vec![Question {
             id: "subject".into(),

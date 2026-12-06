@@ -428,6 +428,7 @@ impl SessionController {
             QuestionRequested {
                 request_id,
                 questions,
+                ..
             } => {
                 return self.register_request(
                     meta,
@@ -663,6 +664,7 @@ pub(super) mod tests {
             &identity,
             2,
             ConversationEvent::QuestionRequested {
+                cancel_supported: true,
                 request_id: "question-a".into(),
                 questions: vec![],
             },

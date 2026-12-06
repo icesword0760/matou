@@ -280,7 +280,7 @@ impl Adapter for FakeAdapter {
                         self.fixture_message(&turn_id, text);
                         self.fixture_delta(&turn_id, "已收到消息。");
                         self.fixture_reply =
-                            Some((Instant::now() + Duration::from_millis(550), turn_id));
+                            Some((Instant::now() + Duration::from_millis(1200), turn_id));
                     }
                 }
                 (accepted, SendDestination::NewTurn)
@@ -328,6 +328,13 @@ impl Adapter for FakeAdapter {
     }
 
     fn cancel_question(&mut self, meta: &EventMeta, request_id: &str) -> Result<(), AdapterError> {
+        if self.fixture.is_some() && self.script.iter().any(|event| {
+            matches!(event, ConversationEvent::QuestionRequested {
+                request_id: id, cancel_supported: false, ..
+            } if id == request_id)
+        }) {
+            return Err(AdapterError::unsupported("该问题不支持取消，请回答或等待"));
+        }
         self.calls
             .lock()
             .unwrap()

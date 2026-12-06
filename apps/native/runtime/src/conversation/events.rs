@@ -67,6 +67,8 @@ pub enum ConversationEvent {
     QuestionRequested {
         request_id: String,
         questions: Vec<Question>,
+        #[serde(default)]
+        cancel_supported: bool,
     },
     RequestResolved {
         request_id: String,

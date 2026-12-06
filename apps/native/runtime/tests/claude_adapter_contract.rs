@@ -390,10 +390,12 @@ fn ask_user_question_maps_native_labels_and_free_text_back_to_original_questions
     let ConversationEvent::QuestionRequested {
         request_id,
         questions,
+        cancel_supported,
     } = item.event
     else {
         panic!("expected questions");
     };
+    assert!(cancel_supported);
     assert_eq!(questions.len(), 2);
     assert!(!questions[0].multiple);
     assert!(questions[1].multiple && questions[1].allow_free_text);
