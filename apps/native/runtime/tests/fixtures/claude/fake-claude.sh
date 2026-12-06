@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$MATOU_FIXTURE_NODE" "$MATOU_FIXTURE_SCRIPT" "$@"
