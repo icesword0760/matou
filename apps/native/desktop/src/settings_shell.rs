@@ -2981,6 +2981,10 @@ struct ConversationModeSetting {
 impl ConversationModeSetting {
     fn unavailable(&self, mode: ConversationMode, locale: InterfaceLocale) -> Option<&'static str> {
         match mode {
+            ConversationMode::Terminal if !self.supported_provider => Some(locale.text(
+                "此类卡片没有可用的原 CLI 恢复入口。",
+                "This card type has no supported original CLI recovery entry point.",
+            )),
             ConversationMode::Conversation if !self.supported_provider => Some(locale.text(
                 "此类卡片尚未接入会话界面。",
                 "Conversation view is unavailable for this card type.",
@@ -2989,17 +2993,13 @@ impl ConversationModeSetting {
                 "会话界面目前仅开放离线夹具。",
                 "Conversation view is currently available only with offline fixtures.",
             )),
-            ConversationMode::Terminal if self.selected == ConversationMode::Conversation && !self.fixtures => Some(locale.text(
-                "暂不可切回终端。原 CLI 的恢复尚未接入。",
-                "Returning to the terminal is unavailable until CLI resume is implemented.",
-            )),
             _ => None,
         }
     }
 }
 #[cfg(all(test, feature = "conversation-fake"))]
 #[::core::prelude::v1::test]
-fn conversation_mode_settings_disable_production_return_and_unsupported_card_types() {
+fn conversation_mode_settings_keep_provider_return_available_and_disable_unsupported_card_types() {
     let mut setting = ConversationModeSetting {
         id: "card".into(),
         title: "Fixture".into(),
@@ -3008,11 +3008,12 @@ fn conversation_mode_settings_disable_production_return_and_unsupported_card_typ
         fixtures: false,
     };
     let locale = InterfaceLocale::Chinese;
-    assert!(setting.unavailable(ConversationMode::Terminal, locale).unwrap().contains("暂不可切回终端"));
+    assert_eq!(setting.unavailable(ConversationMode::Terminal, locale), None);
     setting.fixtures = true;
     assert_eq!(setting.unavailable(ConversationMode::Terminal, locale), None);
     setting.selected = ConversationMode::Terminal;
     setting.supported_provider = false;
+    assert!(setting.unavailable(ConversationMode::Terminal, locale).is_some());
     assert!(setting.unavailable(ConversationMode::Conversation, locale).is_some());
 }
 
