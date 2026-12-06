@@ -595,8 +595,13 @@ fn reordered_cards(order: &[String], source: &str, target: usize) -> Option<Vec<
 
 const LEFT_CARD_FLIGHT_MS: f64 = 300.;
 const LEFT_CARD_HINT_MS: f64 = 180.;
+const LEFT_CARD_BREATH_CYCLE_MS: f64 = 1200.;
+const LEFT_CARD_BREATH_CYCLES: u32 = 3;
+const LEFT_CARD_BREATH_WHITE_MIX: f32 = 0.45;
 const LEFT_CARD_FLIGHT_LIMIT: usize = 3;
 const LEFT_CARD_TAB_WIDTH: f32 = 7.;
+const LEFT_CARD_TAB_GAP: f64 = 11.;
+const LEFT_CARD_TAB_MIN_GAP: f64 = 2.;
 
 #[derive(Default)]
 struct LeftCardCues {
@@ -677,41 +682,71 @@ impl CardFlyCue {
     }
 }
 
-fn left_card_hint(count: usize, left: Pixels, progress: f32, palette: &ThemePalette) -> [Div; 2] {
-    // GPUI rounds the layout before applying the fractional scroll offset.
-    let left = left.ceil();
-    [
-        div()
-            .absolute()
-            .left(left)
-            .top_0()
-            .w(px(LEFT_CARD_TAB_WIDTH))
-            .h_full()
-            .rounded_tr(px(5.))
-            .rounded_br(px(5.))
-            .bg(rgba(palette.workspace.accent))
-            .opacity(progress)
-            .children(workspace_wiring::wiring_probe_bounds(
-                "left-card-tab".into(),
-            )),
-        // The capsule sits in the viewport's bottom gutter, below the card bodies.
-        div()
-            .absolute()
-            .left(left + px(3. * (1. - progress)))
-            .bottom(px(-10.))
-            .h(px(10.))
-            .px(px(5.))
-            .rounded_full()
-            .bg(rgba(palette.workspace.accent_soft))
-            .text_color(rgba(palette.workspace.accent))
-            .text_size(px(10.))
-            .line_height(px(10.))
-            .opacity(progress)
-            .child(format!("‹{count}"))
-            .children(workspace_wiring::wiring_probe_bounds(format!(
-                "left-card-hint-{count}"
-            ))),
-    ]
+fn left_card_breath(now: f64, since: f64) -> Option<f32> {
+    let elapsed = now - since;
+    let duration = LEFT_CARD_BREATH_CYCLE_MS * f64::from(LEFT_CARD_BREATH_CYCLES);
+    if !(0.0..duration).contains(&elapsed) {
+        return None;
+    }
+    let phase = (elapsed / LEFT_CARD_BREATH_CYCLE_MS).fract();
+    Some(((1. + (std::f64::consts::TAU * phase).cos()) / 2.) as f32)
+}
+
+fn lighten_left_card_accent(accent: u32, amount: f32) -> u32 {
+    let mut rgba = accent.to_be_bytes();
+    for channel in &mut rgba[..3] {
+        let value = f32::from(*channel);
+        *channel = (value + (255. - value) * amount).round() as u8;
+    }
+    u32::from_be_bytes(rgba)
+}
+
+fn left_card_hint(
+    count: usize,
+    left: Pixels,
+    progress: f32,
+    breath: Option<f32>,
+    palette: &ThemePalette,
+) -> [Div; 2] {
+    let tab_color = lighten_left_card_accent(
+        palette.workspace.accent,
+        LEFT_CARD_BREATH_WHITE_MIX * breath.unwrap_or(1.),
+    );
+    let tab = div()
+        .absolute()
+        .left(left)
+        .top(px(10.))
+        .bottom(px(10.))
+        .w(px(LEFT_CARD_TAB_WIDTH))
+        .rounded_tr(px(5.))
+        .rounded_br(px(5.))
+        .bg(rgba(tab_color))
+        .opacity(progress)
+        .children(workspace_wiring::wiring_probe_bounds(
+            "left-card-tab".into(),
+        ));
+    #[cfg(all(test, debug_assertions))]
+    let tab = tab.children(card_focus_tests::left_card_paint_probe("tab"));
+    // The capsule sits in the same 10 px gutter at the viewport bottom.
+    let badge = div()
+        .absolute()
+        .left(left)
+        .bottom_0()
+        .h(px(10.))
+        .px(px(5.))
+        .rounded_full()
+        .bg(rgba(palette.workspace.accent_soft))
+        .text_color(rgba(palette.workspace.accent))
+        .text_size(px(10.))
+        .line_height(px(10.))
+        .opacity(progress)
+        .child(format!("‹{count}"))
+        .children(workspace_wiring::wiring_probe_bounds(format!(
+            "left-card-hint-{count}"
+        )));
+    #[cfg(all(test, debug_assertions))]
+    let badge = badge.children(card_focus_tests::left_card_paint_probe("badge"));
+    [tab, badge]
 }
 
 struct CardMotion {
@@ -12143,6 +12178,7 @@ impl Workspace {
                 .occlude(),
         );
         div()
+            .debug_selector(|| "workspace-sidebar".into())
             .w(px(NOTIFICATION_UI_SIDEBAR_WIDTH))
             .h_full()
             .flex_none()
@@ -22700,6 +22736,7 @@ impl Render for Workspace {
         if !left_cues_enabled || self.left_card_cues.viewport != Some(cue_viewport) {
             self.left_card_cues = LeftCardCues {
                 viewport: left_cues_enabled.then_some(cue_viewport),
+                hint_since: self.left_card_cues.hint_since.filter(|_| left_cues_enabled),
                 ..Default::default()
             };
         } else if reduce_motion || card_dragging || self.edge_cruising || revealing_new_card {
@@ -23134,20 +23171,67 @@ impl Render for Workspace {
                 cues.hint_since = None;
             } else if cues.hint_since.is_some() || count > cues.flights.len() {
                 let since = *cues.hint_since.get_or_insert(now);
-                let progress = if reduce_motion {
-                    1.
+                let breath = if reduce_motion {
+                    None
                 } else {
-                    Curve::Ease.ease((now - since) / LEFT_CARD_HINT_MS) as f32
+                    left_card_breath(now, since)
                 };
-                moving |= progress < 1.;
-                // The stack sits 10 px inside the scrolling viewport.
+                let progress = breath.map_or(1., |_| {
+                    Curve::Ease.ease((now - since) / LEFT_CARD_HINT_MS) as f32
+                });
+                moving |= breath.is_some();
+                let first_visible_left = self
+                    .card_geometry
+                    .iter()
+                    .filter_map(|(id, left, width)| {
+                        let left = left + f64::from(f32::from(self.card_motion[id].drawn_shift));
+                        (left + width > carousel_left + 0.5
+                            && left < carousel_left + viewport_width)
+                            .then_some(left.max(carousel_left))
+                    })
+                    .reduce(f64::min)
+                    .unwrap_or(carousel_left);
+                // The stage starts at the carousel viewport, so zero is the hard
+                // left edge for both parts of the hint.
+                let room_for_gap =
+                    first_visible_left - carousel_left - f64::from(LEFT_CARD_TAB_WIDTH);
+                let gap = if room_for_gap >= LEFT_CARD_TAB_MIN_GAP {
+                    room_for_gap.min(LEFT_CARD_TAB_GAP)
+                } else {
+                    0.
+                };
+                let hint_left = (room_for_gap - gap).max(0.);
                 left_hint = Some(left_card_hint(
                     count,
-                    px((carousel_left - 10.) as f32),
+                    px(hint_left as f32),
                     progress,
+                    breath,
                     &palette,
                 ));
             }
+            #[cfg(all(test, debug_assertions))]
+            card_focus_tests::record_left_card_frame(|| {
+                let tab_style = left_hint.as_mut().map(|[tab, _]| {
+                    let style = tab.style();
+                    (format!("{:?}", style.background), style.opacity)
+                });
+                let cards: Vec<_> = self.card_geometry[..self.drawn_session_count]
+                    .iter()
+                    .map(|(id, left, width)| {
+                        let drawn_shift = f64::from(f32::from(self.card_motion[id].drawn_shift));
+                        serde_json::json!({"id": id, "left": left, "width": width,
+                            "right": left + width + drawn_shift, "drawn_shift": drawn_shift})
+                    })
+                    .collect();
+                serde_json::json!({"now": now, "hidden_count": count, "hidden": hidden,
+                    "cards": cards, "carousel_left": carousel_left, "scroll": scroll,
+                    "native_offset": offset, "flights_count": cues.flights.len(),
+                    "flights": cues.flights.iter().map(|flight| &flight.session_id).collect::<Vec<_>>(),
+                    "hint_since": cues.hint_since, "leading": self.carousel_scroll_space.leading,
+                    "trailing": self.carousel_scroll_space.trailing, "viewport_width": viewport_width,
+                    "click_anchor": self.card_interaction_anchor.is_some(), "tab_style": tab_style,
+                    "focus_offset": self.card_focus_anchor.as_ref().map(|anchor| anchor.viewport_offset)})
+            });
             moving |= !cues.flights.is_empty();
             left_flights.extend(
                 cues.flights
@@ -24050,6 +24134,8 @@ impl Render for Workspace {
                 })
             };
             let card = card.children(water);
+            #[cfg(all(test, debug_assertions))]
+            let card = card.children(card_focus_tests::left_card_paint_probe(id));
             let card = card.when(!compact && !skin.is_custom, |card| {
                 card.child(Self::session_card_header_shadow(self.wiring_dark()))
             });
@@ -24086,7 +24172,6 @@ impl Render for Workspace {
                 .left_0()
                 .w(px((total - 20.) as f32))
                 .h_full()
-                .children(left_hint.into_iter().flatten())
                 .children(stacked_cards.into_iter().map(|(_, card)| card));
             // GPUI tracks the direct children as logical scroll items. The
             // first slot hosts the painted stack without sizing or clipping it.
@@ -24295,15 +24380,24 @@ impl Render for Workspace {
                     stage.child(self.render_split_canvas(tree, split_cards, cx))
                 } else {
                     stage
-                        .overflow_hidden()
-                        .child(carousel)
-                        .children(
-                            (!skin.is_custom && !self.order.is_empty())
-                                .then(|| carousel_shadow_fade(rgba(palette.cards.canvas))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .relative()
+                                .flex()
+                                .overflow_hidden()
+                                .child(carousel)
+                                .children(
+                                    (!skin.is_custom && !self.order.is_empty())
+                                        .then(|| carousel_shadow_fade(rgba(palette.cards.canvas))),
+                                )
+                                .child(indicator)
+                                .children(left_flights)
+                                .children(self.card_drag_feedback(viewport_width, &palette)),
                         )
-                        .child(indicator)
-                        .children(left_flights)
-                        .children(self.card_drag_feedback(viewport_width, &palette))
+                        .children(left_hint.into_iter().flatten())
                 }
             })
             .children(board)

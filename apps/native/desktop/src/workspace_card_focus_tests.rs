@@ -183,16 +183,520 @@ fn assert_left_card_hint_position(
     let viewport = view.carousel_scroll.bounds();
     let tab = frame["left-card-tab"];
     let badge = frame[&format!("left-card-hint-{count}")];
-    let visible_width = tab.intersect(&viewport).size.width;
+    let first_visible_left = frame
+        .iter()
+        .filter(|(id, bounds)| {
+            id.starts_with("session-header-")
+                && bounds.right() > viewport.left() + px(0.5)
+                && bounds.left() < viewport.right()
+        })
+        .map(|(_, bounds)| bounds.left().max(viewport.left()))
+        .reduce(|left, right| left.min(right))
+        .unwrap();
+    let available_gap = first_visible_left - viewport.left() - px(7.);
+    let expected_gap = if available_gap >= px(2.) {
+        available_gap.min(px(11.))
+    } else {
+        available_gap.min(px(0.))
+    };
+    let tab_gap = first_visible_left - tab.right();
     println!(
-        "{phase}: scroll={:.2}, leading={:.2}, viewport={viewport:?}, tab={tab:?}, visible={visible_width:?}, ‹{count}={badge:?}",
+        "{phase}: scroll={:.2}, leading={:.2}, viewport={viewport:?}, tab={tab:?}, gap={tab_gap:?}, ‹{count}={badge:?}",
         view.carousel_logical_scroll(),
         view.carousel_scroll_space.leading,
     );
-    assert!((tab.left() - viewport.left()).abs() <= px(1.), "{phase}");
     assert_eq!(tab.size.width, px(7.), "{phase}");
-    assert_eq!(visible_width, px(7.), "{phase}");
-    assert_eq!(badge.intersect(&viewport), badge, "{phase}");
+    assert!(
+        tab.left() >= viewport.left() && tab.right() <= viewport.right(),
+        "{phase}"
+    );
+    assert_eq!(tab.top(), viewport.top() + px(10.), "{phase}");
+    assert_eq!(tab.bottom(), viewport.bottom() - px(10.), "{phase}");
+    assert!(
+        (tab_gap - expected_gap).abs() <= px(1.),
+        "{phase}: gap={tab_gap:?}, room for {available_gap:?}"
+    );
+    assert_eq!(badge.left(), tab.left(), "{phase}");
+    assert!(badge.right() <= viewport.right(), "{phase}");
+    assert_eq!(badge.top(), tab.bottom(), "{phase}");
+    assert_eq!(badge.bottom(), viewport.bottom(), "{phase}");
+}
+
+#[test]
+fn left_card_breath_has_three_peaks_and_stops_after_3600_ms() {
+    let since = 500.;
+    let breath = |elapsed| super::left_card_breath(since + elapsed, since);
+    for elapsed in [
+        -1.,
+        3_600.,
+        3_601.,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert_eq!(breath(elapsed), None, "elapsed {elapsed}");
+    }
+    assert_eq!(super::left_card_breath(since, f64::NAN), None);
+    for (elapsed, expected) in [
+        (0., 1.),
+        (300., 0.5),
+        (600., 0.),
+        (1_200., 1.),
+        (1_800., 0.),
+        (2_400., 1.),
+        (3_000., 0.),
+    ] {
+        let actual = breath(elapsed).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "elapsed {elapsed}: {actual}"
+        );
+    }
+    let samples: Vec<_> = (0..3_600)
+        .map(|elapsed| breath(f64::from(elapsed)).unwrap())
+        .collect();
+    let interior_peaks: Vec<_> = samples
+        .windows(3)
+        .enumerate()
+        .filter(|(_, window)| window[0] < window[1] && window[1] > window[2])
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!(interior_peaks, [1_200, 2_400]);
+    assert!(samples[0] > samples[1]);
+    let valleys: Vec<_> = samples
+        .windows(3)
+        .enumerate()
+        .filter(|(_, window)| window[0] > window[1] && window[1] < window[2])
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!(valleys, [600, 1_800, 3_000]);
+}
+
+#[test]
+fn left_card_breath_lightens_the_accent_without_changing_alpha() {
+    use gpui::{Styled, rgba};
+
+    let accent = 0xd33a327f;
+    let peak = 0xe7938e7f;
+    assert_eq!(super::lighten_left_card_accent(accent, 0.), accent);
+    assert_eq!(super::lighten_left_card_accent(accent, 0.45), peak);
+
+    let mut palette = *super::AppTheme::Dark.palette();
+    palette.workspace.accent = accent;
+    for (elapsed, progress, expected_color) in [
+        (0., 0., peak),
+        (600., 1., accent),
+        (3_599., 1., peak),
+        (3_600., 1., peak),
+        (3_601., 1., peak),
+    ] {
+        let breath = super::left_card_breath(elapsed, 0.);
+        let [mut tab, _] = super::left_card_hint(1, px(0.), progress, breath, &palette);
+        let style = tab.style();
+        assert_eq!(style.background, Some(rgba(expected_color).into()));
+        assert_eq!(style.opacity, Some(progress));
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static LEFT_CARD_FRAMES: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
+    static LEFT_CARD_PAINT: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn left_card_paint_probe(id: &str) -> Option<gpui::Canvas<()>> {
+    use gpui::Styled;
+
+    LEFT_CARD_PAINT.with_borrow(Option::is_some).then(|| {
+        let id = id.to_owned();
+        gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let clipped = bounds.intersect(&window.content_mask().bounds);
+            LEFT_CARD_PAINT.with_borrow_mut(|paint| {
+                if let Some(paint) = paint {
+                    paint.push(json!({"id": id,
+                        "left": f32::from(bounds.left()), "right": f32::from(bounds.right()),
+                        "top": f32::from(bounds.top()), "bottom": f32::from(bounds.bottom()),
+                        "clipped_left": f32::from(clipped.left()), "clipped_right": f32::from(clipped.right()),
+                        "clipped_width": f32::from(clipped.size.width),
+                        "clipped_height": f32::from(clipped.size.height)}));
+                }
+            });
+        }).absolute().inset_0().size_full()
+    })
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn record_left_card_frame(frame: impl FnOnce() -> Value) {
+    LEFT_CARD_FRAMES.with_borrow_mut(|frames| {
+        if let Some(frames) = frames {
+            frames.push(frame());
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn left_card_hint_stays_inside_the_carousel_with_sidebar_and_small_gutter() {
+    use super::GeometryUpdate;
+
+    for (gutter, expected_gap) in [(10., 3.), (9., 2.), (8., 0.), (7., 0.), (0., -7.)] {
+        let (_events, incoming) = async_channel::unbounded();
+        let mut app = TestAppContext::single();
+        let handle =
+            add_wheel_browsing_window(&mut app, RuntimeCommands::for_test(), incoming, "b", &[]);
+        let window = AnyWindowHandle::from(handle);
+        app.simulate_window_resize(window, size(px(1_160.), px(780.)));
+        let mut visual = VisualTestContext::from_window(window, &app);
+        install_protected_fixture(&mut app, handle, &["a", "b", "c"], Some(860.));
+        handle.update(&mut app, |view, _, _| {
+            let owner = view.carousel_owner.clone().unwrap();
+            view.geometry.insert(owner.clone(), GeometryUpdate {
+                scene_id: "scene".into(), owner_key: owner, layout_revision: 0., now: 0,
+                geometry: json!({"focusedSessionId": "b", "anchorSessionId": "b", "anchorViewportOffset": gutter}),
+            });
+            view.card_focus_anchor = None;
+            view.card_geometry.clear();
+            view.card_motion.clear();
+            view.restore_geometry = true;
+        }).unwrap();
+        draw_wheel_browsing_frame(&mut app, handle, 1_000);
+        LEFT_CARD_PAINT.with_borrow_mut(|paint| *paint = Some(Vec::new()));
+        draw_wheel_browsing_frame(&mut app, handle, 1_220);
+        let paint = LEFT_CARD_PAINT.with_borrow_mut(|paint| paint.take().unwrap());
+        let bounds = |id| paint.iter().find(|record| record["id"] == id).unwrap();
+        let sidebar = visual.debug_bounds("workspace-sidebar").unwrap();
+        let (viewport, scroll) = handle
+            .update(&mut app, |view, _, _| {
+                (
+                    view.carousel_scroll.bounds(),
+                    view.carousel_logical_scroll(),
+                )
+            })
+            .unwrap();
+        let viewport_left = f64::from(f32::from(viewport.left()));
+        let viewport_right = f64::from(f32::from(viewport.right()));
+        let card = bounds("b");
+        let tab = bounds("tab");
+        let badge = bounds("badge");
+        let card_left = card["clipped_left"].as_f64().unwrap();
+        let tab_right = tab["right"].as_f64().unwrap();
+        let gap = card_left - tab_right;
+        println!(
+            "LEFT_CARD_SIDEBAR_FRAME {}",
+            json!({"gutter": gutter, "gap": gap, "scroll": scroll,
+            "sidebar_right": f32::from(sidebar.right()), "viewport": {"left": viewport_left, "right": viewport_right,
+            "top": f32::from(viewport.top()), "bottom": f32::from(viewport.bottom())},
+            "card": card, "tab": tab, "badge": badge})
+        );
+        assert_eq!(sidebar.right(), viewport.left());
+        assert_eq!(viewport.size.width, px(900.));
+        assert_eq!(card_left - viewport_left, gutter);
+        for cue in [tab, badge] {
+            assert!(
+                cue["left"].as_f64().unwrap() >= viewport_left,
+                "cue entered the sidebar: {cue}"
+            );
+            assert!(cue["right"].as_f64().unwrap() <= viewport_right);
+        }
+        assert_eq!(tab["clipped_width"], 7.);
+        assert_eq!(tab["left"], badge["left"]);
+        assert_eq!(gap, expected_gap);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn left_card_visibility_trace() {
+    use super::{Command, GeometryUpdate};
+
+    for (case, window_width, width, initial, steps, restored_offset) in [
+        (
+            "a-click",
+            2_260.,
+            620.,
+            &["b", "c", "a"][..],
+            &[(1, &["a", "b", "c"][..])][..],
+            None,
+        ),
+        (
+            "b-input",
+            2_260.,
+            620.,
+            &["b", "c", "a", "d", "e"][..],
+            &[(1, &["a", "b", "c", "d", "e"][..])][..],
+            None,
+        ),
+        (
+            "c-sliver",
+            1_160.,
+            860.,
+            &["d", "b", "a", "c"][..],
+            &[(1, &["a", "b", "d", "c"][..])][..],
+            Some(15.),
+        ),
+        (
+            "c-occluded",
+            1_160.,
+            860.,
+            &["d", "b", "a", "c"][..],
+            &[(1, &["a", "b", "d", "c"][..])][..],
+            Some(0.),
+        ),
+        (
+            "d-repeat",
+            1_160.,
+            860.,
+            &["b", "a", "c", "d"][..],
+            &[
+                (1, &["a", "b", "c", "d"][..]),
+                (7, &["a", "c", "b", "d"][..]),
+                (13, &["c", "a", "b", "d"][..]),
+                (22, &["a", "b", "c", "d"][..]),
+            ][..],
+            None,
+        ),
+    ] {
+        super::TEST_REDUCED_MOTION.set(Some(false));
+        let (_events, incoming) = async_channel::unbounded();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let mut app = TestAppContext::single();
+        let focus = if case == "a-click" { "a" } else { "b" };
+        let handle = add_wheel_browsing_window(&mut app, commands, incoming, focus, &[]);
+        let window = AnyWindowHandle::from(handle);
+        app.simulate_window_resize(window, size(px(window_width), px(780.)));
+        let mut visual = VisualTestContext::from_window(window, &app);
+        install_protected_fixture(&mut app, handle, initial, Some(width));
+        if case != "a-click" {
+            handle
+                .update(&mut app, |view, _, _| {
+                    view.card_focus_anchor = None;
+                    view.card_geometry.clear();
+                    view.card_motion.clear();
+                })
+                .unwrap();
+        }
+        if let Some(offset) = restored_offset {
+            handle.update(&mut app, |view, _, _| {
+                let owner = view.carousel_owner.clone().unwrap();
+                view.geometry.insert(owner.clone(), GeometryUpdate {
+                    scene_id: "scene".into(), owner_key: owner, layout_revision: 0., now: 0,
+                    geometry: json!({"focusedSessionId": "b", "anchorSessionId": "b", "anchorViewportOffset": offset}),
+                });
+                view.restore_geometry = true;
+            }).unwrap();
+        }
+
+        let paint = |app: &mut TestAppContext, elapsed, stage| {
+            LEFT_CARD_FRAMES.with_borrow_mut(|frames| *frames = Some(Vec::new()));
+            LEFT_CARD_PAINT.with_borrow_mut(|paint| *paint = Some(Vec::new()));
+            let bounds = super::workspace_wiring::capture_wiring_bounds(|| {
+                draw_wheel_browsing_frame(app, handle, elapsed)
+            });
+            let mut frames = LEFT_CARD_FRAMES.with_borrow_mut(|frames| frames.take().unwrap());
+            assert_eq!(frames.len(), 1);
+            let mut frame = frames.pop().unwrap();
+            frame["paint_order"] =
+                json!(LEFT_CARD_PAINT.with_borrow_mut(|paint| paint.take().unwrap()));
+            handle
+                .update(app, |view, window, _| {
+                    let viewport = view.carousel_scroll.bounds();
+                    let bounds_value = |bounds: &gpui::Bounds<gpui::Pixels>| {
+                        json!({"left": f32::from(bounds.left()), "right": f32::from(bounds.right()),
+                            "top": f32::from(bounds.top()), "bottom": f32::from(bounds.bottom())})
+                    };
+                    frame["case"] = json!(case);
+                    frame["stage"] = json!(stage);
+                    frame["elapsed"] = json!(elapsed);
+                    frame["actual_scroll"] = json!(view.carousel_logical_scroll());
+                    frame["viewport_left"] = json!(f32::from(viewport.left()));
+                    frame["viewport_bounds"] = bounds_value(&viewport);
+                    frame["mouse_inside"] = json!(viewport.contains(&window.mouse_position()));
+                    if let Some(badge) =
+                        bounds.get(&format!("left-card-hint-{}", frame["hidden_count"]))
+                    {
+                        frame["badge_bounds"] = bounds_value(badge);
+                    }
+                    for card in frame["cards"].as_array_mut().unwrap() {
+                        let id = card["id"].as_str().unwrap();
+                        if let Some(header) = bounds.get(&format!("session-header-{id}")) {
+                            card["painted_left"] =
+                                json!(f32::from(header.left() - viewport.left()));
+                            card["painted_right"] =
+                                json!(f32::from(header.right() - viewport.left()));
+                            card["visible_width"] = json!(
+                                f32::from(
+                                    header.right().min(viewport.right())
+                                        - header.left().max(viewport.left())
+                                )
+                                .max(0.)
+                            );
+                        }
+                    }
+                })
+                .unwrap();
+            println!("LEFT_CARD_FRAME {frame}");
+            let viewport = &frame["viewport_bounds"];
+            for cue in frame["paint_order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["id"] == "tab" || item["id"] == "badge")
+            {
+                assert!(cue["left"].as_f64().unwrap() >= viewport["left"].as_f64().unwrap());
+                assert!(cue["right"].as_f64().unwrap() <= viewport["right"].as_f64().unwrap());
+            }
+            frame
+        };
+        paint(&mut app, 740, "mount");
+        if case != "a-click" {
+            let outside = point(px(20.), px(200.));
+            visual.simulate_mouse_move(outside, None, Modifiers::none());
+            handle
+                .update(&mut app, |view, window, cx| {
+                    assert!(
+                        !view
+                            .carousel_scroll
+                            .bounds()
+                            .contains(&window.mouse_position())
+                    );
+                    assert!(view.card_interaction_anchor.is_none());
+                    view.terminals["b"].read(cx).focus.clone().focus(window);
+                })
+                .unwrap();
+        }
+        let before = paint(&mut app, 1_000, "before");
+        let mut last = Value::Null;
+        let mut a_flew = false;
+        for index in 1..=61 {
+            if let Some((_, order)) = steps.iter().find(|(step, _)| *step == index) {
+                let graph = protected_fixture(order, Some(width));
+                if case == "a-click" {
+                    click_card(&mut app, &mut visual, handle, "b");
+                    handle
+                        .update(&mut app, |view, window, cx| {
+                            let request = view.pending_card_focus_request().unwrap();
+                            reply_to_card_click(view, window, cx, "b", request, graph);
+                        })
+                        .unwrap();
+                } else {
+                    let _ = drain();
+                    app.simulate_input(window, "x");
+                    assert!(drain().iter().any(|command| matches!(command,
+                        Command::Input { session_id, bytes, .. } if session_id == "b" && bytes == b"x"
+                    )), "{case}: input must reach B");
+                    handle
+                        .update(&mut app, |view, window, cx| {
+                            view.apply(
+                                BridgeEvent::Runtime {
+                                    generation: 0,
+                                    event: Event::Graph(graph),
+                                },
+                                window,
+                                cx,
+                            );
+                            assert!(view.card_interaction_anchor.is_none());
+                        })
+                        .unwrap();
+                }
+            }
+            last = paint(&mut app, 1_000 + 16 * index, "activity");
+            a_flew |= last["flights"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == "a");
+        }
+        if case == "c-occluded" {
+            assert!(a_flew);
+            assert_eq!(last["hidden"], json!(["a"]));
+            assert_eq!(last["flights_count"], 0);
+            assert_eq!(last["actual_scroll"], before["actual_scroll"]);
+        }
+        if case != "c-sliver" {
+            let paint = last["paint_order"].as_array().unwrap();
+            let tab = paint.iter().find(|item| item["id"] == "tab").unwrap();
+            let badge = paint.iter().find(|item| item["id"] == "badge").unwrap();
+            let nearest_card_left = paint
+                .iter()
+                .filter(|item| {
+                    item["id"] != "tab"
+                        && item["id"] != "badge"
+                        && item["clipped_width"].as_f64().unwrap() > 0.5
+                })
+                .map(|item| item["clipped_left"].as_f64().unwrap())
+                .reduce(f64::min)
+                .unwrap();
+            let tab_left = tab["left"].as_f64().unwrap();
+            let tab_right = tab["right"].as_f64().unwrap();
+            let gap = nearest_card_left - tab_right;
+            let viewport = &last["viewport_bounds"];
+            let available_gap = nearest_card_left - viewport["left"].as_f64().unwrap() - 7.;
+            let expected_gap = if available_gap >= 2. {
+                available_gap.min(11.)
+            } else {
+                available_gap.min(0.)
+            };
+            let top = viewport["top"].as_f64().unwrap();
+            let bottom = viewport["bottom"].as_f64().unwrap();
+            assert_eq!(tab["clipped_width"], 7., "{case}");
+            assert_eq!(tab["clipped_height"], bottom - top - 20., "{case}");
+            assert!((gap - expected_gap).abs() <= 0.5, "{case}: gap={gap}");
+            assert_eq!(tab["left"], badge["left"], "{case}");
+            assert_eq!(tab["top"], top + 10., "{case}");
+            assert_eq!(tab["bottom"], badge["top"], "{case}");
+            assert_eq!(badge["bottom"], bottom, "{case}");
+            assert_eq!(badge["clipped_height"], 10., "{case}");
+            assert_eq!(badge["clipped_left"], badge["left"], "{case}");
+            assert_eq!(badge["clipped_right"], badge["right"], "{case}");
+            assert!(
+                paint
+                    .iter()
+                    .filter(|item| item["id"] != "tab" && item["id"] != "badge")
+                    .all(|item| {
+                        item["clipped_right"].as_f64().unwrap() <= tab_left
+                            || item["clipped_left"].as_f64().unwrap()
+                                >= badge["right"].as_f64().unwrap()
+                            || item["bottom"].as_f64().unwrap() <= badge["top"].as_f64().unwrap()
+                            || item["clipped_width"] == 0.
+                    }),
+                "{case}: the badge must not cover a card"
+            );
+        }
+        if case.starts_with("c-") {
+            let pointer = handle
+                .update(&mut app, |view, _, _| {
+                    view.carousel_scroll.bounds().center()
+                })
+                .unwrap();
+            let offsets: &[f32] = if case == "c-sliver" {
+                &[-2.25, -0.5]
+            } else {
+                &[5., 3., 7.]
+            };
+            for (step, &dx) in offsets.iter().enumerate() {
+                wheel_at(&mut visual, pointer, dx, 0.);
+                paint(&mut app, 1_992 + step as u64 * 16, "manual-wheel");
+            }
+        }
+        if case == "a-click" {
+            super::TEST_REDUCED_MOTION.set(Some(true));
+            let reduced = paint(&mut app, 1_992, "reduced-motion");
+            let peak = handle
+                .update(&mut app, |view, _, _| {
+                    let fill: gpui::Fill = gpui::rgba(super::lighten_left_card_accent(
+                        view.theme_palette().workspace.accent,
+                        0.45,
+                    ))
+                    .into();
+                    format!("{:?}", Some(fill))
+                })
+                .unwrap();
+            assert_eq!(reduced["tab_style"], json!([peak, 1.]));
+        }
+        println!("LEFT_CARD_RESULT {case} {last}");
+        super::TEST_REDUCED_MOTION.set(None);
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -289,6 +793,34 @@ fn left_card_flight_paints_above_b_without_taking_mouse_or_keyboard_input() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn left_card_breath_does_not_restart_when_a_visible_hint_survives_resize() {
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, _drain) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let handle = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    let window = AnyWindowHandle::from(handle);
+    app.simulate_window_resize(window, size(px(2260.), px(780.)));
+    let mut visual = VisualTestContext::from_window(window, &app);
+    promote_a_behind_pinned_b(&mut app, &mut visual, handle);
+    draw_wheel_browsing_frame(&mut app, handle, 1_220);
+    draw_wheel_browsing_frame(&mut app, handle, 1_850);
+    let hint_since = |app: &mut TestAppContext| {
+        handle
+            .update(app, |view, _, _| view.left_card_cues.hint_since)
+            .unwrap()
+    };
+    let since = hint_since(&mut app).expect("the hidden card must show a hint");
+    draw_wheel_browsing_frame(&mut app, handle, 6_000);
+    app.simulate_window_resize(window, size(px(2260.), px(820.)));
+    let resized = super::workspace_wiring::capture_wiring_bounds(|| {
+        draw_wheel_browsing_frame(&mut app, handle, 6_010)
+    });
+    assert!(resized.contains_key("left-card-hint-1"));
+    assert_eq!(hint_since(&mut app), Some(since));
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn left_card_cue_counts_all_hidden_cards_and_caps_simultaneous_flights() {
     for reduced in [false, true] {
         super::TEST_REDUCED_MOTION.set(Some(reduced));
@@ -331,6 +863,12 @@ fn left_card_cue_counts_all_hidden_cards_and_caps_simultaneous_flights() {
         paint(&mut app, 1_010);
         let first = paint(&mut app, 1_220);
         assert_eq!(first.contains_key("left-card-flight-a"), !reduced);
+        let hint_since = |app: &mut TestAppContext| {
+            handle
+                .update(app, |view, _, _| view.left_card_cues.hint_since)
+                .unwrap()
+        };
+        let first_hint_since = hint_since(&mut app);
         handle
             .update(&mut app, |view, window, cx| {
                 view.apply(
@@ -355,6 +893,10 @@ fn left_card_cue_counts_all_hidden_cards_and_caps_simultaneous_flights() {
         assert_eq!(flights, if reduced { 0 } else { 3 });
         assert_eq!(frame.contains_key("left-card-flight-a"), !reduced);
         assert!(frame.contains_key("left-card-hint-4"));
+        let shown_since = hint_since(&mut app).unwrap();
+        if reduced {
+            assert_eq!(first_hint_since, Some(shown_since));
+        }
         let settled = paint(&mut app, 1_800);
         assert!(settled.contains_key("left-card-hint-4"));
         assert!(!settled.keys().any(|id| id.starts_with("left-card-flight-")));
@@ -363,6 +905,7 @@ fn left_card_cue_counts_all_hidden_cards_and_caps_simultaneous_flights() {
             let scrolled = paint(&mut app, time);
             handle
                 .update(&mut app, |view, _, _| {
+                    assert_eq!(view.left_card_cues.hint_since, Some(shown_since));
                     assert_left_card_hint_position(view, &scrolled, 3, "after horizontal wheel");
                 })
                 .unwrap();
@@ -373,6 +916,7 @@ fn left_card_cue_counts_all_hidden_cards_and_caps_simultaneous_flights() {
                 .keys()
                 .any(|id| id.starts_with("left-card-"))
         );
+        assert_eq!(hint_since(&mut app), None);
         if !reduced {
             handle
                 .update(&mut app, |view, _, cx| {
@@ -395,6 +939,7 @@ fn left_card_cue_counts_all_hidden_cards_and_caps_simultaneous_flights() {
                 .unwrap();
             let _ = paint(&mut app, 2_020);
             let padded = paint(&mut app, 2_220);
+            assert!(hint_since(&mut app).unwrap() > shown_since);
             handle
                 .update(&mut app, |view, _, _| {
                     assert_eq!(view.carousel_scroll_space.leading, 128.);
