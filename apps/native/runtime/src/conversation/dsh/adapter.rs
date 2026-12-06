@@ -17,6 +17,12 @@ use crate::conversation::{
 
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 64;
+const SUPPORTED_COMMANDS: [(&str, &str); 4] = [
+    ("/compact", "Compact the DSH session"),
+    ("/permission", "Change the DSH permission preset"),
+    ("/plan", "Change the DSH plan mode"),
+    ("/goal", "Manage the DSH goal"),
+];
 
 struct PendingDshRequest {
     wire_id: RequestId,
@@ -553,6 +559,10 @@ impl DshAdapter {
         if text.trim().is_empty() {
             return Err(failure("invalid_input", "DSH query requires non-empty input", false));
         }
+        let command = text.split_whitespace().next().unwrap_or_default();
+        if !SUPPORTED_COMMANDS.iter().any(|(name, _)| *name == command) {
+            return Err(AdapterError::unsupported("DSH command is not supported"));
+        }
         let session_id = self
             .session_id
             .clone()
@@ -766,11 +776,17 @@ impl Adapter for DshAdapter {
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("DSH has no interrupt method; close the SDK process"))
+        self.close_process()
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
-        Vec::new()
+        SUPPORTED_COMMANDS
+            .into_iter()
+            .map(|(name, description)| CommandDescriptor {
+                name: name.into(),
+                description: description.into(),
+            })
+            .collect()
     }
 
     fn set_model(&mut self, _model: &str) -> Result<(), AdapterError> {

@@ -233,6 +233,61 @@ fn question_cancellation_invalidates_the_card_and_rejects_late_answers() {
     adapter.shutdown().unwrap();
 }
 
+#[test]
+fn only_supported_queries_are_sent_and_active_input_is_explicitly_unsupported() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("frames.jsonl");
+    let mut launch = fixture(None);
+    launch.env.insert("MATOU_DSH_FIXTURE_LOG".into(), log.clone().into_os_string());
+    let mut adapter = DshAdapter::new(launch, spec());
+    adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    let before = wait_for_log(&log, &["initialize"]);
+    assert_eq!(adapter.list_commands().iter().map(|command| command.name.as_str()).collect::<Vec<_>>(), vec!["/compact", "/permission", "/plan", "/goal"]);
+    assert_eq!(adapter.query("/unknown").unwrap_err().code, "unsupported");
+    assert_eq!(adapter.send(SendInput { text: "steer".into(), attachments: Vec::new(), intent: SendIntent::SteerCurrent }).unwrap_err().code, "unsupported");
+    assert_eq!(adapter.send(SendInput { text: "queue".into(), attachments: Vec::new(), intent: SendIntent::QueueNext }).unwrap_err().code, "unsupported");
+    assert_eq!(wait_for_log(&log, &["initialize"]), before);
+    adapter.query("/compact").unwrap();
+    adapter.shutdown().unwrap();
+}
+
+#[test]
+fn stop_closes_the_sdk_process_and_three_resumes_keep_the_original_id() {
+    let mut adapter = DshAdapter::new(fixture(None), spec());
+    let session_id = adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    adapter.interrupt().unwrap();
+    assert!(adapter.poll(Duration::ZERO).unwrap().is_empty());
+    for expected_generation in 5..=7 {
+        assert_eq!(adapter.resume(session_id.clone()).unwrap(), session_id);
+        let events = adapter.poll(Duration::ZERO).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event.event,
+            ConversationEvent::Ready
+        ) && event.meta.generation == expected_generation));
+        adapter
+            .send(SendInput {
+                text: format!("resume input {expected_generation}"),
+                attachments: Vec::new(),
+                intent: SendIntent::NewTurn,
+            })
+            .unwrap();
+        adapter.interrupt().unwrap();
+    }
+    adapter.shutdown().unwrap();
+}
+
+#[test]
+fn resume_rejection_is_reported_without_creating_a_replacement_session() {
+    let mut adapter = DshAdapter::new(fixture(Some("resume-rejected")), spec());
+    let session_id = adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    let error = adapter.resume(session_id).unwrap_err();
+    assert_eq!(error.code, "rpc_rejected");
+    assert!(adapter.poll(Duration::ZERO).unwrap().is_empty());
+}
+
 #[allow(dead_code)]
 fn _meta_is_public_for_later_tasks(meta: &EventMeta) -> &str {
     &meta.session_id

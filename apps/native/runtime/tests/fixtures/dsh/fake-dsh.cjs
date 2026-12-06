@@ -36,7 +36,11 @@ input.on('line', (line) => {
     if (mode === 'resume-events') {
       notify('session.event', { sessionId: 'other-session', event: { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'text', text: 'stale' }] } } } })
     }
-    send({ id: request.id, result: {} })
+    if (mode === 'resume-rejected') {
+      send({ id: request.id, error: { code: -32010, message: 'session is occupied' } })
+    } else {
+      send({ id: request.id, result: {} })
+    }
     return
   }
   if (request.method === 'session/prompt') {
