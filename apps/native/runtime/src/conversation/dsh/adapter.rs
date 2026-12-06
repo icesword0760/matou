@@ -6,7 +6,8 @@ use std::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{INITIALIZE, SESSION_PROMPT, SESSION_RESUME, SHUTDOWN};
+use super::{INITIALIZE, SESSION_EVENT, SESSION_PROMPT, SESSION_QUERY, SESSION_QUERY_COMPLETED,
+    SESSION_RESUME, SESSION_STATUS, SESSION_WAIT, SHUTDOWN, SUBAGENT_FINISHED, SUBAGENT_STARTED};
 use super::{launch::{DshLaunch, DshProcess, failure}, protocol::{DshInbound, DshOutbound, RequestId}};
 use crate::conversation::{
     Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent,
@@ -32,6 +33,8 @@ pub struct DshAdapter {
     buffered: VecDeque<DshInbound>,
     diagnostics: VecDeque<DshInbound>,
     terminal_error: Option<AdapterError>,
+    active_turn: Option<String>,
+    source_seq: u64,
 }
 
 impl DshAdapter {
@@ -51,6 +54,8 @@ impl DshAdapter {
             buffered: VecDeque::new(),
             diagnostics: VecDeque::new(),
             terminal_error: None,
+            active_turn: None,
+            source_seq: 0,
         }
     }
 
@@ -90,6 +95,10 @@ impl DshAdapter {
         self.terminal_error = None;
         self.initialization = None;
         self.session_id = None;
+        self.active_turn = None;
+        if expected.is_none() {
+            self.source_seq = 0;
+        }
         self.process = Some(DshProcess::spawn(&self.launch, &self.spec.cwd)?);
 
         let result = self.handshake(expected);
@@ -200,14 +209,203 @@ impl DshAdapter {
     }
 
     fn route_frame(&mut self, frame: DshInbound) -> Result<(), AdapterError> {
-        match &frame {
-            DshInbound::Notification { method, .. }
-                if matches!(method.as_str(), super::SESSION_EVENT | super::SESSION_STATUS) =>
-            {
-                self.diagnostics.push_back(frame);
+        match frame {
+            DshInbound::Notification { method, params } => match method.as_str() {
+                SESSION_EVENT => self.map_session_event(params, method),
+                SESSION_STATUS => self.map_status(params, method),
+                SESSION_QUERY_COMPLETED => self.map_query_completed(params, method),
+                SUBAGENT_STARTED => self.map_subagent_started(params, method),
+                SUBAGENT_FINISHED => self.map_subagent_finished(params, method),
+                _ => {
+                    self.diagnostics.push_back(DshInbound::Notification { method, params });
+                    Ok(())
+                }
+            },
+            other => {
+                self.diagnostics.push_back(other);
+                Ok(())
             }
-            _ => self.diagnostics.push_back(frame),
         }
+    }
+
+    fn session_matches(&mut self, params: &Value, frame_method: &str) -> Option<String> {
+        let session_id = params["sessionId"].as_str()?.to_owned();
+        if self.session_id.as_deref() != Some(session_id.as_str()) {
+            self.diagnostics.push_back(DshInbound::Notification {
+                method: frame_method.into(),
+                params: params.clone(),
+            });
+            return None;
+        }
+        Some(session_id)
+    }
+
+    fn map_session_event(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
+        if self.session_matches(&params, &method).is_none() {
+            return Ok(());
+        }
+        let event = &params["event"];
+        let Some(kind) = event["type"].as_str() else {
+            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            return Ok(());
+        };
+        let source_seq = event["seq"].as_u64().unwrap_or(0);
+        if source_seq != 0 {
+            if source_seq <= self.source_seq {
+                self.diagnostics.push_back(DshInbound::Notification { method, params });
+                return Ok(());
+            }
+            self.source_seq = source_seq;
+        }
+        let data = &event["data"];
+        match kind {
+            "turn/start" => {
+                let turn_id = turn_id(data, source_seq);
+                self.active_turn = Some(turn_id.clone());
+                self.emit(ConversationEvent::TurnStarted { turn_id });
+            }
+            "turn/end" => {
+                let turn_id = turn_id(data, source_seq);
+                let turn_id = self.active_turn.take().unwrap_or(turn_id);
+                self.emit(ConversationEvent::TurnEnded {
+                    turn_id,
+                    reason: turn_end_reason(data),
+                });
+            }
+            "user/message" => self.emit_message(data, source_seq, crate::conversation::MessageRole::User),
+            "assistant/message" => self.emit_message(data, source_seq, crate::conversation::MessageRole::Assistant),
+            "tool/call" => {
+                let call_id = string_field(data, "callId", source_seq);
+                let input = data["arguments"].as_str()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_else(|| data["arguments"].clone());
+                self.emit(ConversationEvent::ToolStarted {
+                    tool_id: call_id.clone(),
+                    item_id: call_id,
+                    name: data["name"].as_str().unwrap_or("tool").to_owned(),
+                    input,
+                });
+            }
+            "tool/result" => {
+                let message = &data["message"];
+                let tool_id = message["toolCallId"]
+                    .as_str()
+                    .or_else(|| data["callId"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let output = content_text(&message["content"]);
+                if !output.is_empty() {
+                    self.emit(ConversationEvent::ToolOutput {
+                        tool_id: tool_id.clone(),
+                        chunk: output,
+                    });
+                }
+                self.emit(ConversationEvent::ToolEnded {
+                    tool_id,
+                    status: if data["error"].is_object() || message["isError"] == true {
+                        crate::conversation::ToolStatus::Failed
+                    } else {
+                        crate::conversation::ToolStatus::Succeeded
+                    },
+                    output: Some(message["content"].clone()),
+                });
+            }
+            _ => self.diagnostics.push_back(DshInbound::Notification { method, params }),
+        }
+        Ok(())
+    }
+
+    fn emit_message(&mut self, data: &Value, source_seq: u64, role: crate::conversation::MessageRole) {
+        let text = content_text(&data["message"]["content"]);
+        let item_id = data["message"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("dsh-event-{source_seq}"));
+        let turn_id = self
+            .active_turn
+            .clone()
+            .unwrap_or_else(|| format!("dsh-turn-{source_seq}"));
+        self.emit(ConversationEvent::MessageDone {
+            turn_id,
+            item_id,
+            role,
+            text,
+        });
+    }
+
+    fn map_status(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
+        if self.session_matches(&params, &method).is_none() {
+            return Ok(());
+        }
+        match params["status"].as_str() {
+            Some("running") if self.active_turn.is_none() => {
+                let turn_id = format!("dsh-status-{}", self.generation.unwrap_or(self.spec.generation));
+                self.active_turn = Some(turn_id.clone());
+                self.emit(ConversationEvent::TurnStarted { turn_id });
+            }
+            Some("idle") => {
+                if let Some(turn_id) = self.active_turn.take() {
+                    self.emit(ConversationEvent::TurnEnded {
+                        turn_id,
+                        reason: crate::conversation::TurnEndReason::Completed,
+                    });
+                }
+            }
+            _ => self.diagnostics.push_back(DshInbound::Notification { method, params }),
+        }
+        Ok(())
+    }
+
+    fn map_query_completed(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
+        if self.session_matches(&params, &method).is_none() {
+            return Ok(());
+        }
+        let Some(text) = params["finalResponse"].as_str() else {
+            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            return Ok(());
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let command_id = params["commandId"].as_str().unwrap_or("query");
+        self.emit(ConversationEvent::MessageDone {
+            turn_id: self.active_turn.clone().unwrap_or_else(|| format!("query-{command_id}")),
+            item_id: command_id.into(),
+            role: crate::conversation::MessageRole::Assistant,
+            text: text.into(),
+        });
+        Ok(())
+    }
+
+    fn map_subagent_started(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
+        if params["parentSessionId"].as_str() != self.session_id.as_deref() {
+            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            return Ok(());
+        }
+        let task_id = params["childSessionId"].as_str().unwrap_or("subagent").to_owned();
+        self.emit(ConversationEvent::BackgroundTaskStarted {
+            task_id,
+            parent_turn_id: self.active_turn.clone().unwrap_or_else(|| "subagent".into()),
+        });
+        Ok(())
+    }
+
+    fn map_subagent_finished(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
+        if params["parentSessionId"].as_str() != self.session_id.as_deref() {
+            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            return Ok(());
+        }
+        let status = if params["status"].as_str() == Some("ok") {
+            crate::conversation::ToolStatus::Succeeded
+        } else if params["stopReason"]["kind"].as_str() == Some("aborted") {
+            crate::conversation::ToolStatus::Cancelled
+        } else {
+            crate::conversation::ToolStatus::Failed
+        };
+        self.emit(ConversationEvent::BackgroundTaskEnded {
+            task_id: params["childSessionId"].as_str().unwrap_or("subagent").into(),
+            status,
+        });
         Ok(())
     }
 
@@ -223,6 +421,36 @@ impl DshAdapter {
             .as_ref()
             .ok_or_else(|| failure("not_running", "DSH SDK is stopped", false))?
             .write(frame)
+    }
+
+    pub fn query(&mut self, text: &str) -> Result<Value, AdapterError> {
+        if text.trim().is_empty() {
+            return Err(failure("invalid_input", "DSH query requires non-empty input", false));
+        }
+        let session_id = self
+            .session_id
+            .clone()
+            .ok_or_else(|| failure("not_ready", "DSH session is not ready", false))?;
+        self.rpc(
+            SESSION_QUERY,
+            json!({"sessionId": session_id, "contentBlocks": [{"type":"text", "text": text}]}),
+            self.control_timeout,
+            "query_timeout",
+        )
+    }
+
+    pub fn wait(&mut self) -> Result<(), AdapterError> {
+        let session_id = self
+            .session_id
+            .clone()
+            .ok_or_else(|| failure("not_ready", "DSH session is not ready", false))?;
+        self.rpc(
+            SESSION_WAIT,
+            json!({"sessionId": session_id}),
+            self.control_timeout,
+            "wait_timeout",
+        )?;
+        Ok(())
     }
 
     fn emit(&mut self, event: ConversationEvent) {
@@ -382,5 +610,47 @@ impl Adapter for DshAdapter {
             self.route_frame(frame)?;
         }
         Ok(std::mem::take(&mut self.events))
+    }
+}
+
+fn turn_id(data: &Value, source_seq: u64) -> String {
+    data["turn"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| data["turn"].as_u64().map(|turn| turn.to_string()))
+        .unwrap_or_else(|| format!("dsh-turn-{source_seq}"))
+}
+
+fn string_field(data: &Value, field: &str, source_seq: u64) -> String {
+    data[field]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("dsh-item-{source_seq}"))
+}
+
+fn turn_end_reason(data: &Value) -> crate::conversation::TurnEndReason {
+    match data["reason"]["kind"].as_str() {
+        Some("completed") => crate::conversation::TurnEndReason::Completed,
+        Some("aborted" | "interrupted") => crate::conversation::TurnEndReason::Interrupted,
+        _ => crate::conversation::TurnEndReason::Failed,
+    }
+}
+
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                if block["type"].as_str().is_none_or(|kind| kind == "text") {
+                    block["text"].as_str()
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
     }
 }

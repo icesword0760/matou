@@ -85,6 +85,70 @@ fn ready_adapter_accepts_a_new_prompt_without_using_real_dsh() {
     adapter.shutdown().unwrap();
 }
 
+#[test]
+fn projects_new_session_events_tools_background_tasks_and_query_completion() {
+    let mut adapter = DshAdapter::new(fixture(Some("events")), spec());
+    adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    adapter
+        .send(SendInput {
+            text: "fixture input".into(),
+            attachments: Vec::new(),
+            intent: SendIntent::NewTurn,
+        })
+        .unwrap();
+    let events = adapter.poll(Duration::from_millis(100)).unwrap();
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::MessageDone { ref text, .. } if text == "user text"
+    )));
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::MessageDone { role: matou_native_runtime::conversation::MessageRole::Assistant, .. }
+    )));
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::ToolStarted { ref tool_id, .. } if tool_id == "call-1"
+    )));
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::ToolEnded { ref tool_id, .. } if tool_id == "call-1"
+    )));
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::BackgroundTaskStarted { ref task_id, .. } if task_id == "child-1"
+    )));
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::BackgroundTaskEnded { ref task_id, .. } if task_id == "child-1"
+    )));
+    adapter.query("/compact").unwrap();
+    adapter.wait().unwrap();
+    let query_events = adapter.poll(Duration::ZERO).unwrap();
+    assert!(query_events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::MessageDone { ref text, .. } if text == "command complete"
+    )));
+    adapter.shutdown().unwrap();
+}
+
+#[test]
+fn resume_uses_the_same_id_and_drops_events_for_another_session() {
+    let mut adapter = DshAdapter::new(fixture(Some("resume-events")), spec());
+    let session_id = adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    adapter.resume(session_id.clone()).unwrap();
+    let events = adapter.poll(Duration::ZERO).unwrap();
+    assert!(events.iter().all(|envelope| envelope.meta.session_id == session_id));
+    assert!(events.iter().any(|envelope| matches!(envelope.event, ConversationEvent::Ready)));
+    assert!(adapter.take_diagnostics().iter().any(|frame| matches!(
+        frame,
+        matou_native_runtime::conversation::dsh::DshInbound::Notification { method, .. }
+            if method == "session.event"
+    )));
+    adapter.shutdown().unwrap();
+}
+
 #[allow(dead_code)]
 fn _meta_is_public_for_later_tasks(meta: &EventMeta) -> &str {
     &meta.session_id

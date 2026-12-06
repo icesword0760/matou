@@ -7,6 +7,10 @@ function send(frame) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`)
 }
 
+function notify(method, params) {
+  send({ method, params })
+}
+
 if (mode === 'partial') {
   process.stdout.write('{"jsonrpc":"2.0","id":1,"result"')
   setTimeout(() => process.exit(0), 20)
@@ -23,11 +27,35 @@ input.on('line', (line) => {
     return
   }
   if (request.method === 'session/resume') {
+    if (mode === 'resume-events') {
+      notify('session.event', { sessionId: 'other-session', event: { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'text', text: 'stale' }] } } } })
+    }
     send({ id: request.id, result: {} })
     return
   }
   if (request.method === 'session/prompt') {
+    if (mode === 'events') {
+      const sessionId = request.params.sessionId
+      const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
+      event('turn/start', 1, { turn: 1 })
+      event('user/message', 2, { message: { content: [{ type: 'text', text: 'user text' }] } })
+      event('assistant/message', 3, { message: { content: [{ type: 'text', text: 'assistant text' }] } })
+      event('tool/call', 4, { callId: 'call-1', name: 'Read', arguments: '{"path":"fixture"}' })
+      event('tool/result', 5, { message: { toolCallId: 'call-1', content: [{ type: 'text', text: 'tool output' }] } })
+      event('turn/end', 6, { turn: 1, reason: { kind: 'completed' } })
+      notify('subagent.started', { parentSessionId: sessionId, childSessionId: 'child-1' })
+      notify('subagent.finished', { provider: 'fixture', agentId: 'child-1', parentSessionId: sessionId, childSessionId: 'child-1', status: 'ok', stopReason: { kind: 'completed' } })
+    }
     send({ id: request.id, result: { messageId: 'fixture-message-1' } })
+    return
+  }
+  if (request.method === 'session/query') {
+    send({ id: request.id, result: { kind: 'command', execution: { commandId: 'cmd-1', status: 'completed' } } })
+    notify('session.query.completed', { sessionId: request.params.sessionId, commandId: 'cmd-1', finalResponse: 'command complete', finishReason: 'completed' })
+    return
+  }
+  if (request.method === 'session/wait') {
+    send({ id: request.id, result: {} })
     return
   }
   if (request.method === 'shutdown') {
