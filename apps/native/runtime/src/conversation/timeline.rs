@@ -3,7 +3,8 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::Value;
 
 use super::{
-    ConversationEvent, EventEnvelope, EventMeta, MessageRole, RequestKind, RequestState, ToolStatus,
+    ConversationEvent, EventEnvelope, EventMeta, MessageRole, RequestKind, RequestOutcome,
+    RequestState, ToolStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -92,6 +93,12 @@ pub struct TimelinePage<'a> {
 }
 
 /// The read model for a single card. Sequences may restart in each generation.
+pub struct TimelineRequest {
+    pub meta: EventMeta,
+    pub kind: RequestKind,
+    pub supports_updated_input: bool,
+}
+
 #[derive(Default)]
 pub struct Timeline {
     items: Vec<TimelineItem>,
@@ -99,7 +106,7 @@ pub struct Timeline {
     seen: BTreeSet<(u64, u64)>,
     tools: HashMap<(u64, String), TimelineItemId>,
     stream_chunks: HashMap<TimelineItemId, Vec<(u64, usize)>>,
-    requests: HashMap<TimelineItemId, (EventMeta, RequestKind)>,
+    requests: HashMap<TimelineItemId, TimelineRequest>,
     gaps: BTreeSet<TimelineGap>,
 }
 
@@ -107,6 +114,16 @@ impl Timeline {
     pub fn apply(&mut self, envelope: EventEnvelope) {
         use ConversationEvent::*;
         let EventEnvelope { meta, event } = envelope;
+        // Worker resolutions are updates to the original identity. Source events
+        // still deduplicate by generation and sequence and never get new rows here.
+        if let RequestResolved {
+            request_id,
+            outcome,
+        } = event
+        {
+            self.resolve_request(&meta, &request_id, outcome);
+            return;
+        }
         let sequence = meta.sequence;
         if !self.seen.insert((meta.generation, sequence)) {
             return;
@@ -223,20 +240,22 @@ impl Timeline {
                 tool,
                 input,
                 options,
+                supports_updated_input,
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Approval, request_id.clone());
                 self.insert(id.clone(), sequence, || TimelineKind::Approval {
                     request_id,
                     state: RequestState::Pending,
                 });
-                self.requests.entry(id).or_insert((
+                self.requests.entry(id).or_insert(TimelineRequest {
                     meta,
-                    RequestKind::Approval {
+                    kind: RequestKind::Approval {
                         tool,
                         input,
                         options,
                     },
-                ));
+                    supports_updated_input,
+                });
             }
             QuestionRequested {
                 request_id,
@@ -247,9 +266,11 @@ impl Timeline {
                     request_id,
                     state: RequestState::Pending,
                 });
-                self.requests
-                    .entry(id)
-                    .or_insert((meta, RequestKind::Question { questions }));
+                self.requests.entry(id).or_insert(TimelineRequest {
+                    meta,
+                    kind: RequestKind::Question { questions },
+                    supports_updated_input: false,
+                });
             }
             BackgroundTaskStarted { task_id, .. } => {
                 let id = TimelineItemId::new(&meta, ItemSource::BackgroundTask, task_id.clone());
@@ -279,8 +300,40 @@ impl Timeline {
         &self.items
     }
 
-    pub fn request(&self, id: &TimelineItemId) -> Option<(&EventMeta, &RequestKind)> {
-        self.requests.get(id).map(|(meta, kind)| (meta, kind))
+    pub fn request(&self, id: &TimelineItemId) -> Option<&TimelineRequest> {
+        self.requests.get(id)
+    }
+
+    pub fn item(&self, id: &TimelineItemId) -> Option<&TimelineItem> {
+        self.positions.get(id).map(|&index| &self.items[index])
+    }
+
+    fn resolve_request(&mut self, meta: &EventMeta, request_id: &str, outcome: RequestOutcome) {
+        for source in [ItemSource::Approval, ItemSource::Question] {
+            let id = TimelineItemId::new(meta, source, request_id.to_owned());
+            let Some(request) = self.requests.get(&id) else {
+                continue;
+            };
+            if request.meta.provider != meta.provider
+                || request.meta.card_id != meta.card_id
+                || request.meta.session_id != meta.session_id
+            {
+                return;
+            }
+            let state = match &mut self.items[self.positions[&id]].kind {
+                TimelineKind::Approval { state, .. } | TimelineKind::Question { state, .. } => {
+                    state
+                }
+                _ => unreachable!("request index points to a request item"),
+            };
+            if matches!(
+                state,
+                RequestState::Pending | RequestState::Responding | RequestState::DeliveryUnknown
+            ) {
+                *state = outcome.into();
+            }
+            return;
+        }
     }
 
     pub fn insert_compaction_boundary(&mut self, meta: &EventMeta) {

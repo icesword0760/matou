@@ -18,6 +18,7 @@ pub struct FakeCalls {
     pub sent: Vec<SendInput>,
     pub approvals: Vec<(EventMeta, String, ApprovalDecision)>,
     pub questions: Vec<(EventMeta, String, Vec<QuestionAnswer>)>,
+    pub question_cancellations: Vec<(EventMeta, String)>,
 }
 
 pub struct FakeAdapter {
@@ -200,6 +201,15 @@ impl Adapter for FakeAdapter {
             .unwrap()
             .questions
             .push((meta.clone(), request_id.into(), answers));
+        Ok(())
+    }
+
+    fn cancel_question(&mut self, meta: &EventMeta, request_id: &str) -> Result<(), AdapterError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .question_cancellations
+            .push((meta.clone(), request_id.into()));
         Ok(())
     }
 

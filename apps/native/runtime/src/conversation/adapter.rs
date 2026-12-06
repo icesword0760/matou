@@ -24,6 +24,13 @@ pub trait Adapter: Send {
         request_id: &str,
         answers: Vec<QuestionAnswer>,
     ) -> Result<(), AdapterError>;
+    fn cancel_question(
+        &mut self,
+        _meta: &EventMeta,
+        _request_id: &str,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::unsupported("cancel_question"))
+    }
     fn interrupt(&mut self) -> Result<(), AdapterError>;
     fn list_commands(&self) -> Vec<CommandDescriptor>;
     fn set_model(&mut self, model: &str) -> Result<(), AdapterError>;
@@ -101,6 +108,16 @@ pub struct AdapterError {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+}
+
+impl AdapterError {
+    pub fn unsupported(action: &str) -> Self {
+        Self {
+            code: "unsupported".into(),
+            message: action.into(),
+            retryable: false,
+        }
+    }
 }
 
 impl fmt::Display for AdapterError {

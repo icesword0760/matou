@@ -9,9 +9,9 @@ use std::{
 };
 
 use super::{
-    Adapter, AdapterError, ApprovalDecision, ControllerError, EngineState, EventEnvelope,
-    EventMeta, ProviderId, QuestionAnswer, SendInput, SendReceipt, StartSpec, SwitchTarget,
-    controller::SessionController,
+    Adapter, AdapterError, ApprovalDecision, ControllerError, ConversationEvent, EngineState,
+    EventEnvelope, EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendInput, SendReceipt,
+    StartSpec, SwitchTarget, controller::SessionController,
 };
 
 const POLL_WAIT: Duration = Duration::from_millis(50);
@@ -30,6 +30,10 @@ pub enum WorkerCommand {
         meta: EventMeta,
         request_id: String,
         answers: Vec<QuestionAnswer>,
+    },
+    CancelQuestion {
+        meta: EventMeta,
+        request_id: String,
     },
     Stop,
     Switch(SwitchTarget),
@@ -172,14 +176,32 @@ impl ConversationWorker {
                 meta,
                 request_id,
                 decision,
-            } => self
-                .controller
-                .answer_approval(&meta, &request_id, decision),
+            } => {
+                let outcome = if decision == ApprovalDecision::Cancel {
+                    RequestOutcome::Cancelled
+                } else {
+                    RequestOutcome::Answered
+                };
+                let result = self
+                    .controller
+                    .answer_approval(&meta, &request_id, decision);
+                self.publish_answer(meta, request_id, &result, outcome, true);
+                result
+            }
             WorkerCommand::AnswerQuestion {
                 meta,
                 request_id,
                 answers,
-            } => self.controller.answer_question(&meta, &request_id, answers),
+            } => {
+                let result = self.controller.answer_question(&meta, &request_id, answers);
+                self.publish_answer(meta, request_id, &result, RequestOutcome::Answered, true);
+                result
+            }
+            WorkerCommand::CancelQuestion { meta, request_id } => {
+                let result = self.controller.cancel_question(&meta, &request_id);
+                self.publish_answer(meta, request_id, &result, RequestOutcome::Cancelled, false);
+                result
+            }
             WorkerCommand::Stop => {
                 self.begin_stop();
                 return;
@@ -202,6 +224,35 @@ impl ConversationWorker {
         if !self.closing && self.controller.can_poll() {
             self.poll(Duration::ZERO);
         }
+    }
+
+    fn publish_answer(
+        &mut self,
+        meta: EventMeta,
+        request_id: String,
+        result: &Result<(), ControllerError>,
+        outcome: RequestOutcome,
+        uncertain_on_error: bool,
+    ) {
+        match result {
+            Ok(()) => self.publish_resolution(meta, request_id, outcome),
+            Err(ControllerError::Adapter(_)) if uncertain_on_error => {
+                self.publish_resolution(meta, request_id, RequestOutcome::DeliveryUnknown)
+            }
+            _ => {}
+        }
+    }
+
+    fn publish_resolution(&mut self, meta: EventMeta, request_id: String, outcome: RequestOutcome) {
+        // This update belongs to the original request and retains its source identity.
+        // It does not consume a sequence number from the adapter's event stream.
+        self.publish(WorkerEvent::Envelope(EventEnvelope {
+            meta,
+            event: ConversationEvent::RequestResolved {
+                request_id,
+                outcome,
+            },
+        }));
     }
 
     fn wait_for_command(&mut self, timeout: Duration) {
@@ -234,6 +285,7 @@ impl ConversationWorker {
         if self.stop.is_some() || *self.controller.state() == EngineState::Stopped {
             return;
         }
+        let pending = self.controller.pending_requests();
         let mut adapter = match self.controller.stop() {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -241,6 +293,9 @@ impl ConversationWorker {
                 return;
             }
         };
+        for (request_id, meta) in pending {
+            self.publish_resolution(meta, request_id, RequestOutcome::Expired);
+        }
         self.publish_state();
 
         let (completion_tx, completion) = mpsc::channel();

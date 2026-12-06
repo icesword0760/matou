@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -8,20 +11,29 @@ use gpui_component::{
     theme::Theme,
 };
 use matou_native_runtime::conversation::{
-    EventEnvelope, Timeline, TimelineItem, TimelineItemId, TimelineKind, ToolStatus,
+    ConversationEvent, EventEnvelope, RequestState, Timeline, TimelineItem, TimelineItemId,
+    TimelineKind, ToolStatus, WorkerCommand,
 };
 
-use crate::skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette};
+use crate::{
+    conversation_cards::{self, RequestControls},
+    skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
+};
 
 const TAIL_THRESHOLD: Pixels = px(24.);
 
 pub struct ConversationView {
-    timeline: Timeline,
-    skin: Arc<ResolvedSkin>,
+    pub(super) timeline: Timeline,
+    pub(super) skin: Arc<ResolvedSkin>,
     follow_tail: bool,
     scroll_anchor: Option<TimelineItemId>,
     list: ListState,
     expanded_tools: HashSet<TimelineItemId>,
+    pub(super) send_command: Option<Arc<dyn Fn(WorkerCommand) -> bool>>,
+    pub(super) request_controls: HashMap<TimelineItemId, RequestControls>,
+    pub(super) request_in_flight: Option<TimelineItemId>,
+    pinned_request: Option<TimelineItemId>,
+    pub(super) request_scroll: ScrollHandle,
 }
 
 impl ConversationView {
@@ -42,6 +54,11 @@ impl ConversationView {
             scroll_anchor: None,
             list,
             expanded_tools: HashSet::new(),
+            send_command: None,
+            request_controls: HashMap::new(),
+            request_in_flight: None,
+            pinned_request: None,
+            request_scroll: ScrollHandle::new(),
         }
     }
 
@@ -53,7 +70,46 @@ impl ConversationView {
         let old_len = self.timeline.items().len();
         let previous_last = self.timeline.items().last().map(|item| item.id.clone());
         let offset = self.list.logical_scroll_top();
+        let incoming_request = matches!(
+            &envelope.event,
+            ConversationEvent::ApprovalRequested { .. }
+                | ConversationEvent::QuestionRequested { .. }
+        )
+        .then(|| envelope.meta.clone());
+        let resolution =
+            if let ConversationEvent::RequestResolved { request_id, .. } = &envelope.event {
+                Some((envelope.meta.generation, request_id.clone()))
+            } else {
+                None
+            };
         self.timeline.apply(envelope);
+        if let Some(meta) = incoming_request
+            && let Some(item) = self.timeline.items().iter().find(|item| {
+                item.id.generation == meta.generation
+                    && item.sequence == meta.sequence
+                    && conversation_cards::request_state(&item.kind).is_some()
+            })
+            && let Some(request) = self.timeline.request(&item.id)
+        {
+            self.request_controls
+                .entry(item.id.clone())
+                .or_insert_with(|| RequestControls::new(request, &self.skin, cx));
+            if self.pinned_request.is_none() {
+                self.pinned_request = Some(item.id.clone());
+            }
+        }
+        if let Some((generation, request)) = resolution
+            && let Some(id) = self.request_in_flight.as_ref()
+            && id.generation == generation
+            && id.native_id == request
+            && self
+                .timeline
+                .item(id)
+                .and_then(|item| conversation_cards::request_state(&item.kind))
+                != Some(RequestState::Pending)
+        {
+            self.finish_request(None);
+        }
         let new_len = self.timeline.items().len();
         if new_len != old_len {
             if previous_last
@@ -82,6 +138,85 @@ impl ConversationView {
             });
         }
         cx.notify();
+    }
+
+    pub(super) fn finish_request(&mut self, error: Option<&'static str>) -> bool {
+        let Some(id) = self.request_in_flight.take() else {
+            return false;
+        };
+        if let Some(controls) = self.request_controls.get_mut(&id) {
+            controls.finish(error);
+        }
+        true
+    }
+
+    fn open_request(&mut self, id: TimelineItemId, cx: &mut Context<Self>) {
+        self.pinned_request = Some(id);
+        self.request_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn render_pinned_request(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let current = self.pinned_request.as_ref()?;
+        let panel = conversation_cards::render(self, current, self.colors(), cx)?;
+        let go_to = self
+            .timeline
+            .items()
+            .iter()
+            .find(|item| {
+                &item.id != current
+                    && conversation_cards::request_state(&item.kind) == Some(RequestState::Pending)
+            })
+            .map(|item| item.id.clone());
+        let current_pending = self
+            .timeline
+            .item(current)
+            .and_then(|item| conversation_cards::request_state(&item.kind))
+            == Some(RequestState::Pending);
+        Some(
+            div()
+                .px(px(9.))
+                .pb(px(7.))
+                .flex_none()
+                .min_h_0()
+                .max_h(relative(0.49))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .id(("conversation-request-scroll", cx.entity_id()))
+                        .track_scroll(&self.request_scroll)
+                        .overflow_y_scroll()
+                        .min_h_0()
+                        .child(panel),
+                )
+                .when_some(go_to, |area, id| {
+                    area.child(
+                        Button::new(("next-request", cx.entity_id()))
+                            .small()
+                            .ghost()
+                            .label("其他待答请求")
+                            .on_click(
+                                cx.listener(move |view, _, _, cx| {
+                                    view.open_request(id.clone(), cx)
+                                }),
+                            ),
+                    )
+                })
+                .when(!current_pending, |area| {
+                    area.child(
+                        Button::new(("close-request", cx.entity_id()))
+                            .small()
+                            .ghost()
+                            .label("收起请求")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.pinned_request = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
+        )
     }
 
     pub fn set_follow_tail(&mut self, follow: bool) {
@@ -227,7 +362,40 @@ impl ConversationView {
                     .text_color(rgba(colors.muted))
                     .child("会话上下文已整理"),
             ),
-            _ => row,
+            TimelineKind::Approval { state, .. } | TimelineKind::Question { state, .. } => {
+                let id = item.id.clone();
+                let title = if matches!(item.kind, TimelineKind::Approval { .. }) {
+                    "审批"
+                } else {
+                    "问题"
+                };
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(11.))
+                                .text_color(rgba(colors.muted))
+                                .child(format!(
+                                    "{title} · {}",
+                                    conversation_cards::request_status(*state)
+                                )),
+                        )
+                        .child(
+                            Button::new(item_key)
+                                .small()
+                                .ghost()
+                                .label("打开")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.open_request(id.clone(), cx)
+                                })),
+                        ),
+                )
+            }
         }
     }
 }
@@ -237,6 +405,7 @@ impl Render for ConversationView {
         let colors = self.colors();
         apply_component_colors(colors, cx);
         let view = cx.weak_entity();
+        let request = self.render_pinned_request(cx);
         div()
             .size_full()
             .min_w_0()
@@ -262,6 +431,7 @@ impl Render for ConversationView {
                 .min_h_0()
                 .w_full(),
             )
+            .children(request)
     }
 }
 

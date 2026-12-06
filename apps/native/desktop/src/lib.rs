@@ -5,6 +5,7 @@ pub mod assets;
 pub mod card_context_menu;
 pub mod carousel_motion;
 pub mod context_optimizer_settings;
+mod conversation_cards;
 pub mod conversation_view;
 pub mod dag_canvas;
 pub mod detach_window;

@@ -8,8 +8,8 @@ use std::{
 use super::{
     Adapter, AdapterError, ApprovalDecision, ConversationEvent, EngineState, EngineStateMachine,
     EngineTransition, EventEnvelope, EventMeta, PendingRequest, ProviderId, QuestionAnswer,
-    RequestError, RequestKind, RequestRegistry, RequestState, SendInput, SendReceipt, StartSpec,
-    TransitionError,
+    RequestError, RequestKind, RequestOutcome, RequestRegistry, RequestState, SendInput,
+    SendReceipt, StartSpec, TransitionError,
 };
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -166,7 +166,7 @@ impl SessionController {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), ControllerError> {
-        self.answer(meta, request_id, true, |adapter| {
+        self.answer(meta, request_id, true, false, |adapter| {
             adapter.answer_approval(meta, request_id, decision)
         })
     }
@@ -177,9 +177,28 @@ impl SessionController {
         request_id: &str,
         answers: Vec<QuestionAnswer>,
     ) -> Result<(), ControllerError> {
-        self.answer(meta, request_id, false, |adapter| {
+        self.answer(meta, request_id, false, false, |adapter| {
             adapter.answer_question(meta, request_id, answers)
         })
+    }
+
+    pub(super) fn cancel_question(
+        &mut self,
+        meta: &EventMeta,
+        request_id: &str,
+    ) -> Result<(), ControllerError> {
+        self.answer(meta, request_id, false, true, |adapter| {
+            adapter.cancel_question(meta, request_id)
+        })
+    }
+
+    pub(super) fn pending_requests(&self) -> Vec<(String, EventMeta)> {
+        self.requests
+            .pending()
+            .into_iter()
+            .filter(|request| request.meta.generation == self.generation())
+            .map(|request| (request.request_id.clone(), request.meta.clone()))
+            .collect()
     }
 
     fn answer(
@@ -187,6 +206,7 @@ impl SessionController {
         meta: &EventMeta,
         request_id: &str,
         approval: bool,
+        cancelling_question: bool,
         deliver: impl FnOnce(&mut dyn Adapter) -> Result<(), AdapterError>,
     ) -> Result<(), ControllerError> {
         if meta.generation != self.generation() {
@@ -207,12 +227,20 @@ impl SessionController {
 
         match deliver(adapter) {
             Ok(()) => {
-                self.requests.acknowledge(request_id, meta)?;
+                if cancelling_question {
+                    self.requests.current_mut(request_id, meta)?.state = RequestState::Cancelled;
+                } else {
+                    self.requests.acknowledge(request_id, meta)?;
+                }
                 self.engine.apply(EngineTransition::ApprovalAnswered)?;
                 Ok(())
             }
             Err(error) => {
-                self.requests.mark_delivery_unknown(request_id, meta)?;
+                if cancelling_question {
+                    self.requests.current_mut(request_id, meta)?.state = RequestState::Pending;
+                } else {
+                    self.requests.mark_delivery_unknown(request_id, meta)?;
+                }
                 Err(error.into())
             }
         }
@@ -335,6 +363,7 @@ impl SessionController {
                 tool,
                 input,
                 options,
+                ..
             } => {
                 return self.register_request(
                     meta,
@@ -357,6 +386,21 @@ impl SessionController {
                         questions: questions.clone(),
                     },
                 );
+            }
+            RequestResolved {
+                request_id,
+                outcome,
+            } => {
+                let previous = self
+                    .requests
+                    .resolve_open(request_id, meta.generation, *outcome);
+                if previous.is_none() {
+                    return Ok(false);
+                }
+                if *outcome == RequestOutcome::DeliveryUnknown {
+                    return Ok(true);
+                }
+                EngineTransition::ApprovalAnswered
             }
             _ => return Ok(true),
         };
@@ -448,6 +492,7 @@ pub(super) mod tests {
                 tool: "Edit".into(),
                 input: serde_json::json!({}),
                 options: vec![],
+                supports_updated_input: false,
             },
         )
     }

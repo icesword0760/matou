@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ApprovalOption, EventMeta, Question};
+use super::{ApprovalOption, EventMeta, Question, RequestOutcome};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PendingRequest {
@@ -33,6 +33,17 @@ pub enum RequestState {
     Cancelled,
     Expired,
     DeliveryUnknown,
+}
+
+impl From<RequestOutcome> for RequestState {
+    fn from(outcome: RequestOutcome) -> Self {
+        match outcome {
+            RequestOutcome::Answered => Self::Acknowledged,
+            RequestOutcome::Cancelled => Self::Cancelled,
+            RequestOutcome::Expired => Self::Expired,
+            RequestOutcome::DeliveryUnknown => Self::DeliveryUnknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +132,25 @@ impl RequestRegistry {
             .filter_map(|generations| generations.last_key_value().map(|(_, request)| request))
             .filter(|request| request.state == RequestState::Pending)
             .collect()
+    }
+
+    pub(super) fn resolve_open(
+        &mut self,
+        request_id: &str,
+        generation: u64,
+        outcome: RequestOutcome,
+    ) -> Option<RequestState> {
+        let request = self.requests.get_mut(request_id)?.get_mut(&generation)?;
+        if !matches!(
+            request.state,
+            RequestState::Pending | RequestState::Responding | RequestState::DeliveryUnknown
+        ) || request.state == outcome.into()
+        {
+            return None;
+        }
+        let previous = request.state;
+        request.state = outcome.into();
+        Some(previous)
     }
 
     pub(super) fn current_mut(

@@ -125,6 +125,7 @@ fn the_worker_rejects_sends_after_stop_and_old_answers_after_restart() {
         tool: "Edit".into(),
         input: serde_json::json!({}),
         options: vec![],
+        supports_updated_input: false,
     }]);
     let calls = adapter.calls();
     let source_events = adapter.event_sender();
@@ -243,6 +244,7 @@ fn a_stop_with_no_confirmation_expires_waiting_actions_and_does_not_block_anothe
             tool: "Edit".into(),
             input: serde_json::json!({}),
             options: vec![],
+            supports_updated_input: false,
         }])
     };
     let calls = probe.fake.calls();
@@ -446,4 +448,140 @@ impl Adapter for ProbeAdapter {
         }
         Ok(events)
     }
+}
+
+fn question_request() -> ConversationEvent {
+    use matou_native_runtime::conversation::Question;
+    ConversationEvent::QuestionRequested {
+        request_id: "question".into(),
+        questions: vec![Question {
+            id: "subject".into(),
+            prompt: "请选择范围".into(),
+            options: vec![],
+            multiple: false,
+            allow_free_text: true,
+            required: true,
+        }],
+    }
+}
+
+fn question_meta(events: &Receiver<WorkerEvent>) -> EventMeta {
+    let WorkerEvent::Envelope(event) = find_event(events, EVENT_WAIT, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::QuestionRequested { .. },
+                ..
+            })
+        )
+    }) else {
+        unreachable!()
+    };
+    event.meta
+}
+
+#[test]
+fn cancelled_questions_have_an_authoritative_resolution_and_use_no_answer() {
+    use matou_native_runtime::conversation::RequestOutcome;
+    let card = "worker-contract-cancel-question";
+    let adapter = FakeAdapter::scripted(vec![question_request()]);
+    let calls = adapter.calls();
+    let (handle, events) = spawn(card, adapter);
+    start(&handle, &events, card);
+    let meta = question_meta(&events);
+    handle
+        .send_command(WorkerCommand::CancelQuestion {
+            meta: meta.clone(),
+            request_id: "question".into(),
+        })
+        .unwrap();
+    let resolved = find_event(&events, EVENT_WAIT, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::RequestResolved {
+                    outcome: RequestOutcome::Cancelled,
+                    ..
+                },
+                ..
+            })
+        )
+    });
+    let mut timeline = matou_native_runtime::conversation::Timeline::default();
+    timeline.apply(EventEnvelope {
+        meta: meta.clone(),
+        event: question_request(),
+    });
+    let WorkerEvent::Envelope(resolved) = resolved else {
+        unreachable!()
+    };
+    assert_eq!(resolved.meta, meta);
+    timeline.apply(resolved);
+    assert!(matches!(
+        timeline.items()[0].kind,
+        matou_native_runtime::conversation::TimelineKind::Question {
+            state: matou_native_runtime::conversation::RequestState::Cancelled,
+            ..
+        }
+    ));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.question_cancellations, [(meta, "question".into())]);
+        assert!(calls.questions.is_empty());
+    }
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn unsupported_question_cancellation_keeps_the_original_question_answerable() {
+    let card = "worker-contract-no-question-cancel";
+    let adapter = ProbeAdapter::new(vec![question_request()]);
+    let calls = adapter.fake.calls();
+    let (handle, events) = spawn(card, adapter);
+    start(&handle, &events, card);
+    let meta = question_meta(&events);
+    handle
+        .send_command(WorkerCommand::CancelQuestion {
+            meta: meta.clone(),
+            request_id: "question".into(),
+        })
+        .unwrap();
+    let result = find_event(&events, EVENT_WAIT, |event| {
+        matches!(
+            event,
+            WorkerEvent::Error(_)
+                | WorkerEvent::Envelope(EventEnvelope {
+                    event: ConversationEvent::RequestResolved { .. },
+                    ..
+                })
+        )
+    });
+    assert!(
+        matches!(result, WorkerEvent::Error(ControllerError::Adapter(error)) if error.code == "unsupported")
+    );
+    assert!(calls.lock().unwrap().questions.is_empty());
+
+    handle
+        .send_command(WorkerCommand::AnswerQuestion {
+            meta,
+            request_id: "question".into(),
+            answers: vec![QuestionAnswer {
+                question_id: "subject".into(),
+                selected_option_ids: vec![],
+                free_text: Some("保留原文件".into()),
+            }],
+        })
+        .unwrap();
+    state(
+        &events,
+        EngineState::Ready {
+            idle: true,
+            root_running: false,
+            waiting: false,
+            background_tasks: 0,
+        },
+        EVENT_WAIT,
+    );
+    assert_eq!(calls.lock().unwrap().questions.len(), 1);
+    handle.shutdown().unwrap();
 }
