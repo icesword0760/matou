@@ -5,6 +5,7 @@ mod events;
 pub mod fake;
 mod requests;
 mod state;
+mod timeline;
 mod worker;
 
 pub use adapter::*;
@@ -12,4 +13,5 @@ pub use controller::{ControllerError, SwitchTarget};
 pub use events::*;
 pub use requests::*;
 pub use state::*;
+pub use timeline::*;
 pub use worker::*;
