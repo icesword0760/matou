@@ -10,6 +10,7 @@ pub mod history;
 pub mod provider;
 mod requests;
 mod state;
+pub mod terminal_relaunch;
 mod timeline;
 mod worker;
 
