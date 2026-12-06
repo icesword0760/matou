@@ -1,0 +1,704 @@
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use super::{
+    Adapter, AdapterError, ApprovalDecision, ConversationEvent, EngineState, EngineStateMachine,
+    EngineTransition, EventEnvelope, EventMeta, PendingRequest, ProviderId, QuestionAnswer,
+    RequestError, RequestKind, RequestRegistry, RequestState, SendInput, SendReceipt, StartSpec,
+    TransitionError,
+};
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchTarget {
+    Terminal,
+    Conversation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControllerError {
+    StaleGeneration,
+    WrongIdentity,
+    WrongRequestKind,
+    NotReady(EngineState),
+    UnsupportedMode(SwitchTarget),
+    Adapter(AdapterError),
+    Request(RequestError),
+    Transition(TransitionError),
+}
+
+impl fmt::Display for ControllerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleGeneration => f.write_str("the request belongs to a previous run"),
+            Self::WrongIdentity => f.write_str("the command targets a different card or session"),
+            Self::WrongRequestKind => f.write_str("the answer does not match the request kind"),
+            Self::NotReady(state) => write!(f, "the engine is {state:?}"),
+            Self::UnsupportedMode(target) => write!(f, "{target:?} cannot start this engine"),
+            Self::Adapter(error) => error.fmt(f),
+            Self::Request(error) => write!(f, "request rejected: {error:?}"),
+            Self::Transition(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ControllerError {}
+
+impl From<AdapterError> for ControllerError {
+    fn from(error: AdapterError) -> Self {
+        Self::Adapter(error)
+    }
+}
+
+impl From<RequestError> for ControllerError {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::StaleGeneration => Self::StaleGeneration,
+            _ => Self::Request(error),
+        }
+    }
+}
+
+impl From<TransitionError> for ControllerError {
+    fn from(error: TransitionError) -> Self {
+        Self::Transition(error)
+    }
+}
+
+/// Only the conversation worker can access the controller in a production build.
+pub(super) struct SessionController {
+    card_id: String,
+    provider: ProviderId,
+    adapter: Option<Box<dyn Adapter>>,
+    requests: RequestRegistry,
+    engine: EngineStateMachine,
+    session_id: Option<String>,
+    start_attempted: bool,
+    mode: SwitchTarget,
+    seen: HashSet<(u64, u64)>,
+    root_turn: Option<String>,
+    background_tasks: HashSet<String>,
+}
+
+impl SessionController {
+    pub(super) fn new(card_id: String, provider: ProviderId, adapter: Box<dyn Adapter>) -> Self {
+        Self {
+            card_id,
+            provider,
+            adapter: Some(adapter),
+            requests: RequestRegistry::default(),
+            engine: EngineStateMachine::new(),
+            session_id: None,
+            start_attempted: false,
+            mode: SwitchTarget::Conversation,
+            seen: HashSet::new(),
+            root_turn: None,
+            background_tasks: HashSet::new(),
+        }
+    }
+
+    pub(super) fn state(&self) -> &EngineState {
+        self.engine.state()
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.engine.generation()
+    }
+
+    pub(super) fn start(&mut self, mut spec: StartSpec) -> Result<(), ControllerError> {
+        if spec.provider != self.provider || spec.card_id != self.card_id {
+            return Err(ControllerError::WrongIdentity);
+        }
+        if self.mode != SwitchTarget::Conversation {
+            return Err(ControllerError::UnsupportedMode(self.mode));
+        }
+        if !self.can_start() {
+            return Err(ControllerError::NotReady(*self.state()));
+        }
+
+        // Even a newly spawned worker for the same card must reject old buttons.
+        let generation = NEXT_GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+                generation.checked_add(1)
+            })
+            .expect("generation exhausted");
+        self.engine.begin_run(generation);
+        self.seen.clear();
+        self.root_turn = None;
+        self.background_tasks.clear();
+        self.session_id = None;
+        self.start_attempted = true;
+        spec.generation = generation;
+        let adapter = self
+            .adapter
+            .as_mut()
+            .expect("starting engine owns its adapter");
+        adapter.set_generation(generation);
+        self.session_id = Some(adapter.start(spec)?);
+        Ok(())
+    }
+
+    pub(super) fn send(&mut self, input: SendInput) -> Result<SendReceipt, ControllerError> {
+        if !matches!(self.state(), EngineState::Ready { .. }) {
+            return Err(ControllerError::NotReady(*self.state()));
+        }
+        let adapter = self
+            .adapter
+            .as_mut()
+            .expect("ready engine owns its adapter");
+        Ok(adapter.send(input)?)
+    }
+
+    pub(super) fn answer_approval(
+        &mut self,
+        meta: &EventMeta,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), ControllerError> {
+        self.answer(meta, request_id, true, |adapter| {
+            adapter.answer_approval(meta, request_id, decision)
+        })
+    }
+
+    pub(super) fn answer_question(
+        &mut self,
+        meta: &EventMeta,
+        request_id: &str,
+        answers: Vec<QuestionAnswer>,
+    ) -> Result<(), ControllerError> {
+        self.answer(meta, request_id, false, |adapter| {
+            adapter.answer_question(meta, request_id, answers)
+        })
+    }
+
+    fn answer(
+        &mut self,
+        meta: &EventMeta,
+        request_id: &str,
+        approval: bool,
+        deliver: impl FnOnce(&mut dyn Adapter) -> Result<(), AdapterError>,
+    ) -> Result<(), ControllerError> {
+        if meta.generation != self.generation() {
+            return Err(ControllerError::StaleGeneration);
+        }
+        if !self.matches_identity(meta) {
+            return Err(ControllerError::WrongIdentity);
+        }
+        let kind = &self.requests.current_mut(request_id, meta)?.kind;
+        if matches!(kind, RequestKind::Approval { .. }) != approval {
+            return Err(ControllerError::WrongRequestKind);
+        }
+        self.requests.begin_response(request_id, meta)?;
+        let adapter = self
+            .adapter
+            .as_deref_mut()
+            .expect("pending requests own an adapter");
+
+        match deliver(adapter) {
+            Ok(()) => {
+                self.requests.acknowledge(request_id, meta)?;
+                self.engine.apply(EngineTransition::ApprovalAnswered)?;
+                Ok(())
+            }
+            Err(error) => {
+                self.requests.mark_delivery_unknown(request_id, meta)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Freezes writes before handing the adapter over for stop confirmation.
+    pub(super) fn stop(&mut self) -> Result<Box<dyn Adapter>, ControllerError> {
+        if self.adapter.is_none() {
+            return Err(ControllerError::NotReady(*self.state()));
+        }
+        self.engine.apply(EngineTransition::StopRequested)?;
+        self.requests.expire_generation(self.generation());
+        Ok(self
+            .adapter
+            .take()
+            .expect("stopping engine owns its adapter"))
+    }
+
+    pub(super) fn set_mode(&mut self, target: SwitchTarget) -> Result<(), ControllerError> {
+        if self.mode == target {
+            return Ok(());
+        }
+        if !self.can_start() {
+            return Err(ControllerError::NotReady(*self.state()));
+        }
+        self.mode = target;
+        Ok(())
+    }
+
+    pub(super) fn can_poll(&self) -> bool {
+        self.session_id.is_some()
+            && matches!(
+                self.state(),
+                EngineState::Starting | EngineState::Ready { .. }
+            )
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<EventEnvelope>, ControllerError> {
+        if !self.can_poll() {
+            return Ok(Vec::new());
+        }
+        let adapter = self
+            .adapter
+            .as_mut()
+            .expect("running engine owns its adapter");
+        let mut accepted = Vec::new();
+        for envelope in adapter.poll(timeout)? {
+            if self.accept_event(&envelope)? {
+                accepted.push(envelope);
+            }
+        }
+        Ok(accepted)
+    }
+
+    fn can_start(&self) -> bool {
+        self.adapter.is_some()
+            && (matches!(self.state(), EngineState::Stopped)
+                || (matches!(self.state(), EngineState::Starting) && !self.start_attempted))
+    }
+
+    fn matches_identity(&self, meta: &EventMeta) -> bool {
+        meta.provider == self.provider
+            && meta.card_id == self.card_id
+            && Some(meta.session_id.as_str()) == self.session_id.as_deref()
+            && meta.generation == self.generation()
+    }
+
+    fn accept_event(&mut self, envelope: &EventEnvelope) -> Result<bool, ControllerError> {
+        use ConversationEvent::*;
+        let EventEnvelope { meta, event } = envelope;
+        if !self.matches_identity(meta) || !self.seen.insert((meta.generation, meta.sequence)) {
+            return Ok(false);
+        }
+
+        let transition = match event {
+            Ready if *self.state() == EngineState::Starting => EngineTransition::Started,
+            Ready => return Ok(false),
+            Error { .. } => return Ok(true),
+            _ if !matches!(self.state(), EngineState::Ready { .. }) => return Ok(false),
+            TurnStarted { turn_id } if self.root_turn.is_none() => {
+                self.root_turn = Some(turn_id.clone());
+                EngineTransition::TurnStarted
+            }
+            TurnStarted { .. } => return Ok(false),
+            TurnEnded { turn_id, .. } if self.root_turn.as_ref() == Some(turn_id) => {
+                self.root_turn = None;
+                EngineTransition::TurnEnded
+            }
+            BackgroundTaskStarted { task_id, .. } => {
+                if !self.background_tasks.insert(task_id.clone()) {
+                    return Ok(false);
+                }
+                EngineTransition::BackgroundTaskStarted
+            }
+            BackgroundTaskEnded { task_id, .. } if self.background_tasks.remove(task_id) => {
+                EngineTransition::BackgroundTaskEnded
+            }
+            ApprovalRequested {
+                request_id,
+                tool,
+                input,
+                options,
+            } => {
+                return self.register_request(
+                    meta,
+                    request_id,
+                    RequestKind::Approval {
+                        tool: tool.clone(),
+                        input: input.clone(),
+                        options: options.clone(),
+                    },
+                );
+            }
+            QuestionRequested {
+                request_id,
+                questions,
+            } => {
+                return self.register_request(
+                    meta,
+                    request_id,
+                    RequestKind::Question {
+                        questions: questions.clone(),
+                    },
+                );
+            }
+            _ => return Ok(true),
+        };
+        self.engine.apply(transition)?;
+        Ok(true)
+    }
+
+    fn register_request(
+        &mut self,
+        meta: &EventMeta,
+        request_id: &str,
+        kind: RequestKind,
+    ) -> Result<bool, ControllerError> {
+        match self.requests.insert(PendingRequest {
+            request_id: request_id.to_owned(),
+            meta: meta.clone(),
+            kind,
+            state: RequestState::Pending,
+        }) {
+            Ok(()) => {
+                self.engine.apply(EngineTransition::ApprovalPending)?;
+                Ok(true)
+            }
+            Err(RequestError::Duplicate) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            mpsc::{self, Receiver, Sender},
+        },
+        time::Duration,
+    };
+
+    use super::SessionController;
+    use crate::conversation::*;
+
+    #[derive(Default)]
+    struct Calls {
+        sent: Vec<SendInput>,
+        approvals: Vec<(EventMeta, String, ApprovalDecision)>,
+        questions: Vec<(EventMeta, String, Vec<QuestionAnswer>)>,
+    }
+
+    struct InlineAdapter {
+        calls: Arc<Mutex<Calls>>,
+        incoming: Receiver<EventEnvelope>,
+        ready: Option<EventEnvelope>,
+    }
+
+    impl Adapter for InlineAdapter {
+        fn set_generation(&mut self, _: u64) {}
+
+        fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
+            self.ready = Some(EventEnvelope {
+                meta: EventMeta {
+                    provider: spec.provider,
+                    card_id: spec.card_id,
+                    session_id: "session-a".into(),
+                    generation: spec.generation,
+                    sequence: 0,
+                },
+                event: ConversationEvent::Ready,
+            });
+            Ok("session-a".into())
+        }
+
+        fn resume(&mut self, _: String) -> Result<String, AdapterError> {
+            unreachable!("the controller contract starts a new run")
+        }
+
+        fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
+            self.calls.lock().unwrap().sent.push(input);
+            Ok(SendReceipt {
+                accepted: true,
+                destination: SendDestination::NewTurn,
+            })
+        }
+
+        fn answer_approval(
+            &mut self,
+            meta: &EventMeta,
+            request_id: &str,
+            decision: ApprovalDecision,
+        ) -> Result<(), AdapterError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .approvals
+                .push((meta.clone(), request_id.into(), decision));
+            Ok(())
+        }
+
+        fn answer_question(
+            &mut self,
+            meta: &EventMeta,
+            request_id: &str,
+            answers: Vec<QuestionAnswer>,
+        ) -> Result<(), AdapterError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .questions
+                .push((meta.clone(), request_id.into(), answers));
+            Ok(())
+        }
+
+        fn interrupt(&mut self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        fn list_commands(&self) -> Vec<CommandDescriptor> {
+            Vec::new()
+        }
+
+        fn set_model(&mut self, _: &str) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        fn set_permission_mode(&mut self, _: &str) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        fn poll(&mut self, _: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
+            Ok(self
+                .ready
+                .take()
+                .into_iter()
+                .chain(self.incoming.try_iter())
+                .collect())
+        }
+    }
+
+    fn setup() -> (SessionController, Sender<EventEnvelope>, Arc<Mutex<Calls>>) {
+        let (incoming_tx, incoming) = mpsc::channel();
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let adapter = InlineAdapter {
+            calls: Arc::clone(&calls),
+            incoming,
+            ready: None,
+        };
+        (
+            SessionController::new("card-a".into(), ProviderId::Claude, Box::new(adapter)),
+            incoming_tx,
+            calls,
+        )
+    }
+
+    fn start(controller: &mut SessionController) -> EventMeta {
+        controller
+            .start(StartSpec {
+                provider: ProviderId::Claude,
+                card_id: "card-a".into(),
+                generation: 0,
+                cwd: ".".into(),
+            })
+            .unwrap();
+        let ready = controller.poll(Duration::ZERO).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].event, ConversationEvent::Ready);
+        assert_eq!(ready[0].meta.provider, ProviderId::Claude);
+        assert_eq!(ready[0].meta.card_id, "card-a");
+        assert_eq!(ready[0].meta.session_id, "session-a");
+        assert_eq!(ready[0].meta.generation, controller.generation());
+        ready[0].meta.clone()
+    }
+
+    fn envelope(meta: &EventMeta, sequence: u64, event: ConversationEvent) -> EventEnvelope {
+        let mut meta = meta.clone();
+        meta.sequence = sequence;
+        EventEnvelope { meta, event }
+    }
+
+    fn approval(meta: &EventMeta) -> EventEnvelope {
+        envelope(
+            meta,
+            1,
+            ConversationEvent::ApprovalRequested {
+                request_id: "r1".into(),
+                tool: "Edit".into(),
+                input: serde_json::json!({}),
+                options: vec![],
+            },
+        )
+    }
+
+    fn input() -> SendInput {
+        SendInput {
+            text: "继续".into(),
+            attachments: vec!["notes.txt".into()],
+            intent: SendIntent::NewTurn,
+        }
+    }
+
+    #[test]
+    fn ready_binds_to_the_card_and_send_forwards_the_complete_input() {
+        let (mut controller, _, calls) = setup();
+        start(&mut controller);
+        assert!(controller.send(input()).unwrap().accepted);
+        assert_eq!(calls.lock().unwrap().sent, vec![input()]);
+    }
+
+    #[test]
+    fn poll_deduplicates_source_sequences_without_losing_out_of_order_items() {
+        let (mut controller, incoming, _) = setup();
+        let identity = start(&mut controller);
+        let message = |sequence, item_id: &str| {
+            envelope(
+                &identity,
+                sequence,
+                ConversationEvent::MessageDelta {
+                    turn_id: "turn-a".into(),
+                    item_id: item_id.into(),
+                    text: "片段".into(),
+                },
+            )
+        };
+        let first = message(3, "item-b");
+        let second = message(2, "item-a");
+        let mut wrong_card = second.clone();
+        wrong_card.meta.card_id = "card-b".into();
+        for event in [wrong_card, first.clone(), second.clone(), first.clone()] {
+            incoming.send(event).unwrap();
+        }
+        assert_eq!(
+            controller.poll(Duration::ZERO).unwrap(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn stop_expires_pending_approval_before_the_adapter_can_be_interrupted() {
+        let (mut controller, incoming, calls) = setup();
+        let identity = start(&mut controller);
+        let request = approval(&identity);
+        incoming.send(request.clone()).unwrap();
+        assert_eq!(
+            controller.poll(Duration::ZERO).unwrap(),
+            vec![request.clone()]
+        );
+
+        let _adapter = controller.stop().unwrap();
+        assert_eq!(controller.state(), &EngineState::Stopping);
+        assert_eq!(
+            controller.requests.state("r1", identity.generation),
+            Some(RequestState::Expired)
+        );
+        assert!(controller.send(input()).is_err());
+        assert!(
+            controller
+                .answer_approval(&request.meta, "r1", ApprovalDecision::Cancel)
+                .is_err()
+        );
+        assert!(calls.lock().unwrap().approvals.is_empty());
+    }
+
+    #[test]
+    fn approval_checks_generation_and_full_identity_before_delivering_once() {
+        let (mut controller, incoming, calls) = setup();
+        let identity = start(&mut controller);
+        let request = approval(&identity);
+        incoming.send(request.clone()).unwrap();
+        controller.poll(Duration::ZERO).unwrap();
+
+        let mut stale = request.meta.clone();
+        stale.generation -= 1;
+        assert_eq!(
+            controller.answer_approval(&stale, "r1", ApprovalDecision::Cancel),
+            Err(ControllerError::StaleGeneration)
+        );
+
+        let mut wrong_sequence = request.meta.clone();
+        wrong_sequence.sequence += 1;
+        assert!(
+            controller
+                .answer_approval(&wrong_sequence, "r1", ApprovalDecision::Cancel)
+                .is_err()
+        );
+        assert!(calls.lock().unwrap().approvals.is_empty());
+
+        controller
+            .answer_approval(&request.meta, "r1", ApprovalDecision::Cancel)
+            .unwrap();
+        assert!(
+            controller
+                .answer_approval(&request.meta, "r1", ApprovalDecision::Cancel)
+                .is_err()
+        );
+        assert_eq!(
+            calls.lock().unwrap().approvals,
+            vec![(request.meta, "r1".into(), ApprovalDecision::Cancel)]
+        );
+    }
+
+    #[test]
+    fn question_answers_are_delivered_only_to_the_matching_request() {
+        let (mut controller, incoming, calls) = setup();
+        let identity = start(&mut controller);
+        let request = envelope(
+            &identity,
+            2,
+            ConversationEvent::QuestionRequested {
+                request_id: "question-a".into(),
+                questions: vec![],
+            },
+        );
+        incoming.send(request.clone()).unwrap();
+        controller.poll(Duration::ZERO).unwrap();
+        assert_eq!(
+            controller.answer_approval(&request.meta, "question-a", ApprovalDecision::Cancel),
+            Err(ControllerError::WrongRequestKind)
+        );
+        let answers = vec![QuestionAnswer {
+            question_id: "q1".into(),
+            selected_option_ids: vec!["one".into(), "two".into()],
+            free_text: Some("补充".into()),
+        }];
+        controller
+            .answer_question(&request.meta, "question-a", answers.clone())
+            .unwrap();
+        let mut stale = request.meta.clone();
+        stale.generation -= 1;
+        assert_eq!(
+            controller.answer_question(&stale, "question-a", answers.clone()),
+            Err(ControllerError::StaleGeneration)
+        );
+        let calls = calls.lock().unwrap();
+        assert!(calls.approvals.is_empty());
+        assert_eq!(
+            calls.questions,
+            vec![(request.meta, "question-a".into(), answers)]
+        );
+        assert!(matches!(
+            controller.state(),
+            EngineState::Ready { waiting: false, .. }
+        ));
+    }
+
+    #[test]
+    fn mode_selection_is_locked_while_the_engine_is_live() {
+        let (mut controller, _, _) = setup();
+        controller.set_mode(SwitchTarget::Terminal).unwrap();
+        assert_eq!(
+            controller.start(StartSpec {
+                provider: ProviderId::Claude,
+                card_id: "card-a".into(),
+                generation: 0,
+                cwd: ".".into(),
+            }),
+            Err(ControllerError::UnsupportedMode(SwitchTarget::Terminal))
+        );
+        controller.set_mode(SwitchTarget::Conversation).unwrap();
+        start(&mut controller);
+        assert!(matches!(
+            controller.set_mode(SwitchTarget::Terminal),
+            Err(ControllerError::NotReady(EngineState::Ready { .. }))
+        ));
+    }
+}

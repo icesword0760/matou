@@ -89,6 +89,13 @@ impl EngineStateMachine {
         self.generation
     }
 
+    pub(super) fn begin_run(&mut self, generation: u64) {
+        *self = Self {
+            generation,
+            ..Self::new()
+        };
+    }
+
     pub fn apply(&mut self, action: EngineTransition) -> Result<(), TransitionError> {
         use EngineState::*;
         use EngineTransition::*;

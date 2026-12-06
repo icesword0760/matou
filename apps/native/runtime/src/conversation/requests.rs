@@ -123,7 +123,7 @@ impl RequestRegistry {
             .collect()
     }
 
-    fn current_mut(
+    pub(super) fn current_mut(
         &mut self,
         request_id: &str,
         meta: &EventMeta,
