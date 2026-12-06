@@ -1,5 +1,9 @@
 pub mod protocol;
+mod adapter;
+mod launch;
 
+pub use adapter::DshAdapter;
+pub use launch::DshLaunch;
 pub use protocol::{DshInbound, DshOutbound, ProtocolError, RequestId};
 
 pub const INITIALIZE: &str = "initialize";
