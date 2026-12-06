@@ -29368,6 +29368,211 @@ mod conversation_workspace_tests {
         mode
     }
 
+    use matou_native_runtime::conversation::{
+        ApprovalOption, ApprovalOptionKind, ConversationEvent, EventEnvelope, EventMeta,
+        MessageRole, ProviderId, RequestOutcome, ToolStatus,
+    };
+
+    fn deliver(
+        app: &mut TestAppContext,
+        host: WindowHandle<Workspace>,
+        card: &str,
+        events: impl IntoIterator<Item = (u64, ConversationEvent)>,
+    ) {
+        host.update(app, |workspace, window, cx| {
+            for (sequence, event) in events {
+                workspace.apply(
+                    BridgeEvent::Runtime {
+                        generation: 0,
+                        event: Event::Conversation {
+                            card_id: card.into(),
+                            update: ConversationUpdate::Envelope(EventEnvelope {
+                                meta: EventMeta {
+                                    provider: ProviderId::Codex,
+                                    generation: 1,
+                                    sequence,
+                                    card_id: card.into(),
+                                    session_id: "fake-session".into(),
+                                },
+                                event,
+                            }),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    fn approval(id: &str) -> ConversationEvent {
+        ConversationEvent::ApprovalRequested {
+            request_id: id.into(),
+            tool: format!("Review {id}"),
+            input: json!({ "路径": "项目资料/会议记录/本周/第一轮评审和后续事项/完整会议记录.md" }),
+            options: [
+                ("once", "仅允许这一次", ApprovalOptionKind::Allow),
+                ("session", "本次会话内允许", ApprovalOptionKind::Allow),
+                ("resource", "允许读取这一目录", ApprovalOptionKind::Allow),
+                ("deny", "拒绝", ApprovalOptionKind::Deny),
+                ("cancel", "取消", ApprovalOptionKind::Cancel),
+            ]
+            .into_iter()
+            .map(|(id, label, kind)| ApprovalOption {
+                id: id.into(),
+                label: label.into(),
+                kind,
+            })
+            .collect(),
+            supports_updated_input: true,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_workspace_paints_messages_and_tool_above_first_approval() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "approval-timeline";
+        let mut app = TestAppContext::single();
+        let (host, _) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(1280.), px(850.)));
+        deliver(
+            &mut app,
+            host,
+            card,
+            [
+                (
+                    1,
+                    ConversationEvent::MessageDone {
+                        turn_id: "turn".into(),
+                        item_id: "goal".into(),
+                        role: MessageRole::User,
+                        text: "保留原文件".into(),
+                    },
+                ),
+                (
+                    2,
+                    ConversationEvent::MessageDone {
+                        turn_id: "turn".into(),
+                        item_id: "reply".into(),
+                        role: MessageRole::Assistant,
+                        text: "我会整理记录。".into(),
+                    },
+                ),
+                (
+                    3,
+                    ConversationEvent::ToolStarted {
+                        tool_id: "read".into(),
+                        item_id: "read-row".into(),
+                        name: "查看目录".into(),
+                        input: json!({"path": "fixtures"}),
+                    },
+                ),
+                (
+                    4,
+                    ConversationEvent::ToolEnded {
+                        tool_id: "read".into(),
+                        status: ToolStatus::Succeeded,
+                        output: None,
+                    },
+                ),
+            ],
+        );
+        visual.update(|window, cx| window.draw(cx).clear());
+        let rows = [
+            "conversation-timeline-row-1",
+            "conversation-timeline-row-2",
+            "conversation-timeline-row-3",
+        ];
+        let before = rows.map(|row| visual.debug_bounds(row));
+        deliver(&mut app, host, card, [(5, approval("one"))]);
+        visual.update(|window, cx| window.draw(cx).clear());
+        let (count, viewport) = host
+            .update(&mut app, |workspace, _, cx| {
+                let view = workspace.conversation_view(card).unwrap().read(cx);
+                (view.timeline().items().len(), view.timeline_viewport())
+            })
+            .unwrap();
+        assert_eq!(count, 4);
+        let pinned = visual
+            .debug_bounds("conversation-pinned-one")
+            .expect("pinned approval");
+        for (key, before_approval) in rows.into_iter().zip(before) {
+            let row = visual.debug_bounds(key);
+            assert!(
+                row.is_some_and(|row| row.intersects(&viewport) && row.bottom() <= pinned.top()),
+                "Timeline row {key} missing above the approval. Before={before_approval:?}, after={row:?}, viewport={viewport:?}, approval={pinned:?}"
+            );
+        }
+        assert!(visual.debug_bounds("conversation-other-requests").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_workspace_shows_other_requests_only_with_multiple_pending_and_cycles_them() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "approval-navigation";
+        let mut app = TestAppContext::single();
+        let (host, _) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(1280.), px(850.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(visual.debug_bounds("conversation-other-requests").is_none());
+        deliver(&mut app, host, card, [(1, approval("one"))]);
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(visual.debug_bounds("conversation-other-requests").is_none());
+
+        deliver(
+            &mut app,
+            host,
+            card,
+            [(2, approval("two")), (3, approval("three"))],
+        );
+        visual.update(|window, cx| window.draw(cx).clear());
+        for target in [
+            "conversation-pinned-two",
+            "conversation-pinned-three",
+            "conversation-pinned-one",
+        ] {
+            let next = visual
+                .debug_bounds("conversation-other-requests")
+                .expect("other requests");
+            visual.simulate_click(next.center(), Modifiers::default());
+            visual.update(|window, cx| window.draw(cx).clear());
+            assert!(visual.debug_bounds(target).is_some(), "switch to {target}");
+        }
+
+        let resolved = |sequence, id: &str| {
+            (
+                sequence,
+                ConversationEvent::RequestResolved {
+                    request_id: id.into(),
+                    outcome: RequestOutcome::Answered,
+                },
+            )
+        };
+        deliver(&mut app, host, card, [resolved(1, "one")]);
+        host.update(&mut app, |workspace, _, cx| {
+            let view = workspace.conversation_view(card).unwrap().read(cx);
+            assert_eq!(
+                view.other_pending_request().map(|id| id.native_id.as_str()),
+                Some("three"),
+                "resolving one should select two, leaving three as the next choice"
+            );
+        })
+        .unwrap();
+        deliver(&mut app, host, card, [resolved(2, "two")]);
+        visual.update(|window, cx| window.draw(cx).clear());
+        // GPUI keeps debug bounds from earlier frames, even after removal.
+        host.update(&mut app, |workspace, _, cx| {
+            let view = workspace.conversation_view(card).unwrap().read(cx);
+            assert!(view.other_pending_request().is_none());
+        })
+        .unwrap();
+    }
+
     #[::core::prelude::v1::test]
     fn conversation_switch_confirmation_eats_escape_and_restores_focus() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

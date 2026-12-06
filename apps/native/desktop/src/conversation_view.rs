@@ -136,21 +136,33 @@ impl ConversationView {
             self.request_controls
                 .entry(item.id.clone())
                 .or_insert_with(|| RequestControls::new(request, &self.skin, cx));
-            if self.pinned_request.is_none() {
-                self.pinned_request = Some(item.id.clone());
+            if self
+                .pinned_request
+                .as_ref()
+                .is_none_or(|id| self.request_is_closed(id))
+            {
+                self.open_request(item.id.clone(), cx);
             }
         }
-        if let Some((generation, request)) = resolution
-            && let Some(id) = self.request_in_flight.as_ref()
-            && id.generation == generation
-            && id.native_id == request
-            && self
-                .timeline
-                .item(id)
-                .and_then(|item| conversation_cards::request_state(&item.kind))
-                != Some(RequestState::Pending)
-        {
-            self.finish_request(None);
+        if let Some((generation, request)) = resolution {
+            let matches_request =
+                |id: &TimelineItemId| id.generation == generation && id.native_id == request;
+            if self
+                .request_in_flight
+                .as_ref()
+                .is_some_and(|id| matches_request(id) && !self.request_is_pending(id))
+            {
+                self.finish_request(None);
+            }
+            let next = self
+                .pinned_request
+                .as_ref()
+                .filter(|id| matches_request(id) && self.request_is_closed(id))
+                .and_then(|id| self.pending_requests_after(id).next())
+                .map(|item| item.id.clone());
+            if let Some(next) = next {
+                self.open_request(next, cx);
+            }
         }
         let new_len = self.timeline.items().len();
         if new_len != old_len {
@@ -540,25 +552,58 @@ impl ConversationView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(super) fn timeline_viewport(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    fn request_state(&self, id: &TimelineItemId) -> Option<RequestState> {
+        self.timeline
+            .item(id)
+            .and_then(|item| conversation_cards::request_state(&item.kind))
+    }
+
+    fn request_is_pending(&self, id: &TimelineItemId) -> bool {
+        self.request_state(id) == Some(RequestState::Pending)
+    }
+
+    fn request_is_closed(&self, id: &TimelineItemId) -> bool {
+        matches!(
+            self.request_state(id),
+            Some(RequestState::Acknowledged | RequestState::Cancelled | RequestState::Expired)
+        )
+    }
+
+    fn pending_requests_after<'a>(
+        &'a self,
+        current: &'a TimelineItemId,
+    ) -> impl Iterator<Item = &'a TimelineItem> {
+        let (earlier, later) = self
+            .timeline
+            .items()
+            .split_at(self.timeline.anchor_after(current).unwrap_or(0));
+        later.iter().chain(earlier).filter(move |item| {
+            &item.id != current
+                && conversation_cards::request_state(&item.kind) == Some(RequestState::Pending)
+        })
+    }
+
+    pub(super) fn other_pending_request(&self) -> Option<&TimelineItemId> {
+        let current = self.pinned_request.as_ref()?;
+        let mut pending = self.pending_requests_after(current);
+        pending
+            .next()
+            .filter(|_| self.request_is_pending(current) || pending.next().is_some())
+            .map(|item| &item.id)
+    }
+
     fn render_pinned_request(&self, cx: &mut Context<Self>) -> Option<Div> {
         let current = self.pinned_request.as_ref()?;
         let (panel, actions) = conversation_cards::render(self, current, self.colors(), cx)?;
-        let go_to = self
-            .timeline
-            .items()
-            .iter()
-            .find(|item| {
-                &item.id != current
-                    && conversation_cards::request_state(&item.kind) == Some(RequestState::Pending)
-            })
-            .map(|item| item.id.clone());
-        let current_pending = self
-            .timeline
-            .item(current)
-            .and_then(|item| conversation_cards::request_state(&item.kind))
-            == Some(RequestState::Pending);
+        let current_pending = self.request_is_pending(current);
         Some(
             div()
+                .debug_selector(|| format!("conversation-pinned-{}", current.native_id))
                 .px(px(9.))
                 .pb(px(7.))
                 .flex_none()
@@ -576,9 +621,10 @@ impl ConversationView {
                         .child(panel),
                 )
                 .child(actions)
-                .when_some(go_to, |area, id| {
+                .when_some(self.other_pending_request().cloned(), |area, id| {
                     area.child(
                         Button::new(("next-request", cx.entity_id()))
+                            .debug_selector(|| "conversation-other-requests".into())
                             .small()
                             .ghost()
                             .child(conversation_skin::label("其他待答请求", self.colors().text))
@@ -643,7 +689,12 @@ impl ConversationView {
 
     fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let colors = self.colors();
-        let row = div().min_w_0().w_full().px(px(12.)).py(px(6.));
+        let row = div()
+            .debug_selector(|| format!("conversation-timeline-row-{}", item.sequence))
+            .min_w_0()
+            .w_full()
+            .px(px(12.))
+            .py(px(6.));
         let item_key = SharedString::from(format!("{:?}:{:?}", cx.entity_id(), item.id));
         match &item.kind {
             TimelineKind::UserText { text } => row.flex().justify_end().child(
@@ -870,9 +921,10 @@ impl Render for ConversationView {
                     })
                     .unwrap_or_else(|_| div().into_any_element())
                 })
+                // Stretch across the card's cross axis. A percentage width
+                // can resolve to zero here when the pinned request joins the column.
                 .flex_1()
-                .min_h_0()
-                .w_full(),
+                .min_h_0(),
             )
             .children(request)
             .child(conversation_input::render(self, colors, cx))
@@ -980,6 +1032,27 @@ mod tests {
             })
             .unwrap();
 
+        host.update(&mut cx, |view, _, cx| {
+            use matou_native_runtime::conversation::{ApprovalOption, ApprovalOptionKind};
+            view.apply(
+                event(
+                    20,
+                    ConversationEvent::ApprovalRequested {
+                        request_id: "approval-while-reading".into(),
+                        tool: "检查报告".into(),
+                        input: serde_json::json!({}),
+                        options: vec![ApprovalOption {
+                            id: "allow".into(),
+                            label: "允许".into(),
+                            kind: ApprovalOptionKind::Allow,
+                        }],
+                        supports_updated_input: false,
+                    },
+                ),
+                cx,
+            );
+        })
+        .unwrap();
         window.update(|window, cx| window.draw(cx).clear());
         host.update(&mut cx, |view, _, _| {
             assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
@@ -991,7 +1064,11 @@ mod tests {
             );
         })
         .unwrap();
-        window.simulate_event(scroll(-2000.));
+        window.simulate_event(ScrollWheelEvent {
+            position: point(px(140.), px(22.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            ..Default::default()
+        });
 
         host.update(&mut cx, |view, _, _| {
             assert!(view.follow_tail);

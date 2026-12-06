@@ -40,7 +40,8 @@ BUDGETS = {
     "settled_rss_mib": (160, 35),
 }
 FRAMES = (
-    "terminal-before", "confirm-from-terminal", "conversation-approval",
+    "terminal-before", "confirm-from-terminal", "conversation-before-approval",
+    "conversation-approval", "conversation-multiple-requests",
     "confirm-pending-answer", "terminal-backfill-applied", "terminal-backfill-failed", "stop-unconfirmed",
     "recovery-failed", "terminal-after-ten-switches",
 )
@@ -261,17 +262,50 @@ async fn workspace(executable: PathBuf, output: PathBuf, cx: &mut AsyncApp) {
     }).await;
     capture(handle, cx, &output, "confirm-from-terminal").await;
     action(ConversationAction::ConfirmSwitch { nonce });
-    until(&runtime.events, &forward, |event, _| match event {
-        Event::Conversation { card_id, update: ConversationUpdate::State(EngineState::Ready { waiting: true, .. }) }
-            if *card_id == card => Some(()),
-        _ => None,
-    }).await;
-    until(&runtime.events, &forward, |event, _| match event {
-        Event::Conversation { card_id, update: ConversationUpdate::SwitchFinished(outcome) }
-            if *card_id == card && outcome.mode == ConversationMode::Conversation => Some(()),
-        _ => None,
-    }).await;
+    let mut user_messages = 0;
+    let mut assistant_messages = 0;
+    let mut tools_started = 0;
+    let mut tools_finished = 0;
+    let mut approvals = Vec::new();
+    let mut questions = Vec::new();
+    loop {
+        let event = runtime.events.recv().await.unwrap();
+        if let BridgeEvent::Runtime { event: Event::Conversation { card_id, update }, .. } = &event
+            && *card_id == card
+        {
+            match update {
+                ConversationUpdate::Envelope(envelope) => match envelope.event {
+                    ConversationEvent::MessageDone { role: MessageRole::User, .. } => user_messages += 1,
+                    ConversationEvent::MessageDone { role: MessageRole::Assistant, .. } => assistant_messages += 1,
+                    ConversationEvent::ToolStarted { .. } => tools_started += 1,
+                    ConversationEvent::ToolEnded { .. } => tools_finished += 1,
+                    ConversationEvent::ApprovalRequested { .. } => { approvals.push(event); continue; }
+                    ConversationEvent::QuestionRequested { .. } => { questions.push(event); continue; }
+                    _ => {}
+                },
+                ConversationUpdate::SwitchFinished(outcome) if outcome.mode == ConversationMode::Conversation => {
+                    forward.send(event).await.unwrap();
+                    break;
+                }
+                ConversationUpdate::SwitchFailed(error) => panic!("initial conversation switch: {error:?}"),
+                _ => {}
+            }
+        }
+        forward.send(event).await.unwrap();
+    }
+    assert!(user_messages >= 1 && assistant_messages >= 1 && tools_started >= 1 && tools_finished >= 1);
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(questions.len(), 1);
+    println!("workspace timeline input: {user_messages} user, {assistant_messages} assistant, {tools_started} tool, {tools_finished} tool results, all before approval");
+    capture(handle, cx, &output, "conversation-before-approval").await;
+    for event in approvals {
+        forward.send(event).await.unwrap();
+    }
     capture(handle, cx, &output, "conversation-approval").await;
+    for event in questions {
+        forward.send(event).await.unwrap();
+    }
+    capture(handle, cx, &output, "conversation-multiple-requests").await;
 
     use matou_native_runtime::conversation::switching::{BackfillStatus, SwitchError};
     action(ConversationAction::SetMode { mode: ConversationMode::Terminal });
