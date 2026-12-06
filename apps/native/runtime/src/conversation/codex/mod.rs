@@ -4,6 +4,7 @@ mod process;
 pub mod protocol;
 mod questions;
 mod requests;
+mod settings;
 mod stream;
 
 pub(super) use requests::{DELIVERY_UNKNOWN, answer_was_not_written};

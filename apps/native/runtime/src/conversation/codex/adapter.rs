@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -7,13 +7,15 @@ use serde_json::{Value, json};
 
 use super::super::{
     Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendInput, SendReceipt, StartSpec,
+    EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendDestination, SendInput, SendIntent,
+    SendReceipt, StartSpec,
 };
 use super::{
     CodexLaunch, DELIVERY_UNKNOWN,
     process::{AppServer, failure},
     protocol::{CodexInbound, CodexOutbound, RequestId},
     requests::{Prompt, Requests, invalid_answer},
+    settings::PermissionSettings,
     stream::{Stream, field},
 };
 
@@ -29,10 +31,14 @@ pub struct CodexAdapter {
     process: Option<AppServer>,
     next_rpc: i64,
     session_id: Option<String>,
+    generation: Option<u64>,
+    start_unconfirmed: bool,
     sequence: u64,
     initialization: Option<Value>,
     model: Option<String>,
-    approval_policy: Option<String>,
+    permissions: PermissionSettings,
+    commands: Vec<CommandDescriptor>,
+    models: Vec<String>,
     buffered: VecDeque<CodexInbound>,
     events: Vec<EventEnvelope>,
     stream: Stream,
@@ -51,10 +57,14 @@ impl CodexAdapter {
             process: None,
             next_rpc: 0,
             session_id: None,
+            generation: None,
+            start_unconfirmed: false,
             sequence: 0,
             initialization: None,
             model: None,
-            approval_policy: None,
+            permissions: PermissionSettings::default(),
+            commands: Vec::new(),
+            models: Vec::new(),
             buffered: VecDeque::new(),
             events: Vec::new(),
             stream: Stream::default(),
@@ -91,13 +101,31 @@ impl CodexAdapter {
                 false,
             ));
         }
+        let generation = match self.generation {
+            Some(previous) => {
+                self.spec
+                    .generation
+                    .max(previous.checked_add(1).ok_or_else(|| {
+                        failure(
+                            "generation_exhausted",
+                            "Codex run generation exhausted",
+                            false,
+                        )
+                    })?)
+            }
+            None => self.spec.generation,
+        };
         self.next_rpc = 0;
         self.sequence = 0;
         self.process = Some(AppServer::spawn(&self.launch, &self.spec.cwd)?);
         match self.handshake(expected) {
-            Ok(thread_id) => {
+            Ok((thread_id, history)) => {
                 self.session_id = Some(thread_id.clone());
+                self.generation = Some(generation);
                 self.emit(ConversationEvent::Ready);
+                if let Some(event) = self.stream.restore(&history) {
+                    self.emit(event);
+                }
                 Ok(thread_id)
             }
             Err(error) => {
@@ -107,7 +135,7 @@ impl CodexAdapter {
         }
     }
 
-    fn handshake(&mut self, expected: Option<&str>) -> Result<String, AdapterError> {
+    fn handshake(&mut self, expected: Option<&str>) -> Result<(String, Value), AdapterError> {
         let initialization = self.rpc(
             "initialize",
             json!({
@@ -129,20 +157,18 @@ impl CodexAdapter {
         self.write(&CodexOutbound::Notification {
             method: "initialized".into(),
         })?;
-        let mut params = json!({"cwd": self.spec.cwd});
+        let mut params = json!({"cwd": self.cwd()?});
         if let Some(model) = &self.model {
             params["model"] = json!(model);
         }
-        if let Some(policy) = &self.approval_policy {
-            params["approvalPolicy"] = json!(policy);
-        }
+        self.permissions.apply(&mut params, false);
         let method = if let Some(id) = expected {
             params["threadId"] = json!(id);
             "thread/resume"
         } else {
             "thread/start"
         };
-        let reply = self.rpc(method, params, self.startup_timeout, "thread_timeout")?;
+        let mut reply = self.rpc(method, params, self.startup_timeout, "thread_timeout")?;
         let id = reply["thread"]["id"]
             .as_str()
             .filter(|id| !id.trim().is_empty())
@@ -155,7 +181,29 @@ impl CodexAdapter {
             ));
         }
         self.initialization = Some(initialization);
-        Ok(id.to_owned())
+        let id = id.to_owned();
+        Ok((id, reply["thread"]["turns"].take()))
+    }
+
+    fn cwd(&self) -> Result<&str, AdapterError> {
+        self.spec.cwd.to_str().ok_or_else(|| {
+            failure(
+                "invalid_cwd",
+                "Codex requires a Unicode working directory",
+                false,
+            )
+        })
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<RequestId, AdapterError> {
+        self.next_rpc += 1;
+        let id = RequestId::Number(self.next_rpc);
+        self.write(&CodexOutbound::Request {
+            id: id.clone(),
+            method: method.into(),
+            params,
+        })?;
+        Ok(id)
     }
 
     fn rpc(
@@ -165,13 +213,7 @@ impl CodexAdapter {
         timeout: Duration,
         timeout_code: &str,
     ) -> Result<Value, AdapterError> {
-        self.next_rpc += 1;
-        let id = RequestId::Number(self.next_rpc);
-        self.write(&CodexOutbound::Request {
-            id: id.clone(),
-            method: method.into(),
-            params,
-        })?;
+        let id = self.request(method, params)?;
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -201,6 +243,178 @@ impl CodexAdapter {
                 None => return Err(failure(timeout_code, method, true)),
             }
         }
+    }
+
+    pub fn refresh_catalogs(&mut self) -> Result<(), AdapterError> {
+        self.thread()?;
+        self.drain_available()?;
+        let mut ids = Vec::new();
+        let mut cursors = HashSet::new();
+        let mut cursor = Value::Null;
+        loop {
+            let params = if cursor.is_null() {
+                json!({})
+            } else {
+                json!({"cursor":cursor})
+            };
+            let page = self.rpc(
+                "model/list",
+                params,
+                self.control_timeout,
+                "catalog_timeout",
+            )?;
+            for model in catalog_entries(&page, "data")? {
+                if model["hidden"] != true {
+                    ids.push(field(model, "model")?.to_owned());
+                }
+            }
+            cursor = page["nextCursor"].clone();
+            match cursor.as_str() {
+                None if cursor.is_null() => break,
+                Some(next) if cursors.insert(next.to_owned()) && cursors.len() < 32 => {}
+                _ => {
+                    return Err(failure(
+                        "invalid_catalog",
+                        "Invalid model catalog pagination",
+                        false,
+                    ));
+                }
+            }
+        }
+        let params = json!({"cwds":[self.cwd()?]});
+        let reply = self.rpc(
+            "skills/list",
+            params,
+            self.control_timeout,
+            "catalog_timeout",
+        )?;
+        let mut commands = Vec::new();
+        for entry in catalog_entries(&reply, "data")? {
+            for skill in catalog_entries(entry, "skills")? {
+                if skill["enabled"] == true {
+                    commands.push(CommandDescriptor {
+                        name: field(skill, "name")?.into(),
+                        description: field(skill, "description")?.into(),
+                    });
+                }
+            }
+        }
+        self.models = ids;
+        self.commands = commands;
+        Ok(())
+    }
+
+    pub fn model_ids(&self) -> &[String] {
+        &self.models
+    }
+
+    fn thread(&self) -> Result<&str, AdapterError> {
+        self.session_id
+            .as_deref()
+            .ok_or_else(|| failure("not_running", "Codex thread is not ready", false))
+    }
+
+    fn start_turn(&mut self, thread: &str, input: Value) -> Result<SendReceipt, AdapterError> {
+        if self.start_unconfirmed {
+            return Err(failure(
+                "turn_start_unconfirmed",
+                "Waiting for the previous Codex turn identity",
+                true,
+            ));
+        }
+        if self.stream.root.is_some() {
+            return Err(failure(
+                "turn_running",
+                "Codex already has an active turn",
+                false,
+            ));
+        }
+        let mut params = json!({"threadId":thread,"input":input});
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        self.permissions.apply(&mut params, true);
+        let previous_starts = self.stream.turns_started;
+        let result = self.rpc(
+            "turn/start",
+            params,
+            self.control_timeout,
+            "turn_start_unconfirmed",
+        );
+        self.start_unconfirmed = result
+            .as_ref()
+            .is_err_and(|error| error.code != "rpc_rejected")
+            && self.stream.turns_started == previous_starts;
+        let reply = result?;
+        let Some(id) = reply["turn"]["id"].as_str().filter(|id| !id.is_empty()) else {
+            self.start_unconfirmed = self.stream.turns_started == previous_starts;
+            return Err(failure("invalid_turn", "Codex returned no turn ID", false));
+        };
+        if self.stream.root.as_deref().is_some_and(|root| root != id) {
+            return Err(failure(
+                "wrong_turn",
+                "Codex started a different turn",
+                false,
+            ));
+        }
+        if let Some(event) = self.stream.begin(id) {
+            self.emit(event);
+        }
+        Ok(SendReceipt {
+            accepted: true,
+            destination: SendDestination::NewTurn,
+        })
+    }
+
+    fn steer_turn(&mut self, thread: &str, input: Value) -> Result<SendReceipt, AdapterError> {
+        let turn =
+            self.stream.root.clone().ok_or_else(|| {
+                failure("no_active_turn", "There is no Codex turn to steer", false)
+            })?;
+        let params = json!({"threadId":thread,"expectedTurnId":turn,"input":input});
+        let reply = self.rpc(
+            "turn/steer",
+            params,
+            self.control_timeout,
+            "steer_unconfirmed",
+        )?;
+        if reply["turnId"] != turn {
+            return Err(failure(
+                "steer_unconfirmed",
+                "Codex did not confirm the expected turn",
+                false,
+            ));
+        }
+        Ok(SendReceipt {
+            accepted: true,
+            destination: SendDestination::CurrentTurn,
+        })
+    }
+
+    fn interrupt_turn(&mut self, thread: &str, turn: &str) -> Result<(), AdapterError> {
+        let id = self.request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))?;
+        let deadline = Instant::now() + self.control_timeout;
+        let mut reason = "Codex did not confirm that the turn ended".to_owned();
+        while !self.stream.completed_turns.contains(turn) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(frame) = self.read(remaining)? else {
+                return Err(failure("stop_unconfirmed", reason, true));
+            };
+            match frame {
+                CodexInbound::Response {
+                    id: reply, error, ..
+                } if reply == id => {
+                    if let Some(error) = error {
+                        reason = format!("Codex rejected turn/interrupt: {error}");
+                    }
+                }
+                other => self.route(other)?,
+            }
+            if Instant::now() >= deadline && !self.stream.completed_turns.contains(turn) {
+                return Err(failure("stop_unconfirmed", reason, true));
+            }
+        }
+        Ok(())
     }
 
     /// Recent provider frames without a shared conversation projection.
@@ -252,6 +466,9 @@ impl CodexAdapter {
                 }
                 if let Some(events) = events {
                     for event in events {
+                        if matches!(&event, ConversationEvent::TurnStarted { .. }) {
+                            self.start_unconfirmed = false;
+                        }
                         self.emit(event);
                     }
                     return Ok(());
@@ -332,12 +549,17 @@ impl CodexAdapter {
         prepare: impl FnOnce(&Prompt) -> Result<(Value, RequestOutcome), AdapterError>,
     ) -> Result<(), AdapterError> {
         // An answer from a previous run must not touch the new pipe.
-        self.requests
-            .for_answer(meta, request_id, self.spec.generation)?;
+        self.requests.for_answer(
+            meta,
+            request_id,
+            self.generation.unwrap_or(self.spec.generation),
+        )?;
         self.drain_available()?;
-        let request = self
-            .requests
-            .for_answer(meta, request_id, self.spec.generation)?;
+        let request = self.requests.for_answer(
+            meta,
+            request_id,
+            self.generation.unwrap_or(self.spec.generation),
+        )?;
         let (result, outcome) = prepare(&request.prompt)?;
         request.sent = Some(outcome);
         let id = request.id.clone();
@@ -370,7 +592,7 @@ impl CodexAdapter {
             provider: ProviderId::Codex,
             card_id: self.spec.card_id.clone(),
             session_id: session_id.clone(),
-            generation: self.spec.generation,
+            generation: self.generation.unwrap_or(self.spec.generation),
             sequence: self.sequence,
         };
         self.events.push(EventEnvelope {
@@ -416,8 +638,28 @@ impl Adapter for CodexAdapter {
         self.connect(Some(&session_id))
     }
 
-    fn send(&mut self, _input: SendInput) -> Result<SendReceipt, AdapterError> {
-        Err(AdapterError::unsupported("Codex turn input"))
+    fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
+        if input.intent == SendIntent::QueueNext {
+            return Err(AdapterError::unsupported("Codex 当前不支持排队"));
+        }
+        if !input.attachments.is_empty() {
+            return Err(AdapterError::unsupported("Codex attachments"));
+        }
+        if input.text.trim().is_empty() {
+            return Err(failure(
+                "invalid_input",
+                "Codex requires non-empty input",
+                false,
+            ));
+        }
+        let thread = self.thread()?.to_owned();
+        self.drain_available()?;
+        let content = json!([{"type":"text","text":input.text,"text_elements":[]}]);
+        if input.intent == SendIntent::SteerCurrent {
+            self.steer_turn(&thread, content)
+        } else {
+            self.start_turn(&thread, content)
+        }
     }
 
     fn answer_approval(
@@ -454,11 +696,25 @@ impl Adapter for CodexAdapter {
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
-        Ok(())
+        let Some(thread) = self.session_id.clone() else {
+            return Ok(());
+        };
+        self.drain_available()?;
+        if let Some(turn) = self.stream.root.clone() {
+            self.interrupt_turn(&thread, &turn)
+        } else if self.start_unconfirmed {
+            Err(failure(
+                "stop_unconfirmed",
+                "Codex has not reported the turn ID",
+                true,
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
-        Vec::new()
+        self.commands.clone()
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), AdapterError> {
@@ -470,11 +726,12 @@ impl Adapter for CodexAdapter {
     }
 
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), AdapterError> {
-        self.approval_policy = match mode {
-            "default" => None,
-            "untrusted" | "on-request" | "never" => Some(mode.into()),
-            _ => return Err(AdapterError::unsupported("Codex approval policy")),
-        };
+        if mode == "default" && self.session_id.is_some() {
+            return Err(AdapterError::unsupported(
+                "Restart the Codex thread to restore its default permissions",
+            ));
+        }
+        self.permissions = PermissionSettings::parse(mode)?;
         Ok(())
     }
 
@@ -485,6 +742,9 @@ impl Adapter for CodexAdapter {
         self.process = None;
         self.session_id = None;
         self.initialization = None;
+        self.start_unconfirmed = false;
+        self.models.clear();
+        self.commands.clear();
         self.buffered.clear();
         self.events.clear();
         self.stream = Stream::default();
@@ -526,4 +786,14 @@ impl Adapter for CodexAdapter {
         }
         Ok(std::mem::take(&mut self.events))
     }
+}
+
+fn catalog_entries<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], AdapterError> {
+    value[field].as_array().map(Vec::as_slice).ok_or_else(|| {
+        failure(
+            "invalid_catalog",
+            format!("Codex omitted catalog {field}"),
+            false,
+        )
+    })
 }

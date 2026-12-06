@@ -8,9 +8,10 @@ use std::{
 };
 
 use matou_native_runtime::conversation::{
-    Adapter, ApprovalDecision, ControllerError, ConversationEvent, ConversationWorker,
-    EventEnvelope, EventMeta, MessageRole, ProviderId, Question, QuestionAnswer, RequestOutcome,
-    StartSpec, Timeline, TimelineKind, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
+    Adapter, ApprovalDecision, CommandDescriptor, ControllerError, ConversationEvent,
+    ConversationWorker, EngineState, EventEnvelope, EventMeta, MessageRole, ProviderId, Question,
+    QuestionAnswer, RequestOutcome, SendDestination, SendInput, SendIntent, SendReceipt, StartSpec,
+    Timeline, TimelineKind, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
     codex::{CodexAdapter, CodexLaunch, protocol::CodexInbound},
 };
 use serde_json::{Value, json};
@@ -882,4 +883,374 @@ fn worker_keeps_question_pending_after_validation_and_reports_cancel_in_order() 
         &fixture.log()[3..],
         &[json!({"id":51,"result":{"action":"cancel"}})]
     );
+}
+
+fn send_input(text: &str, intent: SendIntent) -> SendInput {
+    SendInput {
+        text: text.into(),
+        attachments: Vec::new(),
+        intent,
+    }
+}
+
+#[test]
+fn steers_and_interrupts_the_exact_turn_across_three_same_thread_resumes() {
+    let fixture = Fixture::new("turns");
+    let mut adapter = fixture.adapter();
+    let mut old_request: Option<(EventMeta, String)> = None;
+    assert_eq!(adapter.start(fixture.spec.clone()).unwrap(), "thread-1");
+    for cycle in 0..4 {
+        let ready = adapter.poll(WAIT).unwrap().remove(0);
+        assert_eq!(ready.event, ConversationEvent::Ready);
+        assert_eq!(ready.meta.session_id, "thread-1");
+        assert_eq!(ready.meta.generation, 4 + cycle);
+        if let Some((meta, request)) = &old_request {
+            assert_eq!(
+                adapter
+                    .answer_approval(meta, request, approve("accept"))
+                    .unwrap_err()
+                    .code,
+                "stale_generation"
+            );
+        }
+        assert_eq!(
+            adapter
+                .send(send_input("hello\nfixture", SendIntent::NewTurn))
+                .unwrap(),
+            SendReceipt {
+                accepted: true,
+                destination: SendDestination::NewTurn,
+            }
+        );
+        let events = read_until(&mut adapter, |e| {
+            matches!(e, ConversationEvent::ApprovalRequested { .. })
+        });
+        assert!(!events.iter().any(|frame| matches!(&frame.event,
+            ConversationEvent::MessageDelta { text, .. } if text == "stale replay"
+        )));
+        let (meta, request) = approvals(&events)["commandExecution"];
+        assert_eq!(meta.generation, 4 + cycle);
+        if old_request.is_none() {
+            old_request = Some((meta.clone(), request.into()));
+        }
+        assert_eq!(
+            adapter
+                .answer_approval(meta, request, approve("accept"))
+                .unwrap_err()
+                .code,
+            "delivery_unknown"
+        );
+        assert_eq!(
+            adapter
+                .send(send_input("current", SendIntent::SteerCurrent))
+                .unwrap(),
+            SendReceipt {
+                accepted: true,
+                destination: SendDestination::CurrentTurn,
+            }
+        );
+        assert_eq!(
+            adapter
+                .send(send_input("later", SendIntent::QueueNext))
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        adapter.interrupt().unwrap();
+        let events = read_until(&mut adapter, |e| {
+            matches!(
+                e,
+                ConversationEvent::TurnEnded {
+                    reason: TurnEndReason::Interrupted,
+                    ..
+                }
+            )
+        });
+        assert!(
+            events
+                .iter()
+                .all(|frame| frame.meta.generation == 4 + cycle)
+        );
+        adapter.shutdown().unwrap();
+        if cycle < 3 {
+            assert_eq!(adapter.resume("thread-1".into()).unwrap(), "thread-1");
+        }
+    }
+    let log = fixture.log();
+    assert_eq!(log.len(), 28);
+    assert_eq!(
+        log.iter()
+            .filter(|frame| frame["method"] == "thread/resume")
+            .count(),
+        3
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|frame| frame["method"] == "turn/start")
+            .count(),
+        4
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|frame| frame["id"] == 41 && frame.get("result").is_some())
+            .count(),
+        4
+    );
+    for frame in log.iter().filter(|frame| frame["method"] == "turn/start") {
+        assert_eq!(
+            frame["params"],
+            json!({
+                "threadId":"thread-1","input":[{"type":"text","text":"hello\nfixture","text_elements":[]}],
+            })
+        );
+    }
+    for frame in log.iter().filter(|frame| frame["method"] == "turn/steer") {
+        assert_eq!(
+            frame["params"],
+            json!({
+                "threadId":"thread-1","expectedTurnId":"turn-1","input":[{"type":"text","text":"current","text_elements":[]}],
+            })
+        );
+    }
+    let interrupts: Vec<_> = log
+        .iter()
+        .filter(|frame| frame["method"] == "turn/interrupt")
+        .collect();
+    assert_eq!(interrupts.len(), 4);
+    for frame in interrupts {
+        assert_eq!(
+            frame["params"],
+            json!({"threadId":"thread-1","turnId":"turn-1"})
+        );
+    }
+}
+
+#[test]
+fn needs_the_matching_turn_completion_to_confirm_interrupt_and_never_retries_an_unknown_start() {
+    let fixture = Fixture::new("stop-unconfirmed");
+    let mut adapter = fixture
+        .adapter()
+        .with_timeouts(STARTUP, Duration::from_millis(120));
+    adapter.start(fixture.spec.clone()).unwrap();
+    adapter
+        .send(send_input("start", SendIntent::NewTurn))
+        .unwrap();
+    assert_eq!(adapter.interrupt().unwrap_err().code, "stop_unconfirmed");
+    assert_eq!(
+        fixture
+            .log()
+            .iter()
+            .filter(|frame| frame["method"] == "turn/interrupt")
+            .count(),
+        1
+    );
+    adapter.shutdown().unwrap();
+
+    let fixture = Fixture::new("start-unconfirmed");
+    let mut adapter = fixture
+        .adapter()
+        .with_timeouts(STARTUP, Duration::from_millis(120));
+    adapter.start(fixture.spec.clone()).unwrap();
+    assert_eq!(
+        adapter
+            .send(send_input("start", SendIntent::NewTurn))
+            .unwrap_err()
+            .code,
+        "turn_start_unconfirmed"
+    );
+    assert_eq!(
+        adapter
+            .send(send_input("again", SendIntent::NewTurn))
+            .unwrap_err()
+            .code,
+        "turn_start_unconfirmed"
+    );
+    assert_eq!(
+        fixture
+            .log()
+            .iter()
+            .filter(|frame| frame["method"] == "turn/start")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn does_not_turn_a_rejected_steer_into_a_new_model_request() {
+    let fixture = Fixture::new("steer-race");
+    let mut adapter = fixture.adapter();
+    adapter.start(fixture.spec.clone()).unwrap();
+    adapter
+        .send(send_input("start", SendIntent::NewTurn))
+        .unwrap();
+    assert_eq!(
+        adapter
+            .send(send_input("current", SendIntent::SteerCurrent))
+            .unwrap_err()
+            .code,
+        "rpc_rejected"
+    );
+    let events = read_until(&mut adapter, |e| {
+        matches!(e, ConversationEvent::TurnEnded { .. })
+    });
+    assert!(events.iter().any(|frame| matches!(
+        frame.event,
+        ConversationEvent::TurnEnded {
+            reason: TurnEndReason::Completed,
+            ..
+        }
+    )));
+    assert_eq!(
+        fixture
+            .log()
+            .iter()
+            .filter(|frame| frame["method"] == "turn/start")
+            .count(),
+        1
+    );
+    assert_eq!(fixture.log().last().unwrap()["method"], "turn/steer");
+}
+
+#[test]
+fn worker_keeps_a_terminal_running_after_the_root_turn_ends() {
+    let fixture = Fixture::new("background");
+    let (worker, events) = ConversationWorker::spawn(
+        fixture.spec.card_id.clone(),
+        ProviderId::Codex,
+        Box::new(fixture.adapter()),
+    );
+    worker
+        .send_command(WorkerCommand::Start(fixture.spec.clone()))
+        .unwrap();
+    worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::State(EngineState::Ready { idle: true, .. })
+        )
+    });
+    worker
+        .send_command(WorkerCommand::Send(send_input(
+            "run fixture",
+            SendIntent::NewTurn,
+        )))
+        .unwrap();
+    let busy = worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::State(EngineState::Ready {
+                idle: false,
+                root_running: false,
+                background_tasks: 1,
+                ..
+            })
+        )
+    });
+    assert!(busy.iter().any(
+        |event| matches!(event, WorkerEvent::Envelope(EventEnvelope {
+        event: ConversationEvent::BackgroundTaskStarted { task_id, .. }, ..
+    }) if task_id == "terminal:pty-1")
+    ));
+    assert!(busy.iter().all(|event| !matches!(
+        event,
+        WorkerEvent::State(EngineState::Ready { idle: true, .. })
+    )));
+    worker
+        .send_command(WorkerCommand::Send(send_input("next", SendIntent::NewTurn)))
+        .unwrap();
+    let finished = worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::State(EngineState::Ready {
+                idle: true,
+                background_tasks: 0,
+                ..
+            })
+        )
+    });
+    assert!(finished.iter().any(
+        |event| matches!(event, WorkerEvent::Envelope(EventEnvelope {
+        event: ConversationEvent::BackgroundTaskEnded { task_id, status: ToolStatus::Failed }, ..
+    }) if task_id == "terminal:pty-1")
+    ));
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn reads_model_and_skill_directories_without_starting_a_turn() {
+    let fixture = Fixture::new("normal");
+    let mut adapter = fixture.adapter();
+    adapter.start(fixture.spec.clone()).unwrap();
+    adapter.refresh_catalogs().unwrap();
+    assert_eq!(adapter.model_ids(), ["fake-model"]);
+    assert_eq!(
+        adapter.list_commands(),
+        [CommandDescriptor {
+            name: "fixture-skill".into(),
+            description: "Fixture skill".into()
+        }]
+    );
+    let log = fixture.log();
+    assert_eq!(log.len(), 5);
+    assert_eq!(log[3]["method"], "model/list");
+    assert_eq!(log[4]["method"], "skills/list");
+    assert_eq!(log[4]["params"], json!({"cwds":[fixture.dir]}));
+}
+
+#[test]
+fn permits_fresh_input_after_a_turn_ends_without_its_start_reply() {
+    let fixture = Fixture::new("start-missing-reply-after-end");
+    let mut adapter = fixture
+        .adapter()
+        .with_timeouts(STARTUP, Duration::from_millis(120));
+    adapter.start(fixture.spec.clone()).unwrap();
+    assert_eq!(
+        adapter
+            .send(send_input("first turn", SendIntent::NewTurn))
+            .unwrap_err()
+            .code,
+        "turn_start_unconfirmed"
+    );
+    read_until(&mut adapter, |e| {
+        matches!(e, ConversationEvent::TurnEnded { .. })
+    });
+    assert!(
+        adapter
+            .send(send_input("fresh turn", SendIntent::NewTurn))
+            .unwrap()
+            .accepted
+    );
+    assert_eq!(
+        fixture
+            .log()
+            .iter()
+            .filter(|frame| frame["method"] == "turn/start")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn requesting_review_after_full_access_sends_a_complete_permission_override() {
+    let fixture = Fixture::new("settings");
+    let mut adapter = fixture.adapter();
+    adapter.set_permission_mode("fullAccess").unwrap();
+    adapter.start(fixture.spec.clone()).unwrap();
+    adapter.set_model("next-fixture-model").unwrap();
+    adapter.set_permission_mode("approveForMe").unwrap();
+    assert!(
+        adapter
+            .send(send_input("start", SendIntent::NewTurn))
+            .unwrap()
+            .accepted
+    );
+    let log = fixture.log();
+    assert_eq!(log[2]["params"]["approvalPolicy"], "never");
+    assert_eq!(log[2]["params"]["sandbox"], "danger-full-access");
+    assert_eq!(log[3]["params"]["approvalPolicy"], "on-request");
+    assert_eq!(
+        log[3]["params"]["sandboxPolicy"],
+        json!({"type":"workspaceWrite"})
+    );
+    assert_eq!(log[3]["params"]["approvalsReviewer"], "auto_review");
+    assert_eq!(log[3]["params"]["model"], "next-fixture-model");
 }

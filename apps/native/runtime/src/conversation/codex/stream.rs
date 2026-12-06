@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
 
@@ -11,14 +11,51 @@ pub(in crate::conversation) const COMPACTION_ITEM_PREFIX: &str = "matou:codex:co
 #[derive(Default)]
 pub(super) struct Stream {
     pub(super) root: Option<String>,
+    pub(super) turns_started: u64,
     pub(super) completed_turns: HashSet<String>,
     pub(super) completed_items: HashSet<String>,
     started_tools: HashSet<String>,
+    historical_turns: HashSet<String>,
+    terminals: BTreeMap<String, Terminal>,
     background_agents: HashSet<String>,
     compactions: u64,
 }
 
+struct Terminal {
+    process_id: String,
+    turn_id: String,
+    detached: bool,
+}
+
 impl Stream {
+    pub(super) fn restore(&mut self, history: &Value) -> Option<Event> {
+        let turns = history.as_array()?;
+        let mut active = None;
+        for turn in turns {
+            let Some(id) = turn["id"].as_str() else {
+                continue;
+            };
+            match turn["status"].as_str() {
+                Some("inProgress") => active = Some(id),
+                Some("completed" | "interrupted" | "failed") => {
+                    self.historical_turns.insert(id.into());
+                    self.completed_turns.insert(id.into());
+                }
+                _ => {}
+            }
+        }
+        active.and_then(|id| self.begin(id))
+    }
+
+    pub(super) fn begin(&mut self, id: &str) -> Option<Event> {
+        if self.root.is_some() || self.completed_turns.contains(id) {
+            return None;
+        }
+        self.root = Some(id.into());
+        self.turns_started += 1;
+        Some(Event::TurnStarted { turn_id: id.into() })
+    }
+
     pub(super) fn notification(
         &mut self,
         thread: &str,
@@ -28,14 +65,16 @@ impl Stream {
         if params["threadId"].as_str() != Some(thread) {
             return Ok(None);
         }
+        let turn = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if turn.is_some_and(|id| self.historical_turns.contains(id)) {
+            return Ok(Some(Vec::new()));
+        }
         let mut events = Vec::new();
         match method {
             "turn/started" => {
-                let id = field(&params["turn"], "id")?;
-                if !self.completed_turns.contains(id) && self.root.is_none() {
-                    self.root = Some(id.into());
-                    events.push(Event::TurnStarted { turn_id: id.into() });
-                }
+                events.extend(self.begin(field(&params["turn"], "id")?));
             }
             "turn/completed" => {
                 let turn = &params["turn"];
@@ -49,6 +88,17 @@ impl Stream {
                 if self.completed_turns.insert(id.into()) {
                     if self.root.as_deref() == Some(id) {
                         self.root = None;
+                    }
+                    for terminal in self
+                        .terminals
+                        .values_mut()
+                        .filter(|terminal| terminal.turn_id == id && !terminal.detached)
+                    {
+                        terminal.detached = true;
+                        events.push(Event::BackgroundTaskStarted {
+                            task_id: format!("terminal:{}", terminal.process_id),
+                            parent_turn_id: id.into(),
+                        });
                     }
                     events.push(Event::TurnEnded {
                         turn_id: id.into(),
@@ -168,6 +218,27 @@ impl Stream {
                         status: tool_status(item),
                         output: Some(item.clone()),
                     });
+                }
+                if kind == "commandExecution" {
+                    if completed {
+                        if let Some(terminal) = self.terminals.remove(id)
+                            && terminal.detached
+                        {
+                            events.push(Event::BackgroundTaskEnded {
+                                task_id: format!("terminal:{}", terminal.process_id),
+                                status: tool_status(item),
+                            });
+                        }
+                    } else if item["status"] == "inProgress"
+                        && let Some(process_id) = item["processId"].as_str()
+                    {
+                        let terminal = Terminal {
+                            process_id: process_id.into(),
+                            turn_id: turn.into(),
+                            detached: false,
+                        };
+                        self.terminals.entry(id.into()).or_insert(terminal);
+                    }
                 }
                 if kind == "collabAgentToolCall"
                     && let Some(states) = item["agentsStates"].as_object()

@@ -13,12 +13,18 @@ const fixtures = require("./handshake.json");
 const approvals = require("./approvals.json");
 const questions = require("./questions.json");
 let phase = 0;
+let turns = 0;
+const nativeTurn = (id, status) => ({ id, items: [], status });
+const terminal = {
+  type: "commandExecution", id: "background-1", command: "fixture command", commandActions: [],
+  cwd, processId: "pty-1", status: "inProgress",
+};
 
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
 const result = (id, value) => emit({ id, result: value });
 const note = (method, params) => emit({ method, params });
 const turn = (method, id, status) => note(method, {
-  threadId: "thread-1", turn: { id, items: [], status },
+  threadId: "thread-1", turn: nativeTurn(id, status),
 });
 const resolved = (id) => note("serverRequest/resolved", { threadId: "thread-1", requestId: id });
 const threadReply = (id) => ({
@@ -55,7 +61,13 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
       phase++;
       if (scenario === "thread-stall") return;
       const threadId = scenario === "wrong-thread" ? "different" : params.threadId || "thread-1";
-      result(id, scenario === "no-thread-id" ? {} : threadReply(threadId));
+      const reply = threadReply(threadId);
+      if (scenario === "turns" && method === "thread/resume") {
+        reply.thread.turns.push(nativeTurn("old-turn", "completed"));
+        turn("turn/started", "old-turn", "inProgress");
+        note("item/agentMessage/delta", { threadId, turnId: "old-turn", itemId: "old-item", delta: "stale replay" });
+      }
+      result(id, scenario === "no-thread-id" ? {} : reply);
       if (scenario === "approvals") {
         turn("turn/started", "turn-1", "inProgress");
         [approvals.hook, approvals.command, approvals.command, approvals.patch, approvals.permissions].forEach(emit);
@@ -112,6 +124,55 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
       } else {
         resolved(id);
       }
+      return;
+    }
+    if (method === "turn/start") {
+      turns++;
+      assert.equal(params.threadId, "thread-1");
+      const turnId = turns === 1 ? "turn-1" : "turn-2";
+      if (scenario === "start-unconfirmed") return;
+      if (scenario === "background" && turns === 2) {
+        note("item/completed", { threadId: "thread-1", turnId: "turn-1", completedAtMs: 2,
+          item: { ...terminal, status: "failed", exitCode: 7 } });
+      }
+      turn("turn/started", turnId, "inProgress");
+      if (scenario === "turns") emit(approvals.command);
+      if (scenario === "start-missing-reply-after-end" && turns === 1) {
+        turn("turn/completed", turnId, "completed");
+        return;
+      }
+      result(id, { turn: nativeTurn(turnId, "inProgress") });
+      if (scenario === "background") {
+        if (turns === 1) {
+          note("item/started", { threadId: "thread-1", turnId, startedAtMs: 1, item: terminal });
+        }
+        turn("turn/completed", turnId, "completed");
+      }
+      return;
+    }
+    if (method === "turn/steer") {
+      assert.equal(params.expectedTurnId, "turn-1");
+      if (scenario === "steer-race") {
+        turn("turn/completed", "turn-1", "completed");
+        emit({ id, error: { code: -32000, message: "No active turn" } });
+      } else {
+        result(id, { turnId: params.expectedTurnId });
+      }
+      return;
+    }
+    if (method === "turn/interrupt") {
+      assert.equal(params.turnId, "turn-1");
+      if (scenario === "stop-unconfirmed") {
+        result(id, {});
+        turn("turn/completed", "stray-turn", "interrupted");
+      } else {
+        // A matching turn/completed is independently sufficient. Withhold the ACK.
+        turn("turn/completed", "turn-1", "interrupted");
+      }
+      return;
+    }
+    if (method === undefined && scenario === "turns" && id === 41) {
+      resolved(id);
       return;
     }
     if (method === "model/list") return result(id, fixtures.models);
