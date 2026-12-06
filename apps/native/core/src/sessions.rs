@@ -622,6 +622,16 @@ pub fn start_run(
     input: &StartRunInput,
     committed_at: i64,
 ) -> Result<DomainCommit> {
+    start_run_with_activity(db, command, input, committed_at, Some(input.now))
+}
+
+pub fn start_run_with_activity(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    input: &StartRunInput,
+    committed_at: i64,
+    activity_at: Option<i64>,
+) -> Result<DomainCommit> {
     execute(db, command, committed_at, |tx, events| {
         let session = require_session(tx, &input.session_id)?;
         ensure!(
@@ -668,10 +678,10 @@ pub fn start_run(
                      WHEN 'antigravity' THEN 'starting'
                      ELSE 'idle'
                  END,
-                 updated_at = ?, last_activity_at = ?,
+                 updated_at = ?, last_activity_at = COALESCE(?, last_activity_at),
                  version = version + 1
              WHERE id = ?",
-            params![input.now, input.now, input.session_id],
+            params![input.now, activity_at, input.session_id],
         )?;
         let run = serde_json::to_value(require_run(tx, &input.id)?)?;
         events.push(session_event(
@@ -693,6 +703,40 @@ pub fn finish_run(
     signal: Option<i64>,
     now: i64,
     committed_at: i64,
+) -> Result<DomainCommit> {
+    finish_run_with_activity(
+        db,
+        command,
+        run_id,
+        exit_code,
+        signal,
+        now,
+        committed_at,
+        Some(now),
+    )
+}
+
+/// Save the end of a run stopped by app shutdown without marking the session active again.
+pub fn finish_run_on_shutdown(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    run_id: &str,
+    exit_code: i64,
+    signal: Option<i64>,
+    now: i64,
+) -> Result<DomainCommit> {
+    finish_run_with_activity(db, command, run_id, exit_code, signal, now, now, None)
+}
+
+fn finish_run_with_activity(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    run_id: &str,
+    exit_code: i64,
+    signal: Option<i64>,
+    now: i64,
+    committed_at: i64,
+    activity_at: Option<i64>,
 ) -> Result<DomainCommit> {
     execute(db, command, committed_at, |tx, events| {
         let before = require_run(tx, run_id)?;
@@ -719,10 +763,10 @@ pub fn finish_run(
                        AND ((work_status = 'error' AND restore_state = 'failed')
                          OR (provider = 'codex' AND work_status = 'starting' AND restore_state = 'restoring'))
                  )) THEN 'exited' ELSE work_status END,
-                 updated_at = ?, last_activity_at = ?,
+                 updated_at = ?, last_activity_at = COALESCE(?, last_activity_at),
                  version = version + 1
              WHERE id = ?",
-            params![owns_work_status, now, now, before.session_id],
+            params![owns_work_status, now, activity_at, before.session_id],
         )?;
         let run = serde_json::to_value(require_run(tx, run_id)?)?;
         events.push(session_event(
@@ -3410,6 +3454,18 @@ pub fn update_cwd(
     now: i64,
     committed_at: i64,
 ) -> Result<DomainCommit> {
+    update_cwd_with_activity(db, command, session_id, cwd, now, committed_at, Some(now))
+}
+
+pub fn update_cwd_with_activity(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    session_id: &str,
+    cwd: &str,
+    now: i64,
+    committed_at: i64,
+    activity_at: Option<i64>,
+) -> Result<DomainCommit> {
     let cwd = trim(cwd);
     ensure!(!cwd.is_empty(), "Session cwd must not be empty");
     execute(db, command, committed_at, |tx, events| {
@@ -3419,9 +3475,9 @@ pub fn update_cwd(
             "archived Session cwd cannot be modified"
         );
         tx.execute(
-            "UPDATE sessions SET cwd = ?, updated_at = ?, last_activity_at = ?,
+            "UPDATE sessions SET cwd = ?, updated_at = ?, last_activity_at = COALESCE(?, last_activity_at),
                version = version + 1 WHERE id = ?",
-            params![cwd, now, now, session_id],
+            params![cwd, now, activity_at, session_id],
         )?;
         let session = serde_json::to_value(require_session(tx, session_id)?)?;
         events.push(session_event(

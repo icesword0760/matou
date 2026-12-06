@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use super::{
     CompleteHierarchy, HierarchyIds, HierarchyResult, Workspace, create_complete_hierarchy,
     navigation::{
-        activate_workspace, read_hierarchy, read_navigation, register_window,
-        restore_navigation_in_transaction,
+        activate_workspace, preferred_scene, preferred_task, read_hierarchy, read_navigation,
+        register_window, restore_navigation_in_transaction, settle_departing_scene_pending,
     },
 };
 use crate::storage::{CommandMetadata, DomainEventInput, execute};
@@ -166,6 +166,11 @@ pub fn select_workspace(
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     register_window(&tx, &input.window_id, input.now)?;
     ensure_workspace(&tx, &input.workspace_id)?;
+    let next_scene_id = match preferred_task(&tx, &input.window_id, &input.workspace_id)? {
+        Some(task_id) => preferred_scene(&tx, &input.window_id, &task_id)?,
+        None => None,
+    };
+    settle_departing_scene_pending(&tx, &input.window_id, next_scene_id.as_deref())?;
     activate_workspace(&tx, &input.window_id, &input.workspace_id, input.now)?;
     let result = read_hierarchy(&tx, &input.window_id)?;
     tx.commit()?;

@@ -36,6 +36,34 @@ pub(super) fn activate_workspace(
     focus_task(connection, window_id, workspace_id, task_id.as_deref(), now)
 }
 
+pub(super) fn settle_departing_scene_pending(
+    connection: &Connection,
+    window_id: &str,
+    next_scene_id: Option<&str>,
+) -> Result<()> {
+    connection.execute(
+        "UPDATE session_canvas_memberships
+         SET last_user_interaction_seq = pending_user_interaction_seq,
+             pending_user_interaction_seq = 0
+         WHERE pending_user_interaction_seq > 0 AND (scene_id, session_id) = (
+           SELECT scene_focus.scene_id, scene_focus.active_session_id
+           FROM window_navigation navigation
+           JOIN window_workspace_focus workspace_focus
+             ON workspace_focus.window_id = navigation.window_id
+             AND workspace_focus.workspace_id = navigation.active_workspace_id
+           JOIN window_task_focus task_focus
+             ON task_focus.window_id = navigation.window_id
+             AND task_focus.task_id = workspace_focus.active_task_id
+           JOIN window_scene_focus scene_focus
+             ON scene_focus.window_id = navigation.window_id
+             AND scene_focus.scene_id = task_focus.active_scene_id
+           WHERE navigation.window_id = ? AND scene_focus.scene_id IS NOT ?
+         )",
+        params![window_id, next_scene_id],
+    )?;
+    Ok(())
+}
+
 fn set_active_workspace(
     connection: &Connection,
     window_id: &str,
@@ -380,6 +408,7 @@ pub fn select_scene(
 ) -> Result<HierarchyResult> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     register_window(&transaction, window_id, now)?;
+    settle_departing_scene_pending(&transaction, window_id, Some(scene_id))?;
     activate_scene_in_transaction(&transaction, window_id, scene_id, now)?;
     let result = read_hierarchy(&transaction, window_id)?;
     transaction.commit()?;

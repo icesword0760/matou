@@ -613,10 +613,26 @@ pub enum OwnerEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LaunchActivity {
+    Record,
+    Preserve,
+}
+
+impl LaunchActivity {
+    fn timestamp(self, now: i64) -> Option<i64> {
+        match self {
+            Self::Record => Some(now),
+            Self::Preserve => None,
+        }
+    }
+}
+
 pub struct ClaudeForkRebuild {
     pub(crate) parent: String,
     pub(crate) child: String,
     pub(crate) plan: PreparedClaudeLaunch,
+    pub(crate) activity: LaunchActivity,
 }
 
 impl std::fmt::Debug for ClaudeForkRebuild {
@@ -896,6 +912,7 @@ impl ShellOwner {
         session_id: &str,
         terminal: matou_native_terminal::TerminalOptions,
         data_root: &Path,
+        activity: LaunchActivity,
     ) -> Result<()> {
         let record = self
             .pending_codex_fork(session_id)?
@@ -1052,6 +1069,7 @@ impl ShellOwner {
                 key: key.clone(),
                 authority: authority.clone(),
             }),
+            activity,
         );
         if let Err(error) = &result
             && let Some(intent) = self.codex_forks.get_mut(&key)
@@ -2321,8 +2339,17 @@ impl ShellOwner {
 
     /// Called after the off-thread directory stat, before the launch authority check.
     pub fn set_shell_launch_directory(&mut self, session_id: &str, cwd: &str) -> Result<()> {
+        self.set_shell_launch_directory_with_activity(session_id, cwd, LaunchActivity::Record)
+    }
+
+    pub(crate) fn set_shell_launch_directory_with_activity(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        activity: LaunchActivity,
+    ) -> Result<()> {
         let mut events = Vec::new();
-        self.commit_cwd(session_id, cwd, &mut events)?;
+        self.commit_cwd(session_id, cwd, &mut events, activity)?;
         self.pending.extend(events);
         Ok(())
     }
@@ -2578,11 +2605,7 @@ impl ShellOwner {
                    SELECT 1 FROM session_mounts JOIN scenes ON scenes.id = session_mounts.scene_id
                    WHERE session_mounts.session_id = sessions.id AND scenes.archived_at IS NULL
                )
-             ORDER BY COALESCE((
-                 SELECT MAX(membership.updated_at) FROM session_canvas_memberships AS membership
-                 WHERE membership.session_id = sessions.id
-                   AND max(membership.last_user_interaction_seq, membership.pending_user_interaction_seq) > 0
-               ), sessions.created_at) DESC,
+             ORDER BY sessions.last_activity_at DESC,
                EXISTS (
                    SELECT 1 FROM session_mounts WHERE session_id = sessions.id AND scene_id = ?
                ) DESC, sessions.id",
@@ -3211,6 +3234,7 @@ impl ShellOwner {
             plan,
             Some(resume),
             binding.and_then(|binding| binding.metadata.get("spawnRevision")),
+            LaunchActivity::Record,
         )?;
         Ok(self.shells[session_id].run_id.clone())
     }
@@ -3433,11 +3457,29 @@ impl ShellOwner {
         restore_history: bool,
         divider: &str,
     ) -> Result<()> {
+        self.launch_shell_with_activity(options, restore_history, divider, LaunchActivity::Record)
+    }
+
+    pub(crate) fn launch_shell_with_activity(
+        &mut self,
+        options: SessionOptions,
+        restore_history: bool,
+        divider: &str,
+        activity: LaunchActivity,
+    ) -> Result<()> {
         ensure!(
             options.launch.profile == LaunchProfile::Shell,
             "Provider launch requires a hook registration"
         );
-        self.launch_run(options, restore_history, divider, None, None, None)
+        self.launch_run(
+            options,
+            restore_history,
+            divider,
+            None,
+            None,
+            None,
+            activity,
+        )
     }
 
     pub(crate) fn launch_claude(
@@ -3446,6 +3488,7 @@ impl ShellOwner {
         terminal: matou_native_terminal::TerminalOptions,
         plan: impl Into<PreparedClaudeLaunch>,
         binding: Option<&ClaudeBinding>,
+        activity: LaunchActivity,
     ) -> Result<()> {
         let resume = binding
             .filter(|binding| binding.resumable)
@@ -3456,6 +3499,7 @@ impl ShellOwner {
             plan.into(),
             resume,
             binding.and_then(|binding| binding.metadata.get("spawnRevision")),
+            activity,
         )
     }
 
@@ -3466,7 +3510,13 @@ impl ShellOwner {
         plan: PreparedClaudeLaunch,
         binding: &ClaudeBinding,
     ) -> Result<()> {
-        self.launch_claude(session_id.to_owned(), terminal, plan, Some(binding))?;
+        self.launch_claude(
+            session_id.to_owned(),
+            terminal,
+            plan,
+            Some(binding),
+            LaunchActivity::Record,
+        )?;
         self.shells
             .get_mut(session_id)
             .and_then(|shell| shell.hook.as_mut())
@@ -3483,6 +3533,7 @@ impl ShellOwner {
         binding: &ClaudeBinding,
         rebuild: Option<(String, String)>,
         continuation_transcript: Option<PathBuf>,
+        activity: LaunchActivity,
     ) -> Result<()> {
         let mut monitor = ResumeMonitor::new(binding);
         monitor.claude_continuation_transcript = continuation_transcript;
@@ -3548,6 +3599,7 @@ impl ShellOwner {
                         launch,
                         subscriptions,
                     },
+                    activity,
                 })
             }
         } else {
@@ -3559,6 +3611,7 @@ impl ShellOwner {
             plan,
             Some(monitor),
             binding.metadata.get("spawnRevision"),
+            activity,
         )?;
         self.shells
             .get_mut(&session_id)
@@ -3576,7 +3629,13 @@ impl ShellOwner {
         terminal: matou_native_terminal::TerminalOptions,
         plan: impl Into<PreparedClaudeLaunch>,
     ) -> Result<String> {
-        self.launch_claude(session_id.to_owned(), terminal, plan, None)?;
+        self.launch_claude(
+            session_id.to_owned(),
+            terminal,
+            plan,
+            None,
+            LaunchActivity::Record,
+        )?;
         let shell = self.shells.get_mut(session_id).unwrap();
         shell.provider_startup_pending = true;
         Ok(shell.run_id.clone())
@@ -3589,6 +3648,7 @@ impl ShellOwner {
         plan: CodexLaunch,
         resume: Option<CodexResume>,
         promotion: bool,
+        activity: LaunchActivity,
     ) -> Result<String> {
         let mut launch = plan.launch;
         launch.cols = terminal.cols;
@@ -3624,6 +3684,7 @@ impl ShellOwner {
             Some((metadata, secrets, None, None, None, None)),
             resume,
             None,
+            activity,
         )?;
         if let Some(warning) = plan.permission_warning {
             diagnostic(&mut self.pending, session_id, warning.into());
@@ -3639,6 +3700,7 @@ impl ShellOwner {
         terminal: matou_native_terminal::TerminalOptions,
         plan: impl Into<PreparedClaudeLaunch>,
         source_id: String,
+        activity: LaunchActivity,
     ) -> Result<()> {
         let fork = self
             .pending_claude_fork(&session_id)?
@@ -3646,7 +3708,14 @@ impl ShellOwner {
             .context("Fork launch no longer owns its pending operation")?;
         self.verify_fork_source(&fork)?;
         let monitor = ResumeMonitor::for_id(source_id);
-        self.launch_claude_with_monitor(session_id, terminal, plan.into(), Some(monitor), None)
+        self.launch_claude_with_monitor(
+            session_id,
+            terminal,
+            plan.into(),
+            Some(monitor),
+            None,
+            activity,
+        )
     }
 
     fn launch_claude_with_monitor(
@@ -3656,6 +3725,7 @@ impl ShellOwner {
         prepared: PreparedClaudeLaunch,
         resume: Option<ResumeMonitor>,
         revision: Option<&Value>,
+        activity: LaunchActivity,
     ) -> Result<()> {
         let PreparedClaudeLaunch {
             launch: plan,
@@ -3745,6 +3815,7 @@ impl ShellOwner {
             )),
             None,
             None,
+            activity,
         )
     }
 
@@ -3755,6 +3826,7 @@ impl ShellOwner {
         data_root: &Path,
         prepared: DshLaunch,
         promotion: bool,
+        activity: LaunchActivity,
     ) -> Result<String> {
         let DshLaunch {
             plan,
@@ -3801,6 +3873,7 @@ impl ShellOwner {
                 binding,
                 environment_handoff,
             }),
+            activity,
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
         shell.provider_startup_pending = promotion;
@@ -3815,6 +3888,7 @@ impl ShellOwner {
         plan: antigravity_launch::LaunchPlan,
         permission: AntigravityPermission,
         promotion: bool,
+        activity: LaunchActivity,
     ) -> Result<String> {
         let binding = match &plan.mode {
             AntigravityMode::Resume(expected) => {
@@ -3868,6 +3942,7 @@ impl ShellOwner {
                 permission,
                 binding: binding.map(|binding| binding.id),
             }),
+            activity,
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
         shell.provider_startup_pending = promotion;
@@ -3884,9 +3959,15 @@ impl ShellOwner {
     ) -> Result<String> {
         let binding = self.antigravity_binding(session_id)?;
         let awaiting_resume = matches!(&plan.mode, AntigravityMode::Resume(_)) && binding.is_some();
-        let run_id = match self
-            .launch_antigravity(session_id, terminal, data_root, plan, permission, false)
-        {
+        let run_id = match self.launch_antigravity(
+            session_id,
+            terminal,
+            data_root,
+            plan,
+            permission,
+            false,
+            LaunchActivity::Record,
+        ) {
             Ok(run_id) => run_id,
             Err(error) => {
                 if let Some(binding) = binding {
@@ -3987,6 +4068,7 @@ impl ShellOwner {
         )>,
         codex_resume: Option<CodexResume>,
         special: Option<SpecialLaunch>,
+        activity: LaunchActivity,
     ) -> Result<()> {
         ensure!(!self.closing, "Runtime is shutting down");
         let profile = options.launch.profile;
@@ -4575,7 +4657,7 @@ impl ShellOwner {
             worker.restore_shell_input(input);
         }
         let time = now();
-        let commit = sessions::start_run(
+        let commit = sessions::start_run_with_activity(
             &mut self.connection,
             &command(
                 format!("runtime-start-{run_id}"),
@@ -4592,6 +4674,7 @@ impl ShellOwner {
                 now: time,
             },
             time,
+            activity.timestamp(time),
         );
         let commit = match commit {
             Ok(commit) => commit,
@@ -7414,10 +7497,16 @@ impl ShellOwner {
         if !Path::new(cwd).is_dir() {
             return Ok(());
         }
-        self.commit_cwd(id, cwd, events)
+        self.commit_cwd(id, cwd, events, LaunchActivity::Record)
     }
 
-    fn commit_cwd(&mut self, id: &str, cwd: &str, events: &mut Vec<OwnerEvent>) -> Result<()> {
+    fn commit_cwd(
+        &mut self,
+        id: &str,
+        cwd: &str,
+        events: &mut Vec<OwnerEvent>,
+        activity: LaunchActivity,
+    ) -> Result<()> {
         let Some(session) = self.session(id)? else {
             return Ok(());
         };
@@ -7426,7 +7515,7 @@ impl ShellOwner {
         }
         let time = now();
         let token = (self.next_id)();
-        let commit = sessions::update_cwd(
+        let commit = sessions::update_cwd_with_activity(
             &mut self.connection,
             &command(
                 format!("runtime-cwd-{id}-{time}-{token}"),
@@ -7437,6 +7526,7 @@ impl ShellOwner {
             cwd,
             time,
             time,
+            activity.timestamp(time),
         )?;
         events.push(OwnerEvent::Domain(commit));
         Ok(())
@@ -7607,19 +7697,33 @@ impl ShellOwner {
             }
             return Ok(());
         }
-        let commit = sessions::finish_run(
-            &mut self.connection,
-            &command(
-                format!("{prefix}-{run}"),
-                "session.run-exit",
-                format!("{hash}:{run}:{pid}"),
-            ),
-            &run,
-            i64::from(status.exit_code),
-            status.signal.map(i64::from),
-            time,
-            time,
-        )?;
+        let command = command(
+            format!("{prefix}-{run}"),
+            "session.run-exit",
+            format!("{hash}:{run}:{pid}"),
+        );
+        let exit_code = i64::from(status.exit_code);
+        let signal = status.signal.map(i64::from);
+        let commit = if shutdown {
+            sessions::finish_run_on_shutdown(
+                &mut self.connection,
+                &command,
+                &run,
+                exit_code,
+                signal,
+                time,
+            )?
+        } else {
+            sessions::finish_run(
+                &mut self.connection,
+                &command,
+                &run,
+                exit_code,
+                signal,
+                time,
+                time,
+            )?
+        };
         events.push(OwnerEvent::Domain(commit));
         if storage_ended {
             self.set_work_status(id, events, |_| Some("exited"))?;
@@ -8872,6 +8976,7 @@ mod provider_tests {
                 TerminalOptions::new(80, 24, 7, 14),
                 plan,
                 target.source_id,
+                LaunchActivity::Record,
             )?;
             Ok(Scope {
                 profile: LaunchProfile::ClaudeCode,
@@ -9408,15 +9513,33 @@ mod provider_tests {
         let blocked_directory = root.path().join("provider-hooks");
         fs::write(&blocked_directory, "")?;
         let failure = owner
-            .launch_claude(session.into(), terminal, plan(), None)
+            .launch_claude(
+                session.into(),
+                terminal,
+                plan(),
+                None,
+                LaunchActivity::Record,
+            )
             .unwrap_err();
         assert!(failure.downcast_ref::<HookSetup>().is_some());
         assert!(!owner.has_shell_run(session)?);
         fs::remove_file(blocked_directory)?;
-        owner.launch_claude(session.into(), terminal, plan(), None)?;
+        owner.launch_claude(
+            session.into(),
+            terminal,
+            plan(),
+            None,
+            LaunchActivity::Record,
+        )?;
         assert!(
             owner
-                .launch_claude(session.into(), terminal, plan(), None)
+                .launch_claude(
+                    session.into(),
+                    terminal,
+                    plan(),
+                    None,
+                    LaunchActivity::Record
+                )
                 .is_err()
         );
         let scope = Scope {
@@ -9701,7 +9824,13 @@ mod provider_tests {
         ]
         .into();
         owner.provider_environment = Some(Default::default());
-        owner.launch_claude(session.into(), terminal, default_login, None)?;
+        owner.launch_claude(
+            session.into(),
+            terminal,
+            default_login,
+            None,
+            LaunchActivity::Record,
+        )?;
         assert_eq!(
             owner.agent_hud(session, root.path())?["hud"]["defaultAccountUsage"],
             false
@@ -9874,7 +10003,13 @@ mod provider_tests {
             .claude_binding(session)?
             .context("existing provider binding")?;
         assert!(binding.resumable);
-        owner.launch_claude(session.into(), terminal, plan(), Some(&binding))?;
+        owner.launch_claude(
+            session.into(),
+            terminal,
+            plan(),
+            Some(&binding),
+            LaunchActivity::Record,
+        )?;
         let resume = Scope {
             profile: LaunchProfile::ClaudeCode,
             session_id: session.into(),
@@ -9962,8 +10097,16 @@ mod provider_tests {
         while owner.has_shell_worker(session) && Instant::now() < deadline {
             owner.poll(Duration::from_millis(25))?;
         }
-        let binding = owner.claude_binding(session)?.context("confirmed binding")?;
-        owner.launch_claude(session.into(), terminal, plan(), Some(&binding))?;
+        let binding = owner
+            .claude_binding(session)?
+            .context("confirmed binding")?;
+        owner.launch_claude(
+            session.into(),
+            terminal,
+            plan(),
+            Some(&binding),
+            LaunchActivity::Record,
+        )?;
         let unconfirmed = Scope {
             profile: LaunchProfile::ClaudeCode,
             session_id: session.into(),
@@ -10003,7 +10146,13 @@ mod provider_tests {
         assert!(!owner.change_claude_restore(session, ClaudeRestore::Retry)?);
         let binding = owner.claude_binding(session)?.context("retried binding")?;
         fs::write(&executable, "#!/bin/sh\nexit 23\n")?;
-        owner.launch_claude(session.into(), terminal, plan(), Some(&binding))?;
+        owner.launch_claude(
+            session.into(),
+            terminal,
+            plan(),
+            Some(&binding),
+            LaunchActivity::Record,
+        )?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut failure_seen = false;
         while owner.has_shell_worker(session) && Instant::now() < deadline {

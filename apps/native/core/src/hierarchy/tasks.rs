@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use super::{
     HierarchyIds, HierarchyResult, Task, Workspace,
     navigation::{
-        activate_task_in_transaction, preferred_task, read_created_path, read_hierarchy,
-        read_navigation, register_window, restore_navigation_in_transaction,
+        activate_task_in_transaction, preferred_scene, preferred_task, read_created_path,
+        read_hierarchy, read_navigation, register_window, restore_navigation_in_transaction,
+        settle_departing_scene_pending,
     },
 };
 use crate::storage::{CommandMetadata, DomainEventInput, execute};
@@ -425,6 +426,8 @@ pub fn select_task(
 ) -> Result<HierarchyResult> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     register_window(&tx, &input.window_id, input.now)?;
+    let next_scene_id = preferred_scene(&tx, &input.window_id, &input.task_id)?;
+    settle_departing_scene_pending(&tx, &input.window_id, next_scene_id.as_deref())?;
     activate_task_in_transaction(&tx, &input.window_id, &input.task_id, input.now)?;
     let result = read_hierarchy(&tx, &input.window_id)?;
     tx.commit()?;

@@ -142,6 +142,7 @@ exec /bin/cat > "$CAPTURE_FILE"
             )),
             None,
             None,
+            LaunchActivity::Record,
         )?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.owner.shells[session].emitted_output && Instant::now() < deadline {

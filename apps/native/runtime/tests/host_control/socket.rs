@@ -2379,6 +2379,7 @@ fn pending_input_cli_protects_and_replaces_drafts_in_shell_and_claude() -> Resul
                     subscription_role: None,
                 },
                 None,
+                crate::owner::LaunchActivity::Record,
             )?;
         } else {
             harness.owner.launch(

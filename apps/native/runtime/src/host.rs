@@ -44,7 +44,7 @@ use crate::{
     environment_runtime::{self, EnvironmentTarget, WorktreeExpectation},
     history_worker::{HistoryReply, HistoryRequest, HistoryWorker},
     host_control::{ControlServer, RescueDelivery, RescuePrompt},
-    owner::{ClaudeForkRebuild, DshLaunch, HandoffSource, OwnerEvent, ShellOwner},
+    owner::{ClaudeForkRebuild, DshLaunch, HandoffSource, LaunchActivity, OwnerEvent, ShellOwner},
     protocol::{
         ClaudeModelCatalogReply, ClaudeModelCatalogResult, ClaudeModelPreferencesReply,
         ClaudeRoleAssignmentsReply, ProviderSettingsReply, ProviderSettingsResult,
@@ -3253,6 +3253,7 @@ mod viewport_tests {
 }
 
 struct LaunchRetry {
+    activity: LaunchActivity,
     workspace_id: String,
     validated: bool,
     recovering: bool,
@@ -4788,9 +4789,56 @@ fn run_writable(
         "默认",
         now(),
     )?;
+    let mut owner = ShellOwner::new(connection, ownership, id)?;
+    let (sessions, clean_exit) = match run_writable_domain(
+        options,
+        incoming,
+        send,
+        shutdown_requested,
+        data_root.clone(),
+        recovery_request,
+        generation,
+        wiring,
+        live_services,
+        hierarchy,
+        &history,
+        &mut owner,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => (Err(error), false),
+    };
+    // The command loop has stopped. Commit all remaining input before any exit backup.
+    if let Err(error) = owner.control_storage().execute(
+        "UPDATE session_canvas_memberships
+         SET last_user_interaction_seq = pending_user_interaction_seq,
+             pending_user_interaction_seq = 0
+         WHERE pending_user_interaction_seq > 0",
+        [],
+    ) {
+        eprintln!("[session-order] Could not settle pending interactions at shutdown: {error:#}");
+    }
+    let backup = clean_exit.then(|| owner.backup_for_clean_exit(&data_root));
+    drop(owner);
+    shutdown_result(sessions, backup)
+}
+
+fn run_writable_domain(
+    options: LaunchOptions,
+    incoming: Receiver<Command>,
+    send: &async_channel::Sender<Event>,
+    shutdown_requested: &OnceLock<bool>,
+    data_root: PathBuf,
+    recovery_request: &mut Option<String>,
+    generation: &str,
+    wiring: &mut RuntimeWiring,
+    live_services: bool,
+    hierarchy: HierarchyResult,
+    history: &HistoryWorker,
+    owner: &mut ShellOwner,
+) -> Result<(Result<()>, bool)> {
+    let window_id = MAIN_WINDOW_ID;
     let mut scene_id = hierarchy.scene.as_ref().map(|scene| scene.id.clone());
     let mut active_task = hierarchy.task.as_ref().map(|task| task.id.clone());
-    let mut owner = ShellOwner::new(connection, ownership, id)?;
     owner.rollback_interrupted_catalog_loads()?;
     owner.provider_environment = wiring.fixtures.provider_environment.take();
     owner.dsh_session_root = wiring
@@ -4851,9 +4899,9 @@ fn run_writable(
             startup_deferred.insert(session_id);
         }
     }
-    let graph = active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+    let graph = active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
     let mut focused_session = graph["focusedSessionId"].as_str().map(str::to_owned);
-    let mut pending_launch = unstarted_sessions(&owner, &graph, &sessions)?;
+    let mut pending_launch = unstarted_sessions(owner, &graph, &sessions)?;
     pending_launch.retain(|id| !startup_deferred.contains(id));
     let mut foreground_sessions: HashSet<_> = launchable_ids(&graph).map(str::to_owned).collect();
     let mut deferred_recovery = HashSet::new();
@@ -4874,14 +4922,15 @@ fn run_writable(
     let mut terminal_layouts = HashMap::new();
     let mut next_workspace_poll = Instant::now() + WORKSPACE_POLL_INTERVAL;
     if let Some(workspace_id) = &active_workspace {
-        checks.request(&owner, workspace_id)?;
+        checks.request(owner, workspace_id)?;
     }
     for (session_id, workspace_id, recovering, fresh_codex) in startup_restores {
         if !pending_launch.contains(&session_id) {
-            checks.request(&owner, &workspace_id)?;
+            checks.request(owner, &workspace_id)?;
             launch_retries.insert(
                 session_id,
                 LaunchRetry {
+                    activity: LaunchActivity::Preserve,
                     workspace_id,
                     recovering,
                     validated: false,
@@ -4908,7 +4957,7 @@ fn run_writable(
         .map(|task| owner.scenes(&task.id))
         .transpose()?
         .unwrap_or_default();
-    send_sidebar(&owner, window_id, send)?;
+    send_sidebar(owner, window_id, send)?;
     let ready_event = Event::Ready {
         hierarchy,
         scenes,
@@ -5057,7 +5106,7 @@ fn run_writable(
         // Neither a second action nor ordinary writes join the new workspace.
         for command in incoming.try_iter() {
             match command {
-                Command::Shutdown => return Ok(()),
+                Command::Shutdown => return Ok((Ok(()), false)),
                 Command::DatabaseRecovery { request_id, .. } => recovery_result(
                     send,
                     DatabaseRecoveryResult::failed(
@@ -5149,19 +5198,19 @@ fn run_writable(
         let now = Instant::now();
         if now >= next_active_check {
             if let Some(workspace_id) = &active_workspace {
-                checks.request(&owner, workspace_id)?;
+                checks.request(owner, workspace_id)?;
             }
             next_active_check = now + active_path_interval(active_path_invalid);
         }
         if now >= next_workspace_poll {
             for workspace_id in owner.workspace_path_poll_targets()? {
-                if let Err(error) = checks.request(&owner, &workspace_id) {
+                if let Err(error) = checks.request(owner, &workspace_id) {
                     eprintln!("[workspace-path:{workspace_id}] {error:#}");
                 }
             }
             next_workspace_poll = now + WORKSPACE_POLL_INTERVAL;
         }
-        let completed_checks = checks.poll(&mut owner);
+        let completed_checks = checks.poll(owner);
         let path_checked = !completed_checks.is_empty();
         let mut paths_changed = false;
         for completion in completed_checks {
@@ -5194,11 +5243,12 @@ fn run_writable(
                 .collect();
             for session_id in retries {
                 let retry = launch_retries.remove(&session_id).expect("checked retry");
+                startup_order.remove(&session_id);
                 claude_launch_targets.remove(&session_id);
                 failed_launches.insert(
                     session_id.clone(),
                     report_session_launch_failure(
-                        &mut owner,
+                        owner,
                         send,
                         &session_id,
                         retry.recovering,
@@ -5218,6 +5268,7 @@ fn run_writable(
                     .collect();
                 for id in failed {
                     pending_launch.remove(&id);
+                    startup_order.remove(&id);
                     claude_launch_targets.remove(&id);
                     let rebuilding = owner.has_shell_run(&id)?;
                     let message = match owner.session(&id)? {
@@ -5230,7 +5281,7 @@ fn run_writable(
                         _ => workspace_path_error(&state),
                     };
                     let failure = report_session_launch_failure(
-                        &mut owner, send, &id, rebuilding, false, message,
+                        owner, send, &id, rebuilding, false, message,
                     )?;
                     failed_launches.insert(id, failure);
                 }
@@ -5282,7 +5333,7 @@ fn run_writable(
         let changes: Vec<_> = environment_changes.keys().cloned().collect();
         for session_id in changes {
             let change = environment_changes.get_mut(&session_id).unwrap();
-            match change.advance(&mut owner, window_id) {
+            match change.advance(owner, window_id) {
                 Ok(EnvironmentProgress::Pending) => {}
                 Ok(EnvironmentProgress::Stopping) => {
                     send.send_blocking(Event::Recovery {
@@ -5312,7 +5363,7 @@ fn run_writable(
                 }
                 Err(error) => {
                     let stopped = matches!(change.phase, EnvironmentPhase::Stopping { .. });
-                    let reason = change.rollback(&mut owner, false, &error)?;
+                    let reason = change.rollback(owner, false, &error)?;
                     if stopped && change.operation.previous_state == "ready" {
                         change.phase = EnvironmentPhase::Launching {
                             failure: Some(reason),
@@ -5465,7 +5516,7 @@ fn run_writable(
                     continue;
                 }
                 match prepare_launch(
-                    &owner,
+                    owner,
                     &options,
                     &session_id,
                     if environment_changes.contains_key(&session_id) {
@@ -5524,12 +5575,7 @@ fn run_writable(
         let mut started_shell = false;
         for (session_id, launch, approval) in completed_launches {
             if let Some(approval) = &approval
-                && !approval.is_current(
-                    &owner,
-                    &session_id,
-                    &catalog_loads,
-                    &environment_changes,
-                )?
+                && !approval.is_current(owner, &session_id, &catalog_loads, &environment_changes)?
             {
                 // Leave the launch queued so preparation can use the current card state.
                 continue;
@@ -5601,8 +5647,9 @@ fn run_writable(
                         .get(&session_id)
                         .map(|change| change.operation.operation_id.clone()),
                 };
-                if approval.is_current(&owner, &session_id, &catalog_loads, &environment_changes)?
-                    && let Some(job) = claude_background::job_for_resume(&plan.launch.launch, target)
+                if approval.is_current(owner, &session_id, &catalog_loads, &environment_changes)?
+                    && let Some(job) =
+                        claude_background::job_for_resume(&plan.launch.launch, target)
                     && (approval.catalog_revision.is_some()
                         || approval.environment_operation.is_some()
                         || !owner.claude_restore_will_rebuild(
@@ -5629,9 +5676,17 @@ fn run_writable(
             skip_claude_continuation.remove(&session_id);
             pending_launch.remove(&session_id);
             startup_deferred.remove(&session_id);
-            startup_order.remove(&session_id);
+            let automatic_startup = startup_order.remove(&session_id).is_some();
             let rebuilding = recovering.remove(&session_id).is_some();
             let retry = launch_retries.remove(&session_id);
+            let activity = retry.as_ref().map_or(
+                if automatic_startup {
+                    LaunchActivity::Preserve
+                } else {
+                    LaunchActivity::Record
+                },
+                |retry| retry.activity,
+            );
             let fresh_codex = retry.as_ref().is_some_and(|retry| retry.fresh_codex);
             let rebuilding = match retry {
                 Some(retry) => retry.recovering,
@@ -5645,16 +5700,14 @@ fn run_writable(
             let mut waits_for_identity = resume.is_some();
             let mut uses_recovery_slot = resume.is_some();
             let result = launch.and_then(|launch| match launch {
-                PreparedLaunch::Shell(directory) => {
-                    owner.set_shell_launch_directory(&session_id, &directory)?;
-                    launch_shell(
-                        &mut owner,
-                        &options,
-                        &session_id,
-                        directory,
-                        &terminal_layouts,
-                    )
-                }
+                PreparedLaunch::Shell(directory) => launch_shell(
+                    owner,
+                    &options,
+                    &session_id,
+                    directory,
+                    &terminal_layouts,
+                    activity,
+                ),
                 PreparedLaunch::ClaudeCode {
                     launch,
                     fork_source,
@@ -5675,6 +5728,7 @@ fn run_writable(
                             terminal,
                             launch,
                             source_id,
+                            activity,
                         );
                     }
                     if let Some(revision) = catalog_revision {
@@ -5702,13 +5756,20 @@ fn run_writable(
                             binding,
                             rebuild,
                             continuation.map(|plan| plan.target_transcript_path),
+                            activity,
                         );
                     }
                     ensure!(
                         rebuild.is_none(),
                         "Fork rebuild lost its bound restore target"
                     );
-                    owner.launch_claude(session_id.clone(), terminal, launch, binding.as_ref())
+                    owner.launch_claude(
+                        session_id.clone(),
+                        terminal,
+                        launch,
+                        binding.as_ref(),
+                        activity,
+                    )
                 }
                 PreparedLaunch::Antigravity(launch, permission) => {
                     waits_for_identity = launch.mode.conversation_id().is_some();
@@ -5726,6 +5787,7 @@ fn run_writable(
                         launch,
                         permission,
                         false,
+                        activity,
                     )?;
                     antigravity_stagger.record_launch(session_id.clone(), Instant::now());
                     Ok(())
@@ -5738,7 +5800,7 @@ fn run_writable(
                         .copied()
                         .unwrap_or_else(default_terminal_options);
                     owner
-                        .launch_dsh(&session_id, terminal, &data_root, launch, false)
+                        .launch_dsh(&session_id, terminal, &data_root, launch, false, activity)
                         .map(|_| ())
                 }
                 PreparedLaunch::CodexFork => {
@@ -5747,7 +5809,7 @@ fn run_writable(
                         .get(&session_id)
                         .copied()
                         .unwrap_or_else(default_terminal_options);
-                    owner.launch_codex_fork(&session_id, terminal, &data_root)
+                    owner.launch_codex_fork(&session_id, terminal, &data_root, activity)
                 }
                 PreparedLaunch::Codex(launch, resume) => {
                     waits_for_identity = resume.is_some();
@@ -5757,7 +5819,7 @@ fn run_writable(
                         .copied()
                         .unwrap_or_else(default_terminal_options);
                     owner
-                        .launch_codex(&session_id, terminal, launch, resume, false)
+                        .launch_codex(&session_id, terminal, launch, resume, false, activity)
                         .map(|_| ())
                 }
             });
@@ -5801,7 +5863,7 @@ fn run_writable(
                             )?;
                             environment_changes.remove(&session_id);
                         } else {
-                            let reason = change.rollback(&mut owner, true, &error)?;
+                            let reason = change.rollback(owner, true, &error)?;
                             graph_dirty = true;
                             if change.operation.previous_state == "ready" {
                                 change.phase = EnvironmentPhase::Launching {
@@ -5822,7 +5884,7 @@ fn run_writable(
                     pending_input.retain(|input| input.session_id != session_id);
                     let recovering = rebuilding && error.downcast_ref::<HookSetup>().is_none();
                     let failure = report_session_launch_failure(
-                        &mut owner,
+                        owner,
                         send,
                         &session_id,
                         recovering,
@@ -5862,7 +5924,7 @@ fn run_writable(
                         );
                         if pending.record_on_match
                             && record_terminal_interaction(
-                                &mut owner,
+                                owner,
                                 session_id,
                                 "submit",
                                 pending.defer_ordering,
@@ -5902,7 +5964,7 @@ fn run_writable(
                         .is_some_and(|state| state.status == "valid")
                 {
                     if send_input(
-                        &mut owner,
+                        owner,
                         input,
                         &mut shell_promotions,
                         &mut shell_submissions,
@@ -5917,7 +5979,7 @@ fn run_writable(
                 }
             }
         }
-        if let Err(error) = wiring.poll_egress(&mut owner) {
+        if let Err(error) = wiring.poll_egress(owner) {
             send.send_blocking(Event::Diagnostic(format!("Egress recheck: {error:#}")))?;
         }
         let time_zone_changed = time_zone_changes.try_iter().last().is_some();
@@ -5925,14 +5987,13 @@ fn run_writable(
             if time_zone_changed {
                 live.next_check = Instant::now();
             }
-            let (replies, stopped) = match live.poll(&mut owner, wiring.claude_accounts.as_ref()) {
+            let (replies, stopped) = match live.poll(owner, wiring.claude_accounts.as_ref()) {
                 Ok(Some(result)) => (live.replies(result), false),
                 Ok(None) => (Vec::new(), false),
                 Err(error) => (live.replies(Err(error)), true),
             };
             if !replies.is_empty() {
-                let graph =
-                    active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                let graph = active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                 for reply in replies {
                     send.send_blocking(with_graph_projection(reply, graph.clone()))?;
                 }
@@ -5945,7 +6006,7 @@ fn run_writable(
             for (request_id, state) in accounts.replies.try_iter() {
                 let reply = wiring_result("claudeAccountsResult", request_id, Ok(json!(state)));
                 let projection =
-                    active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                    active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                 send.send_blocking(with_graph_projection(reply, projection))?;
             }
         }
@@ -5980,13 +6041,13 @@ fn run_writable(
                         request_id,
                         crate::claude_accounts::ClaudeAccountCommand::List,
                         send,
-                        || active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred),
+                        || active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred),
                     )?;
                     continue;
                 }
                 Command::ClaudeAccountCommand { request_id, action } => {
                     wiring.send_claude_account(request_id, action, send, || {
-                        active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)
+                        active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)
                     })?;
                     continue;
                 }
@@ -6025,7 +6086,7 @@ fn run_writable(
                 }) {
                     let reply = wiring_result("warmSessionCacheResult", request, Err(error));
                     let projection =
-                        active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                        active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                     send.send_blocking(with_graph_projection(reply, projection))?;
                 }
                 continue;
@@ -6039,7 +6100,7 @@ fn run_writable(
                     continue;
                 }
                 let result = start_context_rescue(
-                    &mut owner,
+                    owner,
                     &data_root,
                     generation,
                     window_id,
@@ -6062,7 +6123,7 @@ fn run_writable(
                                 .as_str()
                                 .context("Rescue card has no workspace")?
                                 .to_owned();
-                            if let Err(error) = checks.request(&owner, &workspace_id) {
+                            if let Err(error) = checks.request(owner, &workspace_id) {
                                 send.send_blocking(Event::Diagnostic(format!(
                                     "Rescue workspace validation: {error:#}"
                                 )))?;
@@ -6071,6 +6132,7 @@ fn run_writable(
                                 launch_retries.insert(
                                     prompt.session.clone(),
                                     LaunchRetry {
+                                        activity: LaunchActivity::Record,
                                         workspace_id,
                                         recovering: false,
                                         validated: false,
@@ -6087,20 +6149,16 @@ fn run_writable(
                         let result = result.map(|_| Value::Null);
                         let reply =
                             wiring_result("rescueSessionWithHandoffResult", *request_id, result);
-                        let projection = active_graph(
-                            &owner,
-                            scene_id.as_deref(),
-                            window_id,
-                            &startup_deferred,
-                        )?;
+                        let projection =
+                            active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                         send.send_blocking(with_graph_projection(reply, projection))?;
                     }
                 }
                 continue;
             }
-            if let Some(reply) = wiring.handle(&command, &data_root, Some(&mut owner)) {
+            if let Some(reply) = wiring.handle(&command, &data_root, Some(owner)) {
                 let projection =
-                    active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                    active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                 send.send_blocking(with_graph_projection(reply, projection))?;
                 continue;
             }
@@ -6188,7 +6246,7 @@ fn run_writable(
                         | Command::RetryFork { .. }
                         | Command::SelectScene { .. }
                 );
-                match navigate(&mut owner, window_id, command) {
+                match navigate(owner, window_id, command) {
                     Ok((hierarchy, disposed, action)) => {
                         let (card_action, fork_result) = match action {
                             Some(NavigationAction::Card(action)) => (Some(action), None),
@@ -6198,7 +6256,7 @@ fn run_writable(
                                 }
                                 if result["replayed"] == true {
                                     let mut graph = active_graph(
-                                        &owner,
+                                        owner,
                                         scene_id.as_deref(),
                                         window_id,
                                         &startup_deferred,
@@ -6230,7 +6288,7 @@ fn run_writable(
                                         anyhow!("Card was closed while loading the conversation");
                                     if !load.antigravity_requests.is_empty() {
                                         let projection = active_graph(
-                                            &owner,
+                                            owner,
                                             scene_id.as_deref(),
                                             window_id,
                                             &startup_deferred,
@@ -6258,7 +6316,7 @@ fn run_writable(
                                         &change.mode,
                                         Some("Card was closed during permission respawn".into()),
                                     ));
-                                    if let Err(error) = change.rollback_if_pending(&mut owner, id) {
+                                    if let Err(error) = change.rollback_if_pending(owner, id) {
                                         send.send_blocking(Event::Diagnostic(format!(
                                             "{error:#}"
                                         )))?;
@@ -6303,12 +6361,8 @@ fn run_writable(
                         scene_id = next_scene;
                         active_task = hierarchy.task.as_ref().map(|task| task.id.clone());
                         active_workspace = next_workspace;
-                        let mut graph = active_graph(
-                            &owner,
-                            scene_id.as_deref(),
-                            window_id,
-                            &startup_deferred,
-                        )?;
+                        let mut graph =
+                            active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                         let next_focus = graph["focusedSessionId"].as_str();
                         if !target_changed
                             && focused_session.as_deref() != next_focus
@@ -6320,7 +6374,7 @@ fn run_writable(
                             pending.defer_ordering = false;
                         }
                         focused_session = next_focus.map(str::to_owned);
-                        pending_launch = unstarted_sessions(&owner, &graph, &sessions)?;
+                        pending_launch = unstarted_sessions(owner, &graph, &sessions)?;
                         pending_launch.retain(|id| {
                             !startup_deferred.contains(id)
                                 && !failed_launches.contains_key(id)
@@ -6333,7 +6387,7 @@ fn run_writable(
                         if (target_changed || check_target || !pending_launch.is_empty())
                             && let Some(workspace_id) = &active_workspace
                         {
-                            checks.request(&owner, workspace_id)?;
+                            checks.request(owner, workspace_id)?;
                             launch_validated = false;
                             next_active_check =
                                 Instant::now() + active_path_interval(active_path_invalid);
@@ -6350,6 +6404,7 @@ fn run_writable(
                             launch_retries.insert(
                                 child.to_owned(),
                                 LaunchRetry {
+                                    activity: LaunchActivity::Record,
                                     workspace_id,
                                     recovering: false,
                                     validated: false,
@@ -6366,14 +6421,14 @@ fn run_writable(
                             .transpose()?
                             .unwrap_or_default();
                         if !defer_publication {
-                            send_sidebar(&owner, window_id, send)?;
+                            send_sidebar(owner, window_id, send)?;
                         }
                         if let Some((action, workspace_id)) = workspace_action {
                             if action == "relink"
                                 && let Some(workspace_id) = &workspace_id
                                 && Some(workspace_id) != active_workspace.as_ref()
                             {
-                                checks.request(&owner, workspace_id)?;
+                                checks.request(owner, workspace_id)?;
                             }
                             let workspace_id = workspace_id.or_else(|| {
                                 hierarchy
@@ -6427,7 +6482,7 @@ fn run_writable(
                     Err(error) => {
                         if fork_submission.is_some() || fork_retry.is_some() {
                             let mut graph = active_graph(
-                                &owner,
+                                owner,
                                 scene_id.as_deref(),
                                 window_id,
                                 &startup_deferred,
@@ -6515,13 +6570,13 @@ fn run_writable(
                     );
                     let workspaces = owner.workspaces()?;
                     send.send_blocking(Event::Tasks(sidebar_tasks(
-                        &owner,
+                        owner,
                         window_id,
                         &workspaces,
                     )?))?;
                     if result.is_ok() {
                         send.send_blocking(Event::Graph(active_graph(
-                            &owner,
+                            owner,
                             scene_id.as_deref(),
                             window_id,
                             &startup_deferred,
@@ -6830,10 +6885,10 @@ fn run_writable(
                             || (foreground_sessions.contains(&input.session_id)
                                 && deferred_recovery.contains(&input.session_id)))
                     {
-                        checks.request(&owner, &input.workspace_id)?;
+                        checks.request(owner, &input.workspace_id)?;
                         pending_input.push_back(input);
                     } else if send_input(
-                        &mut owner,
+                        owner,
                         input,
                         &mut shell_promotions,
                         &mut shell_submissions,
@@ -7538,12 +7593,8 @@ fn run_writable(
                             })),
                             Err(error) => Err(anyhow!("{error:#}")),
                         };
-                        let projection = active_graph(
-                            &owner,
-                            scene_id.as_deref(),
-                            window_id,
-                            &startup_deferred,
-                        )?;
+                        let projection =
+                            active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                         send.send_blocking(with_graph_projection(
                             wiring_result(
                                 if provider == "antigravity" {
@@ -7659,10 +7710,11 @@ fn run_writable(
                             history_gap: None,
                         })?;
                     }
-                    checks.request(&owner, &workspace_id)?;
+                    checks.request(owner, &workspace_id)?;
                     launch_retries.insert(
                         session_id.clone(),
                         LaunchRetry {
+                            activity: LaunchActivity::Record,
                             workspace_id,
                             recovering: matches!(change, ClaudeRestore::Retry),
                             validated: false,
@@ -7694,7 +7746,7 @@ fn run_writable(
                         continue;
                     }
                     let session_id = id.clone();
-                    match request.begin(&mut owner) {
+                    match request.begin(owner) {
                         Ok(Ok(change)) => {
                             environment_changes.insert(session_id, change);
                             graph_dirty = true;
@@ -7771,7 +7823,7 @@ fn run_writable(
                         state,
                         history_gap: None,
                     })?;
-                    match checks.request(&owner, &workspace_id) {
+                    match checks.request(owner, &workspace_id) {
                         Ok(()) => {
                             if !rebuilding {
                                 shell_submissions.remove(session_id);
@@ -7790,6 +7842,7 @@ fn run_writable(
                             launch_retries.insert(
                                 session_id.clone(),
                                 LaunchRetry {
+                                    activity: LaunchActivity::Record,
                                     workspace_id,
                                     validated: false,
                                     recovering,
@@ -7943,8 +7996,8 @@ fn run_writable(
                         frame_delivery.entry(id.clone()).or_default().viewport_dirty = true;
                     }
                     let graph =
-                        active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
-                    pending_launch = unstarted_sessions(&owner, &graph, &sessions)?;
+                        active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                    pending_launch = unstarted_sessions(owner, &graph, &sessions)?;
                     pending_launch.retain(|id| {
                         !startup_deferred.contains(id)
                             && !failed_launches.contains_key(id)
@@ -7955,7 +8008,7 @@ fn run_writable(
                     });
                     foreground_sessions = launchable_ids(&graph).map(str::to_owned).collect();
                     if let Some(workspace_id) = &active_workspace {
-                        checks.request(&owner, workspace_id)?;
+                        checks.request(owner, workspace_id)?;
                         launch_validated = false;
                     }
                     if navigation_publications.is_empty() {
@@ -8112,7 +8165,7 @@ fn run_writable(
                 }
                 CatalogReply::Project { list, mut result } => {
                     if list {
-                        annotate_project_catalog_owners(&owner, &catalog_loads, &mut result);
+                        annotate_project_catalog_owners(owner, &catalog_loads, &mut result);
                         catalog_lists.push(result);
                     } else {
                         catalog_details.push(result);
@@ -8324,7 +8377,7 @@ fn run_writable(
                 let workspace_id = owner
                     .session_workspace(&session_id)?
                     .context("Card is no longer available")?;
-                checks.request(&owner, &workspace_id)?;
+                checks.request(owner, &workspace_id)?;
                 let revision = owner.load_provider_catalog_binding(
                     &ClaudeCatalogLoad {
                         binding_id: &id(),
@@ -8350,7 +8403,7 @@ fn run_writable(
             })();
             if !matches!(attempt, Ok(None)) && !load.antigravity_requests.is_empty() {
                 let projection =
-                    active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                    active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                 for request_id in std::mem::take(&mut load.antigravity_requests) {
                     let result = match &attempt {
                         Ok(_) => Ok(json!({
@@ -8385,6 +8438,7 @@ fn run_writable(
                         launch_retries.insert(
                             session_id,
                             LaunchRetry {
+                                activity: LaunchActivity::Record,
                                 workspace_id,
                                 recovering: true,
                                 validated: false,
@@ -8543,10 +8597,11 @@ fn run_writable(
                     searches.retain(|(id, _, _)| id != &session_id);
                     copies.retain(|(_, id, _, _)| id != &session_id);
                     if let Some(workspace_id) = owner.session_workspace(&session_id)? {
-                        checks.request(&owner, &workspace_id)?;
+                        checks.request(owner, &workspace_id)?;
                         launch_retries.insert(
                             session_id,
                             LaunchRetry {
+                                activity: rebuild.activity,
                                 workspace_id,
                                 recovering: true,
                                 validated: false,
@@ -8620,7 +8675,7 @@ fn run_writable(
         let mut finished_promotions = Vec::new();
         for (id, promotion) in &mut shell_promotions {
             match promotion.advance(
-                &mut owner,
+                owner,
                 &options,
                 id,
                 &terminal_layouts,
@@ -8663,7 +8718,7 @@ fn run_writable(
                         let failure = if clearing {
                             let rebuilding = owner.has_shell_run(id)?;
                             report_session_launch_failure(
-                                &mut owner, send, id, rebuilding, false, message,
+                                owner, send, id, rebuilding, false, message,
                             )?
                         } else {
                             report_launch_failure(send, id, true, message)?
@@ -8703,7 +8758,7 @@ fn run_writable(
                 .copied()
                 .unwrap_or_else(default_terminal_options);
             match change.advance(
-                &mut owner,
+                owner,
                 &options,
                 id,
                 terminal,
@@ -8747,7 +8802,7 @@ fn run_writable(
                 }
                 Ok(PermissionProgress::RestoreFailed(error)) => {
                     if change.profile == LaunchProfile::Antigravity
-                        && let Err(rollback) = change.rollback_if_pending(&mut owner, &id)
+                        && let Err(rollback) = change.rollback_if_pending(owner, &id)
                     {
                         send.send_blocking(Event::Diagnostic(format!(
                             "rollback permission mode: {rollback:#}"
@@ -8757,7 +8812,7 @@ fn run_writable(
                 }
                 Err(error) => {
                     claude_launch_targets.remove(&id);
-                    if let Err(rollback) = change.rollback_if_pending(&mut owner, &id) {
+                    if let Err(rollback) = change.rollback_if_pending(owner, &id) {
                         send.send_blocking(Event::Diagnostic(format!(
                             "rollback permission mode: {rollback:#}"
                         )))?;
@@ -8772,7 +8827,7 @@ fn run_writable(
                     let message = format!("{error:#}");
                     let failure = if change.profile == LaunchProfile::Codex {
                         report_session_launch_failure(
-                            &mut owner,
+                            owner,
                             send,
                             &id,
                             true,
@@ -8795,7 +8850,7 @@ fn run_writable(
                 let result = result.map(|outcome| json!(outcome));
                 let reply = wiring_result("warmSessionCacheResult", request, result);
                 let projection =
-                    active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                    active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                 send.send_blocking(with_graph_projection(reply, projection))?;
                 // Detached and other subscribed windows may need the new heat as well.
                 graph_dirty = true;
@@ -8806,7 +8861,7 @@ fn run_writable(
             let failed = failed_launches.contains_key(&prompt.session)
                 || (!owner.has_shell_worker(&prompt.session)
                     && !launch_retries.contains_key(&prompt.session));
-            if let Some(delivery) = prompt.poll(&mut owner, failed, Instant::now(), self::now()) {
+            if let Some(delivery) = prompt.poll(owner, failed, Instant::now(), self::now()) {
                 let mut result = json!({
                     "sessionId": prompt.session,
                     "sceneId": created["scene"]["id"],
@@ -8828,7 +8883,7 @@ fn run_writable(
             rescues.remove(&request);
             let reply = wiring_result("rescueSessionWithHandoffResult", request, Ok(result));
             let projection =
-                active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
             send.send_blocking(with_graph_projection(reply, projection))?;
         }
         let released: Vec<_> = provider_starting
@@ -8892,7 +8947,7 @@ fn run_writable(
                         failed_launches.insert(session_id.clone(), failure);
                         EnvironmentChangeResult::rejected(reason)
                     } else {
-                        let reason = change.rollback(&mut owner, true, &anyhow!(error))?;
+                        let reason = change.rollback(owner, true, &anyhow!(error))?;
                         if change.operation.previous_state == "ready" {
                             change.phase = EnvironmentPhase::Launching {
                                 failure: Some(reason),
@@ -8902,7 +8957,7 @@ fn run_writable(
                         EnvironmentChangeResult::rejected(reason)
                     }
                 } else {
-                    change.launch_result(&owner, original_failure)?
+                    change.launch_result(owner, original_failure)?
                 };
                 send.send_blocking(change.request.reply(result))?;
                 environment_changes.remove(&session_id);
@@ -8933,8 +8988,7 @@ fn run_writable(
             .chain(provider_graph_replies)
             .chain(model_catalog_graph_replies)
         {
-            let mut graph =
-                active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+            let mut graph = active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
             graph[field] = reply?;
             let event = Event::Graph(graph);
             if navigation_publications.is_empty() {
@@ -9027,14 +9081,14 @@ fn run_writable(
                 send.send_blocking(Event::ScenesDisposed(disposed))?;
             }
             if matches!(event, Event::Navigation { .. }) {
-                send_sidebar(&owner, window_id, send)?;
+                send_sidebar(owner, window_id, send)?;
             }
             send.send_blocking(event)?;
         }
         if shutdown_requested.get().is_none()
             && navigation_publications.is_empty()
             && let Some(control) = &mut control
-            && let Some(update) = control.poll(&mut owner, window_id)
+            && let Some(update) = control.poll(owner, window_id)
         {
             // The owner has processed worker exits and older navigation publications.
             // Commit exactly one resolved path before resolving another control request.
@@ -9044,11 +9098,12 @@ fn run_writable(
                 ControlUpdate::Changed(disposed, launches) => {
                     for session in launches {
                         if let Some(workspace_id) = owner.session_workspace(&session)? {
-                            checks.request(&owner, &workspace_id)?;
+                            checks.request(owner, &workspace_id)?;
                             failed_launches.remove(&session);
                             launch_retries.insert(
                                 session,
                                 LaunchRetry {
+                                    activity: LaunchActivity::Record,
                                     workspace_id,
                                     recovering: false,
                                     validated: false,
@@ -9082,7 +9137,7 @@ fn run_writable(
                             let error = anyhow!("Card was closed while loading the conversation");
                             if !load.antigravity_requests.is_empty() {
                                 let projection = active_graph(
-                                    &owner,
+                                    owner,
                                     scene_id.as_deref(),
                                     window_id,
                                     &startup_deferred,
@@ -9110,7 +9165,7 @@ fn run_writable(
                                 &change.mode,
                                 Some("Card was closed during permission respawn".into()),
                             ));
-                            if let Err(error) = change.rollback_if_pending(&mut owner, id) {
+                            if let Err(error) = change.rollback_if_pending(owner, id) {
                                 send.send_blocking(Event::Diagnostic(format!("{error:#}")))?;
                             }
                         }
@@ -9149,8 +9204,7 @@ fn run_writable(
                 active_workspace = next_workspace;
                 active_task = hierarchy.task.as_ref().map(|item| item.id.clone());
                 scene_id = next_scene;
-                let graph =
-                    active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+                let graph = active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
                 if !target_changed
                     && focused_session.as_deref() != graph["focusedSessionId"].as_str()
                     && let Some(pending) = focused_session
@@ -9160,7 +9214,7 @@ fn run_writable(
                     pending.defer_ordering = false;
                 }
                 focused_session = graph["focusedSessionId"].as_str().map(str::to_owned);
-                pending_launch = unstarted_sessions(&owner, &graph, &sessions)?;
+                pending_launch = unstarted_sessions(owner, &graph, &sessions)?;
                 pending_launch.retain(|id| {
                     !startup_deferred.contains(id)
                         && !failed_launches.contains_key(id)
@@ -9173,7 +9227,7 @@ fn run_writable(
                 if (target_changed || !pending_launch.is_empty())
                     && let Some(workspace_id) = &active_workspace
                 {
-                    checks.request(&owner, workspace_id)?;
+                    checks.request(owner, workspace_id)?;
                     launch_validated = false;
                     next_active_check = Instant::now() + active_path_interval(active_path_invalid);
                 }
@@ -9182,7 +9236,7 @@ fn run_writable(
                     .map(|id| owner.scenes(id))
                     .transpose()?
                     .unwrap_or_default();
-                send_sidebar(&owner, window_id, send)?;
+                send_sidebar(owner, window_id, send)?;
                 send.send_blocking(Event::Navigation {
                     hierarchy,
                     scenes,
@@ -9229,8 +9283,7 @@ fn run_writable(
             || !catalog_load_errors.is_empty())
             && navigation_publications.is_empty()
         {
-            let mut graph =
-                active_graph(&owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+            let mut graph = active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
             if !provider_identity_events.is_empty() {
                 graph["providerIdentityEvents"] =
                     json!(std::mem::take(&mut provider_identity_events));
@@ -9267,7 +9320,7 @@ fn run_writable(
             graph_dirty = false;
         }
         if tasks_dirty && navigation_publications.is_empty() {
-            send_sidebar(&owner, window_id, send)?;
+            send_sidebar(owner, window_id, send)?;
             tasks_dirty = false;
         }
         views.retain(|session_id, pending| match pending.receive.try_recv() {
@@ -9327,9 +9380,9 @@ fn run_writable(
     drop(environment_changes);
     drop(wiring.live_egress.take());
     drop(control);
-    shell_promotions.retain(|id, promotion| !promotion.started_at_shutdown(&mut owner, id));
+    shell_promotions.retain(|id, promotion| !promotion.started_at_shutdown(owner, id));
     for (id, change) in permission_changes {
-        if let Err(error) = change.rollback_if_pending(&mut owner, &id) {
+        if let Err(error) = change.rollback_if_pending(owner, &id) {
             eprintln!("[permission-respawn:{id}] {error:#}");
         }
     }
@@ -9351,7 +9404,7 @@ fn run_writable(
         if !promotion.promoted {
             continue;
         }
-        let restored = promotion.restore_kind(&mut owner, &id).and_then(|()| {
+        let restored = promotion.restore_kind(owner, &id).and_then(|()| {
             // The old Shell was stopped for the handoff, not an explicit exit.
             owner.mark_shell_promotion_interrupted(&id)
         });
@@ -9365,12 +9418,10 @@ fn run_writable(
         && !sessions
             .as_ref()
             .is_err_and(|error| error.is::<crate::session::PtyShutdownIncomplete>());
-    let backup = clean_exit.then(|| owner.backup_for_clean_exit(&data_root));
-    drop(owner);
-    shutdown_result(
+    Ok((
         sessions.map(|_| ()).and(role_worker).and(provider_worker),
-        backup,
-    )
+        clean_exit,
+    ))
 }
 
 fn shutdown_result(sessions: Result<()>, backup: Option<Result<()>>) -> Result<()> {
@@ -9504,13 +9555,24 @@ impl ShellPromotion {
                         launch,
                         permission,
                         true,
+                        LaunchActivity::Record,
                     )?,
-                    PreparedLaunch::Dsh(launch) => {
-                        owner.launch_dsh(session_id, terminal, &options.data_root, launch, true)?
-                    }
-                    PreparedLaunch::Codex(launch, None) => {
-                        owner.launch_codex(session_id, terminal, launch, None, true)?
-                    }
+                    PreparedLaunch::Dsh(launch) => owner.launch_dsh(
+                        session_id,
+                        terminal,
+                        &options.data_root,
+                        launch,
+                        true,
+                        LaunchActivity::Record,
+                    )?,
+                    PreparedLaunch::Codex(launch, None) => owner.launch_codex(
+                        session_id,
+                        terminal,
+                        launch,
+                        None,
+                        true,
+                        LaunchActivity::Record,
+                    )?,
                     _ => bail!("promotion requires a fresh provider launch"),
                 };
                 self.phase = ShellPromotionPhase::Starting {
@@ -9567,8 +9629,14 @@ impl ShellPromotion {
                 let PreparedLaunch::Shell(directory) = launch else {
                     bail!("promotion rollback requires a Shell launch");
                 };
-                owner.set_shell_launch_directory(session_id, &directory)?;
-                launch_shell(owner, options, session_id, directory, terminal_layouts)?;
+                launch_shell(
+                    owner,
+                    options,
+                    session_id,
+                    directory,
+                    terminal_layouts,
+                    LaunchActivity::Record,
+                )?;
                 Ok(ShellPromotionProgress::Ready)
             }
         }
@@ -9755,7 +9823,14 @@ impl PermissionChange {
                             "AI Session permission respawn lost its binding"
                         );
                     }
-                    let run_id = owner.launch_codex(session_id, terminal, plan, resume, false)?;
+                    let run_id = owner.launch_codex(
+                        session_id,
+                        terminal,
+                        plan,
+                        resume,
+                        false,
+                        LaunchActivity::Record,
+                    )?;
                     self.phase = PermissionPhase::AwaitingIdentity {
                         run_id,
                         startup_until: self
@@ -9826,7 +9901,8 @@ impl PermissionChange {
                         target,
                         &plan.launch.launch.cwd,
                     )?
-                    && let Some(job) = claude_background::job_for_resume(&plan.launch.launch, target)
+                    && let Some(job) =
+                        claude_background::job_for_resume(&plan.launch.launch, target)
                     && let Ok(stop) = BackgroundStop::start(&plan.launch.launch, &job)
                 {
                     self.phase = PermissionPhase::StoppingClaudeBackground {
@@ -11399,7 +11475,9 @@ fn prepare_launch(
                                     json!({"permissionMode": fork.metadata["permissionMode"]});
                                 let prepare_default = || -> Result<_> {
                                     matou_native_core::provider_launch::validate_claude_fork_roles(
-                                        &data_root, &preferences, &native_role_catalog,
+                                        &data_root,
+                                        &preferences,
+                                        &native_role_catalog,
                                     )?;
                                     let mut launch = prepare(
                                         &permission,
@@ -11752,7 +11830,9 @@ fn launch_shell(
     session_id: &str,
     cwd: String,
     terminal_layouts: &HashMap<String, TerminalOptions>,
+    activity: LaunchActivity,
 ) -> Result<()> {
+    owner.set_shell_launch_directory_with_activity(session_id, &cwd, activity)?;
     let terminal = terminal_layouts
         .get(session_id)
         .copied()
@@ -11764,7 +11844,7 @@ fn launch_shell(
         options.shell_home.clone().into_os_string(),
     );
     inherited_env.insert("SHELL".into(), options.shell.clone().into_os_string());
-    owner.launch(
+    owner.launch_shell_with_activity(
         SessionOptions {
             session_id: session_id.to_owned(),
             launch: ShellLaunch {
@@ -11786,6 +11866,7 @@ fn launch_shell(
         },
         true,
         "──────── 会话已恢复 ────────",
+        activity,
     )
 }
 
@@ -13873,8 +13954,8 @@ mod tests {
                 membership(&first)?,
                 receipts
             ),
-            (Some(1), (1, 0), (0, 2), 2),
-            "the switch must apply the old Shell interaction and shutdown must retain the new one"
+            (Some(1), (1, 0), (2, 0), 2),
+            "focus must settle the first input, and shutdown must settle the next one"
         );
         Ok(())
     }

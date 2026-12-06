@@ -2,9 +2,13 @@ use super::*;
 use matou_native_core::{
     hierarchy::{
         BootstrapWindowInput, HierarchyIds, bootstrap_window,
-        canvas::{CreateShellSiblingInput, create_shell_sibling},
+        canvas::{CreateCanvasInput, CreateShellSiblingInput, create_canvas, create_shell_sibling},
         cards::{RemoveScope, RemoveSessionBranchInput, remove_branch},
-        workspaces::{CreateWorkspaceInput, create_workspace},
+        focus_session, select_scene,
+        tasks::{CreateTaskInput, SelectTaskInput, create_task, select_task},
+        workspaces::{
+            CreateWorkspaceInput, SelectWorkspaceInput, create_workspace, select_workspace,
+        },
     },
     session_graph::{
         CardSortMode, DYNAMIC_CARD_SORT_PREFERENCE_KEY, RecordInteractionInput,
@@ -118,6 +122,226 @@ fn ids(graph: &Value) -> Vec<&str> {
         .iter()
         .map(|node| node["sessionId"].as_str().unwrap())
         .collect()
+}
+
+fn create_second_canvas(db: &mut Connection) -> Result<()> {
+    create_canvas(
+        db,
+        &command("create-canvas-b"),
+        &CreateCanvasInput {
+            window_id: "window-a".into(),
+            task_id: "task-a".into(),
+            title: None,
+            navigation: Some("preserve".into()),
+            now: 4,
+        },
+        &CanvasIds {
+            scene_id: "b".into(),
+            root_node_id: "root-b".into(),
+            secondary_node_id: "node-b".into(),
+            session_id: "b-first".into(),
+            mount_id: "mount-b".into(),
+            relation_id: "relation-b".into(),
+        },
+        &CanvasMessages {
+            new_canvas: "Shell",
+            duplicate_scene_name: "Duplicate canvas",
+            workspace_path_invalid: "Unavailable workspace",
+            detached_session_must_return: "Detached session must return",
+        },
+        4,
+    )?;
+    Ok(())
+}
+
+fn record_submit(db: &mut Connection, session: &str, now: i64) -> Result<i64> {
+    let result = record_interaction(
+        db,
+        &command(&format!("submit-{session}-{now}")),
+        &RecordInteractionInput {
+            session_id: session.into(),
+            interaction_kind: "submit".into(),
+            defer_ordering: None,
+            now,
+        },
+        "Invalid interaction",
+        now,
+    )?;
+    Ok(result["sequence"].as_i64().unwrap())
+}
+
+fn interaction_sequences(db: &Connection, session: &str) -> Result<(i64, i64)> {
+    Ok(db.query_row(
+        "SELECT last_user_interaction_seq, pending_user_interaction_seq
+         FROM session_canvas_memberships WHERE session_id = ?",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+#[test]
+fn switching_canvas_settles_only_the_departing_windows_focused_card() -> Result<()> {
+    let mut db = layout_db()?;
+    seed_scene(&mut db, "a")?;
+    add_card(&mut db, "a", "a-recent", None)?;
+    add_card(&mut db, "a", "a-other-window", None)?;
+    focus_session(&mut db, "window-a", "a", "a-recent", 4, "wrong canvas")?;
+    let departing = record_submit(&mut db, "a-recent", 4)?;
+    create_second_canvas(&mut db)?;
+    assert_eq!(interaction_sequences(&db, "a-recent")?, (0, departing));
+
+    select_scene(&mut db, "window-b", "b", 5)?;
+    add_card(&mut db, "b", "b-recent", None)?;
+    focus_session(&mut db, "window-b", "b", "b-recent", 5, "wrong canvas")?;
+    let entering = record_submit(&mut db, "b-recent", 5)?;
+    focus_session(
+        &mut db,
+        "window-c",
+        "a",
+        "a-other-window",
+        5,
+        "wrong canvas",
+    )?;
+    let other_window = record_submit(&mut db, "a-other-window", 5)?;
+    let before = project_scene_graph(&db, "b", Some("window-b"))?;
+    assert_eq!(ids(&before), ["b-first", "b-recent"]);
+    let before = project_scene_graph(&db, "a", Some("window-a"))?;
+    assert_eq!(ids(&before), ["a-first", "a-recent", "a-other-window"]);
+
+    select_scene(&mut db, "window-a", "a", 6)?;
+    assert_eq!(interaction_sequences(&db, "a-recent")?, (0, departing));
+    select_scene(&mut db, "window-a", "b", 7)?;
+    assert_eq!(interaction_sequences(&db, "a-recent")?, (departing, 0));
+    let updated_at: i64 = db.query_row(
+        "SELECT updated_at FROM session_canvas_memberships WHERE session_id = 'a-recent'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(updated_at, 4);
+    assert_eq!(
+        interaction_sequences(&db, "a-other-window")?,
+        (0, other_window)
+    );
+    assert_eq!(interaction_sequences(&db, "b-recent")?, (0, entering));
+    let entered = project_scene_graph(&db, "b", Some("window-a"))?;
+    assert_eq!(ids(&entered), ["b-first", "b-recent"]);
+
+    let returned = select_scene(&mut db, "window-a", "a", 8)?;
+    assert_eq!(returned.session.unwrap().id, "a-recent");
+    let graph = project_scene_graph(&db, "a", Some("window-a"))?;
+    assert_eq!(ids(&graph), ["a-recent", "a-first", "a-other-window"]);
+    assert_eq!(interaction_sequences(&db, "a-recent")?, (departing, 0));
+    Ok(())
+}
+
+#[test]
+fn switching_task_settles_the_departing_canvas() -> Result<()> {
+    let mut db = layout_db()?;
+    seed_scene(&mut db, "a")?;
+    create_task(
+        &mut db,
+        &command("create-task-b"),
+        &CreateTaskInput {
+            window_id: "window-a".into(),
+            workspace_id: "workspace-a".into(),
+            title: Some("Other task".into()),
+            navigation: Some("preserve".into()),
+            now: 4,
+        },
+        &HierarchyIds {
+            workspace_id: "workspace-a".into(),
+            execution_context_id: "context-b".into(),
+            task_id: "task-b".into(),
+            scene_id: "b".into(),
+            root_node_id: "root-b".into(),
+            session_id: "b-first".into(),
+            mount_id: "mount-b".into(),
+        },
+        "Task",
+        "Unavailable workspace",
+        4,
+    )?;
+    let pending = record_submit(&mut db, "a-first", 5)?;
+    assert_eq!(interaction_sequences(&db, "a-first")?, (0, pending));
+    let mut selection = SelectTaskInput {
+        window_id: "window-a".into(),
+        task_id: "task-a".into(),
+        now: 6,
+    };
+    select_task(&mut db, &selection)?;
+    assert_eq!(interaction_sequences(&db, "a-first")?, (0, pending));
+    selection.task_id = "task-b".into();
+    selection.now = 7;
+    assert_eq!(select_task(&mut db, &selection)?.scene.unwrap().id, "b");
+    assert_eq!(interaction_sequences(&db, "a-first")?, (pending, 0));
+    assert_eq!(interaction_sequences(&db, "b-first")?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn switching_workspace_settles_the_departing_canvas() -> Result<()> {
+    let mut db = layout_db()?;
+    seed_scene(&mut db, "a")?;
+    seed_scene(&mut db, "b")?;
+    let departing = record_submit(&mut db, "a-first", 5)?;
+    let entering = record_submit(&mut db, "b-first", 5)?;
+    let mut selection = SelectWorkspaceInput {
+        window_id: "window-a".into(),
+        workspace_id: "workspace-a".into(),
+        now: 6,
+    };
+    select_workspace(&mut db, &selection)?;
+    assert_eq!(interaction_sequences(&db, "a-first")?, (0, departing));
+    selection.workspace_id = "workspace-b".into();
+    selection.now = 7;
+    assert_eq!(
+        select_workspace(&mut db, &selection)?.scene.unwrap().id,
+        "b"
+    );
+    assert_eq!(interaction_sequences(&db, "a-first")?, (departing, 0));
+    assert_eq!(interaction_sequences(&db, "b-first")?, (0, entering));
+    Ok(())
+}
+
+#[test]
+fn switching_card_settles_pending_and_clicks_alone_do_not_reorder() -> Result<()> {
+    let mut db = layout_db()?;
+    seed_scene(&mut db, "a")?;
+    add_card(&mut db, "a", "a-recent", None)?;
+    let graph = focus_session(&mut db, "window-a", "a", "a-recent", 4, "wrong canvas")?;
+    assert_eq!(ids(&graph), ["a-first", "a-recent"]);
+    assert_eq!(interaction_sequences(&db, "a-recent")?, (0, 0));
+    let pending = record_submit(&mut db, "a-recent", 5)?;
+    assert_eq!(interaction_sequences(&db, "a-recent")?, (0, pending));
+    let graph = focus_session(&mut db, "window-a", "a", "a-first", 6, "wrong canvas")?;
+    assert_eq!(ids(&graph), ["a-recent", "a-first"]);
+    assert_eq!(interaction_sequences(&db, "a-recent")?, (pending, 0));
+    assert_eq!(interaction_sequences(&db, "a-first")?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn failed_canvas_switch_does_not_commit_departing_interaction() -> Result<()> {
+    let mut db = layout_db()?;
+    seed_scene(&mut db, "a")?;
+    create_second_canvas(&mut db)?;
+    let pending = record_submit(&mut db, "a-first", 5)?;
+    db.execute_batch(
+        "CREATE TEMP TRIGGER reject_switch BEFORE UPDATE ON window_task_focus
+         WHEN NEW.active_scene_id = 'b'
+         BEGIN SELECT RAISE(ABORT, 'switch failed'); END;",
+    )?;
+    let error = select_scene(&mut db, "window-a", "b", 6).unwrap_err();
+    assert_eq!(error.to_string(), "switch failed");
+    assert_eq!(interaction_sequences(&db, "a-first")?, (0, pending));
+    assert_eq!(
+        matou_native_core::hierarchy::read_hierarchy(&db, "window-a")?
+            .scene
+            .unwrap()
+            .id,
+        "a"
+    );
+    Ok(())
 }
 
 #[test]
