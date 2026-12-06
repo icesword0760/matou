@@ -31,6 +31,7 @@ pub(super) struct Interactions {
 struct Pending {
     interaction: Interaction,
     responder: Responder,
+    exposed: bool,
 }
 
 enum Interaction {
@@ -44,6 +45,7 @@ impl Interactions {
         session_id: Option<&str>,
         message: &UntypedMessage,
         responder: Responder,
+        exposed: bool,
     ) -> Result<Event, AdapterError> {
         let id = format!("acp-request-{}", self.next_id);
         let (interaction, event) = match parse(session_id, message, &id) {
@@ -60,6 +62,7 @@ impl Interactions {
             Pending {
                 interaction,
                 responder,
+                exposed,
             },
         );
         Ok(event)
@@ -181,13 +184,37 @@ impl Interactions {
         for (request_id, pending) in self.pending.extract_if(.., |_, pending| {
             all || pending.responder.cancellation().is_cancelled()
         }) {
+            if pending.exposed {
+                events.push(Event::RequestResolved {
+                    request_id,
+                    outcome: RequestOutcome::Expired,
+                });
+            }
             let _ = pending
                 .responder
                 .respond_with_error(AcpError::request_cancelled());
-            events.push(Event::RequestResolved {
-                request_id,
-                outcome: RequestOutcome::Expired,
-            });
+        }
+    }
+
+    pub fn cancel_for_stop(&mut self, events: &mut Vec<Event>) {
+        for (request_id, pending) in std::mem::take(&mut self.pending) {
+            if pending.exposed {
+                events.push(Event::RequestResolved {
+                    request_id,
+                    outcome: RequestOutcome::Expired,
+                });
+            }
+            if pending.responder.cancellation().is_cancelled() {
+                let _ = pending
+                    .responder
+                    .respond_with_error(AcpError::request_cancelled());
+                continue;
+            }
+            let value = match pending.interaction {
+                Interaction::Permission(_) => permission_cancelled(),
+                Interaction::Form(_) => form_cancelled(),
+            };
+            let _ = pending.responder.respond(value);
         }
     }
 }

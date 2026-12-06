@@ -15,9 +15,10 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo, Responder,
         schema::{
-            CLIENT_METHOD_NAMES, ClientCapabilities, ContentBlock, ElicitationCapabilities,
-            ElicitationFormCapabilities, Implementation, InitializeRequest, InitializeResponse,
-            PromptRequest, PromptResponse, SessionNotification, StopReason, TextContent,
+            CLIENT_METHOD_NAMES, CancelNotification, ClientCapabilities, ContentBlock,
+            ElicitationCapabilities, ElicitationFormCapabilities, Implementation,
+            InitializeRequest, InitializeResponse, PromptRequest, PromptResponse,
+            SessionNotification, StopReason, TextContent,
         },
     },
 };
@@ -36,6 +37,7 @@ use super::{
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 128;
 const MAX_DIAGNOSTICS: usize = 64;
@@ -52,6 +54,8 @@ pub struct AntigravityAdapter {
     diagnostics: VecDeque<AcpDiagnostic>,
     terminal_error: Option<AdapterError>,
     ready_pending: bool,
+    cancel: Option<CancelPhase>,
+    buffered: Vec<EventEnvelope>,
 }
 
 impl AntigravityAdapter {
@@ -73,6 +77,8 @@ impl AntigravityAdapter {
             diagnostics: VecDeque::new(),
             terminal_error: None,
             ready_pending: false,
+            cancel: None,
+            buffered: Vec::new(),
         }
     }
 
@@ -96,7 +102,8 @@ impl AntigravityAdapter {
         let timeout = self.startup_timeout;
         let (started, startup) = mpsc::sync_channel(1);
         let (events, received) = mpsc::channel();
-        let (commands, incoming_commands) = async_channel::bounded(1);
+        // A stop can immediately follow a prompt, before the bridge dequeues it.
+        let (commands, incoming_commands) = async_channel::bounded(2);
         let (stop, shutdown) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("matou-antigravity-acp".into())
@@ -240,6 +247,13 @@ impl AntigravityAdapter {
                 false,
             ));
         }
+        if self.cancel.is_some() {
+            return Err(failure(
+                "request_not_pending",
+                "The ACP session is stopping",
+                false,
+            ));
+        }
         if let Some(error) = &self.terminal_error {
             return Err(error.clone());
         }
@@ -265,8 +279,15 @@ impl AntigravityAdapter {
                     .as_ref()
                     .filter(|session| session.is_opened())
                     .map(Session::id);
-                match self.interactions.register(id, &message, responder) {
-                    Ok(event) => events.push(event),
+                match self
+                    .interactions
+                    .register(id, &message, responder, self.cancel.is_none())
+                {
+                    Ok(event) => match self.cancel {
+                        None => events.push(event),
+                        Some(CancelPhase::Sent) => self.interactions.cancel_for_stop(&mut events),
+                        _ => {}
+                    },
                     Err(error) => {
                         self.retain_diagnostic(message);
                         events.push(ConversationEvent::Error {
@@ -277,6 +298,11 @@ impl AntigravityAdapter {
                     }
                 }
             }
+            WireEvent::CancelSent if self.cancel == Some(CancelPhase::Requested) => {
+                self.cancel = Some(CancelPhase::Sent);
+                self.interactions.cancel_for_stop(&mut events);
+            }
+            WireEvent::CancelSent => {}
             WireEvent::Notification(message) => {
                 let handled = self.session.as_mut().is_some_and(|session| {
                     if message.method() != "session/update"
@@ -305,6 +331,9 @@ impl AntigravityAdapter {
                         WireEvent::Opened => session.opened(&mut events),
                         WireEvent::PromptStarted(text) => session.begin_prompt(text, &mut events),
                         WireEvent::PromptFinished(reason) => {
+                            if self.cancel.is_some() && reason.is_err() {
+                                self.cancel = Some(CancelPhase::Failed);
+                            }
                             self.interactions.expire(true, &mut events);
                             session.finish_prompt(reason, &mut events)
                         }
@@ -334,6 +363,7 @@ enum BridgeCommand {
         reply: SyncSender<Result<OpenedSession, AdapterError>>,
     },
     Prompt(String),
+    Cancel,
 }
 
 enum WireEvent {
@@ -343,6 +373,7 @@ enum WireEvent {
     Opened,
     PromptStarted(String),
     PromptFinished(Result<StopReason, AdapterError>),
+    CancelSent,
     Failed(AdapterError),
 }
 
@@ -470,6 +501,15 @@ async fn run_connection(
                             }
                             let _ = reply.send(result);
                         }
+                        BridgeCommand::Cancel => {
+                            let id = session_id
+                                .as_ref()
+                                .ok_or_else(|| worker_gone("ACP session is not open"))?;
+                            connection
+                                .send_notification(CancelNotification::new(id.clone()))
+                                .map_err(worker_gone)?;
+                            let _ = events.send(WireEvent::CancelSent);
+                        }
                         BridgeCommand::Prompt(text) => {
                             let id = session_id
                                 .as_ref()
@@ -567,10 +607,24 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
-        if input.intent != SendIntent::NewTurn || !input.attachments.is_empty() {
-            return Err(AdapterError::unsupported(
-                "ACP supports only new text prompts in this batch",
-            ));
+        match input.intent {
+            SendIntent::SteerCurrent => {
+                return Err(AdapterError::unsupported(
+                    "This ACP agent does not declare current-turn steering",
+                ));
+            }
+            SendIntent::QueueNext => {
+                return Err(AdapterError::unsupported(
+                    "ACP next-turn queueing is unavailable",
+                ));
+            }
+            SendIntent::NewTurn => {}
+        }
+        if !input.attachments.is_empty() {
+            return Err(AdapterError::unsupported("ACP prompt attachments"));
+        }
+        if self.cancel.is_some() {
+            return Err(stop_unconfirmed("ACP has not confirmed the stop"));
         }
         if input.text.trim().is_empty() {
             return Err(failure(
@@ -626,14 +680,50 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.prompt_pending)
-        {
-            return Err(AdapterError::unsupported("ACP session/cancel"));
+        let active = self.has_active_operations();
+        self.buffer_events(Duration::ZERO).map_err(|error| {
+            if active {
+                stop_unconfirmed(error)
+            } else {
+                error
+            }
+        })?;
+        if self.cancel == Some(CancelPhase::Failed) {
+            return Err(stop_unconfirmed(
+                "ACP rejected the active prompt without confirming cancellation",
+            ));
         }
-        Ok(())
+        if !self.has_active_operations() {
+            self.cancel = None;
+            return Ok(());
+        }
+        if self.cancel.is_none() {
+            self.cancel = Some(CancelPhase::Requested);
+            if let Err(error) = self.queue(BridgeCommand::Cancel) {
+                self.cancel = Some(CancelPhase::Failed);
+                return Err(stop_unconfirmed(error));
+            }
+        }
+
+        let deadline = Instant::now() + CANCEL_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(stop_unconfirmed(
+                    "ACP did not return a terminal response after session/cancel",
+                ));
+            }
+            self.buffer_events(remaining).map_err(stop_unconfirmed)?;
+            if self.cancel == Some(CancelPhase::Failed) {
+                return Err(stop_unconfirmed(
+                    "ACP rejected the active prompt without confirming cancellation",
+                ));
+            }
+            if !self.has_active_operations() {
+                self.cancel = None;
+                return Ok(());
+            }
+        }
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
@@ -656,6 +746,8 @@ impl Adapter for AntigravityAdapter {
     fn shutdown(&mut self) -> Result<(), AdapterError> {
         self.terminal_error = None;
         self.ready_pending = false;
+        self.cancel = None;
+        self.buffered.clear();
         self.diagnostics.clear();
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown()?;
@@ -668,6 +760,34 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
+        if !self.buffered.is_empty() {
+            return Ok(std::mem::take(&mut self.buffered));
+        }
+        self.poll_wire(timeout)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelPhase {
+    Requested,
+    Sent,
+    Failed,
+}
+
+impl AntigravityAdapter {
+    fn has_active_operations(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(Session::has_active_operations)
+    }
+
+    fn buffer_events(&mut self, timeout: Duration) -> Result<(), AdapterError> {
+        let events = self.poll_wire(timeout)?;
+        self.buffered.extend(events);
+        Ok(())
+    }
+
+    fn poll_wire(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
         let Some(worker) = &self.worker else {
             return Ok(Vec::new());
         };
@@ -717,9 +837,7 @@ impl Adapter for AntigravityAdapter {
         self.expire_interactions(false, &mut envelopes);
         Ok(envelopes)
     }
-}
 
-impl AntigravityAdapter {
     fn expire_interactions(&mut self, all: bool, envelopes: &mut Vec<EventEnvelope>) {
         if let Some(session) = &mut self.session {
             let mut events = Vec::new();
@@ -727,6 +845,10 @@ impl AntigravityAdapter {
             envelopes.extend(events.into_iter().map(|event| session.envelope(event)));
         }
     }
+}
+
+fn stop_unconfirmed(error: impl ToString) -> AdapterError {
+    failure("stop_unconfirmed", error, true)
 }
 
 fn stale_generation() -> AdapterError {

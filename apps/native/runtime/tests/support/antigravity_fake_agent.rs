@@ -1,6 +1,7 @@
 use std::{
     env,
     io::{self, Write},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -10,6 +11,7 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema::*},
 };
 use serde_json::json;
+use tokio::sync::oneshot;
 
 pub fn launch(scenario: &str) -> AcpAgent {
     AcpAgent::from_args([
@@ -29,6 +31,8 @@ pub fn run_child_if_requested() {
     let mode = scenario.clone();
     let recovery = scenario.clone();
     let prompt_mode = scenario.clone();
+    let cancel_on_prompt = Arc::new(Mutex::new(None::<oneshot::Sender<()>>));
+    let cancel_on_notification = Arc::clone(&cancel_on_prompt);
     if scenario == "exit" {
         std::process::exit(7);
     }
@@ -151,6 +155,43 @@ pub fn run_child_if_requested() {
                                     responder.respond(form_round(&cx, &request.session_id).await?)
                                 }
                             }),
+                            "cancel" | "cancel-timeout" => {
+                                assert_eq!(request.prompt, vec![text("local fixture input")]);
+                                let (cancel, receive) = oneshot::channel();
+                                assert!(
+                                    cancel_on_prompt.lock().unwrap().replace(cancel).is_none(),
+                                    "unsupported send must not write another prompt"
+                                );
+                                let withhold_terminal = prompt_mode == "cancel-timeout";
+                                cx.spawn({
+                                    let cx = cx.clone();
+                                    async move {
+                                        let approval = cx.send_request(permission(
+                                            &request.session_id,
+                                            "cancel-on-stop",
+                                        ));
+                                        receive.await.expect("session/cancel was never sent");
+                                        assert_eq!(
+                                            approval.block_task().await?.outcome,
+                                            RequestPermissionOutcome::Cancelled
+                                        );
+                                        update(
+                                            &cx,
+                                            &request.session_id,
+                                            assistant(
+                                                "provider received cancel",
+                                                Some("cancel-update"),
+                                            ),
+                                        )?;
+                                        if withhold_terminal {
+                                            std::future::pending::<()>().await;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(240)).await;
+                                        responder
+                                            .respond(PromptResponse::new(StopReason::Cancelled))
+                                    }
+                                })
+                            }
                             "catalog" => {
                                 assert_eq!(request.prompt, vec![text("/search release notes")]);
                                 send_catalog(&cx, &request.session_id, false)?;
@@ -183,6 +224,20 @@ pub fn run_child_if_requested() {
                         }
                     },
                     agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |notification: CancelNotification, _| {
+                        assert_eq!(notification.session_id.0.as_ref(), "fake-session");
+                        cancel_on_notification
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("one session/cancel for the active prompt")
+                            .send(())
+                            .expect("prompt is still active");
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
                 )
                 .on_receive_request(
                     async move |request: UntypedMessage, responder, cx| {

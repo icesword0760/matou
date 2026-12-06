@@ -508,7 +508,10 @@ impl ConversationWorker {
         let result = stop
             .completion
             .recv_timeout(if wait { remaining } else { Duration::ZERO });
-        let timed_out = match &result {
+        let provider_unconfirmed = self.controller.provider() == ProviderId::Antigravity
+            && matches!(&result, Ok(result) if matches!(&result.interrupt,
+                Err(error) if error.code == "stop_unconfirmed"));
+        let timed_out = provider_unconfirmed || match &result {
             Ok(result) => result.finished > stop.deadline || result.shutdown.is_err(),
             Err(mpsc::RecvTimeoutError::Disconnected) => true,
             Err(mpsc::RecvTimeoutError::Timeout) => Instant::now() >= stop.deadline,
@@ -522,7 +525,7 @@ impl ConversationWorker {
             Ok(result) => {
                 self.stop = None;
                 self.controller.restore_adapter(result.adapter);
-                if result.shutdown.is_ok() {
+                if result.shutdown.is_ok() && !provider_unconfirmed {
                     self.controller.confirm_stop();
                     self.publish_state();
                 }

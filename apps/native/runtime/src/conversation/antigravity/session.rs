@@ -88,6 +88,10 @@ impl Session {
         self.opening.is_none()
     }
 
+    pub fn has_active_operations(&self) -> bool {
+        self.prompt_pending || self.tools.values().any(|tool| tool.background)
+    }
+
     pub fn into_history(self) -> History {
         self.history
     }
@@ -128,17 +132,28 @@ impl Session {
         let Some(turn_id) = self.turn.take() else {
             return;
         };
-        for (id, tool) in &mut self.tools {
-            if tool.status == ToolCallStatus::InProgress
-                && (tool.kind == ToolKind::Execute
-                    || matches!(tool.name.as_str(), "Run schedule" | "Running schedule"))
-                && !tool.background
-            {
-                tool.background = true;
-                events.push(Event::BackgroundTaskStarted {
-                    task_id: id.clone(),
-                    parent_turn_id: turn_id.clone(),
+        if matches!(result, Ok(StopReason::Cancelled)) {
+            for (tool_id, tool) in self.tools.extract_if(.., |_, tool| !tool.background) {
+                self.history.tools.insert(tool_id.clone());
+                events.push(Event::ToolEnded {
+                    tool_id,
+                    status: ToolStatus::Cancelled,
+                    output: tool.output,
                 });
+            }
+        } else {
+            for (id, tool) in &mut self.tools {
+                if tool.status == ToolCallStatus::InProgress
+                    && (tool.kind == ToolKind::Execute
+                        || matches!(tool.name.as_str(), "Run schedule" | "Running schedule"))
+                    && !tool.background
+                {
+                    tool.background = true;
+                    events.push(Event::BackgroundTaskStarted {
+                        task_id: id.clone(),
+                        parent_turn_id: turn_id.clone(),
+                    });
+                }
             }
         }
         let reason = match result {

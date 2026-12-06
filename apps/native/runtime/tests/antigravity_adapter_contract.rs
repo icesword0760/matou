@@ -4,10 +4,10 @@ mod fake_agent;
 use std::time::{Duration, Instant};
 
 use matou_native_runtime::conversation::{
-    Adapter, ApprovalDecision, ConversationEvent as Event, ConversationWorker, EventEnvelope,
-    MessageRole, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent, StartSpec,
-    Timeline, TimelineKind, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
-    antigravity::AntigravityAdapter,
+    Adapter, ApprovalDecision, ControllerError, ConversationEvent as Event, ConversationWorker,
+    EngineState, EventEnvelope, MessageRole, ProviderId, QuestionAnswer, SendDestination,
+    SendInput, SendIntent, StartSpec, Timeline, TimelineKind, ToolStatus, TurnEndReason,
+    WorkerCommand, WorkerEvent, antigravity::AntigravityAdapter,
 };
 
 fn spec(generation: u64) -> StartSpec {
@@ -485,9 +485,133 @@ fn command_catalog_exposes_only_executable_entries() {
     assert!(adapter.list_commands().is_empty());
 }
 
+fn cancel_waits_for_the_prompt_terminal_and_expires_unanswered_permission() {
+    let mut adapter = adapter("cancel");
+    adapter.start(spec(7)).unwrap();
+    assert_eq!(
+        adapter
+            .send(prompt(SendIntent::NewTurn))
+            .unwrap()
+            .destination,
+        SendDestination::NewTurn
+    );
+    let events = read_until(&mut adapter, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e.event, Event::ApprovalRequested { .. }))
+    });
+    let (meta, id) = events
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::ApprovalRequested { request_id, .. } => Some((&e.meta, request_id)),
+            _ => None,
+        })
+        .unwrap();
+    for intent in [SendIntent::SteerCurrent, SendIntent::QueueNext] {
+        assert_eq!(
+            adapter.send(prompt(intent)).unwrap_err().code,
+            "unsupported"
+        );
+    }
+    assert_eq!(
+        adapter.send(prompt(SendIntent::NewTurn)).unwrap_err().code,
+        "turn_active"
+    );
+
+    let stopped_at = Instant::now();
+    adapter.interrupt().unwrap();
+    assert!(
+        stopped_at.elapsed() >= Duration::from_millis(200),
+        "the provider terminal was delayed"
+    );
+    assert!(
+        adapter
+            .answer_approval(meta, id, ApprovalDecision::Cancel)
+            .is_err()
+    );
+    let stopped = adapter.poll(Duration::ZERO).unwrap();
+    assert!(stopped.iter().any(|e| matches!(&e.event,
+        Event::MessageDone { text, .. } if text == "provider received cancel")));
+    assert!(stopped.iter().any(|e| matches!(&e.event,
+        Event::RequestResolved { request_id, outcome: matou_native_runtime::conversation::RequestOutcome::Expired } if request_id == id)));
+    assert_eq!(
+        stopped
+            .iter()
+            .filter(|e| matches!(
+                e.event,
+                Event::TurnEnded {
+                    reason: TurnEndReason::Interrupted,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    adapter.interrupt().unwrap();
+    assert!(adapter.poll(Duration::ZERO).unwrap().is_empty());
+}
+
+fn worker_remains_unconfirmed_when_cancel_has_no_terminal_response() {
+    let (worker, events) = ConversationWorker::spawn(
+        spec(0).card_id,
+        ProviderId::Antigravity,
+        Box::new(adapter("cancel-timeout")),
+    );
+    let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.send_command(WorkerCommand::Start(spec(0))).unwrap();
+    loop {
+        match next() {
+            WorkerEvent::Envelope(EventEnvelope {
+                event: Event::Ready,
+                ..
+            }) => break,
+            WorkerEvent::Error(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    worker
+        .send_command(WorkerCommand::Send(prompt(SendIntent::NewTurn)))
+        .unwrap();
+    loop {
+        match next() {
+            WorkerEvent::Envelope(EventEnvelope {
+                event: Event::ApprovalRequested { .. },
+                ..
+            }) => break,
+            WorkerEvent::Error(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    worker.send_command(WorkerCommand::Stop).unwrap();
+    let mut unconfirmed = false;
+    loop {
+        match next() {
+            WorkerEvent::State(EngineState::StopUnconfirmed) => unconfirmed = true,
+            WorkerEvent::State(EngineState::Stopped) => {
+                panic!("stop was confirmed without a provider terminal")
+            }
+            WorkerEvent::Error(ControllerError::Adapter(error)) => {
+                assert_eq!(error.code, "stop_unconfirmed");
+                assert!(unconfirmed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    worker.shutdown().unwrap();
+}
+
 fn main() {
     fake_agent::run_child_if_requested();
     fake_agent::run_tests(&[
+        (
+            "cancel_waits_for_the_prompt_terminal_and_expires_unanswered_permission",
+            cancel_waits_for_the_prompt_terminal_and_expires_unanswered_permission,
+        ),
+        (
+            "worker_remains_unconfirmed_when_cancel_has_no_terminal_response",
+            worker_remains_unconfirmed_when_cancel_has_no_terminal_response,
+        ),
         (
             "command_catalog_exposes_only_executable_entries",
             command_catalog_exposes_only_executable_entries,

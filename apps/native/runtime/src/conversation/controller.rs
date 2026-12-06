@@ -112,6 +112,10 @@ impl SessionController {
         self.engine.state()
     }
 
+    pub(super) fn provider(&self) -> ProviderId {
+        self.provider
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.engine.generation()
     }
