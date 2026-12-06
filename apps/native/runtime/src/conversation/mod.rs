@@ -1,4 +1,5 @@
 mod adapter;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 mod controller;

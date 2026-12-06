@@ -10,6 +10,7 @@ default = ["conversation-fake"]
 conversation-fake = []
 
 [dependencies]
+agent-client-protocol = { version = "=5.6.1", features = ["process"] }
 regress = { version = "=0.12.0", features = ["utf16"] }
 encoding_rs = "=0.8.44"
 flate2 = "=1.1.11"
@@ -40,3 +41,11 @@ base64 = "=0.22.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
+
+[dev-dependencies]
+agent-client-protocol = { version = "=5.6.1", features = ["process", "stdio"] }
+
+[[test]]
+name = "antigravity_protocol_contract"
+harness = false
+required-features = ["conversation-fake"]
