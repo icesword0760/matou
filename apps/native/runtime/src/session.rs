@@ -33,6 +33,7 @@ use crate::{
         MAX_CODE_UNITS, OutputBatcher, Utf8Decoder,
     },
     search::{SearchRequest, SearchResult, SessionSearch},
+    transcript_backfill::TerminalBackfill,
 };
 
 const READ_BYTES: usize = 8 * 1024;
@@ -424,7 +425,14 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn launch(mut options: SessionOptions) -> Result<Self> {
+    pub fn launch(options: SessionOptions) -> Result<Self> {
+        Self::launch_with_backfill(options, None)
+    }
+
+    pub(crate) fn launch_with_backfill(
+        mut options: SessionOptions,
+        backfill: Option<TerminalBackfill>,
+    ) -> Result<Self> {
         let checkpoint = CheckpointSync::for_session(&options);
         let mut journal = SegmentJournal::open(
             &options.launch.data_root,
@@ -444,96 +452,147 @@ impl Session {
             "initial Shell PTY and terminal geometry differ"
         );
         let mut recovery_diagnostic = None;
+        let mut backfill_diagnostic = None;
         let mut recovery_history_gap = None;
         let mut screen_epoch = 0;
-        let [protocol_terminal, mut display_terminal] =
-            if options.launch.profile != LaunchProfile::Shell {
-                let (mut terminals, mut has_history, resized) = if journal.last_sequence() > 0 {
-                    let recovered = recover_screen(&options, &journal)?;
-                    recovery_diagnostic = recovered.diagnostic;
-                    recovery_history_gap = recovered.history_gap;
-                    screen_epoch = recovered.screen_epoch;
-                    (
-                        recovered.terminals,
-                        recovered.has_history,
-                        recovered.resized,
-                    )
-                } else {
-                    (
-                        [
-                            Terminal::new(options.terminal)?,
-                            Terminal::new(options.terminal)?,
-                        ],
-                        false,
-                        false,
-                    )
-                };
-                if resized {
-                    journal
-                        .append(&Record {
-                            timestamp: unix_millis(),
-                            frame: Frame::Resize {
-                                sequence: journal.last_sequence() + 1,
-                                cols: geometry.0.into(),
-                                rows: geometry.1.into(),
-                            },
-                        })
-                        .context("persist terminal startup resize")?;
-                }
-                let needs_backfill = options.launch.profile == LaunchProfile::ClaudeCode
-                    && terminals[1]
-                        .screen()
-                        .map(|screen| {
-                            screen.history_lines
-                                < crate::transcript_backfill::MIN_EXISTING_HISTORY_LINES
-                        })
-                        .unwrap_or(false);
-                if needs_backfill
-                    && let Some(path) = options
-                        .screen_recovery
-                        .as_ref()
-                        .and_then(|recovery| recovery.transcript_path.as_deref())
-                    && let Some(backfill) =
-                        crate::transcript_backfill::format_claude_transcript(path)
-                {
-                    feed_recovered(&mut terminals, &backfill);
-                    journal
-                        .append(&Record {
-                            timestamp: unix_millis(),
-                            frame: Frame::Output {
-                                sequence: journal.last_sequence() + 1,
-                                data: backfill,
-                            },
-                        })
-                        .context("persist transcript history backfill")?;
-                    has_history = true;
-                }
-                if has_history {
-                    let data = terminal_run_boundary(geometry.1);
-                    feed_recovered(&mut terminals, &data);
-                    journal
-                        .append(&Record {
-                            timestamp: unix_millis(),
-                            frame: Frame::Output {
-                                sequence: journal.last_sequence() + 1,
-                                data,
-                            },
-                        })
-                        .context("persist terminal run boundary")?;
-                }
-                if resized || has_history {
-                    journal.flush().context("flush terminal startup frames")?;
-                }
-                terminals
+        let mut terminals = if options.launch.profile != LaunchProfile::Shell {
+            let (mut terminals, mut has_history, resized) = if journal.last_sequence() > 0 {
+                let recovered = recover_screen(&options, &journal)?;
+                recovery_diagnostic = recovered.diagnostic;
+                recovery_history_gap = recovered.history_gap;
+                screen_epoch = recovered.screen_epoch;
+                (
+                    recovered.terminals,
+                    recovered.has_history,
+                    recovered.resized,
+                )
             } else {
-                let mut terminals = [
-                    Terminal::new(options.terminal)?,
-                    Terminal::new(options.terminal)?,
-                ];
-                // D01 display history is seeded without replaying its side effects.
-                feed_recovered(&mut terminals, &options.restored_history);
-                terminals
+                (
+                    [
+                        Terminal::new(options.terminal)?,
+                        Terminal::new(options.terminal)?,
+                    ],
+                    false,
+                    false,
+                )
             };
+            if resized {
+                journal
+                    .append(&Record {
+                        timestamp: unix_millis(),
+                        frame: Frame::Resize {
+                            sequence: journal.last_sequence() + 1,
+                            cols: geometry.0.into(),
+                            rows: geometry.1.into(),
+                        },
+                    })
+                    .context("persist terminal startup resize")?;
+            }
+            let needs_backfill = backfill.is_none()
+                && options.launch.profile == LaunchProfile::ClaudeCode
+                && terminals[1]
+                    .screen()
+                    .map(|screen| {
+                        screen.history_lines
+                            < crate::transcript_backfill::MIN_EXISTING_HISTORY_LINES
+                    })
+                    .unwrap_or(false);
+            if needs_backfill
+                && let Some(path) = options
+                    .screen_recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.transcript_path.as_deref())
+                && let Some(backfill) = crate::transcript_backfill::format_claude_transcript(path)
+            {
+                feed_recovered(&mut terminals, &backfill);
+                journal
+                    .append(&Record {
+                        timestamp: unix_millis(),
+                        frame: Frame::Output {
+                            sequence: journal.last_sequence() + 1,
+                            data: backfill,
+                        },
+                    })
+                    .context("persist transcript history backfill")?;
+                has_history = true;
+            }
+            if has_history {
+                let data = terminal_run_boundary(geometry.1);
+                feed_recovered(&mut terminals, &data);
+                journal
+                    .append(&Record {
+                        timestamp: unix_millis(),
+                        frame: Frame::Output {
+                            sequence: journal.last_sequence() + 1,
+                            data,
+                        },
+                    })
+                    .context("persist terminal run boundary")?;
+            }
+            if resized || has_history {
+                journal.flush().context("flush terminal startup frames")?;
+            }
+            terminals
+        } else {
+            let mut terminals = [
+                Terminal::new(options.terminal)?,
+                Terminal::new(options.terminal)?,
+            ];
+            // D01 display history is seeded without replaying its side effects.
+            feed_recovered(&mut terminals, &options.restored_history);
+            terminals
+        };
+        if let Some(backfill) = backfill {
+            use crate::history::HistoryGapCode;
+            use matou_native_runtime::conversation::history::HistoryGapKind;
+
+            if let Some(gap) = backfill.gap {
+                recovery_history_gap.get_or_insert(match gap {
+                    HistoryGapKind::MissingTranscript => HistoryGapCode::MissingSegment,
+                    _ => HistoryGapCode::CorruptSegment,
+                });
+                backfill_diagnostic = Some(diagnostic(format!(
+                    "conversation history backfill: {gap:?}"
+                )));
+            }
+            if !backfill.buffer.is_empty() {
+                let apply = (|| -> Result<()> {
+                    let through = journal.last_sequence();
+                    let mut exists = false;
+                    if through > 0 {
+                        visit_frames(
+                            &options.launch.data_root,
+                            &options.session_id,
+                            1,
+                            Some(through),
+                            |record| {
+                                exists = matches!(record.frame, Frame::Output { data, .. } if data.starts_with(&backfill.marker));
+                                Ok(!exists)
+                            },
+                        )?;
+                    }
+                    if !exists {
+                        journal.append(&Record {
+                            timestamp: unix_millis(),
+                            frame: Frame::Output {
+                                sequence: through + 1,
+                                data: backfill.buffer.clone(),
+                            },
+                        })?;
+                        feed_recovered(&mut terminals, &backfill.buffer);
+                        journal.flush()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = apply {
+                    recovery_history_gap.get_or_insert(HistoryGapCode::CorruptSegment);
+                    backfill_diagnostic = Some(diagnostic(format!(
+                        "persist conversation history backfill: {error:#}"
+                    )));
+                }
+            }
+        }
+        let [protocol_terminal, mut display_terminal] = terminals;
         let visible_screen = display_terminal.screen()?;
         let sequence = journal.last_sequence();
         let gate = Gate::new(sequence, DEFAULT_MAX_RETAINED_BYTES)?;
@@ -545,6 +604,7 @@ impl Session {
         let (reader, waker) = start_reader(reader, read_control.clone())?;
         let mut events = vec![SessionEvent::Started { pid, sequence }];
         events.extend(recovery_diagnostic);
+        events.extend(backfill_diagnostic);
         Ok(Self {
             data_root: options.launch.data_root,
             session_id: options.session_id,
@@ -1841,6 +1901,118 @@ mod tests {
             line.observe(b"\x15", InputOrigin::System);
             assert!(line.snapshot().is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conversation_recovery_backfills_a_busy_scrollback_once_and_keeps_startup_on_a_gap()
+    -> Result<()> {
+        use crate::transcript_backfill::TerminalBackfill;
+        use matou_native_runtime::conversation::history::{ClaudeHistory, ConversationHistory};
+        use std::io::Write as _;
+
+        let root = tempfile::tempdir()?;
+        let transcript = root.path().join("local-fixture.jsonl");
+        let mut log = std::fs::File::create(&transcript)?;
+        writeln!(
+            log,
+            r#"{{"type":"user","message":{{"content":"already in terminal"}}}}"#
+        )?;
+        let history = ClaudeHistory::new(&transcript);
+        let start = history.tail_offset()?;
+        writeln!(
+            log,
+            r#"{{"type":"assistant","message":{{"content":"conversation only"}}}}"#
+        )?;
+
+        let options = || SessionOptions {
+            session_id: "backfill-window".into(),
+            launch: ShellLaunch {
+                profile: LaunchProfile::ClaudeCode,
+                argv: vec!["-c".into(), "exit 0".into()],
+                executable: "/bin/sh".into(),
+                cwd: root.path().into(),
+                data_root: root.path().into(),
+                inherited_env: Default::default(),
+                env: Default::default(),
+                cols: 64,
+                rows: 5,
+            },
+            terminal: TerminalOptions::new(64, 5, 8, 16),
+            journal: JournalOptions::default(),
+            restored_history: Vec::new(),
+            screen_recovery: None,
+            collect_history: false,
+        };
+        let mut journal =
+            SegmentJournal::open(root.path(), "backfill-window", JournalOptions::default())?;
+        journal.append(&Record {
+            timestamp: 0,
+            frame: Frame::Output {
+                sequence: 1,
+                data: b"terminal scrollback\r\n".repeat(40),
+            },
+        })?;
+        journal.close()?;
+
+        let end = history.tail_offset()?;
+        let view = || TerminalBackfill::conversation(&history, "window-1", start, end);
+        let mut first = Session::launch_with_backfill(options(), Some(view()))?;
+        assert_eq!(first.recovery_history_gap(), None);
+        first.close_resources();
+
+        let mut retry = Session::launch_with_backfill(options(), Some(view()))?;
+        retry.close_resources();
+
+        let mut raw = Vec::new();
+        visit_frames(root.path(), "backfill-window", 1, None, |record| {
+            if let Frame::Output { data, .. } = record.frame {
+                raw.extend(data);
+            }
+            Ok(true)
+        })?;
+        let raw = String::from_utf8(raw)?;
+        assert_eq!(raw.matches("conversation only").count(), 1);
+        assert!(!raw.contains("already in terminal"));
+        assert!(raw.matches("terminal scrollback").count() > 20);
+
+        // A bad cursor/file is an optional recovery failure. The existing
+        // transcript can be read independently after terminal startup.
+        let missing = ClaudeHistory::new(root.path().join("missing.jsonl"));
+        let mut failed = Session::launch_with_backfill(
+            options(),
+            Some(TerminalBackfill::conversation(
+                &missing, "window-2", start, end,
+            )),
+        )?;
+        assert_eq!(
+            failed.recovery_history_gap(),
+            Some(HistoryGapCode::MissingSegment)
+        );
+        assert!(failed.process_id() > 0);
+        assert_eq!(
+            history.read_range(start, end, 5).items[0].payload,
+            "conversation only"
+        );
+        failed.close_resources();
+
+        let mut ordinary = options();
+        ordinary.session_id = "ordinary-restoration".into();
+        ordinary.screen_recovery = Some(Default::default());
+        ordinary.screen_recovery.as_mut().unwrap().transcript_path = Some(transcript);
+        let mut legacy = Session::launch(ordinary)?;
+        legacy.close_resources();
+        let mut raw = Vec::new();
+        visit_frames(root.path(), "ordinary-restoration", 1, None, |record| {
+            if let Frame::Output { data, .. } = record.frame {
+                raw.extend(data);
+            }
+            Ok(true)
+        })?;
+        let raw = String::from_utf8(raw)?;
+        assert!(raw.contains("already in terminal"));
+        assert!(raw.contains("conversation only"));
+        Ok(())
     }
 
     #[test]

@@ -178,6 +178,15 @@ impl SessionWorker {
         events: Sender<WorkerEvent>,
         run_id: String,
     ) -> Result<Self> {
+        Self::spawn_with_backfill(options, events, run_id, None)
+    }
+
+    pub(crate) fn spawn_with_backfill(
+        options: SessionOptions,
+        events: Sender<WorkerEvent>,
+        run_id: String,
+        backfill: Option<crate::transcript_backfill::TerminalBackfill>,
+    ) -> Result<Self> {
         let (commands, incoming) = mpsc::channel();
         let (started, startup) = mpsc::sync_channel(1);
         let shell_input = Arc::new(Mutex::new(ShellInput::default()));
@@ -196,7 +205,11 @@ impl SessionWorker {
                         });
                     (options, report)
                 };
-                match Session::launch(options) {
+                let started_session = match backfill {
+                    Some(backfill) => Session::launch_with_backfill(options, Some(backfill)),
+                    None => Session::launch(options),
+                };
+                match started_session {
                     Ok(mut session) => {
                         if started
                             .send(Ok((

@@ -1,3 +1,5 @@
+extern crate self as matou_native_runtime;
+
 pub mod agent_hud_projection;
 pub mod agent_readiness;
 mod agent_hud_sources;

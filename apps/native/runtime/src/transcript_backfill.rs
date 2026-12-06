@@ -14,6 +14,111 @@ use std::{
 
 use serde_json::Value;
 
+use matou_native_runtime::conversation::history::{
+    ConversationHistory, HistoryGapKind, HistoryItemKind, HistoryOffset,
+};
+
+/// A prepared, optional startup frame. The journal records its window ID in
+/// the same frame as its text, so a failed startup cannot duplicate the text.
+pub(crate) struct TerminalBackfill {
+    pub(crate) buffer: Vec<u8>,
+    pub(crate) marker: Vec<u8>,
+    pub(crate) gap: Option<HistoryGapKind>,
+}
+
+impl TerminalBackfill {
+    pub(crate) fn without_output(gap: Option<HistoryGapKind>) -> Self {
+        Self {
+            buffer: Vec::new(),
+            marker: Vec::new(),
+            gap,
+        }
+    }
+
+    pub(crate) fn conversation(
+        history: &impl ConversationHistory,
+        window: &str,
+        start: HistoryOffset,
+        end: HistoryOffset,
+    ) -> Self {
+        // The UUID identifies this visit to conversation mode even when a
+        // later visit happens to use the same byte offsets.
+        let marker = format!("\x1b]999;matou-history={window}\x07").into_bytes();
+        let mut lines = VecDeque::new();
+        let mut bytes = 0;
+        let mut cursor = start;
+        let mut gap = (start > end).then_some(HistoryGapKind::InvalidCursor);
+        while cursor < end {
+            if cursor.byte.saturating_sub(start.byte) >= MAX_READ_BYTES {
+                gap = Some(HistoryGapKind::TruncatedBackfill);
+                break;
+            }
+            let page = history.read_range(cursor, end, 256);
+            gap = gap.or_else(|| page.gaps.first().map(|gap| gap.kind));
+            for item in page.items {
+                let prefix = match item.kind {
+                    HistoryItemKind::User => "\x1b[1;34m❯\x1b[0m ",
+                    HistoryItemKind::Assistant => "\x1b[1;32m●\x1b[0m ",
+                    HistoryItemKind::Compaction => {
+                        if push_line(&mut lines, &mut bytes, COMPACT_DIVIDER.into()) {
+                            gap.get_or_insert(HistoryGapKind::TruncatedBackfill);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Some(text) = item.payload.as_str() {
+                    for (index, line) in text.lines().enumerate() {
+                        // Transcript text is data. It must never emit terminal
+                        // commands, clipboard instructions, or a window marker.
+                        let line: String = line.chars().filter(|ch| !ch.is_control()).collect();
+                        let prefix = if index == 0 { prefix } else { "  " };
+                        if push_line(&mut lines, &mut bytes, format!("{prefix}{line}")) {
+                            gap.get_or_insert(HistoryGapKind::TruncatedBackfill);
+                        }
+                    }
+                }
+            }
+            if page.next_offset <= cursor {
+                gap.get_or_insert(HistoryGapKind::InvalidCursor);
+                break;
+            }
+            cursor = page.next_offset;
+        }
+        let mut buffer = Vec::new();
+        if !lines.is_empty() {
+            buffer.extend_from_slice(&marker);
+            buffer.extend_from_slice(b"\r\n");
+            buffer.extend_from_slice(HEADER.as_bytes());
+            buffer.extend_from_slice(b"\r\n\r\n");
+            for line in lines {
+                buffer.extend_from_slice(line.as_bytes());
+                buffer.extend_from_slice(b"\r\n");
+            }
+            buffer.extend_from_slice(FOOTER.as_bytes());
+            buffer.extend_from_slice(b"\r\n");
+        }
+        Self {
+            buffer,
+            marker,
+            gap,
+        }
+    }
+}
+
+fn push_line(lines: &mut VecDeque<String>, total_bytes: &mut usize, line: String) -> bool {
+    *total_bytes += line.len() + 2;
+    lines.push_back(line);
+    let mut truncated = false;
+    while lines.len() > MAX_BACKFILL_LINES || *total_bytes > MAX_BACKFILL_BYTES {
+        if let Some(dropped) = lines.pop_front() {
+            *total_bytes -= dropped.len() + 2;
+            truncated = true;
+        }
+    }
+    truncated
+}
+
 /// Only scan the tail of very large transcripts so session startup stays fast.
 const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 /// Keep backfilled history well below the 10,000-line terminal scrollback limit,
@@ -50,19 +155,6 @@ pub(crate) fn format_claude_transcript(path: &Path) -> Option<Vec<u8>> {
     let mut lines: VecDeque<String> = VecDeque::new();
     let mut total_bytes: usize = 0;
 
-    let push_line = |lines: &mut VecDeque<String>, total_bytes: &mut usize, line: String| {
-        let len = line.len() + 2; // account for \r\n
-        *total_bytes += len;
-        lines.push_back(line);
-        while lines.len() > MAX_BACKFILL_LINES || *total_bytes > MAX_BACKFILL_BYTES {
-            if let Some(dropped) = lines.pop_front() {
-                *total_bytes = total_bytes.saturating_sub(dropped.len() + 2);
-            } else {
-                break;
-            }
-        }
-    };
-
     loop {
         raw.clear();
         let read = match reader.read_until(b'\n', &mut raw) {
@@ -95,10 +187,7 @@ pub(crate) fn format_claude_transcript(path: &Path) -> Option<Vec<u8>> {
             continue;
         }
         if value.get("isMeta").and_then(Value::as_bool) == Some(true)
-            || value
-                .get("isCompactSummary")
-                .and_then(Value::as_bool)
-                == Some(true)
+            || value.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
         {
             continue;
         }
@@ -158,7 +247,9 @@ fn contains_any_marker(haystack: &[u8]) -> bool {
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn extract_text_blocks(content: &Value) -> Vec<&str> {
@@ -217,11 +308,7 @@ mod tests {
             r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"secret"}},{{"type":"tool_use","name":"Read"}},{{"type":"text","text":"第一轮回答\n第二行"}}]}}}}"#
         )
         .unwrap();
-        writeln!(
-            file,
-            r#"{{"type":"system","subtype":"compact_boundary"}}"#
-        )
-        .unwrap();
+        writeln!(file, r#"{{"type":"system","subtype":"compact_boundary"}}"#).unwrap();
         writeln!(
             file,
             r#"{{"type":"user","isCompactSummary":true,"message":{{"role":"user","content":"hidden summary"}}}}"#

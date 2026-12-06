@@ -643,6 +643,82 @@ impl std::fmt::Debug for ClaudeForkRebuild {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationMode {
+    #[default]
+    Terminal,
+    Conversation,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ConversationModeRecord {
+    #[serde(default)]
+    conversation_mode: ConversationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backfill: Option<ConversationHistoryWindow>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConversationHistoryWindow {
+    id: String,
+    provider_session_id: String,
+    start: Option<crate::conversation::history::HistoryOffset>,
+    end: Option<crate::conversation::history::HistoryOffset>,
+}
+
+fn conversation_mode_path(root: &Path, card_id: &str) -> PathBuf {
+    let encoded: String = card_id.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    root.join("conversation-modes").join(format!("{encoded}.json"))
+}
+
+impl ConversationModeRecord {
+    fn load(root: &Path, card_id: &str) -> std::io::Result<Self> {
+        match std::fs::File::open(conversation_mode_path(root, card_id)) {
+            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn prepare_conversation_backfill(
+    root: &Path,
+    card_id: &str,
+    provider_session_id: Option<&str>,
+    path: Option<&Path>,
+) -> Option<crate::transcript_backfill::TerminalBackfill> {
+    use crate::{
+        conversation::history::{ClaudeHistory, HistoryGapKind},
+        transcript_backfill::TerminalBackfill,
+    };
+    let record = match ConversationModeRecord::load(root, card_id) {
+        Ok(record) => record,
+        Err(_) => return Some(TerminalBackfill::without_output(Some(HistoryGapKind::UnreadableTranscript))),
+    };
+    let window = record.backfill?;
+    if record.conversation_mode != ConversationMode::Terminal {
+        // The switching transaction owns the terminal startup after exit from
+        // conversation mode. A terminal launch that already exists stays intact.
+        return None;
+    }
+    let gap = match (path, window.start, window.end) {
+        (Some(path), Some(start), Some(end))
+            if provider_session_id == Some(window.provider_session_id.as_str()) =>
+        {
+            let Ok(id) = uuid::Uuid::parse_str(&window.id) else {
+                return Some(TerminalBackfill::without_output(Some(HistoryGapKind::InvalidCursor)));
+            };
+            return Some(TerminalBackfill::conversation(
+                &ClaudeHistory::new(path), &id.to_string(), start, end,
+            ));
+        }
+        (None, _, _) => HistoryGapKind::MissingTranscript,
+        _ => HistoryGapKind::InvalidCursor,
+    };
+    Some(TerminalBackfill::without_output(Some(gap)))
+}
+
 /// Serialized database-side owner, used on the runtime thread, never the UI thread.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -4148,6 +4224,7 @@ impl ShellOwner {
         };
         let mut permission_starting = false;
         let mut gateway = None;
+        let mut conversation_backfill = None;
         let mut agent_status_directory = None;
         let roles_path = options
             .launch
@@ -4223,6 +4300,14 @@ impl ShellOwner {
                 && let Some(recovery) = options.screen_recovery.as_mut()
             {
                 recovery.transcript_path = resume_transcript.clone();
+            }
+            if profile == LaunchProfile::ClaudeCode && expected_id.is_some() {
+                conversation_backfill = prepare_conversation_backfill(
+                    &options.launch.data_root,
+                    &session_id,
+                    expected_id.as_deref(),
+                    resume_transcript.as_deref(),
+                );
             }
             let hud_provider = match profile {
                 LaunchProfile::ClaudeCode => HudProvider::ClaudeCode,
@@ -4643,7 +4728,12 @@ impl ShellOwner {
             options.launch.executable = runtime;
             options.launch.argv.splice(0..0, ["--agent-batch".to_owned(), batch]);
         }
-        let mut worker = match SessionWorker::spawn(options, self.send.clone(), run_id.clone()) {
+        let started_worker = if let Some(backfill) = conversation_backfill {
+            SessionWorker::spawn_with_backfill(options, self.send.clone(), run_id.clone(), Some(backfill))
+        } else {
+            SessionWorker::spawn(options, self.send.clone(), run_id.clone())
+        };
+        let mut worker = match started_worker {
             Ok(worker) => worker,
             Err(error) => {
                 if let Some(control) = &self.run_control {
