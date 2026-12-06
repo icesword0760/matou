@@ -22,6 +22,9 @@ pub enum SwitchTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllerError {
+    WorkerGone,
+    CardAlreadyOwned,
+    WorkerStartFailed(String),
     StaleGeneration,
     WrongIdentity,
     WrongRequestKind,
@@ -35,6 +38,9 @@ pub enum ControllerError {
 impl fmt::Display for ControllerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::WorkerGone => f.write_str("the conversation worker has exited"),
+            Self::CardAlreadyOwned => f.write_str("the card already has a conversation worker"),
+            Self::WorkerStartFailed(error) => write!(f, "could not start worker: {error}"),
             Self::StaleGeneration => f.write_str("the request belongs to a previous run"),
             Self::WrongIdentity => f.write_str("the command targets a different card or session"),
             Self::WrongRequestKind => f.write_str("the answer does not match the request kind"),
@@ -223,6 +229,23 @@ impl SessionController {
             .adapter
             .take()
             .expect("stopping engine owns its adapter"))
+    }
+
+    pub(super) fn restore_adapter(&mut self, adapter: Box<dyn Adapter>) {
+        debug_assert!(self.adapter.is_none());
+        self.adapter = Some(adapter);
+    }
+
+    pub(super) fn confirm_stop(&mut self) {
+        self.engine
+            .apply(EngineTransition::StopConfirmed)
+            .expect("confirmation follows a stop request");
+    }
+
+    pub(super) fn miss_stop_deadline(&mut self) {
+        self.engine
+            .apply(EngineTransition::StopTimedOut)
+            .expect("the stop deadline is applied once");
     }
 
     pub(super) fn set_mode(&mut self, target: SwitchTarget) -> Result<(), ControllerError> {
