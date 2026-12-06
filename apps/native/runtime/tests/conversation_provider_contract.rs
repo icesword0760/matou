@@ -22,6 +22,7 @@ fn conversation_provider_factory_binds_each_fixture_and_constructs_each_real_ada
         ProviderId::Claude,
         ProviderId::Codex,
         ProviderId::Antigravity,
+        ProviderId::Dsh,
     ] {
         let spec = spec(provider);
         let profile = ProviderProfile::for_provider(provider).unwrap();
@@ -37,7 +38,11 @@ fn conversation_provider_factory_binds_each_fixture_and_constructs_each_real_ada
         wrong.card_id = "other-card".into();
         assert_eq!(fake.start(wrong).unwrap_err().code, "wrong_identity");
         let mut wrong_provider = spec.clone();
-        wrong_provider.provider = ProviderId::Dsh;
+        wrong_provider.provider = if provider == ProviderId::Dsh {
+            ProviderId::Claude
+        } else {
+            ProviderId::Dsh
+        };
         assert_eq!(fake.start(wrong_provider).unwrap_err().code, "wrong_identity");
         assert!(profile.messages_and_tools);
         let session_id = fake.start(spec.clone()).unwrap();
@@ -60,10 +65,14 @@ fn conversation_provider_factory_binds_each_fixture_and_constructs_each_real_ada
         drop(real_adapter(spec).unwrap());
     }
 
+    let dsh = ProviderProfile::for_provider(ProviderId::Dsh).unwrap();
+    assert_eq!(dsh.card_kind(), "dsh");
+    assert!(dsh.active_input.is_none());
+    assert!(!dsh.approval_input_edit);
+    assert!(dsh.native_question_cancel);
     assert!(ProviderProfile::for_card_kind("shell").is_err());
-    assert!(ProviderProfile::for_card_kind("dsh").is_err());
-    assert!(fixture_adapter(&spec(ProviderId::Dsh), None, Vec::new()).is_err());
-    assert!(real_adapter(spec(ProviderId::Dsh)).is_err());
+    assert!(fixture_adapter(&spec(ProviderId::Dsh), None, Vec::new()).is_ok());
+    drop(real_adapter(spec(ProviderId::Dsh)).unwrap());
 }
 
 #[test]

@@ -7,6 +7,7 @@ use super::{
     antigravity::AntigravityAdapter,
     claude::{ClaudeAdapter, ClaudeLaunch},
     codex::{CodexAdapter, CodexLaunch},
+    dsh::{DshAdapter, DshLaunch},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,10 +47,11 @@ impl ProviderProfile {
         }
     }
 
-    const SUPPORTED: [Self; 3] = [
+    const SUPPORTED: [Self; 4] = [
         ClaudeAdapter::PROFILE,
         CodexAdapter::PROFILE,
         AntigravityAdapter::PROFILE,
+        DshAdapter::PROFILE,
     ];
 
     pub fn for_provider(id: ProviderId) -> Result<Self, AdapterError> {
@@ -130,6 +132,6 @@ pub fn real_adapter(spec: StartSpec) -> Result<Box<dyn Adapter>, AdapterError> {
             AcpAgent::new(AcpAgentConfig::new("agy").arg("acp")),
             spec,
         )),
-        ProviderId::Dsh => return Err(AdapterError::unsupported("DSH 尚未接入会话界面")),
+        ProviderId::Dsh => Box::new(DshAdapter::new(DshLaunch::default(), spec)),
     })
 }

@@ -56,6 +56,18 @@ pub struct DshAdapter {
 }
 
 impl DshAdapter {
+    pub(in crate::conversation) const PROFILE: crate::conversation::provider::ProviderProfile =
+        crate::conversation::provider::ProviderProfile::new(
+            ProviderId::Dsh,
+            "dsh",
+            false,
+            true,
+            ("compact", "Compact the DSH session"),
+            None,
+            "DSH 当前回合结束后才能发送草稿。",
+            "DSH 不支持将消息排到下一回合。",
+        );
+
     pub fn new(launch: DshLaunch, spec: StartSpec) -> Self {
         Self {
             launch,
