@@ -10,10 +10,16 @@ const scenario = process.env.MATOU_CODEX_SCENARIO;
 const log = process.env.MATOU_CODEX_LOG;
 const cwd = process.cwd();
 const fixtures = require("./handshake.json");
+const approvals = require("./approvals.json");
 let phase = 0;
 
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
 const result = (id, value) => emit({ id, result: value });
+const note = (method, params) => emit({ method, params });
+const turn = (method, id, status) => note(method, {
+  threadId: "thread-1", turn: { id, items: [], status },
+});
+const resolved = (id) => note("serverRequest/resolved", { threadId: "thread-1", requestId: id });
 const threadReply = (id) => ({
   ...fixtures.threadReply,
   cwd,
@@ -49,6 +55,17 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
       if (scenario === "thread-stall") return;
       const threadId = scenario === "wrong-thread" ? "different" : params.threadId || "thread-1";
       result(id, scenario === "no-thread-id" ? {} : threadReply(threadId));
+      if (scenario === "approvals") {
+        turn("turn/started", "turn-1", "inProgress");
+        [approvals.hook, approvals.command, approvals.command, approvals.patch, approvals.permissions].forEach(emit);
+      }
+      if (scenario === "permission-grant") emit(approvals.permissions);
+      if (scenario === "worker-approval") emit(approvals.command);
+      if (scenario === "broken-stdin") {
+        fs.closeSync(0);
+        emit(approvals.command);
+        setInterval(() => {}, 60000);
+      }
       if (scenario === "lifecycle") require("./lifecycle.json").forEach(emit);
       if (scenario === "bad-frame") process.stdout.write("oops\n");
       if (scenario === "empty-frame") process.stdout.write("\n");
@@ -56,6 +73,31 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
       if (scenario === "partial-eof") {
         process.stdout.write('{"method":', () => process.exit(20));
       }
+      return;
+    }
+    if (scenario === "approvals" && method === undefined) {
+      if (id === 41) return; // No provider confirmation until the next request is answered.
+      if (id === "41") {
+        emit(approvals.command); // Duplicate while delivery is pending.
+        emit(approvals.completed);
+        resolved("41");
+        return;
+      }
+      if (id === -9) {
+        resolved(-9);
+        turn("turn/completed", "turn-1", "completed");
+        emit({ ...approvals.command, id: 88 });
+        emit({ ...approvals.command, id: 88 });
+        return;
+      }
+      if (id === 88) {
+        assert.ok(JSON.parse(line).error);
+        turn("turn/started", "next", "inProgress");
+        return;
+      }
+    }
+    if (method === undefined && (scenario === "worker-approval" || scenario === "permission-grant")) {
+      resolved(id);
       return;
     }
     if (method === "model/list") return result(id, fixtures.models);

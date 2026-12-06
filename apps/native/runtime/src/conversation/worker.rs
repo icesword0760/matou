@@ -330,7 +330,9 @@ impl ConversationWorker {
                 return;
             }
         };
-        if let Err(error) = result {
+        if let Err(error) = result
+            && !matches!(&error, ControllerError::Adapter(adapter) if adapter.code == super::codex::DELIVERY_UNKNOWN)
+        {
             self.publish(WorkerEvent::Error(error));
         }
         self.publish_state();
@@ -350,6 +352,11 @@ impl ConversationWorker {
     ) {
         match result {
             Ok(()) => self.publish_resolution(meta, request_id, outcome),
+            Err(ControllerError::Adapter(error)) if meta.provider == ProviderId::Codex => {
+                if !super::codex::answer_was_not_written(error) {
+                    self.publish_resolution(meta, request_id, RequestOutcome::DeliveryUnknown);
+                }
+            }
             Err(ControllerError::Adapter(_)) if uncertain_on_error => {
                 self.publish_resolution(meta, request_id, RequestOutcome::DeliveryUnknown)
             }

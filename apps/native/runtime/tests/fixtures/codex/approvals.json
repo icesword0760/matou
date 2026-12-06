@@ -1,0 +1,7 @@
+{
+  "hook": {"method":"hook/completed","params":{"threadId":"thread-1","turnId":"turn-1","run":{"id":"hook-1","eventName":"permissionRequest","handlerType":"command","executionMode":"sync","scope":"turn","sourcePath":"/fixture/hook","displayOrder":0,"startedAt":1,"status":"completed","entries":[]}}},
+  "command": {"id":41,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"command-1","startedAtMs":1,"approvalId":"callback-1","command":"fixture task","availableDecisions":["accept","acceptForSession",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["fixture","task"]}},"decline","cancel"]}},
+  "patch": {"id":"41","method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"patch-1","startedAtMs":2,"grantRoot":"/fixture"}},
+  "permissions": {"id":-9,"method":"item/permissions/requestApproval","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"permission-1","startedAtMs":3,"cwd":"/fixture","permissions":{"network":{"enabled":true}}}},
+  "completed": {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":4,"item":{"id":"command-1","type":"commandExecution","command":"fixture task","commandActions":[],"cwd":"/fixture","status":"completed","exitCode":0}}}
+}

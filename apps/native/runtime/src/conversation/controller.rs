@@ -275,7 +275,12 @@ impl SessionController {
                 Ok(())
             }
             Err(error) => {
-                if cancelling_question {
+                let not_written = if self.provider == ProviderId::Codex {
+                    super::codex::answer_was_not_written(&error)
+                } else {
+                    cancelling_question
+                };
+                if not_written {
                     self.requests.current_mut(request_id, meta)?.state = RequestState::Pending;
                 } else {
                     self.requests.mark_delivery_unknown(request_id, meta)?;

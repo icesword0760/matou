@@ -7,13 +7,15 @@ use serde_json::{Value, json};
 
 use super::super::{
     Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, ProviderId, QuestionAnswer, SendInput, SendReceipt, StartSpec,
+    EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendInput, SendReceipt, StartSpec,
 };
 use super::{
-    CodexLaunch,
+    CodexLaunch, DELIVERY_UNKNOWN,
+    approval::Approval,
     process::{AppServer, failure},
     protocol::{CodexInbound, CodexOutbound, RequestId},
-    stream::Stream,
+    requests::Requests,
+    stream::{Stream, field},
 };
 
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
@@ -35,6 +37,7 @@ pub struct CodexAdapter {
     buffered: VecDeque<CodexInbound>,
     events: Vec<EventEnvelope>,
     stream: Stream,
+    requests: Requests,
     unmapped: VecDeque<CodexInbound>,
     terminal_error: Option<AdapterError>,
 }
@@ -56,6 +59,7 @@ impl CodexAdapter {
             buffered: VecDeque::new(),
             events: Vec::new(),
             stream: Stream::default(),
+            requests: Requests::default(),
             unmapped: VecDeque::new(),
             terminal_error: None,
         }
@@ -206,20 +210,120 @@ impl CodexAdapter {
     }
 
     fn route(&mut self, frame: CodexInbound) -> Result<(), AdapterError> {
-        if let CodexInbound::Notification { method, params } = &frame
-            && let Some(thread) = &self.session_id
-            && let Some(events) = self.stream.notification(thread, method, params)?
-        {
-            for event in events {
-                self.emit(event);
+        let Some(thread) = self.session_id.as_deref() else {
+            return Ok(());
+        };
+        match frame {
+            CodexInbound::ServerRequest { id, method, params } => {
+                return self.reverse_request(id, method, params);
             }
-        } else {
-            if self.unmapped.len() == MAX_UNMAPPED_FRAMES {
-                self.unmapped.pop_front();
+            CodexInbound::Notification {
+                ref method,
+                ref params,
+            } if params["threadId"].as_str() == Some(thread) => {
+                if method == "serverRequest/resolved" {
+                    let id = RequestId::from_wire(&params["requestId"])
+                        .map_err(|error| failure("invalid_frame", error, false))?;
+                    if let Some(event) = self.requests.resolve(id) {
+                        self.emit(event);
+                    }
+                    return Ok(());
+                }
+                let events = self.stream.notification(thread, method, params)?;
+                let completed = events
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find_map(|event| match event {
+                        ConversationEvent::TurnEnded { turn_id, .. } => Some(turn_id.as_str()),
+                        _ => None,
+                    });
+                let resolutions = if let Some(turn) = completed {
+                    self.requests.finish(turn, None)
+                } else if method == "item/completed" {
+                    self.requests.finish(
+                        field(params, "turnId")?,
+                        Some(field(&params["item"], "id")?),
+                    )
+                } else {
+                    Vec::new()
+                };
+                for event in resolutions {
+                    self.emit(event);
+                }
+                if let Some(events) = events {
+                    for event in events {
+                        self.emit(event);
+                    }
+                    return Ok(());
+                }
             }
-            self.unmapped.push_back(frame);
+            _ => {}
         }
+        if self.unmapped.len() == MAX_UNMAPPED_FRAMES {
+            self.unmapped.pop_front();
+        }
+        self.unmapped.push_back(frame);
         Ok(())
+    }
+
+    fn reverse_request(
+        &mut self,
+        id: RequestId,
+        method: String,
+        params: Value,
+    ) -> Result<(), AdapterError> {
+        if !self.requests.observe(&id) {
+            return Ok(());
+        }
+        if params["threadId"]
+            .as_str()
+            .is_some_and(|thread| Some(thread) != self.session_id.as_deref())
+            || params["turnId"]
+                .as_str()
+                .is_some_and(|turn| self.stream.completed_turns.contains(turn))
+            || params["itemId"]
+                .as_str()
+                .is_some_and(|item| self.stream.completed_items.contains(item))
+        {
+            return self.reply_error(id, -32000, "Codex request is no longer active");
+        }
+        match Approval::parse(&method, &params) {
+            Ok(approval) => {
+                if params["threadId"].as_str().is_none()
+                    || params["turnId"].as_str().is_none()
+                    || params["itemId"].as_str().is_none()
+                {
+                    return self.reply_error(id, -32602, "Missing Codex approval identity");
+                }
+                let event = Requests::approval_event(&id, &params, &approval);
+                if let Some(meta) = self.emit(event) {
+                    self.requests.register(id, &params, approval, meta);
+                }
+                Ok(())
+            }
+            Err(error) if error.code == "unsupported" => {
+                self.reply_error(id, -32601, &error.message)
+            }
+            Err(error) => self.reply_error(id, -32602, &error.message),
+        }
+    }
+
+    fn reply_error(&self, id: RequestId, code: i64, message: &str) -> Result<(), AdapterError> {
+        self.write(&CodexOutbound::ErrorResponse {
+            id,
+            code,
+            message: message.into(),
+        })
+    }
+
+    fn answer_delivery(&self, id: RequestId, result: Value) -> Result<(), AdapterError> {
+        self.write(&CodexOutbound::Response { id, result })?;
+        Err(failure(
+            DELIVERY_UNKNOWN,
+            "Waiting for Codex to confirm the response",
+            false,
+        ))
     }
 
     fn read(&mut self, timeout: Duration) -> Result<Option<CodexInbound>, AdapterError> {
@@ -236,21 +340,35 @@ impl CodexAdapter {
             .write(frame)
     }
 
-    fn emit(&mut self, event: ConversationEvent) {
-        let Some(session_id) = &self.session_id else {
-            return;
-        };
+    fn emit(&mut self, event: ConversationEvent) -> Option<EventMeta> {
+        let session_id = self.session_id.as_ref()?;
         self.sequence += 1;
+        let meta = EventMeta {
+            provider: ProviderId::Codex,
+            card_id: self.spec.card_id.clone(),
+            session_id: session_id.clone(),
+            generation: self.spec.generation,
+            sequence: self.sequence,
+        };
         self.events.push(EventEnvelope {
-            meta: EventMeta {
-                provider: ProviderId::Codex,
-                card_id: self.spec.card_id.clone(),
-                session_id: session_id.clone(),
-                generation: self.spec.generation,
-                sequence: self.sequence,
-            },
+            meta: meta.clone(),
             event,
         });
+        Some(meta)
+    }
+
+    fn drain_available(&mut self) -> Result<(), AdapterError> {
+        for _ in 0..MAX_POLL_FRAMES {
+            let frame = match self.buffered.pop_front() {
+                Some(frame) => Some(frame),
+                None => self.read(Duration::ZERO)?,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
+            self.route(frame)?;
+        }
+        Ok(())
     }
 }
 
@@ -281,11 +399,21 @@ impl Adapter for CodexAdapter {
 
     fn answer_approval(
         &mut self,
-        _meta: &EventMeta,
-        _request_id: &str,
-        _decision: ApprovalDecision,
+        meta: &EventMeta,
+        request_id: &str,
+        decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("Codex approval"))
+        // Validate before polling so an answer from a previous run cannot touch the new pipe.
+        self.requests
+            .for_answer(meta, request_id, self.spec.generation)?;
+        self.drain_available()?;
+        let request = self
+            .requests
+            .for_answer(meta, request_id, self.spec.generation)?;
+        let (result, outcome): (Value, RequestOutcome) = request.approval.answer(decision)?;
+        request.sent = Some(outcome);
+        let id = request.id.clone();
+        self.answer_delivery(id, result)
     }
 
     fn answer_question(
@@ -332,6 +460,7 @@ impl Adapter for CodexAdapter {
         self.buffered.clear();
         self.events.clear();
         self.stream = Stream::default();
+        self.requests = Requests::default();
         self.unmapped.clear();
         self.terminal_error = None;
         Ok(())
