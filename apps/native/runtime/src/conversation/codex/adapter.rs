@@ -11,10 +11,9 @@ use super::super::{
 };
 use super::{
     CodexLaunch, DELIVERY_UNKNOWN,
-    approval::Approval,
     process::{AppServer, failure},
     protocol::{CodexInbound, CodexOutbound, RequestId},
-    requests::Requests,
+    requests::{Prompt, Requests, invalid_answer},
     stream::{Stream, field},
 };
 
@@ -288,24 +287,33 @@ impl CodexAdapter {
         {
             return self.reply_error(id, -32000, "Codex request is no longer active");
         }
-        match Approval::parse(&method, &params) {
-            Ok(approval) => {
-                if params["threadId"].as_str().is_none()
-                    || params["turnId"].as_str().is_none()
-                    || params["itemId"].as_str().is_none()
-                {
-                    return self.reply_error(id, -32602, "Missing Codex approval identity");
-                }
-                let event = Requests::approval_event(&id, &params, &approval);
+        match Prompt::parse(&method, &params) {
+            Ok(prompt) => {
+                let event = prompt.event(&id, &params);
                 if let Some(meta) = self.emit(event) {
-                    self.requests.register(id, &params, approval, meta);
+                    self.requests.register(id, &params, prompt, meta);
                 }
                 Ok(())
             }
-            Err(error) if error.code == "unsupported" => {
-                self.reply_error(id, -32601, &error.message)
+            Err(error) => {
+                let code = if error.code == "unsupported" {
+                    -32601
+                } else {
+                    -32602
+                };
+                self.reply_error(id, code, &error.message)?;
+                if matches!(
+                    method.as_str(),
+                    "item/tool/requestUserInput" | "mcpServer/elicitation/request"
+                ) {
+                    self.emit(ConversationEvent::Error {
+                        code: error.code,
+                        message: error.message,
+                        retryable: false,
+                    });
+                }
+                Ok(())
             }
-            Err(error) => self.reply_error(id, -32602, &error.message),
         }
     }
 
@@ -317,7 +325,22 @@ impl CodexAdapter {
         })
     }
 
-    fn answer_delivery(&self, id: RequestId, result: Value) -> Result<(), AdapterError> {
+    fn answer_request(
+        &mut self,
+        meta: &EventMeta,
+        request_id: &str,
+        prepare: impl FnOnce(&Prompt) -> Result<(Value, RequestOutcome), AdapterError>,
+    ) -> Result<(), AdapterError> {
+        // An answer from a previous run must not touch the new pipe.
+        self.requests
+            .for_answer(meta, request_id, self.spec.generation)?;
+        self.drain_available()?;
+        let request = self
+            .requests
+            .for_answer(meta, request_id, self.spec.generation)?;
+        let (result, outcome) = prepare(&request.prompt)?;
+        request.sent = Some(outcome);
+        let id = request.id.clone();
         self.write(&CodexOutbound::Response { id, result })?;
         Err(failure(
             DELIVERY_UNKNOWN,
@@ -403,26 +426,31 @@ impl Adapter for CodexAdapter {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
-        // Validate before polling so an answer from a previous run cannot touch the new pipe.
-        self.requests
-            .for_answer(meta, request_id, self.spec.generation)?;
-        self.drain_available()?;
-        let request = self
-            .requests
-            .for_answer(meta, request_id, self.spec.generation)?;
-        let (result, outcome): (Value, RequestOutcome) = request.approval.answer(decision)?;
-        request.sent = Some(outcome);
-        let id = request.id.clone();
-        self.answer_delivery(id, result)
+        self.answer_request(meta, request_id, |prompt| match prompt {
+            Prompt::Approval(approval) => approval.answer(decision),
+            _ => Err(invalid_answer("This Codex request is a question")),
+        })
     }
 
     fn answer_question(
         &mut self,
-        _meta: &EventMeta,
-        _request_id: &str,
-        _answers: Vec<QuestionAnswer>,
+        meta: &EventMeta,
+        request_id: &str,
+        answers: Vec<QuestionAnswer>,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("Codex question"))
+        self.answer_request(meta, request_id, |prompt| match prompt {
+            Prompt::Question(questions) => {
+                Ok((questions.answer(&answers)?, RequestOutcome::Answered))
+            }
+            _ => Err(invalid_answer("This Codex request is an approval")),
+        })
+    }
+
+    fn cancel_question(&mut self, meta: &EventMeta, request_id: &str) -> Result<(), AdapterError> {
+        self.answer_request(meta, request_id, |prompt| match prompt {
+            Prompt::Question(questions) => Ok((questions.cancel()?, RequestOutcome::Cancelled)),
+            _ => Err(invalid_answer("This Codex request is an approval")),
+        })
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {

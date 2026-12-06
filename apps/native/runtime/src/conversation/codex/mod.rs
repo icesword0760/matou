@@ -2,6 +2,7 @@ mod adapter;
 mod approval;
 mod process;
 pub mod protocol;
+mod questions;
 mod requests;
 mod stream;
 

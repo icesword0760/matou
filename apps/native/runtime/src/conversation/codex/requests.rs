@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use super::super::{AdapterError, ConversationEvent, EventMeta, RequestOutcome};
-use super::{approval::Approval, process::failure, protocol::RequestId};
+use super::{approval::Approval, process::failure, protocol::RequestId, questions::Questions};
 
 pub(in crate::conversation) const DELIVERY_UNKNOWN: &str = "delivery_unknown";
 
@@ -34,8 +34,50 @@ pub(super) struct Request {
     meta: EventMeta,
     turn: Option<String>,
     item: Option<String>,
-    pub(super) approval: Approval,
+    pub(super) prompt: Prompt,
     pub(super) sent: Option<RequestOutcome>,
+}
+
+pub(super) enum Prompt {
+    Approval(Approval),
+    Question(Questions),
+}
+
+impl Prompt {
+    pub(super) fn parse(method: &str, params: &Value) -> Result<Self, AdapterError> {
+        if params["threadId"].as_str().is_none()
+            || (method != "mcpServer/elicitation/request"
+                && (params["turnId"].as_str().is_none() || params["itemId"].as_str().is_none()))
+        {
+            return Err(failure(
+                "invalid_request",
+                "Missing Codex request identity",
+                false,
+            ));
+        }
+        match method {
+            "item/tool/requestUserInput" => Questions::native(params).map(Self::Question),
+            "mcpServer/elicitation/request" => Questions::mcp(params).map(Self::Question),
+            _ => Approval::parse(method, params).map(Self::Approval),
+        }
+    }
+
+    pub(super) fn event(&self, id: &RequestId, params: &Value) -> ConversationEvent {
+        let request_id = key(id);
+        match self {
+            Self::Approval(approval) => ConversationEvent::ApprovalRequested {
+                request_id,
+                tool: approval.tool.into(),
+                input: params.clone(),
+                options: approval.options(),
+                supports_updated_input: false,
+            },
+            Self::Question(questions) => ConversationEvent::QuestionRequested {
+                request_id,
+                questions: questions.cards(),
+            },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,7 +95,7 @@ impl Requests {
         &mut self,
         id: RequestId,
         params: &Value,
-        approval: Approval,
+        prompt: Prompt,
         meta: EventMeta,
     ) {
         self.active.insert(
@@ -63,24 +105,10 @@ impl Requests {
                 meta,
                 turn: params["turnId"].as_str().map(str::to_owned),
                 item: params["itemId"].as_str().map(str::to_owned),
-                approval,
+                prompt,
                 sent: None,
             },
         );
-    }
-
-    pub(super) fn approval_event(
-        id: &RequestId,
-        params: &Value,
-        approval: &Approval,
-    ) -> ConversationEvent {
-        ConversationEvent::ApprovalRequested {
-            request_id: key(id),
-            tool: approval.tool.into(),
-            input: params.clone(),
-            options: approval.options(),
-            supports_updated_input: false,
-        }
     }
 
     pub(super) fn for_answer(

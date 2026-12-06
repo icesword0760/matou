@@ -11,6 +11,7 @@ const log = process.env.MATOU_CODEX_LOG;
 const cwd = process.cwd();
 const fixtures = require("./handshake.json");
 const approvals = require("./approvals.json");
+const questions = require("./questions.json");
 let phase = 0;
 
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
@@ -66,6 +67,10 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
         emit(approvals.command);
         setInterval(() => {}, 60000);
       }
+      if (scenario === "questions") {
+        [approvals.command, questions.native, questions.form, questions.unknown, { ...questions.form, id: 53 }].forEach(emit);
+      }
+      if (scenario === "worker-form") emit(questions.form);
       if (scenario === "lifecycle") require("./lifecycle.json").forEach(emit);
       if (scenario === "bad-frame") process.stdout.write("oops\n");
       if (scenario === "empty-frame") process.stdout.write("\n");
@@ -98,6 +103,15 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
     }
     if (method === undefined && (scenario === "worker-approval" || scenario === "permission-grant")) {
       resolved(id);
+      return;
+    }
+    if (method === undefined && (scenario === "questions" || scenario === "worker-form")) {
+      if (id === 52) {
+        assert.equal(JSON.parse(line).error.code, -32601);
+        emit(questions.plain);
+      } else {
+        resolved(id);
+      }
       return;
     }
     if (method === "model/list") return result(id, fixtures.models);

@@ -1,0 +1,36 @@
+{
+  "native": {
+    "id": "ask-1",
+    "method": "item/tool/requestUserInput",
+    "params": {"threadId":"thread-1","turnId":"turn-1","itemId":"question-1","isBlocking":true,"questions":[
+      {"id":"color","header":"Color","question":"Which color?","options":[{"label":"Blue","description":"Cool"},{"label":"Red","description":"Warm"}]},
+      {"id":"notes","header":"Notes","question":"What should be added?","options":null},
+      {"id":"size","header":"Size","question":"Which size?","isOther":true,"options":[{"label":"Normal","description":"Ordinary"}]}
+    ]}
+  },
+  "form": {
+    "id": 51,
+    "method": "mcpServer/elicitation/request",
+    "params": {"mode":"form","threadId":"thread-1","turnId":"turn-1","serverName":"fixture","message":"Set delivery preferences.","requestedSchema":{
+      "type":"object",
+      "required":["name","regions","transport","confirmed","weight"],
+      "properties":{
+        "name":{"type":"string","title":"Name","minLength":2,"maxLength":25},
+        "regions":{"type":"array","title":"Regions","items":{"enum":["north","west","south"],"type":"string"},"minItems":2,"maxItems":2},
+        "transport":{"type":"string","title":"Transport","oneOf":[{"const":"ship","title":"By sea"},{"const":"truck","title":"By road"}]},
+        "confirmed":{"type":"boolean","title":"Confirm"},
+        "weight":{"type":"integer","title":"Weight","minimum":1,"maximum":10},
+        "comment":{"type":"string","title":"Comment"}
+      }
+    }}
+  },
+  "unknown": {
+    "id": 52,
+    "method": "mcpServer/elicitation/request",
+    "params": {"mode":"openai/form","threadId":"thread-1","serverName":"fixture","message":"Show custom fields.","requestedSchema":{"type":"object","properties":{"nested":{"type":"object"}}}}
+  },
+  "plain": {
+    "method":"item/completed",
+    "params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":9,"item":{"type":"agentMessage","id":"plain-1","text":"Anything else?"}}
+  }
+}

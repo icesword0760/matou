@@ -9,8 +9,8 @@ use std::{
 
 use matou_native_runtime::conversation::{
     Adapter, ApprovalDecision, ControllerError, ConversationEvent, ConversationWorker,
-    EventEnvelope, EventMeta, MessageRole, ProviderId, RequestOutcome, StartSpec, Timeline,
-    TimelineKind, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
+    EventEnvelope, EventMeta, MessageRole, ProviderId, Question, QuestionAnswer, RequestOutcome,
+    StartSpec, Timeline, TimelineKind, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
     codex::{CodexAdapter, CodexLaunch, protocol::CodexInbound},
 };
 use serde_json::{Value, json};
@@ -617,5 +617,269 @@ fn worker_keeps_an_invalid_approval_editable_and_cancels_only_on_confirmation() 
     assert_eq!(
         &fixture.log()[3..],
         &[json!({"id":41,"result":{"decision":"cancel"}})]
+    );
+}
+
+fn question_cards(events: &[EventEnvelope]) -> Vec<(&EventMeta, &str, &[Question])> {
+    events
+        .iter()
+        .filter_map(|frame| match &frame.event {
+            ConversationEvent::QuestionRequested {
+                request_id,
+                questions,
+            } => Some((&frame.meta, request_id.as_str(), questions.as_slice())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn answer(id: &str, choices: &[&str], text: Option<&str>) -> QuestionAnswer {
+    QuestionAnswer {
+        question_id: id.into(),
+        selected_option_ids: choices.iter().map(|choice| (*choice).into()).collect(),
+        free_text: text.map(str::to_owned),
+    }
+}
+
+#[test]
+fn routes_native_questions_and_typed_forms_without_swallowing_an_unsupported_request() {
+    let fixture = Fixture::new("questions");
+    let mut adapter = fixture.adapter();
+    adapter.start(fixture.spec.clone()).unwrap();
+    let events = read_until(&mut adapter, |e| {
+        matches!(
+            e, ConversationEvent::MessageDone { item_id, .. } if item_id == "plain-1"
+        )
+    });
+    assert_eq!(approvals(&events).len(), 1);
+    let cards = question_cards(&events);
+    assert_eq!(cards.len(), 3);
+    assert!(events.iter().any(|frame| matches!(&frame.event,
+        ConversationEvent::Error { code, .. } if code == "unsupported"
+    )));
+    let (native_meta, native, native_questions) = cards[0];
+    assert_eq!(native_questions.len(), 3);
+    assert!(!native_questions[0].multiple && !native_questions[0].allow_free_text);
+    assert!(native_questions[1].allow_free_text && native_questions[2].allow_free_text);
+    let (form_meta, form, form_questions) = cards[1];
+    let regions = form_questions.iter().find(|q| q.id == "regions").unwrap();
+    assert!(regions.multiple && regions.required);
+    assert!(
+        !form_questions
+            .iter()
+            .find(|q| q.id == "comment")
+            .unwrap()
+            .required
+    );
+    let transport = form_questions.iter().find(|q| q.id == "transport").unwrap();
+    assert_eq!(transport.options[0].id, "ship");
+    assert_eq!(transport.options[0].label, "By sea");
+
+    let (cancel_meta, cancel, _) = cards[2];
+    assert_eq!(
+        adapter
+            .cancel_question(native_meta, native)
+            .unwrap_err()
+            .code,
+        "unsupported"
+    );
+    assert_eq!(
+        adapter
+            .answer_question(
+                native_meta,
+                native,
+                vec![
+                    answer("color", &["Blue", "Red"], None),
+                    answer("notes", &[], Some("first\nsecond")),
+                    answer("size", &[], Some("custom")),
+                ]
+            )
+            .unwrap_err()
+            .code,
+        "invalid_answer"
+    );
+    assert_eq!(
+        adapter
+            .answer_question(
+                native_meta,
+                native,
+                vec![
+                    answer("color", &["Blue"], None),
+                    answer("notes", &[], Some("first\nsecond")),
+                    answer("size", &[], Some("custom")),
+                ]
+            )
+            .unwrap_err()
+            .code,
+        "delivery_unknown"
+    );
+
+    let mut form_answers = vec![
+        answer("name", &[], Some("Matou")),
+        answer("regions", &["west", "north"], None),
+        answer("transport", &["ship"], None),
+        answer("confirmed", &["true"], None),
+        answer("weight", &[], Some("7")),
+        answer("comment", &[], None),
+    ];
+    assert_eq!(
+        adapter
+            .answer_question(form_meta, form, form_answers[1..].to_vec())
+            .unwrap_err()
+            .code,
+        "invalid_answer"
+    );
+    form_answers[4] = answer("weight", &[], Some("17"));
+    assert_eq!(
+        adapter
+            .answer_question(form_meta, form, form_answers.clone())
+            .unwrap_err()
+            .code,
+        "invalid_answer"
+    );
+    form_answers[4] = answer("weight", &[], Some("7"));
+    assert_eq!(
+        adapter
+            .answer_question(form_meta, form, form_answers)
+            .unwrap_err()
+            .code,
+        "delivery_unknown"
+    );
+    assert_eq!(
+        adapter
+            .cancel_question(cancel_meta, cancel)
+            .unwrap_err()
+            .code,
+        "delivery_unknown"
+    );
+    let cards = approvals(&events);
+    let (meta, approval) = cards["commandExecution"];
+    assert_eq!(
+        adapter
+            .answer_approval(
+                meta,
+                approval,
+                ApprovalDecision::Deny {
+                    option_id: Some("decline".into()),
+                    message: None,
+                }
+            )
+            .unwrap_err()
+            .code,
+        "delivery_unknown"
+    );
+    let resolutions = read_until(&mut adapter, |e| {
+        matches!(
+            e, ConversationEvent::RequestResolved { request_id, .. } if request_id == approval
+        )
+    });
+    assert!(resolutions.iter().any(|frame| matches!(&frame.event,
+        ConversationEvent::RequestResolved { request_id, outcome: RequestOutcome::Cancelled } if request_id == cancel
+    )));
+    assert_eq!(
+        adapter
+            .cancel_question(cancel_meta, cancel)
+            .unwrap_err()
+            .code,
+        "request_not_pending"
+    );
+    let frames = fixture.log();
+    assert_eq!(frames.len(), 8);
+    assert_eq!(frames[3]["id"], 52);
+    assert_eq!(frames[3]["error"]["code"], -32601);
+    assert_eq!(
+        frames[4],
+        json!({"id":"ask-1","result":{"answers":{
+            "color":{"answers":["Blue"]}, "notes":{"answers":["first\nsecond"]}, "size":{"answers":["custom"]},
+        }}})
+    );
+    assert_eq!(
+        frames[5],
+        json!({"id":51,"result":{"action":"accept","content":{
+          "name":"Matou", "regions":["west","north"], "transport":"ship", "confirmed":true, "weight":7,
+        }}})
+    );
+    assert_eq!(frames[6], json!({"id":53,"result":{"action":"cancel"}}));
+    assert_eq!(frames[7], json!({"id":41,"result":{"decision":"decline"}}));
+}
+
+#[test]
+fn worker_keeps_question_pending_after_validation_and_reports_cancel_in_order() {
+    let fixture = Fixture::new("worker-form");
+    let (worker, events) = ConversationWorker::spawn(
+        fixture.spec.card_id.clone(),
+        ProviderId::Codex,
+        Box::new(fixture.adapter()),
+    );
+    worker
+        .send_command(WorkerCommand::Start(fixture.spec.clone()))
+        .unwrap();
+    let startup = worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::QuestionRequested { .. },
+                ..
+            })
+        )
+    });
+    let WorkerEvent::Envelope(frame) = startup.last().unwrap() else {
+        panic!()
+    };
+    let (meta, id, _) = question_cards(std::slice::from_ref(frame))[0];
+    worker
+        .send_command(WorkerCommand::AnswerQuestion {
+            meta: meta.clone(),
+            request_id: id.into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    let rejected = worker_until(
+        &events,
+        |event| matches!(event, WorkerEvent::Error(ControllerError::Adapter(error)) if error.code == "invalid_answer"),
+    );
+    assert!(!rejected.iter().any(|event| matches!(
+        event,
+        WorkerEvent::Envelope(EventEnvelope {
+            event: ConversationEvent::RequestResolved { .. },
+            ..
+        })
+    )));
+    worker
+        .send_command(WorkerCommand::CancelQuestion {
+            meta: meta.clone(),
+            request_id: id.into(),
+        })
+        .unwrap();
+    let notices = worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::RequestResolved {
+                    outcome: RequestOutcome::Cancelled,
+                    ..
+                },
+                ..
+            })
+        )
+    });
+    let outcomes: Vec<_> = notices
+        .iter()
+        .filter_map(|notice| match notice {
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::RequestResolved { outcome, .. },
+                ..
+            }) => Some(*outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [RequestOutcome::DeliveryUnknown, RequestOutcome::Cancelled]
+    );
+    worker.shutdown().unwrap();
+    assert_eq!(
+        &fixture.log()[3..],
+        &[json!({"id":51,"result":{"action":"cancel"}})]
     );
 }
