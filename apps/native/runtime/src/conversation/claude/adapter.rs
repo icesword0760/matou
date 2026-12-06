@@ -5,11 +5,12 @@ use uuid::Uuid;
 
 use super::super::{
     Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, MessageRole, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent,
-    SendReceipt, StartSpec, TurnEndReason,
+    EventMeta, MessageRole, ProviderId, QuestionAnswer, RequestOutcome, SendDestination, SendInput,
+    SendIntent, SendReceipt, StartSpec, TurnEndReason,
 };
 use super::{
     ClaudeLaunch,
+    permissions::{Permissions, ToolRequest, resolved},
     process::{ClaudeProcess, adapter_error},
     protocol::{ClaudeInbound, ClaudeOutbound, decode_line},
     turn::{ClaudeStream, tool_results},
@@ -33,6 +34,7 @@ pub struct ClaudeAdapter {
     terminal_error: Option<AdapterError>,
     turn_id: Option<String>,
     stream: ClaudeStream,
+    permissions: Permissions,
 }
 
 impl ClaudeAdapter {
@@ -52,6 +54,7 @@ impl ClaudeAdapter {
             terminal_error: None,
             turn_id: None,
             stream: ClaudeStream::default(),
+            permissions: Permissions::default(),
         }
     }
 
@@ -90,6 +93,7 @@ impl ClaudeAdapter {
         self.terminal_error = None;
         self.turn_id = None;
         self.stream = ClaudeStream::default();
+        self.permissions = Permissions::default();
         self.generation = self.spec.generation;
         self.sequence = 0;
         self.session_id = id.clone();
@@ -209,10 +213,35 @@ impl ClaudeAdapter {
             }
             ClaudeInbound::User(frame) => {
                 for event in tool_results(&frame) {
+                    if let ConversationEvent::ToolEnded { tool_id, .. } = &event {
+                        for resolution in self.permissions.confirm_tool_result(tool_id) {
+                            self.emit(resolution);
+                        }
+                    }
                     self.emit(event);
                 }
             }
             ClaudeInbound::Result(frame) => self.finish_turn(&frame),
+            ClaudeInbound::ControlRequest(request) => {
+                let id = request.request_id.clone();
+                if self.permissions.remember(&id) {
+                    match ToolRequest::parse(request) {
+                        Ok(request) => {
+                            let meta = self.emit(request.event());
+                            self.permissions
+                                .insert(request, meta, self.turn_id.as_deref());
+                        }
+                        Err(message) => self.reject_control_request(id, message)?,
+                    }
+                }
+            }
+            ClaudeInbound::ControlCancel(id) => {
+                if let Some(event) = self.permissions.cancel(&id) {
+                    self.emit(event);
+                }
+            }
+            // Existing hooks run inside the CLI. Their notifications never create
+            // a pending UI request. A live can_use_tool frame must still be answered.
             _ => {}
         }
         Ok(())
@@ -257,6 +286,9 @@ impl ClaudeAdapter {
             return;
         };
         self.stream = ClaudeStream::default();
+        for resolution in self.permissions.expire_root(&turn_id) {
+            self.emit(resolution);
+        }
         let reason = if frame["is_error"] == true {
             TurnEndReason::Failed
         } else {
@@ -289,6 +321,48 @@ impl ClaudeAdapter {
             event,
         });
         meta
+    }
+
+    fn reject_control_request(
+        &mut self,
+        request_id: String,
+        message: &str,
+    ) -> Result<(), AdapterError> {
+        let process = self
+            .process
+            .as_mut()
+            .ok_or_else(|| adapter_error("not_connected", "Claude process is unavailable", true))?;
+        process
+            .queue_write(&ClaudeOutbound::ControlResponse {
+                request_id,
+                response: Err(message.into()),
+            })
+            .map(drop)
+    }
+
+    fn drain_before_answer(&mut self) -> Result<(), AdapterError> {
+        self.events = self.poll(Duration::ZERO)?;
+        Ok(())
+    }
+
+    fn respond(
+        &mut self,
+        id: &str,
+        response: Value,
+        outcome: RequestOutcome,
+    ) -> Result<(), AdapterError> {
+        // A failed write may have placed part of the JSON line on the pipe.
+        self.permissions.mark_sent(id, outcome);
+        let written = self.write(&ClaudeOutbound::ControlResponse {
+            request_id: id.into(),
+            response: Ok(response),
+        });
+        self.emit(resolved(id.into(), RequestOutcome::DeliveryUnknown));
+        let message = match written {
+            Ok(()) => "Claude has not confirmed the answer".into(),
+            Err(error) => error.to_string(),
+        };
+        Err(adapter_error("delivery_unknown", message, false))
     }
 
     fn control(&mut self, request: Value) -> Result<(), AdapterError> {
@@ -352,20 +426,30 @@ impl Adapter for ClaudeAdapter {
 
     fn answer_approval(
         &mut self,
-        _: &EventMeta,
-        _: &str,
-        _: ApprovalDecision,
+        meta: &EventMeta,
+        id: &str,
+        decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("answer_approval"))
+        self.drain_before_answer()?;
+        let (reply, outcome) = self.permissions.action(id, meta)?.approval(decision)?;
+        self.respond(id, reply, outcome)
     }
 
     fn answer_question(
         &mut self,
-        _: &EventMeta,
-        _: &str,
-        _: Vec<QuestionAnswer>,
+        meta: &EventMeta,
+        id: &str,
+        answers: Vec<QuestionAnswer>,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("answer_question"))
+        self.drain_before_answer()?;
+        let reply = self.permissions.action(id, meta)?.question(answers)?;
+        self.respond(id, reply, RequestOutcome::Answered)
+    }
+
+    fn cancel_question(&mut self, meta: &EventMeta, id: &str) -> Result<(), AdapterError> {
+        self.drain_before_answer()?;
+        let reply = self.permissions.action(id, meta)?.cancel_question()?;
+        self.respond(id, reply, RequestOutcome::Cancelled)
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {

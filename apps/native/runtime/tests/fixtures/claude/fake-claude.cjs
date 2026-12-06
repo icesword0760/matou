@@ -38,9 +38,35 @@ function system(id = sessionId) {
 }
 
 record({args, cwd: process.cwd()});
-const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 let initialized = false;
-input.on('line', (line) => {
+let prompt;
+const suggestions = [
+  {type: 'addRules', behavior: 'allow', rules: [{toolName: 'Bash'}], destination: 'session'},
+  {type: 'addRules', behavior: 'allow', rules: [{toolName: 'Bash', ruleContent: 'fixture-command'}], destination: 'localSettings'},
+];
+function permission() {
+  return {...frames.permission, request: {...frames.permission.request,
+    permission_suggestions: suggestions,
+    ...(prompt === 'edit' ? {supports_updated_input: true} : {}),
+  }};
+}
+function toolResult(toolId) {
+  emit({type: 'user', session_id: sessionId, parent_tool_use_id: null,
+    uuid: '66666666-6666-4666-8666-666666666666',
+    message: {role: 'user', content: [{type: 'tool_result', tool_use_id: toolId, content: 'fixture'}]}});
+}
+function rootResult() {
+  emit({...frames.result, session_id: sessionId});
+}
+function hook(toolId, behavior) {
+  emit({type: 'system', subtype: 'hook_response', session_id: sessionId,
+    hook_id: 'hook-1', hook_name: 'PermissionRequest:Bash', hook_event: 'PermissionRequest',
+    outcome: 'success', exit_code: 0, stdout: '', stderr: '',
+    output: JSON.stringify({hookSpecificOutput: {hookEventName: 'PermissionRequest', decision: {behavior}}}),
+    tool_use_id: toolId, uuid: toolId,
+  });
+}
+function onLine(line) {
   const frame = JSON.parse(line);
   record(frame);
   if (!initialized) {
@@ -61,11 +87,55 @@ input.on('line', (line) => {
     return;
   }
 
+  if (frame.type === 'control_response') {
+    const expectedId = scenario === 'questions' ? 'req_question' : 'req_permission';
+    assert.equal(frame.response.request_id, expectedId);
+    assert.equal(frame.response.subtype, 'success');
+    if (scenario !== 'no-permission-receipt' && !(scenario === 'questions' && prompt === 'cancel')) {
+      toolResult(scenario === 'questions' ? 'toolu_question' : 'toolu_fixture');
+    }
+    rootResult();
+    return;
+  }
+
   assert.deepEqual(frame, {
     ...frames.user, session_id: sessionId,
     message: {role: 'user', content: frame.message.content},
   });
+  prompt = frame.message.content;
   switch (scenario) {
+    case 'permissions':
+    case 'no-permission-receipt':
+      system();
+      emit(permission());
+      break;
+    case 'questions': {
+      system();
+      const question = structuredClone(frames.question);
+      question.request.input.questions.push({
+        question: '需要什么？', header: '需求', options: [{label: '图', description: 'Image'}, {label: '文', description: 'Text'}], multiSelect: true,
+      });
+      emit(question);
+      break;
+    }
+    case 'hook-and-provider-cancel':
+      system();
+      hook('toolu_already_allowed', 'allow');
+      hook('toolu_already_denied', 'deny');
+      hook('toolu_fixture', 'allow');
+      emit(permission());
+      emit(permission());
+      emit({...permission(), request_id: 'req_parallel', request: {...permission().request, tool_use_id: 'toolu_parallel'}});
+      hook('toolu_parallel', 'deny');
+      emit(frames.cancel);
+      break;
+    case 'broken-stdin':
+      fs.closeSync(0);
+      system();
+      emit(permission());
+      // Keep stdout connected until the adapter has exercised the broken input pipe.
+      setInterval(() => {}, 60000);
+      break;
     case 'exit-after-init':
       process.exit(7);
       break;
@@ -91,4 +161,19 @@ input.on('line', (line) => {
       });
       emit({...frames.result, session_id: sessionId});
   }
-});
+}
+
+if (scenario === 'broken-stdin') {
+  // A Node ReadStream retains the standard descriptor on destroy. Read the two
+  // frames through the descriptor directly so that close really breaks the pipe.
+  const byte = Buffer.alloc(1);
+  for (let index = 0; index < 2; index++) {
+    const line = [];
+    while (fs.readSync(0, byte, 0, 1, null) === 1 && byte[0] !== 10) {
+      line.push(byte[0]);
+    }
+    onLine(Buffer.from(line).toString('utf8'));
+  }
+} else {
+  readline.createInterface({input: process.stdin, crlfDelay: Infinity}).on('line', onLine);
+}

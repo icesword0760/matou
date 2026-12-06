@@ -14,6 +14,12 @@ use super::protocol::{ClaudeOutbound, encode_line};
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const PIPE_QUEUE: usize = 64;
+const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct WriteJob {
+    line: String,
+    receipt: SyncSender<io::Result<()>>,
+}
 
 #[derive(Clone)]
 pub struct ClaudeLaunch {
@@ -25,7 +31,7 @@ pub struct ClaudeLaunch {
 
 pub(super) struct ClaudeProcess {
     child: Child,
-    stdin: ChildStdin,
+    stdin: SyncSender<WriteJob>,
     stdout: Receiver<io::Result<Vec<u8>>>,
 }
 
@@ -80,19 +86,39 @@ impl ClaudeProcess {
             let _ = terminate(&mut child);
             return Err(adapter_error("pipe_open_failed", error.to_string(), true));
         }
+        let (stdin_tx, jobs) = mpsc::sync_channel(PIPE_QUEUE);
+        if let Err(error) = thread::Builder::new()
+            .name("matou-claude-stdin".into())
+            .spawn(move || write_stdin(stdin, jobs))
+        {
+            let _ = terminate(&mut child);
+            return Err(adapter_error("pipe_open_failed", error.to_string(), true));
+        }
         Ok(Self {
             child,
-            stdin,
+            stdin: stdin_tx,
             stdout: stdout_rx,
         })
     }
 
     pub(super) fn write(&mut self, frame: &ClaudeOutbound) -> Result<(), AdapterError> {
+        self.queue_write(frame)?
+            .recv_timeout(PIPE_WRITE_TIMEOUT)
+            .map_err(|error| adapter_error("pipe_write_failed", error.to_string(), true))?
+            .map_err(|error| adapter_error("pipe_write_failed", error.to_string(), true))
+    }
+
+    pub(super) fn queue_write(
+        &mut self,
+        frame: &ClaudeOutbound,
+    ) -> Result<Receiver<io::Result<()>>, AdapterError> {
         let line = encode_line(frame)
             .map_err(|error| adapter_error("invalid_frame", error.to_string(), false))?;
+        let (receipt, response) = mpsc::sync_channel(1);
         self.stdin
-            .write_all(line.as_bytes())
-            .map_err(|error| adapter_error("pipe_write_failed", error.to_string(), true))
+            .try_send(WriteJob { line, receipt })
+            .map_err(|error| adapter_error("pipe_write_failed", error.to_string(), true))?;
+        Ok(response)
     }
 
     pub(super) fn read(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, AdapterError> {
@@ -134,6 +160,17 @@ fn terminate(child: &mut Child) -> io::Result<()> {
         child.wait()?;
     }
     Ok(())
+}
+
+fn write_stdin(mut stdin: ChildStdin, jobs: Receiver<WriteJob>) {
+    for job in jobs {
+        let result = stdin.write_all(job.line.as_bytes());
+        let failed = result.is_err();
+        let _ = job.receipt.send(result);
+        if failed {
+            return;
+        }
+    }
 }
 
 fn read_stdout(stdout: ChildStdout, tx: SyncSender<io::Result<Vec<u8>>>) {

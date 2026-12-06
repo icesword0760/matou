@@ -1,4 +1,5 @@
 mod adapter;
+mod permissions;
 mod process;
 pub mod protocol;
 mod turn;
