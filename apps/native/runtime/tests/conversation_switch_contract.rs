@@ -674,3 +674,64 @@ fn changed_tail_after_target_start_rejects_the_handoff_and_keeps_history() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn fake_provider_cli_round_trips_echo_one_continuation_with_the_same_id() -> Result<()> {
+    let fixture_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/terminal_relaunch");
+    for (provider, script, args, session_id) in [
+        (
+            "claude",
+            "claude.sh",
+            vec!["--resume", "claude-session"],
+            "claude-session",
+        ),
+        (
+            "codex",
+            "codex.sh",
+            vec!["resume", "01a1ddc1-88fd-7fc1-8c66-ab8d38719da8"],
+            "01a1ddc1-88fd-7fc1-8c66-ab8d38719da8",
+        ),
+        (
+            "antigravity",
+            "agy.sh",
+            vec!["--conversation", "agy-session"],
+            "agy-session",
+        ),
+    ] {
+        let mut observed = Vec::new();
+        for index in 0..3 {
+            let mut child = Command::new(fixture_root.join(script))
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            writeln!(
+                child.stdin.take().context("fixture stdin")?,
+                "continuation-{index}"
+            )?;
+            let output = child.wait_with_output()?;
+            anyhow::ensure!(output.status.success(), "{provider} fake CLI failed");
+            let text = String::from_utf8(output.stdout)?;
+            anyhow::ensure!(
+                text.matches(&format!(
+                    "MATOU_FAKE_RELAUNCH provider={provider} session_id={session_id}"
+                ))
+                .count()
+                    == 1,
+                "{provider} fake CLI did not echo its resume identity"
+            );
+            anyhow::ensure!(
+                text.contains(&format!("MATOU_FAKE_INPUT continuation-{index}")),
+                "{provider} fake CLI missed continuation {index}"
+            );
+            observed.push(text);
+        }
+        assert_eq!(
+            observed.len(),
+            3,
+            "{provider} did not complete three round trips"
+        );
+    }
+    Ok(())
+}
