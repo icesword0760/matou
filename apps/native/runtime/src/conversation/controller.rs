@@ -363,130 +363,30 @@ impl SessionController {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "conversation-fake"))]
+pub(super) mod tests {
     use std::{
-        sync::{
-            Arc, Mutex,
-            mpsc::{self, Receiver, Sender},
-        },
+        sync::{Arc, Mutex, mpsc::Sender},
         time::Duration,
     };
 
     use super::SessionController;
-    use crate::conversation::*;
+    use crate::conversation::{
+        fake::{FakeAdapter, FakeCalls},
+        *,
+    };
 
-    #[derive(Default)]
-    struct Calls {
-        sent: Vec<SendInput>,
-        approvals: Vec<(EventMeta, String, ApprovalDecision)>,
-        questions: Vec<(EventMeta, String, Vec<QuestionAnswer>)>,
-    }
-
-    struct InlineAdapter {
-        calls: Arc<Mutex<Calls>>,
-        incoming: Receiver<EventEnvelope>,
-        ready: Option<EventEnvelope>,
-    }
-
-    impl Adapter for InlineAdapter {
-        fn set_generation(&mut self, _: u64) {}
-
-        fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
-            self.ready = Some(EventEnvelope {
-                meta: EventMeta {
-                    provider: spec.provider,
-                    card_id: spec.card_id,
-                    session_id: "session-a".into(),
-                    generation: spec.generation,
-                    sequence: 0,
-                },
-                event: ConversationEvent::Ready,
-            });
-            Ok("session-a".into())
-        }
-
-        fn resume(&mut self, _: String) -> Result<String, AdapterError> {
-            unreachable!("the controller contract starts a new run")
-        }
-
-        fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
-            self.calls.lock().unwrap().sent.push(input);
-            Ok(SendReceipt {
-                accepted: true,
-                destination: SendDestination::NewTurn,
-            })
-        }
-
-        fn answer_approval(
-            &mut self,
-            meta: &EventMeta,
-            request_id: &str,
-            decision: ApprovalDecision,
-        ) -> Result<(), AdapterError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .approvals
-                .push((meta.clone(), request_id.into(), decision));
-            Ok(())
-        }
-
-        fn answer_question(
-            &mut self,
-            meta: &EventMeta,
-            request_id: &str,
-            answers: Vec<QuestionAnswer>,
-        ) -> Result<(), AdapterError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .questions
-                .push((meta.clone(), request_id.into(), answers));
-            Ok(())
-        }
-
-        fn interrupt(&mut self) -> Result<(), AdapterError> {
-            Ok(())
-        }
-
-        fn list_commands(&self) -> Vec<CommandDescriptor> {
-            Vec::new()
-        }
-
-        fn set_model(&mut self, _: &str) -> Result<(), AdapterError> {
-            Ok(())
-        }
-
-        fn set_permission_mode(&mut self, _: &str) -> Result<(), AdapterError> {
-            Ok(())
-        }
-
-        fn shutdown(&mut self) -> Result<(), AdapterError> {
-            Ok(())
-        }
-
-        fn poll(&mut self, _: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
-            Ok(self
-                .ready
-                .take()
-                .into_iter()
-                .chain(self.incoming.try_iter())
-                .collect())
-        }
-    }
-
-    fn setup() -> (SessionController, Sender<EventEnvelope>, Arc<Mutex<Calls>>) {
-        let (incoming_tx, incoming) = mpsc::channel();
-        let calls = Arc::new(Mutex::new(Calls::default()));
-        let adapter = InlineAdapter {
-            calls: Arc::clone(&calls),
-            incoming,
-            ready: None,
-        };
+    fn setup() -> (
+        SessionController,
+        Sender<EventEnvelope>,
+        Arc<Mutex<FakeCalls>>,
+    ) {
+        let adapter = FakeAdapter::scripted(Vec::new());
+        let incoming = adapter.event_sender();
+        let calls = adapter.calls();
         (
             SessionController::new("card-a".into(), ProviderId::Claude, Box::new(adapter)),
-            incoming_tx,
+            incoming,
             calls,
         )
     }
@@ -537,16 +437,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ready_binds_to_the_card_and_send_forwards_the_complete_input() {
+    #[cfg_attr(test, test)]
+    pub fn ready_binds_to_the_card_and_send_forwards_the_complete_input() {
         let (mut controller, _, calls) = setup();
         start(&mut controller);
         assert!(controller.send(input()).unwrap().accepted);
         assert_eq!(calls.lock().unwrap().sent, vec![input()]);
     }
 
-    #[test]
-    fn poll_deduplicates_source_sequences_without_losing_out_of_order_items() {
+    #[cfg_attr(test, test)]
+    pub fn poll_deduplicates_source_sequences_without_losing_out_of_order_items() {
         let (mut controller, incoming, _) = setup();
         let identity = start(&mut controller);
         let message = |sequence, item_id: &str| {
@@ -573,8 +473,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stop_expires_pending_approval_before_the_adapter_can_be_interrupted() {
+    #[cfg_attr(test, test)]
+    pub fn stop_expires_pending_approval_before_the_adapter_can_be_interrupted() {
         let (mut controller, incoming, calls) = setup();
         let identity = start(&mut controller);
         let request = approval(&identity);
@@ -599,8 +499,8 @@ mod tests {
         assert!(calls.lock().unwrap().approvals.is_empty());
     }
 
-    #[test]
-    fn approval_checks_generation_and_full_identity_before_delivering_once() {
+    #[cfg_attr(test, test)]
+    pub fn approval_checks_generation_and_full_identity_before_delivering_once() {
         let (mut controller, incoming, calls) = setup();
         let identity = start(&mut controller);
         let request = approval(&identity);
@@ -637,8 +537,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn question_answers_are_delivered_only_to_the_matching_request() {
+    #[cfg_attr(test, test)]
+    pub fn question_answers_are_delivered_only_to_the_matching_request() {
         let (mut controller, incoming, calls) = setup();
         let identity = start(&mut controller);
         let request = envelope(
@@ -681,8 +581,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn mode_selection_is_locked_while_the_engine_is_live() {
+    #[cfg_attr(test, test)]
+    pub fn mode_selection_is_locked_while_the_engine_is_live() {
         let (mut controller, _, _) = setup();
         controller.set_mode(SwitchTarget::Terminal).unwrap();
         assert_eq!(
