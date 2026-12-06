@@ -2984,6 +2984,11 @@ fn add_wheel_browsing_window(
     focused: &str,
     widths: &[(&str, f64)],
 ) -> gpui::WindowHandle<Workspace> {
+    // Animation assertions must not depend on the host's accessibility setting.
+    // Tests that need reduced motion opt in explicitly before creating the window.
+    if super::TEST_REDUCED_MOTION.get().is_none() {
+        super::TEST_REDUCED_MOTION.set(Some(false));
+    }
     app.add_window(|window, cx| {
         let mut view = Workspace::with_launch_options(commands, incoming, window, cx, None);
         view.hierarchy = Some(
