@@ -3,8 +3,8 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::Value;
 
 use super::{
-    ConversationEvent, EventEnvelope, EventMeta, MessageRole, RequestKind, RequestOutcome,
-    RequestState, ToolStatus,
+    ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProviderId, RequestKind,
+    RequestOutcome, RequestState, ToolStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -161,6 +161,11 @@ impl Timeline {
                 ..
             } => {
                 if role == MessageRole::System {
+                    if meta.provider == ProviderId::Codex
+                        && item_id.starts_with(super::codex::COMPACTION_ITEM_PREFIX)
+                    {
+                        self.insert_compaction_boundary(&meta);
+                    }
                     return;
                 }
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);

@@ -1,0 +1,22 @@
+[
+  {"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1","items":[],"status":"inProgress"}}},
+  {"method":"item/agentMessage/delta","params":{"threadId":"other-thread","turnId":"turn-1","itemId":"message-1","delta":"wrong thread"}},
+  {"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"message-1","delta":"hello"}},
+  {"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"message-1","delta":" world"}},
+  {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":2,"item":{"type":"agentMessage","id":"message-1","text":"hello world"}}},
+  {"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","startedAtMs":2,"item":{"type":"commandExecution","id":"command-1","command":"fixture task","cwd":"/fixture","commandActions":[],"status":"inProgress"}}},
+  {"method":"item/commandExecution/outputDelta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"command-1","delta":"fixture output"}},
+  {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":3,"item":{"type":"commandExecution","id":"command-1","command":"fixture task","cwd":"/fixture","commandActions":[],"status":"completed","exitCode":0,"aggregatedOutput":"fixture output"}}},
+  {"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","startedAtMs":3,"item":{"type":"fileChange","id":"patch-1","changes":[],"status":"inProgress"}}},
+  {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":4,"item":{"type":"fileChange","id":"patch-1","changes":[],"status":"declined"}}},
+  {"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","startedAtMs":4,"item":{"type":"mcpToolCall","id":"mcp-1","server":"fixture","tool":"lookup","arguments":{},"status":"inProgress"}}},
+  {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":5,"item":{"type":"mcpToolCall","id":"mcp-1","server":"fixture","tool":"lookup","arguments":{},"status":"failed"}}},
+  {"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","startedAtMs":5,"item":{"type":"reasoning","id":"reasoning-1","content":[],"summary":[]}}},
+  {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":6,"item":{"type":"reasoning","id":"reasoning-1","content":[],"summary":["fixture reasoning"]}}},
+  {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":7,"item":{"type":"collabAgentToolCall","id":"spawn-1","senderThreadId":"thread-1","receiverThreadIds":["child-1"],"tool":"spawnAgent","status":"completed","agentsStates":{"child-1":{"status":"running"}}}}},
+  {"method":"thread/compacted","params":{"threadId":"thread-1","turnId":"turn-1"}},
+  {"method":"future/item","params":{"threadId":"thread-1","value":[1,2]}},
+  {"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","items":[],"status":"completed"}}},
+  {"method":"process/exited","params":{"processHandle":"unrelated","exitCode":0,"stdout":"","stdoutCapReached":false,"stderr":"","stderrCapReached":false}},
+  {"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","completedAtMs":9,"item":{"type":"subAgentActivity","id":"activity-1","agentThreadId":"child-1","agentPath":"fixture-agent","kind":"completed"}}}
+]

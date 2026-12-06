@@ -13,10 +13,12 @@ use super::{
     CodexLaunch,
     process::{AppServer, failure},
     protocol::{CodexInbound, CodexOutbound, RequestId},
+    stream::Stream,
 };
 
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 64;
+const MAX_UNMAPPED_FRAMES: usize = 64;
 
 pub struct CodexAdapter {
     launch: CodexLaunch,
@@ -32,6 +34,9 @@ pub struct CodexAdapter {
     approval_policy: Option<String>,
     buffered: VecDeque<CodexInbound>,
     events: Vec<EventEnvelope>,
+    stream: Stream,
+    unmapped: VecDeque<CodexInbound>,
+    terminal_error: Option<AdapterError>,
 }
 
 impl CodexAdapter {
@@ -50,6 +55,9 @@ impl CodexAdapter {
             approval_policy: None,
             buffered: VecDeque::new(),
             events: Vec::new(),
+            stream: Stream::default(),
+            unmapped: VecDeque::new(),
+            terminal_error: None,
         }
     }
 
@@ -180,19 +188,38 @@ impl CodexAdapter {
                         None => Ok(result.unwrap_or(Value::Null)),
                     };
                 }
-                Some(
-                    frame
-                    @ (CodexInbound::Notification { .. } | CodexInbound::ServerRequest { .. }),
-                ) => {
+                Some(frame) if self.session_id.is_some() => self.route(frame)?,
+                Some(frame) => {
                     if self.buffered.len() >= MAX_POLL_FRAMES {
                         return Err(failure("rpc_backlog", method, true));
                     }
                     self.buffered.push_back(frame);
                 }
-                Some(_) => {}
                 None => return Err(failure(timeout_code, method, true)),
             }
         }
+    }
+
+    /// Recent provider frames without a shared conversation projection.
+    pub fn take_unmapped_frames(&mut self) -> Vec<CodexInbound> {
+        self.unmapped.drain(..).collect()
+    }
+
+    fn route(&mut self, frame: CodexInbound) -> Result<(), AdapterError> {
+        if let CodexInbound::Notification { method, params } = &frame
+            && let Some(thread) = &self.session_id
+            && let Some(events) = self.stream.notification(thread, method, params)?
+        {
+            for event in events {
+                self.emit(event);
+            }
+        } else {
+            if self.unmapped.len() == MAX_UNMAPPED_FRAMES {
+                self.unmapped.pop_front();
+            }
+            self.unmapped.push_back(frame);
+        }
+        Ok(())
     }
 
     fn read(&mut self, timeout: Duration) -> Result<Option<CodexInbound>, AdapterError> {
@@ -304,12 +331,41 @@ impl Adapter for CodexAdapter {
         self.initialization = None;
         self.buffered.clear();
         self.events.clear();
+        self.stream = Stream::default();
+        self.unmapped.clear();
+        self.terminal_error = None;
         Ok(())
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
-        if self.events.is_empty() && self.process.is_some() {
-            let _ = self.read(timeout.min(MAX_POLL_WAIT))?;
+        if !self.events.is_empty() || self.process.is_none() {
+            return Ok(std::mem::take(&mut self.events));
+        }
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
+        let deadline = Instant::now() + timeout.min(MAX_POLL_WAIT);
+        for _ in 0..MAX_POLL_FRAMES {
+            let next = match self.buffered.pop_front() {
+                Some(frame) => Ok(Some(frame)),
+                None => self.read(if self.events.is_empty() {
+                    deadline.saturating_duration_since(Instant::now())
+                } else {
+                    Duration::ZERO
+                }),
+            };
+            let result = match next {
+                Ok(Some(frame)) => self.route(frame),
+                Ok(None) => break,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.terminal_error = Some(error.clone());
+                if self.events.is_empty() {
+                    return Err(error);
+                }
+                break;
+            }
         }
         Ok(std::mem::take(&mut self.events))
     }

@@ -14,7 +14,6 @@ let phase = 0;
 
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
 const result = (id, value) => emit({ id, result: value });
-const note = (method, params) => emit({ method, params });
 const threadReply = (id) => ({
   ...fixtures.threadReply,
   cwd,
@@ -50,6 +49,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
       if (scenario === "thread-stall") return;
       const threadId = scenario === "wrong-thread" ? "different" : params.threadId || "thread-1";
       result(id, scenario === "no-thread-id" ? {} : threadReply(threadId));
+      if (scenario === "lifecycle") require("./lifecycle.json").forEach(emit);
       if (scenario === "bad-frame") process.stdout.write("oops\n");
       if (scenario === "empty-frame") process.stdout.write("\n");
       if (scenario === "partial-live") process.stdout.write('{"method":');

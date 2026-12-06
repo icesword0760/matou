@@ -8,8 +8,9 @@ use std::{
 };
 
 use matou_native_runtime::conversation::{
-    Adapter, ConversationEvent, ProviderId, StartSpec,
-    codex::{CodexAdapter, CodexLaunch},
+    Adapter, ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProviderId, StartSpec,
+    Timeline, TimelineKind, ToolStatus, TurnEndReason,
+    codex::{CodexAdapter, CodexLaunch, protocol::CodexInbound},
 };
 use serde_json::{Value, json};
 
@@ -194,4 +195,128 @@ fn live_bad_empty_and_truncated_frames_report_explicit_errors() {
             "{scenario}"
         );
     }
+}
+
+fn read_until(
+    adapter: &mut CodexAdapter,
+    done: impl Fn(&ConversationEvent) -> bool,
+) -> Vec<EventEnvelope> {
+    let deadline = Instant::now() + STARTUP;
+    let mut events = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "event not received: {events:?}");
+        events.extend(adapter.poll(remaining).unwrap());
+        if events.iter().any(|frame| done(&frame.event)) {
+            return events;
+        }
+    }
+}
+
+#[test]
+fn projects_codex_lifecycle_into_the_existing_timeline() {
+    let fixture = Fixture::new("lifecycle");
+    let mut adapter = fixture.adapter();
+    adapter.start(fixture.spec.clone()).unwrap();
+    let events = read_until(&mut adapter, |e| {
+        matches!(e, ConversationEvent::BackgroundTaskEnded { .. })
+    });
+
+    for (index, frame) in events.iter().enumerate() {
+        assert_eq!(frame.meta.sequence, index as u64 + 1);
+        assert_eq!(frame.meta.provider, ProviderId::Codex);
+        assert_eq!(frame.meta.card_id, fixture.spec.card_id);
+        assert_eq!(frame.meta.session_id, "thread-1");
+        assert_eq!(frame.meta.generation, 4);
+    }
+    let mut timeline = Timeline::default();
+    let mut deltas = Vec::new();
+    let mut lifecycle = Vec::new();
+    for frame in &events {
+        match &frame.event {
+            ConversationEvent::MessageDelta { item_id, text, .. } => {
+                assert_eq!(item_id, "message-1");
+                deltas.push(text.as_str());
+            }
+            ConversationEvent::BackgroundTaskStarted { task_id, .. } => {
+                assert_eq!(task_id, "agent:child-1");
+                lifecycle.push("background-start");
+            }
+            ConversationEvent::TurnEnded { turn_id, reason } => {
+                assert_eq!(turn_id, "turn-1");
+                assert_eq!(*reason, TurnEndReason::Completed);
+                lifecycle.push("turn-end");
+            }
+            ConversationEvent::BackgroundTaskEnded { task_id, .. } => {
+                assert_eq!(task_id, "agent:child-1");
+                lifecycle.push("background-end");
+            }
+            _ => {}
+        }
+        timeline.apply(frame.clone());
+    }
+    assert_eq!(deltas, ["hello", " world"]);
+    assert_eq!(
+        lifecycle,
+        ["background-start", "turn-end", "background-end"]
+    );
+    assert!(timeline.items().iter().any(|item| matches!(
+        &item.kind, TimelineKind::AssistantText { text, streaming: false } if text == "hello world"
+    )));
+    let tools: Vec<_> = timeline
+        .items()
+        .iter()
+        .filter_map(|item| match &item.kind {
+            TimelineKind::Tool {
+                name,
+                status: Some(status),
+                detail,
+                ..
+            } => {
+                if name == "commandExecution" {
+                    assert_eq!(detail.stream, "fixture output");
+                    assert_eq!(detail.output.as_ref().unwrap()["exitCode"], 0);
+                }
+                Some((name.as_str(), *status))
+            }
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        ("commandExecution", ToolStatus::Succeeded),
+        ("fileChange", ToolStatus::Cancelled),
+        ("lookup", ToolStatus::Failed),
+        ("reasoning", ToolStatus::Succeeded),
+    ] {
+        assert!(tools.contains(&expected), "{tools:?}");
+    }
+    let ordinary_system_note = EventEnvelope {
+        meta: EventMeta {
+            sequence: 999,
+            ..events[0].meta.clone()
+        },
+        event: ConversationEvent::MessageDone {
+            role: MessageRole::System,
+            turn_id: "turn-1".into(),
+            item_id: "system-1".into(),
+            text: "ordinary note".into(),
+        },
+    };
+    timeline.apply(ordinary_system_note);
+    assert_eq!(
+        timeline
+            .items()
+            .iter()
+            .filter(|item| item.kind == TimelineKind::CompactionBoundary)
+            .count(),
+        1
+    );
+    let unknown = adapter.take_unmapped_frames();
+    assert!(unknown.contains(&CodexInbound::Notification {
+        method: "future/item".into(),
+        params: json!({"threadId":"thread-1","value":[1,2]}),
+    }));
+    assert!(unknown.iter().any(|frame| matches!(
+        frame, CodexInbound::Notification { method, .. } if method == "process/exited"
+    )));
 }
