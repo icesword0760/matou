@@ -168,6 +168,7 @@ struct RunningShell {
     catalog_stop: bool,
     environment_stop: bool,
     provider_startup_pending: bool,
+    switch_submission_pending: std::sync::atomic::AtomicBool,
     promotion_process_check: Option<Arc<OnceLock<Result<()>>>>,
     cwd_capture: Option<(Instant, bool)>,
     hook: Option<RunHook>,
@@ -666,12 +667,27 @@ pub enum ConversationMode {
     Terminal,
 }
 
+include!("conversation/owner_switch.rs");
+
+#[cfg(all(unix, feature = "conversation-fake"))]
+#[doc(hidden)]
+#[path = "conversation/switch_fixture.rs"]
+pub mod switch_fixture;
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ConversationModeRecord {
     #[serde(default)]
     conversation_mode: ConversationMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backfill: Option<ConversationHistoryWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<ConversationDraft>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    switching: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch_failure: Option<SwitchError>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -690,6 +706,14 @@ fn conversation_mode_path(root: &Path, card_id: &str) -> PathBuf {
 }
 
 impl ConversationModeRecord {
+    fn switch_error(&self) -> Option<SwitchError> {
+        if self.switching {
+            Some(SwitchError::StopUnconfirmed)
+        } else {
+            self.switch_failure.clone()
+        }
+    }
+
     fn save(&self, root: &Path, card_id: &str) -> Result<()> {
         let path = conversation_mode_path(root, card_id);
         let directory = path
@@ -878,6 +902,11 @@ struct ConversationCard {
     spec: ConversationStartSpec,
     state: EngineState,
     worker_generation: u64,
+    identity: Option<String>,
+    submitted: bool,
+    start_error: Option<String>,
+    history_fault: Option<String>,
+    start_updates: Vec<ConversationUpdate>,
     draft: ConversationDraft,
     composing: bool,
     pending: Option<PendingConversationSend>,
@@ -892,11 +921,18 @@ struct ConversationCard {
 
 impl ConversationCard {
     #[cfg(feature = "conversation-fake")]
-    fn local_demo(card_id: &str, cwd: PathBuf, history_path: PathBuf) -> Result<Self> {
-        let fake = conversation::fake::FakeAdapter::scripted(demo_events());
+    fn local_demo(card_id: &str, cwd: PathBuf, history_path: PathBuf, record: &ConversationModeRecord,
+        adapter: Option<conversation::fake::FakeAdapter>) -> Result<Self> {
+        std::fs::create_dir_all(history_path.parent().context("Missing history directory")?)?;
+        let provider = conversation::ProviderId::Codex;
+        let resume = record.identity.clone().or_else(|| history_path.is_file().then(|| "session-a".into()));
+        let fake = adapter.unwrap_or_else(|| match &resume {
+            Some(id) => conversation::fake::FakeAdapter::bound(provider, card_id.into(), id.clone()),
+            None => conversation::fake::FakeAdapter::scripted(demo_events())
+                .initial_id(Uuid::new_v4().to_string()),
+        });
         let demo_sender = fake.event_sender();
         let demo_calls = fake.calls();
-        let provider = conversation::ProviderId::Codex;
         let (worker, events) =
             conversation::ConversationWorker::spawn(card_id.into(), provider, Box::new(fake));
         let spec = ConversationStartSpec {
@@ -905,16 +941,24 @@ impl ConversationCard {
             generation: 0,
             cwd,
         };
-        worker.send_command(ConversationWorkerCommand::Start(spec.clone()))?;
+        match &resume {
+            Some(identity) => worker.resume(spec.clone(), identity.clone())?,
+            None => worker.send_command(ConversationWorkerCommand::Start(spec.clone()))?,
+        }
         Ok(Self {
             worker,
             events,
             spec,
             worker_generation: 0,
+            identity: None,
+            submitted: resume.is_some(),
+            start_error: None,
+            history_fault: None,
+            start_updates: Vec::new(),
             state: EngineState::Starting,
             draft: ConversationDraft {
                 generation: Uuid::new_v4().to_string(),
-                ..Default::default()
+                ..record.draft.clone().unwrap_or_default()
             },
             composing: false,
             pending: None,
@@ -982,6 +1026,7 @@ impl ConversationCard {
                 },
             )
             .map_err(|_| ConversationFault::NOT_READY)?;
+        self.submitted = true;
         self.pending = Some(PendingConversationSend {
             key,
             original_version: self.draft.version,
@@ -990,13 +1035,14 @@ impl ConversationCard {
         Ok(())
     }
 
-    fn poll(&mut self) -> Vec<ConversationUpdate> {
+    fn poll_events(&mut self, starting_switch: bool, limit: usize) -> Vec<ConversationUpdate> {
         let mut updates = Vec::new();
-        for event in self.events.try_iter().take(128) {
+        for event in self.events.try_iter().take(limit) {
             match event {
                 ConversationWorkerEvent::Envelope(envelope) => {
                     if matches!(envelope.event, conversation::ConversationEvent::Ready) {
                         self.worker_generation = envelope.meta.generation;
+                        self.identity = Some(envelope.meta.session_id.clone());
                         self.draft.generation = Uuid::new_v4().to_string();
                         self.composing = false;
                         updates.push(ConversationUpdate::Draft(self.draft.clone()));
@@ -1004,9 +1050,10 @@ impl ConversationCard {
                     #[cfg(feature = "conversation-fake")]
                     self.advance_demo(&envelope);
                     #[cfg(feature = "conversation-fake")]
-                    if let Err(error) = record_demo_history(
-                        &self.history_path, &envelope, self.observed_demo_approval(&envelope),
+                    if !starting_switch && let Err(error) = record_demo_history(
+                        &self.history_path, &envelope, self.observed_demo_response(&envelope),
                     ) {
+                        self.history_fault = Some(format!("{error:#}"));
                         eprintln!("[conversation] append local history: {error:#}");
                     }
                     updates.push(ConversationUpdate::Envelope(envelope));
@@ -1018,7 +1065,11 @@ impl ConversationCard {
                 ConversationWorkerEvent::Receipt(receipt) => {
                     updates.push(ConversationUpdate::Receipt(receipt))
                 }
-                ConversationWorkerEvent::Error(error) => updates.push(ConversationUpdate::Error {
+                ConversationWorkerEvent::Error(error) => {
+                    if starting_switch {
+                        self.start_error = Some(error.to_string());
+                    }
+                    updates.push(ConversationUpdate::Error {
                     code: match &error {
                         ControllerError::Adapter(error) if error.code == "unsupported" => {
                             "unsupported"
@@ -1027,7 +1078,8 @@ impl ConversationCard {
                     }
                     .into(),
                     message: error.to_string(),
-                }),
+                });
+                }
             }
         }
         let result = match self
@@ -1081,10 +1133,10 @@ impl ConversationCard {
     }
 
     #[cfg(feature = "conversation-fake")]
-    fn observed_demo_approval(
+    fn observed_demo_response(
         &self,
         envelope: &conversation::EventEnvelope,
-    ) -> Option<conversation::ApprovalDecision> {
+    ) -> Option<Value> {
         let conversation::ConversationEvent::RequestResolved {
             request_id,
             outcome,
@@ -1098,16 +1150,20 @@ impl ConversationCard {
         ) {
             return None;
         }
-        self.demo_calls
-            .lock()
-            .ok()?
-            .approvals
-            .iter()
-            .rev()
-            .find_map(|(meta, id, decision)| {
-                (meta.generation == envelope.meta.generation && id == request_id)
-                    .then(|| decision.clone())
-            })
+        let calls = self.demo_calls.lock().ok()?;
+        let current = |meta: &conversation::EventMeta, id: &str| {
+            meta.generation == envelope.meta.generation && id == request_id
+        };
+        if let Some((_, _, decision)) = calls.approvals.iter().rev().find(|(meta, id, _)| current(meta, id)) {
+            Some(json!({"type": "permission_decision", "request_id": request_id,
+                "decision": decision, "outcome": outcome}))
+        } else {
+            let (_, _, answers) = calls.questions.iter().rev().find(|(meta, id, _)| current(meta, id))?;
+            Some(json!({
+                "type": "user", "message": { "content": [{ "type": "tool_result",
+                    "tool_use_id": request_id, "status": "answered", "answers": answers }] },
+            }))
+        }
     }
 
     #[cfg(feature = "conversation-fake")]
@@ -1280,7 +1336,7 @@ fn read_conversation_history(
 fn record_demo_history(
     path: &Path,
     envelope: &conversation::EventEnvelope,
-    decision: Option<conversation::ApprovalDecision>,
+    response: Option<Value>,
 ) -> Result<()> {
     use conversation::{ConversationEvent, MessageRole};
     use std::io::Write;
@@ -1314,9 +1370,10 @@ fn record_demo_history(
         } => json!({
             "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": tool_id, "status": status, "content": output }] },
         }),
-        ConversationEvent::RequestResolved { request_id, outcome } if decision.is_some() => json!({
-            "type": "permission_decision", "request_id": request_id,
-            "decision": decision, "outcome": outcome,
+        ConversationEvent::RequestResolved { .. } if response.is_some() => response.unwrap(),
+        ConversationEvent::BackgroundTaskEnded { task_id, status } => json!({
+            "type": "user", "message": { "content": [{ "type": "tool_result",
+                "tool_use_id": task_id, "status": status }] },
         }),
         _ => return Ok(()),
     };
@@ -1337,11 +1394,11 @@ fn demo_reply(
     text: String,
 ) -> Vec<conversation::EventEnvelope> {
     use conversation::{ConversationEvent, MessageRole, TurnEndReason};
-    let item_id = format!("{turn}-assistant");
+    let item_id = format!("{}-{turn}-assistant", meta.generation);
     [
         ConversationEvent::MessageDone {
             turn_id: turn.into(),
-            item_id: format!("{turn}-user"),
+            item_id: format!("{}-{turn}-user", meta.generation),
             role: MessageRole::User,
             text,
         },
@@ -1478,6 +1535,14 @@ pub(crate) struct HandoffSource {
 pub struct ShellOwner {
     conversation_modes: HashSet<String>,
     conversation_cards: HashMap<String, ConversationCard>,
+    mode_switches: HashMap<String, ModeSwitch>,
+    switch_approvals: HashMap<String, SwitchApproval>,
+    switch_blocked: HashSet<String>,
+    switch_terminal_backfill: Option<crate::transcript_backfill::TerminalBackfill>,
+    switch_terminal_authority: Option<(String, Option<String>)>,
+    parked_conversation_deliveries: HashMap<String, VecDeque<ConversationDelivery>>,
+    #[cfg(feature = "conversation-fake")]
+    switch_test_adapter: Option<conversation::fake::FakeAdapter>,
     shells: HashMap<String, RunningShell>,
     catalog_exit_retries: HashMap<String, CatalogExit>,
     summaries: HashMap<String, Summary>,
@@ -1564,6 +1629,14 @@ impl ShellOwner {
         let mut owner = Self {
             conversation_modes: HashSet::new(),
             conversation_cards: HashMap::new(),
+            mode_switches: HashMap::new(),
+            switch_approvals: HashMap::new(),
+            switch_blocked: HashSet::new(),
+            switch_terminal_backfill: None,
+            switch_terminal_authority: None,
+            parked_conversation_deliveries: HashMap::new(),
+            #[cfg(feature = "conversation-fake")]
+            switch_test_adapter: None,
             shells: HashMap::new(),
             catalog_exit_retries: HashMap::new(),
             summaries: HashMap::new(),
@@ -1660,66 +1733,9 @@ impl ShellOwner {
         )
     }
 
-    fn set_conversation_mode(
-        &mut self,
-        root: &Path,
-        card_id: &str,
-        mode: ConversationMode,
-    ) -> Result<ConversationMode> {
-        use crate::conversation::history::ConversationHistory;
-        ensure!(!self.control_is_read_only()?, "Storage is read-only");
-        ensure!(
-            self.session(card_id)?
-                .is_some_and(|card| card.archived_at.is_none()),
-            "Conversation card was removed"
-        );
-        let mut record = ConversationModeRecord::load(root, card_id)?;
-        if record.conversation_mode != mode {
-            ensure!(
-                self.conversation_cards
-                    .get(card_id)
-                    .is_none_or(|card| card.pending.is_none()),
-                "Wait for the pending message before changing the card mode"
-            );
-            match mode {
-                ConversationMode::Conversation => {
-                    ensure!(
-                        cfg!(feature = "conversation-fake"),
-                        "Conversation mode is unavailable"
-                    );
-                    record.backfill = self.conversation_transcript(card_id).map(|(id, path)| {
-                        ConversationHistoryWindow {
-                            id: Uuid::new_v4().to_string(),
-                            provider_session_id: id,
-                            start: path
-                                .and_then(|path| ClaudeHistory::new(path).tail_offset().ok()),
-                            end: None,
-                            applied: false,
-                        }
-                    });
-                }
-                ConversationMode::Terminal => {
-                    if let Some(window) = record.backfill.as_mut() {
-                        window.end = self
-                            .conversation_transcript(card_id)
-                            .filter(|(id, _)| *id == window.provider_session_id)
-                            .and_then(|(_, path)| path)
-                            .and_then(|path| ClaudeHistory::new(path).tail_offset().ok());
-                    }
-                }
-            }
-            record.conversation_mode = mode;
-            record.save(root, card_id)?;
-            if let Some(card) = self.conversation_cards.get_mut(card_id) {
-                card.draft.generation = Uuid::new_v4().to_string();
-                card.composing = false;
-            }
-        }
-        Ok(record.conversation_mode)
-    }
-
     fn conversation_card(&mut self, root: &Path, card_id: &str) -> Result<&mut ConversationCard> {
         if !self.conversation_cards.contains_key(card_id) {
+            ensure!(!self.has_shell_worker(card_id), "The terminal still owns the card");
             #[cfg(feature = "conversation-fake")]
             {
                 let stored = self
@@ -1733,6 +1749,8 @@ impl ShellOwner {
                     card_id,
                     PathBuf::from(stored.cwd),
                     fake_conversation_history_path(root, card_id),
+                    &ConversationModeRecord::load(root, card_id)?,
+                    None,
                 )?;
                 self.conversation_cards.insert(card_id.to_owned(), card);
             }
@@ -1787,28 +1805,55 @@ impl ShellOwner {
                 128 * 1024,
                 from.is_none(),
             );
-            return Ok(vec![ConversationUpdate::History { page, tail }]);
+            let mut updates = vec![ConversationUpdate::History { page, tail }];
+            if let Ok(record) = ConversationModeRecord::load(root, card_id)
+                && record.switch_error().is_some()
+                && let Some(draft) = record.draft
+            {
+                updates.push(ConversationUpdate::Draft(draft));
+            }
+            return Ok(updates);
         }
-        let mode = if let ConversationAction::SetMode { mode } = action {
-            self.set_conversation_mode(root, card_id, mode)?
-        } else {
-            ConversationModeRecord::load(root, card_id)?.conversation_mode
-        };
-        if matches!(
-            action,
-            ConversationAction::Inspect | ConversationAction::SetMode { .. }
-        ) {
+        if matches!(action, ConversationAction::SetMode { .. } | ConversationAction::ConfirmSwitch { .. }
+            | ConversationAction::CancelSwitch { .. } | ConversationAction::RetrySwitchCleanup)
+        {
+            self.switch_action(root, card_id, action)?;
+            return Ok(Vec::new());
+        }
+        let record = ConversationModeRecord::load(root, card_id)?;
+        let mode = record.conversation_mode;
+        if matches!(action, ConversationAction::Inspect) {
+            if let Some(switch) = self.mode_switches.get(card_id) {
+                let state = if matches!(switch.phase, SwitchPhase::Unconfirmed) {
+                    ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed)
+                } else {
+                    ConversationUpdate::SwitchStarted
+                };
+                return Ok(vec![ConversationUpdate::Mode(mode), state]);
+            }
             let mut updates = vec![ConversationUpdate::Mode(mode)];
+            if let Some(error) = record.switch_error() {
+                self.switch_blocked.insert(card_id.into());
+                if let Some(draft) = record.draft {
+                    updates.push(ConversationUpdate::Draft(draft));
+                }
+                updates.push(ConversationUpdate::SwitchFailed(error));
+                return Ok(updates);
+            }
             if mode == ConversationMode::Conversation {
                 self.conversation_modes.insert(card_id.into());
                 let card = self.conversation_card(root, card_id)?;
                 updates.push(ConversationUpdate::Draft(card.draft.clone()));
                 updates.push(ConversationUpdate::State(card.state));
-            } else {
-                self.conversation_modes.remove(card_id);
+            } else if record.backfill.as_ref().is_some_and(|window| window.end.is_some() && !window.applied) {
+                updates.push(ConversationUpdate::SwitchFinished(SwitchOutcome {
+                    mode, stopped_tasks: false, backfill: BackfillStatus::HistoryAvailable,
+                }));
             }
             return Ok(updates);
         }
+        ensure!(!self.mode_switches.contains_key(card_id) && record.switch_error().is_none(),
+            "The card is unavailable while changing modes");
         ensure!(
             mode == ConversationMode::Conversation,
             "Card is in terminal mode"
@@ -1857,8 +1902,10 @@ impl ShellOwner {
                 Ok(Vec::new())
             }
             ConversationAction::Retry => {
-                card.worker
-                    .send_command(ConversationWorkerCommand::Start(card.spec.clone()))?;
+                match &card.identity {
+                    Some(id) => card.worker.resume(card.spec.clone(), id.clone())?,
+                    None => card.worker.send_command(ConversationWorkerCommand::Start(card.spec.clone()))?,
+                }
                 Ok(Vec::new())
             }
             ConversationAction::Worker(command) => {
@@ -1883,6 +1930,14 @@ impl ShellOwner {
         key: String,
         request: CrossCardSend,
     ) -> Result<Option<CrossCardReceipt>, ConversationFault> {
+        if self.mode_switches.contains_key(card_id) {
+            return Err(ConversationFault::SWITCHING);
+        }
+        if ConversationModeRecord::load(root, card_id)
+            .map_err(|_| ConversationFault::NOT_READY)?.switch_error().is_some()
+        {
+            return Err(ConversationFault::NOT_READY);
+        }
         let card = self
             .conversation_card(root, card_id)
             .map_err(|_| ConversationFault::NOT_READY)?;
@@ -1960,8 +2015,18 @@ impl ShellOwner {
     fn poll_conversations(&mut self) -> Vec<OwnerEvent> {
         let mut events = Vec::new();
         for (card_id, card) in &mut self.conversation_cards {
-            for event in card.poll() {
-                events.push(conversation_update(card_id, event));
+            let staging = self.mode_switches.get(card_id).is_some_and(|switch| {
+                matches!(switch.phase, SwitchPhase::ReadyConversation | SwitchPhase::CleanupConversation)
+            });
+            let mut updates = card.poll_events(staging, 128);
+            if self.mode_switches.get(card_id).is_some_and(|switch| matches!(switch.phase, SwitchPhase::Unconfirmed)) {
+                // Late stop acknowledgements stay internal until the user retries cleanup.
+                updates.retain(|update| !matches!(update, ConversationUpdate::State(_)));
+            }
+            if staging {
+                card.start_updates.extend(updates);
+            } else {
+                events.extend(updates.into_iter().map(|event| conversation_update(card_id, event)));
             }
         }
         events
@@ -3460,8 +3525,10 @@ impl ShellOwner {
 
     fn retire_sessions_inner(&mut self, disposed: &[String], queue_shutdown: bool) {
         for id in disposed {
-            self.conversation_modes.remove(id);
-            self.conversation_cards.remove(id);
+            if !self.mode_switches.contains_key(id) {
+                self.conversation_modes.remove(id);
+                self.conversation_cards.remove(id);
+            }
             self.egress.unregister_session(id, now() as u64);
             self.summaries.remove(id);
             self.handoff_sources.remove(id);
@@ -5243,6 +5310,15 @@ impl ShellOwner {
         activity: LaunchActivity,
     ) -> Result<()> {
         ensure!(!self.closing, "Runtime is shutting down");
+        let switch_launch = self.switch_terminal_authority.as_ref().filter(|(id, _)| id == &options.session_id);
+        if let Some((_, Some(identity))) = switch_launch {
+            set_var(&mut options.launch.env, "MATOU_FAKE_SESSION_ID".into(), identity.into());
+        }
+        let switch_launch = switch_launch.is_some();
+        ensure!(
+            switch_launch || !self.suppress_terminal_launch(&options.launch.data_root, &options.session_id),
+            "This card is owned by the conversation handoff"
+        );
         let profile = options.launch.profile;
         // Classify the upstream before a managed gateway replaces its endpoint
         // with our own loopback URL.
@@ -5320,7 +5396,8 @@ impl ShellOwner {
         };
         let mut permission_starting = false;
         let mut gateway = None;
-        let mut conversation_backfill = None;
+        let mut conversation_backfill = self.switch_terminal_backfill.take();
+        let switch_backfill = conversation_backfill.is_some();
         let mut agent_status_directory = None;
         let roles_path = options
             .launch
@@ -5870,11 +5947,15 @@ impl ShellOwner {
                     control.revoke(&run_id);
                 }
                 drop(gateway);
-                let _ = worker.shutdown();
+                let stopped = worker.shutdown();
+                if switch_launch {
+                    stopped.map_err(|_| SwitchOwnershipUnconfirmed)?;
+                }
                 return Err(error);
             }
         };
         if let Some(root) = backfill_root
+            && !switch_backfill
             && worker.recovery_history_gap.is_none()
             && let Err(error) = finish_conversation_backfill(&root, &session_id)
         {
@@ -5911,6 +5992,7 @@ impl ShellOwner {
                 catalog_stop: false,
                 environment_stop: false,
                 provider_startup_pending: permission_starting,
+                switch_submission_pending: Default::default(),
                 promotion_process_check: None,
                 cwd_capture: None,
                 hook,
@@ -5987,6 +6069,9 @@ impl ShellOwner {
     }
 
     pub(crate) fn control_terminal(&self, session_id: &str) -> Option<(&str, Option<Instant>)> {
+        if self.suppress_terminal_write(session_id) {
+            return None;
+        }
         self.shells
             .get(session_id)
             .filter(|shell| !shell.ended && !shell.retiring)
@@ -6011,12 +6096,26 @@ impl ShellOwner {
     }
 
     pub fn send(&self, session_id: &str, command: WorkerCommand) -> Result<()> {
-        self.shells
-            .get(session_id)
-            .filter(|shell| !shell.retiring)
-            .context("Shell worker does not exist")?
-            .worker
-            .send(command)
+        ensure!(
+            !self.suppress_terminal_write(session_id)
+                || !matches!(&command, WorkerCommand::Write { .. } | WorkerCommand::WriteShellInput { .. }
+                    | WorkerCommand::WriteControlInput { .. } | WorkerCommand::CopySelection { interrupt_if_empty: true, .. }),
+            "Card is unavailable while changing modes"
+        );
+        let shell = self.shells.get(session_id).filter(|shell| !shell.retiring)
+            .context("Shell worker does not exist")?;
+        let submits = cfg!(feature = "conversation-fake") && shell.is_shell && match &command {
+            WorkerCommand::Write { bytes, .. } | WorkerCommand::WriteShellInput { bytes, .. } =>
+                bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')),
+            WorkerCommand::WriteControlInput { check, .. } =>
+                matches!(check, crate::session::ControlInputCheck::Submit(_)),
+            _ => false,
+        };
+        shell.worker.send(command)?;
+        if submits {
+            shell.switch_submission_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     pub(crate) fn recovery_history_gap(
@@ -8671,6 +8770,9 @@ impl ShellOwner {
         }
         let cwd = shell.cwd_tracker.ingest(data);
         let statuses = shell.work_tracker.ingest(data);
+        if statuses.last().is_some_and(|status| matches!(status.as_str(), "idle" | "interrupted" | "error")) {
+            shell.switch_submission_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         if completed {
             self.flush_summary(id, events);
         }
@@ -9651,6 +9753,7 @@ fn owner_backfill_keeps_the_saved_tail_and_rejects_a_different_provider_identity
             end: Some(end),
             applied: false,
         }),
+        ..Default::default()
     }
     .save(root.path(), "recipient")?;
     let recovered = prepare_conversation_backfill(

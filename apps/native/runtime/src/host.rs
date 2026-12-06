@@ -5440,6 +5440,7 @@ fn run_writable_domain(
                 && !owner.shell_worker_is_retiring(id))
             .then(|| id.clone())
         }));
+        launch_candidates.retain(|id| !owner.suppress_terminal_launch(&data_root, id));
         launch_preparations.retain(|id, _| launch_candidates.contains(id));
         pending_background_stops.retain(|id, _| launch_candidates.contains(id));
         skip_claude_continuation.retain(|id| launch_candidates.contains(id));
@@ -6864,6 +6865,11 @@ fn run_writable_domain(
                     bytes,
                     defer_ordering,
                 } => {
+                    if owner.suppress_terminal_write(&session_id)
+                        || owner.suppress_terminal_launch(&data_root, &session_id)
+                    {
+                        continue;
+                    }
                     if let Some((_, prompt, _)) = rescues
                         .values_mut()
                         .find(|(_, prompt, _)| prompt.session == session_id)
@@ -6962,7 +6968,27 @@ fn run_writable_domain(
                     )
                 }
                 Command::Conversation { card_id, action } => {
+                    use crate::protocol::{ConversationAction, ConversationUpdate};
+                    if matches!(&action, ConversationAction::SetMode { .. } | ConversationAction::ConfirmSwitch { .. })
+                        && (environment_changes.contains_key(&card_id)
+                            || catalog_card_busy(&catalog_loads, &card_id)
+                            || permission_changes.contains_key(&card_id)
+                            || shell_promotions.contains_key(&card_id)
+                            || shell_submissions.contains_key(&card_id)
+                            || provider_starting.contains_key(&card_id))
+                    {
+                        send.send_blocking(Event::Conversation {
+                            card_id,
+                            update: ConversationUpdate::SwitchFailed(
+                                crate::conversation::switching::SwitchError::WaitingForIdentity,
+                            ),
+                        })?;
+                        continue;
+                    }
                     owner.conversation_action(&data_root, &card_id, action);
+                    if owner.shell_worker_is_retiring(&card_id) && owner.suppress_terminal_write(&card_id) {
+                        sessions.remove(&card_id);
+                    }
                     continue;
                 }
                 Command::History(request) => {
@@ -8497,9 +8523,55 @@ fn run_writable_domain(
                 }
             }
         }
+        for session_id in owner.advance_conversation_switches(&data_root, |owner, id| {
+            let card = owner.session(id)?.context("Conversation card was removed")?;
+            launch_shell(owner, &options, id, card.cwd, &terminal_layouts, LaunchActivity::Preserve)
+        }) {
+            pending_launch.remove(&session_id);
+            startup_order.remove(&session_id);
+            startup_deferred.remove(&session_id);
+            failed_launches.remove(&session_id);
+            deferred_recovery.remove(&session_id);
+            recovering.remove(&session_id);
+            launch_retries.remove(&session_id);
+            pending_input.retain(|input| input.session_id != session_id);
+            sequence.remove(&session_id);
+            views.remove(&session_id);
+            scroll_requests.remove(&session_id);
+            frame_delivery.remove(&session_id);
+            sessions.insert(session_id.clone());
+            dirty.insert(session_id.clone());
+            graph_dirty = true;
+            send.send_blocking(Event::Recovery {
+                history_gap: owner.recovery_history_gap(&session_id),
+                session_id,
+                state: RecoveryState::Ready,
+            })?;
+        }
         for event in owner.poll(Duration::from_millis(4))? {
             match event {
                 OwnerEvent::Conversation { card_id, update } => {
+                    if matches!(&update, crate::protocol::ConversationUpdate::SwitchStarted
+                        | crate::protocol::ConversationUpdate::Mode(crate::owner::ConversationMode::Conversation))
+                    {
+                        pending_launch.remove(&card_id);
+                        startup_order.remove(&card_id);
+                        startup_deferred.remove(&card_id);
+                        failed_launches.remove(&card_id);
+                        deferred_recovery.remove(&card_id);
+                        recovering.remove(&card_id);
+                        launch_retries.remove(&card_id);
+                        pending_input.retain(|input| input.session_id != card_id);
+                        sessions.remove(&card_id);
+                        dirty.remove(&card_id);
+                        sequence.remove(&card_id);
+                        views.remove(&card_id);
+                        scroll_requests.remove(&card_id);
+                        frame_delivery.remove(&card_id);
+                        operations.retain(|(id, _, _)| id != &card_id);
+                        searches.retain(|(id, _, _)| id != &card_id);
+                        copies.retain(|(_, id, _, _)| id != &card_id);
+                    }
                     send.send_blocking(Event::Conversation { card_id, update })?;
                 }
                 OwnerEvent::Domain(mut commit) => {
@@ -10802,6 +10874,9 @@ fn send_input(
         defer_ordering,
         ..
     } = input;
+    if owner.suppress_terminal_write(&session_id) {
+        return Ok(false);
+    }
     let submits = bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'));
     let interaction = match bytes.as_slice() {
         [13] | [10] => Some("submit"),

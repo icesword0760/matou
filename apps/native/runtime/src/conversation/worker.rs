@@ -51,6 +51,12 @@ pub enum WorkerEvent {
 
 enum WorkerRequest {
     Local(WorkerCommand),
+    Resume(StartSpec, String),
+    PreflightStop {
+        approved: Option<super::switching::SwitchActivity>,
+        handoff: Option<WorkerDrain>,
+        reply: Sender<super::switching::SwitchActivity>,
+    },
     CheckedSend {
         generation: u64,
         command: WorkerCommand,
@@ -68,6 +74,31 @@ impl WorkerHandle {
         self.commands
             .send(WorkerRequest::Local(command))
             .map_err(|_| ControllerError::WorkerGone)
+    }
+
+    pub(crate) fn resume(&self, spec: StartSpec, id: String) -> Result<(), ControllerError> {
+        self.commands
+            .send(WorkerRequest::Resume(spec, id))
+            .map_err(|_| ControllerError::WorkerGone)
+    }
+
+    pub(crate) fn preflight_stop(
+        &self,
+        approved: Option<super::switching::SwitchActivity>,
+        stop: bool,
+    ) -> Result<(Receiver<super::switching::SwitchActivity>, Option<SwitchDrain>), ControllerError> {
+        let (reply, result) = mpsc::channel();
+        let (handoff, drain) = if stop {
+            let (sealed, drained) = mpsc::channel();
+            let (close, release) = mpsc::channel();
+            (Some(WorkerDrain { sealed, release }), Some(SwitchDrain { drained, close }))
+        } else {
+            (None, None)
+        };
+        self.commands
+            .send(WorkerRequest::PreflightStop { approved, handoff, reply })
+            .map_err(|_| ControllerError::WorkerGone)?;
+        Ok((result, drain))
     }
 
     pub(crate) fn send_checked(
@@ -190,6 +221,27 @@ impl ConversationWorker {
     fn dispatch_request(&mut self, request: WorkerRequest) {
         match request {
             WorkerRequest::Local(command) => self.dispatch(command),
+            WorkerRequest::Resume(spec, id) => {
+                if let Err(error) = self.controller.resume(spec, id) {
+                    self.publish(WorkerEvent::Error(error));
+                    self.begin_stop();
+                }
+                self.publish_state();
+            }
+            WorkerRequest::PreflightStop { approved, handoff, reply } => {
+                for _ in 0..4 {
+                    if !self.controller.can_poll() || !self.poll(Duration::ZERO) {
+                        break;
+                    }
+                }
+                let activity = self.controller.switch_activity();
+                if let Some(handoff) = handoff
+                    && (!(activity.pending || activity.running) || approved.as_ref() == Some(&activity))
+                {
+                    self.begin_stop_inner(Some(handoff));
+                }
+                let _ = reply.send(activity);
+            }
             WorkerRequest::CheckedSend {
                 generation,
                 command: WorkerCommand::Send(input),
@@ -344,7 +396,17 @@ impl ConversationWorker {
     }
 
     fn begin_stop(&mut self) {
-        if self.stop.is_some() || *self.controller.state() == EngineState::Stopped {
+        self.begin_stop_inner(None);
+    }
+
+    fn begin_stop_inner(&mut self, handoff: Option<WorkerDrain>) {
+        if *self.controller.state() == EngineState::Stopped {
+            if let Some(handoff) = handoff {
+                let _ = handoff.sealed.send(Ok(()));
+            }
+            return;
+        }
+        if self.stop.is_some() {
             return;
         }
         let pending = self.controller.pending_requests();
@@ -362,12 +424,24 @@ impl ConversationWorker {
 
         let (completion_tx, completion) = mpsc::channel();
         let deadline = Instant::now() + STOP_TIMEOUT;
+        let (drained, pending_drain) = match handoff {
+            Some(WorkerDrain { sealed, release }) => {
+                let (events, receive) = mpsc::channel();
+                (Some((events, release)), Some((receive, sealed)))
+            }
+            None => (None, None),
+        };
         // Only the adapter is moved. The worker remains the sole owner of session state.
         let card = Arc::clone(&self.card);
         let cleanup = thread::Builder::new()
             .name("matou-conversation-stop".into())
             .spawn(move || {
                 let interrupt = adapter.interrupt();
+                if let Some((events, release)) = drained {
+                    let batch = adapter.poll(Duration::ZERO);
+                    let _ = events.send(batch);
+                    let _ = release.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
                 let shutdown = adapter.shutdown();
                 let _ = completion_tx.send(StopResult {
                     adapter,
@@ -381,6 +455,7 @@ impl ConversationWorker {
             Ok(_) => {
                 self.stop = Some(PendingStop {
                     completion,
+                    pending_drain,
                     deadline,
                     timed_out: false,
                 });
@@ -396,6 +471,24 @@ impl ConversationWorker {
     }
 
     fn advance_stop(&mut self, wait: bool) {
+        let drained = self.stop.as_mut().and_then(|stop| {
+            let (receive, _) = stop.pending_drain.as_ref()?;
+            let batch = match receive.try_recv() {
+                Ok(batch) => batch.map_err(ControllerError::from),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Err(ControllerError::WorkerGone),
+            };
+            let (_, sealed) = stop.pending_drain.take().unwrap();
+            Some((batch, sealed))
+        });
+        if let Some((batch, sealed)) = drained {
+            let result = batch.map(|events| {
+                for envelope in self.controller.accept_stopping_events(events) {
+                    self.publish(WorkerEvent::Envelope(envelope));
+                }
+            });
+            let _ = sealed.send(result);
+        }
         let Some(stop) = &mut self.stop else {
             return;
         };
@@ -462,8 +555,22 @@ impl ConversationWorker {
     }
 }
 
+pub(crate) struct SwitchDrain {
+    pub(crate) drained: Receiver<Result<(), ControllerError>>,
+    pub(crate) close: Sender<()>,
+}
+
+struct WorkerDrain {
+    sealed: Sender<Result<(), ControllerError>>,
+    release: Receiver<()>,
+}
+
 struct PendingStop {
     completion: Receiver<StopResult>,
+    pending_drain: Option<(
+        Receiver<Result<Vec<EventEnvelope>, AdapterError>>,
+        Sender<Result<(), ControllerError>>,
+    )>,
     deadline: Instant,
     timed_out: bool,
 }

@@ -17,7 +17,9 @@ pub(super) enum ConversationStateView {
     UnsupportedTarget,
     NetworkInterrupted,
     StopUnconfirmed,
+    SwitchStopUnconfirmed,
     RecoveryFailed,
+    SwitchRecoveryFailed,
     BackfillFailed,
 }
 
@@ -26,6 +28,7 @@ enum Next {
     FocusComposer,
     Settings,
     Retry,
+    RetryCleanup,
     History,
 }
 
@@ -69,11 +72,23 @@ impl ConversationStateView {
                 Next::History,
                 "查看历史",
             ),
+            Self::SwitchStopUnconfirmed => (
+                "停止尚未确认",
+                "会话尚未确认退出。可以重试清理，也可以打开会话历史。",
+                Next::RetryCleanup,
+                "重试清理",
+            ),
             Self::RecoveryFailed => (
                 "会话恢复失败",
                 "会话暂时无法恢复。草稿和已收到的对话仍可查看。",
                 Next::Retry,
                 "重试恢复",
+            ),
+            Self::SwitchRecoveryFailed => (
+                "会话恢复失败",
+                "两种界面都未能恢复。已保存的历史和草稿仍可查看。",
+                Next::History,
+                "查看完整历史",
             ),
             Self::BackfillFailed => (
                 "部分历史没能写回终端",
@@ -109,6 +124,11 @@ fn act(
                 open(window, cx);
             }
         }
+        Next::RetryCleanup => {
+            if let Some(send) = &view.send_action {
+                send(matou_native_runtime::protocol::ConversationAction::RetrySwitchCleanup);
+            }
+        }
         Next::Retry => {
             if let Some(retry) = &view.retry {
                 retry();
@@ -132,6 +152,7 @@ pub(super) fn render(
         .on_click(cx.listener(move |view, _, window, cx| act(copy.next, view, window, cx)));
     let allow_next = match copy.next {
         Next::Settings => view.open_settings.is_some(),
+        Next::RetryCleanup => view.send_action.is_some(),
         Next::Retry => {
             view.retry.is_some()
                 && !matches!(

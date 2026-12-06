@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{App, AppContext, Entity};
 use matou_native_runtime::{
-    conversation::EngineState,
+    conversation::{EngineState, switching::SwitchError},
     host::Command,
     protocol::{ConversationAction, ConversationUpdate},
 };
@@ -19,10 +19,19 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct ConversationWiring {
     modes: HashMap<String, ConversationMode>,
-    pending_mode: Option<(String, ConversationMode)>,
+    pending_modes: HashMap<String, ConversationMode>,
+    pub(crate) switch_status: HashMap<String, SwitchStatus>,
+    pub(crate) terminal_frames_pending: HashSet<String>,
     inspected: HashSet<String>,
     history_cards: HashSet<String>,
     views: HashMap<String, Entity<ConversationView>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum SwitchStatus {
+    InProgress,
+    Failed(SwitchError),
+    BackfillFailed,
 }
 
 impl ConversationWiring {
@@ -39,14 +48,17 @@ impl ConversationWiring {
     }
 
     pub(crate) fn update_mode(&mut self, card: &str, mode: ConversationMode) -> bool {
+        let changed = self.mode(card) != mode;
         self.modes.insert(card.into(), mode);
+        if changed && self.history_cards.remove(card) {
+            self.views.remove(card);
+        }
         self.inspected.insert(card.into());
-        if self
-            .pending_mode
-            .as_ref()
-            .is_some_and(|(id, requested)| id == card && *requested == mode)
-        {
-            self.pending_mode = None;
+        if mode == ConversationMode::Terminal && !self.history_cards.contains(card) {
+            self.views.remove(card);
+        }
+        if self.pending_modes.get(card) == Some(&mode) {
+            self.pending_modes.remove(card);
             true
         } else {
             false
@@ -54,12 +66,7 @@ impl ConversationWiring {
     }
 
     pub(crate) fn reject_mode_change(&mut self, card: &str) -> bool {
-        if self.pending_mode.as_ref().is_some_and(|(id, _)| id == card) {
-            self.pending_mode = None;
-            true
-        } else {
-            false
-        }
+        self.pending_modes.remove(card).is_some()
     }
 
     pub(crate) fn change_mode(
@@ -69,16 +76,27 @@ impl ConversationWiring {
         card: &str,
         mode: ConversationMode,
     ) -> bool {
-        let sent = send(
-            runtime,
-            generation,
-            card,
-            ConversationAction::SetMode { mode },
-        );
+        if self.pending_modes.contains_key(card) {
+            return true;
+        }
+        let sent = send(runtime, generation, card, ConversationAction::SetMode { mode });
         if sent {
-            self.pending_mode = Some((card.into(), mode));
+            self.pending_modes.insert(card.into(), mode);
         }
         sent
+    }
+
+    pub(crate) fn send_switch_action(
+        &self, runtime: &RuntimeCommands, generation: u64, card: &str, action: ConversationAction,
+    ) -> bool {
+        send(runtime, generation, card, action)
+    }
+
+    pub(crate) fn blocks_input(&self, card: &str) -> bool {
+        matches!(self.switch_status.get(card),
+            Some(SwitchStatus::InProgress | SwitchStatus::Failed(
+                SwitchError::StopUnconfirmed | SwitchError::RecoveryFailed { .. }
+            )))
     }
 
     pub(crate) fn visible_view(&self, card: &str) -> Option<&Entity<ConversationView>> {
@@ -93,6 +111,9 @@ impl ConversationWiring {
 
     pub(crate) fn close_history(&mut self, card: &str) {
         self.history_cards.remove(card);
+        if self.mode(card) == ConversationMode::Terminal {
+            self.views.remove(card);
+        }
     }
 
     pub(crate) fn set_skin(&self, skin: &Arc<ResolvedSkin>, cx: &mut App) {
@@ -103,6 +124,8 @@ impl ConversationWiring {
 
     pub(crate) fn remove(&mut self, card: &str) {
         self.reject_mode_change(card);
+        self.switch_status.remove(card);
+        self.terminal_frames_pending.remove(card);
         self.views.remove(card);
         self.modes.remove(card);
         self.inspected.remove(card);
@@ -111,7 +134,8 @@ impl ConversationWiring {
 
     pub(crate) fn disconnect(&mut self, cx: &mut App) {
         self.inspected.clear();
-        self.pending_mode = None;
+        self.pending_modes.clear();
+        self.terminal_frames_pending.clear();
         for view in self.views.values() {
             view.update(cx, |view, cx| view.set_engine(EngineState::Recovering, cx));
         }

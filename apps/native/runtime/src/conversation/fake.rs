@@ -32,6 +32,11 @@ pub struct FakeAdapter {
     generation: u64,
     active_turn: Option<String>,
     next_turn: u64,
+    initial_id: String,
+    replay_on_resume: bool,
+    resume_override: Option<String>,
+    shutdown_delay: Duration,
+    shutdown_failure: bool,
 }
 
 impl FakeAdapter {
@@ -49,6 +54,11 @@ impl FakeAdapter {
             generation: 0,
             active_turn: None,
             next_turn: 0,
+            initial_id: "session-a".into(),
+            replay_on_resume: true,
+            resume_override: None,
+            shutdown_delay: Duration::ZERO,
+            shutdown_failure: false,
         }
     }
 
@@ -60,6 +70,27 @@ impl FakeAdapter {
         }
     }
 
+    #[doc(hidden)]
+    pub fn bound(provider: ProviderId, card_id: String, session_id: String) -> Self {
+        let mut adapter = Self::scripted(Vec::new());
+        adapter.begin(provider, card_id, session_id, false);
+        adapter
+    }
+
+    pub(crate) fn initial_id(mut self, id: String) -> Self {
+        self.initial_id = id;
+        self.replay_on_resume = false;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn switch_fault(mut self, wrong_id: bool, shutdown_delay: Duration, shutdown_failure: bool) -> Self {
+        self.resume_override = wrong_id.then(|| "different-session".to_owned());
+        self.shutdown_delay = shutdown_delay;
+        self.shutdown_failure = shutdown_failure;
+        self
+    }
+
     pub fn calls(&self) -> Arc<Mutex<FakeCalls>> {
         Arc::clone(&self.calls)
     }
@@ -68,7 +99,7 @@ impl FakeAdapter {
         self.injected_tx.clone()
     }
 
-    fn begin(&mut self, provider: ProviderId, card_id: String, session_id: String) {
+    fn begin(&mut self, provider: ProviderId, card_id: String, session_id: String, replay: bool) {
         self.identity = Some(EventMeta {
             provider,
             card_id,
@@ -80,10 +111,12 @@ impl FakeAdapter {
         self.next_turn = 0;
         self.queued.clear();
         self.emit(ConversationEvent::Ready);
-        for event in self.script.clone() {
-            self.emit(event);
+        if replay {
+            for event in self.script.clone() {
+                self.emit(event);
+            }
+            self.queued.extend(self.scripted_envelopes.iter().cloned());
         }
-        self.queued.extend(self.scripted_envelopes.iter().cloned());
     }
 
     fn emit(&mut self, event: ConversationEvent) {
@@ -133,13 +166,14 @@ impl Adapter for FakeAdapter {
     }
 
     fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
-        let session_id = "session-a".to_owned();
+        let session_id = self.initial_id.clone();
         self.generation = spec.generation;
-        self.begin(spec.provider, spec.card_id, session_id.clone());
+        self.begin(spec.provider, spec.card_id, session_id.clone(), true);
         Ok(session_id)
     }
 
     fn resume(&mut self, session_id: String) -> Result<String, AdapterError> {
+        let session_id = self.resume_override.clone().unwrap_or(session_id);
         let identity = self.identity.as_ref().ok_or_else(|| AdapterError {
             code: "fake_unbound".into(),
             message: "start the fake before resuming a session".into(),
@@ -149,6 +183,7 @@ impl Adapter for FakeAdapter {
             identity.provider,
             identity.card_id.clone(),
             session_id.clone(),
+            self.replay_on_resume,
         );
         Ok(session_id)
     }
@@ -236,6 +271,16 @@ impl Adapter for FakeAdapter {
     }
 
     fn shutdown(&mut self) -> Result<(), AdapterError> {
+        if !self.shutdown_delay.is_zero() {
+            std::thread::sleep(std::mem::take(&mut self.shutdown_delay));
+        }
+        if self.shutdown_failure {
+            return Err(AdapterError {
+                code: "fake_stop_unconfirmed".into(),
+                message: "The fake adapter withheld its shutdown acknowledgement".into(),
+                retryable: true,
+            });
+        }
         self.active_turn = None;
         Ok(())
     }

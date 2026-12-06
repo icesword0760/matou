@@ -1,0 +1,609 @@
+#![cfg(all(unix, feature = "conversation-fake"))]
+
+use anyhow::Result;
+use matou_native_runtime::{
+    conversation::{ConversationEvent, EngineState},
+    owner::ConversationMode::{Conversation, Terminal},
+    protocol::{ConversationAction, ConversationUpdate},
+};
+
+use anyhow::Context;
+use matou_native_runtime::{
+    conversation::{EventMeta, history::HistoryPage},
+    host::{Command as HostCommand, Event},
+    owner::ConversationMode,
+    protocol::{ClientMessage, ServerMessage, VERSION, read_messages, write_message},
+};
+use std::{
+    io::Write,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+struct Runtime {
+    process: Child,
+    input: ChildStdin,
+    events: mpsc::Receiver<serde_json::Result<ServerMessage>>,
+    card: String,
+    _root: tempfile::TempDir,
+}
+
+impl Runtime {
+    fn new() -> Result<Self> {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = tempfile::Builder::new()
+            .prefix(".switch-")
+            .tempdir_in(repo.canonicalize()?)?;
+        let home = root.path().join("home");
+        std::fs::create_dir(&home)?;
+        let mut process = Command::new(env!("CARGO_BIN_EXE_matou-native-runtime"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_CONFIG_DIR", home.join("absent"))
+            .env("MATOU_DISABLE_LIVE_EGRESS", "1")
+            .args(["--shell", "/bin/zsh", "--data-root"])
+            .arg(root.path().join("d"))
+            .arg("--workspace")
+            .arg(root.path().join("workspace"))
+            .arg("--shell-home")
+            .arg(&home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = process.stdin.take().context("runtime input")?;
+        let output = process.stdout.take().context("runtime output")?;
+        let (tx, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            for event in read_messages::<ServerMessage>(output) {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        write_message(&mut input, &ClientMessage::Hello { version: VERSION })?;
+        let mut runtime = Self {
+            process,
+            input,
+            events,
+            card: String::new(),
+            _root: root,
+        };
+        runtime.card = runtime.event(|event| match event {
+            Event::Ready { hierarchy, .. } => hierarchy.session.map(|s| s.id),
+            _ => None,
+        })?;
+        Ok(runtime)
+    }
+
+    fn event<T>(&self, mut select: impl FnMut(Event) -> Option<T>) -> Result<T> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let ServerMessage::Event(event) = self
+                .events
+                .recv_timeout(until.saturating_duration_since(Instant::now()))??
+                && let Some(value) = select(event)
+            {
+                return Ok(value);
+            }
+        }
+    }
+
+    fn action(&mut self, action: ConversationAction) -> Result<()> {
+        write_message(
+            &mut self.input,
+            &ClientMessage::Command(HostCommand::Conversation {
+                card_id: self.card.clone(),
+                action,
+            }),
+        )
+    }
+
+    fn update<T>(&self, mut select: impl FnMut(ConversationUpdate) -> Option<T>) -> Result<T> {
+        self.event(|event| match event {
+            Event::Conversation { card_id, update } if card_id == self.card => select(update),
+            _ => None,
+        })
+    }
+
+    fn confirmation(&self) -> Result<String> {
+        self.update(|update| match update {
+            ConversationUpdate::SwitchConfirmation {
+                nonce,
+                reason: SwitchError::NeedsConfirmation { pending: true, .. },
+                ..
+            } => Some(nonce),
+            _ => None,
+        })
+    }
+
+    fn confirmation_or_mode(&self, expected: ConversationMode) -> Result<Option<String>> {
+        self.update(|update| match update {
+            ConversationUpdate::SwitchConfirmation { nonce, .. } => Some(Some(nonce)),
+            ConversationUpdate::Mode(mode) if mode == expected => Some(None),
+            _ => None,
+        })
+    }
+
+    fn switch(&mut self, mode: ConversationMode) -> Result<()> {
+        self.action(ConversationAction::SetMode { mode })?;
+        if let Some(nonce) = self.confirmation_or_mode(mode)? {
+            self.action(ConversationAction::ConfirmSwitch { nonce })?;
+            self.wait_mode(mode)?;
+        }
+        Ok(())
+    }
+
+    fn ready(&self) -> Result<EventMeta> {
+        self.update(|update| match update {
+            ConversationUpdate::Envelope(e) if e.event == ConversationEvent::Ready => Some(e.meta),
+            _ => None,
+        })
+    }
+
+    fn wait_for_answer(&self) -> Result<()> {
+        self.update(|update| match update {
+            ConversationUpdate::State(EngineState::Ready { waiting: true, .. }) => Some(()),
+            _ => None,
+        })
+    }
+
+    fn wait_mode(&self, expected: ConversationMode) -> Result<()> {
+        self.update(|update| match update {
+            ConversationUpdate::Mode(mode) if mode == expected => Some(()),
+            ConversationUpdate::SwitchFailed(error) => panic!("switch failed: {error:?}"),
+            _ => None,
+        })
+    }
+
+    fn history(&mut self) -> Result<HistoryPage> {
+        self.action(ConversationAction::ReadHistory {
+            from: None,
+            through: None,
+        })?;
+        self.update(|update| match update {
+            ConversationUpdate::History { page, .. } => Some(page),
+            _ => None,
+        })
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _ = write_message(
+            &mut self.input,
+            &ClientMessage::Command(HostCommand::Shutdown),
+        );
+        let _ = self.input.flush();
+        let until = Instant::now() + Duration::from_secs(2);
+        while matches!(self.process.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+fn waiting_requires_confirmation_cancel_keeps_the_worker_and_history_readable() -> Result<()> {
+    let mut runtime = Runtime::new()?;
+    runtime.switch(Conversation)?;
+    let ready = runtime.update(|update| match update {
+        ConversationUpdate::Envelope(e) if e.event == ConversationEvent::Ready => Some(e.meta),
+        _ => None,
+    })?;
+    runtime.update(|update| match update {
+        ConversationUpdate::State(EngineState::Ready { waiting: true, .. }) => Some(()),
+        _ => None,
+    })?;
+
+    runtime.action(ConversationAction::SetMode { mode: Terminal })?;
+    let nonce = runtime.confirmation()?;
+    runtime.action(ConversationAction::CancelSwitch { nonce })?;
+    runtime.action(ConversationAction::Inspect)?;
+    runtime.wait_mode(Conversation)?;
+    runtime.update(|update| match update {
+        ConversationUpdate::State(EngineState::Ready { waiting: true, .. }) => Some(()),
+        ConversationUpdate::State(other) => panic!("cancel changed engine state: {other:?}"),
+        ConversationUpdate::Envelope(e) if e.event == ConversationEvent::Ready => {
+            panic!(
+                "cancel started another generation after {ready:?}: {:?}",
+                e.meta
+            )
+        }
+        _ => None,
+    })?;
+    assert!(!runtime.history()?.items.is_empty());
+    Ok(())
+}
+
+#[test]
+fn confirmed_switch_is_single_and_reopens_the_same_fake_session() -> Result<()> {
+    let mut runtime = Runtime::new()?;
+    runtime.switch(Conversation)?;
+    let identity = runtime.ready()?;
+    runtime.wait_for_answer()?;
+
+    for _ in 0..3 {
+        runtime.action(ConversationAction::SetMode { mode: Terminal })?;
+        if let Some(nonce) = runtime.confirmation_or_mode(Terminal)? {
+            runtime.action(ConversationAction::ConfirmSwitch {
+                nonce: nonce.clone(),
+            })?;
+            runtime.action(ConversationAction::ConfirmSwitch { nonce })?;
+            runtime.wait_mode(Terminal)?;
+        }
+        runtime.switch(Conversation)?;
+        let new = runtime.ready()?;
+        assert_eq!(identity.session_id, new.session_id);
+        assert_ne!(identity.generation, new.generation);
+    }
+    Ok(())
+}
+
+use matou_native_runtime::{
+    conversation::{
+        ProviderId,
+        fake::FakeAdapter,
+        switching::{BackfillStatus, SwitchError},
+    },
+    owner::switch_fixture::SwitchFixture,
+};
+
+fn fixture_failure(fixture: &mut SwitchFixture) -> Result<SwitchError> {
+    fixture.next(|update| match update {
+        ConversationUpdate::SwitchFailed(error) => Some(error),
+        _ => None,
+    })
+}
+
+fn fixture_approval(fixture: &mut SwitchFixture) -> Result<String> {
+    fixture.next(|update| match update {
+        ConversationUpdate::SwitchConfirmation { nonce, .. } => Some(nonce),
+        _ => None,
+    })
+}
+
+#[test]
+fn background_only_requires_confirmation_and_old_timeout_blocks_target() -> Result<()> {
+    use matou_native_runtime::conversation::EventEnvelope;
+    let mut fixture = SwitchFixture::new()?;
+    let adapter =
+        FakeAdapter::scripted(vec![]).switch_fault(false, Duration::from_millis(5200), false);
+    let inject = adapter.event_sender();
+    fixture.inject_start(adapter);
+    fixture.switch(Conversation)?;
+    let mut meta = fixture.identity().clone();
+    meta.sequence = 90;
+    inject.send(EventEnvelope {
+        meta,
+        event: ConversationEvent::BackgroundTaskStarted {
+            task_id: "late-child".into(),
+            parent_turn_id: "completed-turn".into(),
+        },
+    })?;
+    fixture.next(|update| match update {
+        ConversationUpdate::State(EngineState::Ready {
+            root_running: false,
+            waiting: false,
+            background_tasks: 1,
+            ..
+        }) => Some(()),
+        _ => None,
+    })?;
+
+    fixture.action(ConversationAction::SetMode { mode: Terminal });
+    let nonce = fixture.next(|update| match update {
+        ConversationUpdate::SwitchConfirmation {
+            nonce,
+            reason:
+                SwitchError::NeedsConfirmation {
+                    pending: false,
+                    running: true,
+                },
+            ..
+        } => Some(nonce),
+        _ => None,
+    })?;
+    fixture.action(ConversationAction::ConfirmSwitch { nonce });
+    assert_eq!(fixture_failure(&mut fixture)?, SwitchError::StopUnconfirmed);
+    fixture.action(ConversationAction::SetMode { mode: Terminal });
+    let _ = fixture.history()?;
+    assert_eq!(fixture.terminal_starts(), 0);
+    assert_eq!(fixture.active_writers(), (false, true));
+    std::thread::sleep(Duration::from_millis(240));
+    fixture.action(ConversationAction::RetrySwitchCleanup);
+    assert!(matches!(
+        fixture_failure(&mut fixture)?,
+        SwitchError::RolledBack { .. }
+    ));
+    assert_eq!(fixture.terminal_starts(), 0);
+    assert_eq!(fixture.active_writers(), (false, true));
+    Ok(())
+}
+
+#[test]
+fn wrong_target_identity_and_failed_cleanup_never_reopen_the_pty() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.switch(Conversation)?;
+    let identity = fixture.identity().session_id.clone();
+    fixture.switch(Terminal)?;
+    fixture.terminal_write(b"sleep 20\r".to_vec())?;
+    fixture.inject_start(
+        FakeAdapter::bound(ProviderId::Codex, fixture.card().into(), identity).switch_fault(
+            true,
+            Duration::ZERO,
+            true,
+        ),
+    );
+    fixture.action(ConversationAction::SetMode { mode: Conversation });
+    let nonce = fixture_approval(&mut fixture)?;
+    fixture.action(ConversationAction::ConfirmSwitch { nonce });
+    assert_eq!(fixture_failure(&mut fixture)?, SwitchError::StopUnconfirmed);
+    assert!(!fixture.history()?.is_empty());
+    assert_eq!(fixture.terminal_starts(), 1);
+    assert_eq!(fixture.active_writers(), (false, true));
+    fixture.action(ConversationAction::RetrySwitchCleanup);
+    assert_eq!(fixture_failure(&mut fixture)?, SwitchError::StopUnconfirmed);
+    assert_eq!(fixture.terminal_starts(), 1);
+    Ok(())
+}
+
+#[test]
+fn wrong_target_identity_with_clean_exit_and_failed_rollback_leaves_read_only_history() -> Result<()>
+{
+    let mut fixture = SwitchFixture::new()?;
+    fixture.switch(Conversation)?;
+    let identity = fixture.identity().session_id.clone();
+    fixture.action(ConversationAction::Inspect);
+    let draft = fixture.next(|update| match update {
+        ConversationUpdate::Draft(draft) => Some(draft),
+        _ => None,
+    })?;
+    fixture.action(ConversationAction::EditDraft {
+        generation: draft.generation,
+        version: draft.version,
+        text: "still unsent".into(),
+        composing: false,
+    });
+    fixture.next(|update| match update {
+        ConversationUpdate::DraftEdited { accepted: true, .. } => Some(()),
+        _ => None,
+    })?;
+    fixture.switch(Terminal)?;
+    fixture.terminal_write(b"sleep 20\r".to_vec())?;
+    fixture.inject_start(
+        FakeAdapter::bound(ProviderId::Codex, fixture.card().into(), identity).switch_fault(
+            true,
+            Duration::ZERO,
+            false,
+        ),
+    );
+    fixture.fail_terminal_start();
+    fixture.action(ConversationAction::SetMode { mode: Conversation });
+    let nonce = fixture_approval(&mut fixture)?;
+    fixture.action(ConversationAction::ConfirmSwitch { nonce });
+    assert!(matches!(
+        fixture_failure(&mut fixture)?,
+        SwitchError::RecoveryFailed { old_engine, new_engine }
+            if old_engine.contains("terminal launch failure") && new_engine.contains("different card or session")
+    ));
+    assert!(!fixture.history()?.is_empty());
+    let draft = fixture.next(|update| match update {
+        ConversationUpdate::Draft(draft) => Some(draft),
+        _ => None,
+    })?;
+    assert_eq!(draft.text, "still unsent");
+    fixture.action(ConversationAction::Inspect);
+    assert!(matches!(
+        fixture_failure(&mut fixture)?,
+        SwitchError::RecoveryFailed { .. }
+    ));
+    assert_eq!(fixture.active_writers(), (false, false));
+    assert_eq!(fixture.terminal_starts(), 1);
+    Ok(())
+}
+
+#[test]
+fn incomplete_save_blocks_launch_but_backfill_failure_keeps_the_target_live() -> Result<()> {
+    let mut broken = SwitchFixture::new()?;
+    broken.switch(Conversation)?;
+    use std::fs::OpenOptions;
+    OpenOptions::new()
+        .append(true)
+        .open(broken.history_path())?
+        .write_all(b"{")?;
+    broken.action(ConversationAction::SetMode { mode: Terminal });
+    let nonce = fixture_approval(&mut broken)?;
+    broken.action(ConversationAction::ConfirmSwitch { nonce });
+    assert!(matches!(
+        fixture_failure(&mut broken)?,
+        SwitchError::RecoveryFailed { new_engine, .. } if new_engine.contains("incomplete record")
+    ));
+    assert_eq!(broken.active_writers(), (false, false));
+    assert!(!broken.history()?.is_empty());
+
+    let mut fixture = SwitchFixture::new()?;
+    fixture.switch(Conversation)?;
+    OpenOptions::new()
+        .append(true)
+        .open(fixture.history_path())?
+        .write_all(b"{bad json}\n")?;
+    let outcome = fixture.switch(Terminal)?;
+    assert_eq!(outcome.backfill, BackfillStatus::HistoryAvailable);
+    assert_eq!(fixture.active_writers(), (true, false));
+    fixture.action(ConversationAction::ReadHistory {
+        from: None,
+        through: None,
+    });
+    fixture.next(|update| match update {
+        ConversationUpdate::History { page, .. } => {
+            assert!(!page.items.is_empty());
+            assert!(!page.gaps.is_empty());
+            Some(())
+        }
+        _ => None,
+    })?;
+    assert_eq!(fixture.active_writers(), (true, false));
+    Ok(())
+}
+
+#[test]
+fn unsupported_provider_is_refused_before_any_worker_starts() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.change_kind("claude-code")?;
+    fixture.action(ConversationAction::SetMode { mode: Conversation });
+    assert!(matches!(
+        fixture_failure(&mut fixture)?,
+        SwitchError::Unavailable(_)
+    ));
+    assert_eq!(fixture.active_writers(), (false, false));
+    Ok(())
+}
+
+#[test]
+fn an_already_stopped_source_can_reopen_without_a_new_confirmation() -> Result<()> {
+    use matou_native_runtime::conversation::WorkerCommand;
+    let mut fixture = SwitchFixture::new()?;
+    fixture.inject_start(FakeAdapter::scripted(Vec::new()));
+    fixture.switch(Conversation)?;
+    let id = fixture.identity().session_id.clone();
+    fixture.action(ConversationAction::Worker(WorkerCommand::Stop));
+    fixture.next(|update| match update {
+        ConversationUpdate::State(EngineState::Stopped) => Some(()),
+        _ => None,
+    })?;
+    let switched = fixture.switch(Terminal)?;
+    assert!(!switched.stopped_tasks);
+    assert_eq!(fixture.active_writers(), (true, false));
+    fixture.switch(Conversation)?;
+    assert_eq!(fixture.identity().session_id, id);
+    Ok(())
+}
+
+#[test]
+fn three_round_trips_each_append_one_turn_on_both_sides() -> Result<()> {
+    use matou_native_runtime::conversation::{SendInput, SendIntent, TurnEndReason, WorkerCommand};
+    use serde_json::json;
+    let mut fixture = SwitchFixture::new()?;
+    fixture.inject_start(FakeAdapter::scripted(Vec::new()));
+    fixture.switch(Conversation)?;
+    let id = fixture.identity().session_id.clone();
+    for index in 0..3 {
+        let text = format!("conversation continuation {index}");
+        fixture.worker_command(WorkerCommand::Send(SendInput {
+            text,
+            attachments: Vec::new(),
+            intent: SendIntent::NewTurn,
+        }))?;
+        fixture.next(|update| match update {
+            ConversationUpdate::Envelope(e)
+                if matches!(
+                    e.event,
+                    ConversationEvent::TurnEnded {
+                        reason: TurnEndReason::Completed,
+                        ..
+                    }
+                ) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })?;
+        fixture.switch(Terminal)?;
+        let terminal_text = format!("terminal continuation {index}");
+        let record = json!({
+            "type": "assistant",
+            "message": { "content": terminal_text },
+        });
+        let quoted = |value: &str| format!("'{}'", value.replace(char::from(39), "'\\''"));
+        let command = format!(
+            "test \"$MATOU_FAKE_SESSION_ID\" = {} && printf '%s\\n' {} >> {}\r",
+            quoted(&id),
+            quoted(&record.to_string()),
+            quoted(&fixture.history_path().to_string_lossy()),
+        );
+        fixture.terminal_write(command.into_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !std::fs::read_to_string(fixture.history_path())?.contains(&terminal_text) {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "Terminal did not use the saved identity"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fixture.switch(Conversation)?;
+        assert_eq!(fixture.identity().session_id, id);
+    }
+    assert_eq!(fixture.terminal_starts(), 3);
+    let items = fixture.history()?;
+    for index in 0..3 {
+        for mode in ["conversation", "terminal"] {
+            let text = format!("{mode} continuation {index}");
+            assert_eq!(items.iter().filter(|item| item.payload == text).count(), 1);
+        }
+    }
+    println!("switch trace: 3 round trips, 6 exactly-once turns, one bound session");
+    Ok(())
+}
+
+#[test]
+fn a_question_without_a_root_turn_still_requires_approval_to_stop() -> Result<()> {
+    use matou_native_runtime::conversation::Question;
+    let mut fixture = SwitchFixture::new()?;
+    fixture.inject_start(FakeAdapter::scripted(vec![
+        ConversationEvent::QuestionRequested {
+            request_id: "which-report".into(),
+            questions: vec![Question {
+                id: "scope".into(),
+                prompt: "Which section?".into(),
+                options: vec![],
+                multiple: false,
+                allow_free_text: true,
+                required: true,
+            }],
+        },
+    ]));
+    fixture.switch(Conversation)?;
+    fixture.action(ConversationAction::SetMode { mode: Terminal });
+    let nonce = fixture.next(|update| match update {
+        ConversationUpdate::SwitchConfirmation {
+            nonce,
+            reason:
+                SwitchError::NeedsConfirmation {
+                    pending: true,
+                    running: false,
+                },
+            ..
+        } => Some(nonce),
+        _ => None,
+    })?;
+    fixture.action(ConversationAction::CancelSwitch { nonce });
+    assert_eq!(fixture.active_writers(), (false, true));
+    assert_eq!(fixture.terminal_starts(), 0);
+    Ok(())
+}
+
+#[test]
+fn changed_tail_after_target_start_rejects_the_handoff_and_keeps_history() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.switch(Conversation)?;
+    fixture.change_tail_on_terminal_start();
+    fixture.action(ConversationAction::SetMode { mode: Terminal });
+    let nonce = fixture_approval(&mut fixture)?;
+    fixture.action(ConversationAction::ConfirmSwitch { nonce });
+    assert!(matches!(
+        fixture_failure(&mut fixture)?,
+        SwitchError::RecoveryFailed { old_engine, new_engine }
+            if old_engine.contains("saved transcript tail") && new_engine.contains("saved transcript tail")
+    ));
+    assert_eq!(fixture.active_writers(), (false, false));
+    assert!(
+        fixture
+            .history()?
+            .iter()
+            .any(|item| item.payload == "changed tail")
+    );
+    Ok(())
+}

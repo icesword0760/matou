@@ -45,6 +45,8 @@ pub struct ConversationView {
     pub(super) input: ConversationInput,
     pub(super) engine: EngineState,
     pub(super) history_open: bool,
+    pub(super) show_saved_draft: bool,
+    switch_failed: bool,
     history_page: Option<HistoryPage>,
     history_tail: Option<HistoryOffset>,
     history_starts: Vec<Option<HistoryOffset>>,
@@ -72,6 +74,8 @@ impl ConversationView {
             input: ConversationInput::new(&skin, cx),
             engine: EngineState::Stopped,
             history_open: false,
+            show_saved_draft: false,
+            switch_failed: false,
             history_page: None,
             history_tail: None,
             history_starts: Vec::new(),
@@ -203,6 +207,8 @@ impl ConversationView {
             EngineState::Starting | EngineState::Recovering | EngineState::Switching => self
                 .state_surface
                 .or(Some(ConversationStateView::LoadingHistory)),
+            EngineState::StopUnconfirmed if self.switch_failed => Some(ConversationStateView::SwitchStopUnconfirmed),
+            EngineState::RecoveryFailed if self.switch_failed => Some(ConversationStateView::SwitchRecoveryFailed),
             EngineState::StopUnconfirmed => Some(ConversationStateView::StopUnconfirmed),
             EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
             _ => self.state_surface.or_else(|| {
@@ -216,6 +222,8 @@ impl ConversationView {
 
     pub(super) fn set_engine(&mut self, state: EngineState, cx: &mut Context<Self>) {
         self.engine = state;
+        self.show_saved_draft = self.switch_failed
+            && matches!(state, EngineState::StopUnconfirmed | EngineState::RecoveryFailed);
         if matches!(state, EngineState::Ready { .. })
             && self.state_surface == Some(ConversationStateView::NetworkInterrupted)
         {
@@ -266,7 +274,24 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         match update {
-            ConversationUpdate::Mode(_) => {}
+            ConversationUpdate::Mode(_) | ConversationUpdate::SwitchConfirmation { .. }
+            | ConversationUpdate::SwitchFinished(_) => {}
+            ConversationUpdate::SwitchStarted => {
+                self.switch_failed = false;
+                self.set_engine(EngineState::Switching, cx);
+            }
+            ConversationUpdate::SwitchFailed(error) => {
+                use matou_native_runtime::conversation::switching::SwitchError;
+                let state = match error {
+                    SwitchError::StopUnconfirmed => Some(EngineState::StopUnconfirmed),
+                    SwitchError::RecoveryFailed { .. } => Some(EngineState::RecoveryFailed),
+                    _ => None,
+                };
+                if let Some(state) = state {
+                    self.switch_failed = true;
+                    self.set_engine(state, cx);
+                }
+            }
             ConversationUpdate::Envelope(envelope) => self.apply(envelope, cx),
             ConversationUpdate::State(state) => self.set_engine(state, cx),
             ConversationUpdate::Receipt(receipt) => {
@@ -446,6 +471,11 @@ impl ConversationView {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(10.))
+            .children(self.show_saved_draft.then(|| self.input.draft.read(cx).text.clone())
+                .filter(|text| !text.is_empty())
+                .map(|text| framed_panel(colors)
+                    .child(conversation_text("未发送的草稿").text_color(rgba(colors.muted)))
+                    .child(conversation_text(&text))))
             .children(if self.history_failed {
                 Some(conversation_text("无法读取会话记录。"))
             } else if self.history_pending {

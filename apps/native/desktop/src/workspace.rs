@@ -1,9 +1,12 @@
 use matou_native_core::fork_source::{ForkDisabledReason, RestoreFailure};
 use matou_native_desktop::conversation_view::ConversationView;
 #[cfg(feature = "conversation-fake")]
-use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring};
+use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring, SwitchStatus};
 #[cfg(feature = "conversation-fake")]
-use matou_native_runtime::protocol::ConversationUpdate;
+use matou_native_runtime::{
+    conversation::{EngineState as ConversationEngine, switching::{BackfillStatus, SwitchError}},
+    protocol::{ConversationAction, ConversationUpdate},
+};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -1017,6 +1020,16 @@ struct PermissionChip {
     mode: PermissionMode,
     title: String,
     disabled: bool,
+}
+
+#[cfg(feature = "conversation-fake")]
+struct ConversationSwitchConfirmation {
+    card: String,
+    nonce: String,
+    body: String,
+    cancel: FocusHandle,
+    confirm: FocusHandle,
+    return_focus: Option<FocusHandle>,
 }
 
 struct PermissionConfirmation {
@@ -4410,6 +4423,8 @@ pub struct Workspace {
     terminals: HashMap<String, Entity<TerminalSurface>>,
     #[cfg(feature = "conversation-fake")]
     conversation: ConversationWiring,
+    #[cfg(feature = "conversation-fake")]
+    conversation_switch_confirmation: Option<ConversationSwitchConfirmation>,
     recovery: HashMap<String, RecoveryState>,
     restoring_sessions: HashSet<String>,
     recovery_controls: HashMap<String, FocusHandle>,
@@ -5676,6 +5691,8 @@ impl Workspace {
             terminals: HashMap::new(),
             #[cfg(feature = "conversation-fake")]
             conversation: ConversationWiring::default(),
+            #[cfg(feature = "conversation-fake")]
+            conversation_switch_confirmation: None,
             recovery: HashMap::new(),
             restoring_sessions: HashSet::new(),
             recovery_controls: HashMap::new(),
@@ -7692,7 +7709,10 @@ impl Workspace {
                 self.transport_connected = matches!(phase, ConnectionPhase::Ready);
                 if !self.transport_connected {
                     #[cfg(feature = "conversation-fake")]
-                    self.conversation.disconnect(cx);
+                    {
+                        self.conversation_switch_confirmation = None;
+                        self.conversation.disconnect(cx);
+                    }
                     self.cancel_pending_card_sort(cx);
                     if matches!(self.dialog, Some(TabDialog::EndStorageProcess { .. })) {
                         self.close_dialog(window, cx);
@@ -8720,15 +8740,56 @@ impl Workspace {
                 if self.graph_node(&card_id).is_some() {
                     match update {
                         ConversationUpdate::Mode(mode) => {
-                            let requested = self.conversation.update_mode(&card_id, mode);
-                            if mode == ConversationMode::Conversation {
-                                self.mount_conversation(&card_id, cx);
-                            }
-                            if requested && self.active_level_focus() == Some(card_id.as_str()) {
-                                self.close_settings(window, cx);
+                            if mode == ConversationMode::Terminal
+                                && self.conversation.mode(&card_id) == ConversationMode::Conversation
+                                && matches!(self.conversation.switch_status.get(&card_id), Some(SwitchStatus::InProgress))
+                            {
+                                self.conversation.terminal_frames_pending.insert(card_id.clone());
                             } else {
-                                self.sync_terminal_input(window, cx);
+                                self.present_conversation_mode(&card_id, mode, window, cx);
                             }
+                        }
+                        ConversationUpdate::SwitchConfirmation { nonce, mode, reason: SwitchError::NeedsConfirmation { pending, .. } } => {
+                            self.conversation.switch_status.remove(&card_id);
+                            self.confirm_conversation_switch(card_id.clone(), nonce, mode, pending, window, cx);
+                        }
+                        ConversationUpdate::SwitchStarted => {
+                            if self.conversation_switch_confirmation.as_ref().is_some_and(|prompt| prompt.card == card_id) {
+                                self.conversation_switch_confirmation = None;
+                            }
+                            self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::InProgress);
+                            self.conversation.apply(&card_id, ConversationUpdate::SwitchStarted, cx);
+                            if self.active_level_focus() == Some(card_id.as_str()) {
+                                self.close_settings(window, cx);
+                            }
+                            self.sync_terminal_input(window, cx);
+                        }
+                        ConversationUpdate::SwitchFinished(outcome) => {
+                            if !self.conversation.terminal_frames_pending.contains(&card_id) {
+                                self.conversation.switch_status.remove(&card_id);
+                            }
+                            if outcome.backfill == BackfillStatus::HistoryAvailable {
+                                self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::BackfillFailed);
+                            }
+                            self.sync_terminal_input(window, cx);
+                        }
+                        ConversationUpdate::SwitchFailed(error) => {
+                            self.conversation.terminal_frames_pending.remove(&card_id);
+                            self.conversation.reject_mode_change(&card_id);
+                            let engine = match &error {
+                                SwitchError::StopUnconfirmed => Some(ConversationEngine::StopUnconfirmed),
+                                SwitchError::RecoveryFailed { .. } => Some(ConversationEngine::RecoveryFailed),
+                                _ => None,
+                            };
+                            if engine.is_some() {
+                                self.conversation.apply(&card_id, ConversationUpdate::SwitchFailed(error.clone()), cx);
+                            }
+                            let message = switch_error_message(&error, self.locale);
+                            if engine.is_none() {
+                                self.show_error_toast(message, cx);
+                            }
+                            self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::Failed(error));
+                            self.sync_terminal_input(window, cx);
                         }
                         ConversationUpdate::Error { ref message, .. }
                             if self.conversation.reject_mode_change(&card_id)
@@ -8797,9 +8858,20 @@ impl Workspace {
                             }),
                         );
                     }
+                    #[cfg(feature = "conversation-fake")]
+                    let has_screen = screen.cols > 0 && screen.rows > 0
+                        && screen.cells.len() == screen.cols * screen.rows;
                     terminal.update(cx, |terminal, cx| {
                         terminal.set_screen(screen, modes, selection, scroll_request_id, cx)
                     });
+                    #[cfg(feature = "conversation-fake")]
+                    if has_screen && self.conversation.terminal_frames_pending.remove(&session_id) {
+                        self.present_conversation_mode(&session_id, ConversationMode::Terminal, window, cx);
+                        if matches!(self.conversation.switch_status.get(&session_id), Some(SwitchStatus::InProgress)) {
+                            self.conversation.switch_status.remove(&session_id);
+                        }
+                        workspace_changed = true;
+                    }
                     if workspace_changed {
                         self.sync_terminal_input(window, cx);
                     }
@@ -9065,6 +9137,34 @@ impl Workspace {
     }
 
     #[cfg(feature = "conversation-fake")]
+    fn present_conversation_mode(
+        &mut self,
+        card: &str,
+        mode: ConversationMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let requested = self.conversation.update_mode(card, mode);
+        if mode == ConversationMode::Conversation {
+            self.mount_conversation(card, cx);
+        }
+        let finishing = matches!(
+            self.conversation.switch_status.get(card),
+            Some(SwitchStatus::InProgress | SwitchStatus::BackfillFailed)
+        );
+        if (requested || finishing) && self.active_level_focus() == Some(card) {
+            self.close_settings(window, cx);
+            let focus = self.conversation_view(card)
+                .map(|view| view.read(cx).focus())
+                .or_else(|| self.terminals.get(card).map(|terminal| &terminal.read(cx).focus));
+            if let Some(focus) = focus {
+                window.focus(focus);
+            }
+        }
+        self.sync_terminal_input(window, cx);
+    }
+
+    #[cfg(feature = "conversation-fake")]
     fn mount_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
         let surface =
@@ -9126,16 +9226,147 @@ impl Workspace {
     }
 
     #[cfg(feature = "conversation-fake")]
+    fn confirm_conversation_switch(
+        &mut self,
+        card: String,
+        nonce: String,
+        mode: ConversationMode,
+        pending: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.locale;
+        let mut body = locale.text(
+            "切换会停止当前任务和子任务。已完成的对话会保留。",
+            "Switching stops the current task and its subtasks. Completed messages will be kept.",
+        ).to_owned();
+        if pending {
+            body.push_str(locale.text("正在等待的批准或回答会结束。", " Any pending approval or question will be closed."));
+        }
+        if mode == ConversationMode::Conversation {
+            body.push_str(locale.text("终端里未发送的文字不会保留。", " Unsent terminal input will be lost."));
+        }
+        let cancel = cx.focus_handle().tab_stop(true);
+        let confirm = cx.focus_handle().tab_stop(true);
+        let return_focus = self.conversation_switch_confirmation.as_ref()
+            .and_then(|prompt| prompt.return_focus.clone())
+            .or_else(|| window.focused(cx));
+        window.focus(&cancel);
+        self.conversation_switch_confirmation = Some(ConversationSwitchConfirmation {
+            card, nonce, body, cancel, confirm, return_focus,
+        });
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn resolve_conversation_switch(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.conversation_switch_confirmation.take() else { return };
+        if let Some(focus) = prompt.return_focus {
+            window.focus(&focus);
+        }
+        let action = if confirm {
+            ConversationAction::ConfirmSwitch { nonce: prompt.nonce }
+        } else {
+            self.conversation.reject_mode_change(&prompt.card);
+            ConversationAction::CancelSwitch { nonce: prompt.nonce }
+        };
+        if !self.conversation.send_switch_action(&self.commands, self.runtime_generation, &prompt.card, action) {
+            self.conversation.reject_mode_change(&prompt.card);
+            self.show_error_toast(self.locale.text(
+                "没能提交切换请求，请稍后重试。", "Couldn't request the switch. Try again.",
+            ), cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn render_conversation_switch_confirmation(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let prompt = self.conversation_switch_confirmation.as_ref()?;
+        let skin = self.skin().as_ref();
+        let cancel = self.button(
+            tabs_ui::dialog_button("conversation-switch-cancel", self.locale.text("取消", "Cancel"), false, false, skin),
+            &prompt.cancel,
+            |this, window, cx| this.resolve_conversation_switch(false, window, cx),
+            cx,
+        );
+        let confirm = self.button(
+            tabs_ui::dialog_button("conversation-switch-confirm", self.locale.text("停止并切换", "Stop and switch"), true, false, skin),
+            &prompt.confirm,
+            |this, window, cx| this.resolve_conversation_switch(true, window, cx),
+            cx,
+        );
+        Some(tabs_ui::dialog_overlay("conversation-switch-dialog")
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(tabs_ui::dialog_panel(f32::from(window.viewport_size().width), skin)
+                .child(tabs_ui::dialog_header().child(tabs_ui::dialog_title(
+                    self.locale.text("切换会话界面", "Switch conversation view"),
+                    skin,
+                )))
+                .child(tabs_ui::dialog_body(skin).child(ui_text(prompt.body.clone()).pre_line()))
+                .child(tabs_ui::dialog_footer().child(cancel).child(confirm))))
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn render_conversation_switch_status(&self, id: &str, action_bounds: &CardActionBounds, cx: &mut Context<Self>) -> Option<Div> {
+        let status = self.conversation.switch_status.get(id)?;
+        let locale = self.locale;
+        let mut history = false;
+        let mut retry = false;
+        let copy = match status {
+            SwitchStatus::InProgress => locale.text("正在停止当前会话并切换…", "Stopping the current session and switching…"),
+            SwitchStatus::Failed(error @ (SwitchError::StopUnconfirmed | SwitchError::RecoveryFailed { .. })) => {
+                history = true;
+                retry = *error == SwitchError::StopUnconfirmed;
+                if self.conversation.mode(id) == ConversationMode::Conversation {
+                    return None;
+                }
+                switch_error_message(error, locale)
+            }
+            SwitchStatus::BackfillFailed => {
+                history = true;
+                locale.text("部分历史没能写回终端。", "Some history could not be restored to the terminal.")
+            }
+            SwitchStatus::Failed(_) => return None,
+        };
+        let palette = self.theme_palette();
+        let card = id.to_owned();
+        let retry_card = card.clone();
+        let action_bounds = action_bounds.clone();
+        Some(div()
+            .flex().flex_wrap().items_center().gap(px(8.)).px(px(10.)).py(px(6.))
+            .bg(rgba(palette.workspace.panel_muted)).text_color(rgba(palette.workspace.text))
+            .text_size(px(11.))
+            .child(ui_text(copy))
+            .on_children_prepainted(move |bounds, _, _| action_bounds.borrow_mut().extend(bounds))
+            .children(history.then(|| {
+                div().id("conversation-switch-history").cursor_pointer()
+                    .text_color(rgba(palette.workspace.accent))
+                    .child(ui_text(locale.text("在会话界面查看完整历史", "View full conversation history")))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_conversation_history(&card, window, cx)))
+            }))
+            .children(retry.then(|| {
+                div().id("conversation-switch-cleanup").cursor_pointer()
+                    .text_color(rgba(palette.workspace.accent))
+                    .child(ui_text(locale.text("重试清理", "Retry cleanup")))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.conversation.send_switch_action(&this.commands, this.runtime_generation, &retry_card, ConversationAction::RetrySwitchCleanup);
+                    }))
+            })))
+    }
+
+    #[cfg(feature = "conversation-fake")]
     fn open_conversation_history(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
         let view = self
             .conversation
             .mount(&self.commands, self.runtime_generation, id, skin, cx);
         self.conversation.open_history(id);
+        let show_saved_draft = self.conversation.blocks_input(id);
         let workspace = cx.weak_entity();
         let card = id.to_owned();
         view.update(cx, |view, cx| {
             view.history_open = true;
+            view.show_saved_draft = show_saved_draft;
             view.history_return = Some(Rc::new(move |window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| {
                     workspace.conversation.close_history(&card);
@@ -10982,6 +11213,12 @@ impl Workspace {
                 || (self.settings.is_some() && !self.wiring.is_detached(id))
                 || self.egress_frozen(id)
                 || self.conversation_view(id).is_some()
+                || {
+                    #[cfg(feature = "conversation-fake")]
+                    { self.conversation.blocks_input(id) }
+                    #[cfg(not(feature = "conversation-fake"))]
+                    { false }
+                }
                 || self
                     .history_request
                     .as_ref()
@@ -16869,6 +17106,20 @@ impl Workspace {
         } else {
             stroke
         };
+        #[cfg(feature = "conversation-fake")]
+        if let Some(prompt) = self.conversation_switch_confirmation.as_ref() {
+            match stroke.key.as_str() {
+                "escape" => self.resolve_conversation_switch(false, window, cx),
+                "enter" => self.resolve_conversation_switch(prompt.confirm.is_focused(window), window, cx),
+                "tab" => {
+                    let next = if prompt.confirm.is_focused(window) { &prompt.cancel } else { &prompt.confirm };
+                    window.focus(next);
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if stroke.key == "escape" && self.cancel_card_drag(cx) {
             cx.stop_propagation();
             return;
@@ -24272,10 +24523,22 @@ impl Render for Workspace {
                         && !self.is_deferred(id)
                         && self.read_only.is_none()
                         && !has_water
-                        && body_loading.is_none())
+                        && body_loading.is_none()
+                        && {
+                            #[cfg(feature = "conversation-fake")]
+                            { !matches!(self.conversation.switch_status.get(id), Some(SwitchStatus::BackfillFailed)) }
+                            #[cfg(not(feature = "conversation-fake"))]
+                            { true }
+                        })
                     .then(|| self.render_history_gap_notice(id, &action_bounds, window, cx))
                     .flatten(),
                 )
+                .children({
+                    #[cfg(feature = "conversation-fake")]
+                    { self.render_conversation_switch_status(id, &action_bounds, cx) }
+                    #[cfg(not(feature = "conversation-fake"))]
+                    { None::<Div> }
+                })
                 .child(if let Some(view) = conversation {
                     div()
                         .flex_1()
@@ -24838,6 +25101,8 @@ impl Render for Workspace {
             .children(self.project_instructions_overlay(window, cx))
             .children(self.render_wiring_overlay(window, cx))
             .children(permission_toast);
+        #[cfg(feature = "conversation-fake")]
+        let root = root.children(self.render_conversation_switch_confirmation(window, cx));
         self.workspace_frame(root, false, window, cx)
     }
 }
@@ -28958,6 +29223,32 @@ mod card_layout_tests {
         assert_eq!(drag.custom_width(620.), None);
     }
 }
+#[cfg(feature = "conversation-fake")]
+fn switch_error_message(error: &SwitchError, locale: InterfaceLocale) -> &'static str {
+    match error {
+        SwitchError::StopUnconfirmed => locale.text(
+            "停止尚未确认。可重试清理，或先查看历史。",
+            "The stop is still unconfirmed. Retry cleanup or open history.",
+        ),
+        SwitchError::RecoveryFailed { .. } => locale.text(
+            "两种界面都未能恢复。已保存的历史和草稿仍可查看。",
+            "Neither view could resume. Saved history and draft are still available.",
+        ),
+        SwitchError::RolledBack { .. } => locale.text(
+            "切换失败，已回到原界面。切换时停止的任务需要手动继续。",
+            "Switch failed and the original view was restored. Stopped tasks can be continued manually.",
+        ),
+        SwitchError::WaitingForIdentity => locale.text(
+            "当前消息暂未保存，请稍后再切换。",
+            "Wait for the current message to be saved, then try again.",
+        ),
+        SwitchError::NeedsConfirmation { .. } | SwitchError::Unavailable(_) => locale.text(
+            "这张卡片暂时无法切换界面。",
+            "This card cannot switch views right now.",
+        ),
+    }
+}
+
 #[cfg(all(test, feature = "conversation-fake"))]
 mod conversation_workspace_tests {
     use super::*;
@@ -29078,6 +29369,75 @@ mod conversation_workspace_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn conversation_switch_confirmation_eats_escape_and_restores_focus() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target").join(format!("conversation-cancel-{}", uuid::Uuid::new_v4()));
+        let card = format!("conversation-{}", uuid::Uuid::new_v4());
+        let mut app = TestAppContext::single();
+        let (host, drain) = open(&mut app, &root, &card);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear());
+        let return_focus = host.update(&mut app, |view, window, cx| {
+            let focus = view.terminals[&card].read(cx).focus.clone();
+            window.focus(&focus);
+            view.apply(BridgeEvent::Runtime {
+                generation: 0,
+                event: Event::Conversation { card_id: card.clone(), update: ConversationUpdate::SwitchConfirmation {
+                    nonce: "wait-for-approval".into(),
+                    mode: ConversationMode::Conversation,
+                    reason: SwitchError::NeedsConfirmation { pending: true, running: false },
+                }},
+            }, window, cx);
+            let dialog = view.conversation_switch_confirmation.as_ref().unwrap();
+            assert!(dialog.cancel.is_focused(window));
+            assert!(dialog.body.contains("子任务") || dialog.body.contains("subtasks"));
+            focus
+        }).unwrap();
+
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("escape");
+        host.update(&mut app, |view, window, _| {
+            assert!(view.conversation_switch_confirmation.is_none());
+            assert!(return_focus.is_focused(window));
+        }).unwrap();
+        assert!(drain().into_iter().any(|command| matches!(
+            command,
+            Command::Conversation { card_id, action: ConversationAction::CancelSwitch { nonce } }
+                if card_id == card && nonce == "wait-for-approval"
+        )));
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_switch_shows_terminal_after_the_new_frame_arrives() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target").join(format!("conversation-frame-{}", uuid::Uuid::new_v4()));
+        let card = format!("conversation-{}", uuid::Uuid::new_v4());
+        let mut app = TestAppContext::single();
+        let (host, _) = open(&mut app, &root, &card);
+        confirm_mode(&mut app, host, &card, ConversationMode::Conversation);
+        host.update(&mut app, |view, window, cx| {
+            view.apply(BridgeEvent::Runtime { generation: 0, event: Event::Conversation {
+                card_id: card.clone(), update: ConversationUpdate::SwitchStarted,
+            }}, window, cx);
+        }).unwrap();
+        confirm_mode(&mut app, host, &card, ConversationMode::Terminal);
+        host.update(&mut app, |view, window, cx| {
+            assert!(view.conversation_view(&card).is_some());
+            assert!(view.conversation.terminal_frames_pending.contains(&card));
+            let mut terminal = matou_native_terminal::Terminal::new(
+                matou_native_terminal::TerminalOptions::new(80, 24, 9, 18)
+            ).unwrap();
+            terminal.feed(b"New terminal frame");
+            view.apply(BridgeEvent::Runtime { generation: 0, event: Event::Frame {
+                session_id: card.clone(), screen: terminal.screen().unwrap(),
+                selection: None, modes: terminal.input_modes().unwrap(), sequence: 0, scroll_request_id: 0,
+            }}, window, cx);
+            assert!(view.conversation_view(&card).is_none());
+            assert!(!view.conversation.terminal_frames_pending.contains(&card));
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn conversation_workspace_settings_switch_the_same_card_and_restore_saved_mode() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../target")
@@ -29154,6 +29514,13 @@ mod conversation_workspace_tests {
 
         let saved = setting(&mut app, host, &card, 1, &drain);
         host.update(&mut app, |view, _, cx| {
+            view.conversation.apply(&card, ConversationUpdate::Draft(
+                matou_native_runtime::protocol::ConversationDraft {
+                    text: "还没有发送的草稿".into(),
+                    generation: "restored".into(),
+                    version: 1,
+                },
+            ), cx);
             let card_view = view.conversation_view(&card).unwrap().read(cx);
             assert_eq!(card_view.input.draft.read(cx).text, "还没有发送的草稿");
         })

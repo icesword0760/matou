@@ -42,6 +42,9 @@ pub enum ConversationAction {
     SetMode {
         mode: crate::owner::ConversationMode,
     },
+    ConfirmSwitch { nonce: String },
+    CancelSwitch { nonce: String },
+    RetrySwitchCleanup,
     EditDraft {
         generation: String,
         version: u64,
@@ -69,6 +72,14 @@ pub struct ConversationDraft {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ConversationUpdate {
     Mode(crate::owner::ConversationMode),
+    SwitchConfirmation {
+        nonce: String,
+        mode: crate::owner::ConversationMode,
+        reason: crate::conversation::switching::SwitchError,
+    },
+    SwitchStarted,
+    SwitchFinished(crate::conversation::switching::SwitchOutcome),
+    SwitchFailed(crate::conversation::switching::SwitchError),
     Draft(ConversationDraft),
     DraftEdited {
         draft: ConversationDraft,

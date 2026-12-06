@@ -116,7 +116,15 @@ impl SessionController {
         self.engine.generation()
     }
 
-    pub(super) fn start(&mut self, mut spec: StartSpec) -> Result<(), ControllerError> {
+    pub(super) fn start(&mut self, spec: StartSpec) -> Result<(), ControllerError> {
+        self.open(spec, None)
+    }
+
+    pub(super) fn resume(&mut self, spec: StartSpec, id: String) -> Result<(), ControllerError> {
+        self.open(spec, Some(id))
+    }
+
+    fn open(&mut self, mut spec: StartSpec, resume: Option<String>) -> Result<(), ControllerError> {
         if spec.provider != self.provider || spec.card_id != self.card_id {
             return Err(ControllerError::WrongIdentity);
         }
@@ -145,7 +153,17 @@ impl SessionController {
             .as_mut()
             .expect("starting engine owns its adapter");
         adapter.set_generation(generation);
-        self.session_id = Some(adapter.start(spec)?);
+        let id = match resume {
+            Some(expected) => {
+                let actual = adapter.resume(expected.clone())?;
+                if actual != expected {
+                    return Err(ControllerError::WrongIdentity);
+                }
+                actual
+            }
+            None => adapter.start(spec)?,
+        };
+        self.session_id = Some(id);
         Ok(())
     }
 
@@ -190,6 +208,29 @@ impl SessionController {
         self.answer(meta, request_id, false, true, |adapter| {
             adapter.cancel_question(meta, request_id)
         })
+    }
+
+    pub(super) fn switch_activity(&self) -> super::switching::SwitchActivity {
+        let mut pending: Vec<_> = self.pending_requests().into_iter()
+            .map(|(request, meta)| (request, meta.sequence)).collect();
+        pending.sort_unstable();
+        let mut tasks: Vec<_> = self.background_tasks.iter().collect();
+        tasks.sort_unstable();
+        super::switching::SwitchActivity {
+            generation: format!("{:?}", (self.generation(), &self.root_turn, tasks, &pending)),
+            pending: !pending.is_empty(),
+            running: self.root_turn.is_some() || !self.background_tasks.is_empty(),
+        }
+    }
+
+    pub(super) fn accept_stopping_events(&mut self, events: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
+        events.into_iter().filter(|envelope| {
+            self.matches_identity(&envelope.meta)
+                && matches!(envelope.event,
+                    ConversationEvent::MessageDone { .. } | ConversationEvent::ToolEnded { .. } |
+                    ConversationEvent::TurnEnded { .. } | ConversationEvent::BackgroundTaskEnded { .. })
+                && self.seen.insert((envelope.meta.generation, envelope.meta.sequence))
+        }).collect()
     }
 
     pub(super) fn pending_requests(&self) -> Vec<(String, EventMeta)> {
