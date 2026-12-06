@@ -4,6 +4,7 @@
 --hidden runs the unchanged terminal renderer at the Task 19 base, then the
 conversation renderer under the same 10,000-entry/120-frame workload. It also
 captures real Matou Workspace frames over the local fake runtime transport.
+--provider-matrix captures the offline provider matrix at card width.
 No window is ordered front or made key. --foreground is a separate, opt-in
 manual system IME/focus probe and must have the user's authorization.
 
@@ -719,7 +720,7 @@ def run_logged(command, *, cwd, env, output, timeout):
                               timeout=timeout, check=True)
 
 
-def build(repo, output):
+def build(repo, output, sources=None):
     rust_bin = Path.home() / ".cargo/bin"
     env = dict(os.environ, PATH=str(rust_bin) + os.pathsep + os.environ.get("PATH", ""),
                CARGO_NET_OFFLINE="true")
@@ -730,6 +731,7 @@ def build(repo, output):
         cwd=repo, env=env, output=output / "build", timeout=480,
     )
     libraries, native_paths = {}, set()
+    json_features = set()
     runtime = None
     for line in (output / "build.stdout").read_text().splitlines():
         event = json.loads(line)
@@ -737,6 +739,13 @@ def build(repo, output):
             name = event["target"]["name"].replace("-", "_")
             if name == "async_channel" and not re.search(r"[@#]2\.", event["package_id"]):
                 continue
+            if name == "serde_json":
+                # Cargo emits a second serde_json for host macros. The runtime
+                # and GPUI use the target artifact with the full feature set.
+                features = set(event["features"])
+                if json_features and not features >= json_features:
+                    continue
+                json_features = features
             for path in event["filenames"]:
                 if path.endswith(".rlib"):
                     libraries[name] = path
@@ -753,7 +762,7 @@ def build(repo, output):
         ["/usr/bin/clang", "-fobjc-arc", "-c", str(capture), "-o", str(output / "capture.o")],
         cwd=repo, env=env, output=output / "capture-build", timeout=60,
     )
-    for name, source in (("baseline", BASELINE_RS), ("candidate", CANDIDATE_RS)):
+    for name, source in sources or (("baseline", BASELINE_RS), ("candidate", CANDIDATE_RS)):
         path = output / f"{name}.rs"
         path.write_text(source.replace("@SRC@", str(repo / "apps/native/desktop/src")))
         command = ["rustc", "--edition", "2024", str(path), "-o", str(output / name),
@@ -766,8 +775,10 @@ def build(repo, output):
             command += ["-L", native]
         for framework in ("AppKit", "CoreGraphics", "ImageIO", "Metal", "QuartzCore"):
             command += ["-l", f"framework={framework}"]
-        if name == "candidate":
+        if name != "baseline":
             command += ["-C", f"link-arg={output / 'capture.o'}"]
+        if name == "provider-matrix":
+            command += ["--cfg", 'feature="conversation-fake"']
         run_logged(command, cwd=repo, env=env, output=output / f"{name}-build", timeout=120)
     return runtime
 
@@ -790,6 +801,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--hidden", action="store_true")
+    modes.add_argument("--provider-matrix", action="store_true")
     modes.add_argument("--foreground", action="store_true")
     args = parser.parse_args()
     if sys.platform != "darwin" or not shutil.which("git"):
@@ -797,6 +809,38 @@ def main():
         return 2
 
     repo = Path(__file__).resolve().parents[4]
+    if args.provider_matrix:
+        output = repo / "apps/native/target/plan-2c/hidden"
+        output.mkdir(parents=True, exist_ok=True)
+        source = Path(__file__).with_name("support") / "conversation_provider_probe.rs"
+        expected = [
+            f"{provider}-{kind}.png"
+            for provider in ("claude", "codex", "antigravity")
+            for kind in ("messages-tools", "permission", "question", "command", "input")
+        ] + ["codex-mcp-form.png"]
+        for name in expected:
+            (output / name).unlink(missing_ok=True)
+        try:
+            build(repo, output, [("provider-matrix", source.read_text())])
+            with tempfile.TemporaryDirectory(prefix=".probe-", dir=repo) as isolated:
+                root = Path(isolated)
+                home = root / "home"
+                home.mkdir()
+                env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8",
+                       "MATOU_DISABLE_LIVE_EGRESS": "1", "CLAUDE_CONFIG_DIR": str(home / "absent"),
+                       "MATOU_CONVERSATION_FIXTURES": "1", "MATOU_PROBE_OUTPUT": str(output)}
+                run_logged([str(output / "provider-matrix")], cwd=root, env=env,
+                           output=output / "window", timeout=45)
+            missing = [name for name in expected if not (output / name).is_file()
+                       or (output / name).stat().st_size <= 1024]
+            if missing:
+                raise ValueError(f"Missing frames: {missing}")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Provider screenshot probe failed: {error}. Logs: {output}", file=sys.stderr)
+            return 1
+        print(f"{len(expected)} hidden native screenshots: {output}")
+        return 0
+
     output = repo / "apps/native/target/plan-b2b" / ("hidden" if args.hidden else "foreground")
     output.mkdir(parents=True, exist_ok=True)
     # Avoid accepting stale screenshots or a prior verdict from this invocation.
@@ -821,6 +865,7 @@ def main():
         (root / "workspace").mkdir()
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8",
                "MATOU_DISABLE_LIVE_EGRESS": "1", "CLAUDE_CONFIG_DIR": str(home / "absent"),
+               "MATOU_CONVERSATION_FIXTURES": "1",
                "MATOU_LOCALE": "zh", "MATOU_PROBE_RUNTIME": str(runtime),
                "MATOU_PROBE_OUTPUT": str(output)}
         print(f"Matou native 0.3.11 {commit} (terminal baseline {BASE}); output {output}")

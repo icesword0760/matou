@@ -1226,3 +1226,7 @@ mod tests {
             .update(|window, cx| window.draw(cx).clear());
     }
 }
+
+#[cfg(all(test, unix, feature = "conversation-fake"))]
+#[path = "conversation_provider_matrix_tests.rs"]
+mod provider_matrix_tests;
