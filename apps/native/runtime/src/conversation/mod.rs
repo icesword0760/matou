@@ -1,4 +1,5 @@
 mod adapter;
+pub mod claude;
 mod controller;
 mod events;
 #[cfg(any(test, feature = "conversation-fake"))]
