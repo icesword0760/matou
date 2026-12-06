@@ -17,6 +17,7 @@ mod codex_launch;
 mod codex_permissions;
 mod codex_resume;
 pub mod context_guard;
+pub mod conversation;
 pub mod derived;
 pub mod dsh_catalog;
 pub mod dsh_events;
