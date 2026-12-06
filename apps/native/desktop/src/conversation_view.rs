@@ -11,12 +11,13 @@ use gpui_component::{
     theme::Theme,
 };
 use matou_native_runtime::conversation::{
-    ConversationEvent, EventEnvelope, RequestState, Timeline, TimelineItem, TimelineItemId,
-    TimelineKind, ToolStatus, WorkerCommand,
+    ControllerError, ConversationEvent, EngineState, EventEnvelope, RequestState, Timeline,
+    TimelineItem, TimelineItemId, TimelineKind, ToolStatus, WorkerCommand, WorkerEvent,
 };
 
 use crate::{
     conversation_cards::{self, RequestControls},
+    conversation_input::{self, ConversationInput},
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
 
@@ -34,6 +35,8 @@ pub struct ConversationView {
     pub(super) request_in_flight: Option<TimelineItemId>,
     pinned_request: Option<TimelineItemId>,
     pub(super) request_scroll: ScrollHandle,
+    pub(super) input: ConversationInput,
+    pub(super) engine: EngineState,
 }
 
 impl ConversationView {
@@ -48,6 +51,8 @@ impl ConversationView {
             });
         });
         Self {
+            input: ConversationInput::new(&skin, cx),
+            engine: EngineState::Stopped,
             timeline: Timeline::default(),
             skin,
             follow_tail: true,
@@ -138,6 +143,39 @@ impl ConversationView {
             });
         }
         cx.notify();
+    }
+
+    pub fn focus(&self) -> &FocusHandle {
+        &self.input.focus
+    }
+
+    pub(super) fn set_engine(&mut self, state: EngineState, cx: &mut Context<Self>) {
+        self.engine = state;
+        self.input.sync_engine(state);
+        cx.notify();
+    }
+
+    pub(super) fn handle_worker_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
+        match event {
+            WorkerEvent::Envelope(envelope) => self.apply(envelope, cx),
+            WorkerEvent::State(state) => self.set_engine(state, cx),
+            WorkerEvent::Receipt(receipt) => {
+                self.input.receipt(receipt, self.engine, cx);
+                cx.notify();
+            }
+            WorkerEvent::Error(error) => {
+                let message = if matches!(&error, ControllerError::Adapter(error) if error.code == "unsupported")
+                {
+                    "当前会话不支持取消，请回答或等待。"
+                } else {
+                    "没能提交答复，请查看请求是否仍然有效。"
+                };
+                if !self.finish_request(Some(message)) {
+                    self.input.fail_send(self.engine);
+                }
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn finish_request(&mut self, error: Option<&'static str>) -> bool {
@@ -432,6 +470,7 @@ impl Render for ConversationView {
                 .w_full(),
             )
             .children(request)
+            .child(conversation_input::render(self, colors, cx))
     }
 }
 

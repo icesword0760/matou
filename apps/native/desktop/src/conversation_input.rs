@@ -1,0 +1,386 @@
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Disableable, Sizable,
+    button::{Button, ButtonVariants},
+};
+use matou_native_runtime::conversation::{
+    EngineState, SendDestination, SendInput, SendIntent, SendReceipt, WorkerCommand,
+};
+
+use crate::{
+    conversation_view::ConversationView,
+    rename_input::RenameInput,
+    skin_engine::{ResolvedSkin, SurfaceRolePalette},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputState {
+    Idle,
+    Sending,
+    Running,
+    WaitingAnswer,
+    Stopped,
+    DeliveryUnknown,
+}
+
+pub(super) struct ConversationInput {
+    pub(super) draft: Entity<RenameInput>,
+    pub(super) focus: FocusHandle,
+    pub(super) state: InputState,
+    pending: Option<String>,
+    notice: Option<&'static str>,
+    stopping: bool,
+}
+
+impl ConversationInput {
+    pub(super) fn new(skin: &ResolvedSkin, cx: &mut Context<ConversationView>) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        let draft = cx.new(|cx| {
+            let mut editor = RenameInput::instructions(String::new(), focus.clone(), cx);
+            editor.set_inline_document_layout(px(8.));
+            editor.set_popover_skin(skin);
+            editor
+        });
+        cx.observe(&draft, |_, _, cx| cx.notify()).detach();
+        Self {
+            draft,
+            focus,
+            state: InputState::Stopped,
+            pending: None,
+            notice: None,
+            stopping: false,
+        }
+    }
+
+    pub(super) fn set_skin(&self, skin: &ResolvedSkin, cx: &mut App) {
+        self.draft.update(cx, |editor, cx| {
+            editor.set_popover_skin(skin);
+            cx.notify();
+        });
+    }
+
+    pub(super) fn awaiting_receipt(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.draft.read(cx).composing()
+    }
+
+    fn available(&self, engine: EngineState, cx: &App) -> bool {
+        self.pending.is_none()
+            && !self.stopping
+            && matches!(engine, EngineState::Ready { .. })
+            && !self.composing(cx)
+            && !self.draft.read(cx).text.trim().is_empty()
+    }
+
+    pub(super) fn sync_engine(&mut self, engine: EngineState) {
+        self.stopping = engine == EngineState::Stopping;
+        self.state = if self.pending.is_some() {
+            InputState::Sending
+        } else if matches!(engine, EngineState::Ready { .. }) && self.notice == Some("送达未确认")
+        {
+            InputState::DeliveryUnknown
+        } else {
+            match engine {
+                EngineState::Ready { waiting: true, .. } => InputState::WaitingAnswer,
+                EngineState::Ready { idle: false, .. } => InputState::Running,
+                EngineState::Ready { idle: true, .. } => InputState::Idle,
+                _ => InputState::Stopped,
+            }
+        };
+    }
+
+    pub(super) fn receipt(&mut self, receipt: SendReceipt, engine: EngineState, cx: &mut App) {
+        let Some(sent) = self.pending.take() else {
+            return;
+        };
+        self.notice = match (receipt.accepted, receipt.destination) {
+            (false, _) => Some("送达未确认"),
+            (true, SendDestination::NextTurn) => Some("已排队到下一回合"),
+            (true, SendDestination::CurrentTurn) => Some("已插话"),
+            (true, SendDestination::NewTurn) => None,
+        };
+        if receipt.accepted && self.draft.read(cx).text == sent && !self.composing(cx) {
+            self.draft.update(cx, |editor, cx| editor.clear(cx));
+        }
+        self.sync_engine(engine);
+    }
+
+    pub(super) fn fail_send(&mut self, engine: EngineState) -> bool {
+        if self.pending.take().is_none() {
+            return false;
+        }
+        self.notice = Some("送达未确认");
+        self.sync_engine(engine);
+        true
+    }
+}
+
+pub(super) fn send(view: &mut ConversationView, cx: &mut Context<ConversationView>) {
+    let engine = view.engine;
+    if !view.input.available(engine, cx) || view.request_in_flight.is_some() {
+        return;
+    }
+    let text = view.input.draft.read(cx).text.clone();
+    let intent = if matches!(
+        engine,
+        EngineState::Ready {
+            root_running: true,
+            ..
+        }
+    ) {
+        SendIntent::QueueNext
+    } else {
+        SendIntent::NewTurn
+    };
+    let command = WorkerCommand::Send(SendInput {
+        text: text.clone(),
+        attachments: Vec::new(),
+        intent,
+    });
+    if view.send_command.as_ref().is_some_and(|send| send(command)) {
+        view.input.pending = Some(text);
+        view.input.notice = None;
+        view.input.sync_engine(engine);
+    } else {
+        view.input.notice = Some("会话已断开，草稿已保留");
+    }
+    cx.notify();
+}
+
+pub(super) fn render(
+    view: &ConversationView,
+    colors: SurfaceRolePalette,
+    cx: &mut Context<ConversationView>,
+) -> Div {
+    let key = format!("conversation-input:{:?}", cx.entity_id());
+    let send_enabled = view.input.available(view.engine, cx) && view.request_in_flight.is_none();
+    let engine_busy = matches!(view.engine, EngineState::Ready { idle: false, .. });
+    let stop_enabled = engine_busy && !view.input.stopping;
+    let hint = view.input.notice.unwrap_or(match view.input.state {
+        InputState::WaitingAnswer => "等待回答",
+        InputState::Running => "正在处理",
+        InputState::Sending => "正在发送…",
+        InputState::Stopped if view.input.stopping => "正在停止…",
+        InputState::Stopped => "会话已停止，草稿仍可编辑",
+        _ => "Enter 发送 · Shift+Enter 换行",
+    });
+    let send_button = Button::new(SharedString::from(format!("{key}:send")))
+        .small()
+        .primary()
+        .label("发送")
+        .disabled(!send_enabled)
+        .on_click(cx.listener(|view, _, _, cx| send(view, cx)));
+    let stop_button = Button::new(SharedString::from(format!("{key}:stop")))
+        .small()
+        .label(if view.input.stopping {
+            "正在停止"
+        } else {
+            "停止"
+        })
+        .disabled(!stop_enabled)
+        .on_click(cx.listener(|view, _, _, cx| {
+            if view.input.stopping || !matches!(view.engine, EngineState::Ready { idle: false, .. })
+            {
+                return;
+            }
+            if view
+                .send_command
+                .as_ref()
+                .is_some_and(|send| send(WorkerCommand::Stop))
+            {
+                view.input.stopping = true;
+            }
+            cx.notify();
+        }));
+
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(6.))
+        .p(px(10.))
+        .border_t_1()
+        .border_color(rgba(colors.border))
+        .bg(rgba(colors.background))
+        .child(
+            div()
+                .h(px(57.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .relative()
+                .bg(rgba(colors.input_bg))
+                .border_1()
+                .border_color(rgba(colors.input_border))
+                .rounded(px(colors.radius_sm))
+                .child(view.input.draft.clone())
+                .when(view.input.draft.read(cx).text.is_empty(), |editor| {
+                    editor.child(
+                        div()
+                            .absolute()
+                            .left(px(9.))
+                            .top(px(8.))
+                            .text_color(rgba(colors.muted))
+                            .child("输入消息…"),
+                    )
+                })
+                .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "enter" {
+                        return;
+                    }
+                    if view.input.composing(cx) {
+                        // Native input methods have already received the key. Do not
+                        // let a fallback key event replace the marked text with a newline.
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.keystroke.modifiers.shift {
+                        return;
+                    }
+                    // Keep a disabled send from falling through to the document editor's newline.
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        send(view, cx);
+                    }
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.muted))
+                        .child(hint),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .when(engine_busy || view.input.stopping, |row| {
+                            row.child(stop_button)
+                        })
+                        .child(send_button),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+    use std::sync::{Arc, Mutex};
+
+    const IDLE: EngineState = EngineState::Ready {
+        idle: true,
+        root_running: false,
+        waiting: false,
+        background_tasks: 0,
+    };
+
+    #[::core::prelude::v1::test]
+    fn conversation_input_uses_the_native_editor_and_requires_a_separate_send_enter() {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let log = commands.clone();
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_command = Some(Arc::new(move |cmd| {
+                log.lock().unwrap().push(cmd);
+                true
+            }));
+            view.engine = IDLE;
+            view.input.sync_engine(IDLE);
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        host.update(&mut cx, |view, window, cx| {
+            window.focus(&view.input.focus);
+            view.input.draft.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "zhong", Some(5..5), window, cx);
+            });
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("enter");
+        assert!(commands.lock().unwrap().is_empty());
+
+        host.update(&mut cx, |view, window, cx| {
+            view.input.draft.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "中", window, cx);
+            });
+        })
+        .unwrap();
+        visual.simulate_keystrokes("shift-enter escape");
+        host.update(&mut cx, |view, _, cx| {
+            assert_eq!(view.input.draft.read(cx).text, "中\n");
+        })
+        .unwrap();
+        visual.simulate_keystrokes("enter enter");
+        assert!(
+            matches!(&commands.lock().unwrap()[..], [WorkerCommand::Send(input)] if input.text == "中\n")
+        );
+        host.update(&mut cx, |view, _, cx| {
+            view.input.receipt(
+                SendReceipt {
+                    accepted: false,
+                    destination: SendDestination::NewTurn,
+                },
+                IDLE,
+                cx,
+            );
+            assert_eq!(view.input.draft.read(cx).text, "中\n");
+            assert_eq!(view.input.notice, Some("送达未确认"));
+            view.engine = EngineState::Stopped;
+            view.input.sync_engine(view.engine);
+        })
+        .unwrap();
+        visual.simulate_keystrokes("shift-enter enter");
+        assert_eq!(commands.lock().unwrap().len(), 1);
+        host.update(&mut cx, |view, _, cx| {
+            assert_eq!(view.input.draft.read(cx).text, "中\n\n");
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_input_receipts_have_distinct_feedback_and_preserve_edits_made_after_send() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        host.update(&mut cx, |view, _, cx| {
+            for (destination, copy) in [
+                (SendDestination::NextTurn, "已排队到下一回合"),
+                (SendDestination::CurrentTurn, "已插话"),
+            ] {
+                view.input.pending = Some("已发送".into());
+                view.input
+                    .draft
+                    .update(cx, |editor, _| editor.text = "稍后发送".into());
+                view.input.receipt(
+                    SendReceipt {
+                        accepted: true,
+                        destination,
+                    },
+                    IDLE,
+                    cx,
+                );
+                assert_eq!(view.input.notice, Some(copy));
+                assert_eq!(view.input.draft.read(cx).text, "稍后发送");
+            }
+        })
+        .unwrap();
+    }
+}

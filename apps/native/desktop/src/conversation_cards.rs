@@ -318,6 +318,9 @@ pub(super) fn act(
         _ => None,
     };
     if let Some(command) = command {
+        if view.input.awaiting_receipt() {
+            return;
+        }
         if view.send_command.as_ref().is_some_and(|send| send(command)) {
             controls.begin_submission(now);
             view.request_in_flight = Some(id.clone());
