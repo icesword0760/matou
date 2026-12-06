@@ -1,0 +1,154 @@
+use std::{path::PathBuf, time::Duration};
+
+use agent_client_protocol::{
+    Agent, JsonRpcMessage, UntypedMessage,
+    v1::{
+        ConnectionTo,
+        schema::{
+            AgentCapabilities, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+            NewSessionResponse, ResumeSessionRequest, ResumeSessionResponse, SessionId,
+        },
+    },
+};
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+use crate::conversation::AdapterError;
+
+use super::adapter::failure;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenKind {
+    New,
+    Load,
+    Resume,
+}
+
+pub(super) struct OpenedSession {
+    pub id: String,
+    pub kind: OpenKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpDiagnostic {
+    pub method: String,
+    pub params: Value,
+}
+
+impl From<UntypedMessage> for AcpDiagnostic {
+    fn from(message: UntypedMessage) -> Self {
+        let (method, params) = message.into_parts();
+        Self { method, params }
+    }
+}
+
+pub(super) async fn open_session(
+    connection: &ConnectionTo<Agent>,
+    capabilities: &AgentCapabilities,
+    cwd: PathBuf,
+    session_id: Option<String>,
+    timeout: Duration,
+    mark_opened: impl FnOnce() + Send + 'static,
+) -> Result<OpenedSession, AdapterError> {
+    let (request, kind) = match &session_id {
+        None => (
+            NewSessionRequest::new(cwd).to_untyped_message(),
+            OpenKind::New,
+        ),
+        Some(id) if capabilities.session_capabilities.resume.is_some() => (
+            ResumeSessionRequest::new(SessionId::new(id.clone()), cwd).to_untyped_message(),
+            OpenKind::Resume,
+        ),
+        Some(id) if capabilities.load_session => (
+            LoadSessionRequest::new(SessionId::new(id.clone()), cwd).to_untyped_message(),
+            OpenKind::Load,
+        ),
+        Some(_) => {
+            return Err(failure(
+                "recovery_failed",
+                "ACP agent exposes neither session/resume nor session/load",
+                false,
+            ));
+        }
+    };
+    let recovery = kind != OpenKind::New;
+    let error_code = if recovery {
+        "recovery_failed"
+    } else {
+        "session_failed"
+    };
+    let request = request.map_err(|error| failure(error_code, error, false))?;
+    let (send, receive) = oneshot::channel();
+
+    // Take the reply boundary inside SDK dispatch so later updates cannot be
+    // mistaken for replay, even if the peer sends them in the same pipe write.
+    connection
+        .prepare_request(request)
+        .on_receiving_result(async move |result| {
+            let opened = result
+                .map_err(|error| failure(error_code, error, false))
+                .and_then(|response| check_session_response(kind, session_id, response));
+            if opened.is_ok() {
+                mark_opened();
+            }
+            let _ = send.send(opened);
+            Ok(())
+        })
+        .map_err(|error| failure(error_code, error, true))?;
+
+    tokio::time::timeout(timeout, receive)
+        .await
+        .map_err(|_| {
+            failure(
+                if recovery {
+                    "recovery_failed"
+                } else {
+                    "session_timeout"
+                },
+                "ACP session response timed out",
+                true,
+            )
+        })?
+        .map_err(|_| failure(error_code, "ACP session response was lost", true))?
+}
+
+fn check_session_response(
+    kind: OpenKind,
+    requested_id: Option<String>,
+    response: Value,
+) -> Result<OpenedSession, AdapterError> {
+    if let Some(id) = requested_id {
+        // Standard ACP replies omit sessionId. Check it if a vendor includes it.
+        if let Some(reported) = response.get("sessionId")
+            && reported.as_str() != Some(id.as_str())
+        {
+            return Err(failure(
+                "recovery_failed",
+                "ACP replied with a different session ID",
+                false,
+            ));
+        }
+        match kind {
+            OpenKind::Resume => {
+                serde_json::from_value::<ResumeSessionResponse>(response).map(|_| ())
+            }
+            OpenKind::Load => serde_json::from_value::<LoadSessionResponse>(response).map(|_| ()),
+            OpenKind::New => unreachable!("new does not carry a requested session ID"),
+        }
+        .map_err(|error| failure("recovery_failed", error, false))?;
+        return Ok(OpenedSession { id, kind });
+    }
+    let response = serde_json::from_value::<NewSessionResponse>(response)
+        .map_err(|error| failure("invalid_session_id", error, false))?;
+    if response.session_id.0.trim().is_empty() {
+        return Err(failure(
+            "invalid_session_id",
+            "ACP returned an empty session ID",
+            false,
+        ));
+    }
+    Ok(OpenedSession {
+        id: response.session_id.0.to_string(),
+        kind,
+    })
+}

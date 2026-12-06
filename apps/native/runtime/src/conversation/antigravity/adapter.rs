@@ -1,36 +1,54 @@
 use std::{
+    collections::VecDeque,
     future::{Future, poll_fn},
+    path::PathBuf,
     pin::pin,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     task::Poll,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agent_client_protocol::{
-    AcpAgent, Agent, Client,
+    AcpAgent, AcpAgentConfig, Agent, Client, Error as AcpError, UntypedMessage,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo,
-        schema::{Implementation, InitializeRequest, InitializeResponse},
+        schema::{
+            ContentBlock, Implementation, InitializeRequest, InitializeResponse, PromptRequest,
+            PromptResponse, SessionNotification, StopReason, TextContent,
+        },
     },
 };
 use tokio::sync::oneshot;
 
 use crate::conversation::{
-    Adapter, AdapterError, ApprovalDecision, CommandDescriptor, EventEnvelope, EventMeta,
-    QuestionAnswer, SendInput, SendReceipt, StartSpec,
+    Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
+    EventMeta, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent, SendReceipt,
+    StartSpec,
+};
+
+use super::{
+    protocol::{AcpDiagnostic, OpenedSession, open_session},
+    session::{History, Session},
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
+const MAX_POLL_FRAMES: usize = 128;
+const MAX_DIAGNOSTICS: usize = 64;
 
 /// One synchronous adapter bound to one ACP process at a time.
 pub struct AntigravityAdapter {
-    launch: AcpAgent,
+    launch: AcpAgentConfig,
+    spec: StartSpec,
     startup_timeout: Duration,
     worker: Option<ConnectionThread>,
+    session: Option<Session>,
+    history: History,
+    diagnostics: VecDeque<AcpDiagnostic>,
     terminal_error: Option<AdapterError>,
+    ready_pending: bool,
 }
 
 impl AntigravityAdapter {
@@ -40,12 +58,17 @@ impl AntigravityAdapter {
         Ok(Self::new(launch, spec))
     }
 
-    pub fn new(launch: AcpAgent, _spec: StartSpec) -> Self {
+    pub fn new(launch: AcpAgent, spec: StartSpec) -> Self {
         Self {
-            launch,
+            launch: launch.into_config(),
+            spec,
             startup_timeout: STARTUP_TIMEOUT,
             worker: None,
+            session: None,
+            history: History::default(),
+            diagnostics: VecDeque::new(),
             terminal_error: None,
+            ready_pending: false,
         }
     }
 
@@ -54,24 +77,22 @@ impl AntigravityAdapter {
         self
     }
 
+    pub fn take_diagnostics(&mut self) -> Vec<AcpDiagnostic> {
+        self.diagnostics.drain(..).collect()
+    }
+
     #[cfg(feature = "conversation-fake")]
     pub fn initialize_for_test(&mut self) -> Result<InitializeResponse, AdapterError> {
         self.initialize()
     }
 
     fn initialize(&mut self) -> Result<InitializeResponse, AdapterError> {
-        if self.worker.is_some() {
-            return Err(failure(
-                "already_running",
-                "ACP is already connected",
-                false,
-            ));
-        }
-
-        let launch = AcpAgent::new(self.launch.config().clone());
+        self.ensure_disconnected()?;
+        let launch = AcpAgent::new(self.launch.clone());
         let timeout = self.startup_timeout;
         let (started, startup) = mpsc::sync_channel(1);
         let (events, received) = mpsc::channel();
+        let (commands, incoming_commands) = async_channel::bounded(1);
         let (stop, shutdown) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("matou-antigravity-acp".into())
@@ -81,38 +102,216 @@ impl AntigravityAdapter {
                     .build()
                     .map_err(|error| failure("worker_start", error, true))
                     .and_then(|runtime| {
-                        runtime.block_on(run_connection(launch, timeout, started.clone(), shutdown))
+                        runtime.block_on(run_connection(
+                            launch,
+                            timeout,
+                            started.clone(),
+                            incoming_commands,
+                            events.clone(),
+                            shutdown,
+                        ))
                     });
                 if let Err(error) = result {
                     let _ = started.try_send(Err(error.clone()));
-                    let _ = events.send(error);
+                    let _ = events.send(WireEvent::Failed(error));
                 }
             })
             .map_err(|error| failure("worker_start", error, true))?;
         let worker = ConnectionThread {
+            commands,
             events: received,
             stop: Some(stop),
             thread: Some(thread),
+            generation: self.spec.generation,
         };
-        let initialized = startup
-            .recv_timeout(timeout.saturating_add(MAX_POLL_WAIT))
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => {
-                    failure("initialize_timeout", "ACP initialization timed out", true)
-                }
-                RecvTimeoutError::Disconnected => {
-                    worker_gone("ACP worker exited during initialization")
-                }
-            })??;
+        let initialized = receive_startup(startup, timeout, "initialize_timeout")?;
         self.worker = Some(worker);
         Ok(initialized)
     }
+
+    fn open(&mut self, id: Option<String>) -> Result<String, AdapterError> {
+        self.ensure_disconnected()?;
+        if self.spec.provider != ProviderId::Antigravity {
+            return Err(failure(
+                "wrong_identity",
+                "ACP adapter requires an Antigravity card",
+                false,
+            ));
+        }
+        if !self.spec.cwd.is_absolute() {
+            return Err(failure(
+                "invalid_cwd",
+                "ACP session requires an absolute workspace path",
+                false,
+            ));
+        }
+        if id.as_ref().is_some_and(|id| id.trim().is_empty()) {
+            return Err(failure(
+                "invalid_session_id",
+                "ACP requires a non-empty session ID",
+                false,
+            ));
+        }
+        let startup_code = if id.is_some() {
+            "recovery_failed"
+        } else {
+            "session_timeout"
+        };
+        self.initialize()?;
+        let (reply, received) = mpsc::sync_channel(1);
+        let result = self
+            .queue(BridgeCommand::Open {
+                cwd: self.spec.cwd.clone(),
+                id,
+                reply,
+            })
+            .and_then(|()| receive_startup(received, self.startup_timeout, startup_code));
+        match result {
+            Ok(opened) => {
+                let id = opened.id.clone();
+                self.session = Some(Session::new(
+                    &self.spec,
+                    opened,
+                    std::mem::take(&mut self.history),
+                ));
+                self.ready_pending = true;
+                Ok(id)
+            }
+            Err(error) => {
+                self.shutdown()?;
+                Err(error)
+            }
+        }
+    }
+
+    fn queue(&self, command: BridgeCommand) -> Result<(), AdapterError> {
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
+        let worker = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| worker_gone("ACP worker is disconnected"))?;
+        if worker.generation != self.spec.generation {
+            return Err(stale_generation());
+        }
+        worker
+            .commands
+            .try_send(command)
+            .map_err(|error| match error {
+                async_channel::TrySendError::Full(_) => {
+                    failure("worker_busy", "ACP command queue is full", true)
+                }
+                async_channel::TrySendError::Closed(_) => worker_gone("ACP worker exited"),
+            })
+    }
+
+    fn ensure_disconnected(&self) -> Result<(), AdapterError> {
+        if self.worker.is_some() {
+            return Err(failure(
+                "already_running",
+                "ACP is already connected",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_answer(&self, meta: &EventMeta) -> Result<(), AdapterError> {
+        if meta.generation != self.spec.generation {
+            return Err(stale_generation());
+        }
+        if meta.provider != self.spec.provider
+            || meta.card_id != self.spec.card_id
+            || self.session.as_ref().map(Session::id) != Some(meta.session_id.as_str())
+        {
+            return Err(failure(
+                "wrong_identity",
+                "ACP answer targets another session",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    fn route(
+        &mut self,
+        message: WireEvent,
+        envelopes: &mut Vec<EventEnvelope>,
+    ) -> Result<(), AdapterError> {
+        let mut events = Vec::new();
+        match message {
+            WireEvent::Failed(error) => return Err(error),
+            WireEvent::Unmapped(message) => self.retain_diagnostic(message),
+            WireEvent::Notification(message) => {
+                let handled = self.session.as_mut().is_some_and(|session| {
+                    if message.method() != "session/update"
+                        || message
+                            .params()
+                            .get("sessionId")
+                            .and_then(serde_json::Value::as_str)
+                            != Some(session.id())
+                    {
+                        return false;
+                    }
+                    serde_json::from_value::<SessionNotification>(message.params().clone())
+                        .is_ok_and(|notification| session.update(notification.update, &mut events))
+                });
+                if !handled {
+                    self.retain_diagnostic(message);
+                }
+            }
+            event => {
+                if let Some(session) = &mut self.session {
+                    match event {
+                        WireEvent::Opened => session.opened(&mut events),
+                        WireEvent::PromptStarted(text) => session.begin_prompt(text, &mut events),
+                        WireEvent::PromptFinished(reason) => {
+                            session.finish_prompt(reason, &mut events)
+                        }
+                        _ => unreachable!("non-session events handled above"),
+                    }
+                }
+            }
+        }
+        if let Some(session) = &mut self.session {
+            envelopes.extend(events.into_iter().map(|event| session.envelope(event)));
+        }
+        Ok(())
+    }
+
+    fn retain_diagnostic(&mut self, message: UntypedMessage) {
+        if self.diagnostics.len() == MAX_DIAGNOSTICS {
+            self.diagnostics.pop_front();
+        }
+        self.diagnostics.push_back(message.into());
+    }
+}
+
+enum BridgeCommand {
+    Open {
+        cwd: PathBuf,
+        id: Option<String>,
+        reply: SyncSender<Result<OpenedSession, AdapterError>>,
+    },
+    Prompt(String),
+}
+
+enum WireEvent {
+    Notification(UntypedMessage),
+    Unmapped(UntypedMessage),
+    Opened,
+    PromptStarted(String),
+    PromptFinished(Result<StopReason, AdapterError>),
+    Failed(AdapterError),
 }
 
 struct ConnectionThread {
-    events: Receiver<AdapterError>,
+    commands: async_channel::Sender<BridgeCommand>,
+    events: Receiver<WireEvent>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    generation: u64,
 }
 
 impl ConnectionThread {
@@ -127,6 +326,17 @@ impl ConnectionThread {
         }
         Ok(())
     }
+
+    fn receive(&self, wait: Duration) -> Result<WireEvent, RecvTimeoutError> {
+        if wait.is_zero() {
+            self.events.try_recv().map_err(|error| match error {
+                TryRecvError::Empty => RecvTimeoutError::Timeout,
+                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            })
+        } else {
+            self.events.recv_timeout(wait)
+        }
+    }
 }
 
 impl Drop for ConnectionThread {
@@ -135,24 +345,95 @@ impl Drop for ConnectionThread {
     }
 }
 
+fn receive_startup<T>(
+    reply: Receiver<Result<T, AdapterError>>,
+    timeout: Duration,
+    timeout_code: &str,
+) -> Result<T, AdapterError> {
+    reply
+        .recv_timeout(timeout.saturating_add(MAX_POLL_WAIT))
+        .map_err(|error| match error {
+            RecvTimeoutError::Timeout => {
+                failure(timeout_code, "ACP startup response timed out", true)
+            }
+            RecvTimeoutError::Disconnected => worker_gone("ACP worker exited during startup"),
+        })?
+}
+
 async fn run_connection(
     launch: AcpAgent,
     timeout: Duration,
     started: SyncSender<Result<InitializeResponse, AdapterError>>,
+    commands: async_channel::Receiver<BridgeCommand>,
+    events: Sender<WireEvent>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<(), AdapterError> {
+    let notifications = events.clone();
+    let requests = events.clone();
     Client
         .v1()
         .name("matou")
+        .on_receive_notification(
+            async move |message: UntypedMessage, _| {
+                let _ = notifications.send(WireEvent::Notification(message));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |message: UntypedMessage, responder, _| {
+                let _ = requests.send(WireEvent::Unmapped(message));
+                responder.respond_with_error(AcpError::method_not_found())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_with(launch, async move |connection| {
-            let initialized = initialize_agent(&connection, timeout).await;
-            let failed = initialized.is_err();
-            if started.send(initialized).is_err() || failed {
+            let initialized = match initialize_agent(&connection, timeout).await {
+                Ok(initialized) => initialized,
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    return Ok(Ok(()));
+                }
+            };
+            let capabilities = initialized.agent_capabilities.clone();
+            if started.send(Ok(initialized)).is_err() {
                 return Ok(Ok(()));
             }
 
             let mut shutdown = pin!(shutdown);
             let mut closed = pin!(connection.incoming_closed());
+            let mut command_loop = pin!(async {
+                let mut session_id = None;
+                while let Ok(command) = commands.recv().await {
+                    match command {
+                        BridgeCommand::Open { cwd, id, reply } => {
+                            let output = events.clone();
+                            let result = open_session(
+                                &connection,
+                                &capabilities,
+                                cwd,
+                                id,
+                                timeout,
+                                move || {
+                                    let _ = output.send(WireEvent::Opened);
+                                },
+                            )
+                            .await;
+                            if let Ok(opened) = &result {
+                                session_id = Some(opened.id.clone());
+                            }
+                            let _ = reply.send(result);
+                        }
+                        BridgeCommand::Prompt(text) => {
+                            let id = session_id
+                                .as_ref()
+                                .ok_or_else(|| worker_gone("ACP session is not open"))?;
+                            queue_prompt(&connection, id, text, &events)?;
+                        }
+                    }
+                }
+                Ok(())
+            });
             Ok(poll_fn(|cx| {
                 if shutdown.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(Ok(()));
@@ -160,12 +441,38 @@ async fn run_connection(
                 if closed.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(Err(worker_gone("ACP agent closed its output")));
                 }
-                Poll::Pending
+                command_loop.as_mut().poll(cx)
             })
             .await)
         })
         .await
         .map_err(worker_gone)?
+}
+
+fn queue_prompt(
+    connection: &ConnectionTo<Agent>,
+    id: &str,
+    text: String,
+    events: &Sender<WireEvent>,
+) -> Result<(), AdapterError> {
+    let request = PromptRequest::new(
+        id.to_owned(),
+        vec![ContentBlock::Text(TextContent::new(text.clone()))],
+    );
+    let output = events.clone();
+    connection
+        .prepare_request(request)
+        .on_receiving_result(async move |result: Result<PromptResponse, AcpError>| {
+            let reason = result
+                .map(|response| response.stop_reason)
+                .map_err(|error| failure("prompt_failed", error, false));
+            let _ = output.send(WireEvent::PromptFinished(reason));
+            Ok(())
+        })
+        .map_err(worker_gone)?;
+    events
+        .send(WireEvent::PromptStarted(text))
+        .map_err(worker_gone)
 }
 
 async fn initialize_agent(
@@ -195,44 +502,97 @@ async fn initialize_agent(
 }
 
 impl Adapter for AntigravityAdapter {
-    fn set_generation(&mut self, _generation: u64) {}
-
-    fn start(&mut self, _spec: StartSpec) -> Result<String, AdapterError> {
-        Err(AdapterError::unsupported("ACP session/new"))
+    fn set_generation(&mut self, generation: u64) {
+        self.spec.generation = generation;
     }
 
-    fn resume(&mut self, _session_id: String) -> Result<String, AdapterError> {
-        Err(AdapterError::unsupported("ACP session/resume"))
+    fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
+        self.ensure_disconnected()?;
+        self.spec = spec;
+        self.open(None)
     }
 
-    fn send(&mut self, _input: SendInput) -> Result<SendReceipt, AdapterError> {
-        Err(AdapterError::unsupported("ACP session/prompt"))
+    fn resume(&mut self, session_id: String) -> Result<String, AdapterError> {
+        self.open(Some(session_id))
+    }
+
+    fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
+        if input.intent != SendIntent::NewTurn || !input.attachments.is_empty() {
+            return Err(AdapterError::unsupported(
+                "ACP supports only new text prompts in this batch",
+            ));
+        }
+        if input.text.trim().is_empty() {
+            return Err(failure(
+                "invalid_input",
+                "ACP requires a non-empty prompt",
+                false,
+            ));
+        }
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| failure("not_ready", "ACP session is not open", true))?;
+        if session.prompt_pending {
+            return Err(failure(
+                "turn_active",
+                "An ACP prompt is already active",
+                true,
+            ));
+        }
+        self.queue(BridgeCommand::Prompt(input.text))?;
+        if let Some(session) = &mut self.session {
+            session.prompt_pending = true;
+        }
+        Ok(SendReceipt {
+            accepted: true,
+            destination: SendDestination::NewTurn,
+        })
     }
 
     fn answer_approval(
         &mut self,
-        _meta: &EventMeta,
+        meta: &EventMeta,
         _id: &str,
         _decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
+        self.validate_answer(meta)?;
         Err(AdapterError::unsupported("ACP permission answer"))
     }
 
     fn answer_question(
         &mut self,
-        _meta: &EventMeta,
+        meta: &EventMeta,
         _id: &str,
         _answers: Vec<QuestionAnswer>,
     ) -> Result<(), AdapterError> {
+        self.validate_answer(meta)?;
         Err(AdapterError::unsupported("ACP question answer"))
     }
 
+    fn cancel_question(&mut self, meta: &EventMeta, _id: &str) -> Result<(), AdapterError> {
+        self.validate_answer(meta)?;
+        Err(AdapterError::unsupported("ACP question cancellation"))
+    }
+
     fn interrupt(&mut self) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("ACP session/cancel"))
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.prompt_pending)
+        {
+            return Err(AdapterError::unsupported("ACP session/cancel"));
+        }
+        Ok(())
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
-        Vec::new()
+        match (&self.worker, &self.session) {
+            (Some(worker), Some(session)) if worker.generation == self.spec.generation => {
+                session.commands.clone()
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn set_model(&mut self, _model: &str) -> Result<(), AdapterError> {
@@ -245,42 +605,79 @@ impl Adapter for AntigravityAdapter {
 
     fn shutdown(&mut self) -> Result<(), AdapterError> {
         self.terminal_error = None;
+        self.ready_pending = false;
+        self.diagnostics.clear();
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown()?;
+        }
+        if let Some(session) = self.session.take() {
+            self.history = session.into_history();
         }
         Ok(())
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
-        if let Some(error) = &self.terminal_error {
-            return Err(error.clone());
-        }
         let Some(worker) = &self.worker else {
             return Ok(Vec::new());
         };
-        let next = if timeout.is_zero() {
-            worker.events.try_recv().map_err(|error| match error {
-                TryRecvError::Empty => RecvTimeoutError::Timeout,
-                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
-            })
-        } else {
-            worker.events.recv_timeout(timeout.min(MAX_POLL_WAIT))
-        };
-        let error = match next {
-            Ok(error) => error,
-            Err(RecvTimeoutError::Timeout) => return Ok(Vec::new()),
-            Err(RecvTimeoutError::Disconnected) => worker_gone("ACP worker exited"),
-        };
-        self.terminal_error = Some(error.clone());
-        Err(error)
+        if worker.generation != self.spec.generation {
+            return Ok(Vec::new());
+        }
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
+
+        let mut envelopes = Vec::new();
+        if std::mem::take(&mut self.ready_pending)
+            && let Some(session) = &mut self.session
+        {
+            envelopes.push(session.envelope(ConversationEvent::Ready));
+        }
+        let deadline = Instant::now() + timeout.min(MAX_POLL_WAIT);
+        for index in 0..MAX_POLL_FRAMES {
+            let wait = if index == 0 && envelopes.is_empty() {
+                deadline.saturating_duration_since(Instant::now())
+            } else {
+                Duration::ZERO
+            };
+            let result = match self
+                .worker
+                .as_ref()
+                .expect("connected worker")
+                .receive(wait)
+            {
+                Ok(message) => self.route(message, &mut envelopes),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => Err(worker_gone("ACP worker exited")),
+            };
+            if let Err(error) = result {
+                self.terminal_error = Some(error.clone());
+                if envelopes.is_empty() {
+                    return Err(error);
+                }
+                break;
+            }
+            if !timeout.is_zero() && Instant::now() >= deadline {
+                break;
+            }
+        }
+        Ok(envelopes)
     }
+}
+
+fn stale_generation() -> AdapterError {
+    failure(
+        "stale_generation",
+        "ACP command belongs to a previous connection",
+        false,
+    )
 }
 
 fn worker_gone(error: impl ToString) -> AdapterError {
     failure("worker_gone", error, true)
 }
 
-fn failure(code: &str, message: impl ToString, retryable: bool) -> AdapterError {
+pub(super) fn failure(code: &str, message: impl ToString, retryable: bool) -> AdapterError {
     AdapterError {
         code: code.into(),
         message: message.to_string(),

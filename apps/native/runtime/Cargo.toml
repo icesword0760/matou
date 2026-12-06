@@ -49,3 +49,8 @@ agent-client-protocol = { version = "=5.6.1", features = ["process", "stdio"] }
 name = "antigravity_protocol_contract"
 harness = false
 required-features = ["conversation-fake"]
+
+[[test]]
+name = "antigravity_adapter_contract"
+harness = false
+required-features = ["conversation-fake"]

@@ -1,0 +1,395 @@
+use std::collections::{BTreeMap, HashSet};
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ContentChunk, SessionUpdate, StopReason, ToolCall, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolKind,
+};
+use serde_json::Value;
+
+use crate::conversation::{
+    AdapterError, CommandDescriptor, ConversationEvent as Event, EventEnvelope, EventMeta,
+    MessageRole, StartSpec, ToolStatus, TurnEndReason,
+};
+
+use super::protocol::{OpenKind, OpenedSession};
+
+pub(super) struct Session {
+    meta: EventMeta,
+    opening: Option<OpenKind>,
+    turn: Option<String>,
+    next_turn: u64,
+    next_item: u64,
+    message: Option<Message>,
+    tools: BTreeMap<String, Tool>,
+    history: History,
+    replay_prefix: Option<usize>,
+    pub commands: Vec<CommandDescriptor>,
+    pub prompt_pending: bool,
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    id: String,
+    messages: Vec<Message>,
+    message_ids: HashSet<String>,
+    tools: HashSet<String>,
+}
+
+struct Message {
+    native_id: Option<String>,
+    item_id: String,
+    role: MessageRole,
+    text: String,
+}
+
+struct Tool {
+    name: String,
+    kind: ToolKind,
+    status: ToolCallStatus,
+    input: Value,
+    output: Option<Value>,
+    background: bool,
+}
+
+impl Session {
+    pub fn new(spec: &StartSpec, opened: OpenedSession, mut history: History) -> Self {
+        if opened.kind == OpenKind::New || history.id != opened.id {
+            history = History {
+                id: opened.id.clone(),
+                ..History::default()
+            };
+        }
+        Self {
+            meta: EventMeta {
+                provider: spec.provider,
+                card_id: spec.card_id.clone(),
+                session_id: opened.id,
+                generation: spec.generation,
+                sequence: 0,
+            },
+            opening: Some(opened.kind),
+            turn: None,
+            next_turn: 0,
+            next_item: 0,
+            message: None,
+            tools: BTreeMap::new(),
+            history,
+            replay_prefix: Some(0),
+            commands: Vec::new(),
+            prompt_pending: false,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.meta.session_id
+    }
+
+    pub fn into_history(self) -> History {
+        self.history
+    }
+
+    pub fn envelope(&mut self, event: Event) -> EventEnvelope {
+        self.meta.sequence += 1;
+        EventEnvelope {
+            meta: self.meta.clone(),
+            event,
+        }
+    }
+
+    pub fn opened(&mut self, events: &mut Vec<Event>) {
+        self.flush_message(events);
+        if self.opening.take() == Some(OpenKind::Load) {
+            self.tools.clear();
+        }
+    }
+
+    pub fn begin_prompt(&mut self, text: String, events: &mut Vec<Event>) {
+        self.flush_message(events);
+        self.next_turn += 1;
+        let turn_id = format!("acp-turn-{}", self.next_turn);
+        self.turn = Some(turn_id.clone());
+        events.push(Event::TurnStarted { turn_id });
+        let mut message = self.new_message(MessageRole::User, None);
+        message.text = text;
+        self.emit_message(message, events);
+    }
+
+    pub fn finish_prompt(
+        &mut self,
+        result: Result<StopReason, AdapterError>,
+        events: &mut Vec<Event>,
+    ) {
+        self.prompt_pending = false;
+        self.flush_message(events);
+        let Some(turn_id) = self.turn.take() else {
+            return;
+        };
+        for (id, tool) in &mut self.tools {
+            if tool.status == ToolCallStatus::InProgress
+                && (tool.kind == ToolKind::Execute
+                    || matches!(tool.name.as_str(), "Run schedule" | "Running schedule"))
+                && !tool.background
+            {
+                tool.background = true;
+                events.push(Event::BackgroundTaskStarted {
+                    task_id: id.clone(),
+                    parent_turn_id: turn_id.clone(),
+                });
+            }
+        }
+        let reason = match result {
+            Ok(StopReason::EndTurn) => TurnEndReason::Completed,
+            Ok(StopReason::Cancelled) => TurnEndReason::Interrupted,
+            Ok(_) => TurnEndReason::Failed,
+            Err(error) => {
+                events.push(Event::Error {
+                    code: error.code,
+                    message: error.message,
+                    retryable: error.retryable,
+                });
+                TurnEndReason::Failed
+            }
+        };
+        events.push(Event::TurnEnded { turn_id, reason });
+    }
+
+    pub fn update(&mut self, update: SessionUpdate, events: &mut Vec<Event>) -> bool {
+        if let SessionUpdate::AvailableCommandsUpdate(commands) = update {
+            self.commands = commands
+                .available_commands
+                .into_iter()
+                .filter(|command| !command.name.trim().is_empty())
+                .map(|command| CommandDescriptor {
+                    name: command.name,
+                    description: command.description,
+                })
+                .collect();
+            return true;
+        }
+
+        let replay = self.opening == Some(OpenKind::Load);
+        if matches!(self.opening, Some(OpenKind::New | OpenKind::Resume)) {
+            // No historical activity belongs to a newly opened or resumed run.
+            return false;
+        }
+        match update {
+            SessionUpdate::UserMessageChunk(chunk) if replay => {
+                self.append(chunk, MessageRole::User, events)
+            }
+            SessionUpdate::UserMessageChunk(_) if self.turn.is_some() => true,
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                self.append(chunk, MessageRole::Assistant, events)
+            }
+            SessionUpdate::ToolCall(call) => self.add_tool(call, replay, events),
+            SessionUpdate::ToolCallUpdate(update) => self.update_tool(update, replay, events),
+            SessionUpdate::UsageUpdate(_) if self.turn.is_none() && !replay => {
+                // Antigravity can send a background reply with no prompt response.
+                self.flush_message(events);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn append(&mut self, chunk: ContentChunk, role: MessageRole, events: &mut Vec<Event>) -> bool {
+        let ContentBlock::Text(content) = chunk.content else {
+            return false;
+        };
+        let native_id = chunk.message_id.map(|id| id.0.to_string());
+        if self.opening.is_none()
+            && native_id
+                .as_ref()
+                .is_some_and(|id| self.history.message_ids.contains(id))
+        {
+            return true;
+        }
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| message.role != role || message.native_id != native_id)
+        {
+            self.flush_message(events);
+        }
+        if self.message.is_none() {
+            self.message = Some(self.new_message(role, native_id));
+        }
+        if let Some(message) = self.message.as_mut() {
+            message.text.push_str(&content.text);
+            if self.opening.is_none() && role == MessageRole::Assistant {
+                events.push(Event::MessageDelta {
+                    turn_id: self.turn.clone().unwrap_or_else(|| message.item_id.clone()),
+                    item_id: message.item_id.clone(),
+                    text: content.text,
+                });
+            }
+        }
+        true
+    }
+
+    fn new_message(&mut self, role: MessageRole, native_id: Option<String>) -> Message {
+        self.next_item += 1;
+        let item_id = native_id.as_ref().map_or_else(
+            || format!("acp-message-{}", self.next_item),
+            |id| format!("acp-native-message:{role:?}:{id}"),
+        );
+        Message {
+            native_id,
+            item_id,
+            role,
+            text: String::new(),
+        }
+    }
+
+    fn flush_message(&mut self, events: &mut Vec<Event>) {
+        if let Some(message) = self.message.take() {
+            self.emit_message(message, events);
+        }
+    }
+
+    fn emit_message(&mut self, message: Message, events: &mut Vec<Event>) {
+        if self.opening == Some(OpenKind::Load) {
+            let matches_prefix = self.replay_prefix.is_some_and(|index| {
+                self.history.messages.get(index).is_some_and(|old| {
+                    old.role == message.role
+                        && match (&old.native_id, &message.native_id) {
+                            (Some(old_id), Some(id)) => old_id == id,
+                            _ => old.text == message.text,
+                        }
+                })
+            });
+            if matches_prefix {
+                self.replay_prefix = self.replay_prefix.map(|index| index + 1);
+                if let Some(id) = message.native_id {
+                    self.history.message_ids.insert(id);
+                }
+                return;
+            }
+            if message
+                .native_id
+                .as_ref()
+                .is_some_and(|id| self.history.message_ids.contains(id))
+            {
+                return;
+            }
+            self.replay_prefix = None;
+        }
+        if let Some(id) = &message.native_id {
+            self.history.message_ids.insert(id.clone());
+        }
+        events.push(Event::MessageDone {
+            turn_id: self.turn.clone().unwrap_or_else(|| message.item_id.clone()),
+            item_id: message.item_id.clone(),
+            role: message.role,
+            text: message.text.clone(),
+        });
+        self.history.messages.push(message);
+    }
+
+    fn add_tool(&mut self, call: ToolCall, replay: bool, events: &mut Vec<Event>) -> bool {
+        let id = call.tool_call_id.0.to_string();
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| message.native_id.is_none())
+        {
+            self.flush_message(events);
+        }
+        if self.history.tools.contains(&id) || self.tools.contains_key(&id) {
+            return true;
+        }
+        let tool = Tool {
+            name: call.title,
+            kind: call.kind,
+            status: call.status,
+            input: call.raw_input.unwrap_or(Value::Null),
+            output: call.raw_output.or_else(|| tool_content(&call.content)),
+            background: false,
+        };
+        if !replay {
+            events.push(tool.started(&id));
+        }
+        self.tools.insert(id.clone(), tool);
+        self.finish_tool(&id, replay, events);
+        true
+    }
+
+    fn update_tool(
+        &mut self,
+        update: ToolCallUpdate,
+        replay: bool,
+        events: &mut Vec<Event>,
+    ) -> bool {
+        let id = update.tool_call_id.0.as_ref();
+        if self.history.tools.contains(id) {
+            return true;
+        }
+        let Some(tool) = self.tools.get_mut(id) else {
+            return false;
+        };
+        let fields = update.fields;
+        if let Some(status) = fields.status {
+            tool.status = status;
+        }
+        if let Some(kind) = fields.kind {
+            tool.kind = kind;
+        }
+        if let Some(title) = fields.title {
+            tool.name = title;
+        }
+        if let Some(input) = fields.raw_input {
+            tool.input = input;
+        }
+        if let Some(output) = fields
+            .raw_output
+            .or_else(|| fields.content.as_deref().and_then(tool_content))
+        {
+            tool.output = Some(output);
+        }
+        self.finish_tool(id, replay, events);
+        true
+    }
+
+    fn finish_tool(&mut self, id: &str, replay: bool, events: &mut Vec<Event>) {
+        let status = match self.tools.get(id).map(|tool| tool.status) {
+            Some(ToolCallStatus::Completed) => ToolStatus::Succeeded,
+            Some(ToolCallStatus::Failed) => ToolStatus::Failed,
+            _ => return,
+        };
+        let Some(tool) = self.tools.remove(id) else {
+            return;
+        };
+        if replay {
+            events.push(tool.started(id));
+        }
+        events.push(Event::ToolEnded {
+            tool_id: id.into(),
+            status,
+            output: tool.output,
+        });
+        if tool.background {
+            events.push(Event::BackgroundTaskEnded {
+                task_id: id.into(),
+                status,
+            });
+        }
+        self.history.tools.insert(id.to_owned());
+    }
+}
+
+impl Tool {
+    fn started(&self, id: &str) -> Event {
+        Event::ToolStarted {
+            tool_id: id.into(),
+            item_id: id.into(),
+            name: self.name.clone(),
+            input: self.input.clone(),
+        }
+    }
+}
+
+fn tool_content(content: &[ToolCallContent]) -> Option<Value> {
+    if content.is_empty() {
+        return None;
+    }
+    serde_json::to_value(content).ok()
+}
