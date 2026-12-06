@@ -3,7 +3,8 @@
 use std::{collections::BTreeMap, path::PathBuf, time::{Duration, Instant}};
 
 use matou_native_runtime::conversation::{
-    Adapter, ConversationEvent, EventMeta, ProviderId, SendInput, SendIntent, StartSpec,
+    Adapter, ApprovalDecision, ConversationEvent, EventMeta, ProviderId, QuestionAnswer,
+    RequestOutcome, SendInput, SendIntent, StartSpec,
     dsh::{DshAdapter, DshLaunch},
 };
 use serde_json::Value;
@@ -146,6 +147,89 @@ fn resume_uses_the_same_id_and_drops_events_for_another_session() {
         matou_native_runtime::conversation::dsh::DshInbound::Notification { method, .. }
             if method == "session.event"
     )));
+    adapter.shutdown().unwrap();
+}
+
+#[test]
+fn takes_over_approval_and_questions_with_original_rpc_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("frames.jsonl");
+    let mut launch = fixture(Some("interactions"));
+    launch.env.insert("MATOU_DSH_FIXTURE_LOG".into(), log.clone().into_os_string());
+    let mut adapter = DshAdapter::new(launch, spec());
+    adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    adapter
+        .send(SendInput {
+            text: "fixture input".into(),
+            attachments: Vec::new(),
+            intent: SendIntent::NewTurn,
+        })
+        .unwrap();
+    let requests = adapter.poll(Duration::from_millis(100)).unwrap();
+    let approval = requests.iter().find_map(|envelope| match &envelope.event {
+        ConversationEvent::ApprovalRequested { request_id, .. } => Some(envelope.meta.clone()),
+        _ => None,
+    }).unwrap();
+    let question = requests.iter().find_map(|envelope| match &envelope.event {
+        ConversationEvent::QuestionRequested { request_id, .. } if request_id == "question-1" => {
+            Some(envelope.meta.clone())
+        }
+        _ => None,
+    }).unwrap();
+
+    let error = adapter
+        .answer_approval(&approval, "approval-1", ApprovalDecision::Allow {
+            option_id: "allow-once".into(),
+            updated_input: None,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "delivery_unknown");
+    let error = adapter
+        .answer_question(&question, "question-1", vec![
+            QuestionAnswer { question_id: "q1".into(), selected_option_ids: vec!["yes".into()], free_text: None },
+            QuestionAnswer { question_id: "q2".into(), selected_option_ids: vec![], free_text: Some("custom".into()) },
+        ])
+        .unwrap_err();
+    assert_eq!(error.code, "delivery_unknown");
+    let written = wait_for_log(&log, &["\"id\":\"approval-1\"", "\"id\":\"question-1\"", "\"answers\""]);
+    assert!(written.contains(r#""id":"approval-1""#));
+    assert!(written.contains(r#""id":"question-1""#));
+    assert!(written.contains(r#""outcome":"allowed-once""#));
+    assert!(written.contains(r#""answers":[{"id":"q1","selected":["Yes"]},{"id":"q2","selected":[],"custom":"custom"}]"#));
+    adapter.shutdown().unwrap();
+}
+
+fn wait_for_log(path: &std::path::Path, needles: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        if needles.iter().all(|needle| content.contains(needle)) || Instant::now() >= deadline {
+            return content;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn question_cancellation_invalidates_the_card_and_rejects_late_answers() {
+    let mut adapter = DshAdapter::new(fixture(Some("question-cancel")), spec());
+    adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    adapter.send(SendInput { text: "fixture input".into(), attachments: Vec::new(), intent: SendIntent::NewTurn }).unwrap();
+    let events = adapter.poll(Duration::from_millis(100)).unwrap();
+    let meta = events.iter().find_map(|envelope| match envelope.event {
+        ConversationEvent::QuestionRequested { .. } => Some(envelope.meta.clone()),
+        _ => None,
+    }).unwrap();
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        ConversationEvent::RequestResolved { outcome: RequestOutcome::Cancelled, .. }
+    )));
+    let error = adapter
+        .answer_question(&meta, "question-1", Vec::new())
+        .unwrap_err();
+    assert_eq!(error.code, "request_not_pending");
     adapter.shutdown().unwrap();
 }
 

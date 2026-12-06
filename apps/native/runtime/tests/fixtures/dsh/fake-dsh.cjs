@@ -1,4 +1,5 @@
 const readline = require('node:readline')
+const fs = require('node:fs')
 
 const mode = process.env.MATOU_DSH_FIXTURE_MODE || ''
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
@@ -11,12 +12,17 @@ function notify(method, params) {
   send({ method, params })
 }
 
+function sendRequest(id, method, params) {
+  send({ id, method, params })
+}
+
 if (mode === 'partial') {
   process.stdout.write('{"jsonrpc":"2.0","id":1,"result"')
   setTimeout(() => process.exit(0), 20)
 }
 
 input.on('line', (line) => {
+  if (process.env.MATOU_DSH_FIXTURE_LOG) fs.appendFileSync(process.env.MATOU_DSH_FIXTURE_LOG, `${line}\n`)
   const request = JSON.parse(line)
   if (request.method === 'initialize') {
     if (mode === 'missing-server-info') {
@@ -34,8 +40,8 @@ input.on('line', (line) => {
     return
   }
   if (request.method === 'session/prompt') {
+    const sessionId = request.params.sessionId
     if (mode === 'events') {
-      const sessionId = request.params.sessionId
       const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
       event('turn/start', 1, { turn: 1 })
       event('user/message', 2, { message: { content: [{ type: 'text', text: 'user text' }] } })
@@ -45,6 +51,14 @@ input.on('line', (line) => {
       event('turn/end', 6, { turn: 1, reason: { kind: 'completed' } })
       notify('subagent.started', { parentSessionId: sessionId, childSessionId: 'child-1' })
       notify('subagent.finished', { provider: 'fixture', agentId: 'child-1', parentSessionId: sessionId, childSessionId: 'child-1', status: 'ok', stopReason: { kind: 'completed' } })
+    }
+    if (mode === 'interactions' || mode === 'question-cancel') {
+      sendRequest('approval-1', 'approval/request', { sessionId, toolName: 'Write', callId: 'call-approval', reason: 'fixture approval' })
+      sendRequest('question-1', 'user-question/ask', { requestId: 'question-1', sessionId, questions: [
+        { id: 'q1', question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] },
+        { id: 'q2', question: 'Anything else?', options: [] },
+      ] })
+      if (mode === 'question-cancel') notify('user-question.cancelled', { requestId: 'question-1', sessionId })
     }
     send({ id: request.id, result: { messageId: 'fixture-message-1' } })
     return
