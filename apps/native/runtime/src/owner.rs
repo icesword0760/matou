@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
@@ -83,6 +83,16 @@ use crate::{
         LaunchIssue, PreparedClaudeLaunch, SessionSubscriptions, SubscriptionService,
     },
     worker::{CurrentScreen, SessionWorker, WorkerCommand, WorkerEvent},
+};
+
+use crate::{
+    conversation::{
+        self, ControllerError, EngineState, SendDestination, SendInput, SendIntent, SendReceipt,
+        StartSpec as ConversationStartSpec, WorkerCommand as ConversationWorkerCommand,
+        WorkerEvent as ConversationWorkerEvent, WorkerHandle as ConversationWorkerHandle,
+        history::{ClaudeHistory, HistoryOffset, HistoryPage},
+    },
+    protocol::{ConversationAction, ConversationDraft, ConversationUpdate},
 };
 
 // Allow time for a Claude prompt hook to arrive after terminal input.
@@ -607,6 +617,10 @@ pub enum OwnerEvent {
         session_id: String,
         rebuild: Box<ClaudeForkRebuild>,
     },
+    Conversation {
+        card_id: String,
+        update: ConversationUpdate,
+    },
     Diagnostic {
         session_id: String,
         message: String,
@@ -646,9 +660,10 @@ impl std::fmt::Debug for ClaudeForkRebuild {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversationMode {
-    #[default]
-    Terminal,
     Conversation,
+    #[default]
+    #[serde(other)]
+    Terminal,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -665,6 +680,8 @@ struct ConversationHistoryWindow {
     provider_session_id: String,
     start: Option<crate::conversation::history::HistoryOffset>,
     end: Option<crate::conversation::history::HistoryOffset>,
+    #[serde(default)]
+    applied: bool,
 }
 
 fn conversation_mode_path(root: &Path, card_id: &str) -> PathBuf {
@@ -673,6 +690,19 @@ fn conversation_mode_path(root: &Path, card_id: &str) -> PathBuf {
 }
 
 impl ConversationModeRecord {
+    fn save(&self, root: &Path, card_id: &str) -> Result<()> {
+        let path = conversation_mode_path(root, card_id);
+        let directory = path
+            .parent()
+            .context("Conversation mode directory is missing")?;
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+
     fn load(root: &Path, card_id: &str) -> std::io::Result<Self> {
         match std::fs::File::open(conversation_mode_path(root, card_id)) {
             Ok(file) => Ok(serde_json::from_reader(file)?),
@@ -702,6 +732,9 @@ fn prepare_conversation_backfill(
         // conversation mode. A terminal launch that already exists stays intact.
         return None;
     }
+    if window.applied && provider_session_id == Some(window.provider_session_id.as_str()) {
+        return Some(TerminalBackfill::without_output(None));
+    }
     let gap = match (path, window.start, window.end) {
         (Some(path), Some(start), Some(end))
             if provider_session_id == Some(window.provider_session_id.as_str()) =>
@@ -719,6 +752,719 @@ fn prepare_conversation_backfill(
     Some(TerminalBackfill::without_output(Some(gap)))
 }
 
+fn finish_conversation_backfill(root: &Path, card_id: &str) -> Result<()> {
+    let mut record = ConversationModeRecord::load(root, card_id)?;
+    if let Some(window) = record.backfill.as_mut()
+        && !window.applied
+    {
+        window.applied = true;
+        record.save(root, card_id)?;
+    }
+    Ok(())
+}
+
+const MAX_CONVERSATION_DRAFT: usize = 64 * 1024;
+
+pub(crate) struct CrossCardSend {
+    pub(crate) text: String,
+    pub(crate) submit: bool,
+    pub(crate) mode: crate::session::InputMode,
+    pub(crate) generation: Option<String>,
+    pub(crate) draft_version: Option<u64>,
+}
+
+impl CrossCardSend {
+    fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(
+            serde_json::to_vec(&json!([
+                self.text,
+                self.submit,
+                match self.mode {
+                    crate::session::InputMode::Auto => "auto",
+                    crate::session::InputMode::Append => "append",
+                    crate::session::InputMode::Replace => "replace",
+                },
+                self.generation,
+                self.draft_version
+            ]))
+            .expect("cross-card request contains only scalar values"),
+        )
+        .into()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum DeliveryStatus {
+    Staged,
+    Queued,
+    Delivered,
+    Unknown,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CrossCardReceipt {
+    pub(crate) status: DeliveryStatus,
+    draft_version: u64,
+    generation: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConversationFault(pub(crate) &'static str, pub(crate) &'static str);
+
+impl std::fmt::Display for ConversationFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+impl std::error::Error for ConversationFault {}
+
+impl ConversationFault {
+    const NOT_READY: Self = Self(
+        "CONVERSATION_NOT_READY",
+        "The target conversation is unavailable",
+    );
+    const WAITING: Self = Self(
+        "WAITING_FOR_ANSWER",
+        "The target is waiting for an approval or answer",
+    );
+    const SWITCHING: Self = Self("CONVERSATION_SWITCHING", "The target is changing modes");
+    const BUSY: Self = Self(
+        "CONVERSATION_BUSY",
+        "The target already has a running or pending message",
+    );
+    const STALE: Self = Self(
+        "STALE_GENERATION",
+        "The target conversation generation has changed",
+    );
+
+    fn state(state: EngineState) -> Option<Self> {
+        match state {
+            EngineState::Switching => Some(Self::SWITCHING),
+            EngineState::Ready { waiting: true, .. } => Some(Self::WAITING),
+            EngineState::Ready {
+                root_running: true, ..
+            } => Some(Self::BUSY),
+            EngineState::Ready { .. } => None,
+            _ => Some(Self::NOT_READY),
+        }
+    }
+
+    fn update(self) -> ConversationUpdate {
+        ConversationUpdate::Error {
+            code: self.0.into(),
+            message: self.1.into(),
+        }
+    }
+}
+
+struct ConversationDelivery {
+    key: String,
+    fingerprint: [u8; 32],
+    receipt: Option<Result<CrossCardReceipt, ConversationFault>>,
+}
+
+struct PendingConversationSend {
+    key: Option<String>,
+    original_version: u64,
+    reply: mpsc::Receiver<Result<SendReceipt, ControllerError>>,
+}
+
+struct ConversationCard {
+    worker: ConversationWorkerHandle,
+    events: mpsc::Receiver<ConversationWorkerEvent>,
+    spec: ConversationStartSpec,
+    state: EngineState,
+    worker_generation: u64,
+    draft: ConversationDraft,
+    composing: bool,
+    pending: Option<PendingConversationSend>,
+    deliveries: VecDeque<ConversationDelivery>,
+    #[cfg(feature = "conversation-fake")]
+    history_path: PathBuf,
+    #[cfg(feature = "conversation-fake")]
+    demo_sender: mpsc::Sender<conversation::EventEnvelope>,
+    #[cfg(feature = "conversation-fake")]
+    demo_calls: Arc<Mutex<conversation::fake::FakeCalls>>,
+}
+
+impl ConversationCard {
+    #[cfg(feature = "conversation-fake")]
+    fn local_demo(card_id: &str, cwd: PathBuf, history_path: PathBuf) -> Result<Self> {
+        let fake = conversation::fake::FakeAdapter::scripted(demo_events());
+        let demo_sender = fake.event_sender();
+        let demo_calls = fake.calls();
+        let provider = conversation::ProviderId::Codex;
+        let (worker, events) =
+            conversation::ConversationWorker::spawn(card_id.into(), provider, Box::new(fake));
+        let spec = ConversationStartSpec {
+            provider,
+            card_id: card_id.into(),
+            generation: 0,
+            cwd,
+        };
+        worker.send_command(ConversationWorkerCommand::Start(spec.clone()))?;
+        Ok(Self {
+            worker,
+            events,
+            spec,
+            worker_generation: 0,
+            state: EngineState::Starting,
+            draft: ConversationDraft {
+                generation: Uuid::new_v4().to_string(),
+                ..Default::default()
+            },
+            composing: false,
+            pending: None,
+            deliveries: VecDeque::new(),
+            history_path,
+            demo_sender,
+            demo_calls,
+        })
+    }
+
+    fn validate_draft(
+        &self,
+        generation: Option<&str>,
+        version: Option<u64>,
+        sending: bool,
+    ) -> Result<(), ConversationFault> {
+        if generation.is_some_and(|generation| generation != self.draft.generation) {
+            return Err(ConversationFault::STALE);
+        }
+        if version.is_some_and(|version| version != self.draft.version) {
+            return Err(ConversationFault(
+                "DRAFT_VERSION_MISMATCH",
+                "The target card draft has changed",
+            ));
+        }
+        if sending {
+            if let Some(fault) = ConversationFault::state(self.state) {
+                return Err(fault);
+            }
+            if self.composing {
+                return Err(ConversationFault(
+                    "DRAFT_CONFLICT",
+                    "The target card is composing text",
+                ));
+            }
+            if self.pending.is_some() {
+                return Err(ConversationFault::BUSY);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_draft(&mut self, text: String) {
+        self.draft.text = text;
+        self.draft.version += 1;
+    }
+
+    fn receipt(&self, status: DeliveryStatus) -> CrossCardReceipt {
+        CrossCardReceipt {
+            status,
+            draft_version: self.draft.version,
+            generation: self.draft.generation.clone(),
+        }
+    }
+
+    fn submit(&mut self, text: String, key: Option<String>) -> Result<(), ConversationFault> {
+        let reply = self
+            .worker
+            .send_checked(
+                self.worker_generation,
+                SendInput {
+                    text,
+                    attachments: Vec::new(),
+                    intent: SendIntent::NewTurn,
+                },
+            )
+            .map_err(|_| ConversationFault::NOT_READY)?;
+        self.pending = Some(PendingConversationSend {
+            key,
+            original_version: self.draft.version,
+            reply,
+        });
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<ConversationUpdate> {
+        let mut updates = Vec::new();
+        for event in self.events.try_iter().take(128) {
+            match event {
+                ConversationWorkerEvent::Envelope(envelope) => {
+                    if matches!(envelope.event, conversation::ConversationEvent::Ready) {
+                        self.worker_generation = envelope.meta.generation;
+                        self.draft.generation = Uuid::new_v4().to_string();
+                        self.composing = false;
+                        updates.push(ConversationUpdate::Draft(self.draft.clone()));
+                    }
+                    #[cfg(feature = "conversation-fake")]
+                    self.advance_demo(&envelope);
+                    #[cfg(feature = "conversation-fake")]
+                    if let Err(error) = record_demo_history(
+                        &self.history_path, &envelope, self.observed_demo_approval(&envelope),
+                    ) {
+                        eprintln!("[conversation] append local history: {error:#}");
+                    }
+                    updates.push(ConversationUpdate::Envelope(envelope));
+                }
+                ConversationWorkerEvent::State(state) => {
+                    self.state = state;
+                    updates.push(ConversationUpdate::State(state));
+                }
+                ConversationWorkerEvent::Receipt(receipt) => {
+                    updates.push(ConversationUpdate::Receipt(receipt))
+                }
+                ConversationWorkerEvent::Error(error) => updates.push(ConversationUpdate::Error {
+                    code: match &error {
+                        ControllerError::Adapter(error) if error.code == "unsupported" => {
+                            "unsupported"
+                        }
+                        _ => "CONVERSATION_WORKER_ERROR",
+                    }
+                    .into(),
+                    message: error.to_string(),
+                }),
+            }
+        }
+        let result = match self
+            .pending
+            .as_ref()
+            .map(|pending| pending.reply.try_recv())
+        {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err(ControllerError::WorkerGone),
+            _ => return updates,
+        };
+        let pending = self
+            .pending
+            .take()
+            .expect("completed conversation delivery is pending");
+        let status = match &result {
+            Ok(receipt) if receipt.accepted => {
+                if self.draft.version == pending.original_version {
+                    self.set_draft(String::new());
+                    updates.push(ConversationUpdate::Draft(self.draft.clone()));
+                }
+                Ok(
+                    self.receipt(if receipt.destination == SendDestination::NextTurn {
+                        DeliveryStatus::Queued
+                    } else {
+                        DeliveryStatus::Delivered
+                    }),
+                )
+            }
+            Err(ControllerError::StaleGeneration) => Err(ConversationFault::STALE),
+            Err(ControllerError::NotReady(state)) => {
+                Err(ConversationFault::state(*state).unwrap_or(ConversationFault::NOT_READY))
+            }
+            _ => Ok(self.receipt(DeliveryStatus::Unknown)),
+        };
+        if let Some(key) = pending.key {
+            if let Some(delivery) = self
+                .deliveries
+                .iter_mut()
+                .find(|delivery| delivery.key == key)
+            {
+                delivery.receipt = Some(status);
+            }
+        } else {
+            updates.push(ConversationUpdate::Receipt(result.unwrap_or(SendReceipt {
+                accepted: false,
+                destination: SendDestination::NewTurn,
+            })));
+        }
+        updates
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn observed_demo_approval(
+        &self,
+        envelope: &conversation::EventEnvelope,
+    ) -> Option<conversation::ApprovalDecision> {
+        let conversation::ConversationEvent::RequestResolved {
+            request_id,
+            outcome,
+        } = &envelope.event
+        else {
+            return None;
+        };
+        if !matches!(
+            outcome,
+            conversation::RequestOutcome::Answered | conversation::RequestOutcome::Cancelled
+        ) {
+            return None;
+        }
+        self.demo_calls
+            .lock()
+            .ok()?
+            .approvals
+            .iter()
+            .rev()
+            .find_map(|(meta, id, decision)| {
+                (meta.generation == envelope.meta.generation && id == request_id)
+                    .then(|| decision.clone())
+            })
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn advance_demo(&self, envelope: &conversation::EventEnvelope) {
+        if let conversation::ConversationEvent::TurnStarted { turn_id } = &envelope.event {
+            let text = self.demo_calls.lock().ok().and_then(|calls| {
+                calls
+                    .sent
+                    .iter()
+                    .rev()
+                    .find(|input| input.intent == SendIntent::NewTurn)
+                    .map(|input| input.text.clone())
+            });
+            if let Some(text) = text {
+                let mut reply = demo_reply(&envelope.meta, turn_id, text).into_iter();
+                for event in reply.by_ref().take(2) {
+                    let _ = self.demo_sender.send(event);
+                }
+                let sender = self.demo_sender.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(550));
+                    for event in reply {
+                        let _ = sender.send(event);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn conversation_update(card_id: &str, update: ConversationUpdate) -> OwnerEvent {
+    OwnerEvent::Conversation {
+        card_id: card_id.into(),
+        update,
+    }
+}
+
+fn fake_conversation_history_path(root: &Path, card_id: &str) -> PathBuf {
+    conversation_mode_path(root, card_id).with_extension("fake.jsonl")
+}
+
+fn conversation_transcript(
+    connection: &Connection,
+    card_id: &str,
+    environment: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+) -> Option<(String, Option<PathBuf>)> {
+    let binding = sessions::claude_binding(connection, card_id)
+        .ok()
+        .flatten()?;
+    let stored = sessions::get_session(connection, card_id).ok().flatten()?;
+    let cwd = Path::new(&stored.cwd);
+    let default_environment = Default::default();
+    let path =
+        claude_projects_for(cwd, environment.unwrap_or(&default_environment)).and_then(|root| {
+            provider_catalog::resume_transcript(&root, cwd, &binding.provider_session_id)
+        });
+    Some((binding.provider_session_id, path))
+}
+
+pub(crate) fn read_only_conversation_history(
+    connection: &Connection,
+    root: &Path,
+    card_id: &str,
+    from: Option<HistoryOffset>,
+    through: Option<HistoryOffset>,
+) -> Result<(HistoryPage, HistoryOffset)> {
+    ensure!(
+        sessions::get_session(connection, card_id)?.is_some(),
+        "Conversation card was removed"
+    );
+    Ok(read_conversation_history(
+        root,
+        card_id,
+        conversation_transcript(connection, card_id, None),
+        from,
+        through,
+        100,
+        128 * 1024,
+        from.is_none(),
+    ))
+}
+
+fn read_conversation_history(
+    root: &Path,
+    card_id: &str,
+    transcript: Option<(String, Option<PathBuf>)>,
+    from: Option<HistoryOffset>,
+    through: Option<HistoryOffset>,
+    max_items: usize,
+    max_bytes: usize,
+    latest: bool,
+) -> (HistoryPage, HistoryOffset) {
+    use crate::conversation::history::{
+        ConversationHistory, HistoryGap, HistoryGapKind, gap_for_io,
+    };
+    let start = from.unwrap_or_default();
+    let missing = |kind| {
+        let end = through.unwrap_or(start);
+        (HistoryPage::unavailable(start, end, kind), end)
+    };
+    let path = match transcript {
+        Some((_, Some(path))) => path,
+        Some((_, None)) => return missing(HistoryGapKind::MissingTranscript),
+        None => fake_conversation_history_path(root, card_id),
+    };
+    let history = ClaudeHistory::new(&path);
+    let tail = match history.tail_offset() {
+        Ok(tail) => tail,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && path == fake_conversation_history_path(root, card_id) =>
+        {
+            return (
+                HistoryPage {
+                    items: vec![],
+                    next_offset: start,
+                    gaps: vec![],
+                },
+                start,
+            );
+        }
+        Err(error) => return missing(gap_for_io(&error)),
+    };
+    let end = through.unwrap_or(tail);
+    let (start, keep_tail) = if latest && from.is_none() {
+        (history.recent_start(end), true)
+    } else {
+        (start, false)
+    };
+    let mut page = history.read_range(start, end, if keep_tail { 5000 } else { max_items });
+    if keep_tail && page.items.len() > max_items {
+        page.items.drain(..page.items.len() - max_items);
+    }
+    // Include an item only if it fits the response budget. A large single
+    // item gets a gap so following pages can still make progress.
+    let max_bytes = max_bytes.min(768 * 1024);
+    let mut retained = Vec::new();
+    let mut available = max_bytes;
+    let mut items = std::mem::take(&mut page.items);
+    if keep_tail {
+        items.reverse();
+    }
+    for item in items {
+        let size = serde_json::to_vec(&item).map_or(usize::MAX, |bytes| bytes.len());
+        if size > max_bytes {
+            page.gaps.push(HistoryGap {
+                start: item.offset,
+                end: item.offset,
+                kind: HistoryGapKind::OversizedRecord,
+            });
+            continue;
+        }
+        if size > available {
+            if !keep_tail {
+                page.next_offset = item.offset;
+            }
+            break;
+        }
+        retained.push(item);
+        available -= size;
+    }
+    if keep_tail {
+        retained.reverse();
+    }
+    page.items = retained;
+    (page, end)
+}
+
+#[cfg(feature = "conversation-fake")]
+fn record_demo_history(
+    path: &Path,
+    envelope: &conversation::EventEnvelope,
+    decision: Option<conversation::ApprovalDecision>,
+) -> Result<()> {
+    use conversation::{ConversationEvent, MessageRole};
+    use std::io::Write;
+    let row = match &envelope.event {
+        ConversationEvent::MessageDone {
+            item_id,
+            role,
+            text,
+            ..
+        } => {
+            let role = match role {
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+                _ => return Ok(()),
+            };
+            json!({ "type": role, "uuid": item_id, "message": { "content": text } })
+        }
+        ConversationEvent::ToolStarted {
+            tool_id,
+            name,
+            input,
+            ..
+        } => json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "tool_use", "id": tool_id, "name": name, "input": input }] },
+        }),
+        ConversationEvent::ToolEnded {
+            tool_id,
+            status,
+            output,
+        } => json!({
+            "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": tool_id, "status": status, "content": output }] },
+        }),
+        ConversationEvent::RequestResolved { request_id, outcome } if decision.is_some() => json!({
+            "type": "permission_decision", "request_id": request_id,
+            "decision": decision, "outcome": outcome,
+        }),
+        _ => return Ok(()),
+    };
+    let mut record = serde_json::to_vec(&row)?;
+    record.push(b'\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(&record)?;
+    Ok(())
+}
+
+#[cfg(feature = "conversation-fake")]
+fn demo_reply(
+    meta: &conversation::EventMeta,
+    turn: &str,
+    text: String,
+) -> Vec<conversation::EventEnvelope> {
+    use conversation::{ConversationEvent, MessageRole, TurnEndReason};
+    let item_id = format!("{turn}-assistant");
+    [
+        ConversationEvent::MessageDone {
+            turn_id: turn.into(),
+            item_id: format!("{turn}-user"),
+            role: MessageRole::User,
+            text,
+        },
+        ConversationEvent::MessageDelta {
+            turn_id: turn.into(),
+            item_id: item_id.clone(),
+            text: "已收到消息。".into(),
+        },
+        ConversationEvent::MessageDelta {
+            turn_id: turn.into(),
+            item_id: item_id.clone(),
+            text: "这是本地会话演示。".into(),
+        },
+        ConversationEvent::MessageDone {
+            turn_id: turn.into(),
+            item_id,
+            role: MessageRole::Assistant,
+            text: "已收到消息。这是本地会话演示。".into(),
+        },
+        ConversationEvent::TurnEnded {
+            turn_id: turn.into(),
+            reason: TurnEndReason::Completed,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, event)| {
+        let mut meta = meta.clone();
+        meta.sequence += index as u64 + 1;
+        conversation::EventEnvelope { meta, event }
+    })
+    .collect()
+}
+
+#[cfg(feature = "conversation-fake")]
+fn demo_events() -> Vec<conversation::ConversationEvent> {
+    use conversation::{
+        ApprovalOption, ApprovalOptionKind, ConversationEvent, MessageRole, Question,
+        QuestionOption, ToolStatus,
+    };
+    let turn_id = "demo".to_owned();
+    let choice = |id: &str, label: &str| QuestionOption {
+        id: id.into(),
+        label: label.into(),
+    };
+    vec![
+        ConversationEvent::MessageDone {
+            turn_id: turn_id.clone(),
+            item_id: "demo-user".into(),
+            role: MessageRole::User,
+            text: "整理这周的记录，保留原文件。".into(),
+        },
+        ConversationEvent::MessageDelta {
+            turn_id: turn_id.clone(),
+            item_id: "demo-assistant".into(),
+            text: "我会先查看这周的记录，".into(),
+        },
+        ConversationEvent::ToolStarted {
+            tool_id: "demo-reader".into(),
+            item_id: "demo-tool".into(),
+            name: "查看目录".into(),
+            input: json!({ "path": "项目资料/会议记录/本周" }),
+        },
+        ConversationEvent::MessageDelta {
+            turn_id: turn_id.clone(),
+            item_id: "demo-assistant".into(),
+            text: "再确认报告范围。".into(),
+        },
+        ConversationEvent::ToolEnded {
+            tool_id: "demo-reader".into(),
+            status: ToolStatus::Succeeded,
+            output: Some(json!("找到 3 条记录")),
+        },
+        ConversationEvent::MessageDone {
+            turn_id,
+            item_id: "demo-assistant".into(),
+            role: MessageRole::Assistant,
+            text: "我会先查看这周的记录，再确认报告范围。\n\n原文件会**完整保留**。".into(),
+        },
+        ConversationEvent::ApprovalRequested {
+            request_id: "demo-approval".into(),
+            tool: "读取会议记录".into(),
+            input: json!({"路径": "项目资料/会议记录/本周/第一轮评审和后续事项/完整会议记录.md"}),
+            options: [
+                ("once", "仅允许这一次", ApprovalOptionKind::Allow),
+                ("session", "本次会话内允许", ApprovalOptionKind::Allow),
+                ("resource", "允许读取这一目录", ApprovalOptionKind::Allow),
+                ("deny", "拒绝", ApprovalOptionKind::Deny),
+                ("cancel", "取消", ApprovalOptionKind::Cancel),
+            ]
+            .into_iter()
+            .map(|(id, label, kind)| ApprovalOption {
+                id: id.into(),
+                label: label.into(),
+                kind,
+            })
+            .collect(),
+            supports_updated_input: true,
+        },
+        ConversationEvent::QuestionRequested {
+            request_id: "demo-question".into(),
+            questions: vec![
+                Question {
+                    id: "scope".into(),
+                    prompt: "报告写给谁？".into(),
+                    multiple: false,
+                    required: true,
+                    allow_free_text: true,
+                    options: vec![choice("team", "项目组"), choice("owner", "项目负责人")],
+                },
+                Question {
+                    id: "sections".into(),
+                    prompt: "希望保留哪些部分？".into(),
+                    multiple: true,
+                    required: true,
+                    allow_free_text: false,
+                    options: vec![choice("decision", "关键决定"), choice("todo", "后续事项")],
+                },
+            ],
+        },
+    ]
+}
+
 /// Serialized database-side owner, used on the runtime thread, never the UI thread.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -730,6 +1476,8 @@ pub(crate) struct HandoffSource {
 }
 
 pub struct ShellOwner {
+    conversation_modes: HashSet<String>,
+    conversation_cards: HashMap<String, ConversationCard>,
     shells: HashMap<String, RunningShell>,
     catalog_exit_retries: HashMap<String, CatalogExit>,
     summaries: HashMap<String, Summary>,
@@ -814,6 +1562,8 @@ impl ShellOwner {
         let (egress_rule, protection_enabled) = egress_probe::load_settings(&connection)?;
         let (send, receive) = mpsc::channel();
         let mut owner = Self {
+            conversation_modes: HashSet::new(),
+            conversation_cards: HashMap::new(),
             shells: HashMap::new(),
             catalog_exit_retries: HashMap::new(),
             summaries: HashMap::new(),
@@ -871,6 +1621,350 @@ impl ShellOwner {
             )?;
         }
         Ok(owner)
+    }
+
+    pub(crate) fn is_conversation_mode(&self, root: &Path, card_id: &str) -> Result<bool> {
+        Ok(
+            ConversationModeRecord::load(root, card_id)?.conversation_mode
+                == ConversationMode::Conversation,
+        )
+    }
+
+    pub(crate) fn has_switched_to_conversation(&self, card_id: &str) -> bool {
+        self.conversation_modes.contains(card_id)
+    }
+
+    pub(crate) fn conversation_draft_stamp(&self, card_id: &str) -> Option<(&str, u64)> {
+        self.conversation_cards
+            .get(card_id)
+            .map(|card| (card.draft.generation.as_str(), card.draft.version))
+    }
+
+    fn conversation_transcript(&self, card_id: &str) -> Option<(String, Option<PathBuf>)> {
+        conversation_transcript(&self.connection, card_id, self.provider_environment.as_ref())
+    }
+
+    pub(crate) fn conversation_history(
+        &self,
+        root: &Path,
+        card_id: &str,
+        from: Option<HistoryOffset>,
+        through: Option<HistoryOffset>,
+        max_items: usize,
+        max_bytes: usize,
+        latest: bool,
+    ) -> (HistoryPage, HistoryOffset) {
+        read_conversation_history(
+            root, card_id, self.conversation_transcript(card_id), from, through,
+            max_items, max_bytes, latest,
+        )
+    }
+
+    fn set_conversation_mode(
+        &mut self,
+        root: &Path,
+        card_id: &str,
+        mode: ConversationMode,
+    ) -> Result<ConversationMode> {
+        use crate::conversation::history::ConversationHistory;
+        ensure!(!self.control_is_read_only()?, "Storage is read-only");
+        ensure!(
+            self.session(card_id)?
+                .is_some_and(|card| card.archived_at.is_none()),
+            "Conversation card was removed"
+        );
+        let mut record = ConversationModeRecord::load(root, card_id)?;
+        if record.conversation_mode != mode {
+            ensure!(
+                self.conversation_cards
+                    .get(card_id)
+                    .is_none_or(|card| card.pending.is_none()),
+                "Wait for the pending message before changing the card mode"
+            );
+            match mode {
+                ConversationMode::Conversation => {
+                    ensure!(
+                        cfg!(feature = "conversation-fake"),
+                        "Conversation mode is unavailable"
+                    );
+                    record.backfill = self.conversation_transcript(card_id).map(|(id, path)| {
+                        ConversationHistoryWindow {
+                            id: Uuid::new_v4().to_string(),
+                            provider_session_id: id,
+                            start: path
+                                .and_then(|path| ClaudeHistory::new(path).tail_offset().ok()),
+                            end: None,
+                            applied: false,
+                        }
+                    });
+                }
+                ConversationMode::Terminal => {
+                    if let Some(window) = record.backfill.as_mut() {
+                        window.end = self
+                            .conversation_transcript(card_id)
+                            .filter(|(id, _)| *id == window.provider_session_id)
+                            .and_then(|(_, path)| path)
+                            .and_then(|path| ClaudeHistory::new(path).tail_offset().ok());
+                    }
+                }
+            }
+            record.conversation_mode = mode;
+            record.save(root, card_id)?;
+            if let Some(card) = self.conversation_cards.get_mut(card_id) {
+                card.draft.generation = Uuid::new_v4().to_string();
+                card.composing = false;
+            }
+        }
+        Ok(record.conversation_mode)
+    }
+
+    fn conversation_card(&mut self, root: &Path, card_id: &str) -> Result<&mut ConversationCard> {
+        if !self.conversation_cards.contains_key(card_id) {
+            #[cfg(feature = "conversation-fake")]
+            {
+                let stored = self
+                    .session(card_id)?
+                    .context("Conversation card was removed")?;
+                ensure!(
+                    stored.archived_at.is_none(),
+                    "Conversation card was removed"
+                );
+                let card = ConversationCard::local_demo(
+                    card_id,
+                    PathBuf::from(stored.cwd),
+                    fake_conversation_history_path(root, card_id),
+                )?;
+                self.conversation_cards.insert(card_id.to_owned(), card);
+            }
+            #[cfg(not(feature = "conversation-fake"))]
+            anyhow::bail!("Conversation mode is unavailable");
+        }
+        self.conversation_cards
+            .get_mut(card_id)
+            .context("Conversation worker is unavailable")
+    }
+
+    pub(crate) fn conversation_action(
+        &mut self,
+        root: &Path,
+        card_id: &str,
+        action: ConversationAction,
+    ) {
+        let result = self.apply_conversation_action(root, card_id, action);
+        match result {
+            Ok(updates) => self.pending.extend(
+                updates
+                    .into_iter()
+                    .map(|update| conversation_update(card_id, update)),
+            ),
+            Err(error) => self.pending.push(conversation_update(
+                card_id,
+                ConversationUpdate::Error {
+                    code: "CONVERSATION_REQUEST_FAILED".into(),
+                    message: format!("{error:#}"),
+                },
+            )),
+        }
+    }
+
+    fn apply_conversation_action(
+        &mut self,
+        root: &Path,
+        card_id: &str,
+        action: ConversationAction,
+    ) -> Result<Vec<ConversationUpdate>> {
+        if let ConversationAction::ReadHistory { from, through } = action {
+            ensure!(
+                self.session(card_id)?.is_some(),
+                "Conversation card was removed"
+            );
+            let (page, tail) = self.conversation_history(
+                root,
+                card_id,
+                from,
+                through,
+                100,
+                128 * 1024,
+                from.is_none(),
+            );
+            return Ok(vec![ConversationUpdate::History { page, tail }]);
+        }
+        let mode = if let ConversationAction::SetMode { mode } = action {
+            self.set_conversation_mode(root, card_id, mode)?
+        } else {
+            ConversationModeRecord::load(root, card_id)?.conversation_mode
+        };
+        if matches!(
+            action,
+            ConversationAction::Inspect | ConversationAction::SetMode { .. }
+        ) {
+            let mut updates = vec![ConversationUpdate::Mode(mode)];
+            if mode == ConversationMode::Conversation {
+                self.conversation_modes.insert(card_id.into());
+                let card = self.conversation_card(root, card_id)?;
+                updates.push(ConversationUpdate::Draft(card.draft.clone()));
+                updates.push(ConversationUpdate::State(card.state));
+            } else {
+                self.conversation_modes.remove(card_id);
+            }
+            return Ok(updates);
+        }
+        ensure!(
+            mode == ConversationMode::Conversation,
+            "Card is in terminal mode"
+        );
+        ensure!(!self.control_is_read_only()?, "Storage is read-only");
+        let card = self.conversation_card(root, card_id)?;
+        match action {
+            ConversationAction::EditDraft {
+                generation,
+                version,
+                text,
+                composing,
+            } => {
+                if let Err(fault) = card.validate_draft(Some(&generation), Some(version), false) {
+                    return Ok(vec![
+                        fault.update(),
+                        ConversationUpdate::DraftEdited {
+                            draft: card.draft.clone(),
+                            accepted: false,
+                        },
+                    ]);
+                }
+                ensure!(
+                    text.len() <= MAX_CONVERSATION_DRAFT,
+                    "Conversation draft is too large"
+                );
+                card.composing = composing;
+                if card.draft.text != text {
+                    card.set_draft(text);
+                }
+                Ok(vec![ConversationUpdate::DraftEdited {
+                    draft: card.draft.clone(),
+                    accepted: true,
+                }])
+            }
+            ConversationAction::SubmitDraft {
+                generation,
+                version,
+            } => {
+                card.validate_draft(Some(&generation), Some(version), true)?;
+                ensure!(
+                    !card.draft.text.trim().is_empty(),
+                    "Conversation draft is empty"
+                );
+                card.submit(card.draft.text.clone(), None)?;
+                Ok(Vec::new())
+            }
+            ConversationAction::Retry => {
+                card.worker
+                    .send_command(ConversationWorkerCommand::Start(card.spec.clone()))?;
+                Ok(Vec::new())
+            }
+            ConversationAction::Worker(command) => {
+                let command = match command {
+                    command @ (ConversationWorkerCommand::Stop
+                    | ConversationWorkerCommand::AnswerApproval { .. }
+                    | ConversationWorkerCommand::AnswerQuestion { .. }
+                    | ConversationWorkerCommand::CancelQuestion { .. }) => command,
+                    _ => anyhow::bail!("Unsupported conversation command"),
+                };
+                card.worker.send_command(command)?;
+                Ok(Vec::new())
+            }
+            _ => unreachable!("reads and mode commands were handled earlier"),
+        }
+    }
+
+    pub(crate) fn conversation_cross_send(
+        &mut self,
+        root: &Path,
+        card_id: &str,
+        key: String,
+        request: CrossCardSend,
+    ) -> Result<Option<CrossCardReceipt>, ConversationFault> {
+        let card = self
+            .conversation_card(root, card_id)
+            .map_err(|_| ConversationFault::NOT_READY)?;
+        if let Some(delivery) = card.deliveries.iter().find(|delivery| delivery.key == key) {
+            if delivery.fingerprint != request.fingerprint() {
+                return Err(ConversationFault(
+                    "DELIVERY_ID_CONFLICT",
+                    "The delivery ID already refers to a different message",
+                ));
+            }
+            return delivery
+                .receipt
+                .as_ref()
+                .map_or(Ok(None), |reply| reply.clone().map(Some));
+        }
+
+        card.validate_draft(request.generation.as_deref(), request.draft_version, true)?;
+        let text = match request.mode {
+            crate::session::InputMode::Auto if !card.draft.text.is_empty() => {
+                return Err(ConversationFault(
+                    "DRAFT_CONFLICT",
+                    "The target card has an unsent draft",
+                ));
+            }
+            crate::session::InputMode::Append if !card.draft.text.is_empty() => {
+                format!("{}{}", card.draft.text, request.text)
+            }
+            _ => request.text.clone(),
+        };
+        if text.len() > MAX_CONVERSATION_DRAFT {
+            return Err(ConversationFault(
+                "INVALID_REQUEST",
+                "The resulting draft is too large",
+            ));
+        }
+        let receipt = if request.submit {
+            card.submit(text, Some(key.clone()))?;
+            None
+        } else {
+            card.set_draft(text);
+            Some(card.receipt(DeliveryStatus::Staged))
+        };
+        if card.deliveries.len() == 128 {
+            card.deliveries.pop_front();
+        }
+        card.deliveries.push_back(ConversationDelivery {
+            key,
+            fingerprint: request.fingerprint(),
+            receipt: receipt.clone().map(Ok),
+        });
+        let draft = receipt.is_some().then(|| card.draft.clone());
+        if let Some(draft) = draft {
+            self.pending.push(conversation_update(
+                card_id,
+                ConversationUpdate::Draft(draft),
+            ));
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn conversation_delivery(
+        &self,
+        card_id: &str,
+        key: &str,
+    ) -> Result<Option<CrossCardReceipt>, ConversationFault> {
+        self.conversation_cards
+            .get(card_id)
+            .and_then(|card| card.deliveries.iter().find(|delivery| delivery.key == key))
+            .ok_or(ConversationFault::NOT_READY)?
+            .receipt
+            .clone()
+            .transpose()
+    }
+
+    fn poll_conversations(&mut self) -> Vec<OwnerEvent> {
+        let mut events = Vec::new();
+        for (card_id, card) in &mut self.conversation_cards {
+            for event in card.poll() {
+                events.push(conversation_update(card_id, event));
+            }
+        }
+        events
     }
 
     pub(crate) fn set_run_control(&mut self, control: RunControl, bin: Option<PathBuf>) {
@@ -2366,6 +3460,8 @@ impl ShellOwner {
 
     fn retire_sessions_inner(&mut self, disposed: &[String], queue_shutdown: bool) {
         for id in disposed {
+            self.conversation_modes.remove(id);
+            self.conversation_cards.remove(id);
             self.egress.unregister_session(id, now() as u64);
             self.summaries.remove(id);
             self.handoff_sources.remove(id);
@@ -4728,6 +5824,7 @@ impl ShellOwner {
             options.launch.executable = runtime;
             options.launch.argv.splice(0..0, ["--agent-batch".to_owned(), batch]);
         }
+        let backfill_root = conversation_backfill.as_ref().map(|_| options.launch.data_root.clone());
         let started_worker = if let Some(backfill) = conversation_backfill {
             SessionWorker::spawn_with_backfill(options, self.send.clone(), run_id.clone(), Some(backfill))
         } else {
@@ -4777,6 +5874,14 @@ impl ShellOwner {
                 return Err(error);
             }
         };
+        if let Some(root) = backfill_root
+            && worker.recovery_history_gap.is_none()
+            && let Err(error) = finish_conversation_backfill(&root, &session_id)
+        {
+            // The journal marker still makes a retry safe if the mode
+            // record cannot be updated after the terminal has launched.
+            eprintln!("[conversation] finish history backfill: {error:#}");
+        }
         if !egress_families.is_empty() {
             self.egress
                 .register_session(session_id.clone(), &egress_families, time as u64);
@@ -4923,6 +6028,7 @@ impl ShellOwner {
 
     pub fn poll(&mut self, max_wait: Duration) -> Result<Vec<OwnerEvent>> {
         let mut events = std::mem::take(&mut self.pending);
+        events.extend(self.poll_conversations());
         if let Some(control) = &self.run_control {
             for shell in self.shells.values() {
                 if !shell.ended && shell.worker.is_finished() {
@@ -8509,6 +9615,89 @@ fn process_working_directory(pid: u32) -> Option<String> {
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Path::new(&cwd).is_dir().then_some(cwd)
+}
+
+#[cfg(test)]
+#[test]
+fn owner_backfill_keeps_the_saved_tail_and_rejects_a_different_provider_identity() -> Result<()> {
+    use crate::conversation::history::{ConversationHistory, HistoryGapKind};
+    use std::io::Write as _;
+
+    let root = tempfile::tempdir()?;
+    let transcript = root.path().join("fixture.jsonl");
+    let mut log = std::fs::File::create(&transcript)?;
+    writeln!(
+        log,
+        r#"{{"type":"user","message":{{"content":"before conversation"}}}}"#
+    )?;
+    let history = ClaudeHistory::new(&transcript);
+    let start = history.tail_offset()?;
+    writeln!(
+        log,
+        r#"{{"type":"assistant","message":{{"content":"during conversation"}}}}"#
+    )?;
+    let end = history.tail_offset()?;
+    writeln!(
+        log,
+        r#"{{"type":"assistant","message":{{"content":"after conversation"}}}}"#
+    )?;
+
+    ConversationModeRecord {
+        conversation_mode: ConversationMode::Terminal,
+        backfill: Some(ConversationHistoryWindow {
+            id: Uuid::new_v4().to_string(),
+            provider_session_id: "bound-provider".into(),
+            start: Some(start),
+            end: Some(end),
+            applied: false,
+        }),
+    }
+    .save(root.path(), "recipient")?;
+    let recovered = prepare_conversation_backfill(
+        root.path(),
+        "recipient",
+        Some("bound-provider"),
+        Some(&transcript),
+    )
+    .context("owner did not prepare the staged recovery")?;
+    let text = String::from_utf8(recovered.buffer)?;
+    assert!(text.contains("during conversation"));
+    assert!(!text.contains("before conversation"));
+    assert!(!text.contains("after conversation"));
+    let wrong = prepare_conversation_backfill(
+        root.path(),
+        "recipient",
+        Some("other-provider"),
+        Some(&transcript),
+    )
+    .context("an incompatible window must be reported")?;
+    assert!(wrong.buffer.is_empty());
+    assert_eq!(wrong.gap, Some(HistoryGapKind::InvalidCursor));
+    assert!(
+        prepare_conversation_backfill(
+            root.path(),
+            "ordinary-terminal",
+            Some("bound-provider"),
+            Some(&transcript),
+        )
+        .is_none()
+    );
+    finish_conversation_backfill(root.path(), "recipient")?;
+    let repeated = prepare_conversation_backfill(
+        root.path(), "recipient", Some("bound-provider"), Some(&transcript),
+    ).context("restoration must keep the same history strategy")?;
+    assert!(repeated.buffer.is_empty());
+    assert!(repeated.gap.is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn conversation_switching_has_a_distinct_cross_card_error() {
+    assert_eq!(
+        ConversationFault::state(EngineState::Switching).unwrap().0,
+        "CONVERSATION_SWITCHING"
+    );
 }
 
 #[cfg(test)]

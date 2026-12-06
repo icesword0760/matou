@@ -12,6 +12,7 @@ use serde_json::Value;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_SCAN: u64 = 4 * 1024 * 1024;
 const MAX_ITEMS: usize = 5000;
+const MAX_PAGE_GAPS: usize = 256;
 
 /// A JSONL record's byte position and the next visible block in that record.
 /// The tail of a transcript always points to a record boundary.
@@ -109,6 +110,25 @@ impl ClaudeHistory {
         }
     }
 
+    /// Bound the latest view to a recent window while keeping cursors aligned.
+    pub(crate) fn recent_start(&self, end: HistoryOffset) -> HistoryOffset {
+        let start = end.byte.saturating_sub(MAX_PAGE_SCAN / 4);
+        if start == 0 {
+            return HistoryOffset::default();
+        }
+        let result = (|| -> io::Result<_> {
+            let mut file = File::open(&self.path)?;
+            file.seek(SeekFrom::Start(start - 1))?;
+            let mut tail = Vec::new();
+            file.take(end.byte - start + 1).read_to_end(&mut tail)?;
+            Ok(tail
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(end, |index| HistoryOffset::at_byte(start + index as u64)))
+        })();
+        result.unwrap_or(end)
+    }
+
     fn read(
         &self,
         start: HistoryOffset,
@@ -137,7 +157,10 @@ impl ClaudeHistory {
             gaps: Vec::new(),
         };
         let mut bytes = Vec::new();
-        while page.next_offset < end && page.next_offset.byte - start.byte < MAX_PAGE_SCAN {
+        while page.next_offset < end
+            && page.next_offset.byte - start.byte < MAX_PAGE_SCAN
+            && page.gaps.len() < MAX_PAGE_GAPS
+        {
             let offset = page.next_offset;
             bytes.clear();
             let read = read_record(&mut reader, &mut bytes)?;
@@ -199,7 +222,8 @@ impl ClaudeHistory {
                     return Ok(page);
                 }
                 if kind == HistoryItemKind::Approval
-                    && row["type"] == "permission_decision"
+                    && (payload["type"] == "permission_decision"
+                        || payload["subtype"] == "permission_decision")
                     && payload["decision"].is_null()
                 {
                     page.gaps.push(HistoryGap {

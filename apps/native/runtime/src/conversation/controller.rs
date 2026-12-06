@@ -14,7 +14,7 @@ use super::{
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SwitchTarget {
     Terminal,
     Conversation,

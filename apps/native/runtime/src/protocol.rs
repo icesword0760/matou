@@ -35,6 +35,58 @@ pub enum ServerMessage {
     Event(Event),
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ConversationAction {
+    Inspect,
+    Retry,
+    SetMode {
+        mode: crate::owner::ConversationMode,
+    },
+    EditDraft {
+        generation: String,
+        version: u64,
+        text: String,
+        composing: bool,
+    },
+    SubmitDraft {
+        generation: String,
+        version: u64,
+    },
+    Worker(crate::conversation::WorkerCommand),
+    ReadHistory {
+        from: Option<crate::conversation::history::HistoryOffset>,
+        through: Option<crate::conversation::history::HistoryOffset>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConversationDraft {
+    pub text: String,
+    pub version: u64,
+    pub generation: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ConversationUpdate {
+    Mode(crate::owner::ConversationMode),
+    Draft(ConversationDraft),
+    DraftEdited {
+        draft: ConversationDraft,
+        accepted: bool,
+    },
+    State(crate::conversation::EngineState),
+    Envelope(crate::conversation::EventEnvelope),
+    Receipt(crate::conversation::SendReceipt),
+    History {
+        page: crate::conversation::history::HistoryPage,
+        tail: crate::conversation::history::HistoryOffset,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
 /// Returned in the Graph event's `claudeRoleAssignmentsResult` field.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

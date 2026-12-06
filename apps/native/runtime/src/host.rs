@@ -598,6 +598,10 @@ pub enum Command {
         action: DatabaseRecoveryAction,
     },
     History(HistoryRequest),
+    Conversation {
+        card_id: String,
+        action: crate::protocol::ConversationAction,
+    },
     ReadOnlyQuery {
         request_id: u64,
         query: ReadOnlyQuery,
@@ -1279,6 +1283,7 @@ impl StoragePhase {
                 Self::ReadOnly,
                 Command::ReadOnlyQuery { .. }
                 | Command::History(_)
+                | Command::Conversation { action: crate::protocol::ConversationAction::ReadHistory { .. }, .. }
                 | Command::GetTimeZoneSettings { .. }
                 | Command::ListDshSessions { .. }
                 | Command::GetDshSession { .. }
@@ -1534,6 +1539,10 @@ pub enum Event {
         result: Result<ReadOnlyNavigation, String>,
     },
     History(HistoryReply),
+    Conversation {
+        card_id: String,
+        update: crate::protocol::ConversationUpdate,
+    },
     TimeZoneSettings(TimeZoneSettingsReply),
     CardDynamicSortResult {
         request_id: u64,
@@ -4480,6 +4489,26 @@ fn run_read_only(
                     }
                     send.send_blocking(Event::ReadOnlyQueryResult { request_id, result })?;
                 }
+                Command::Conversation {
+                    card_id,
+                    action: crate::protocol::ConversationAction::ReadHistory { from, through },
+                } => {
+                    use crate::protocol::ConversationUpdate;
+                    let update = match crate::owner::read_only_conversation_history(
+                        &connection,
+                        &data_root,
+                        &card_id,
+                        from,
+                        through,
+                    ) {
+                        Ok((page, tail)) => ConversationUpdate::History { page, tail },
+                        Err(error) => ConversationUpdate::Error {
+                            code: "CONVERSATION_HISTORY_FAILED".into(),
+                            message: format!("{error:#}"),
+                        },
+                    };
+                    send.send_blocking(Event::Conversation { card_id, update })?;
+                }
                 Command::History(request) => {
                     let id = request.session_id();
                     match matou_native_core::sessions::get_session(&connection, id)
@@ -6932,6 +6961,10 @@ fn run_writable_domain(
                         true,
                     )
                 }
+                Command::Conversation { card_id, action } => {
+                    owner.conversation_action(&data_root, &card_id, action);
+                    continue;
+                }
                 Command::History(request) => {
                     if matches!(
                         request,
@@ -8466,6 +8499,9 @@ fn run_writable_domain(
         }
         for event in owner.poll(Duration::from_millis(4))? {
             match event {
+                OwnerEvent::Conversation { card_id, update } => {
+                    send.send_blocking(Event::Conversation { card_id, update })?;
+                }
                 OwnerEvent::Domain(mut commit) => {
                     graph_dirty = true;
                     let metadata = &commit.result["metadata"];

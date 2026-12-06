@@ -44,7 +44,8 @@ use matou_native_core::pty::ShellLaunch;
 #[path = "host_control/terminal.rs"]
 mod terminal;
 use crate::{
-    owner::ShellOwner,
+    conversation::history::HistoryOffset,
+    owner::{ConversationFault, CrossCardSend, ShellOwner},
     session::{ControlInputCheck, InputConflict, InputMode, InputOrigin, PendingInput},
 };
 use matou_native_core::{
@@ -454,10 +455,127 @@ impl Scope {
 enum Action {
     Identify,
     List(Scope),
-    Terminal(Selector, ReadKind),
+    Terminal(Selector, ReadKind, ConversationRead),
     Navigation(EntityLevel, NavigationSelector),
     Input(Selector, Value),
     Write(Value),
+}
+
+struct ConversationRead {
+    from: Option<HistoryOffset>,
+    through: Option<HistoryOffset>,
+    latest: bool,
+    max_items: usize,
+    max_bytes: usize,
+}
+
+impl ConversationRead {
+    fn parse(method: &str, fields: &Map<String, Value>) -> WireResult<(Self, ReadKind)> {
+        let mut terminal_fields = fields.clone();
+        let from = terminal_fields.remove("conversationFrom");
+        let through = terminal_fields.remove("conversationThrough");
+        if method == "terminal.read-commands" && (from.is_some() || through.is_some()) {
+            return Err(Fault::new(
+                INVALID,
+                "Conversation cursors are only supported for read and history",
+            ));
+        }
+        let cursor = |value: Option<Value>| -> WireResult<Option<HistoryOffset>> {
+            value
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| Fault::new(INVALID, "Invalid conversation history cursor"))
+        };
+        let read = ReadKind::parse(method, &terminal_fields)?;
+        let number = |field: &str| {
+            fields
+                .get(field)
+                .and_then(Value::as_f64)
+                .unwrap_or_default() as usize
+        };
+        Ok((
+            Self {
+                from: cursor(from)?,
+                through: cursor(through)?,
+                latest: method == "terminal.read-current",
+                max_items: number("maxLines"),
+                max_bytes: number("maxBytes"),
+            },
+            read,
+        ))
+    }
+
+    fn read(&self, owner: &ShellOwner, root: &Path, card_id: &str) -> Value {
+        let (page, tail) = owner.conversation_history(
+            root,
+            card_id,
+            self.from,
+            self.through,
+            self.max_items,
+            self.max_bytes,
+            self.latest,
+        );
+        let mut text = String::new();
+        for item in &page.items {
+            use crate::conversation::history::HistoryItemKind;
+            use std::fmt::Write as _;
+            let label = match item.kind {
+                HistoryItemKind::User => "用户",
+                HistoryItemKind::Assistant => "助手",
+                HistoryItemKind::ToolUse => "工具调用",
+                HistoryItemKind::ToolResult => "工具结果",
+                HistoryItemKind::Approval => "审批",
+                HistoryItemKind::Compaction => "对话已压缩",
+                HistoryItemKind::CompactionSummary => "压缩摘要",
+            };
+            if let Some(payload) = item.payload.as_str() {
+                let safe: String = payload
+                    .chars()
+                    .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+                    .collect();
+                let _ = writeln!(text, "{label}  {safe}");
+            } else if item.kind == HistoryItemKind::Compaction {
+                let _ = writeln!(text, "{label}");
+            } else {
+                let _ = writeln!(text, "{label}  {}", item.payload);
+            }
+            if text.len() >= self.max_bytes {
+                text.truncate(text.floor_char_boundary(self.max_bytes));
+                break;
+            }
+        }
+        let mut result = json!({
+            "text": text,
+            "items": page.items,
+            "gaps": page.gaps,
+            "nextOffset": page.next_offset,
+            "tailOffset": tail,
+        });
+        if let Some((generation, version)) = owner.conversation_draft_stamp(card_id) {
+            result["generation"] = json!(generation);
+            result["draftVersion"] = json!(version);
+        }
+        result
+    }
+}
+
+enum InputDispatch {
+    Terminal(String, TerminalWrite),
+    Conversation {
+        card_id: String,
+        key: String,
+        receipt: Option<crate::owner::CrossCardReceipt>,
+    },
+}
+
+struct PendingConversationInput {
+    request: Pending,
+    card_id: String,
+    key: String,
+}
+
+fn conversation_fault(fault: ConversationFault) -> Fault {
+    Fault::new(fault.0, fault.1)
 }
 
 impl Action {
@@ -496,10 +614,14 @@ impl Action {
             method if method.starts_with("structure.") || method.starts_with("task.") => {
                 Ok(Self::Write(params.clone()))
             }
-            _ => Ok(Self::Terminal(
-                Selector::parse(fields.get("target").unwrap_or(&Value::Null), false)?,
-                ReadKind::parse(method, fields)?,
-            )),
+            _ => {
+                let (conversation, read) = ConversationRead::parse(method, fields)?;
+                Ok(Self::Terminal(
+                    Selector::parse(fields.get("target").unwrap_or(&Value::Null), false)?,
+                    read,
+                    conversation,
+                ))
+            }
         }
     }
 }
@@ -1031,6 +1153,7 @@ pub(crate) struct ControlServer {
     reader: Connection,
     root: PathBuf,
     inputs: HashMap<String, VecDeque<ControlInput>>,
+    conversation_inputs: Vec<PendingConversationInput>,
     confirmations: HashMap<String, Confirmation>,
     forks: Vec<ForkWait>,
     disposals: VecDeque<(Arc<AtomicBool>, Vec<String>)>,
@@ -1083,6 +1206,7 @@ impl ControlServer {
             reader,
             root: root.to_owned(),
             inputs: HashMap::new(),
+            conversation_inputs: Vec::new(),
             confirmations: HashMap::new(),
             forks: Vec::new(),
             disposals: VecDeque::new(),
@@ -1117,6 +1241,7 @@ impl ControlServer {
             return Some(ControlUpdate::Changed(disposed, Vec::new()));
         }
         self.poll_inputs(owner);
+        self.poll_conversation_inputs(owner);
         self.poll_forks(owner);
         for _ in 0..OWNER_BATCH {
             let Ok(request) = self.pending.as_ref()?.try_recv() else {
@@ -1192,7 +1317,7 @@ impl ControlServer {
         None
     }
 
-    fn queue_input(&mut self, mut request: Pending, owner: &crate::owner::ShellOwner) {
+    fn queue_input(&mut self, mut request: Pending, owner: &mut ShellOwner) {
         let prepared = (|| {
             let caller =
                 self.state
@@ -1205,6 +1330,61 @@ impl ControlServer {
             };
             let targets = self.targets()?;
             let target = selector.resolve(&targets, &caller)?;
+            let conversation_options = ["generation", "draftVersion", "deliveryId"];
+            if owner
+                .is_conversation_mode(&self.root, &target.session_id)
+                .map_err(write_error)?
+            {
+                if request.method != "terminal.send-text" {
+                    return Err(Fault::new(
+                        UNSUPPORTED,
+                        "This key is only available for terminal cards",
+                    ));
+                }
+                let generation = params
+                    .get("generation")
+                    .map(|_| wire_text(params, "generation", 128).map(str::to_owned))
+                    .transpose()?;
+                let draft_version = params
+                    .get("draftVersion")
+                    .map(|value| {
+                        value.as_u64().ok_or_else(|| {
+                            Fault::new(INVALID, "draftVersion must be an unsigned integer")
+                        })
+                    })
+                    .transpose()?;
+                let delivery = params
+                    .get("deliveryId")
+                    .map(|_| wire_text(params, "deliveryId", 128))
+                    .transpose()?
+                    .unwrap_or(&request.id);
+                let key = format!("{}:{delivery}", caller.run_id);
+                let request_body = CrossCardSend {
+                    text: wire_text(params, "text", 64 * 1024)?.to_owned(),
+                    submit: optional_bool(params, "submit")?,
+                    mode: send_mode(params)?,
+                    generation,
+                    draft_version,
+                };
+                let card_id = target.session_id.clone();
+                let receipt = owner
+                    .conversation_cross_send(&self.root, &card_id, key.clone(), request_body)
+                    .map_err(conversation_fault)?;
+                return Ok(InputDispatch::Conversation {
+                    card_id,
+                    key,
+                    receipt,
+                });
+            }
+            if conversation_options
+                .iter()
+                .any(|option| params.get(option).is_some())
+            {
+                return Err(Fault::new(
+                    "STALE_GENERATION",
+                    "The target is now a terminal card",
+                ));
+            }
             let (bytes, submit, mode) = if request.method == "terminal.send-key" {
                 let bytes = control_key(params["key"].as_str().unwrap_or_default())
                     .ok_or_else(|| Fault::new(UNSUPPORTED, "control key is not allowlisted"))?;
@@ -1222,34 +1402,64 @@ impl ControlServer {
             if self.inputs.values().map(VecDeque::len).sum::<usize>() >= MAX_CONNECTIONS {
                 return Err(Fault::new(TIMEOUT, "host control input queue is full"));
             }
-            Ok((
+            Ok(InputDispatch::Terminal(
                 target.session_id.clone(),
-                run.to_owned(),
-                bytes,
-                submit,
-                mode,
+                TerminalWrite {
+                    run: run.to_owned(),
+                    submit,
+                    mode,
+                    origin: InputOrigin::Agent,
+                    step: InputStep::Body(bytes),
+                },
             ))
         })();
         match prepared {
-            Ok((session, run, bytes, submit, mode)) => {
+            Ok(InputDispatch::Terminal(session, write)) => {
                 self.inputs
                     .entry(session)
                     .or_default()
-                    .push_back(ControlInput {
-                        request,
-                        write: TerminalWrite {
-                            run,
-                            submit,
-                            mode,
-                            origin: InputOrigin::Agent,
-                            step: InputStep::Body(bytes),
-                        },
-                    });
+                    .push_back(ControlInput { request, write });
+            }
+            Ok(InputDispatch::Conversation {
+                receipt: Some(receipt),
+                ..
+            }) => {
+                let _ = request
+                    .reply
+                    .send(serialize_ok(&request.id, receipt).map(Reply::Ready));
+            }
+            Ok(InputDispatch::Conversation {
+                card_id,
+                key,
+                receipt: None,
+            }) => {
+                self.conversation_inputs.push(PendingConversationInput {
+                    request,
+                    card_id,
+                    key,
+                });
             }
             Err(error) => {
                 let _ = request.reply.send(Err(error));
             }
         }
+    }
+
+    fn poll_conversation_inputs(&mut self, owner: &ShellOwner) {
+        self.conversation_inputs.retain(|pending| {
+            let request = &pending.request;
+            let response = owner.conversation_delivery(&pending.card_id, &pending.key);
+            let result = match response {
+                Ok(Some(receipt)) => serialize_ok(&request.id, receipt),
+                Err(error) => Err(conversation_fault(error)),
+                Ok(None) if (self.state.clock)() > request.deadline => {
+                    serialize_ok(&request.id, json!({"status": "Unknown"}))
+                }
+                Ok(None) => return true,
+            };
+            let _ = request.reply.send(result.map(Reply::Ready));
+            false
+        });
     }
 
     fn poll_inputs(&mut self, owner: &crate::owner::ShellOwner) {
@@ -1262,13 +1472,20 @@ impl ControlServer {
                 return true;
             }
             if let Some(input) = queue.front_mut() {
-                let result = match input
-                    .write
-                    .advance(&input.request, &self.state, owner, session)
-                {
-                    Ok(None) => return true,
-                    Ok(Some(result)) => Ok(result),
-                    Err(error) => Err(error),
+                let result = if owner.has_switched_to_conversation(session) {
+                    Err(Fault::new(
+                        "STALE_GENERATION",
+                        "The target is now a conversation card",
+                    ))
+                } else {
+                    match input
+                        .write
+                        .advance(&input.request, &self.state, owner, session)
+                    {
+                        Ok(None) => return true,
+                        Ok(Some(result)) => Ok(result),
+                        Err(error) => Err(error),
+                    }
                 };
                 let _ = queue
                     .pop_front()
@@ -1499,19 +1716,37 @@ impl ControlServer {
                 )
                 .map(Reply::Ready)
             }
-            Action::Terminal(selector, kind) => {
+            Action::Terminal(selector, kind, conversation) => {
                 let target = selector.resolve(&targets, &caller)?;
                 let kind = kind.validate()?;
                 #[cfg(test)]
                 self.resolved_reads.set(self.resolved_reads.get() + 1);
-                terminal::prepare(
-                    &request.id,
-                    &self.root,
-                    &self.reader,
-                    owner,
-                    &target.session_id,
-                    kind,
-                )
+                if !matches!(kind, terminal::TerminalRead::Commands(_))
+                    && owner
+                        .is_conversation_mode(&self.root, &target.session_id)
+                        .map_err(write_error)?
+                {
+                    serialize_ok(
+                        &request.id,
+                        conversation.read(owner, &self.root, &target.session_id),
+                    )
+                    .map(Reply::Ready)
+                } else {
+                    if conversation.from.is_some() || conversation.through.is_some() {
+                        return Err(Fault::new(
+                            INVALID,
+                            "Conversation cursors cannot read terminal history",
+                        ));
+                    }
+                    terminal::prepare(
+                        &request.id,
+                        &self.root,
+                        &self.reader,
+                        owner,
+                        &target.session_id,
+                        kind,
+                    )
+                }
             }
             Action::Navigation(..) | Action::Input(..) | Action::Write(..) => {
                 unreachable!("mutations are dispatched separately")

@@ -7,6 +7,8 @@ use matou_native_runtime::conversation::{
     EngineState, SendDestination, SendInput, SendIntent, SendReceipt, WorkerCommand,
 };
 
+use matou_native_runtime::protocol::{ConversationAction, ConversationDraft};
+
 use crate::{
     conversation_skin,
     conversation_view::ConversationView,
@@ -31,18 +33,16 @@ pub(super) struct ConversationInput {
     pending: Option<String>,
     notice: Option<&'static str>,
     stopping: bool,
+    authority: Option<ConversationDraft>,
+    edit_in_flight: bool,
+    conflict: bool,
+    reported_composing: bool,
 }
 
 impl ConversationInput {
     pub(super) fn new(skin: &ResolvedSkin, cx: &mut Context<ConversationView>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
-        let draft = cx.new(|cx| {
-            let mut editor = RenameInput::instructions(String::new(), focus.clone(), cx);
-            editor.set_inline_document_layout(px(8.));
-            editor.set_popover_skin(skin);
-            editor
-        });
-        cx.observe(&draft, |_, _, cx| cx.notify()).detach();
+        let draft = Self::editor(String::new(), focus.clone(), skin, cx);
         Self {
             draft,
             focus,
@@ -50,7 +50,66 @@ impl ConversationInput {
             pending: None,
             notice: None,
             stopping: false,
+            authority: None,
+            edit_in_flight: false,
+            conflict: false,
+            reported_composing: false,
         }
+    }
+
+    fn editor(
+        text: String,
+        focus: FocusHandle,
+        skin: &ResolvedSkin,
+        cx: &mut Context<ConversationView>,
+    ) -> Entity<RenameInput> {
+        let draft = cx.new(|cx| {
+            let mut editor = RenameInput::instructions(text, focus, cx);
+            editor.set_inline_document_layout(px(8.));
+            editor.set_popover_skin(skin);
+            editor
+        });
+        cx.observe(&draft, |view, editor, cx| {
+            if view.input.draft == editor {
+                sync_editor(view, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        draft
+    }
+
+    pub(super) fn accept_draft(
+        &mut self,
+        draft: ConversationDraft,
+        edited: Option<bool>,
+        skin: &ResolvedSkin,
+        cx: &mut Context<ConversationView>,
+    ) {
+        let local = &self.draft.read(cx).text;
+        let synchronized = self
+            .authority
+            .as_ref()
+            .is_none_or(|previous| previous.text == *local);
+        if let Some(accepted) = edited {
+            self.edit_in_flight = false;
+            self.conflict = !accepted && draft.text != *local;
+        } else if !self.edit_in_flight && synchronized && !self.composing(cx) {
+            if draft.text != *local {
+                self.draft = Self::editor(draft.text.clone(), self.focus.clone(), skin, cx);
+            }
+            self.conflict = false;
+        } else if !self.edit_in_flight && draft.text != *local {
+            self.conflict = true;
+        }
+        if self
+            .authority
+            .as_ref()
+            .is_some_and(|previous| previous.generation != draft.generation)
+        {
+            self.reported_composing = false;
+        }
+        self.authority = Some(draft);
     }
 
     pub(super) fn set_skin(&self, skin: &ResolvedSkin, cx: &mut App) {
@@ -70,6 +129,12 @@ impl ConversationInput {
 
     fn available(&self, engine: EngineState, cx: &App) -> bool {
         self.pending.is_none()
+            && !self.edit_in_flight
+            && !self.conflict
+            && self
+                .authority
+                .as_ref()
+                .is_none_or(|draft| draft.text == self.draft.read(cx).text)
             && !self.stopping
             && matches!(engine, EngineState::Ready { .. })
             && !self.composing(cx)
@@ -103,7 +168,11 @@ impl ConversationInput {
             (true, SendDestination::CurrentTurn) => Some("已插话"),
             (true, SendDestination::NewTurn) => None,
         };
-        if receipt.accepted && self.draft.read(cx).text == sent && !self.composing(cx) {
+        if self.authority.is_none()
+            && receipt.accepted
+            && self.draft.read(cx).text == sent
+            && !self.composing(cx)
+        {
             self.draft.update(cx, |editor, cx| editor.clear(cx));
         }
         self.sync_engine(engine);
@@ -116,6 +185,36 @@ impl ConversationInput {
         self.notice = Some("送达未确认");
         self.sync_engine(engine);
         true
+    }
+}
+
+pub(super) fn sync_editor(view: &mut ConversationView, cx: &mut Context<ConversationView>) {
+    let input = &mut view.input;
+    let (Some(send), Some(authority)) = (&view.send_action, &input.authority) else {
+        return;
+    };
+    if input.edit_in_flight || input.conflict {
+        return;
+    }
+    let composing = input.composing(cx);
+    let text = if composing {
+        authority.text.clone()
+    } else {
+        input.draft.read(cx).text.clone()
+    };
+    if text == authority.text && composing == input.reported_composing {
+        return;
+    }
+    if send(ConversationAction::EditDraft {
+        generation: authority.generation.clone(),
+        version: authority.version,
+        text,
+        composing,
+    }) {
+        input.edit_in_flight = true;
+        input.reported_composing = composing;
+    } else {
+        input.notice = Some("会话已断开，草稿已保留");
     }
 }
 
@@ -136,12 +235,23 @@ pub(super) fn send(view: &mut ConversationView, cx: &mut Context<ConversationVie
     } else {
         SendIntent::NewTurn
     };
-    let command = WorkerCommand::Send(SendInput {
-        text: text.clone(),
-        attachments: Vec::new(),
-        intent,
-    });
-    if view.send_command.as_ref().is_some_and(|send| send(command)) {
+    let sent = if let Some(send) = &view.send_action {
+        view.input.authority.as_ref().is_some_and(|draft| {
+            send(ConversationAction::SubmitDraft {
+                generation: draft.generation.clone(),
+                version: draft.version,
+            })
+        })
+    } else {
+        view.send_command.as_ref().is_some_and(|send| {
+            send(WorkerCommand::Send(SendInput {
+                text: text.clone(),
+                attachments: Vec::new(),
+                intent,
+            }))
+        })
+    };
+    if sent {
         view.input.pending = Some(text);
         view.input.notice = None;
         view.input.sync_engine(engine);
@@ -160,6 +270,40 @@ pub(super) fn render(
     let send_enabled = view.input.available(view.engine, cx) && view.request_in_flight.is_none();
     let engine_busy = matches!(view.engine, EngineState::Ready { idle: false, .. });
     let stop_enabled = engine_busy && !view.input.stopping;
+    let conflict = view.input.conflict.then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child("同一张卡的草稿刚刚更新")
+            .child(
+                Button::new(("conversation-draft-keep", cx.entity_id()))
+                    .small()
+                    .child("保留我的输入")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.input.conflict = false;
+                        sync_editor(view, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(("conversation-draft-received", cx.entity_id()))
+                    .small()
+                    .child("使用收到的草稿")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(draft) = &view.input.authority {
+                            view.input.draft = ConversationInput::editor(
+                                draft.text.clone(),
+                                view.input.focus.clone(),
+                                &view.skin,
+                                cx,
+                            );
+                        }
+                        view.input.conflict = false;
+                        cx.notify();
+                    })),
+            )
+    });
     let hint = view.input.notice.unwrap_or(match view.input.state {
         InputState::WaitingAnswer => "等待回答",
         InputState::Running => "正在处理",
@@ -233,6 +377,7 @@ pub(super) fn render(
         .border_t_1()
         .border_color(rgba(colors.border))
         .bg(rgba(colors.background))
+        .children(conflict)
         .child(
             div()
                 .h(px(57.))

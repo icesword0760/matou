@@ -2,6 +2,8 @@ use matou_native_core::fork_source::{ForkDisabledReason, RestoreFailure};
 use matou_native_desktop::conversation_view::ConversationView;
 #[cfg(feature = "conversation-fake")]
 use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring};
+#[cfg(feature = "conversation-fake")]
+use matou_native_runtime::protocol::ConversationUpdate;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -7689,6 +7691,8 @@ impl Workspace {
                 }
                 self.transport_connected = matches!(phase, ConnectionPhase::Ready);
                 if !self.transport_connected {
+                    #[cfg(feature = "conversation-fake")]
+                    self.conversation.disconnect(cx);
                     self.cancel_pending_card_sort(cx);
                     if matches!(self.dialog, Some(TabDialog::EndStorageProcess { .. })) {
                         self.close_dialog(window, cx);
@@ -8711,6 +8715,34 @@ impl Workspace {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
+            #[cfg(feature = "conversation-fake")]
+            Event::Conversation { card_id, update } => {
+                if self.graph_node(&card_id).is_some() {
+                    match update {
+                        ConversationUpdate::Mode(mode) => {
+                            let requested = self.conversation.update_mode(&card_id, mode);
+                            if mode == ConversationMode::Conversation {
+                                self.mount_conversation(&card_id, cx);
+                            }
+                            if requested && self.active_level_focus() == Some(card_id.as_str()) {
+                                self.close_settings(window, cx);
+                            } else {
+                                self.sync_terminal_input(window, cx);
+                            }
+                        }
+                        ConversationUpdate::Error { ref message, .. }
+                            if self.conversation.reject_mode_change(&card_id)
+                                || self.conversation.visible_view(&card_id).is_none() =>
+                        {
+                            self.show_error_toast(message.clone(), cx);
+                        }
+                        update => self.conversation.apply(&card_id, update, cx),
+                    }
+                    cx.notify();
+                }
+            }
+            #[cfg(not(feature = "conversation-fake"))]
+            Event::Conversation { .. } => {}
             Event::History(reply) => self.apply_history(reply, window, cx),
             Event::SearchResults {
                 session_id,
@@ -9034,15 +9066,10 @@ impl Workspace {
 
     #[cfg(feature = "conversation-fake")]
     fn mount_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
-        let cwd = self
-            .graph_node(id)
-            .and_then(|node| node["cwd"].as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
         let skin = self.skin().clone();
-        let surface = self
-            .conversation
-            .mount(self.data_root.as_deref(), id, &cwd, skin, cx);
+        let surface =
+            self.conversation
+                .mount(&self.commands, self.runtime_generation, id, skin, cx);
         let parent = cx.weak_entity();
         surface.update(cx, |view, _| {
             view.open_settings = Some(std::rc::Rc::new(move |window, cx| {
@@ -9065,7 +9092,7 @@ impl Workspace {
         &mut self,
         id: &str,
         mode: ConversationMode,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_read_only() || self.active_level_focus() != Some(id) || self.settings.is_none() {
@@ -9081,11 +9108,10 @@ impl Workspace {
             );
             return;
         }
-        if let Err(error) = self
+        if !self
             .conversation
-            .set_mode(self.data_root.as_deref(), id, mode)
+            .change_mode(&self.commands, self.runtime_generation, id, mode)
         {
-            eprintln!("Save conversation mode: {error}");
             self.show_error_toast(
                 self.locale
                     .text(
@@ -9097,10 +9123,33 @@ impl Workspace {
             );
             return;
         }
-        if mode == ConversationMode::Conversation {
-            self.mount_conversation(id, cx);
-        }
-        self.close_settings(window, cx);
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn open_conversation_history(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let skin = self.skin().clone();
+        let view = self
+            .conversation
+            .mount(&self.commands, self.runtime_generation, id, skin, cx);
+        self.conversation.open_history(id);
+        let workspace = cx.weak_entity();
+        let card = id.to_owned();
+        view.update(cx, |view, cx| {
+            view.history_open = true;
+            view.history_return = Some(Rc::new(move |window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.conversation.close_history(&card);
+                    workspace.sync_terminal_input(window, cx);
+                    if let Some(terminal) = workspace.terminals.get(&card) {
+                        window.focus(&terminal.read(cx).focus);
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+        });
+        self.sync_terminal_input(window, cx);
+        cx.notify();
     }
 
     fn refresh_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9112,12 +9161,8 @@ impl Workspace {
                 .filter_map(|node| node["sessionId"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
             for id in live_cards {
-                let mode = self.conversation.load(self.data_root.as_deref(), &id);
-                if mode == ConversationMode::Conversation
-                    && self.conversation.visible_view(&id).is_none()
-                {
-                    self.mount_conversation(&id, cx);
-                }
+                self.conversation
+                    .inspect(&self.commands, self.runtime_generation, &id);
             }
         }
         let nodes = session_levels::nodes(&self.graph);
@@ -11052,6 +11097,24 @@ impl Workspace {
             },
             cx,
         );
+        #[cfg(feature = "conversation-fake")]
+        let conversation_history = self
+            .graph_node(id)
+            .filter(|node| card_history_provider(node) == Some("claude-code"))
+            .map(|_| {
+                let id = id.to_owned();
+                let label = self
+                    .locale
+                    .text("查看会话记录", "View conversation history");
+                div()
+                    .id("conversation-history-from-terminal")
+                    .cursor_pointer()
+                    .text_color(rgba(palette.workspace.accent))
+                    .child(ui_text(label))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_conversation_history(&id, window, cx);
+                    }))
+            });
         let reason = match notice.code {
             HistoryGapCode::MissingSegment => self.locale.text(
                 "部分终端记录文件缺失。",
@@ -11089,6 +11152,16 @@ impl Workspace {
                                 .text("部分历史未能恢复", "Some history was not restored"),
                         ))
                         .child(details)
+                        .children({
+                            #[cfg(feature = "conversation-fake")]
+                            {
+                                conversation_history
+                            }
+                            #[cfg(not(feature = "conversation-fake"))]
+                            {
+                                None::<Stateful<Div>>
+                            }
+                        })
                         .child(close),
                 )
                 .when(notice.expanded, |banner| {
@@ -28895,10 +28968,10 @@ mod conversation_workspace_tests {
         app: &mut TestAppContext,
         root: &std::path::Path,
         card: &str,
-    ) -> WindowHandle<Workspace> {
+    ) -> (WindowHandle<Workspace>, impl Fn() -> Vec<Command> + use<>) {
         let (_events, incoming) = async_channel::unbounded();
-        let (commands, _) = RuntimeCommands::recording_for_test();
-        app.add_window(|window, cx| {
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let host = app.add_window(|window, cx| {
             let mut view = Workspace::with_launch_options(commands, incoming, window, cx, None);
             view.data_root = Some(root.to_path_buf());
             view.hierarchy = Some(
@@ -28941,10 +29014,39 @@ mod conversation_workspace_tests {
             view.restore_geometry = false;
             view.focus_follow_until = None;
             view
-        })
+        });
+        (host, drain)
     }
 
-    fn setting(app: &mut TestAppContext, host: WindowHandle<Workspace>, index: usize) {
+    fn confirm_mode(
+        app: &mut TestAppContext,
+        host: WindowHandle<Workspace>,
+        card: &str,
+        mode: ConversationMode,
+    ) {
+        host.update(app, |view, window, cx| {
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::Mode(mode),
+                    },
+                },
+                window,
+                cx,
+            );
+        }).unwrap();
+    }
+
+    fn setting(
+        app: &mut TestAppContext,
+        host: WindowHandle<Workspace>,
+        card: &str,
+        index: usize,
+        drain: &impl Fn() -> Vec<Command>,
+    ) -> ConversationMode {
+        use matou_native_runtime::protocol::ConversationAction;
         host.update(app, |view, window, cx| {
             view.toggle_settings(window, cx);
             view.settings
@@ -28960,7 +29062,19 @@ mod conversation_workspace_tests {
         let mut visual = VisualTestContext::from_window(host.into(), app);
         visual.update(|window, cx| window.draw(cx).clear());
         visual.simulate_keystrokes("enter");
+        let mode = drain().into_iter().find_map(|command| match command {
+            Command::Conversation { card_id, action: ConversationAction::SetMode { mode } } => {
+                assert_eq!(card_id, card);
+                Some(mode)
+            }
+            _ => None,
+        }).expect("settings send the card mode to the runtime");
+        assert_eq!(mode, if index == 0 { ConversationMode::Terminal } else { ConversationMode::Conversation });
+        host.update(app, |view, _, _| assert!(view.settings.is_some())).unwrap();
+        confirm_mode(app, host, card, mode);
+        let mut visual = VisualTestContext::from_window(host.into(), app);
         visual.update(|window, cx| window.draw(cx).clear());
+        mode
     }
 
     #[::core::prelude::v1::test]
@@ -28973,7 +29087,7 @@ mod conversation_workspace_tests {
             ));
         let card = format!("conversation-{}", uuid::Uuid::new_v4());
         let mut app = TestAppContext::single();
-        let host = open(&mut app, &root, &card);
+        let (host, drain) = open(&mut app, &root, &card);
         let mut visual = VisualTestContext::from_window(host.into(), &app);
         visual.update(|window, cx| window.draw(cx).clear());
         let (terminal, order, bounds) = host
@@ -28984,7 +29098,7 @@ mod conversation_workspace_tests {
             })
             .unwrap();
 
-        setting(&mut app, host, 1);
+        setting(&mut app, host, &card, 1, &drain);
         host.update(&mut app, |view, window, cx| {
             assert!(view.settings.is_none());
             assert_eq!(view.order, order);
@@ -29023,7 +29137,7 @@ mod conversation_workspace_tests {
         })
         .unwrap();
 
-        setting(&mut app, host, 0);
+        setting(&mut app, host, &card, 0, &drain);
         host.update(&mut app, |view, window, cx| {
             assert!(view.conversation_view(&card).is_none());
             assert!(terminal.read(cx).focus.is_focused(window));
@@ -29038,18 +29152,24 @@ mod conversation_workspace_tests {
         })
         .unwrap();
 
-        setting(&mut app, host, 1);
+        let saved = setting(&mut app, host, &card, 1, &drain);
         host.update(&mut app, |view, _, cx| {
             let card_view = view.conversation_view(&card).unwrap().read(cx);
             assert_eq!(card_view.input.draft.read(cx).text, "还没有发送的草稿");
         })
         .unwrap();
-        let restarted = open(&mut app, &root, &card);
+        let (restarted, restored) = open(&mut app, &root, &card);
+        assert!(restored().into_iter().any(|command| matches!(
+            command,
+            Command::Conversation {
+                card_id, action: matou_native_runtime::protocol::ConversationAction::Inspect,
+            } if card_id == card
+        )));
+        confirm_mode(&mut app, restarted, &card, saved);
         restarted
             .update(&mut app, |view, _, _| {
                 assert!(view.conversation_view(&card).is_some());
             })
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

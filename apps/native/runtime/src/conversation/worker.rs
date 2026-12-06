@@ -17,7 +17,7 @@ use super::{
 const POLL_WAIT: Duration = Duration::from_millis(50);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum WorkerCommand {
     Start(StartSpec),
     Send(SendInput),
@@ -49,16 +49,41 @@ pub enum WorkerEvent {
     Error(ControllerError),
 }
 
+enum WorkerRequest {
+    Local(WorkerCommand),
+    CheckedSend {
+        generation: u64,
+        command: WorkerCommand,
+        reply: Sender<Result<SendReceipt, ControllerError>>,
+    },
+}
+
 pub struct WorkerHandle {
-    commands: Sender<WorkerCommand>,
+    commands: Sender<WorkerRequest>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WorkerHandle {
     pub fn send_command(&self, command: WorkerCommand) -> Result<(), ControllerError> {
         self.commands
-            .send(command)
+            .send(WorkerRequest::Local(command))
             .map_err(|_| ControllerError::WorkerGone)
+    }
+
+    pub(crate) fn send_checked(
+        &self,
+        generation: u64,
+        input: SendInput,
+    ) -> Result<Receiver<Result<SendReceipt, ControllerError>>, ControllerError> {
+        let (reply, result) = mpsc::channel();
+        self.commands
+            .send(WorkerRequest::CheckedSend {
+                generation,
+                command: WorkerCommand::Send(input),
+                reply,
+            })
+            .map_err(|_| ControllerError::WorkerGone)?;
+        Ok(result)
     }
 
     pub fn shutdown(&self) -> Result<(), ControllerError> {
@@ -72,7 +97,7 @@ impl WorkerHandle {
 
 pub struct ConversationWorker {
     controller: SessionController,
-    commands: Receiver<WorkerCommand>,
+    commands: Receiver<WorkerRequest>,
     events: Sender<WorkerEvent>,
     card: Arc<CardOwner>,
     published_state: Option<EngineState>,
@@ -143,7 +168,7 @@ impl ConversationWorker {
             }
 
             match self.commands.try_recv() {
-                Ok(command) => self.dispatch(command),
+                Ok(command) => self.dispatch_request(command),
                 Err(TryRecvError::Disconnected) => self.close(),
                 Err(TryRecvError::Empty) if self.controller.can_poll() => {
                     let deadline = Instant::now() + POLL_WAIT;
@@ -155,9 +180,46 @@ impl ConversationWorker {
                     self.wait_for_command(self.command_wait());
                 }
                 Err(TryRecvError::Empty) => match self.commands.recv() {
-                    Ok(command) => self.dispatch(command),
+                    Ok(command) => self.dispatch_request(command),
                     Err(_) => self.close(),
                 },
+            }
+        }
+    }
+
+    fn dispatch_request(&mut self, request: WorkerRequest) {
+        match request {
+            WorkerRequest::Local(command) => self.dispatch(command),
+            WorkerRequest::CheckedSend {
+                generation,
+                command: WorkerCommand::Send(input),
+                reply,
+            } => {
+                // A permission request can arrive after the owner last saw a
+                // ready state. Drain provider events before admitting the write.
+                if self.controller.can_poll() {
+                    self.poll(Duration::ZERO);
+                }
+                let state = *self.controller.state();
+                let result = if generation != self.controller.generation() {
+                    Err(ControllerError::StaleGeneration)
+                } else if !matches!(
+                    state,
+                    EngineState::Ready {
+                        waiting: false,
+                        root_running: false,
+                        ..
+                    }
+                ) {
+                    Err(ControllerError::NotReady(state))
+                } else {
+                    self.controller.send(input)
+                };
+                let _ = reply.send(result);
+                self.publish_state();
+            }
+            WorkerRequest::CheckedSend { .. } => {
+                unreachable!("only Send is dispatched as a checked write")
             }
         }
     }
@@ -257,7 +319,7 @@ impl ConversationWorker {
 
     fn wait_for_command(&mut self, timeout: Duration) {
         match self.commands.recv_timeout(timeout) {
-            Ok(command) => self.dispatch(command),
+            Ok(command) => self.dispatch_request(command),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => self.close(),
         }

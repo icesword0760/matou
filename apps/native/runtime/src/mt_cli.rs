@@ -254,6 +254,12 @@ pub(crate) fn run_with(
                     "identify" => format_identity(value),
                     "list" => format_list(value),
                     "commands" => format_commands(value),
+                    "send" if value["status"].is_string() => match value["status"].as_str() {
+                        Some("Staged") => "已填入对方卡片草稿".into(),
+                        Some("Queued") => "消息已排队".into(),
+                        Some("Delivered") => "消息已提交".into(),
+                        _ => "送达未确认".into(),
+                    },
                     "send" if args.iter().any(|arg| arg == "--enter") => "已发送文本并回车".into(),
                     "send" => "已发送文本".into(),
                     "key" => format!(
@@ -331,36 +337,51 @@ fn request(
                 json!({"target": target, "key": normalize_key(raw)?}),
             );
         }
-        let mode = match (
-            args[1..].iter().any(|arg| arg == "--replace"),
-            args[1..].iter().any(|arg| arg == "--append"),
-        ) {
+        let mut text_parts = Vec::new();
+        let mut params = json!({ "target": target });
+        let mut args = args[1..].iter();
+        let (mut replace, mut append, mut submit) = (false, false, false);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--replace" => replace = true,
+                "--append" => append = true,
+                "--enter" => submit = true,
+                "--json" => {}
+                flag @ ("--generation" | "--draft-version" | "--delivery-id") => {
+                    let value = args
+                        .next()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| usage(format!("{flag} 需要值")))?;
+                    let (field, value) = match flag {
+                        "--generation" => ("generation", json!(value)),
+                        "--delivery-id" => ("deliveryId", json!(value)),
+                        _ => (
+                            "draftVersion",
+                            json!(
+                                value
+                                    .parse::<u64>()
+                                    .map_err(|_| usage("--draft-version 需要非负整数"))?
+                            ),
+                        ),
+                    };
+                    params[field] = value;
+                }
+                text => text_parts.push(text),
+            }
+        }
+        match (replace, append) {
             (true, true) => return Err(usage("--replace 和 --append 不能同时使用")),
-            (true, false) => Some("replace"),
-            (false, true) => Some("append"),
-            (false, false) => None,
-        };
-        let text = args[1..]
-            .iter()
-            .filter(|arg| {
-                !matches!(
-                    arg.as_str(),
-                    "--enter" | "--json" | "--replace" | "--append"
-                )
-            })
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
+            (true, false) => params["mode"] = json!("replace"),
+            (false, true) => params["mode"] = json!("append"),
+            (false, false) => {}
+        }
+        let text = text_parts.join(" ");
         let text = text.trim();
         if text.is_empty() {
             return Err(usage("send 需要发送文本"));
         }
-        let mut params = json!({
-            "target": target, "text": text, "submit": args.iter().any(|arg| arg == "--enter"),
-        });
-        if let Some(mode) = mode {
-            params["mode"] = json!(mode);
-        }
+        params["text"] = json!(text);
+        params["submit"] = json!(submit);
         return client.request("terminal.send-text", params);
     }
     if matches!(command, "create" | "fork" | "remove" | "close") {
@@ -423,7 +444,8 @@ fn json_output_requested(command: &str, args: &[String]) -> bool {
             "--submission-key",
         ],
         "remove" => &["--scope"],
-        "read" | "history" => &["--lines", "--bytes"],
+        "read" | "history" => &["--lines", "--bytes", "--cursor", "--through"],
+        "send" => &["--generation", "--draft-version", "--delivery-id"],
         "commands" => &["--limit"],
         _ => &[],
     };
@@ -910,6 +932,23 @@ fn terminal_request<'a>(
     while let Some(arg) = args.next() {
         let (field, max) = match arg.as_str() {
             "--json" => continue,
+            flag @ ("--cursor" | "--through") if command != "commands" => {
+                let value = args
+                    .next()
+                    .and_then(|value| value.split_once(':'))
+                    .and_then(|(byte, block)| {
+                        Some((byte.parse::<u64>().ok()?, block.parse::<usize>().ok()?))
+                    })
+                    .ok_or_else(|| usage(format!("{flag} 需要 byte:block 格式的游标")))?;
+                let field = if flag == "--cursor" {
+                    "conversationFrom"
+                } else {
+                    "conversationThrough"
+                };
+                params[field] = json!({"byte": value.0, "block": value.1});
+                continue;
+            }
+
             "--lines" if command != "commands" => ("maxLines", 5000),
             "--bytes" if command != "commands" => ("maxBytes", 1024 * 1024),
             "--limit" if command == "commands" => ("limit", 1000),
@@ -1723,10 +1762,11 @@ Usage:
   mt skin check <path.matouskin> [--id <slug>] [--json]  (local, no host connection)
   mt identify [--json]
   mt list [--all] [--json]
-  mt read TARGET [--lines N] [--bytes N] [--json]
-  mt history TARGET [--lines N] [--bytes N] [--json]
+  mt read TARGET [--lines N] [--bytes N] [--cursor BYTE:BLOCK] [--through BYTE:BLOCK] [--json]
+  mt history TARGET [--lines N] [--bytes N] [--cursor BYTE:BLOCK] [--through BYTE:BLOCK] [--json]
   mt commands TARGET [--limit N] [--json]
   mt send TARGET TEXT [--enter] [--replace | --append] [--json]
+      会话界面可加 --generation ID、--draft-version N、--delivery-id ID
   mt key TARGET KEY [--json]
 
   mt create workspace --path PATH [--title TITLE] [--submission-key KEY] [--enter] [--json]
