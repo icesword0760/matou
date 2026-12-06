@@ -7,6 +7,8 @@ pub mod carousel_motion;
 pub mod context_optimizer_settings;
 mod conversation_cards;
 mod conversation_input;
+mod conversation_skin;
+mod conversation_states;
 pub mod conversation_view;
 pub mod dag_canvas;
 pub mod detach_window;

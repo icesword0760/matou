@@ -8,7 +8,6 @@ use gpui_component::{
     Sizable,
     button::{Button, ButtonVariants},
     text::TextView,
-    theme::Theme,
 };
 use matou_native_runtime::conversation::{
     ControllerError, ConversationEvent, EngineState, EventEnvelope, RequestState, Timeline,
@@ -18,6 +17,8 @@ use matou_native_runtime::conversation::{
 use crate::{
     conversation_cards::{self, RequestControls},
     conversation_input::{self, ConversationInput},
+    conversation_skin,
+    conversation_states::{self, ConversationStateView},
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
 
@@ -37,6 +38,10 @@ pub struct ConversationView {
     pub(super) request_scroll: ScrollHandle,
     pub(super) input: ConversationInput,
     pub(super) engine: EngineState,
+    pub(super) history_open: bool,
+    pub(super) retry: Option<Arc<dyn Fn()>>,
+    pub(super) open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub(super) state_surface: Option<ConversationStateView>,
 }
 
 impl ConversationView {
@@ -53,6 +58,10 @@ impl ConversationView {
         Self {
             input: ConversationInput::new(&skin, cx),
             engine: EngineState::Stopped,
+            history_open: false,
+            retry: None,
+            open_settings: None,
+            state_surface: None,
             timeline: Timeline::default(),
             skin,
             follow_tail: true,
@@ -72,6 +81,10 @@ impl ConversationView {
     }
 
     pub fn apply(&mut self, envelope: EventEnvelope, cx: &mut Context<Self>) {
+        if matches!(&envelope.event, ConversationEvent::Error { .. }) {
+            self.state_surface = Some(ConversationStateView::NetworkInterrupted);
+            self.history_open = false;
+        }
         let old_len = self.timeline.items().len();
         let previous_last = self.timeline.items().last().map(|item| item.id.clone());
         let offset = self.list.logical_scroll_top();
@@ -149,8 +162,45 @@ impl ConversationView {
         &self.input.focus
     }
 
+    pub fn set_skin(&mut self, skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) {
+        if Arc::ptr_eq(&self.skin, &skin) {
+            return;
+        }
+        self.skin = skin;
+        self.input.set_skin(&self.skin, cx);
+        for controls in self.request_controls.values() {
+            controls.set_skin(&self.skin, cx);
+        }
+        cx.notify();
+    }
+
+    fn displayed_state(&self) -> Option<ConversationStateView> {
+        if self.history_open {
+            return None;
+        }
+        match self.engine {
+            EngineState::Stopping => self.state_surface,
+            EngineState::Starting | EngineState::Recovering | EngineState::Switching => self
+                .state_surface
+                .or(Some(ConversationStateView::LoadingHistory)),
+            EngineState::StopUnconfirmed => Some(ConversationStateView::StopUnconfirmed),
+            EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
+            _ => self.state_surface.or_else(|| {
+                self.timeline
+                    .items()
+                    .is_empty()
+                    .then_some(ConversationStateView::Empty)
+            }),
+        }
+    }
+
     pub(super) fn set_engine(&mut self, state: EngineState, cx: &mut Context<Self>) {
         self.engine = state;
+        if matches!(state, EngineState::Ready { .. })
+            && self.state_surface == Some(ConversationStateView::NetworkInterrupted)
+        {
+            self.state_surface = None;
+        }
         self.input.sync_engine(state);
         cx.notify();
     }
@@ -171,7 +221,20 @@ impl ConversationView {
                     "没能提交答复，请查看请求是否仍然有效。"
                 };
                 if !self.finish_request(Some(message)) {
-                    self.input.fail_send(self.engine);
+                    if !self.input.fail_send(self.engine) {
+                        self.state_surface =
+                            Some(if matches!(error, ControllerError::UnsupportedMode(_)) {
+                                ConversationStateView::UnsupportedTarget
+                            } else if matches!(
+                                self.engine,
+                                EngineState::Starting | EngineState::Recovering
+                            ) {
+                                ConversationStateView::RecoveryFailed
+                            } else {
+                                ConversationStateView::NetworkInterrupted
+                            });
+                        self.history_open = false;
+                    }
                 }
                 cx.notify();
             }
@@ -234,7 +297,7 @@ impl ConversationView {
                         Button::new(("next-request", cx.entity_id()))
                             .small()
                             .ghost()
-                            .label("其他待答请求")
+                            .child(conversation_skin::label("其他待答请求", self.colors().text))
                             .on_click(
                                 cx.listener(move |view, _, _, cx| {
                                     view.open_request(id.clone(), cx)
@@ -247,7 +310,7 @@ impl ConversationView {
                         Button::new(("close-request", cx.entity_id()))
                             .small()
                             .ghost()
-                            .label("收起请求")
+                            .child(conversation_skin::label("收起请求", self.colors().text))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.pinned_request = None;
                                 cx.notify();
@@ -255,6 +318,11 @@ impl ConversationView {
                     )
                 }),
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn follows_tail(&self) -> bool {
+        self.follow_tail
     }
 
     pub fn set_follow_tail(&mut self, follow: bool) {
@@ -320,10 +388,7 @@ impl ConversationView {
                 )
                 .child(
                     TextView::markdown(item_key, text.clone(), window, cx)
-                        .style(
-                            gpui_component::text::TextViewStyle::default()
-                                .paragraph_gap(rems(0.35)),
-                        )
+                        .style(conversation_skin::markdown_style(&self.skin, cx))
                         .w_full()
                         .min_w_0(),
                 ),
@@ -355,7 +420,10 @@ impl ConversationView {
                                     Button::new(item_key)
                                         .ghost()
                                         .small()
-                                        .label(if expanded { "收起" } else { "详情" })
+                                        .child(conversation_skin::label(
+                                            if expanded { "收起" } else { "详情" },
+                                            colors.text,
+                                        ))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !this.expanded_tools.remove(&id) {
                                                 this.expanded_tools.insert(id.clone());
@@ -370,6 +438,16 @@ impl ConversationView {
                                 .text_color(rgba(colors.muted))
                                 .child(tool_status(*status)),
                         )
+                        .when(!expanded, |panel| {
+                            panel.child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(colors.muted))
+                                    .text_ellipsis()
+                                    .child(detail.input.to_string()),
+                            )
+                        })
                         .when(expanded, |panel| {
                             panel
                                 .child(conversation_text(&detail.input.to_string()))
@@ -427,7 +505,7 @@ impl ConversationView {
                             Button::new(item_key)
                                 .small()
                                 .ghost()
-                                .label("打开")
+                                .child(conversation_skin::label("打开", colors.text))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.open_request(id.clone(), cx)
                                 })),
@@ -441,9 +519,12 @@ impl ConversationView {
 impl Render for ConversationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
-        apply_component_colors(colors, cx);
+        conversation_skin::mount(&self.skin, cx);
         let view = cx.weak_entity();
         let request = self.render_pinned_request(cx);
+        let state = self
+            .displayed_state()
+            .map(|state| conversation_states::render(state, colors, self, cx));
         div()
             .size_full()
             .min_w_0()
@@ -451,12 +532,35 @@ impl Render for ConversationView {
             .flex()
             .flex_col()
             .text_color(rgba(colors.text))
+            .bg(rgba(colors.background))
             .text_size(px(13.))
             .line_height(px(20.))
+            .children(state)
+            .when(self.history_open, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .px(px(10.))
+                        .pt(px(6.))
+                        .child("会话历史")
+                        .child(
+                            Button::new(("conversation-history-return", cx.entity_id()))
+                                .small()
+                                .ghost()
+                                .child(conversation_skin::label("返回", colors.text))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.history_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 list(self.list.clone(), move |index, window, cx| {
                     view.update(cx, |view, cx| {
-                        apply_component_colors(view.colors(), cx);
+                        conversation_skin::mount(&view.skin, cx);
                         view.timeline
                             .items()
                             .get(index)
@@ -501,24 +605,6 @@ fn tool_status(status: Option<ToolStatus>) -> &'static str {
         Some(ToolStatus::Failed) => "未完成",
         Some(ToolStatus::Cancelled) => "已取消",
     }
-}
-
-fn apply_component_colors(colors: SurfaceRolePalette, cx: &mut App) {
-    if !cx.has_global::<Theme>() {
-        // TextView requires the component registry, independent of any window root.
-        gpui_component::init(cx);
-    }
-    let theme = Theme::global_mut(cx);
-    theme.foreground = rgba(colors.text).into();
-    theme.muted_foreground = rgba(colors.muted).into();
-    theme.background = rgba(colors.background).into();
-    theme.border = rgba(colors.border).into();
-    theme.accent = rgba(colors.hover_bg).into();
-    theme.accent_foreground = rgba(colors.text).into();
-    theme.primary = rgba(colors.accent).into();
-    theme.primary_foreground = rgba(colors.accent_text).into();
-    theme.radius = px(colors.radius_sm);
-    theme.shadow = false;
 }
 
 #[cfg(test)]

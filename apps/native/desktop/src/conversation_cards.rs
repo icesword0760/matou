@@ -12,6 +12,7 @@ use matou_native_runtime::conversation::{
 use serde_json::Value;
 
 use crate::{
+    conversation_skin,
     conversation_view::{ConversationView, conversation_text, framed_panel},
     rename_input::RenameInput,
     skin_engine::SurfaceRolePalette,
@@ -75,7 +76,7 @@ impl RequestControls {
     pub(super) fn set_skin(&self, skin: &crate::skin_engine::ResolvedSkin, cx: &mut App) {
         for editor in self.free_text.values().chain(self.editor.iter()) {
             editor.update(cx, |editor, cx| {
-                editor.set_popover_skin(skin);
+                editor.set_dialog_skin(skin);
                 cx.notify();
             });
         }
@@ -362,7 +363,10 @@ pub(super) fn render(
                 .outline()
                 .disabled(!available)
                 .selected(selected)
-                .child(conversation_text(label))
+                .child(conversation_skin::label(
+                    label.to_owned(),
+                    if available { colors.text } else { colors.muted },
+                ))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     act(view, &id, action.clone(), window, cx)
                 }))

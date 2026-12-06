@@ -8,6 +8,7 @@ use matou_native_runtime::conversation::{
 };
 
 use crate::{
+    conversation_skin,
     conversation_view::ConversationView,
     rename_input::RenameInput,
     skin_engine::{ResolvedSkin, SurfaceRolePalette},
@@ -170,16 +171,42 @@ pub(super) fn render(
     let send_button = Button::new(SharedString::from(format!("{key}:send")))
         .small()
         .primary()
-        .label("发送")
+        .child(conversation_skin::label(
+            "发送",
+            if send_enabled {
+                colors.accent_text
+            } else {
+                colors.muted
+            },
+        ))
         .disabled(!send_enabled)
         .on_click(cx.listener(|view, _, _, cx| send(view, cx)));
+    let resume = (view.engine == EngineState::Stopped && view.retry.is_some()).then(|| {
+        Button::new(("resume-conversation", cx.entity_id()))
+            .small()
+            .child(conversation_skin::label("恢复会话", colors.text))
+            .on_click(cx.listener(|view, _, _, _| {
+                if view.engine == EngineState::Stopped
+                    && let Some(retry) = &view.retry
+                {
+                    retry();
+                }
+            }))
+    });
     let stop_button = Button::new(SharedString::from(format!("{key}:stop")))
         .small()
-        .label(if view.input.stopping {
-            "正在停止"
-        } else {
-            "停止"
-        })
+        .child(conversation_skin::label(
+            if view.input.stopping {
+                "正在停止"
+            } else {
+                "停止"
+            },
+            if stop_enabled {
+                colors.text
+            } else {
+                colors.muted
+            },
+        ))
         .disabled(!stop_enabled)
         .on_click(cx.listener(|view, _, _, cx| {
             if view.input.stopping || !matches!(view.engine, EngineState::Ready { idle: false, .. })
@@ -271,6 +298,7 @@ pub(super) fn render(
                         .when(engine_busy || view.input.stopping, |row| {
                             row.child(stop_button)
                         })
+                        .children(resume)
                         .child(send_button),
                 ),
         )

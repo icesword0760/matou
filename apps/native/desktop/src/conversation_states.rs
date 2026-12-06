@@ -1,0 +1,235 @@
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+};
+
+use crate::{
+    conversation_skin,
+    conversation_view::{ConversationView, framed_panel},
+    skin_engine::SurfaceRolePalette,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConversationStateView {
+    Empty,
+    LoadingHistory,
+    UnsupportedTarget,
+    NetworkInterrupted,
+    StopUnconfirmed,
+    RecoveryFailed,
+    BackfillFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    FocusComposer,
+    Settings,
+    Retry,
+    History,
+}
+
+struct Copy {
+    title: &'static str,
+    reason: &'static str,
+    next: Next,
+    label: &'static str,
+}
+
+impl ConversationStateView {
+    fn copy(self) -> Copy {
+        let (title, reason, next, label) = match self {
+            Self::Empty => (
+                "还没有消息",
+                "发送第一条消息开始会话。",
+                Next::FocusComposer,
+                "输入消息",
+            ),
+            Self::LoadingHistory => (
+                "正在准备会话",
+                "会话或历史正在加载。加载期间仍可编辑草稿。",
+                Next::History,
+                "查看已加载历史",
+            ),
+            Self::UnsupportedTarget => (
+                "当前目标暂不支持会话界面",
+                "这个会话目标尚未提供界面所需的交互。可在会话卡片设置里切回终端。",
+                Next::Settings,
+                "打开会话卡片设置",
+            ),
+            Self::NetworkInterrupted => (
+                "会话连接已断开",
+                "已收到的对话仍在卡片里。检查连接后可以手动恢复。",
+                Next::Retry,
+                "手动恢复",
+            ),
+            Self::StopUnconfirmed => (
+                "停止尚未确认",
+                "会话尚未确认退出，暂时无法发送。可先查看历史，等待停止确认。",
+                Next::History,
+                "查看历史",
+            ),
+            Self::RecoveryFailed => (
+                "会话恢复失败",
+                "会话暂时无法恢复。草稿和已收到的对话仍可查看。",
+                Next::Retry,
+                "重试恢复",
+            ),
+            Self::BackfillFailed => (
+                "部分历史没能写回终端",
+                "这一段对话仍保存在会话界面。",
+                Next::History,
+                "在会话界面查看完整历史",
+            ),
+        };
+        Copy {
+            title,
+            reason,
+            next,
+            label,
+        }
+    }
+}
+
+fn act(
+    next: Next,
+    view: &mut ConversationView,
+    window: &mut Window,
+    cx: &mut Context<ConversationView>,
+) {
+    match next {
+        Next::FocusComposer => window.focus(&view.input.focus),
+        Next::History => {
+            view.history_open = true;
+            view.set_follow_tail(false);
+            cx.notify();
+        }
+        Next::Settings => {
+            if let Some(open) = &view.open_settings {
+                open(window, cx);
+            }
+        }
+        Next::Retry => {
+            if let Some(retry) = &view.retry {
+                retry();
+            }
+        }
+    }
+}
+
+pub(super) fn render(
+    state: ConversationStateView,
+    colors: SurfaceRolePalette,
+    view: &ConversationView,
+    cx: &mut Context<ConversationView>,
+) -> Div {
+    let copy = state.copy();
+    let key = format!("conversation-state:{:?}", cx.entity_id());
+    let primary = Button::new(SharedString::from(format!("{key}:next")))
+        .small()
+        .primary()
+        .child(conversation_skin::label(copy.label, colors.accent_text))
+        .on_click(cx.listener(move |view, _, window, cx| act(copy.next, view, window, cx)));
+    let allow_next = match copy.next {
+        Next::Settings => view.open_settings.is_some(),
+        Next::Retry => {
+            view.retry.is_some()
+                && !matches!(
+                    view.engine,
+                    matou_native_runtime::conversation::EngineState::Stopping
+                )
+        }
+        _ => true,
+    };
+    div().p(px(10.)).min_w_0().child(
+        framed_panel(colors)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(copy.title))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(rgba(colors.muted))
+                    .child(copy.reason),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .when(allow_next, |row| row.child(primary))
+                    .when(
+                        copy.next != Next::History && state != ConversationStateView::Empty,
+                        |row| {
+                            row.child(
+                                Button::new(SharedString::from(format!("{key}:history")))
+                                    .small()
+                                    .child(conversation_skin::label("查看历史", colors.text))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        act(Next::History, view, window, cx)
+                                    })),
+                            )
+                        },
+                    ),
+            ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn conversation_states_identify_the_failure_and_offer_a_next_step() {
+        let states = [
+            ConversationStateView::Empty,
+            ConversationStateView::LoadingHistory,
+            ConversationStateView::UnsupportedTarget,
+            ConversationStateView::NetworkInterrupted,
+            ConversationStateView::StopUnconfirmed,
+            ConversationStateView::RecoveryFailed,
+            ConversationStateView::BackfillFailed,
+        ];
+        for state in states {
+            let copy = state.copy();
+            assert!(!copy.title.is_empty() && !copy.reason.is_empty() && !copy.label.is_empty());
+        }
+        assert_ne!(
+            ConversationStateView::StopUnconfirmed.copy().reason,
+            ConversationStateView::RecoveryFailed.copy().reason
+        );
+        assert_eq!(
+            ConversationStateView::BackfillFailed.copy().next,
+            Next::History
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_states_backfill_history_does_not_request_engine_recovery() {
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            view.retry = Some(Arc::new(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }));
+            view.state_surface = Some(ConversationStateView::BackfillFailed);
+            view
+        });
+        host.update(&mut cx, |view, window, cx| {
+            act(
+                ConversationStateView::BackfillFailed.copy().next,
+                view,
+                window,
+                cx,
+            );
+            assert!(view.history_open);
+            assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        })
+        .unwrap();
+    }
+}
