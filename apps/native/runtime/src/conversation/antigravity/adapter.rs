@@ -13,10 +13,11 @@ use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client, Error as AcpError, UntypedMessage,
     schema::ProtocolVersion,
     v1::{
-        ConnectionTo,
+        ConnectionTo, Responder,
         schema::{
-            ContentBlock, Implementation, InitializeRequest, InitializeResponse, PromptRequest,
-            PromptResponse, SessionNotification, StopReason, TextContent,
+            CLIENT_METHOD_NAMES, ClientCapabilities, ContentBlock, ElicitationCapabilities,
+            ElicitationFormCapabilities, Implementation, InitializeRequest, InitializeResponse,
+            PromptRequest, PromptResponse, SessionNotification, StopReason, TextContent,
         },
     },
 };
@@ -29,6 +30,7 @@ use crate::conversation::{
 };
 
 use super::{
+    interactions::Interactions,
     protocol::{AcpDiagnostic, OpenedSession, open_session},
     session::{History, Session},
 };
@@ -46,6 +48,7 @@ pub struct AntigravityAdapter {
     worker: Option<ConnectionThread>,
     session: Option<Session>,
     history: History,
+    interactions: Interactions,
     diagnostics: VecDeque<AcpDiagnostic>,
     terminal_error: Option<AdapterError>,
     ready_pending: bool,
@@ -66,6 +69,7 @@ impl AntigravityAdapter {
             worker: None,
             session: None,
             history: History::default(),
+            interactions: Interactions::default(),
             diagnostics: VecDeque::new(),
             terminal_error: None,
             ready_pending: false,
@@ -218,7 +222,12 @@ impl AntigravityAdapter {
     }
 
     fn validate_answer(&self, meta: &EventMeta) -> Result<(), AdapterError> {
-        if meta.generation != self.spec.generation {
+        if meta.generation != self.spec.generation
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.generation != meta.generation)
+        {
             return Err(stale_generation());
         }
         if meta.provider != self.spec.provider
@@ -230,6 +239,9 @@ impl AntigravityAdapter {
                 "ACP answer targets another session",
                 false,
             ));
+        }
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
         }
         Ok(())
     }
@@ -243,6 +255,28 @@ impl AntigravityAdapter {
         match message {
             WireEvent::Failed(error) => return Err(error),
             WireEvent::Unmapped(message) => self.retain_diagnostic(message),
+            WireEvent::Request(message, responder) => {
+                if responder.cancellation().is_cancelled() {
+                    let _ = responder.respond_with_error(AcpError::request_cancelled());
+                    return Ok(());
+                }
+                let id = self
+                    .session
+                    .as_ref()
+                    .filter(|session| session.is_opened())
+                    .map(Session::id);
+                match self.interactions.register(id, &message, responder) {
+                    Ok(event) => events.push(event),
+                    Err(error) => {
+                        self.retain_diagnostic(message);
+                        events.push(ConversationEvent::Error {
+                            code: error.code,
+                            message: error.message,
+                            retryable: error.retryable,
+                        });
+                    }
+                }
+            }
             WireEvent::Notification(message) => {
                 let handled = self.session.as_mut().is_some_and(|session| {
                     if message.method() != "session/update"
@@ -253,6 +287,10 @@ impl AntigravityAdapter {
                             != Some(session.id())
                     {
                         return false;
+                    }
+                    let update = &message.params()["update"];
+                    if update["sessionUpdate"] == "available_commands_update" {
+                        return session.update_commands(update);
                     }
                     serde_json::from_value::<SessionNotification>(message.params().clone())
                         .is_ok_and(|notification| session.update(notification.update, &mut events))
@@ -267,6 +305,7 @@ impl AntigravityAdapter {
                         WireEvent::Opened => session.opened(&mut events),
                         WireEvent::PromptStarted(text) => session.begin_prompt(text, &mut events),
                         WireEvent::PromptFinished(reason) => {
+                            self.interactions.expire(true, &mut events);
                             session.finish_prompt(reason, &mut events)
                         }
                         _ => unreachable!("non-session events handled above"),
@@ -300,6 +339,7 @@ enum BridgeCommand {
 enum WireEvent {
     Notification(UntypedMessage),
     Unmapped(UntypedMessage),
+    Request(UntypedMessage, Responder),
     Opened,
     PromptStarted(String),
     PromptFinished(Result<StopReason, AdapterError>),
@@ -382,6 +422,12 @@ async fn run_connection(
         )
         .on_receive_request(
             async move |message: UntypedMessage, responder, _| {
+                if message.method() == CLIENT_METHOD_NAMES.session_request_permission
+                    || message.method() == CLIENT_METHOD_NAMES.elicitation_create
+                {
+                    let _ = requests.send(WireEvent::Request(message, responder));
+                    return Ok(());
+                }
                 let _ = requests.send(WireEvent::Unmapped(message));
                 responder.respond_with_error(AcpError::method_not_found())
             },
@@ -479,8 +525,12 @@ async fn initialize_agent(
     connection: &ConnectionTo<Agent>,
     timeout: Duration,
 ) -> Result<InitializeResponse, AdapterError> {
-    let request = InitializeRequest::new(ProtocolVersion::V1)
-        .client_info(Implementation::new("matou", env!("CARGO_PKG_VERSION")));
+    let request =
+        InitializeRequest::new(ProtocolVersion::V1)
+            .client_info(Implementation::new("matou", env!("CARGO_PKG_VERSION")))
+            .client_capabilities(ClientCapabilities::new().elicitation(
+                ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+            ));
     let response = tokio::time::timeout(timeout, connection.send_request(request).block_task())
         .await
         .map_err(|_| failure("initialize_timeout", "ACP initialization timed out", true))?
@@ -553,26 +603,26 @@ impl Adapter for AntigravityAdapter {
     fn answer_approval(
         &mut self,
         meta: &EventMeta,
-        _id: &str,
-        _decision: ApprovalDecision,
+        id: &str,
+        decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
         self.validate_answer(meta)?;
-        Err(AdapterError::unsupported("ACP permission answer"))
+        self.interactions.approval(id, decision)
     }
 
     fn answer_question(
         &mut self,
         meta: &EventMeta,
-        _id: &str,
-        _answers: Vec<QuestionAnswer>,
+        id: &str,
+        answers: Vec<QuestionAnswer>,
     ) -> Result<(), AdapterError> {
         self.validate_answer(meta)?;
-        Err(AdapterError::unsupported("ACP question answer"))
+        self.interactions.form(id, Some(answers))
     }
 
-    fn cancel_question(&mut self, meta: &EventMeta, _id: &str) -> Result<(), AdapterError> {
+    fn cancel_question(&mut self, meta: &EventMeta, id: &str) -> Result<(), AdapterError> {
         self.validate_answer(meta)?;
-        Err(AdapterError::unsupported("ACP question cancellation"))
+        self.interactions.form(id, None)
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
@@ -610,6 +660,7 @@ impl Adapter for AntigravityAdapter {
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown()?;
         }
+        self.interactions = Interactions::default();
         if let Some(session) = self.session.take() {
             self.history = session.into_history();
         }
@@ -633,6 +684,7 @@ impl Adapter for AntigravityAdapter {
         {
             envelopes.push(session.envelope(ConversationEvent::Ready));
         }
+        self.expire_interactions(false, &mut envelopes);
         let deadline = Instant::now() + timeout.min(MAX_POLL_WAIT);
         for index in 0..MAX_POLL_FRAMES {
             let wait = if index == 0 && envelopes.is_empty() {
@@ -651,6 +703,7 @@ impl Adapter for AntigravityAdapter {
                 Err(RecvTimeoutError::Disconnected) => Err(worker_gone("ACP worker exited")),
             };
             if let Err(error) = result {
+                self.expire_interactions(true, &mut envelopes);
                 self.terminal_error = Some(error.clone());
                 if envelopes.is_empty() {
                     return Err(error);
@@ -661,7 +714,18 @@ impl Adapter for AntigravityAdapter {
                 break;
             }
         }
+        self.expire_interactions(false, &mut envelopes);
         Ok(envelopes)
+    }
+}
+
+impl AntigravityAdapter {
+    fn expire_interactions(&mut self, all: bool, envelopes: &mut Vec<EventEnvelope>) {
+        if let Some(session) = &mut self.session {
+            let mut events = Vec::new();
+            self.interactions.expire(all, &mut events);
+            envelopes.extend(events.into_iter().map(|event| session.envelope(event)));
+        }
     }
 }
 

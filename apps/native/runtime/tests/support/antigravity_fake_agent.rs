@@ -28,6 +28,7 @@ pub fn run_child_if_requested() {
     let scenario = args.next().unwrap();
     let mode = scenario.clone();
     let recovery = scenario.clone();
+    let prompt_mode = scenario.clone();
     if scenario == "exit" {
         std::process::exit(7);
     }
@@ -71,6 +72,16 @@ pub fn run_child_if_requested() {
                     async move |request: InitializeRequest, responder, _| {
                         assert_eq!(request.protocol_version, ProtocolVersion::V1);
                         assert_eq!(request.client_info.unwrap().name, "matou");
+                        if scenario == "forms" {
+                            assert!(
+                                request
+                                    .client_capabilities
+                                    .elicitation
+                                    .unwrap()
+                                    .form
+                                    .is_some()
+                            );
+                        }
                         if scenario == "no-initialize" {
                             std::future::pending::<()>().await;
                         }
@@ -109,6 +120,9 @@ pub fn run_child_if_requested() {
                         } else {
                             "fake-session"
                         };
+                        if mode == "catalog" {
+                            send_mixed_catalog(&cx, &id.into())?;
+                        }
                         if mode == "live" {
                             send_catalog(&cx, &id.into(), true)?;
                         }
@@ -119,25 +133,54 @@ pub fn run_child_if_requested() {
                 .on_receive_request(
                     async move |request: PromptRequest, responder, cx| {
                         assert_eq!(request.session_id.0.as_ref(), "fake-session");
-                        assert_eq!(request.prompt, vec![text("local fixture input")]);
-                        send_live_updates(&cx, &request.session_id)?;
-                        responder.respond(PromptResponse::new(StopReason::EndTurn))?;
-                        cx.spawn({
-                            let cx = cx.clone();
-                            async move {
-                                let unknown = UntypedMessage::new(
-                                    "_fixture/request",
-                                    json!({"sample":true}),
-                                )?;
-                                let error =
-                                    cx.send_request(unknown).block_task().await.unwrap_err();
-                                assert_eq!(
-                                    error.code,
-                                    agent_client_protocol::ErrorCode::METHOD_NOT_FOUND
-                                );
-                                update(&cx, &request.session_id, finished_command())
+                        match prompt_mode.as_str() {
+                            "permissions" => {
+                                assert_eq!(request.prompt, vec![text("local fixture input")]);
+                                cx.spawn({
+                                    let cx = cx.clone();
+                                    async move {
+                                        responder.respond(
+                                            permission_round(&cx, &request.session_id).await?,
+                                        )
+                                    }
+                                })
                             }
-                        })
+                            "forms" => cx.spawn({
+                                let cx = cx.clone();
+                                async move {
+                                    responder.respond(form_round(&cx, &request.session_id).await?)
+                                }
+                            }),
+                            "catalog" => {
+                                assert_eq!(request.prompt, vec![text("/search release notes")]);
+                                send_catalog(&cx, &request.session_id, false)?;
+                                responder.respond(PromptResponse::new(StopReason::EndTurn))
+                            }
+                            _ => {
+                                assert_eq!(request.prompt, vec![text("local fixture input")]);
+                                send_live_updates(&cx, &request.session_id)?;
+                                responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                                cx.spawn({
+                                    let cx = cx.clone();
+                                    async move {
+                                        let unknown = UntypedMessage::new(
+                                            "_fixture/request",
+                                            json!({"sample":true}),
+                                        )?;
+                                        let error = cx
+                                            .send_request(unknown)
+                                            .block_task()
+                                            .await
+                                            .unwrap_err();
+                                        assert_eq!(
+                                            error.code,
+                                            agent_client_protocol::ErrorCode::METHOD_NOT_FOUND
+                                        );
+                                        update(&cx, &request.session_id, finished_command())
+                                    }
+                                })
+                            }
+                        }
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -194,6 +237,131 @@ pub fn run_child_if_requested() {
         )
         .unwrap();
     std::process::exit(0);
+}
+
+fn permission(id: &SessionId, tool: &'static str) -> RequestPermissionRequest {
+    RequestPermissionRequest::new(
+        id.clone(),
+        ToolCallUpdate::new(
+            tool,
+            ToolCallUpdateFields::new()
+                .title("Fixture action")
+                .raw_input(json!({"item": tool})),
+        ),
+        vec![
+            PermissionOption::new(
+                "provider/allow:once",
+                "Run once",
+                PermissionOptionKind::AllowOnce,
+            ),
+            PermissionOption::new(
+                "provider/deny:once",
+                "Reject once",
+                PermissionOptionKind::RejectOnce,
+            ),
+        ],
+    )
+}
+
+async fn permission_round(
+    cx: &ConnectionTo<Client>,
+    id: &SessionId,
+) -> agent_client_protocol::Result<PromptResponse> {
+    // The hook-only tool is already done. The other three are actual ACP requests,
+    // including one with the same title and tool ID as the completed update.
+    for tool in ["hook-only", "allow"] {
+        update(
+            cx,
+            id,
+            SessionUpdate::ToolCall(
+                ToolCall::new(tool, "Fixture action").status(ToolCallStatus::Completed),
+            ),
+        )?;
+    }
+    // Send the requests concurrently so responding to one never releases another.
+    let allow = cx.send_request(permission(id, "allow")).block_task();
+    let deny = cx.send_request(permission(id, "deny")).block_task();
+    let cancel = cx.send_request(permission(id, "cancel")).block_task();
+    let expired = cx.send_request(permission(id, "expired"));
+    for (reply, expected) in [
+        (allow.await?, "provider/allow:once"),
+        (deny.await?, "provider/deny:once"),
+    ] {
+        let RequestPermissionOutcome::Selected(selected) = reply.outcome else {
+            panic!("expected selected option");
+        };
+        assert_eq!(selected.option_id.0.as_ref(), expected);
+    }
+    assert_eq!(cancel.await?.outcome, RequestPermissionOutcome::Cancelled);
+    expired.cancel()?;
+    let error = expired.block_task().await.unwrap_err();
+    assert_eq!(
+        error.code,
+        agent_client_protocol::Error::request_cancelled().code
+    );
+    Ok(PromptResponse::new(StopReason::EndTurn))
+}
+
+async fn form_round(
+    cx: &ConnectionTo<Client>,
+    id: &SessionId,
+) -> agent_client_protocol::Result<PromptResponse> {
+    let schema: ElicitationSchema = serde_json::from_value(json!({
+        "type": "object",
+        "required": ["route", "notes"],
+        "properties": {
+            "route": {"type":"string","oneOf":[{"const":"path-A","title":"Path A"},{"const":"path-B","title":"Path B"}]},
+            "extras": {"type":"array","items":{"type":"string","enum":["one","two"]}},
+            "notes": {"type":"string","minLength":2},
+            "optional": {"type":"string"}
+        }
+    })).unwrap();
+    let form = |schema| {
+        CreateElicitationRequest::new(
+            ElicitationFormMode::new(ElicitationSessionScope::new(id.clone()), schema),
+            "Choose local fixture options",
+        )
+    };
+    let result = cx.send_request(form(schema.clone())).block_task().await?;
+    assert_eq!(
+        json!(result),
+        json!({"action":"accept","content":{
+            "route":"path-B","extras":["two","one"],"notes":"中文"
+        }})
+    );
+    let result = cx.send_request(form(schema)).block_task().await?;
+    assert_eq!(result.action, ElicitationAction::Cancel);
+    let unknown = ElicitationSchema::new().property(
+        "supplier",
+        ElicitationPropertySchema::Other(OtherElicitationPropertySchema::new(
+            "future",
+            Default::default(),
+        )),
+        false,
+    );
+    let error = cx
+        .send_request(form(unknown))
+        .block_task()
+        .await
+        .unwrap_err();
+    assert_eq!(error.data, Some(json!("unsupported")));
+    Ok(PromptResponse::new(StopReason::EndTurn))
+}
+
+fn send_mixed_catalog(
+    cx: &ConnectionTo<Client>,
+    id: &SessionId,
+) -> agent_client_protocol::Result<()> {
+    cx.send_notification(UntypedMessage::new("session/update", json!({
+        "sessionId":id,
+        "update":{"sessionUpdate":"available_commands_update","availableCommands":[
+            {"name":"compact","description":"Compact"},
+            {"name":"search","description":"Search","input":{"hint":"Query"}},
+            {"name":"vendor","description":"Future command","input":{"type":"structured","fields":[]}},
+            {"name":"invalid name","description":"Invalid command"},
+            {"name":"search","description":"Duplicate"}
+        ]}
+    }))?)
 }
 
 fn capabilities(scenario: &str) -> AgentCapabilities {
@@ -317,11 +485,15 @@ fn send_history(cx: &ConnectionTo<Client>, id: &SessionId) -> agent_client_proto
 }
 
 pub fn run_tests(tests: &[(&str, fn())]) {
+    let mut passed = 0;
     for (name, test) in tests {
         print!("test {name} ... ");
         io::stdout().flush().unwrap();
-        test();
-        println!("ok");
+        if std::panic::catch_unwind(test).is_ok() {
+            passed += 1;
+            println!("ok");
+        }
     }
-    println!("{} passed", tests.len());
+    println!("{passed}/{} passed", tests.len());
+    assert_eq!(passed, tests.len());
 }

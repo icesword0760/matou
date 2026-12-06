@@ -84,6 +84,10 @@ impl Session {
         &self.meta.session_id
     }
 
+    pub fn is_opened(&self) -> bool {
+        self.opening.is_none()
+    }
+
     pub fn into_history(self) -> History {
         self.history
     }
@@ -153,20 +157,46 @@ impl Session {
         events.push(Event::TurnEnded { turn_id, reason });
     }
 
-    pub fn update(&mut self, update: SessionUpdate, events: &mut Vec<Event>) -> bool {
-        if let SessionUpdate::AvailableCommandsUpdate(commands) = update {
-            self.commands = commands
-                .available_commands
-                .into_iter()
-                .filter(|command| !command.name.trim().is_empty())
-                .map(|command| CommandDescriptor {
-                    name: command.name,
-                    description: command.description,
+    pub fn update_commands(&mut self, update: &Value) -> bool {
+        // ACP's typed decoder treats malformed or unknown command input as absent.
+        // Read the original entries so a structured command never becomes clickable.
+        let Some(entries) = update["availableCommands"].as_array() else {
+            return false;
+        };
+        let mut names = HashSet::new();
+        self.commands = entries
+            .iter()
+            .filter_map(|command| {
+                let name = command["name"].as_str()?;
+                let description = command["description"].as_str()?;
+                if name.is_empty()
+                    || name
+                        .chars()
+                        .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+                    || !match &command["input"] {
+                        Value::Null => true,
+                        Value::Object(input) => {
+                            input.get("hint").is_some_and(Value::is_string)
+                                && input
+                                    .keys()
+                                    .all(|key| matches!(key.as_str(), "hint" | "_meta"))
+                        }
+                        _ => false,
+                    }
+                    || !names.insert(name)
+                {
+                    return None;
+                }
+                Some(CommandDescriptor {
+                    name: name.into(),
+                    description: description.into(),
                 })
-                .collect();
-            return true;
-        }
+            })
+            .collect();
+        true
+    }
 
+    pub fn update(&mut self, update: SessionUpdate, events: &mut Vec<Event>) -> bool {
         let replay = self.opening == Some(OpenKind::Load);
         if matches!(self.opening, Some(OpenKind::New | OpenKind::Resume)) {
             // No historical activity belongs to a newly opened or resumed run.

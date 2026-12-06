@@ -357,6 +357,11 @@ impl ConversationWorker {
                     self.publish_resolution(meta, request_id, RequestOutcome::DeliveryUnknown);
                 }
             }
+            Err(ControllerError::Adapter(error)) if meta.provider == ProviderId::Antigravity => {
+                if !super::antigravity::answer_was_not_written(error) {
+                    self.publish_resolution(meta, request_id, RequestOutcome::DeliveryUnknown);
+                }
+            }
             Err(ControllerError::Adapter(_)) if uncertain_on_error => {
                 self.publish_resolution(meta, request_id, RequestOutcome::DeliveryUnknown)
             }

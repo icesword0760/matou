@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use matou_native_runtime::conversation::{
     Adapter, ApprovalDecision, ConversationEvent as Event, ConversationWorker, EventEnvelope,
-    MessageRole, ProviderId, SendDestination, SendInput, SendIntent, StartSpec, Timeline,
-    TimelineKind, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
+    MessageRole, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent, StartSpec,
+    Timeline, TimelineKind, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
     antigravity::AntigravityAdapter,
 };
 
@@ -291,9 +291,215 @@ fn worker_publishes_ready_for_the_opened_session() {
     worker.shutdown().unwrap();
 }
 
+fn permissions_preserve_option_ids_and_answer_each_request_once() {
+    let mut adapter = adapter("permissions");
+    adapter.start(spec(7)).unwrap();
+    adapter.send(prompt(SendIntent::NewTurn)).unwrap();
+    let events = read_until(&mut adapter, |events| {
+        events
+            .iter()
+            .filter(|event| matches!(event.event, Event::ApprovalRequested { .. }))
+            .count()
+            == 4
+    });
+    let mut expired = None;
+    for event in events {
+        let Event::ApprovalRequested {
+            request_id,
+            input,
+            options,
+            supports_updated_input,
+            ..
+        } = event.event
+        else {
+            continue;
+        };
+        assert!(!supports_updated_input);
+        assert_eq!(
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["provider/allow:once", "provider/deny:once"]
+        );
+        let decision = match input["item"].as_str().unwrap() {
+            "allow" => ApprovalDecision::Allow {
+                option_id: "provider/allow:once".into(),
+                updated_input: None,
+            },
+            "deny" => ApprovalDecision::Deny {
+                option_id: Some("provider/deny:once".into()),
+                message: None,
+            },
+            "cancel" => ApprovalDecision::Cancel,
+            "expired" => {
+                expired = Some((event.meta, request_id));
+                continue;
+            }
+            other => panic!("unexpected permission {other}"),
+        };
+        let invalid = ApprovalDecision::Allow {
+            option_id: "provider/deny:once".into(),
+            updated_input: None,
+        };
+        assert!(
+            adapter
+                .answer_approval(&event.meta, &request_id, invalid)
+                .is_err()
+        );
+        adapter
+            .answer_approval(&event.meta, &request_id, decision.clone())
+            .unwrap();
+        assert!(
+            adapter
+                .answer_approval(&event.meta, &request_id, decision)
+                .is_err()
+        );
+    }
+    let (meta, id) = expired.unwrap();
+    let events = read_until(&mut adapter, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e.event,
+                Event::TurnEnded {
+                    reason: TurnEndReason::Completed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(events.iter().any(|e| matches!(&e.event,
+        Event::RequestResolved { request_id, outcome: matou_native_runtime::conversation::RequestOutcome::Expired } if request_id == &id
+    )));
+    assert!(
+        adapter
+            .answer_approval(&meta, &id, ApprovalDecision::Cancel)
+            .is_err()
+    );
+}
+
+fn forms_validate_required_fields_and_keep_unsupported_schema_diagnostic() {
+    let mut adapter = adapter("forms");
+    adapter.start(spec(7)).unwrap();
+    adapter.send(prompt(SendIntent::NewTurn)).unwrap();
+    let question_event = |adapter: &mut AntigravityAdapter| {
+        read_until(adapter, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e.event, Event::QuestionRequested { .. }))
+        })
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::QuestionRequested {
+                request_id,
+                questions,
+            } => Some((e.meta, request_id, questions)),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let (meta, id, questions) = question_event(&mut adapter);
+    let question = |id: &str| questions.iter().find(|q| q.id == id).unwrap();
+    assert_eq!(question("route").options[1].id, "path-B");
+    assert_eq!(question("route").options[1].label, "Path B");
+    assert!(!question("route").multiple);
+    assert!(question("extras").multiple);
+    assert!(question("notes").allow_free_text && question("notes").required);
+    assert!(!question("optional").required);
+    assert!(adapter.answer_question(&meta, &id, vec![]).is_err());
+    let answer = |id: &str, options: &[&str], text: Option<&str>| QuestionAnswer {
+        question_id: id.into(),
+        selected_option_ids: options.iter().map(|s| (*s).into()).collect(),
+        free_text: text.map(str::to_owned),
+    };
+    let answers = vec![
+        answer("route", &["path-B"], None),
+        answer("extras", &["two", "one"], None),
+        answer("notes", &[], Some("中文")),
+    ];
+    adapter
+        .answer_question(&meta, &id, answers.clone())
+        .unwrap();
+    assert!(adapter.answer_question(&meta, &id, answers).is_err());
+    let (meta, id, _) = question_event(&mut adapter);
+    adapter.cancel_question(&meta, &id).unwrap();
+    assert!(adapter.cancel_question(&meta, &id).is_err());
+    let events = read_until(&mut adapter, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e.event,
+                Event::TurnEnded {
+                    reason: TurnEndReason::Completed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.event, Event::Error { code, .. } if code == "unsupported"))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, Event::QuestionRequested { .. }))
+    );
+    assert!(
+        adapter
+            .take_diagnostics()
+            .iter()
+            .any(|d| d.method == "elicitation/create"
+                && d.params["requestedSchema"]["properties"]["supplier"]["type"] == "future")
+    );
+}
+
+fn command_catalog_exposes_only_executable_entries() {
+    let mut adapter = adapter("catalog");
+    adapter.start(spec(7)).unwrap();
+    read_until(&mut adapter, |events| {
+        events.iter().any(|e| matches!(e.event, Event::Ready))
+    });
+    assert_eq!(
+        adapter
+            .list_commands()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["compact", "search"]
+    );
+    adapter
+        .send(SendInput {
+            text: "/search release notes".into(),
+            ..prompt(SendIntent::NewTurn)
+        })
+        .unwrap();
+    read_until(&mut adapter, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e.event,
+                Event::TurnEnded {
+                    reason: TurnEndReason::Completed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(adapter.list_commands().is_empty());
+}
+
 fn main() {
     fake_agent::run_child_if_requested();
     fake_agent::run_tests(&[
+        (
+            "command_catalog_exposes_only_executable_entries",
+            command_catalog_exposes_only_executable_entries,
+        ),
+        (
+            "permissions_preserve_option_ids_and_answer_each_request_once",
+            permissions_preserve_option_ids_and_answer_each_request_once,
+        ),
+        (
+            "forms_validate_required_fields_and_keep_unsupported_schema_diagnostic",
+            forms_validate_required_fields_and_keep_unsupported_schema_diagnostic,
+        ),
         (
             "new_session_ready_and_identity",
             new_session_ready_and_identity,

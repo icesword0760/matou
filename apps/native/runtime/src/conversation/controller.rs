@@ -277,6 +277,8 @@ impl SessionController {
             Err(error) => {
                 let not_written = if self.provider == ProviderId::Codex {
                     super::codex::answer_was_not_written(&error)
+                } else if self.provider == ProviderId::Antigravity {
+                    super::antigravity::answer_was_not_written(&error)
                 } else {
                     cancelling_question
                 };
