@@ -1,0 +1,35 @@
+{
+  "initialize": {
+    "codexHome": "/fixture/codex",
+    "platformFamily": "unix",
+    "platformOs": "macos",
+    "userAgent": "fake-codex/0.169.1"
+  },
+  "threadReply": {
+    "approvalPolicy": "on-request",
+    "approvalsReviewer": "user",
+    "model": "fake-model",
+    "modelProvider": "fixture",
+    "sandbox": {"type": "workspaceWrite", "writableRoots": [], "readOnlyAccess": {"type": "fullAccess"}, "networkAccess": false, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false},
+    "thread": {
+      "cliVersion": "0.169.1",
+      "createdAt": 1,
+      "updatedAt": 1,
+      "ephemeral": false,
+      "modelProvider": "fixture",
+      "preview": "",
+      "projectId": null,
+      "source": "appServer",
+      "status": {"type": "idle"},
+      "turns": []
+    }
+  },
+  "models": {
+    "data": [{
+      "id": "fake-model", "model": "fake-model", "displayName": "Fixture model",
+      "description": "Fixture", "hidden": false, "isDefault": true,
+      "supportedReasoningEfforts": [], "defaultReasoningEffort": "medium"
+    }]
+  },
+  "skill": {"name": "fixture-skill", "description": "Fixture skill", "enabled": true, "scope": "repo"}
+}
