@@ -4,7 +4,7 @@ use matou_native_desktop::conversation_view::ConversationView;
 use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring, SwitchStatus};
 #[cfg(feature = "conversation-fake")]
 use matou_native_runtime::{
-    conversation::{EngineState as ConversationEngine, switching::{BackfillStatus, SwitchError}},
+    conversation::{EngineState as ConversationEngine, provider::{ProviderProfile, fixtures_enabled}, switching::{BackfillStatus, SwitchError}},
     protocol::{ConversationAction, ConversationUpdate},
 };
 use std::{
@@ -5846,6 +5846,8 @@ impl Workspace {
                     id.to_owned(),
                     title.to_owned(),
                     self.conversation.mode(id),
+                    self.conversation_provider(id).is_some(),
+                    cfg!(test) || fixtures_enabled(),
                 );
             }
             settings
@@ -9165,11 +9167,17 @@ impl Workspace {
     }
 
     #[cfg(feature = "conversation-fake")]
+    fn conversation_provider(&self, id: &str) -> Option<ProviderProfile> {
+        ProviderProfile::for_card_kind(self.graph_node(id)?["currentMode"].as_str()?).ok()
+    }
+
+    #[cfg(feature = "conversation-fake")]
     fn mount_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
+        let provider = self.conversation_provider(id);
         let surface =
             self.conversation
-                .mount(&self.commands, self.runtime_generation, id, skin, cx);
+                .mount(&self.commands, self.runtime_generation, id, provider, skin, cx);
         let parent = cx.weak_entity();
         surface.update(cx, |view, _| {
             view.open_settings = Some(std::rc::Rc::new(move |window, cx| {
@@ -9336,7 +9344,7 @@ impl Workspace {
             .flex().flex_wrap().items_center().gap(px(8.)).px(px(10.)).py(px(6.))
             .bg(rgba(palette.workspace.panel_muted)).text_color(rgba(palette.workspace.text))
             .text_size(px(11.))
-            .child(ui_text(copy))
+            .child(ui_text(copy.to_owned()))
             .on_children_prepainted(move |bounds, _, _| action_bounds.borrow_mut().extend(bounds))
             .children(history.then(|| {
                 div().id("conversation-switch-history").cursor_pointer()
@@ -9357,9 +9365,10 @@ impl Workspace {
     #[cfg(feature = "conversation-fake")]
     fn open_conversation_history(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
+        let provider = self.conversation_provider(id);
         let view = self
             .conversation
-            .mount(&self.commands, self.runtime_generation, id, skin, cx);
+            .mount(&self.commands, self.runtime_generation, id, provider, skin, cx);
         self.conversation.open_history(id);
         let show_saved_draft = self.conversation.blocks_input(id);
         let workspace = cx.weak_entity();
@@ -29224,7 +29233,7 @@ mod card_layout_tests {
     }
 }
 #[cfg(feature = "conversation-fake")]
-fn switch_error_message(error: &SwitchError, locale: InterfaceLocale) -> &'static str {
+fn switch_error_message(error: &SwitchError, locale: InterfaceLocale) -> &str {
     match error {
         SwitchError::StopUnconfirmed => locale.text(
             "停止尚未确认。可重试清理，或先查看历史。",
@@ -29242,7 +29251,8 @@ fn switch_error_message(error: &SwitchError, locale: InterfaceLocale) -> &'stati
             "当前消息暂未保存，请稍后再切换。",
             "Wait for the current message to be saved, then try again.",
         ),
-        SwitchError::NeedsConfirmation { .. } | SwitchError::Unavailable(_) => locale.text(
+        SwitchError::Unavailable(reason) => reason,
+        SwitchError::NeedsConfirmation { .. } => locale.text(
             "这张卡片暂时无法切换界面。",
             "This card cannot switch views right now.",
         ),
@@ -29260,6 +29270,15 @@ mod conversation_workspace_tests {
         root: &std::path::Path,
         card: &str,
     ) -> (WindowHandle<Workspace>, impl Fn() -> Vec<Command> + use<>) {
+        open_with_kind(app, root, card, "codex")
+    }
+
+    fn open_with_kind(
+        app: &mut TestAppContext,
+        root: &std::path::Path,
+        card: &str,
+        kind: &str,
+    ) -> (WindowHandle<Workspace>, impl Fn() -> Vec<Command> + use<>) {
         let (_events, incoming) = async_channel::unbounded();
         let (commands, drain) = RuntimeCommands::recording_for_test();
         let host = app.add_window(|window, cx| {
@@ -29274,7 +29293,7 @@ mod conversation_workspace_tests {
                     },
                     "session": {
                         "id": card, "taskId": "task", "executionContextId": "context",
-                        "kind": "shell", "status": "running", "title": "原卡片标题", "cwd": "/",
+                        "kind": kind, "status": "running", "title": "原卡片标题", "cwd": "/",
                         "createdAt": 0, "updatedAt": 0, "lastActivityAt": 0, "version": 1
                     },
                     "navigation": { "windowId": "conversation-test", "taskByWorkspace": {},
@@ -29286,7 +29305,7 @@ mod conversation_workspace_tests {
             view.transport_connected = true;
             view.focused = Some(card.into());
             view.graph = json!({ "nodes": [
-                { "sessionId": card, "currentMode": "shell", "title": "原卡片标题",
+                { "sessionId": card, "currentMode": kind, "title": "原卡片标题",
                     "workStatus": "idle", "terminalActive": true, "lastUserInteractionSeq": 0 }
             ]});
             view.refresh_terminals(window, cx);
@@ -29307,6 +29326,49 @@ mod conversation_workspace_tests {
             view
         });
         (host, drain)
+    }
+
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn conversation_workspace_mounts_the_provider_saved_on_each_card() {
+        use matou_native_runtime::{
+            owner::switch_fixture::SwitchFixture, protocol::ConversationAction,
+        };
+
+        for kind in ["claude-code", "codex", "antigravity"] {
+            let mut fixture = SwitchFixture::new().unwrap();
+            fixture.change_kind(kind).unwrap();
+            let card = fixture.card().to_owned();
+            let mut app = TestAppContext::single();
+            let (host, drain) = open_with_kind(&mut app, fixture.path(), &card, kind);
+            let mode = request_mode(&mut app, host, &card, 1, &drain);
+            fixture.action(ConversationAction::SetMode { mode });
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let updates = fixture.take_updates().unwrap();
+                let finished = updates.iter().any(|update| {
+                    matches!(update, ConversationUpdate::SwitchFinished(_))
+                });
+                host.update(&mut app, |workspace, window, cx| {
+                    for update in updates {
+                        workspace.apply(BridgeEvent::Runtime {
+                            generation: 0,
+                            event: Event::Conversation { card_id: card.clone(), update },
+                        }, window, cx);
+                    }
+                }).unwrap();
+                if finished {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "switch to {kind} timed out");
+            }
+            host.update(&mut app, |workspace, _, cx| {
+                let view = workspace.conversation_view(&card).unwrap().read(cx);
+                assert_eq!(view.provider.unwrap().card_kind(), kind);
+                assert_eq!(view.provider.unwrap().id(), fixture.identity().provider);
+                assert!(!view.timeline().items().is_empty());
+            }).unwrap();
+        }
     }
 
     fn confirm_mode(
@@ -29331,6 +29393,18 @@ mod conversation_workspace_tests {
     }
 
     fn setting(
+        app: &mut TestAppContext,
+        host: WindowHandle<Workspace>,
+        card: &str,
+        index: usize,
+        drain: &impl Fn() -> Vec<Command>,
+    ) -> ConversationMode {
+        let mode = request_mode(app, host, card, index, drain);
+        confirm_mode(app, host, card, mode);
+        mode
+    }
+
+    fn request_mode(
         app: &mut TestAppContext,
         host: WindowHandle<Workspace>,
         card: &str,
@@ -29362,7 +29436,6 @@ mod conversation_workspace_tests {
         }).expect("settings send the card mode to the runtime");
         assert_eq!(mode, if index == 0 { ConversationMode::Terminal } else { ConversationMode::Conversation });
         host.update(app, |view, _, _| assert!(view.settings.is_some())).unwrap();
-        confirm_mode(app, host, card, mode);
         let mut visual = VisualTestContext::from_window(host.into(), app);
         visual.update(|window, cx| window.draw(cx).clear());
         mode

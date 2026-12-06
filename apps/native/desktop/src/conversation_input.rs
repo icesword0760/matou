@@ -178,11 +178,15 @@ impl ConversationInput {
         self.sync_engine(engine);
     }
 
-    pub(super) fn fail_send(&mut self, engine: EngineState) -> bool {
+    pub(super) fn fail_send(
+        &mut self,
+        engine: EngineState,
+        notice: Option<&'static str>,
+    ) -> bool {
         if self.pending.take().is_none() {
             return false;
         }
-        self.notice = Some("送达未确认");
+        self.notice = Some(notice.unwrap_or("送达未确认"));
         self.sync_engine(engine);
         true
     }
@@ -218,23 +222,25 @@ pub(super) fn sync_editor(view: &mut ConversationView, cx: &mut Context<Conversa
     }
 }
 
+fn active_intent(view: &ConversationView) -> Option<SendIntent> {
+    let running = matches!(view.engine, EngineState::Ready { root_running: true, .. });
+    if let Some(profile) = view.provider {
+        profile.send_intent(running).ok()
+    } else {
+        Some(if running { SendIntent::QueueNext } else { SendIntent::NewTurn })
+    }
+}
+
 pub(super) fn send(view: &mut ConversationView, cx: &mut Context<ConversationView>) {
     let engine = view.engine;
     if !view.input.available(engine, cx) || view.request_in_flight.is_some() {
         return;
     }
     let text = view.input.draft.read(cx).text.clone();
-    let intent = if matches!(
-        engine,
-        EngineState::Ready {
-            root_running: true,
-            ..
-        }
-    ) {
-        SendIntent::QueueNext
-    } else {
-        SendIntent::NewTurn
-    };
+    let Some(intent) = active_intent(view) else { return };
+    if view.provider.is_some() && matches!(engine, EngineState::Ready { waiting: true, .. }) {
+        return;
+    }
     let sent = if let Some(send) = &view.send_action {
         view.input.authority.as_ref().is_some_and(|draft| {
             send(ConversationAction::SubmitDraft {
@@ -267,7 +273,19 @@ pub(super) fn render(
     cx: &mut Context<ConversationView>,
 ) -> Div {
     let key = format!("conversation-input:{:?}", cx.entity_id());
-    let send_enabled = view.input.available(view.engine, cx) && view.request_in_flight.is_none();
+    let intent = active_intent(view);
+    let waiting = view.provider.is_some() && matches!(view.engine, EngineState::Ready { waiting: true, .. });
+    let send_enabled = intent.is_some() && !waiting
+        && view.input.available(view.engine, cx) && view.request_in_flight.is_none();
+    let busy_reason = view.provider.filter(|_| matches!(
+        view.engine, EngineState::Ready { root_running: true, waiting: false, .. }
+    )).map(|profile| {
+        if profile.active_input.is_none() {
+            format!("{} {}", profile.active_input_reason, profile.queue_reason)
+        } else {
+            profile.queue_reason.to_owned()
+        }
+    });
     let engine_busy = matches!(view.engine, EngineState::Ready { idle: false, .. });
     let stop_enabled = engine_busy && !view.input.stopping;
     let conflict = view.input.conflict.then(|| {
@@ -316,7 +334,7 @@ pub(super) fn render(
         .small()
         .primary()
         .child(conversation_skin::label(
-            "发送",
+            if intent == Some(SendIntent::SteerCurrent) { "补充到当前回合" } else { "发送" },
             if send_enabled {
                 colors.accent_text
             } else {
@@ -327,6 +345,7 @@ pub(super) fn render(
         .on_click(cx.listener(|view, _, _, cx| send(view, cx)));
     let resume = (view.engine == EngineState::Stopped && view.retry.is_some()).then(|| {
         Button::new(("resume-conversation", cx.entity_id()))
+            .debug_selector(|| "conversation-resume".into())
             .small()
             .child(conversation_skin::label("恢复会话", colors.text))
             .on_click(cx.listener(|view, _, _, _| {
@@ -338,6 +357,7 @@ pub(super) fn render(
             }))
     });
     let stop_button = Button::new(SharedString::from(format!("{key}:stop")))
+        .debug_selector(|| "conversation-stop".into())
         .small()
         .child(conversation_skin::label(
             if view.input.stopping {
@@ -368,6 +388,7 @@ pub(super) fn render(
         }));
 
     div()
+        .debug_selector(|| "conversation-input".into())
         .flex_none()
         .flex()
         .flex_col()
@@ -425,26 +446,40 @@ pub(super) fn render(
         .child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .text_size(px(11.))
                         .text_color(rgba(colors.muted))
-                        .child(hint),
+                        .child(hint)
+                        .children(busy_reason.map(|reason| {
+                            div().debug_selector(|| "conversation-active-input-reason".into()).child(reason)
+                        })),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .gap(px(6.))
                         .when(engine_busy || view.input.stopping, |row| {
                             row.child(stop_button)
                         })
                         .children(resume)
-                        .child(send_button),
+                        .when(intent.is_some(), |row| {
+                            row.child(div()
+                                .debug_selector(|| {
+                                    if intent == Some(SendIntent::SteerCurrent) {
+                                        "conversation-steer"
+                                    } else {
+                                        "conversation-send"
+                                    }.into()
+                                })
+                                .child(send_button))
+                        }),
                 ),
         )
 }

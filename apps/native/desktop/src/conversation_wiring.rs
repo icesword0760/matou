@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{App, AppContext, Entity};
 use matou_native_runtime::{
-    conversation::{EngineState, switching::SwitchError},
+    conversation::{EngineState, provider::ProviderProfile, switching::SwitchError},
     host::Command,
     protocol::{ConversationAction, ConversationUpdate},
 };
@@ -152,6 +152,7 @@ impl ConversationWiring {
         runtime: &RuntimeCommands,
         generation: u64,
         card: &str,
+        provider: Option<ProviderProfile>,
         skin: Arc<ResolvedSkin>,
         cx: &mut App,
     ) -> Entity<ConversationView> {
@@ -166,6 +167,7 @@ impl ConversationWiring {
             move |action| send(&runtime, generation, &card, action)
         });
         view.update(cx, |view, _| {
+            view.configure_fixture(provider);
             view.send_action = Some(bridge.clone());
             view.send_command = Some(Arc::new({
                 let bridge = bridge.clone();

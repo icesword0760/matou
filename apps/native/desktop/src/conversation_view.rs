@@ -12,7 +12,11 @@ use gpui_component::{
 use matou_native_runtime::conversation::{
     ControllerError, ConversationEvent, EngineState, EventEnvelope, RequestState, Timeline,
     TimelineItem, TimelineItemId, TimelineKind, ToolStatus, WorkerCommand, WorkerEvent,
+    provider::ProviderProfile,
 };
+
+#[cfg(feature = "conversation-fake")]
+use matou_native_runtime::conversation::{SendInput, SendIntent};
 
 use matou_native_runtime::{
     conversation::history::{HistoryItemKind, HistoryOffset, HistoryPage},
@@ -31,6 +35,9 @@ const TAIL_THRESHOLD: Pixels = px(24.);
 
 pub struct ConversationView {
     pub(super) timeline: Timeline,
+    pub(super) provider: Option<ProviderProfile>,
+    #[cfg(feature = "conversation-fake")]
+    command_menu_open: bool,
     pub(super) skin: Arc<ResolvedSkin>,
     follow_tail: bool,
     scroll_anchor: Option<TimelineItemId>,
@@ -87,6 +94,9 @@ impl ConversationView {
             open_settings: None,
             state_surface: None,
             timeline: Timeline::default(),
+            provider: None,
+            #[cfg(feature = "conversation-fake")]
+            command_menu_open: false,
             skin,
             follow_tail: true,
             scroll_anchor: None,
@@ -103,6 +113,14 @@ impl ConversationView {
 
     pub fn timeline(&self) -> &Timeline {
         &self.timeline
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    pub(super) fn configure_fixture(&mut self, profile: Option<ProviderProfile>) {
+        if self.provider != profile {
+            self.provider = profile;
+            self.command_menu_open = false;
+        }
     }
 
     pub fn apply(&mut self, envelope: EventEnvelope, cx: &mut Context<Self>) {
@@ -254,14 +272,20 @@ impl ConversationView {
                 cx.notify();
             }
             WorkerEvent::Error(error) => {
-                let message = if matches!(&error, ControllerError::Adapter(error) if error.code == "unsupported")
-                {
-                    "当前会话不支持取消，请回答或等待。"
-                } else {
-                    "没能提交答复，请查看请求是否仍然有效。"
+                let message = match &error {
+                    ControllerError::Adapter(error) if !error.message.is_empty() => {
+                        format!("没能提交答复。{}", error.message)
+                    }
+                    _ => "没能提交答复，请查看请求是否仍然有效。".into(),
                 };
                 if !self.finish_request(Some(message)) {
-                    if !self.input.fail_send(self.engine) {
+                    let notice = match &error {
+                        ControllerError::Adapter(error) if error.code == "WAITING_FOR_ANSWER" => {
+                            Some("请先处理待答请求，草稿已保留")
+                        }
+                        _ => None,
+                    };
+                    if !self.input.fail_send(self.engine, notice) {
                         self.state_surface =
                             Some(if matches!(error, ControllerError::UnsupportedMode(_)) {
                                 ConversationStateView::UnsupportedTarget
@@ -536,7 +560,7 @@ impl ConversationView {
             .child(content)
     }
 
-    pub(super) fn finish_request(&mut self, error: Option<&'static str>) -> bool {
+    pub(super) fn finish_request(&mut self, error: Option<String>) -> bool {
         let Some(id) = self.request_in_flight.take() else {
             return false;
         };
@@ -638,6 +662,7 @@ impl ConversationView {
                 .when(!current_pending, |area| {
                     area.child(
                         Button::new(("close-request", cx.entity_id()))
+                            .debug_selector(|| "conversation-request-close".into())
                             .small()
                             .ghost()
                             .child(conversation_skin::label("收起请求", self.colors().text))
@@ -851,6 +876,78 @@ impl ConversationView {
     }
 }
 
+#[cfg(feature = "conversation-fake")]
+impl ConversationView {
+    fn can_run_fixture_command(&self) -> bool {
+        matches!(self.engine, EngineState::Ready { idle: true, .. })
+            && !self.input.awaiting_receipt()
+            && self.request_in_flight.is_none()
+    }
+
+    fn render_fixture_commands(
+        &self,
+        colors: SurfaceRolePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let profile = self.provider?;
+        let commands = profile.fixture_commands();
+        let ready = self.can_run_fixture_command();
+        let open = self.command_menu_open && ready;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .min_w_0()
+                .child(
+                    Button::new(("conversation-commands", cx.entity_id()))
+                        .debug_selector(|| "conversation-command-menu".into())
+                        .small()
+                        .ghost()
+                        .disabled(!ready)
+                        .child("命令")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view.can_run_fixture_command() {
+                                view.command_menu_open = !view.command_menu_open;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when(open, |menu| {
+                    menu.child(
+                        framed_panel(colors)
+                            .mb(px(4.))
+                            .children(commands.into_iter().enumerate().map(|(index, command)| {
+                                let text = format!("/{}", command.name);
+                                Button::new(("conversation-fixture-command", index))
+                                    .debug_selector(|| "conversation-fixture-command".into())
+                                    .small()
+                                    .ghost()
+                                    .child(format!("{text} · {}", command.description))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if !view.can_run_fixture_command() {
+                                            return;
+                                        }
+                                        let sent = view.send_command.as_ref().is_some_and(|send| {
+                                            send(WorkerCommand::Send(SendInput {
+                                                text: text.clone(),
+                                                attachments: Vec::new(),
+                                                intent: SendIntent::NewTurn,
+                                            }))
+                                        });
+                                        view.command_menu_open = false;
+                                        if !sent {
+                                            view.handle_worker_event(WorkerEvent::Error(ControllerError::WorkerGone), cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                }),
+        )
+    }
+}
+
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
@@ -875,18 +972,23 @@ impl Render for ConversationView {
             .line_height(px(20.))
             .children(state)
             .when(self.send_action.is_some(), |panel| {
-                panel.child(
-                    div().flex().justify_end().px(px(10.)).child(
-                        Button::new(("conversation-history-open", cx.entity_id()))
-                            .small()
-                            .ghost()
-                            .child("会话历史")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.history_open = true;
-                                cx.notify();
-                            })),
-                    ),
-                )
+                let row = div()
+                    .flex()
+                    .justify_between()
+                    .items_start()
+                    .gap(px(6.))
+                    .px(px(10.));
+                #[cfg(feature = "conversation-fake")]
+                let row = row.children(self.render_fixture_commands(colors, cx));
+                let history = Button::new(("conversation-history-open", cx.entity_id()))
+                    .small()
+                    .ghost()
+                    .child("会话历史")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.history_open = true;
+                        cx.notify();
+                    }));
+                panel.child(row.child(div().ml_auto().child(history)))
             })
             .when(self.history_open, |view| {
                 view.child(

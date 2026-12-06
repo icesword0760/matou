@@ -47,7 +47,7 @@ pub(super) struct RequestControls {
     edit_focus: Option<FocusHandle>,
     last_submit: Option<Instant>,
     submitting_since: Option<Instant>,
-    error: Option<&'static str>,
+    error: Option<String>,
 }
 
 impl RequestControls {
@@ -82,7 +82,7 @@ impl RequestControls {
         }
     }
 
-    pub(super) fn finish(&mut self, error: Option<&'static str>) {
+    pub(super) fn finish(&mut self, error: Option<String>) {
         self.submitting_since = None;
         self.error = error;
     }
@@ -272,7 +272,7 @@ pub(super) fn act(
                 match serde_json::from_str(&editor.read(cx).text) {
                     Ok(value) => Some(value),
                     Err(_) => {
-                        controls.error = Some("参数格式有误，请输入有效的 JSON。");
+                        controls.error = Some("参数格式有误，请输入有效的 JSON。".into());
                         cx.notify();
                         return;
                     }
@@ -309,7 +309,7 @@ pub(super) fn act(
                 })
         }
         (RequestKind::Question { .. }, RequestAction::CancelQuestion)
-            if controls.can_submit(now) =>
+            if request.cancel_supported && controls.can_submit(now) =>
         {
             Some(WorkerCommand::CancelQuestion {
                 meta: request.meta.clone(),
@@ -326,7 +326,7 @@ pub(super) fn act(
             controls.begin_submission(now);
             view.request_in_flight = Some(id.clone());
         } else {
-            controls.error = Some("会话已断开。请检查会话状态后再试。");
+            controls.error = Some("会话已断开。请检查会话状态后再试。".into());
         }
         cx.notify();
     }
@@ -343,7 +343,7 @@ pub(super) fn render(
     let request = view.timeline.request(id)?;
     let controls = view.request_controls.get(id)?;
     let enabled = state == RequestState::Pending && controls.submitting_since.is_none();
-    let reason = controls.error.unwrap_or_else(|| {
+    let reason = controls.error.as_deref().unwrap_or_else(|| {
         if controls.submitting_since.is_some() {
             "正在提交…"
         } else {
@@ -355,6 +355,7 @@ pub(super) fn render(
         |suffix: &str, label: &str, action: RequestAction, available: bool, selected: bool| {
             let id = id.clone();
             Button::new(SharedString::from(format!("{item_key}:{suffix}")))
+                .debug_selector(|| format!("conversation-request-{suffix}"))
                 .small()
                 .max_w_full()
                 .h_auto()
@@ -387,7 +388,7 @@ pub(super) fn render(
             div()
                 .text_size(px(11.))
                 .text_color(rgba(colors.muted))
-                .child(reason),
+                .child(reason.to_owned()),
         );
 
     match &request.kind {
@@ -495,13 +496,28 @@ pub(super) fn render(
                     enabled && card.response(cx).is_some(),
                     false,
                 ))
-                .child(button(
-                    "cancel",
-                    "取消回答",
-                    RequestAction::CancelQuestion,
-                    enabled,
-                    false,
-                ));
+                .when(request.cancel_supported, |actions| {
+                    actions.child(
+                        div()
+                            .debug_selector(|| "conversation-question-cancel".into())
+                            .child(button(
+                                "cancel",
+                                "取消回答",
+                                RequestAction::CancelQuestion,
+                                enabled,
+                                false,
+                            )),
+                    )
+                })
+                .when(!request.cancel_supported && state == RequestState::Pending, |actions| {
+                    actions.child(
+                        div()
+                            .debug_selector(|| "conversation-question-cancel-unavailable".into())
+                            .text_size(px(11.))
+                            .text_color(rgba(colors.muted))
+                            .child("该问题不支持取消，请回答或等待"),
+                    )
+                });
         }
     }
 
@@ -674,6 +690,7 @@ mod tests {
                 event(
                     1,
                     ConversationEvent::QuestionRequested {
+                        cancel_supported: true,
                         request_id: "questions".into(),
                         questions: vec![
                             Question {

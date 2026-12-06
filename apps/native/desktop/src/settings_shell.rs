@@ -16,6 +16,7 @@
 //! is reported to the integrator.
 #[cfg(feature = "conversation-fake")]
 use matou_native_desktop::conversation_wiring::ConversationMode;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -2967,6 +2968,54 @@ struct RuntimeDiagnostic {
     result: Option<Result<serde_json::Value, String>>,
 }
 
+#[cfg(feature = "conversation-fake")]
+struct ConversationModeSetting {
+    id: String,
+    title: String,
+    selected: ConversationMode,
+    supported_provider: bool,
+    fixtures: bool,
+}
+
+#[cfg(feature = "conversation-fake")]
+impl ConversationModeSetting {
+    fn unavailable(&self, mode: ConversationMode, locale: InterfaceLocale) -> Option<&'static str> {
+        match mode {
+            ConversationMode::Conversation if !self.supported_provider => Some(locale.text(
+                "此类卡片尚未接入会话界面。",
+                "Conversation view is unavailable for this card type.",
+            )),
+            ConversationMode::Conversation if !self.fixtures => Some(locale.text(
+                "会话界面目前仅开放离线夹具。",
+                "Conversation view is currently available only with offline fixtures.",
+            )),
+            ConversationMode::Terminal if self.selected == ConversationMode::Conversation && !self.fixtures => Some(locale.text(
+                "暂不可切回终端。原 CLI 的恢复尚未接入。",
+                "Returning to the terminal is unavailable until CLI resume is implemented.",
+            )),
+            _ => None,
+        }
+    }
+}
+#[cfg(all(test, feature = "conversation-fake"))]
+#[::core::prelude::v1::test]
+fn conversation_mode_settings_disable_production_return_and_unsupported_card_types() {
+    let mut setting = ConversationModeSetting {
+        id: "card".into(),
+        title: "Fixture".into(),
+        selected: ConversationMode::Conversation,
+        supported_provider: true,
+        fixtures: false,
+    };
+    let locale = InterfaceLocale::Chinese;
+    assert!(setting.unavailable(ConversationMode::Terminal, locale).unwrap().contains("暂不可切回终端"));
+    setting.fixtures = true;
+    assert_eq!(setting.unavailable(ConversationMode::Terminal, locale), None);
+    setting.selected = ConversationMode::Terminal;
+    setting.supported_provider = false;
+    assert!(setting.unavailable(ConversationMode::Conversation, locale).is_some());
+}
+
 pub struct SettingsShell {
     commands: RuntimeCommands,
     pub(crate) locale: InterfaceLocale,
@@ -2999,7 +3048,7 @@ pub struct SettingsShell {
     card_sort_mode: CardSortMode,
     card_sort_focus: [FocusHandle; 3],
     #[cfg(feature = "conversation-fake")]
-    conversation_mode: Option<(String, String, ConversationMode)>,
+    conversation_mode: Option<ConversationModeSetting>,
     #[cfg(feature = "conversation-fake")]
     conversation_mode_focus: [FocusHandle; 2],
     feedback_copied: bool,
@@ -6807,9 +6856,13 @@ impl SettingsShell {
         &mut self,
         id: String,
         title: String,
-        mode: ConversationMode,
+        selected: ConversationMode,
+        supported_provider: bool,
+        fixtures: bool,
     ) {
-        self.conversation_mode = Some((id, title, mode));
+        self.conversation_mode = Some(ConversationModeSetting {
+            id, title, selected, supported_provider, fixtures,
+        });
     }
 
     #[cfg(all(test, feature = "conversation-fake"))]
@@ -6819,7 +6872,8 @@ impl SettingsShell {
 
     #[cfg(feature = "conversation-fake")]
     fn conversation_mode_content(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (id, title, selected) = self.conversation_mode.as_ref()?;
+        let setting = self.conversation_mode.as_ref()?;
+        let ConversationModeSetting { id, title, selected, .. } = setting;
         let palette = &self.skin.palette;
         let read_only = self.notification_settings_read_only();
         Some(
@@ -6853,13 +6907,14 @@ impl SettingsShell {
                         (
                             ConversationMode::Conversation,
                             self.locale
-                                .text("会话界面（演示）", "Conversation view (demo)"),
+                                .text("会话界面（离线夹具）", "Conversation view (offline fixture)"),
                         ),
                     ]
                     .into_iter()
                     .enumerate()
                     .map(|(index, (mode, label))| {
                         let id = id.clone();
+                        let unavailable = setting.unavailable(mode, self.locale);
                         let option = div()
                             .id(("settings-conversation-mode", index))
                             .w_full()
@@ -6869,9 +6924,14 @@ impl SettingsShell {
                             .items_center()
                             .gap(px(10.))
                             .child(settings_radio_indicator(*selected == mode, palette))
-                            .child(div().text_color(rgba(palette.workspace.text)).child(label));
-                        if read_only {
-                            option.opacity(0.55)
+                            .child(div().flex().flex_col().gap(px(3.))
+                                .child(div().text_color(rgba(palette.workspace.text)).child(label))
+                                .children(unavailable.map(|reason| div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(palette.workspace.muted))
+                                    .child(reason))));
+                        if read_only || unavailable.is_some() {
+                            option
                         } else {
                             wire_button(
                                 option
