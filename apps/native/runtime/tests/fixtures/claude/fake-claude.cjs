@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const readline = require('node:readline');
 const frames = require('./protocol.json');
+const lifecycle = require('./lifecycle.json');
 
 const args = process.argv.slice(2);
 const flags = [
@@ -23,6 +24,7 @@ assert.equal(process.env.ANTHROPIC_AUTH_TOKEN, 'fixture-token');
 assert.equal(process.env.ANTHROPIC_API_KEY, 'fixture-key');
 assert.equal(fs.realpathSync(process.env.CLAUDE_CONFIG_DIR), fs.realpathSync(process.cwd()));
 assert.equal(process.env.MATOU_FIXTURE_SETTING, 'fixture-setting');
+assert.equal(process.env.CLAUDE_CODE_SDK_READS_SESSION_STATE, '1');
 
 function record(value) {
   fs.appendFileSync(log, JSON.stringify(value) + '\n');
@@ -50,20 +52,28 @@ function permission() {
     ...(prompt === 'edit' ? {supports_updated_input: true} : {}),
   }};
 }
-function toolResult(toolId) {
+function toolResult(toolId, denied = false) {
   emit({type: 'user', session_id: sessionId, parent_tool_use_id: null,
     uuid: '66666666-6666-4666-8666-666666666666',
-    message: {role: 'user', content: [{type: 'tool_result', tool_use_id: toolId, content: 'fixture'}]}});
+    message: {role: 'user', content: [{type: 'tool_result', tool_use_id: toolId, content: denied ? 'The user denied this request' : 'fixture', ...(denied ? {is_error: true} : {})}]}});
 }
 function rootResult() {
   emit({...frames.result, session_id: sessionId});
 }
+function taskFrame(key) {
+  emit({...lifecycle[key], session_id: sessionId});
+}
+function assistant(uuid, id, text, parent = null) {
+  emit({type: 'assistant', uuid, session_id: sessionId, parent_tool_use_id: parent,
+    message: {role: 'assistant', id, content: [{type: 'text', text}]}});
+}
+let hookSequence = 0;
 function hook(toolId, behavior) {
   emit({type: 'system', subtype: 'hook_response', session_id: sessionId,
     hook_id: 'hook-1', hook_name: 'PermissionRequest:Bash', hook_event: 'PermissionRequest',
     outcome: 'success', exit_code: 0, stdout: '', stderr: '',
-    output: JSON.stringify({hookSpecificOutput: {hookEventName: 'PermissionRequest', decision: {behavior}}}),
-    tool_use_id: toolId, uuid: toolId,
+    output: JSON.stringify({hookSpecificOutput: {hookEventName: 'PermissionRequest', decision: {behavior}}, tool_use_id: toolId}),
+    uuid: `90000000-0000-4000-8000-${String(++hookSequence).padStart(12, '0')}`,
   });
 }
 function onLine(line) {
@@ -87,14 +97,57 @@ function onLine(line) {
     return;
   }
 
+  if (frame.type === 'control_request') {
+    assert.equal(typeof frame.request_id, 'string');
+    assert.notEqual(frame.request_id, '');
+    if (frame.request.subtype === 'interrupt') {
+      assert.deepEqual(frame, {...frames.interrupt, request_id: frame.request_id});
+      response('unrelated-interrupt', {});
+      switch (scenario) {
+        case 'interrupt-timeout':
+          emit({...frames.result, session_id: sessionId, parent_tool_use_id: 'toolu_background'});
+          return;
+        case 'interrupt-error':
+          emit({type:'control_response',response:{subtype:'error',request_id:frame.request_id,error:'fixture refused interrupt'}});
+          return;
+        case 'interrupt-result':
+          rootResult();
+          return;
+        case 'interrupt-ack':
+          response(frame.request_id, {});
+          rootResult();
+          return;
+        default:
+          response(frame.request_id, {});
+          return;
+      }
+    }
+    assert.equal(frame.request.subtype, 'set_model');
+    assert.equal(frame.request.model, 'fixture-model');
+    if (scenario === 'resume-requests') {
+      assistant('77777777-7777-4777-8777-777777777777', 'msg_queued_old', 'Old queued output');
+    } else if (scenario === 'late-task-start') {
+      taskFrame('started');
+    }
+    response(frame.request_id, {});
+    return;
+  }
+
   if (frame.type === 'control_response') {
     const expectedId = scenario === 'questions' ? 'req_question' : 'req_permission';
     assert.equal(frame.response.request_id, expectedId);
     assert.equal(frame.response.subtype, 'success');
+    if (scenario === 'interrupt-with-unconfirmed-permission') return;
     if (scenario !== 'no-permission-receipt' && !(scenario === 'questions' && prompt === 'cancel')) {
-      toolResult(scenario === 'questions' ? 'toolu_question' : 'toolu_fixture');
+      toolResult(scenario === 'questions' ? 'toolu_question' : 'toolu_fixture', frame.response.response.behavior === 'deny');
     }
-    rootResult();
+    if (scenario === 'worker-background') {
+      taskFrame('updated');
+      taskFrame('notification');
+      taskFrame('idle');
+    } else {
+      rootResult();
+    }
     return;
   }
 
@@ -104,6 +157,34 @@ function onLine(line) {
   });
   prompt = frame.message.content;
   switch (scenario) {
+    case 'late-task-start':
+      system();
+      taskFrame('running');
+      rootResult();
+      break;
+    case 'worker-background':
+      system();
+      taskFrame('running');
+      emit({...frames.stream, session_id: sessionId, uuid: '33333333-3333-4333-8333-333333333330',
+        event: {type: 'message_start', message: {id: 'msg_fixture', role: 'assistant', content: []}}});
+      emit({...frames.stream, session_id: sessionId});
+      emit({...frames.stream, session_id: sessionId});
+      emit({...frames.stream, session_id: sessionId, uuid: '33333333-3333-4333-8333-333333333334'});
+      taskFrame('started');
+      taskFrame('started');
+      rootResult();
+      rootResult();
+      assistant('77777777-7777-4777-8777-777777777777', 'msg_background', 'Late background output', 'toolu_background');
+      emit({...permission(), request: {...permission().request, agent_id: 'agent-fixture'}});
+      break;
+    case 'interrupt-ack':
+    case 'interrupt-result':
+    case 'interrupt-timeout':
+    case 'interrupt-error':
+      system();
+      break;
+    case 'resume-requests':
+    case 'interrupt-with-unconfirmed-permission':
     case 'permissions':
     case 'no-permission-receipt':
       system();

@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::{
     AdapterError, ApprovalDecision, ApprovalOption, ApprovalOptionKind, ConversationEvent,
-    EventMeta, Question, QuestionAnswer, QuestionOption, RequestOutcome,
+    EventEnvelope, EventMeta, Question, QuestionAnswer, QuestionOption, RequestOutcome,
 };
 use super::{process::adapter_error, protocol::ControlRequest};
 
@@ -172,6 +172,19 @@ impl Permissions {
                 resolved(id, outcome)
             })
             .collect()
+    }
+
+    pub fn expire_all(&mut self) -> Vec<EventEnvelope> {
+        let mut pending: Vec<_> = self
+            .pending
+            .drain()
+            .map(|(id, entry)| EventEnvelope {
+                meta: entry.meta,
+                event: resolved(id, RequestOutcome::Expired),
+            })
+            .collect();
+        pending.sort_by_key(|item| item.meta.sequence);
+        pending
     }
 
     pub fn expire_root(&mut self, turn: &str) -> Vec<ConversationEvent> {

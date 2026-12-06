@@ -1,0 +1,7 @@
+{
+  "running": {"type":"system","subtype":"session_state_changed","state":"running","sdk_host_only":true},
+  "idle": {"type":"system","subtype":"session_state_changed","state":"idle","sdk_host_only":true},
+  "started": {"type":"system","subtype":"task_started","task_id":"task_fixture","tool_use_id":"toolu_background","task_type":"local_agent","description":"Fixture background work","uuid":"88888888-8888-4888-8888-888888888881"},
+  "updated": {"type":"system","subtype":"task_updated","task_id":"task_fixture","patch":{"status":"completed"},"uuid":"88888888-8888-4888-8888-888888888882"},
+  "notification": {"type":"system","subtype":"task_notification","task_id":"task_fixture","tool_use_id":"toolu_background","status":"completed","summary":"Fixture background work ended","output_file":"fixture.log","uuid":"88888888-8888-4888-8888-888888888883"}
+}

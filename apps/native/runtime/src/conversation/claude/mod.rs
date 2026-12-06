@@ -1,3 +1,4 @@
+mod activity;
 mod adapter;
 mod permissions;
 mod process;

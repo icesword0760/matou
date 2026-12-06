@@ -6,8 +6,9 @@ use std::{
 };
 
 use matou_native_runtime::conversation::{
-    Adapter, ApprovalDecision, ApprovalOptionKind, ConversationEvent, EventEnvelope, ProviderId,
-    QuestionAnswer, RequestOutcome, SendInput, SendIntent, StartSpec,
+    Adapter, ApprovalDecision, ApprovalOptionKind, ControllerError, ConversationEvent,
+    ConversationWorker, EngineState, EventEnvelope, ProviderId, QuestionAnswer, RequestOutcome,
+    SendInput, SendIntent, StartSpec, ToolStatus, TurnEndReason, WorkerCommand, WorkerEvent,
     claude::{ClaudeAdapter, ClaudeLaunch},
 };
 use serde_json::{Value, json};
@@ -66,7 +67,7 @@ impl Fixture {
         }
         let spec = StartSpec {
             provider: ProviderId::Claude,
-            card_id: "card-fixture".into(),
+            card_id: format!("card-{}", uuid::Uuid::new_v4()),
             generation: 3,
             cwd,
         };
@@ -539,4 +540,410 @@ fn missing_receipt_and_broken_write_never_retry_the_original_input() {
             usize::from(scenario != "broken-stdin")
         );
     }
+}
+
+#[test]
+fn interrupt_uses_a_unique_request_id_and_requires_matching_ack_or_root_result() {
+    for scenario in [
+        "interrupt-ack",
+        "interrupt-result",
+        "interrupt-timeout",
+        "interrupt-error",
+    ] {
+        let fixture = Fixture::new(scenario);
+        let mut adapter = fixture.adapter();
+        adapter.start(fixture.spec.clone()).unwrap();
+        send(&mut adapter, "fixture input");
+        let result = adapter.interrupt();
+        let frames = fixture.received();
+        let interrupt = &frames[3];
+        let id = interrupt["request_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .unwrap();
+        assert_ne!(interrupt["request_id"], frames[1]["request_id"]);
+        assert_eq!(
+            *interrupt,
+            json!({"type":"control_request","request_id":id,"request":{"subtype":"interrupt"}})
+        );
+        match scenario {
+            "interrupt-timeout" => assert_eq!(result.unwrap_err().code, "stop_unconfirmed"),
+            "interrupt-error" => assert_eq!(result.unwrap_err().code, "control_rejected"),
+            _ => {
+                result.unwrap();
+                let events = collect_until(&mut adapter, |event| {
+                    matches!(
+                        event,
+                        ConversationEvent::TurnEnded {
+                            reason: TurnEndReason::Interrupted,
+                            ..
+                        }
+                    )
+                });
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|item| matches!(item.event, ConversationEvent::TurnEnded { .. }))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn resume_expires_open_requests_and_discards_old_output_even_when_an_id_is_reused() {
+    let fixture = Fixture::new("resume-requests");
+    let mut adapter = fixture.adapter();
+    let old = requested(&fixture, &mut adapter, "first");
+    let id = old.meta.session_id.clone();
+    adapter.set_model("fixture-model").unwrap(); // Old provider output precedes the matched control ACK.
+    adapter.resume(id.clone()).unwrap();
+    let events = adapter.poll(Duration::ZERO).unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].meta.generation, old.meta.generation);
+    assert_eq!(
+        events[0].event,
+        ConversationEvent::RequestResolved {
+            request_id: "req_permission".into(),
+            outcome: RequestOutcome::Expired
+        }
+    );
+    assert_eq!(events[1].meta.generation, old.meta.generation + 1);
+    assert_eq!(events[1].meta.session_id, id);
+    assert_eq!(events[1].event, ConversationEvent::Ready);
+    send(&mut adapter, "second");
+    let new = collect_until(&mut adapter, |event| {
+        matches!(event, ConversationEvent::ApprovalRequested { .. })
+    })
+    .into_iter()
+    .find(|item| matches!(item.event, ConversationEvent::ApprovalRequested { .. }))
+    .unwrap();
+    let decision = ApprovalDecision::Allow {
+        option_id: "allow".into(),
+        updated_input: None,
+    };
+    assert_eq!(
+        adapter
+            .answer_approval(&old.meta, "req_permission", decision.clone())
+            .unwrap_err()
+            .code,
+        "request_expired"
+    );
+    assert!(replies(&fixture).is_empty());
+    assert_eq!(
+        adapter
+            .answer_approval(&new.meta, "req_permission", decision)
+            .unwrap_err()
+            .code,
+        "delivery_unknown"
+    );
+    expect_outcome(&mut adapter, "req_permission", RequestOutcome::Answered);
+    assert_eq!(replies(&fixture).len(), 1);
+}
+
+#[test]
+fn late_task_start_keeps_a_known_running_session_busy_after_result() {
+    let fixture = Fixture::new("late-task-start");
+    let mut adapter = fixture.adapter();
+    adapter.start(fixture.spec.clone()).unwrap();
+    send(&mut adapter, "fixture input");
+    let events = collect_until(&mut adapter, |event| {
+        matches!(event, ConversationEvent::UsageUpdated { .. })
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|item| matches!(item.event, ConversationEvent::TurnEnded { .. })),
+        "{events:?}"
+    );
+    adapter.set_model("fixture-model").unwrap(); // Ask the fixture to release task_started.
+    let events = collect_until(&mut adapter, |event| {
+        matches!(event, ConversationEvent::TurnEnded { .. })
+    });
+    let events: Vec<_> = events.iter().map(|item| &item.event).collect();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                ConversationEvent::BackgroundTaskStarted { .. },
+                ConversationEvent::TurnEnded { .. },
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn worker_stays_busy_for_background_activity_after_root_result_then_becomes_idle() {
+    let fixture = Fixture::new("worker-background");
+    let (worker, events) = ConversationWorker::spawn(
+        fixture.spec.card_id.clone(),
+        ProviderId::Claude,
+        Box::new(fixture.adapter()),
+    );
+    worker
+        .send_command(WorkerCommand::Start(fixture.spec.clone()))
+        .unwrap();
+    let ready = EngineState::Ready {
+        idle: true,
+        root_running: false,
+        waiting: false,
+        background_tasks: 0,
+    };
+    worker_until(&events, |event| *event == WorkerEvent::State(ready));
+    worker
+        .send_command(WorkerCommand::Send(SendInput {
+            text: "fixture input".into(),
+            attachments: vec![],
+            intent: SendIntent::NewTurn,
+        }))
+        .unwrap();
+    let busy = EngineState::Ready {
+        idle: false,
+        root_running: false,
+        waiting: true,
+        background_tasks: 1,
+    };
+    let before = worker_until(&events, |event| *event == WorkerEvent::State(busy));
+    assert!(!before.contains(&WorkerEvent::State(ready)));
+    let envelopes: Vec<_> = before
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkerEvent::Envelope(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        envelopes
+            .iter()
+            .filter(|item| matches!(item.event, ConversationEvent::BackgroundTaskStarted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        envelopes
+            .iter()
+            .filter(|item| matches!(item.event, ConversationEvent::MessageDelta { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        envelopes
+            .iter()
+            .filter(|item| matches!(item.event, ConversationEvent::TurnEnded { .. }))
+            .count(),
+        1
+    );
+    let task = envelopes
+        .iter()
+        .find(|item| matches!(item.event, ConversationEvent::BackgroundTaskStarted { .. }))
+        .unwrap();
+    let root = envelopes
+        .iter()
+        .find(|item| matches!(item.event, ConversationEvent::TurnEnded { .. }))
+        .unwrap();
+    assert!(task.meta.sequence < root.meta.sequence);
+    let pending = envelopes
+        .into_iter()
+        .find(|item| matches!(item.event, ConversationEvent::ApprovalRequested { .. }))
+        .unwrap();
+    worker
+        .send_command(WorkerCommand::AnswerApproval {
+            meta: pending.meta,
+            request_id: "req_permission".into(),
+            decision: ApprovalDecision::Allow {
+                option_id: "allow".into(),
+                updated_input: None,
+            },
+        })
+        .unwrap();
+    let after = worker_until(&events, |event| *event == WorkerEvent::State(ready));
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| matches!(
+                event,
+                WorkerEvent::Envelope(EventEnvelope {
+                    event: ConversationEvent::BackgroundTaskEnded {
+                        status: ToolStatus::Succeeded,
+                        ..
+                    },
+                    ..
+                })
+            ))
+            .count(),
+        1
+    );
+    assert!(!after.iter().any(|event| matches!(
+        event,
+        WorkerEvent::Envelope(EventEnvelope {
+            event: ConversationEvent::TurnEnded { .. },
+            ..
+        })
+    )));
+    worker.shutdown().unwrap();
+}
+
+fn worker_until(
+    rx: &std::sync::mpsc::Receiver<WorkerEvent>,
+    done: impl Fn(&WorkerEvent) -> bool,
+) -> Vec<WorkerEvent> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut output = Vec::new();
+    while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let finished = done(&event);
+        output.push(event);
+        if finished {
+            return output;
+        }
+    }
+    panic!("fixture worker event not received: {output:?}");
+}
+
+#[test]
+fn worker_stop_expires_an_answer_with_unknown_delivery_before_restarting() {
+    let fixture = Fixture::new("interrupt-with-unconfirmed-permission");
+    let (worker, events) = ConversationWorker::spawn(
+        fixture.spec.card_id.clone(),
+        ProviderId::Claude,
+        Box::new(fixture.adapter()),
+    );
+    worker
+        .send_command(WorkerCommand::Start(fixture.spec.clone()))
+        .unwrap();
+    worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::Ready,
+                ..
+            })
+        )
+    });
+    worker
+        .send_command(WorkerCommand::Send(SendInput {
+            text: "fixture input".into(),
+            attachments: vec![],
+            intent: SendIntent::NewTurn,
+        }))
+        .unwrap();
+    let envelope = worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::ApprovalRequested { .. },
+                ..
+            })
+        )
+    })
+    .pop()
+    .unwrap();
+    let WorkerEvent::Envelope(pending) = envelope else {
+        panic!("expected request envelope")
+    };
+    worker
+        .send_command(WorkerCommand::AnswerApproval {
+            meta: pending.meta.clone(),
+            request_id: "req_permission".into(),
+            decision: ApprovalDecision::Allow {
+                option_id: "allow".into(),
+                updated_input: None,
+            },
+        })
+        .unwrap();
+    worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::RequestResolved {
+                    outcome: RequestOutcome::DeliveryUnknown,
+                    ..
+                },
+                ..
+            })
+        )
+    });
+    worker.send_command(WorkerCommand::Stop).unwrap();
+    let stopped = worker_until(&events, |event| {
+        *event == WorkerEvent::State(EngineState::Stopped)
+    });
+    assert!(stopped.iter().any(|event| matches!(event,
+        WorkerEvent::Envelope(EventEnvelope { meta, event: ConversationEvent::RequestResolved { outcome: RequestOutcome::Expired, .. } })
+            if meta == &pending.meta
+    )), "{stopped:?}");
+    worker
+        .send_command(WorkerCommand::Start(fixture.spec.clone()))
+        .unwrap();
+    let restarted = worker_until(&events, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::Ready,
+                ..
+            })
+        )
+    });
+    assert!(matches!(restarted.last(), Some(WorkerEvent::Envelope(item))
+        if item.meta.generation > pending.meta.generation));
+    worker
+        .send_command(WorkerCommand::AnswerApproval {
+            meta: pending.meta,
+            request_id: "req_permission".into(),
+            decision: ApprovalDecision::Cancel,
+        })
+        .unwrap();
+    worker_until(&events, |event| {
+        *event == WorkerEvent::Error(ControllerError::StaleGeneration)
+    });
+    assert_eq!(replies(&fixture).len(), 1);
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn stopping_expires_pending_responding_and_unconfirmed_but_preserves_answered_requests() {
+    use matou_native_runtime::conversation::{
+        EventMeta, PendingRequest, RequestKind, RequestRegistry, RequestState,
+    };
+    let mut registry = RequestRegistry::default();
+    let meta = EventMeta {
+        provider: ProviderId::Claude,
+        card_id: "fixture-card".into(),
+        session_id: RESUME_ID.into(),
+        generation: 3,
+        sequence: 1,
+    };
+    for id in ["pending", "responding", "unconfirmed", "answered"] {
+        registry
+            .insert(PendingRequest {
+                meta: meta.clone(),
+                request_id: id.into(),
+                state: RequestState::Pending,
+                kind: RequestKind::Approval {
+                    tool: "Bash".into(),
+                    input: json!({}),
+                    options: vec![],
+                },
+            })
+            .unwrap();
+        if id != "pending" {
+            registry.begin_response(id, &meta).unwrap();
+        }
+    }
+    registry
+        .mark_delivery_unknown("unconfirmed", &meta)
+        .unwrap();
+    registry.acknowledge("answered", &meta).unwrap();
+    assert_eq!(
+        registry.expire_generation(3),
+        ["pending", "responding", "unconfirmed"]
+    );
+    for id in ["pending", "responding", "unconfirmed"] {
+        assert_eq!(registry.state(id, 3), Some(RequestState::Expired));
+    }
+    assert_eq!(
+        registry.state("answered", 3),
+        Some(RequestState::Acknowledged)
+    );
 }

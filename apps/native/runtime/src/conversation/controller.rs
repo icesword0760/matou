@@ -194,9 +194,7 @@ impl SessionController {
 
     pub(super) fn pending_requests(&self) -> Vec<(String, EventMeta)> {
         self.requests
-            .pending()
-            .into_iter()
-            .filter(|request| request.meta.generation == self.generation())
+            .open_requests_in_generation(self.generation())
             .map(|request| (request.request_id.clone(), request.meta.clone()))
             .collect()
     }

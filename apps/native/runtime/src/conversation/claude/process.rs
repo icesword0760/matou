@@ -46,6 +46,8 @@ impl ClaudeProcess {
         if !launch.inherit_env {
             command.env_clear();
         }
+        // Opt into the same session state markers as the fixed SDK.
+        command.env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
         let mut child = command
             .args(&launch.args)
             .args([

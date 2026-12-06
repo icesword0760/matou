@@ -35,6 +35,15 @@ pub enum RequestState {
     DeliveryUnknown,
 }
 
+impl RequestState {
+    fn is_open(self) -> bool {
+        matches!(
+            self,
+            Self::Pending | Self::Responding | Self::DeliveryUnknown
+        )
+    }
+}
+
 impl From<RequestOutcome> for RequestState {
     fn from(outcome: RequestOutcome) -> Self {
         match outcome {
@@ -110,10 +119,7 @@ impl RequestRegistry {
         let mut expired = Vec::new();
         for (id, generations) in &mut self.requests {
             if let Some(request) = generations.get_mut(&generation) {
-                if matches!(
-                    request.state,
-                    RequestState::Pending | RequestState::Responding
-                ) {
+                if request.state.is_open() {
                     request.state = RequestState::Expired;
                     expired.push(id.clone());
                 }
@@ -134,6 +140,16 @@ impl RequestRegistry {
             .collect()
     }
 
+    pub(super) fn open_requests_in_generation(
+        &self,
+        generation: u64,
+    ) -> impl Iterator<Item = &PendingRequest> {
+        self.requests
+            .values()
+            .filter_map(move |generations| generations.get(&generation))
+            .filter(|request| request.state.is_open())
+    }
+
     pub(super) fn resolve_open(
         &mut self,
         request_id: &str,
@@ -141,11 +157,7 @@ impl RequestRegistry {
         outcome: RequestOutcome,
     ) -> Option<RequestState> {
         let request = self.requests.get_mut(request_id)?.get_mut(&generation)?;
-        if !matches!(
-            request.state,
-            RequestState::Pending | RequestState::Responding | RequestState::DeliveryUnknown
-        ) || request.state == outcome.into()
-        {
+        if !request.state.is_open() || request.state == outcome.into() {
             return None;
         }
         let previous = request.state;

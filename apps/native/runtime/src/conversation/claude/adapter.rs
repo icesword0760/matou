@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -10,6 +13,7 @@ use super::super::{
 };
 use super::{
     ClaudeLaunch,
+    activity::BackgroundTasks,
     permissions::{Permissions, ToolRequest, resolved},
     process::{ClaudeProcess, adapter_error},
     protocol::{ClaudeInbound, ClaudeOutbound, decode_line},
@@ -35,6 +39,13 @@ pub struct ClaudeAdapter {
     turn_id: Option<String>,
     stream: ClaudeStream,
     permissions: Permissions,
+    sources: HashSet<String>,
+    background: BackgroundTasks,
+    session_busy: Option<bool>,
+    last_turn_id: Option<String>,
+    completed_turns: Vec<String>,
+    deferred_end: Option<ConversationEvent>,
+    interrupting_turn: Option<String>,
 }
 
 impl ClaudeAdapter {
@@ -55,6 +66,13 @@ impl ClaudeAdapter {
             turn_id: None,
             stream: ClaudeStream::default(),
             permissions: Permissions::default(),
+            sources: HashSet::new(),
+            background: BackgroundTasks::default(),
+            session_busy: None,
+            last_turn_id: None,
+            completed_turns: Vec::new(),
+            deferred_end: None,
+            interrupting_turn: None,
         }
     }
 
@@ -94,6 +112,13 @@ impl ClaudeAdapter {
         self.turn_id = None;
         self.stream = ClaudeStream::default();
         self.permissions = Permissions::default();
+        self.sources.clear();
+        self.background = BackgroundTasks::default();
+        self.session_busy = None;
+        self.last_turn_id = None;
+        self.completed_turns.clear();
+        self.deferred_end = None;
+        self.interrupting_turn = None;
         self.generation = self.spec.generation;
         self.sequence = 0;
         self.session_id = id.clone();
@@ -108,7 +133,7 @@ impl ClaudeAdapter {
             .write(&ClaudeOutbound::Initialize {
                 request_id: request_id.clone(),
             })
-            .and_then(|()| self.wait_for_control(&request_id, self.startup_timeout))
+            .and_then(|()| self.wait_for_control(&request_id, self.startup_timeout, None))
             .and_then(|reply| {
                 if !reply["commands"].is_array() {
                     return Err(adapter_error(
@@ -146,7 +171,12 @@ impl ClaudeAdapter {
             .read(timeout)
     }
 
-    fn wait_for_control(&mut self, id: &str, timeout: Duration) -> Result<Value, AdapterError> {
+    fn wait_for_control(
+        &mut self,
+        id: &str,
+        timeout: Duration,
+        ending_turn: Option<&str>,
+    ) -> Result<Value, AdapterError> {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -165,6 +195,9 @@ impl ClaudeAdapter {
                 }
             }
             self.route(frame)?;
+            if ending_turn.is_some_and(|turn| self.turn_id.as_deref() != Some(turn)) {
+                return Ok(Value::Null);
+            }
         }
         Err(adapter_error(
             "timeout",
@@ -198,7 +231,11 @@ impl ClaudeAdapter {
         if self.initialization.is_none() {
             return Ok(());
         }
+        if !self.accept_source(&frame) {
+            return Ok(());
+        }
         match frame {
+            ClaudeInbound::System(frame) => self.observe_activity(&frame),
             ClaudeInbound::Assistant(frame) => {
                 let turn_id = self.message_turn(&frame);
                 for event in self.stream.assistant(&frame, &turn_id) {
@@ -211,7 +248,7 @@ impl ClaudeAdapter {
                     self.emit(event);
                 }
             }
-            ClaudeInbound::User(frame) => {
+            ClaudeInbound::User(frame) if frame["isReplay"] != true => {
                 for event in tool_results(&frame) {
                     if let ConversationEvent::ToolEnded { tool_id, .. } = &event {
                         for resolution in self.permissions.confirm_tool_result(tool_id) {
@@ -221,7 +258,9 @@ impl ClaudeAdapter {
                     self.emit(event);
                 }
             }
-            ClaudeInbound::Result(frame) => self.finish_turn(&frame),
+            ClaudeInbound::Result(frame) if frame["parent_tool_use_id"].is_null() => {
+                self.finish_turn(&frame)
+            }
             ClaudeInbound::ControlRequest(request) => {
                 let id = request.request_id.clone();
                 if self.permissions.remember(&id) {
@@ -245,6 +284,62 @@ impl ClaudeAdapter {
             _ => {}
         }
         Ok(())
+    }
+
+    fn accept_source(&mut self, frame: &ClaudeInbound) -> bool {
+        let raw = match frame {
+            ClaudeInbound::System(frame)
+            | ClaudeInbound::Assistant(frame)
+            | ClaudeInbound::User(frame)
+            | ClaudeInbound::Result(frame)
+            | ClaudeInbound::StreamEvent(frame) => frame,
+            _ => return true,
+        };
+        if raw["session_id"]
+            .as_str()
+            .is_some_and(|id| id != self.session_id)
+        {
+            return false;
+        }
+        raw["uuid"]
+            .as_str()
+            .is_none_or(|id| self.sources.insert(id.into()))
+    }
+
+    fn observe_activity(&mut self, frame: &Value) {
+        if frame["subtype"] == "session_state_changed" {
+            match frame["state"].as_str() {
+                Some("idle") => {
+                    self.session_busy = Some(false);
+                    self.release_deferred_end();
+                    self.expire_completed_turns();
+                }
+                Some("running" | "requires_action") => self.session_busy = Some(true),
+                _ => {}
+            }
+        } else if let Some(event) = self.background.observe(frame, self.last_turn_id.as_deref()) {
+            self.emit(event);
+            if !self.background.is_empty() {
+                self.release_deferred_end();
+            }
+            self.expire_completed_turns();
+        }
+    }
+
+    fn release_deferred_end(&mut self) {
+        if let Some(event) = self.deferred_end.take() {
+            self.emit(event);
+        }
+    }
+
+    fn expire_completed_turns(&mut self) {
+        if self.background.is_empty() && self.session_busy != Some(true) {
+            for turn in std::mem::take(&mut self.completed_turns) {
+                for resolution in self.permissions.expire_root(&turn) {
+                    self.emit(resolution);
+                }
+            }
+        }
     }
 
     fn observe_system(&mut self, frame: &Value) -> Result<(), AdapterError> {
@@ -273,8 +368,13 @@ impl ClaudeAdapter {
     }
 
     fn begin_turn(&mut self) -> String {
+        self.release_deferred_end();
+        if self.session_busy == Some(false) {
+            self.session_busy = None;
+        }
         let turn_id = Uuid::new_v4().to_string();
         self.turn_id = Some(turn_id.clone());
+        self.last_turn_id = Some(turn_id.clone());
         self.emit(ConversationEvent::TurnStarted {
             turn_id: turn_id.clone(),
         });
@@ -286,10 +386,10 @@ impl ClaudeAdapter {
             return;
         };
         self.stream = ClaudeStream::default();
-        for resolution in self.permissions.expire_root(&turn_id) {
-            self.emit(resolution);
-        }
-        let reason = if frame["is_error"] == true {
+        let interrupted = self.interrupting_turn.take().as_deref() == Some(&turn_id);
+        let reason = if interrupted {
+            TurnEndReason::Interrupted
+        } else if frame["is_error"] == true {
             TurnEndReason::Failed
         } else {
             TurnEndReason::Completed
@@ -304,7 +404,17 @@ impl ClaudeAdapter {
                 output_tokens,
             });
         }
-        self.emit(ConversationEvent::TurnEnded { turn_id, reason });
+        self.completed_turns.push(turn_id.clone());
+        let event = ConversationEvent::TurnEnded { turn_id, reason };
+        // The root result can precede the first task notification. Keep the
+        // worker busy until a lifecycle frame accounts for that work or the
+        // provider explicitly reports idle.
+        if self.background.is_empty() && self.session_busy == Some(true) {
+            self.deferred_end = Some(event);
+        } else {
+            self.emit(event);
+        }
+        self.expire_completed_turns();
     }
 
     fn emit(&mut self, event: ConversationEvent) -> EventMeta {
@@ -371,7 +481,7 @@ impl ClaudeAdapter {
             request_id: request_id.clone(),
             request,
         })?;
-        self.wait_for_control(&request_id, self.control_timeout)
+        self.wait_for_control(&request_id, self.control_timeout, None)
             .map(drop)
     }
 }
@@ -394,8 +504,26 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn resume(&mut self, session_id: String) -> Result<String, AdapterError> {
+        let generation = if self.session_id.is_empty() {
+            self.spec.generation
+        } else {
+            self.generation
+                .checked_add(1)
+                .ok_or_else(|| {
+                    adapter_error(
+                        "invalid_generation",
+                        "Claude session generation exhausted",
+                        false,
+                    )
+                })?
+                .max(self.spec.generation)
+        };
         self.shutdown()?;
-        self.connect("--resume", session_id)
+        let expired = std::mem::take(&mut self.events);
+        self.spec.generation = generation;
+        let result = self.connect("--resume", session_id);
+        self.events.splice(0..0, expired);
+        result
     }
 
     fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
@@ -453,7 +581,31 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("interrupt"))
+        if self.process.is_none() {
+            return Ok(());
+        }
+        let active_turn = self.turn_id.clone();
+        let request_id = request_id();
+        self.write(&ClaudeOutbound::Interrupt {
+            request_id: request_id.clone(),
+        })?;
+        self.interrupting_turn = active_turn.clone();
+        let result =
+            self.wait_for_control(&request_id, self.control_timeout, active_turn.as_deref());
+        if result.is_err() {
+            self.interrupting_turn = None;
+        }
+        result.map(drop).map_err(|error| {
+            if error.code == "timeout" {
+                adapter_error(
+                    "stop_unconfirmed",
+                    "Claude did not confirm the interrupt",
+                    true,
+                )
+            } else {
+                error
+            }
+        })
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
@@ -483,7 +635,7 @@ impl Adapter for ClaudeAdapter {
             process.shutdown()?;
             self.process = None;
         }
-        self.events.clear();
+        self.events = self.permissions.expire_all();
         self.initialization = None;
         self.terminal_error = None;
         Ok(())
@@ -491,7 +643,7 @@ impl Adapter for ClaudeAdapter {
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
         if self.process.is_none() {
-            return Ok(Vec::new());
+            return Ok(std::mem::take(&mut self.events));
         }
         if let Some(error) = &self.terminal_error {
             return Err(error.clone());
