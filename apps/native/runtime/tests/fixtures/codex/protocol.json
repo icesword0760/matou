@@ -1,0 +1,8 @@
+{
+  "response": {"id": 1, "result": {"turnId": "turn-1"}},
+  "nullResult": {"id": "1", "result": null},
+  "error": {"id": "r1", "error": {"code": -32601, "message": "Method not found"}},
+  "unknown": {"method": "future/event", "params": {"key": [1, 2]}},
+  "initialized": {"method": "initialized"},
+  "reverse": {"id": -17, "method": "item/fileChange/requestApproval", "params": {"threadId": "thread-1", "turnId": "turn-1", "itemId": "patch-1"}}
+}
