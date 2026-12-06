@@ -48,6 +48,7 @@ pub struct AntigravityAdapter {
     spec: StartSpec,
     startup_timeout: Duration,
     worker: Option<ConnectionThread>,
+    last_generation: Option<u64>,
     session: Option<Session>,
     history: History,
     interactions: Interactions,
@@ -71,6 +72,7 @@ impl AntigravityAdapter {
             spec,
             startup_timeout: STARTUP_TIMEOUT,
             worker: None,
+            last_generation: None,
             session: None,
             history: History::default(),
             interactions: Interactions::default(),
@@ -185,6 +187,7 @@ impl AntigravityAdapter {
                     opened,
                     std::mem::take(&mut self.history),
                 ));
+                self.last_generation = Some(self.spec.generation);
                 self.ready_pending = true;
                 Ok(id)
             }
@@ -593,7 +596,10 @@ async fn initialize_agent(
 
 impl Adapter for AntigravityAdapter {
     fn set_generation(&mut self, generation: u64) {
-        self.spec.generation = generation;
+        if self.spec.generation != generation {
+            self.buffered.clear();
+            self.spec.generation = generation;
+        }
     }
 
     fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
@@ -603,7 +609,31 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn resume(&mut self, session_id: String) -> Result<String, AdapterError> {
-        self.open(Some(session_id))
+        self.ensure_disconnected()?;
+        if let Some(last) = self.last_generation
+            && self.spec.generation <= last
+        {
+            // The controller supplies a fresh generation. Direct callers may
+            // resume the adapter without setting one after shutting it down.
+            let next = last.checked_add(1).ok_or_else(|| {
+                failure(
+                    "recovery_failed",
+                    "ACP connection generation exhausted",
+                    false,
+                )
+            })?;
+            self.set_generation(next);
+        }
+        self.open(Some(session_id)).map_err(|error| {
+            if matches!(
+                error.code.as_str(),
+                "invalid_session_id" | "recovery_failed"
+            ) {
+                error
+            } else {
+                failure("recovery_failed", error.message, error.retryable)
+            }
+        })
     }
 
     fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {

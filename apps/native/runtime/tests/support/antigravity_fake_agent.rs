@@ -1,6 +1,7 @@
 use std::{
-    env,
+    env, fs,
     io::{self, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,12 +15,14 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 pub fn launch(scenario: &str) -> AcpAgent {
-    AcpAgent::from_args([
-        env::current_exe().unwrap().to_str().unwrap(),
-        "--fake-acp-agent",
-        scenario,
-    ])
-    .unwrap()
+    launch_agent(scenario, None)
+}
+
+pub fn launch_agent(scenario: &str, transcript: Option<&Path>) -> AcpAgent {
+    let executable = env::current_exe().unwrap();
+    let mut args = vec![executable.to_str().unwrap(), "--fake-acp-agent", scenario];
+    args.extend(transcript.map(|path| path.to_str().unwrap()));
+    AcpAgent::from_args(args).unwrap()
 }
 
 pub fn run_child_if_requested() {
@@ -28,6 +31,9 @@ pub fn run_child_if_requested() {
         return;
     }
     let scenario = args.next().unwrap();
+    let transcript = args.next().map(PathBuf::from);
+    let new_transcript = transcript.clone();
+    let prompt_transcript = transcript.clone();
     let mode = scenario.clone();
     let recovery = scenario.clone();
     let prompt_mode = scenario.clone();
@@ -116,6 +122,9 @@ pub fn run_child_if_requested() {
                     async move |request: NewSessionRequest, responder, cx| {
                         assert!(request.cwd.is_absolute());
                         assert!(request.mcp_servers.is_empty());
+                        if let Some(path) = &new_transcript {
+                            assert!(!path.exists(), "recovery must not create a new session");
+                        }
                         if mode == "no-session" {
                             std::future::pending::<()>().await;
                         }
@@ -155,6 +164,43 @@ pub fn run_child_if_requested() {
                                     responder.respond(form_round(&cx, &request.session_id).await?)
                                 }
                             }),
+                            "roundtrip-load" | "roundtrip-resume" => {
+                                let path = prompt_transcript.as_ref().unwrap();
+                                let mut rows = transcript_rows(path);
+                                let input = if rows.is_empty() {
+                                    "first fixture input"
+                                } else {
+                                    "local fixture input"
+                                };
+                                assert_eq!(request.prompt, vec![text(input)]);
+                                rows.push(input.to_string());
+                                fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+                                let message_id = format!("persisted-reply-{}", rows.len());
+                                update(
+                                    &cx,
+                                    &request.session_id,
+                                    assistant("same fixture reply", Some(&message_id)),
+                                )?;
+                                responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                                // A background permission can outlive the root prompt.
+                                cx.spawn({
+                                    let cx = cx.clone();
+                                    async move {
+                                        let response = cx
+                                            .send_request(permission(
+                                                &request.session_id,
+                                                "pending-after-turn",
+                                            ))
+                                            .block_task()
+                                            .await?;
+                                        assert_eq!(
+                                            response.outcome,
+                                            RequestPermissionOutcome::Cancelled
+                                        );
+                                        Ok(())
+                                    }
+                                })
+                            }
                             "cancel" | "cancel-timeout" => {
                                 assert_eq!(request.prompt, vec![text("local fixture input")]);
                                 let (cancel, receive) = oneshot::channel();
@@ -249,6 +295,16 @@ pub fn run_child_if_requested() {
                                     request.params(),
                                 )?;
                                 assert!(request.cwd.is_absolute());
+                                if recovery == "roundtrip-resume" {
+                                    assert_eq!(request.session_id.0.as_ref(), "fake-session");
+                                    // A replay before resume acknowledgement must not advance the live run.
+                                    update(
+                                        &cx,
+                                        &request.session_id,
+                                        assistant("stale pre-resume update", None),
+                                    )?;
+                                    return responder.respond(json!(ResumeSessionResponse::new()));
+                                }
                                 assert_eq!(request.session_id.0.as_ref(), "existing");
                                 if recovery == "wrong-id" {
                                     return responder.respond(json!({ "sessionId": "different" }));
@@ -268,8 +324,8 @@ pub fn run_child_if_requested() {
                                 responder.respond(json!(ResumeSessionResponse::new()))
                             }
                             "session/load" => {
-                                assert_eq!(
-                                    recovery, "load",
+                                assert!(
+                                    matches!(recovery.as_str(), "load" | "roundtrip-load"),
                                     "resume must win when both are advertised"
                                 );
                                 let request = LoadSessionRequest::parse_message(
@@ -277,6 +333,11 @@ pub fn run_child_if_requested() {
                                     request.params(),
                                 )?;
                                 assert!(request.cwd.is_absolute());
+                                if let Some(path) = &transcript {
+                                    assert_eq!(request.session_id.0.as_ref(), "fake-session");
+                                    replay_transcript(&cx, &request.session_id, path)?;
+                                    return responder.respond(json!(LoadSessionResponse::new()));
+                                }
                                 assert_eq!(request.session_id.0.as_ref(), "existing");
                                 send_history(&cx, &request.session_id)?;
                                 responder.respond(json!(LoadSessionResponse::new()))
@@ -421,7 +482,7 @@ fn send_mixed_catalog(
 
 fn capabilities(scenario: &str) -> AgentCapabilities {
     match scenario {
-        "resume" | "wrong-id" | "resume-error" => AgentCapabilities::new()
+        "resume" | "wrong-id" | "resume-error" | "roundtrip-resume" => AgentCapabilities::new()
             .load_session(true)
             .session_capabilities(
                 SessionCapabilities::new().resume(SessionResumeCapabilities::new()),
@@ -507,6 +568,38 @@ fn send_live_updates(
     )?;
     update(cx, id, assistant(" fixture", Some("response-1")))?;
     send_catalog(cx, id, false)
+}
+
+fn transcript_rows(path: &Path) -> Vec<String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn replay_transcript(
+    cx: &ConnectionTo<Client>,
+    id: &SessionId,
+    path: &Path,
+) -> agent_client_protocol::Result<()> {
+    let rows = transcript_rows(path);
+    for (index, message) in rows.iter().enumerate() {
+        let user_text = if index == 0 && rows.len() > 1 {
+            "provider-normalized first fixture input"
+        } else {
+            message
+        };
+        let user_id = MessageId::new(format!("persisted-user-{}", index + 1));
+        update(
+            cx,
+            id,
+            SessionUpdate::UserMessageChunk(ContentChunk::new(text(user_text)).message_id(user_id)),
+        )?;
+        let message_id = format!("persisted-reply-{}", index + 1);
+        update(cx, id, assistant("same fixture reply", Some(&message_id)))?;
+    }
+    Ok(())
 }
 
 fn send_history(cx: &ConnectionTo<Client>, id: &SessionId) -> agent_client_protocol::Result<()> {

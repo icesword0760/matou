@@ -293,19 +293,22 @@ impl Session {
 
     fn emit_message(&mut self, message: Message, events: &mut Vec<Event>) {
         if self.opening == Some(OpenKind::Load) {
-            let matches_prefix = self.replay_prefix.is_some_and(|index| {
-                self.history.messages.get(index).is_some_and(|old| {
-                    old.role == message.role
-                        && match (&old.native_id, &message.native_id) {
-                            (Some(old_id), Some(id)) => old_id == id,
-                            _ => old.text == message.text,
-                        }
-                })
-            });
-            if matches_prefix {
-                self.replay_prefix = self.replay_prefix.map(|index| index + 1);
+            if let Some(index) = self.replay_prefix
+                && let Some(old) = self.history.messages.get_mut(index)
+                && old.role == message.role
+                && match (&old.native_id, &message.native_id) {
+                    (Some(old_id), Some(id)) => old_id == id,
+                    _ => old.text == message.text,
+                }
+            {
+                self.replay_prefix = Some(index + 1);
                 if let Some(id) = message.native_id {
-                    self.history.message_ids.insert(id);
+                    self.history.message_ids.insert(id.clone());
+                    // A live user message has no provider ID until the first
+                    // replay. Keep its ID so normalized text still aligns later.
+                    if old.native_id.is_none() {
+                        old.native_id = Some(id);
+                    }
                 }
                 return;
             }

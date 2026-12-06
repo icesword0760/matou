@@ -1,7 +1,10 @@
 #[path = "support/antigravity_fake_agent.rs"]
 mod fake_agent;
 
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use matou_native_runtime::conversation::{
     Adapter, ApprovalDecision, ControllerError, ConversationEvent as Event, ConversationWorker,
@@ -601,9 +604,213 @@ fn worker_remains_unconfirmed_when_cancel_has_no_terminal_response() {
     worker.shutdown().unwrap();
 }
 
+fn same_session_survives_three_round_trips_without_replaying_or_resending() {
+    for scenario in ["roundtrip-load", "roundtrip-resume"] {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+        std::fs::create_dir_all(&target).unwrap();
+        let folder = tempfile::tempdir_in(target).unwrap();
+        let transcript = folder.path().join("history.json");
+        let mut adapter = AntigravityAdapter::new(
+            fake_agent::launch_agent(scenario, Some(&transcript)),
+            spec(7),
+        );
+        let session_id = adapter.start(spec(7)).unwrap();
+        let mut retired = None;
+        let mut timeline = Timeline::default();
+
+        for trip in 0..=3 {
+            if trip > 0 {
+                adapter.shutdown().unwrap();
+                assert_eq!(adapter.resume(session_id.clone()).unwrap(), session_id);
+            }
+            let ready = read_until(&mut adapter, |events| {
+                events.iter().any(|e| matches!(e.event, Event::Ready))
+            });
+            assert_eq!(ready.len(), 1, "{scenario} {trip}: {ready:#?}");
+            assert_eq!(ready[0].meta.generation, 7 + trip);
+            assert_eq!(ready[0].meta.session_id, session_id);
+            timeline.apply(ready.into_iter().next().unwrap());
+
+            let input = if trip == 0 {
+                "first fixture input"
+            } else {
+                "local fixture input"
+            };
+            assert_eq!(
+                adapter
+                    .send(SendInput {
+                        text: input.into(),
+                        ..prompt(SendIntent::NewTurn)
+                    })
+                    .unwrap()
+                    .destination,
+                SendDestination::NewTurn
+            );
+            let events = read_until(&mut adapter, |events| {
+                events.iter().any(|e| {
+                    matches!(
+                        e.event,
+                        Event::TurnEnded {
+                            reason: TurnEndReason::Completed,
+                            ..
+                        }
+                    )
+                }) && events
+                    .iter()
+                    .any(|e| matches!(e.event, Event::ApprovalRequested { .. }))
+            });
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e.meta.generation == 7 + trip && e.meta.session_id == session_id)
+            );
+            let messages = events
+                .iter()
+                .filter_map(|e| match &e.event {
+                    Event::MessageDone { role, text, .. } => Some((*role, text.as_str())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                messages,
+                [
+                    (MessageRole::User, input),
+                    (MessageRole::Assistant, "same fixture reply")
+                ]
+            );
+            let current = events
+                .iter()
+                .find_map(|e| match &e.event {
+                    Event::ApprovalRequested { request_id, .. } => {
+                        Some((e.meta.clone(), request_id.clone()))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            if let Some((meta, request_id)) = retired.replace(current) {
+                assert_eq!(
+                    adapter
+                        .answer_approval(&meta, &request_id, ApprovalDecision::Cancel)
+                        .unwrap_err()
+                        .code,
+                    "stale_generation"
+                );
+            }
+            for event in events {
+                timeline.apply(event);
+            }
+        }
+        let (meta, id) = retired.unwrap();
+        adapter
+            .answer_approval(&meta, &id, ApprovalDecision::Cancel)
+            .unwrap();
+        let persisted: Vec<String> =
+            serde_json::from_slice(&std::fs::read(&transcript).unwrap()).unwrap();
+        assert_eq!(
+            persisted,
+            [
+                "first fixture input",
+                "local fixture input",
+                "local fixture input",
+                "local fixture input",
+            ]
+        );
+        let messages = timeline
+            .items()
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    TimelineKind::UserText { .. } | TimelineKind::AssistantText { .. }
+                )
+            })
+            .count();
+        assert_eq!(messages, 8);
+    }
+}
+
+fn load_reconciles_provider_ids_before_later_replays() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+    std::fs::create_dir_all(&target).unwrap();
+    let folder = tempfile::tempdir_in(target).unwrap();
+    let transcript = folder.path().join("history.json");
+    let mut adapter = AntigravityAdapter::new(
+        fake_agent::launch_agent("roundtrip-load", Some(&transcript)),
+        spec(7),
+    );
+    let session_id = adapter.start(spec(7)).unwrap();
+
+    for (generation, input) in [(7, "first fixture input"), (8, "local fixture input")] {
+        adapter
+            .send(SendInput {
+                text: input.into(),
+                ..prompt(SendIntent::NewTurn)
+            })
+            .unwrap();
+        read_until(&mut adapter, |events| {
+            events.iter().any(|e| {
+                matches!(
+                    e.event,
+                    Event::TurnEnded {
+                        reason: TurnEndReason::Completed,
+                        ..
+                    }
+                )
+            })
+        });
+        adapter.shutdown().unwrap();
+        // Drive the generation explicitly to isolate replay alignment from reconnect generation.
+        adapter.set_generation(generation + 1);
+        adapter.resume(session_id.clone()).unwrap();
+        let ready = read_until(&mut adapter, |events| {
+            events.iter().any(|e| matches!(e.event, Event::Ready))
+        });
+        assert_eq!(ready.len(), 1, "{ready:#?}");
+    }
+}
+
+fn old_generation_drops_events_buffered_during_stop() {
+    let mut adapter = adapter("cancel");
+    adapter.start(spec(7)).unwrap();
+    adapter.send(prompt(SendIntent::NewTurn)).unwrap();
+    read_until(&mut adapter, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e.event, Event::ApprovalRequested { .. }))
+    });
+    adapter.interrupt().unwrap();
+    adapter.set_generation(8);
+    assert!(adapter.poll(Duration::ZERO).unwrap().is_empty());
+}
+
+fn recovery_transport_failure_never_creates_a_new_session() {
+    let mut adapter = adapter("exit");
+    assert_eq!(
+        adapter.resume("existing".into()).unwrap_err().code,
+        "recovery_failed"
+    );
+    assert!(adapter.poll(Duration::ZERO).unwrap().is_empty());
+}
+
 fn main() {
     fake_agent::run_child_if_requested();
     fake_agent::run_tests(&[
+        (
+            "load_reconciles_provider_ids_before_later_replays",
+            load_reconciles_provider_ids_before_later_replays,
+        ),
+        (
+            "same_session_survives_three_round_trips_without_replaying_or_resending",
+            same_session_survives_three_round_trips_without_replaying_or_resending,
+        ),
+        (
+            "old_generation_drops_events_buffered_during_stop",
+            old_generation_drops_events_buffered_during_stop,
+        ),
+        (
+            "recovery_transport_failure_never_creates_a_new_session",
+            recovery_transport_failure_never_creates_a_new_session,
+        ),
         (
             "cancel_waits_for_the_prompt_terminal_and_expires_unanswered_permission",
             cancel_waits_for_the_prompt_terminal_and_expires_unanswered_permission,
