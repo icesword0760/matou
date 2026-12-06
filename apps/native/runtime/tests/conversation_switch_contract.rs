@@ -473,6 +473,7 @@ fn provider_cards_select_their_fixture_and_round_trip_with_the_same_identity() -
         ("claude-code", ProviderId::Claude),
         ("codex", ProviderId::Codex),
         ("antigravity", ProviderId::Antigravity),
+        ("dsh", ProviderId::Dsh),
     ] {
         let mut fixture = SwitchFixture::new()?;
         fixture.change_kind(kind)?;

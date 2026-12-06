@@ -361,3 +361,8 @@ fn conversation_provider_matrix_codex() {
 fn conversation_provider_matrix_antigravity() {
     run_provider_matrix(ProviderId::Antigravity);
 }
+
+#[test]
+fn conversation_provider_matrix_dsh() {
+    run_provider_matrix(ProviderId::Dsh);
+}
