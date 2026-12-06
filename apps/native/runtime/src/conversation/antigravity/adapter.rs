@@ -60,6 +60,18 @@ pub struct AntigravityAdapter {
 }
 
 impl AntigravityAdapter {
+    pub(in crate::conversation) const PROFILE: crate::conversation::provider::ProviderProfile =
+        crate::conversation::provider::ProviderProfile::new(
+            ProviderId::Antigravity,
+            "antigravity",
+            false,
+            true,
+            ("fixture-review", "运行示例审阅命令"),
+            None,
+            "Antigravity 当前的 ACP 接口不支持运行中补充，草稿可保留。",
+            "Antigravity 当前的 ACP 接口不支持排队到下一回合。",
+        );
+
     pub fn agy(spec: StartSpec) -> Result<Self, AdapterError> {
         let launch = AcpAgent::from_args(["agy", "acp"])
             .map_err(|error| failure("invalid_launch", error, false))?;

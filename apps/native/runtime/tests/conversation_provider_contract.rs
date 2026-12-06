@@ -1,0 +1,63 @@
+#![cfg(feature = "conversation-fake")]
+
+use std::{path::PathBuf, time::Duration};
+
+use matou_native_runtime::conversation::{
+    Adapter, ConversationEvent, ProviderId, SendInput, SendIntent, StartSpec,
+    provider::{ProviderProfile, fixture_adapter, real_adapter},
+};
+
+fn spec(provider: ProviderId) -> StartSpec {
+    StartSpec {
+        provider,
+        card_id: format!("{provider:?}-card"),
+        generation: 7,
+        cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+    }
+}
+
+#[test]
+fn conversation_provider_factory_binds_each_fixture_and_constructs_each_real_adapter() {
+    for provider in [
+        ProviderId::Claude,
+        ProviderId::Codex,
+        ProviderId::Antigravity,
+    ] {
+        let spec = spec(provider);
+        let profile = ProviderProfile::for_provider(provider).unwrap();
+        assert_eq!(
+            ProviderProfile::for_card_kind(profile.card_kind())
+                .unwrap()
+                .id(),
+            provider
+        );
+        let mut fake = fixture_adapter(&spec, None, Vec::new()).unwrap();
+        assert_eq!(fake.list_commands(), profile.fixture_commands());
+        let mut wrong = spec.clone();
+        wrong.card_id = "other-card".into();
+        assert_eq!(fake.start(wrong).unwrap_err().code, "wrong_identity");
+        let session_id = fake.start(spec.clone()).unwrap();
+        let ready = fake.poll(Duration::ZERO).unwrap().remove(0);
+        assert_eq!(ready.event, ConversationEvent::Ready);
+        assert_eq!(ready.meta.provider, provider);
+        assert_eq!(ready.meta.card_id, spec.card_id);
+        assert_eq!(ready.meta.generation, spec.generation);
+        assert_eq!(ready.meta.session_id, session_id);
+        assert_eq!(
+            fake.send(SendInput {
+                text: "busy input".into(),
+                attachments: Vec::new(),
+                intent: SendIntent::QueueNext,
+            })
+            .unwrap_err()
+            .code,
+            "unsupported"
+        );
+        drop(real_adapter(spec).unwrap());
+    }
+
+    assert!(ProviderProfile::for_card_kind("shell").is_err());
+    assert!(ProviderProfile::for_card_kind("dsh").is_err());
+    assert!(fixture_adapter(&spec(ProviderId::Dsh), None, Vec::new()).is_err());
+    assert!(real_adapter(spec(ProviderId::Dsh)).is_err());
+}

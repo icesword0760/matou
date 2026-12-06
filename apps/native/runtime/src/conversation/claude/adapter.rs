@@ -49,6 +49,18 @@ pub struct ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
+    pub(in crate::conversation) const PROFILE: crate::conversation::provider::ProviderProfile =
+        crate::conversation::provider::ProviderProfile::new(
+            ProviderId::Claude,
+            "claude-code",
+            true,
+            true,
+            ("fixture-compact", "模拟整理会话上下文"),
+            None,
+            "Claude 当前回合结束后才能发送草稿。",
+            "Claude 不支持将消息排到下一回合。",
+        );
+
     pub fn new(launch: ClaudeLaunch, spec: StartSpec) -> Self {
         Self {
             launch,

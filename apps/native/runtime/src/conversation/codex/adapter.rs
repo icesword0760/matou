@@ -48,6 +48,18 @@ pub struct CodexAdapter {
 }
 
 impl CodexAdapter {
+    pub(in crate::conversation) const PROFILE: crate::conversation::provider::ProviderProfile =
+        crate::conversation::provider::ProviderProfile::new(
+            ProviderId::Codex,
+            "codex",
+            false,
+            false,
+            ("fixture-skill", "运行示例技能"),
+            Some(SendIntent::SteerCurrent),
+            "Codex 支持向当前回合补充消息。",
+            "Codex 不支持将消息排到下一回合。",
+        );
+
     pub fn new(launch: CodexLaunch, spec: StartSpec) -> Self {
         Self {
             launch,

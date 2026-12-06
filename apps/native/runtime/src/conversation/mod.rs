@@ -7,6 +7,7 @@ mod events;
 #[cfg(any(test, feature = "conversation-fake"))]
 pub mod fake;
 pub mod history;
+pub mod provider;
 mod requests;
 mod state;
 mod timeline;

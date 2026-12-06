@@ -4,13 +4,14 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::{
     Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent, SendReceipt,
+    EventMeta, MessageRole, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent, SendReceipt,
     StartSpec, TurnEndReason,
+    provider::ProviderProfile,
 };
 
 #[derive(Debug, Default)]
@@ -37,6 +38,8 @@ pub struct FakeAdapter {
     resume_override: Option<String>,
     shutdown_delay: Duration,
     shutdown_failure: bool,
+    fixture: Option<(ProviderProfile, String)>,
+    fixture_reply: Option<(Instant, String)>,
 }
 
 impl FakeAdapter {
@@ -59,7 +62,24 @@ impl FakeAdapter {
             resume_override: None,
             shutdown_delay: Duration::ZERO,
             shutdown_failure: false,
+            fixture: None,
+            fixture_reply: None,
         }
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    pub(super) fn for_provider(
+        spec: &StartSpec,
+        profile: ProviderProfile,
+        resume: Option<&str>,
+        events: Vec<ConversationEvent>,
+    ) -> Self {
+        let mut adapter = Self::scripted(events).initial_id(uuid::Uuid::new_v4().to_string());
+        adapter.fixture = Some((profile, spec.card_id.clone()));
+        if let Some(id) = resume {
+            adapter.begin(spec.provider, spec.card_id.clone(), id.into(), false);
+        }
+        adapter
     }
 
     /// Replays explicitly tagged envelopes unchanged, including stale and duplicate events.
@@ -108,6 +128,7 @@ impl FakeAdapter {
             sequence: 0,
         });
         self.active_turn = None;
+        self.fixture_reply = None;
         self.next_turn = 0;
         self.queued.clear();
         self.emit(ConversationEvent::Ready);
@@ -127,6 +148,43 @@ impl FakeAdapter {
             });
             next_meta.sequence += 1;
         }
+    }
+
+    fn fixture_message(&mut self, turn_id: &str, text: String) {
+        let sequence = self.identity.as_ref().map_or(0, |meta| meta.sequence);
+        self.emit(ConversationEvent::MessageDone {
+            turn_id: turn_id.into(),
+            item_id: format!("{}-{turn_id}-{sequence}-user", self.generation),
+            role: MessageRole::User,
+            text,
+        });
+    }
+
+    fn fixture_delta(&mut self, turn_id: &str, text: &str) {
+        self.emit(ConversationEvent::MessageDelta {
+            turn_id: turn_id.into(),
+            item_id: format!("{}-{turn_id}-assistant", self.generation),
+            text: text.into(),
+        });
+    }
+
+    fn finish_fixture_reply(&mut self) {
+        let Some((deadline, _)) = &self.fixture_reply else { return };
+        if Instant::now() < *deadline {
+            return;
+        }
+        let (_, turn_id) = self.fixture_reply.take().expect("reply was scheduled");
+        self.fixture_delta(&turn_id, "这是离线夹具的回复。");
+        self.emit(ConversationEvent::MessageDone {
+            turn_id: turn_id.clone(),
+            item_id: format!("{}-{turn_id}-assistant", self.generation),
+            role: MessageRole::Assistant,
+            text: "已收到消息。这是离线夹具的回复。".into(),
+        });
+        self.emit(ConversationEvent::TurnEnded {
+            turn_id,
+            reason: TurnEndReason::Completed,
+        });
     }
 
     fn observe(&mut self, envelope: &EventEnvelope) {
@@ -166,6 +224,15 @@ impl Adapter for FakeAdapter {
     }
 
     fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
+        if self.fixture.as_ref().is_some_and(|(profile, card)| {
+            spec.provider != profile.id() || spec.card_id != *card
+        }) {
+            return Err(AdapterError {
+                code: "wrong_identity".into(),
+                message: "The fixture belongs to a different provider or card".into(),
+                retryable: false,
+            });
+        }
         let session_id = self.initial_id.clone();
         self.generation = spec.generation;
         self.begin(spec.provider, spec.card_id, session_id.clone(), true);
@@ -190,6 +257,16 @@ impl Adapter for FakeAdapter {
 
     fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
         let intent = input.intent;
+        if let Some((profile, _)) = &self.fixture {
+            match intent {
+                SendIntent::QueueNext => return Err(AdapterError::unsupported(profile.queue_reason)),
+                SendIntent::SteerCurrent if profile.active_input != Some(intent) => {
+                    return Err(AdapterError::unsupported(profile.active_input_reason));
+                }
+                _ => {}
+            }
+        }
+        let fixture_text = self.fixture.as_ref().map(|_| input.text.clone());
         self.calls.lock().unwrap().sent.push(input);
         let (accepted, destination) = match intent {
             SendIntent::NewTurn => {
@@ -198,11 +275,22 @@ impl Adapter for FakeAdapter {
                     self.next_turn += 1;
                     let turn_id = format!("turn-{}", self.next_turn);
                     self.active_turn = Some(turn_id.clone());
-                    self.emit(ConversationEvent::TurnStarted { turn_id });
+                    self.emit(ConversationEvent::TurnStarted { turn_id: turn_id.clone() });
+                    if let Some(text) = fixture_text {
+                        self.fixture_message(&turn_id, text);
+                        self.fixture_delta(&turn_id, "已收到消息。");
+                        self.fixture_reply =
+                            Some((Instant::now() + Duration::from_millis(550), turn_id));
+                    }
                 }
                 (accepted, SendDestination::NewTurn)
             }
-            SendIntent::SteerCurrent => (self.active_turn.is_some(), SendDestination::CurrentTurn),
+            SendIntent::SteerCurrent => {
+                if let (Some(turn_id), Some(text)) = (self.active_turn.clone(), fixture_text) {
+                    self.fixture_message(&turn_id, text);
+                }
+                (self.active_turn.is_some(), SendDestination::CurrentTurn)
+            }
             SendIntent::QueueNext => (true, SendDestination::NextTurn),
         };
         Ok(SendReceipt {
@@ -249,6 +337,7 @@ impl Adapter for FakeAdapter {
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
+        self.fixture_reply = None;
         if let Some(turn_id) = self.active_turn.take() {
             self.emit(ConversationEvent::TurnEnded {
                 turn_id,
@@ -259,6 +348,10 @@ impl Adapter for FakeAdapter {
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
+        #[cfg(feature = "conversation-fake")]
+        if let Some((profile, _)) = &self.fixture {
+            return profile.fixture_commands();
+        }
         Vec::new()
     }
 
@@ -282,10 +375,12 @@ impl Adapter for FakeAdapter {
             });
         }
         self.active_turn = None;
+        self.fixture_reply = None;
         Ok(())
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
+        self.finish_fixture_reply();
         let mut events: Vec<_> = self.queued.drain(..).collect();
         if events.is_empty() && !timeout.is_zero() {
             events.extend(self.injected_rx.recv_timeout(timeout));
