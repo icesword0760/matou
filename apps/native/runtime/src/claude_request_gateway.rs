@@ -57,7 +57,8 @@ use crate::{
     model_router::RouterConnection,
     subscription_launch::RouterRequest,
     subscription_service::{
-        LaunchIssue, SessionSubscriptions, TargetBinding, launch_issue_message,
+        CachedPreparationFailure, LaunchIssue, SessionSubscriptions, TargetBinding,
+        launch_issue_message,
     },
 };
 
@@ -174,10 +175,11 @@ impl Gateway {
             prefix,
             projection,
             lazy_compaction: OnceCell::new(),
-            lazy_subscription: AsyncMutex::default(),
             stopped: AtomicBool::new(false),
             token_usage: Arc::default(),
             warm: Mutex::default(),
+            hud_model_cache: Mutex::default(),
+            failed_hud_override: Mutex::default(),
             read_context_usage,
             locale,
             blocked_families,
@@ -356,7 +358,25 @@ impl Gateway {
         model_label: Option<&str>,
     ) -> Option<String> {
         let projection = self.current_hud_projection();
-        projection.resolve_hud_model(model_id, model_label)
+        let revision = self.state.projection.snapshot().0;
+        let resolved = projection.resolve_hud_model(model_id, model_label)?;
+        let model_id = model_id.map(str::to_owned);
+        if let Some((failed_revision, cached_model, cached_value)) =
+            self.state.failed_hud_override.lock().unwrap().as_ref()
+            && *failed_revision == revision
+            && cached_model.as_deref() == model_id.as_deref()
+            && !resolved.starts_with("Mt-")
+        {
+            return Some(cached_value.clone());
+        }
+        if resolved.starts_with("Mt-") {
+            self.state
+                .hud_model_cache
+                .lock()
+                .unwrap()
+                .replace((model_id, resolved.clone()));
+        }
+        Some(resolved)
     }
 
     pub(crate) fn resolve_model_selection(
@@ -419,16 +439,16 @@ impl GatewayRoutes {
                 .filter_map(|connection| connection.subscription.as_ref())
             {
                 if !targets.contains_key(target) {
-                    let binding = match previous.targets.get(target) {
-                        Some(binding) => Arc::clone(binding),
-                        None => previous.service.prepare_model_target(target)?,
-                    };
-                    targets.insert(target.clone(), binding);
+                    if let Some(binding) = previous.targets.get(target) {
+                        targets.insert(target.clone(), Arc::clone(binding));
+                    }
                 }
             }
+            previous.cache.invalidate_failures();
             Some(Arc::new(SessionSubscriptions {
                 service: Arc::clone(&previous.service),
                 targets,
+                cache: Arc::clone(&previous.cache),
             }))
         } else {
             anyhow::ensure!(projection.subscription_providers().next().is_none());
@@ -527,12 +547,13 @@ struct State {
     prefix: String,
     projection: ProjectionSlot,
     lazy_compaction: OnceCell<ClaudeGatewayRole>,
-    lazy_subscription: AsyncMutex<Option<Arc<TargetBinding>>>,
     locale: InterfaceLocale,
     blocked_families: Arc<AtomicU8>,
     stopped: AtomicBool,
     token_usage: Arc<Mutex<deepseek_token_usage::Tracker>>,
     warm: Mutex<WarmSlot>,
+    hud_model_cache: Mutex<Option<(Option<String>, String)>>,
+    failed_hud_override: Mutex<Option<(u64, Option<String>, String)>>,
     read_context_usage: Option<ReadContextUsage>,
     keep_alive_interval: Duration,
     proxy_env: ProxyEnvironment,
@@ -695,6 +716,20 @@ async fn serve(listener: TcpListener, state: Arc<State>) {
 }
 
 impl State {
+    fn record_failed_hud_override(&self) {
+        let Some((model_id, value)) = self.hud_model_cache.lock().unwrap().clone() else {
+            return;
+        };
+        if !value.starts_with("Mt-") {
+            return;
+        }
+        let revision = self.projection.snapshot().0;
+        self.failed_hud_override
+            .lock()
+            .unwrap()
+            .replace((revision, model_id, value));
+    }
+
     async fn forward(&self, request: Request<Incoming>) -> Response<GatewayBody> {
         match self.try_forward(request).await {
             Ok(response) => response,
@@ -860,7 +895,7 @@ impl State {
             let subscriptions = routes.subscriptions.as_ref().ok_or_else(|| {
                 Fault::bad_gateway(LaunchIssue::ServiceNotStarted.message(self.locale))
             })?;
-            let (response, body, binding) = self
+            let sent = self
                 .send_subscription(
                     subscriptions,
                     connection,
@@ -870,7 +905,13 @@ impl State {
                     buffered,
                     message_response.lazy_compaction,
                 )
-                .await?;
+                .await;
+            if sent.is_err() && message_response.authentication_label.is_some() {
+                self.record_failed_hud_override();
+            } else if message_response.authentication_label.is_some() {
+                self.failed_hud_override.lock().unwrap().take();
+            }
+            let (response, body, binding) = sent?;
             if response.status.is_client_error() || response.status.is_server_error() {
                 return self
                     .forward_authenticated_error(
@@ -1172,7 +1213,7 @@ impl State {
         parts: hyper::http::request::Parts,
         body: GatewayBody,
         buffered: Option<Bytes>,
-        lazy: bool,
+        _lazy: bool,
     ) -> Result<
         (
             hyper::http::response::Parts,
@@ -1187,26 +1228,55 @@ impl State {
             .expect("subscription target");
         let binding = match subscriptions.targets.get(target) {
             Some(binding) => Arc::clone(binding),
-            None if lazy => {
-                let mut cached = self.lazy_subscription.lock().await;
-                if let Some(binding) = cached.as_ref().filter(|binding| !binding.is_revoked()) {
-                    Arc::clone(binding)
-                } else {
-                    cached.take();
-                    let service = Arc::clone(&subscriptions.service);
-                    let target = target.clone();
-                    let binding =
-                        tokio::task::spawn_blocking(move || service.prepare_model_target(&target))
-                            .await
-                            .map_err(|_| Fault::bad_gateway(CONNECTION_ERROR))?
-                            .map_err(|error| {
-                                Fault::bad_gateway(launch_issue_message(self.locale, &error))
-                            })?;
-                    *cached = Some(Arc::clone(&binding));
-                    binding
+            None => {
+                let cell = subscriptions.cache.cell(target);
+                let service = Arc::clone(&subscriptions.service);
+                let target = target.clone();
+                let request_model = target
+                    .model
+                    .is_none()
+                    .then(|| {
+                        buffered
+                            .as_ref()
+                            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+                            .and_then(|body| body["model"].as_str().map(str::to_owned))
+                            .map(|model| {
+                                model
+                                    .strip_prefix(&format!("{}/", target.prefix()))
+                                    .unwrap_or(&model)
+                                    .to_owned()
+                            })
+                    })
+                    .flatten();
+                let result = cell
+                    .get_or_init(|| async move {
+                        let prepared = tokio::task::spawn_blocking(move || {
+                            service
+                                .prepare_model_target_with_model(&target, request_model.as_deref())
+                        })
+                        .await
+                        .map_err(|_| CachedPreparationFailure {
+                            message: CONNECTION_ERROR.to_owned(),
+                            cacheable: true,
+                        })?;
+                        prepared.map_err(|error| CachedPreparationFailure {
+                            cacheable: error
+                                .downcast_ref::<LaunchIssue>()
+                                .is_none_or(LaunchIssue::cacheable_for_request),
+                            message: launch_issue_message(self.locale, &error),
+                        })
+                    })
+                    .await;
+                match result {
+                    Ok(binding) if !binding.is_revoked() => Arc::clone(binding),
+                    Ok(_) => {
+                        return Err(Fault::bad_gateway(
+                            "Subscription account changed. Restart this Claude session.",
+                        ));
+                    }
+                    Err(error) => return Err(Fault::bad_gateway(error.message.clone())),
                 }
             }
-            None => return Err(Fault::bad_gateway("Subscription target was not prepared")),
         };
 
         let route = |failed_generation| {

@@ -1054,6 +1054,21 @@ impl ClaudeGatewayProjection {
             )
     }
 
+    /// Connections needed before a Claude session can start. Auxiliary roles,
+    /// search, and snapshot compaction stay in the projection for request-time
+    /// preparation.
+    pub fn startup_connections(
+        &self,
+        current_role: Option<&str>,
+    ) -> impl Iterator<Item = &ClaudeGatewayConnection> {
+        let role =
+            current_role.and_then(|role| ROLES.iter().position(|candidate| *candidate == role));
+        self.source.iter().chain(
+            role.into_iter()
+                .filter_map(|index| self.role_target(index).map(|role| &role.connection)),
+        )
+    }
+
     pub fn subscription_providers(&self) -> impl Iterator<Item = &'static str> {
         let lazy = match &self.compaction {
             Some(ClaudeGatewayCompaction::OnFirstRequest(route)) => route.subscription_provider,

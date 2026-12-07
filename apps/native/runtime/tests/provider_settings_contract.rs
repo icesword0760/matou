@@ -719,13 +719,16 @@ fn edits_subscription_and_context_mode_without_replacing_the_account() -> Result
     assert_eq!(edited["contextWindowMode"], "maximum");
     // This settings fixture has a stored reference and no credential file.
     // A missing credential must fail the activation without undoing the edit.
+    let activation_error = runtime.reply(5)?["error"].as_str().unwrap().to_owned();
     assert!(
-        runtime.reply(5)?["error"].as_str().is_some_and(|message| {
-            message.contains("Subscription credential is missing or no longer valid")
-        })
+        activation_error.contains("Subscription credential is unavailable"),
+        "{activation_error}"
     );
     let disk: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    assert_eq!(disk["activeProviderIds"][CLAUDE], seed["activeProviderIds"][CLAUDE]);
+    assert_eq!(
+        disk["activeProviderIds"][CLAUDE],
+        seed["activeProviderIds"][CLAUDE]
+    );
     assert_eq!(
         disk["providers"][CLAUDE][2]["subscription"],
         original_account

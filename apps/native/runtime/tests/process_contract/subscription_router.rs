@@ -567,7 +567,8 @@ fn subscription_start_failures_are_actionable_and_restore_the_shell() -> Result<
             "zh-CN",
             "还没有可用的订阅账号，请先在设置里添加并启用",
         ),
-        ("sign-in", "zh-CN", "该订阅账号需要重新登录"),
+        ("sign-in", "zh-CN", "账号「codex」需要重新登录"),
+        ("sign-in-en", "en", "Account \"codex\" needs sign-in"),
         (
             "model",
             "zh-CN",
@@ -592,7 +593,9 @@ fn subscription_start_failures_are_actionable_and_restore_the_shell() -> Result<
         let mut row = codex(false);
         match case {
             "account" => row["subscription"]["provider"] = Value::Null,
-            "sign-in" => row["subscription"]["account"]["status"] = json!("needs-sign-in"),
+            case if case.starts_with("sign-in") => {
+                row["subscription"]["account"]["status"] = json!("needs-sign-in")
+            }
             "model" => row["subscription"]["modelMetadata"] = json!([]),
             _ => {}
         }
@@ -823,6 +826,27 @@ fn assert_upstream_model(
         .find(|event| event["operation"] == operation)
         .with_context(|| format!("upstream did not receive {operation}"))?;
     assert_eq!(event["model"], expected);
+    Ok(())
+}
+
+fn assert_unavailable_subscription_route(
+    launch: &Launch,
+    requested: &str,
+    operation: &str,
+    account: &str,
+) -> Result<()> {
+    let (status, body) = request(launch, requested, operation)?;
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains(account), "{body}");
+    assert!(
+        body.contains("不可用")
+            || body.contains("额度")
+            || body.contains("登录")
+            || body.contains("unavailable")
+            || body.contains("quota")
+            || body.contains("sign-in"),
+        "{body}"
+    );
     Ok(())
 }
 
@@ -1113,10 +1137,10 @@ exec /bin/sleep 60
 fn claude_catalog_incompatible_model_still_surfaces_real_subscription_errors() -> Result<()> {
     for (case, expected) in [
         ("missing-models", "Model information is missing"),
-        ("signed-out", "Sign in to this subscription account again"),
+        ("signed-out", "Account \"agy\" needs sign-in"),
         (
             "missing-credential",
-            "Sign in to this subscription account again",
+            "Account \"agy\" is temporarily unavailable",
         ),
     ] {
         let fixture = Fixture::new()?;
@@ -1267,12 +1291,11 @@ fn subscription_resume_keeps_exact_model_and_hud_through_allocation_refresh() ->
         read_restored_hud_model(&mut host, &resumed, 63)?,
         matching_name
     );
-    assert_upstream_model(
-        &host,
+    assert_unavailable_subscription_route(
         &resumed,
         "matou-role/opus",
         "failed-refresh-role",
-        exact,
+        "missing",
     )?;
     assert_upstream_model(&host, &resumed, exact, "failed-refresh-exact", exact)?;
     assert_eq!(

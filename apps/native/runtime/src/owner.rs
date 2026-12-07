@@ -3585,13 +3585,7 @@ impl ShellOwner {
                 None
             } else {
                 // A transcript may appear while the ordinary resume starts.
-                let subscriptions =
-                    plan.subscriptions
-                        .as_ref()
-                        .map(|subscriptions| SessionSubscriptions {
-                            service: subscriptions.service.clone(),
-                            targets: subscriptions.targets.clone(),
-                        });
+                let subscriptions = plan.subscriptions.as_ref().map(SessionSubscriptions::fork);
                 Some(ClaudeForkRebuild {
                     parent,
                     child: child.clone(),
