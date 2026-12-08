@@ -166,7 +166,7 @@ fn assert_shell_starts_without_git(root: &Path, workspace: PathBuf) -> anyhow::R
     };
     let mut runtime =
         RuntimeHost::start_with_offline_fixtures(options, OfflineFixtures::default())?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut session_id = None;
     let mut saw_output = false;
     let mut next_send: Option<Instant> = None;

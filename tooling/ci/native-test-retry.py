@@ -59,16 +59,24 @@ def parse_failures(lines):
     pending = []
     target_count = 0
     for index, line in enumerate(lines):
-        if pending and line.lstrip().startswith(("test result:", "Running ", "Doc-tests ")):
-            raise ValueError("missing Cargo rerun hint for a failed test target")
         result = FAILED_RESULT.match(line)
         if result:
-            pending = failure_names(lines, index)
-            if not pending or len(pending) != int(result[1]) or len(set(pending)) != len(pending):
+            names = failure_names(lines, index)
+            if not names or len(names) != int(result[1]) or len(set(names)) != len(names):
                 raise ValueError("libtest failures list does not match the failed test count")
-        elif line.startswith("test result: FAILED"):
+            # A test may re-run its own binary; the nested libtest result then
+            # appears before Cargo's single rerun hint. Identical names are the
+            # same target, so keep waiting for that hint. Different names are
+            # ambiguous and stay red.
+            if pending and names != pending:
+                raise ValueError("missing Cargo rerun hint for a failed test target")
+            pending = names
+            continue
+        if pending and line.lstrip().startswith(("test result:", "Running ", "Doc-tests ")):
+            raise ValueError("missing Cargo rerun hint for a failed test target")
+        if line.startswith("test result: FAILED"):
             raise ValueError(f"unrecognized libtest result: {line}")
-        elif hint := RERUN_HINT.fullmatch(line):
+        if hint := RERUN_HINT.fullmatch(line):
             if not pending or not TARGET.fullmatch(hint[1]):
                 raise ValueError(f"no retryable test list for {line}")
             failures.extend((hint[1], name) for name in pending)
