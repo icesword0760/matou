@@ -29,6 +29,14 @@ input.on('line', (line) => {
       send({ id: request.id, result: {} })
       return
     }
+    if (mode === 'delayed-initialize') {
+      // Slower than the adapter's 100 ms read slice; a real DSH boot takes
+      // hundreds of milliseconds before it answers initialize.
+      setTimeout(() => {
+        send({ id: request.id, result: { serverInfo: { name: 'fixture-dsh-sdk', version: '0.0.1' } } })
+      }, 250)
+      return
+    }
     send({ id: request.id, result: { serverInfo: { name: 'fixture-dsh-sdk', version: '0.0.1' } } })
     return
   }

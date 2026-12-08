@@ -52,6 +52,21 @@ fn starts_sdk_profile_initializes_and_emits_ready_with_complete_identity() {
 }
 
 #[test]
+fn waits_for_initialize_longer_than_one_poll_slice() {
+    // The SDK answers initialize after its boot; the adapter's read slice is
+    // only 100 ms. An empty slice must not be reported as a request timeout.
+    let mut adapter = DshAdapter::new(fixture(Some("delayed-initialize")), spec())
+        .with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+    let started = Instant::now();
+    let session_id = adapter.start(spec()).unwrap();
+    assert!(!session_id.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let events = adapter.poll(Duration::ZERO).unwrap();
+    assert!(matches!(events.as_slice(), [event] if matches!(event.event, ConversationEvent::Ready)));
+    adapter.shutdown().unwrap();
+}
+
+#[test]
 fn rejects_initialization_without_server_identity_and_never_emits_ready() {
     let mut adapter = DshAdapter::new(fixture(Some("missing-server-info")), spec());
     let error = adapter.start(spec()).unwrap_err();

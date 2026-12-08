@@ -220,11 +220,13 @@ impl DshAdapter {
                 return Err(failure(timeout_code, format!("DSH {method} timed out"), true));
             }
             let frame = match self.buffered.pop_front() {
-                Some(frame) => Some(frame),
-                None => self.read(remaining)?,
-            };
-            let Some(frame) = frame else {
-                return Err(failure(timeout_code, format!("DSH {method} timed out"), true));
+                Some(frame) => frame,
+                None => match self.read(remaining)? {
+                    Some(frame) => frame,
+                    // `read` caps each wait at the poll slice, so an empty
+                    // slice only means "keep waiting", not "request timed out".
+                    None => continue,
+                },
             };
             match frame {
                 DshInbound::Response { id: response_id, result, error } if response_id == id => {
