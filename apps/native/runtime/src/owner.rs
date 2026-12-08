@@ -1493,7 +1493,7 @@ fn demo_events(profile: Option<conversation::provider::ProviderProfile>) -> Vec<
             ("accept", "仅允许这一次", ApprovalOptionKind::Allow),
             ("acceptForSession", "本次会话内允许", ApprovalOptionKind::Allow),
             ("decline", "拒绝", ApprovalOptionKind::Deny),
-            ("cancel", "取消回合", ApprovalOptionKind::Cancel),
+            ("cancel", "拒绝并结束回合", ApprovalOptionKind::Cancel),
         ],
         Some(conversation::ProviderId::Antigravity) => &[
             ("once", "仅允许这一次", ApprovalOptionKind::Allow),

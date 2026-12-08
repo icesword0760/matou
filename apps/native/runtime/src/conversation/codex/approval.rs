@@ -131,7 +131,7 @@ fn command_option(
         Some("accept") => ("accept", "Allow once", Kind::Allow),
         Some("acceptForSession") => ("acceptForSession", "Allow for this session", Kind::Allow),
         Some("decline") => ("decline", "Deny", Kind::Deny),
-        Some("cancel") => ("cancel", "Cancel the turn", Kind::Cancel),
+        Some("cancel") => ("cancel", "拒绝并结束回合", Kind::Cancel),
         _ if command
             && decision["acceptWithExecpolicyAmendment"]["execpolicy_amendment"].is_array() =>
         {
