@@ -103,3 +103,58 @@ Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_K
 3. 在 Claude 会话发送触发 shell 工具的指令，确认审批卡四个按钮在默认窗口宽度下完整可见、键盘焦点可达。
 4. 在 Windows 中国大陆网络下首次启动 agent，确认出口保护有明确、可操作的豁免路径。
 5. 运行 `codex`，确认卡片被识别为 Codex，并能进入会话界面。
+
+---
+
+## 5. 修复轮复核（2026-12-09 17:40–17:55，Windows 真机）
+
+修复分支：`build/win-fix-verify`，检查点提交 `76ff75f9`（已快进合入 `feat/ui-session-01`）。  
+构建：在测试机 `D:\MatouBuild\repo` 拉取该分支，`cargo build --release -p matou-native-desktop -p matou-native-runtime --locked` 成功（`Finished release profile in 5m50s`）。  
+部署：原 `码头.exe` / `matou-native-runtime.exe` 备份到 `D:\MatouTest\backup\bin-20261209-174815`，替换为本次构建产物后启动。
+
+### 5.1 P0-1 agy 切换与恢复：已修复
+
+- 运行 `agy` 后按原路径「设置 → 会话卡片 → 会话界面 → 停止并切换」：
+  - 不再出现「终端操作未完成」；agy 进程树被终止，切换直接成功。
+  - 进入 Antigravity 会话空态（「还没有消息 / 发送第一条消息开始会话」）。
+  - 发送 `reply ok only`，助手返回 `ok`，输入框恢复。
+- 证据：`click-175028.png`（切换成功后的会话空态）、`send-175057.png`（用户气泡 + 助手 `ok`）。
+- 启动恢复：对一张 shell 卡片写入 `switching=true` 的持久化记录并重启 App：
+  - 重启后该卡片直接回到可输入的 PowerShell 终端，顶部显示「停止尚未确认，可重试清理，或先看历史」。
+  - 记录文件被改写为 `{"conversation_mode":"terminal","switch_failure":"StopUnconfirmed"}`。
+  - 不再出现永久「正在恢复会话…」。
+  - 证据：`click-175324.png`。
+
+### 5.2 P1-1 审批按钮：已修复
+
+- 在真实 Claude 会话触发 shell 工具审批，4 个按钮全部落在卡片内：
+  - 第一行：允许一次 / 为此资源保存允许规则 / 允许并添加目录
+  - 第二行：拒绝 / 取消
+- 无裁切，键盘焦点样式仍正常。
+- 证据：`send-175129.png`。
+
+### 5.3 P1-2 自定义端点出口豁免（临时方案）：已生效
+
+- 在数据库中把 `egress.protection` 设回 `true`，重启 App，再启动新的 agy 卡片（`GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8317`）。
+- 结果：agy 正常启动，没有出现「启动准备失败：出口异常，已暂停」横幅；官方 Google host 的保护逻辑未改动（由单测覆盖）。
+- 证据：`paste-175226.png`。
+- 说明：这是临时方案，正式端点策略后续再做；测试结束后已把测试机保护值恢复为关闭，避免影响后续验收。
+
+### 5.4 测试
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p matou-native-core --lib pty` | 8 passed |
+| `cargo test -p matou-native-runtime --test conversation_switch_contract` | 15 passed |
+| `cargo test -p matou-native-runtime --lib egress_probe::tests` | 12 passed |
+| `cargo test -p matou-native-runtime --lib interrupted_switch_recovery_tests` | 3 passed |
+| `cargo test -p matou-native-desktop --lib conversation_cards::tests` | 7 passed（含 320px 窄卡片换行几何断言） |
+| `pnpm check:identifiers` | exit 0 |
+| Windows release 构建 | exit 0，5m50s |
+
+### 5.5 仍未闭环
+
+- agy 状态栏每次刷新仍刷红色 `Stateline error ... matou-native-runtime.exe`，本轮未修。
+- agy 启动仍提示 `gemini-3.1-pro-low` 模型名不可用并回退到同名模型，属于测试机 agy 设置问题，不影响本轮结论。
+- Codex 在受管终端内仍未被识别为 Codex 卡片（本轮未复测/未修）。
+- Conversation 模式残留切换记录的恢复路径只验证了 owner 层事件（Mode + StopUnconfirmed + Draft），未在 Windows 真机构造该场景复测 UI 骨架是否完全消失。
