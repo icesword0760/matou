@@ -15,7 +15,10 @@ impl std::fmt::Display for SwitchOwnershipUnconfirmed {
 
 impl std::error::Error for SwitchOwnershipUnconfirmed {}
 
+#[cfg(feature = "conversation-fake")]
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(not(feature = "conversation-fake"))]
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct SwitchApproval {
     nonce: String,
@@ -64,6 +67,14 @@ struct TranscriptTail {
 }
 
 impl TranscriptTail {
+    fn empty() -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            offset: HistoryOffset::default(),
+            digest: Sha256::digest([]).into(),
+        }
+    }
+
     fn read(path: &Path) -> Result<Self> {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Seek, SeekFrom};
@@ -100,15 +111,39 @@ impl TranscriptTail {
 
 impl ShellOwner {
     pub(crate) fn suppress_terminal_launch(&self, root: &Path, id: &str) -> bool {
-        if !cfg!(feature = "conversation-fake") {
-            return false;
-        }
         self.mode_switches.contains_key(id)
             || ConversationModeRecord::load(root, id).map_or(true, |record| {
                 record.switching
-                    || record.switch_failure.is_some()
+                    || matches!(
+                        record.switch_failure,
+                        Some(SwitchError::RecoveryFailed { .. })
+                    )
                     || record.conversation_mode == ConversationMode::Conversation
             })
+    }
+
+    pub(crate) fn recover_interrupted_switches<'a>(
+        &mut self,
+        root: &Path,
+        candidate_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<String>> {
+        let mut recovered = Vec::new();
+        for id in candidate_ids {
+            if self.mode_switches.contains_key(id) {
+                continue;
+            }
+            let Ok(mut record) = ConversationModeRecord::load(root, id) else {
+                continue;
+            };
+            if !record.switching {
+                continue;
+            }
+            record.switching = false;
+            record.switch_failure = Some(SwitchError::StopUnconfirmed);
+            record.save(root, id)?;
+            recovered.push(id.to_owned());
+        }
+        Ok(recovered)
     }
 
     pub(crate) fn suppress_terminal_write(&self, id: &str) -> bool {
@@ -272,12 +307,7 @@ impl ShellOwner {
             Path::new(&card.cwd).is_dir(),
             "The card's working directory is unavailable"
         );
-        let unavailable = if !self.conversation_fixtures {
-            Some(match mode {
-                ConversationMode::Terminal => "暂不可切回终端：原 CLI 恢复需要可用的会话引擎",
-                ConversationMode::Conversation => "会话界面目前仅开放离线夹具",
-            })
-        } else if card.kind != "shell"
+        let unavailable = if card.kind != "shell"
             && conversation::provider::ProviderProfile::for_card_kind(&card.kind).is_err()
         {
             Some("此类卡片尚未接入会话界面")
@@ -285,17 +315,25 @@ impl ShellOwner {
             None
         };
         if let Some(reason) = unavailable {
-            self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(reason.into())));
+            self.publish_switch(
+                id,
+                ConversationUpdate::SwitchFailed(SwitchError::Unavailable(reason.into())),
+            );
             return Ok(());
         }
         let mut record = ConversationModeRecord::load(root, id)?;
         #[cfg(feature = "conversation-fake")]
-        if let Err(error) = record.check_fixture_kind(&card.kind) {
-            self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(error.to_string())));
-            return Ok(());
-        }
-        if record.fixture_kind.is_none() {
-            record.fixture_kind = Some(card.kind);
+        if self.conversation_fixtures {
+            if let Err(error) = record.check_fixture_kind(&card.kind) {
+                self.publish_switch(
+                    id,
+                    ConversationUpdate::SwitchFailed(SwitchError::Unavailable(error.to_string())),
+                );
+                return Ok(());
+            }
+            if record.fixture_kind.is_none() {
+                record.fixture_kind = Some(card.kind);
+            }
         }
         if let Some(error) = record.switch_error() {
             self.publish_switch(id, ConversationUpdate::SwitchFailed(error));
@@ -393,6 +431,7 @@ impl ShellOwner {
         }
         if let Some(card) = self.conversation_cards.remove(id) {
             card.worker.shutdown()?;
+            self.finish_conversation_run(id, &card)?;
             if !card.deliveries.is_empty() {
                 self.parked_conversation_deliveries
                     .insert(id.into(), card.deliveries);
@@ -406,6 +445,9 @@ impl ShellOwner {
     }
 
     fn capture_switch_tail(&self, root: &Path, id: &str) -> Result<TranscriptTail> {
+        if !self.conversation_fixtures {
+            return Ok(TranscriptTail::empty());
+        }
         if let Some(card) = self.conversation_cards.get(id) {
             ensure!(
                 card.history_fault.is_none(),
@@ -428,7 +470,71 @@ impl ShellOwner {
 
     fn retry_switch_cleanup(&mut self, root: &Path, id: &str) -> Result<()> {
         let Some(mut switch) = self.mode_switches.remove(id) else {
-            if ConversationModeRecord::load(root, id)?.switching {
+            let mut record = ConversationModeRecord::load(root, id)?;
+            if matches!(
+                record.switch_failure,
+                Some(SwitchError::RecoveryFailed { .. })
+            ) {
+                // A failed terminal launch left the card in conversation mode.
+                // Clear the durable failure before creating a fresh handoff so
+                // the retry can reuse the same card and provider binding.
+                record.switch_failure = None;
+                record.switching = false;
+                record.save(root, id)?;
+                self.switch_blocked.remove(id);
+                self.switch_action(
+                    root,
+                    id,
+                    ConversationAction::SetMode {
+                        mode: ConversationMode::Terminal,
+                    },
+                )?;
+            } else if matches!(record.switch_failure, Some(SwitchError::StopUnconfirmed)) {
+                // Startup recovery cleared an interrupted switch without a live
+                // in-memory ModeSwitch. No previous worker remains, so retrying
+                // cleanup clears the failure marker and restores the active mode.
+                record.switch_failure = None;
+                record.switching = false;
+                record.save(root, id)?;
+                self.switch_blocked.remove(id);
+                match record.conversation_mode {
+                    ConversationMode::Terminal => {
+                        self.publish_switch(
+                            id,
+                            ConversationUpdate::Mode(ConversationMode::Terminal),
+                        );
+                        self.publish_switch(
+                            id,
+                            ConversationUpdate::SwitchFinished(SwitchOutcome {
+                                mode: ConversationMode::Terminal,
+                                stopped_tasks: false,
+                                backfill: BackfillStatus::NotNeeded,
+                            }),
+                        );
+                    }
+                    ConversationMode::Conversation => {
+                        self.conversation_modes.insert(id.to_owned());
+                        let card = self.conversation_card(root, id)?;
+                        let draft = card.draft.clone();
+                        let state = card.state;
+                        self.publish_switch(id, ConversationUpdate::SwitchStarted);
+                        self.publish_switch(
+                            id,
+                            ConversationUpdate::Mode(ConversationMode::Conversation),
+                        );
+                        self.publish_switch(id, ConversationUpdate::Draft(draft));
+                        self.publish_switch(id, ConversationUpdate::State(state));
+                        self.publish_switch(
+                            id,
+                            ConversationUpdate::SwitchFinished(SwitchOutcome {
+                                mode: ConversationMode::Conversation,
+                                stopped_tasks: false,
+                                backfill: BackfillStatus::NotNeeded,
+                            }),
+                        );
+                    }
+                }
+            } else if record.switching {
                 self.publish_switch(
                     id,
                     ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed),
@@ -584,8 +690,12 @@ impl ShellOwner {
             },
             SwitchPhase::DrainConversation(drain) => match drain.drained.try_recv() {
                 Ok(result) => {
-                    if let Some(card) = self.conversation_cards.get_mut(id) {
-                        let updates = card.poll_events(false, usize::MAX);
+                    let updates = self
+                        .conversation_cards
+                        .get_mut(id)
+                        .map(|card| card.poll_events(false, usize::MAX));
+                    if let Some(updates) = updates {
+                        self.record_conversation_updates(id, &updates);
                         self.pending.extend(
                             updates
                                 .into_iter()
@@ -613,11 +723,13 @@ impl ShellOwner {
                 match card.state {
                     EngineState::Stopped => {
                         if matches!(switch.phase, SwitchPhase::CleanupConversation) {
-                            self.conversation_cards
-                                .remove(id)
-                                .unwrap()
-                                .worker
-                                .shutdown()?;
+                            let card = self.conversation_cards.remove(id).unwrap();
+                            card.worker.shutdown()?;
+                            self.finish_conversation_run(id, &card)?;
+                            if !card.deliveries.is_empty() {
+                                self.parked_conversation_deliveries
+                                    .insert(id.into(), card.deliveries);
+                            }
                             self.after_failed_start(root, id, switch)?;
                         } else if let Err(error) = switch
                             .checkpoint_error
@@ -686,17 +798,20 @@ impl ShellOwner {
                         if let Err(error) = self.verify_switch_tail(root, id, switch) {
                             return self.start_failed(root, id, switch, format!("{error:#}"));
                         }
-                        let path = fake_conversation_history_path(root, id);
                         if let Some(window) = switch.record.backfill.as_mut() {
                             window.end = switch.checkpoint.as_ref().map(|tail| tail.offset);
                         }
-                        self.switch_terminal_backfill =
+                        self.switch_terminal_backfill = if self.conversation_fixtures {
+                            let path = fake_conversation_history_path(root, id);
                             switch.record.identity.as_ref().and_then(|identity| {
                                 switch.record.backfill.as_ref().and_then(|window| {
                                     (window.provider_session_id == *identity)
                                         .then(|| switch_backfill(window, &path))
                                 })
-                            });
+                            })
+                        } else {
+                            None
+                        };
                         self.switch_terminal_authority =
                             Some((id.into(), switch.record.identity.clone()));
                         let result = launch_terminal(self, id);
@@ -717,7 +832,8 @@ impl ShellOwner {
                 }
             }
             SwitchPhase::AwaitTerminalIdentity => {
-                if !self.terminal_relaunch_identity_confirmed(id, switch.record.identity.as_deref()) {
+                if !self.terminal_relaunch_identity_confirmed(id, switch.record.identity.as_deref())
+                {
                     if expired {
                         return self.start_failed(
                             root,
@@ -731,6 +847,8 @@ impl ShellOwner {
                 switch.terminal_ready = true;
                 let backfill = if switch.record.backfill.is_none() {
                     BackfillStatus::NotNeeded
+                } else if !self.conversation_fixtures {
+                    BackfillStatus::HistoryAvailable
                 } else if self.recovery_history_gap(id).is_some() {
                     BackfillStatus::HistoryAvailable
                 } else {
@@ -744,8 +862,7 @@ impl ShellOwner {
                     switch.terminal_session =
                         self.shells.get(id).map(|shell| shell.worker.process_id());
                     switch.note_failed_start(format!("{error:#}"));
-                    switch.phase =
-                        SwitchPhase::CleanupTerminal(self.stop_for_catalog_load(id)?);
+                    switch.phase = SwitchPhase::CleanupTerminal(self.stop_for_catalog_load(id)?);
                     switch.deadline = Instant::now() + SWITCH_TIMEOUT;
                     return Ok(false);
                 }
@@ -759,11 +876,7 @@ impl ShellOwner {
                 let failure = if let Some(error) = &card.start_error {
                     Some(error.clone())
                 } else if matches!(card.state, EngineState::Ready { .. }) {
-                    let valid = switch
-                        .record
-                        .identity
-                        .as_ref()
-                        .is_none_or(|expected| card.identity.as_ref() == Some(expected));
+                    let valid = card.ready_identity_matches(id, switch.record.identity.as_deref());
                     let result = if valid {
                         self.verify_switch_tail(root, id, switch)
                     } else {
@@ -795,34 +908,46 @@ impl ShellOwner {
     }
 
     fn terminal_relaunch_identity_confirmed(&self, id: &str, expected: Option<&str>) -> bool {
-        let Some(shell) = self.shells.get(id).filter(|shell| {
-            !shell.ended && !shell.retiring && !shell.worker.is_finished()
-        }) else {
+        let Some(shell) = self
+            .shells
+            .get(id)
+            .filter(|shell| !shell.ended && !shell.retiring && !shell.worker.is_finished())
+        else {
             return false;
         };
         let Some(expected) = expected else {
             return false;
         };
         let Some(hook) = shell.hook.as_ref() else {
-            return self.conversation_fixtures && shell.is_shell;
+            if self.conversation_fixtures && shell.is_shell {
+                return true;
+            }
+            #[cfg(feature = "conversation-fake")]
+            if self.test_shell_identity.as_deref() == Some(expected) {
+                return true;
+            }
+            return false;
         };
         match hook.profile {
-            LaunchProfile::ClaudeCode => hook
-                .last_observation
-                .as_ref()
-                .and_then(|observation| observation.identity.as_deref())
-                == Some(expected),
-            LaunchProfile::Codex => hook
-                .last_observation
-                .as_ref()
-                .and_then(|observation| observation.identity.as_deref())
-                == Some(expected)
-                && hook.codex_resume.is_none(),
-            LaunchProfile::Antigravity => hook
-                .antigravity
-                .as_ref()
-                .and_then(|run| run.run.conversation_id())
-                == Some(expected),
+            LaunchProfile::ClaudeCode => {
+                hook.last_observation
+                    .as_ref()
+                    .and_then(|observation| observation.identity.as_deref())
+                    == Some(expected)
+            }
+            LaunchProfile::Codex => {
+                hook.last_observation
+                    .as_ref()
+                    .and_then(|observation| observation.identity.as_deref())
+                    == Some(expected)
+                    && hook.codex_resume.is_none()
+            }
+            LaunchProfile::Antigravity => {
+                hook.antigravity
+                    .as_ref()
+                    .and_then(|run| run.run.conversation_id())
+                    == Some(expected)
+            }
             LaunchProfile::Dsh => matches!(
                 hook.dsh.as_ref().map(|observation| observation),
                 Some(crate::owner::DshObservation::Resume(resume, _))
@@ -837,6 +962,9 @@ impl ShellOwner {
     }
 
     fn verify_switch_tail(&self, root: &Path, id: &str, switch: &ModeSwitch) -> Result<()> {
+        if !self.conversation_fixtures {
+            return Ok(());
+        }
         let readback = TranscriptTail::read(&fake_conversation_history_path(root, id))?;
         ensure!(
             switch.checkpoint.as_ref() == Some(&readback),
@@ -856,6 +984,7 @@ impl ShellOwner {
         let reason = format!("{error:#}");
         if let Some(card) = self.conversation_cards.remove(id) {
             card.worker.shutdown()?;
+            self.finish_conversation_run(id, &card)?;
             if !card.deliveries.is_empty() {
                 self.parked_conversation_deliveries
                     .insert(id.into(), card.deliveries);
@@ -954,7 +1083,8 @@ impl ShellOwner {
             #[cfg(feature = "conversation-fake")]
             for update in &buffered {
                 if let ConversationUpdate::Envelope(envelope) = update
-                    && let Err(error) = record_demo_history(&card.history_path, envelope, None)
+                    && let Some(history_path) = card.history_path.as_deref()
+                    && let Err(error) = record_demo_history(history_path, envelope, None)
                 {
                     card.history_fault = Some(format!("{error:#}"));
                 }
@@ -968,9 +1098,21 @@ impl ShellOwner {
             self.publish_switch(id, ConversationUpdate::State(state));
         }
         if let Some(new_engine) = switch.failure.take() {
+            let message = format!(
+                "切回终端失败，已回到会话界面：{new_engine}。可以继续对话，或再次尝试切换。"
+            );
             self.publish_switch(
                 id,
                 ConversationUpdate::SwitchFailed(SwitchError::RolledBack { new_engine }),
+            );
+            // RolledBack is a transport-level result. Publish a user-facing
+            // error as well so a provider cannot silently return to the card.
+            self.publish_switch(
+                id,
+                ConversationUpdate::Error {
+                    code: "CONVERSATION_SWITCH_ROLLED_BACK".into(),
+                    message,
+                },
             );
         } else {
             self.publish_switch(
@@ -991,6 +1133,15 @@ impl ShellOwner {
         id: &str,
         record: &ConversationModeRecord,
     ) -> Result<()> {
+        if !self.conversation_fixtures {
+            let parked = self
+                .parked_conversation_deliveries
+                .remove(id)
+                .unwrap_or_default();
+            let card = self.conversation_card(root, id)?;
+            card.deliveries = parked;
+            return Ok(());
+        }
         #[cfg(feature = "conversation-fake")]
         {
             let stored = self.session(id)?.context("Conversation card was removed")?;
@@ -1001,8 +1152,7 @@ impl ShellOwner {
             );
             let path = fake_conversation_history_path(root, id);
             let adapter = self.switch_test_adapter.take();
-            let mut card =
-                ConversationCard::local_fixture(stored, path, record, adapter)?;
+            let mut card = ConversationCard::local_fixture(stored, path, record, adapter)?;
             card.deliveries = self
                 .parked_conversation_deliveries
                 .remove(id)

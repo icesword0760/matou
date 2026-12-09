@@ -66,8 +66,7 @@ impl Default for DshLaunch {
             inherit_env: true,
             provider: std::env::var("MATOU_DSH_PROVIDER")
                 .unwrap_or_else(|_| "deepseek-official".into()),
-            model: std::env::var("MATOU_DSH_MODEL")
-                .unwrap_or_else(|_| "deepseek-chat".into()),
+            model: std::env::var("MATOU_DSH_MODEL").unwrap_or_else(|_| "deepseek-chat".into()),
         }
     }
 }
@@ -100,7 +99,11 @@ impl DshProcess {
             .map_err(|error| failure("spawn_failed", error, true))?;
         let Some((mut stdin, stdout)) = child.stdin.take().zip(child.stdout.take()) else {
             let _ = terminate(&mut child);
-            return Err(failure("pipe_open_failed", "DSH SDK stdio unavailable", true));
+            return Err(failure(
+                "pipe_open_failed",
+                "DSH SDK stdio unavailable",
+                true,
+            ));
         };
         let (input, jobs) = mpsc::sync_channel::<WriteJob>(1);
         let (frames, output) = mpsc::sync_channel(QUEUE_SIZE);
@@ -112,7 +115,9 @@ impl DshProcess {
                     .name("matou-dsh-stdin".into())
                     .spawn(move || {
                         for job in jobs {
-                            let result = stdin.write_all(job.line.as_bytes()).and_then(|_| stdin.flush());
+                            let result = stdin
+                                .write_all(job.line.as_bytes())
+                                .and_then(|_| stdin.flush());
                             let closed = result.is_err();
                             let _ = job.reply.send(result);
                             if closed {
@@ -133,7 +138,8 @@ impl DshProcess {
     }
 
     pub(super) fn write(&self, frame: &DshOutbound) -> Result<(), AdapterError> {
-        let line = encode_outbound(frame).map_err(|error| failure("invalid_frame", error, false))?;
+        let line =
+            encode_outbound(frame).map_err(|error| failure("invalid_frame", error, false))?;
         let (reply, receipt) = mpsc::sync_channel(1);
         self.input
             .try_send(WriteJob { line, reply })
@@ -153,8 +159,10 @@ impl DshProcess {
                     .child
                     .try_wait()
                     .map_err(|error| failure("pipe_read_failed", error, true))?;
-                let detail = status
-                    .map_or_else(|| "DSH SDK closed stdout".into(), |status| status.to_string());
+                let detail = status.map_or_else(
+                    || "DSH SDK closed stdout".into(),
+                    |status| status.to_string(),
+                );
                 Err(failure("process_exited", detail, true))
             }
         }
@@ -213,11 +221,7 @@ fn terminate(child: &mut Child) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn failure(
-    code: &str,
-    error: impl std::fmt::Display,
-    retryable: bool,
-) -> AdapterError {
+pub(super) fn failure(code: &str, error: impl std::fmt::Display, retryable: bool) -> AdapterError {
     AdapterError {
         code: code.into(),
         message: error.to_string(),

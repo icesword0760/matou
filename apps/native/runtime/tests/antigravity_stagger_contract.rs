@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     fs,
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
@@ -29,9 +29,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
-        fs::create_dir_all(&target)?;
-        let root = tempfile::Builder::new().prefix("ags-").tempdir_in(target)?;
+        let root = tempfile::Builder::new().prefix("ags-").tempdir()?;
         let path = root.path().canonicalize()?;
         let options = LaunchOptions {
             data_root: path.join("data"),

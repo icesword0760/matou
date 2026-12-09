@@ -64,6 +64,29 @@ input.on('line', (line) => {
       notify('subagent.started', { parentSessionId: sessionId, childSessionId: 'child-1' })
       notify('subagent.finished', { provider: 'fixture', agentId: 'child-1', parentSessionId: sessionId, childSessionId: 'child-1', status: 'ok', stopReason: { kind: 'completed' } })
     }
+    if (mode === 'status-before-turn') {
+      const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
+      notify('session.status', { sessionId, status: 'running' })
+      event('turn/start', 1, { turn: 1 })
+      setTimeout(() => {
+        event('assistant/message', 2, { message: { content: [{ type: 'text', text: 'status ordered assistant text' }] } })
+        event('turn/end', 3, { turn: 1, reason: { kind: 'completed' } })
+      }, 100)
+    }
+    if (mode === 'direct-user-message') {
+      const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
+      event('turn/start', 1, { turn: 1 })
+      event('user/message', 2, { id: 'direct-user-1', role: 'user', content: [{ type: 'text', text: 'direct user text' }], source: { kind: 'user' } })
+      event('turn/end', 3, { turn: 1, reason: { kind: 'completed' } })
+    }
+    if (mode === 'internal-user-message') {
+      const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
+      event('turn/start', 1, { turn: 1 })
+      event('user/message', 2, { id: 'internal-system', content: [{ type: 'text', text: '<system-reminder>internal rules</system-reminder>' }], source: { kind: 'system' } })
+      event('user/message', 3, { id: 'internal-context', content: [{ type: 'text', text: 'Time sampled while preparing turn 1' }], source: { kind: 'context' } })
+      event('user/message', 4, { id: 'real-user', content: [{ type: 'text', text: '真实用户消息' }], source: { kind: 'user' } })
+      event('turn/end', 5, { turn: 1, reason: { kind: 'completed' } })
+    }
     if (mode === 'interactions' || mode === 'question-cancel') {
       sendRequest('approval-1', 'approval/request', { sessionId, toolName: 'Write', callId: 'call-approval', reason: 'fixture approval' })
       sendRequest('question-1', 'user-question/ask', { requestId: 'question-1', sessionId, questions: [

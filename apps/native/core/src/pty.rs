@@ -630,7 +630,7 @@ impl PtyProcess {
         #[cfg(unix)]
         send_signal(unix_pid(child)?, libc::SIGKILL).context("force termination of the Shell")?;
         #[cfg(windows)]
-        child.kill().context("force termination of the Shell")?;
+        terminate_windows_child(child, "force termination of the Shell")?;
         Ok(())
     }
 
@@ -742,6 +742,71 @@ fn try_send_signal(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn taskkill_executable(system_root: Option<&OsStr>) -> PathBuf {
+    let root = system_root
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsStr::new(r"C:\Windows"));
+    Path::new(root).join("System32").join("taskkill.exe")
+}
+
+#[cfg(any(windows, test))]
+fn taskkill_args(pid: u32) -> [String; 4] {
+    ["/PID".into(), pid.to_string(), "/T".into(), "/F".into()]
+}
+
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let executable = taskkill_executable(std::env::var_os("SystemRoot").as_deref());
+    let status = Command::new(&executable)
+        .args(taskkill_args(pid))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .with_context(|| {
+            format!(
+                "run {} to terminate process tree {pid}",
+                executable.display()
+            )
+        })?;
+    ensure!(
+        status.success(),
+        "{} exited with status {} for PID {}",
+        executable.display(),
+        status,
+        pid
+    );
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn terminate_windows_child_with(
+    child: &mut dyn Child,
+    kill_tree: impl FnOnce(u32) -> Result<()>,
+    context: &'static str,
+) -> Result<()> {
+    if let Some(pid) = child.process_id().filter(|&pid| pid > 0)
+        && kill_tree(pid).is_ok()
+    {
+        return Ok(());
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
+    }
+    child.kill().context(context)
+}
+
+#[cfg(windows)]
+fn terminate_windows_child(child: &mut dyn Child, context: &'static str) -> Result<()> {
+    terminate_windows_child_with(child, kill_process_tree, context)
+}
+
 fn request_termination(child: &mut dyn Child) -> Result<()> {
     #[cfg(unix)]
     {
@@ -752,9 +817,7 @@ fn request_termination(child: &mut dyn Child) -> Result<()> {
         resumed.context("resume the Shell process group")?;
     }
     #[cfg(windows)]
-    child
-        .kill()
-        .context("request termination of the Shell process")?;
+    terminate_windows_child(child, "request termination of the Shell process")?;
     Ok(())
 }
 
@@ -766,9 +829,7 @@ fn reap_child(child: &mut dyn Child) -> Result<()> {
     send_signal(unix_pid(child)?, libc::SIGKILL)
         .context("force termination of the dropped Shell")?;
     #[cfg(windows)]
-    child
-        .kill()
-        .context("force termination of the dropped Shell")?;
+    terminate_windows_child(child, "force termination of the dropped Shell")?;
     ensure!(
         wait_bounded(child, Duration::from_millis(1_000))?,
         "Shell process did not exit"
@@ -835,5 +896,249 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_termination_tests {
+    use super::*;
+    use portable_pty::{ChildKiller, ExitStatus};
+
+    #[derive(Debug)]
+    struct FakeChild {
+        pid: Option<u32>,
+        exited: bool,
+        killed: bool,
+        kill_error: Option<io::ErrorKind>,
+    }
+
+    #[derive(Debug)]
+    struct FakeChildKiller;
+
+    impl ChildKiller for FakeChildKiller {
+        fn kill(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(FakeChildKiller)
+        }
+    }
+
+    impl ChildKiller for FakeChild {
+        fn kill(&mut self) -> io::Result<()> {
+            self.killed = true;
+            if let Some(kind) = self.kill_error {
+                Err(io::Error::new(kind, "injected kill error"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(FakeChildKiller)
+        }
+    }
+
+    impl Child for FakeChild {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            Ok(self.exited.then(|| ExitStatus::with_exit_code(0)))
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            Ok(ExitStatus::with_exit_code(0))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            self.pid
+        }
+
+        #[cfg(windows)]
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+            None
+        }
+    }
+
+    #[test]
+    fn taskkill_command_spec_uses_system_root_and_tree_force_flags() {
+        assert_eq!(
+            taskkill_executable(Some(OsStr::new(r"D:\Windows"))),
+            Path::new(r"D:\Windows")
+                .join("System32")
+                .join("taskkill.exe")
+        );
+        assert_eq!(
+            taskkill_executable(Some(OsStr::new(""))),
+            Path::new(r"C:\Windows")
+                .join("System32")
+                .join("taskkill.exe")
+        );
+        assert_eq!(
+            taskkill_executable(None),
+            Path::new(r"C:\Windows")
+                .join("System32")
+                .join("taskkill.exe")
+        );
+        assert_eq!(taskkill_args(4242), ["/PID", "4242", "/T", "/F"]);
+    }
+
+    #[test]
+    fn terminate_windows_child_prefers_tree_kill_and_falls_back_to_child_kill() {
+        let mut child = FakeChild {
+            pid: Some(1001),
+            exited: false,
+            killed: false,
+            kill_error: None,
+        };
+        let mut called_pid = None;
+        terminate_windows_child_with(
+            &mut child,
+            |pid| {
+                called_pid = Some(pid);
+                Ok(())
+            },
+            "test terminate",
+        )
+        .unwrap();
+        assert_eq!(called_pid, Some(1001));
+        assert!(!child.killed);
+
+        let mut fallback = FakeChild {
+            pid: Some(1002),
+            exited: false,
+            killed: false,
+            kill_error: None,
+        };
+        terminate_windows_child_with(
+            &mut fallback,
+            |_| anyhow::bail!("taskkill unavailable"),
+            "test fallback",
+        )
+        .unwrap();
+        assert!(fallback.killed);
+
+        let mut already_exited = FakeChild {
+            pid: Some(1003),
+            exited: true,
+            killed: false,
+            kill_error: Some(io::ErrorKind::PermissionDenied),
+        };
+        terminate_windows_child_with(
+            &mut already_exited,
+            |_| anyhow::bail!("process already exited"),
+            "test exited",
+        )
+        .unwrap();
+        assert!(!already_exited.killed);
+
+        let mut missing_pid = FakeChild {
+            pid: None,
+            exited: false,
+            killed: false,
+            kill_error: None,
+        };
+        let mut tree_called = false;
+        terminate_windows_child_with(
+            &mut missing_pid,
+            |_| {
+                tree_called = true;
+                Ok(())
+            },
+            "test missing pid",
+        )
+        .unwrap();
+        assert!(!tree_called);
+        assert!(missing_pid.killed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_process_tree_terminates_cmd_and_grandchild() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        struct Cleanup {
+            parent: std::process::Child,
+        }
+
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = kill_process_tree(self.parent.id());
+                let _ = self.parent.wait();
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let pid_file = temp.path().join("grandchild.pid");
+        let escaped_pid_file = pid_file.display().to_string().replace('\'', "''");
+        let ps_script = format!(
+            "$psi = New-Object System.Diagnostics.ProcessStartInfo('ping.exe', '-n 60 127.0.0.1'); \
+             $psi.UseShellExecute = $false; \
+             $psi.CreateNoWindow = $true; \
+             $p = [System.Diagnostics.Process]::Start($psi); \
+             Set-Content -Path '{escaped_pid_file}' -Value $p.Id -NoNewline; \
+             $p.WaitForExit()"
+        );
+        let parent = Command::new("cmd.exe")
+            .args(["/C", "powershell.exe", "-NoProfile", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut guard = Cleanup { parent };
+        let parent_pid = guard.parent.id();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let grandchild_pid: u32 = loop {
+            if let Ok(content) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = content.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for grandchild PID file"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+
+        kill_process_tree(parent_pid)?;
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while guard.parent.try_wait()?.is_none() {
+            ensure!(
+                Instant::now() < wait_deadline,
+                "parent cmd.exe did not exit after kill_process_tree"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let gone_deadline = Instant::now() + Duration::from_secs(5);
+        let marker = format!(",\"{grandchild_pid}\",");
+        loop {
+            let output = Command::new("tasklist.exe")
+                .args([
+                    "/FI",
+                    &format!("PID eq {grandchild_pid}"),
+                    "/FO",
+                    "CSV",
+                    "/NH",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if !stdout.contains(&marker) {
+                break;
+            }
+            ensure!(
+                Instant::now() < gone_deadline,
+                "grandchild process {grandchild_pid} still running after kill_process_tree: {stdout}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
     }
 }

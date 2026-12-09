@@ -136,7 +136,9 @@ pub fn decode_inbound(line: &str) -> Result<DshInbound, ProtocolError> {
         if object.get("code").and_then(Value::as_i64).is_none()
             || object.get("message").and_then(Value::as_str).is_none()
         {
-            return Err(invalid("RPC error requires integer code and string message"));
+            return Err(invalid(
+                "RPC error requires integer code and string message",
+            ));
         }
     }
     Ok(DshInbound::Response { id, result, error })

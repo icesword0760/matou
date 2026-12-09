@@ -119,6 +119,10 @@ impl SwitchFixture {
         self.owner.conversation_fixtures = false;
     }
 
+    pub fn accept_terminal_identity(&mut self, identity: impl Into<String>) {
+        self.owner.test_shell_identity = Some(identity.into());
+    }
+
     pub fn start_plain_terminal(&mut self) -> Result<()> {
         launch_fixture_shell(&mut self.owner, self.root.path(), &self.card)
     }
@@ -129,7 +133,10 @@ impl SwitchFixture {
     }
 
     pub fn terminal_pid(&self) -> Option<u32> {
-        self.owner.shells.get(&self.card).map(|shell| shell.worker.process_id())
+        self.owner
+            .shells
+            .get(&self.card)
+            .map(|shell| shell.worker.process_id())
     }
 
     pub fn terminal_starts(&self) -> usize {
@@ -194,7 +201,16 @@ impl SwitchFixture {
                 failures -= 1;
                 anyhow::bail!("Injected terminal launch failure");
             }
-            launch_fixture_shell(owner, root, id)?;
+            let emulate_fixture_relaunch =
+                !owner.conversation_fixtures && owner.test_shell_identity.is_some();
+            if emulate_fixture_relaunch {
+                owner.conversation_fixtures = true;
+            }
+            let launch_result = launch_fixture_shell(owner, root, id);
+            if emulate_fixture_relaunch {
+                owner.conversation_fixtures = false;
+            }
+            launch_result?;
             if std::mem::take(&mut change_tail_on_start) {
                 use std::io::Write;
                 let path = fake_conversation_history_path(root, id);

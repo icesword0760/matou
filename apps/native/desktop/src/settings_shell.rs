@@ -14,7 +14,6 @@
 //! GPUI has no ARIA surface; keyboard-operable buttons and the selected/pressed
 //! visual state stand in for `aria-pressed` / `aria-current` and this limitation
 //! is reported to the integrator.
-#[cfg(feature = "conversation-fake")]
 use matou_native_desktop::conversation_wiring::ConversationMode;
 
 use std::{
@@ -428,7 +427,11 @@ fn light_success_notice_colors() -> (Rgba, Rgba) {
 
 fn settings_background(skin: &ResolvedSkin) -> Rgba {
     let workspace = skin.palette.workspace;
-    rgba(if skin.is_custom { workspace.panel } else { workspace.canvas })
+    rgba(if skin.is_custom {
+        workspace.panel
+    } else {
+        workspace.canvas
+    })
 }
 
 fn settings_columns(viewport_width: f32) -> (f32, f32, f32) {
@@ -662,7 +665,9 @@ impl SecretInput {
             .map(|(bounds, layout)| {
                 let display = self.display();
                 let index = layout.closest_index_for_x(position.x - bounds.left() + self.scroll);
-                let bullets = display[..display.floor_char_boundary(index)].chars().count();
+                let bullets = display[..display.floor_char_boundary(index)]
+                    .chars()
+                    .count();
                 self.byte_for_grapheme(bullets)
             })
             .unwrap_or(0)
@@ -1791,7 +1796,10 @@ mod system_toggle_tests {
         } else {
             RequestAuthorization
         };
-        assert_eq!(system_toggle_action(true, NotDetermined), undetermined_action);
+        assert_eq!(
+            system_toggle_action(true, NotDetermined),
+            undetermined_action
+        );
         assert_eq!(system_toggle_action(false, Denied), Flip(true));
         assert_eq!(system_toggle_action(false, NotDetermined), Flip(true));
         assert_eq!(system_toggle_action(true, Authorized), Flip(false));
@@ -1937,7 +1945,10 @@ mod navigation_tests {
         use std::sync::Arc;
 
         let mut skin = resolve_builtin_skin(AppTheme::Dark, 0);
-        assert_eq!(settings_background(&skin), gpui::rgba(skin.palette.workspace.canvas));
+        assert_eq!(
+            settings_background(&skin),
+            gpui::rgba(skin.palette.workspace.canvas)
+        );
         let custom = Arc::get_mut(&mut skin).unwrap();
         custom.is_custom = true;
         custom.palette.workspace.canvas = 0x351f2aff;
@@ -1963,7 +1974,11 @@ mod navigation_tests {
                 SettingsPage::Feedback,
             ]
         );
-        let mut indices = pages.iter().copied().map(SettingsPage::index).collect::<Vec<_>>();
+        let mut indices = pages
+            .iter()
+            .copied()
+            .map(SettingsPage::index)
+            .collect::<Vec<_>>();
         indices.sort_unstable();
         assert_eq!(indices, (0..pages.len()).collect::<Vec<_>>());
     }
@@ -2128,9 +2143,13 @@ impl ModelPreselection {
     fn message(self, model: &str, locale: InterfaceLocale) -> String {
         match (self, locale) {
             (Self::Newest, InterfaceLocale::Chinese) => format!("已预选最新模型 {model}，可改。"),
-            (Self::Newest, _) => format!("Preselected the newest model {model}. You can change it."),
+            (Self::Newest, _) => {
+                format!("Preselected the newest model {model}. You can change it.")
+            }
             (Self::LastInList, InterfaceLocale::Chinese) => {
-                format!("已预选列表最后一个模型 {model}（不是每个模型都有可比较的创建时间），可改。")
+                format!(
+                    "已预选列表最后一个模型 {model}（不是每个模型都有可比较的创建时间），可改。"
+                )
             }
             (Self::LastInList, _) => format!(
                 "Preselected the last model in the list, {model} (not every model has a comparable creation time). You can change it."
@@ -2326,13 +2345,15 @@ fn subscribe_rename(
     cx: &mut Context<SettingsShell>,
     subscriptions: &mut Vec<Subscription>,
 ) {
-    subscriptions.push(
-        cx.subscribe_in(input, window, |this, input, event, window, cx| match event {
+    subscriptions.push(cx.subscribe_in(
+        input,
+        window,
+        |this, input, event, window, cx| match event {
             RenameInputEvent::Changed => this.editor_input_changed(input, cx),
             RenameInputEvent::Cancel => this.escape(window, cx),
             RenameInputEvent::Confirm => {}
-        }),
-    );
+        },
+    ));
 }
 
 fn subscribe_secret(
@@ -2783,7 +2804,9 @@ fn editor_effort_name(effort: &str, locale: InterfaceLocale) -> &'static str {
 }
 
 fn displayed_model_id<'a>(catalog_id: &'a str, configured: &'a str) -> &'a str {
-    if suffix_context_window(configured).is_some() && without_context_suffix(configured) == catalog_id {
+    if suffix_context_window(configured).is_some()
+        && without_context_suffix(configured) == catalog_id
+    {
         configured
     } else {
         catalog_id
@@ -2947,7 +2970,6 @@ pub enum SettingsShellEvent {
     ImportNotificationSound,
     DeleteNotificationSound(String),
     SetCardSortMode(CardSortMode),
-    #[cfg(feature = "conversation-fake")]
     SetConversationMode {
         card: String,
         mode: ConversationMode,
@@ -2968,16 +2990,13 @@ struct RuntimeDiagnostic {
     result: Option<Result<serde_json::Value, String>>,
 }
 
-#[cfg(feature = "conversation-fake")]
 struct ConversationModeSetting {
     id: String,
     title: String,
     selected: ConversationMode,
     supported_provider: bool,
-    fixtures: bool,
 }
 
-#[cfg(feature = "conversation-fake")]
 impl ConversationModeSetting {
     fn unavailable(&self, mode: ConversationMode, locale: InterfaceLocale) -> Option<&'static str> {
         match mode {
@@ -2989,15 +3008,11 @@ impl ConversationModeSetting {
                 "此类卡片尚未接入会话界面。",
                 "Conversation view is unavailable for this card type.",
             )),
-            ConversationMode::Conversation if !self.fixtures => Some(locale.text(
-                "会话界面目前仅开放离线夹具。",
-                "Conversation view is currently available only with offline fixtures.",
-            )),
             _ => None,
         }
     }
 }
-#[cfg(all(test, feature = "conversation-fake"))]
+#[cfg(test)]
 #[::core::prelude::v1::test]
 fn conversation_mode_settings_keep_provider_return_available_and_disable_unsupported_card_types() {
     let mut setting = ConversationModeSetting {
@@ -3005,16 +3020,24 @@ fn conversation_mode_settings_keep_provider_return_available_and_disable_unsuppo
         title: "Fixture".into(),
         selected: ConversationMode::Conversation,
         supported_provider: true,
-        fixtures: false,
     };
     let locale = InterfaceLocale::Chinese;
-    assert_eq!(setting.unavailable(ConversationMode::Terminal, locale), None);
-    setting.fixtures = true;
-    assert_eq!(setting.unavailable(ConversationMode::Terminal, locale), None);
+    assert_eq!(
+        setting.unavailable(ConversationMode::Terminal, locale),
+        None
+    );
     setting.selected = ConversationMode::Terminal;
     setting.supported_provider = false;
-    assert!(setting.unavailable(ConversationMode::Terminal, locale).is_some());
-    assert!(setting.unavailable(ConversationMode::Conversation, locale).is_some());
+    assert!(
+        setting
+            .unavailable(ConversationMode::Terminal, locale)
+            .is_some()
+    );
+    assert!(
+        setting
+            .unavailable(ConversationMode::Conversation, locale)
+            .is_some()
+    );
 }
 
 pub struct SettingsShell {
@@ -3048,9 +3071,7 @@ pub struct SettingsShell {
     nav_focus: [FocusHandle; 9],
     card_sort_mode: CardSortMode,
     card_sort_focus: [FocusHandle; 3],
-    #[cfg(feature = "conversation-fake")]
     conversation_mode: Option<ConversationModeSetting>,
-    #[cfg(feature = "conversation-fake")]
     conversation_mode_focus: [FocusHandle; 2],
     feedback_copied: bool,
     feedback_copy_focus: FocusHandle,
@@ -3132,9 +3153,7 @@ impl SettingsShell {
             nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             card_sort_mode: CardSortMode::default(),
             card_sort_focus: CARD_SORT_OPTIONS.map(|_| cx.focus_handle().tab_stop(true)),
-            #[cfg(feature = "conversation-fake")]
             conversation_mode: None,
-            #[cfg(feature = "conversation-fake")]
             conversation_mode_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             feedback_copied: false,
             feedback_copy_focus: cx.focus_handle().tab_stop(true),
@@ -3916,14 +3935,14 @@ impl SettingsShell {
                     window.focus(&focus);
                 }
                 CompactionSelect::Model => {
-                    let provider =
-                        selected_provider(draft, self.providers.providers()).unwrap_or(&Value::Null);
+                    let provider = selected_provider(draft, self.providers.providers())
+                        .unwrap_or(&Value::Null);
                     draft.choose_model(provider, &value);
                     self.compaction.manual_model = false;
                 }
                 CompactionSelect::Effort => {
-                    let provider =
-                        selected_provider(draft, self.providers.providers()).unwrap_or(&Value::Null);
+                    let provider = selected_provider(draft, self.providers.providers())
+                        .unwrap_or(&Value::Null);
                     draft.choose_effort(provider, &value);
                 }
             }
@@ -5575,9 +5594,10 @@ impl SettingsShell {
             input.text.clear();
             cx.notify();
         });
-        let preselection = (editor.draft.id.is_none() && editor.model.read(cx).text.trim().is_empty())
-            .then(|| ModelPreselection::from_candidates(&result["modelCandidates"]))
-            .flatten();
+        let preselection = (editor.draft.id.is_none()
+            && editor.model.read(cx).text.trim().is_empty())
+        .then(|| ModelPreselection::from_candidates(&result["modelCandidates"]))
+        .flatten();
         if let Some((id, reason)) = preselection {
             editor.choose_model(id.to_owned(), window, cx);
             editor.model_preselection = Some(reason);
@@ -6031,7 +6051,11 @@ impl SettingsShell {
 
     #[cfg(debug_assertions)]
     pub(crate) fn probe_scroll_provider_body(&self, window: &mut Window) {
-        self.editor.as_ref().expect("provider editor open").body_scroll.scroll_to_bottom();
+        self.editor
+            .as_ref()
+            .expect("provider editor open")
+            .body_scroll
+            .scroll_to_bottom();
         window.refresh();
     }
 
@@ -6833,7 +6857,6 @@ impl SettingsShell {
             SettingsPage::Dispatch => unreachable!("dispatch renders its own page"),
             SettingsPage::SessionCards => {
                 body = body.child(self.session_cards_content(cx));
-                #[cfg(feature = "conversation-fake")]
                 if let Some(mode) = self.conversation_mode_content(cx) {
                     body = body.child(mode);
                 }
@@ -6852,29 +6875,34 @@ impl SettingsShell {
         div().flex().flex_col().w_full().child(header).child(body)
     }
 
-    #[cfg(feature = "conversation-fake")]
     pub(crate) fn configure_conversation_mode(
         &mut self,
         id: String,
         title: String,
         selected: ConversationMode,
         supported_provider: bool,
-        fixtures: bool,
     ) {
         self.conversation_mode = Some(ConversationModeSetting {
-            id, title, selected, supported_provider, fixtures,
+            id,
+            title,
+            selected,
+            supported_provider,
         });
     }
 
-    #[cfg(all(test, feature = "conversation-fake"))]
+    #[cfg(test)]
     pub(crate) fn focus_conversation_mode_option(&self, index: usize, window: &mut Window) {
         window.focus(&self.conversation_mode_focus[index]);
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn conversation_mode_content(&self, cx: &mut Context<Self>) -> Option<Div> {
         let setting = self.conversation_mode.as_ref()?;
-        let ConversationModeSetting { id, title, selected, .. } = setting;
+        let ConversationModeSetting {
+            id,
+            title,
+            selected,
+            ..
+        } = setting;
         let palette = &self.skin.palette;
         let read_only = self.notification_settings_read_only();
         Some(
@@ -6907,8 +6935,7 @@ impl SettingsShell {
                         ),
                         (
                             ConversationMode::Conversation,
-                            self.locale
-                                .text("会话界面（离线夹具）", "Conversation view (offline fixture)"),
+                            self.locale.text("会话界面", "Conversation view"),
                         ),
                     ]
                     .into_iter()
@@ -6925,12 +6952,21 @@ impl SettingsShell {
                             .items_center()
                             .gap(px(10.))
                             .child(settings_radio_indicator(*selected == mode, palette))
-                            .child(div().flex().flex_col().gap(px(3.))
-                                .child(div().text_color(rgba(palette.workspace.text)).child(label))
-                                .children(unavailable.map(|reason| div()
-                                    .text_size(px(11.))
-                                    .text_color(rgba(palette.workspace.muted))
-                                    .child(reason))));
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div().text_color(rgba(palette.workspace.text)).child(label),
+                                    )
+                                    .children(unavailable.map(|reason| {
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(palette.workspace.muted))
+                                            .child(reason)
+                                    })),
+                            );
                         if read_only || unavailable.is_some() {
                             option
                         } else {
@@ -7133,7 +7169,10 @@ impl SettingsShell {
     fn settings_switch(&self, id: &'static str, checked: bool) -> Stateful<Div> {
         let palette = &self.skin.palette;
         let (track_color, thumb_color) = if checked && self.skin.has_authored_accent() {
-            (palette.settings.language_primary, self.skin.settings_ext.primary_text)
+            (
+                palette.settings.language_primary,
+                self.skin.settings_ext.primary_text,
+            )
         } else {
             let track = if checked {
                 palette.workspace.accent
@@ -7801,7 +7840,11 @@ impl SettingsShell {
     }
 
     fn diagnostics_content(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut content = div().flex().flex_col().w_full().child(self.agent_diagnostics_section(cx));
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(self.agent_diagnostics_section(cx));
         content = content.child(self.diagnostic_section(
             self.locale.text("账号摘要", "Account summary"),
             "accountSummaryResult",
@@ -7814,7 +7857,8 @@ impl SettingsShell {
         ));
         if cfg!(target_os = "macos") {
             let browser = self.diagnostic_section(
-                self.locale.text("隔离浏览器（可选）", "Isolated browser (optional)"),
+                self.locale
+                    .text("隔离浏览器（可选）", "Isolated browser (optional)"),
                 "browserDiagnosticsResult",
                 false,
             );
@@ -7834,8 +7878,11 @@ impl SettingsShell {
         self.agent_diagnostics_running = true;
         let cwd = self.diagnostics_cwd.clone();
         let probe = cx.background_executor().spawn(async move {
-            let cwd = cwd.filter(|path| path.is_dir()).or_else(std::env::home_dir)
-                .or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+            let cwd = cwd
+                .filter(|path| path.is_dir())
+                .or_else(std::env::home_dir)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
             agent_readiness::probe(&cwd, std::env::vars_os().collect())
         });
         cx.spawn(async move |this, cx| {
@@ -7846,7 +7893,8 @@ impl SettingsShell {
                 this.agent_diagnostics = Some(readings);
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -7870,47 +7918,89 @@ impl SettingsShell {
             refresh.text_color(rgba(palette.workspace.muted))
         } else {
             wire_button(
-                refresh.text_color(rgba(palette.workspace.accent)).cursor_pointer()
+                refresh
+                    .text_color(rgba(palette.workspace.accent))
+                    .cursor_pointer()
                     .hover(|style| style.bg(rgba(palette.workspace.panel_muted))),
-                &self.agent_diagnostics_focus, 5., self.keyboard_focus,
-                |this, _, cx| this.refresh_agent_diagnostics(cx), cx,
+                &self.agent_diagnostics_focus,
+                5.,
+                self.keyboard_focus,
+                |this, _, cx| this.refresh_agent_diagnostics(cx),
+                cx,
             )
         };
-        let mut panel = div().mt(px(9.)).min_h(px(130.)).px(px(12.))
-            .rounded(px(9.)).border_1().border_color(rgba(palette.workspace.line))
+        let mut panel = div()
+            .mt(px(9.))
+            .min_h(px(130.))
+            .px(px(12.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgba(palette.workspace.line))
             .bg(rgba(palette.settings.providers));
         if let Some(agents) = &self.agent_diagnostics {
             panel = panel.children(agents.iter().enumerate().map(|(index, agent)| {
                 use AgentReadiness::*;
                 let (label, color) = match agent.readiness {
                     Ready => (locale.text("已就绪", "Ready"), palette.workspace.accent),
-                    CliNotFound => (locale.text("未找到 CLI", "CLI not found"), palette.workspace.muted),
-                    PathUnavailable => (locale.text("PATH 不可用", "Missing from PATH"), palette.workspace.text),
-                    NotLoggedIn => (locale.text("尚未登录", "Sign-in needed"), palette.workspace.text),
-                    StartFailed => (locale.text("启动失败", "Could not start"), palette.workspace.text),
+                    CliNotFound => (
+                        locale.text("未找到 CLI", "CLI not found"),
+                        palette.workspace.muted,
+                    ),
+                    PathUnavailable => (
+                        locale.text("PATH 不可用", "Missing from PATH"),
+                        palette.workspace.text,
+                    ),
+                    NotLoggedIn => (
+                        locale.text("尚未登录", "Sign-in needed"),
+                        palette.workspace.text,
+                    ),
+                    StartFailed => (
+                        locale.text("启动失败", "Could not start"),
+                        palette.workspace.text,
+                    ),
                     Installed => (locale.text("已安装", "Installed"), palette.workspace.muted),
                 };
-                div().min_h(px(32.)).flex().items_center().justify_between().gap(px(12.))
-                    .when(index > 0, |row| row.border_t_1().border_color(rgba(palette.workspace.line)))
+                div()
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(rgba(palette.workspace.line))
+                    })
                     .text_size(px(12.))
-                    .child(div().text_color(rgba(palette.workspace.text)).child(agent.name()))
+                    .child(
+                        div()
+                            .text_color(rgba(palette.workspace.text))
+                            .child(agent.name()),
+                    )
                     .child(div().text_right().text_color(rgba(color)).child(label))
             }));
         } else {
-            panel = panel.child(div().py(px(10.)).text_size(px(12.))
-                .text_color(rgba(palette.workspace.muted))
-                .child(locale.text("正在检测本机 Agent…", "Checking local agents…")));
+            panel = panel.child(
+                div()
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(locale.text("正在检测本机 Agent…", "Checking local agents…")),
+            );
         }
         self.diagnostic_section_frame(locale.text("本机 Agent", "Local agents"), true)
-            .relative().child(div().absolute().right_0().top(px(-2.)).child(refresh))
+            .relative()
+            .child(div().absolute().right_0().top(px(-2.)).child(refresh))
             .child(panel)
     }
 
     fn browser_preference_switch(&self, cx: &mut Context<Self>) -> Div {
         use matou_native_runtime::browser_integration;
-        let Some(root) = self.context_optimizer_config.as_ref()
+        let Some(root) = self
+            .context_optimizer_config
+            .as_ref()
             .and_then(|config| config.path().parent())
-        else { return div() };
+        else {
+            return div();
+        };
         let root = root.to_owned();
         let enabled = browser_integration::prefers_controlled_browser(&root);
         let installed =
@@ -7929,20 +8019,38 @@ impl SettingsShell {
                 true,
                 move |this, _, cx| {
                     this.browser_preference_failed =
-                        browser_integration::set_controlled_browser_preference(&root, !enabled).is_err();
+                        browser_integration::set_controlled_browser_preference(&root, !enabled)
+                            .is_err();
                     cx.notify();
-                }, cx)
+                },
+                cx,
+            )
         } else {
             track.opacity(0.55)
         };
-        let mut description = div().min_w_0().text_size(px(12.)).line_height(px(18.))
-            .text_color(rgba(palette.text)).child(label);
+        let mut description = div()
+            .min_w_0()
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgba(palette.text))
+            .child(label);
         if self.browser_preference_failed {
-            description = description.child(div().text_color(rgba(palette.muted))
-                .child(self.locale.text("未能保存，请重试。", "Could not save. Try again.")));
+            description = description.child(
+                div().text_color(rgba(palette.muted)).child(
+                    self.locale
+                        .text("未能保存，请重试。", "Could not save. Try again."),
+                ),
+            );
         }
-        div().mt(px(12.)).w_full().flex().items_start().justify_between().gap(px(18.))
-            .child(description).child(switch)
+        div()
+            .mt(px(12.))
+            .w_full()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(18.))
+            .child(description)
+            .child(switch)
     }
 
     fn diagnostic_section(&self, title: &str, key: &str, first: bool) -> Div {
@@ -10243,35 +10351,32 @@ impl SettingsShell {
         let editing = work.id.is_some();
         let can_delete = !busy && self.can_delete_provider(work.id.as_deref());
         let label = self.locale.text("删除", "Delete");
-        let delete = self
-            .providers
-            .custom_provider(work.id.as_deref())
-            .map(|_| {
-                let button = div()
-                    .id("provider-setup-delete")
-                    .min_h(px(38.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(rgba(colors.error_text))
-                    .child(label);
-                let button = if can_delete {
-                    wire_dialog_button(
-                        button.cursor_pointer().hover(|style| style.underline()),
-                        &editor.focus.delete,
-                        7.,
-                        self.keyboard_focus,
-                        |this, window, cx| this.editor_request_delete(window, cx),
-                        cx,
-                    )
-                } else {
-                    button
-                        .opacity(0.55)
-                        .cursor(CursorStyle::OperationNotAllowed)
-                };
-                mark_provider(button, "delete", label, can_delete)
-            });
+        let delete = self.providers.custom_provider(work.id.as_deref()).map(|_| {
+            let button = div()
+                .id("provider-setup-delete")
+                .min_h(px(38.))
+                .flex()
+                .items_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight(600.))
+                .text_color(rgba(colors.error_text))
+                .child(label);
+            let button = if can_delete {
+                wire_dialog_button(
+                    button.cursor_pointer().hover(|style| style.underline()),
+                    &editor.focus.delete,
+                    7.,
+                    self.keyboard_focus,
+                    |this, window, cx| this.editor_request_delete(window, cx),
+                    cx,
+                )
+            } else {
+                button
+                    .opacity(0.55)
+                    .cursor(CursorStyle::OperationNotAllowed)
+            };
+            mark_provider(button, "delete", label, can_delete)
+        });
         let blocked = delete.is_some() && !can_delete && !busy;
         let save_label = if busy {
             self.locale.text("保存中…", "Saving…")
@@ -10771,15 +10876,29 @@ impl SettingsShell {
                 "Recommended models for Apply to all",
             );
             let disclosure = wire_dialog_button(
-                div().id("provider-recommendations").flex().items_center().gap(px(6.)).mt(px(12.))
-                    .text_size(px(12.)).font_weight(FontWeight(600.)).text_color(rgba(colors.link))
+                div()
+                    .id("provider-recommendations")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .mt(px(12.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(rgba(colors.link))
                     .hover(|style| style.underline())
                     .child(caption)
                     .child(icon(
-                        if editor.recommendations_open { "chevron-up" } else { "chevron-down" },
-                        12., colors.muted >> 8,
+                        if editor.recommendations_open {
+                            "chevron-up"
+                        } else {
+                            "chevron-down"
+                        },
+                        12.,
+                        colors.muted >> 8,
                     )),
-                &editor.focus.recommendations, 5., self.keyboard_focus,
+                &editor.focus.recommendations,
+                5.,
+                self.keyboard_focus,
                 |this, _, cx| {
                     if let Some(editor) = &mut this.editor {
                         editor.recommendations_open = !editor.recommendations_open;
@@ -11230,12 +11349,12 @@ impl SettingsShell {
             ));
         if let Some(row) = metadata {
             let id = displayed_model_id(row["id"].as_str().unwrap_or_default(), model_id);
-            model_field = model_field.child(self.model_details(row, id, "model-detail", true, colors));
+            model_field =
+                model_field.child(self.model_details(row, id, "model-detail", true, colors));
         }
         let confirmed = editor.fetch_error.is_none() && work.fetched_metadata.is_some();
-        let source = if let Some(reason) = editor
-            .model_preselection
-            .filter(|_| confirmed && !fetching)
+        let source = if let Some(reason) =
+            editor.model_preselection.filter(|_| confirmed && !fetching)
         {
             reason.message(model_id, self.locale)
         } else if !fetching && native.is_some() {
@@ -11629,7 +11748,7 @@ impl SettingsShell {
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel))
-.child(rename_field(
+            .child(rename_field(
                 editor.model_query.clone(),
                 34.,
                 8.,
@@ -12258,7 +12377,11 @@ impl SettingsShell {
                             div()
                                 .truncate()
                                 .text_size(px(10.))
-                                .text_color(rgba(if selected { popup.map_or(muted, |palette| palette.selected_text) } else { muted }))
+                                .text_color(rgba(if selected {
+                                    popup.map_or(muted, |palette| palette.selected_text)
+                                } else {
+                                    muted
+                                }))
                                 .child(detail)
                         })),
                 )
@@ -12389,7 +12512,11 @@ fn mapping_select_options(
         options.extend(models.iter().map(|row| {
             let model_id = row["id"].as_str().unwrap_or_default();
             let selected = selected_row.is_some_and(|selected| std::ptr::eq(selected, *row));
-            let display_id = if selected { displayed_model_id(model_id, id) } else { model_id };
+            let display_id = if selected {
+                displayed_model_id(model_id, id)
+            } else {
+                model_id
+            };
             let window = window_text(row, display_id, locale);
             let label = if display_id == model_id {
                 row["displayName"].as_str().unwrap_or(display_id)
@@ -12475,13 +12602,19 @@ mod official_context_picker_tests {
             }));
             draft.fetched_metadata = Some(json!([{"id": base}]));
             let row = editor_model_metadata(&draft, None, saved).unwrap();
-            assert_eq!(displayed_model_id(row["id"].as_str().unwrap(), saved), saved);
+            assert_eq!(
+                displayed_model_id(row["id"].as_str().unwrap(), saved),
+                saved
+            );
             assert_eq!(window_text(row, saved, locale), "1,000,000 tokens");
             assert_eq!(window_text(row, base, locale), "窗口未知");
             assert_eq!(mapping_label(locale, &draft, 0, None), (saved.into(), true));
             let options = mapping_select_options(locale, &draft, 0, None);
             assert_eq!(options[0].label, saved);
-            assert_eq!(options[0].detail, Some(format!("{saved} · 1,000,000 tokens")));
+            assert_eq!(
+                options[0].detail,
+                Some(format!("{saved} · 1,000,000 tokens"))
+            );
             assert!(matches!(&options[0].choice, ProviderChoice::Model(id) if id == saved));
 
             let mut upstream = row.clone();
@@ -12506,9 +12639,15 @@ mod official_context_picker_tests {
         let row = metadata.unwrap();
         assert_eq!(row["id"], "MiniMax-M3");
         assert_eq!(window_text(row, saved, locale), "1,000,000 tokens");
-        assert_eq!(source(saved, metadata), "已在本次获取的模型列表中确认该 ID。");
+        assert_eq!(
+            source(saved, metadata),
+            "已在本次获取的模型列表中确认该 ID。"
+        );
         for role in ["opus", "sonnet", "haiku"] {
-            let index = ROLES.iter().position(|candidate| *candidate == role).unwrap();
+            let index = ROLES
+                .iter()
+                .position(|candidate| *candidate == role)
+                .unwrap();
             assert_eq!(
                 mapping_label(locale, &draft, index, None),
                 ("MiniMax-M3".into(), true)
@@ -12531,7 +12670,12 @@ mod official_context_picker_tests {
             mapping_label(locale, &draft, 0, None),
             ("MiniMax M3".into(), true)
         );
-        let rows = draft.fetched_metadata.as_mut().unwrap().as_array_mut().unwrap();
+        let rows = draft
+            .fetched_metadata
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
         rows.push(json!({
             "id": saved, "displayName": "MiniMax M3 Exact", "contextWindow": 950_000
         }));
@@ -12630,12 +12774,8 @@ mod official_context_picker_tests {
         ];
         let models = native_editor_models(&draft, &[provider], &native).unwrap();
         for index in 0..ROLES.len() {
-            let options = mapping_select_options(
-                InterfaceLocale::English,
-                &draft,
-                index,
-                Some(models),
-            );
+            let options =
+                mapping_select_options(InterfaceLocale::English, &draft, index, Some(models));
             assert_eq!(options[0].label, "Claude Opus");
             assert!(matches!(&options[0].choice, ProviderChoice::Model(id) if id == "opus"));
             assert_eq!(options[0].selected, index == 0);
@@ -12777,7 +12917,13 @@ mod provider_model_preselection_tests {
     #[::core::prelude::v1::test]
     fn comparable_utc_dates_choose_the_latest_day_and_the_last_same_day_model() {
         let mut app = TestAppContext::single();
-        let handle = open_editor(&mut app, RuntimeCommands::for_test(), "claude-code", None, "");
+        let handle = open_editor(
+            &mut app,
+            RuntimeCommands::for_test(),
+            "claude-code",
+            None,
+            "",
+        );
         apply_response(
             &mut app,
             handle,

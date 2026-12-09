@@ -303,6 +303,7 @@ pub struct LaunchPlan {
     pub cwd: PathBuf,
     pub environment: BTreeMap<OsString, OsString>,
     pub mode: LaunchMode,
+    pub limitations: Vec<String>,
 }
 
 pub(crate) fn valid_conversation_id(id: &str) -> bool {
@@ -426,7 +427,36 @@ pub fn prepare(input: LaunchInput<'_>) -> Result<LaunchPlan> {
         cwd,
         environment,
         mode,
+        limitations: Vec::new(),
     })
+}
+
+/// Prepare the same cleaned provider environment as the terminal launch, but
+/// select the ACP executable entry point. ACP restores sessions through its
+/// protocol, so terminal-only `--conversation` arguments are deliberately not
+/// copied into this plan.
+pub fn prepare_acp(mut input: LaunchInput<'_>) -> Result<LaunchPlan> {
+    // ACP currently does not expose the terminal's model or permission flags
+    // as equivalent CLI options. Keep the request visible to the caller while
+    // avoiding a silently altered permission policy or an unsupported flag.
+    let model_was_requested = input.model.is_some_and(|model| !model.trim().is_empty());
+    let permission_was_requested = input.permission != PermissionMode::Default;
+    input.model = None;
+    input.permission = PermissionMode::Default;
+    input.mode = LaunchMode::Fresh;
+    let mut plan = prepare(input)?;
+    plan.argv.clear();
+    plan.argv.push(OsString::from("acp"));
+    plan.mode = LaunchMode::Fresh;
+    if model_was_requested {
+        plan.limitations
+            .push("model binding cannot be expressed by the ACP CLI".into());
+    }
+    if permission_was_requested {
+        plan.limitations
+            .push("binding permission mode is kept as ACP approval flow".into());
+    }
+    Ok(plan)
 }
 
 fn settings_argument(
@@ -548,7 +578,10 @@ pub fn ensure_plugin_installed(directory: &Path) -> Result<()> {
         (&hooks, hooks_json.as_str()),
         (&stamp, PLUGIN_STAMP),
     ];
-    if files.iter().all(|(path, content)| file_matches(path, content, 0o644)) {
+    if files
+        .iter()
+        .all(|(path, content)| file_matches(path, content, 0o644))
+    {
         return Ok(());
     }
     let mut directories = fs::DirBuilder::new();

@@ -4,7 +4,10 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use gpui_component::{Disableable, Selectable, Sizable, button::Button};
+use gpui_component::{
+    Disableable, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+};
 use matou_native_runtime::conversation::{
     ApprovalDecision, ApprovalOption, ApprovalOptionKind, EventMeta, Question, QuestionAnswer,
     RequestKind, RequestState, TimelineItemId, TimelineKind, TimelineRequest, WorkerCommand,
@@ -48,6 +51,7 @@ pub(super) struct RequestControls {
     last_submit: Option<Instant>,
     submitting_since: Option<Instant>,
     error: Option<String>,
+    submitted_status: Option<&'static str>,
 }
 
 impl RequestControls {
@@ -108,6 +112,32 @@ pub(super) enum RequestAction {
     Select { question: String, option: String },
     Answer,
     CancelQuestion,
+}
+
+fn action_status(kind: &RequestKind, action: &RequestAction) -> Option<&'static str> {
+    match (kind, action) {
+        (RequestKind::Approval { options, .. }, RequestAction::Option(option)) => options
+            .iter()
+            .find(|choice| choice.id == *option)
+            .map(|choice| match choice.kind {
+                ApprovalOptionKind::Allow => "已允许",
+                ApprovalOptionKind::Deny => "已拒绝",
+                ApprovalOptionKind::Cancel => "已取消",
+            }),
+        (RequestKind::Question { .. }, RequestAction::Answer) => Some("已回答"),
+        (RequestKind::Question { .. }, RequestAction::CancelQuestion) => Some("已取消"),
+        _ => None,
+    }
+}
+
+fn localized_approval_label(option: &ApprovalOption) -> String {
+    match option.label.trim().to_ascii_lowercase().as_str() {
+        "allow" | "allow once" => "允许一次".into(),
+        "allow for this session" => "本次会话内允许".into(),
+        "deny" | "reject" => "拒绝".into(),
+        "cancel" | "cancel the turn" => "拒绝并结束回合".into(),
+        _ => option.label.clone(),
+    }
 }
 
 impl ApprovalCard<'_> {
@@ -185,6 +215,28 @@ fn update_selection(answers: &mut HashMap<String, Vec<String>>, question: &Quest
     }
 }
 
+fn activation_key(key: &str) -> bool {
+    matches!(key, "enter" | "space")
+}
+
+fn safe_focus_suffix(kind: &RequestKind, cancel_supported: bool) -> Option<String> {
+    match kind {
+        RequestKind::Approval { options, .. } => options
+            .iter()
+            .enumerate()
+            .find(|(_, option)| option.kind != ApprovalOptionKind::Allow)
+            .or_else(|| options.iter().enumerate().next())
+            .map(|(index, _)| format!("option-{index}")),
+        RequestKind::Question { questions } => questions
+            .iter()
+            .enumerate()
+            .find_map(|(question_index, question)| {
+                (!question.options.is_empty()).then(|| format!("question-{question_index}-0"))
+            })
+            .or_else(|| cancel_supported.then(|| "cancel".into())),
+    }
+}
+
 pub(super) fn request_state(kind: &TimelineKind) -> Option<RequestState> {
     match kind {
         TimelineKind::Approval { state, .. } | TimelineKind::Question { state, .. } => Some(*state),
@@ -200,6 +252,18 @@ pub(super) fn request_status(state: RequestState) -> &'static str {
         RequestState::Cancelled => "已取消，本次请求已结束",
         RequestState::Expired => "请求已失效。会话已结束或等待超时。",
         RequestState::DeliveryUnknown => "答复送达未确认。请查看后续会话进展。",
+    }
+}
+
+pub(super) fn request_status_for(
+    state: RequestState,
+    controls: Option<&RequestControls>,
+) -> &'static str {
+    match state {
+        RequestState::Acknowledged => controls
+            .and_then(|controls| controls.submitted_status)
+            .unwrap_or("已回答"),
+        _ => request_status(state),
     }
 }
 
@@ -225,6 +289,7 @@ pub(super) fn act(
     };
 
     let now = Instant::now();
+    let submitted_status = action_status(&request.kind, &action);
     let command = match (&request.kind, action) {
         (RequestKind::Approval { input, .. }, RequestAction::Edit)
             if request.supports_updated_input =>
@@ -240,7 +305,7 @@ pub(super) fn act(
             controls.edit_focus = window.focused(cx);
             controls.editor = Some(editor);
             controls.error = None;
-            window.focus(&focus);
+            window.defer(cx, move |window, _| window.focus(&focus));
             cx.notify();
             return;
         }
@@ -323,9 +388,11 @@ pub(super) fn act(
             return;
         }
         if view.send_command.as_ref().is_some_and(|send| send(command)) {
+            controls.submitted_status = submitted_status;
             controls.begin_submission(now);
             view.request_in_flight = Some(id.clone());
         } else {
+            controls.submitted_status = None;
             controls.error = Some("会话已断开。请检查会话状态后再试。".into());
         }
         cx.notify();
@@ -333,9 +400,10 @@ pub(super) fn act(
 }
 
 pub(super) fn render(
-    view: &ConversationView,
+    view: &mut ConversationView,
     id: &TimelineItemId,
     colors: SurfaceRolePalette,
+    window: &mut Window,
     cx: &mut Context<ConversationView>,
 ) -> Option<(Stateful<Div>, Div)> {
     let item = view.timeline.item(id)?;
@@ -351,29 +419,61 @@ pub(super) fn render(
         }
     });
     let item_key = format!("{:?}:{:?}", cx.entity_id(), id);
-    let button =
-        |suffix: &str, label: &str, action: RequestAction, available: bool, selected: bool| {
-            let id = id.clone();
-            Button::new(SharedString::from(format!("{item_key}:{suffix}")))
-                .debug_selector(|| format!("conversation-request-{suffix}"))
-                .small()
-                .max_w_full()
-                .h_auto()
-                .min_h(px(26.))
-                .py(px(5.))
+    let button = |suffix: &str,
+                  label: &str,
+                  action: RequestAction,
+                  available: bool,
+                  selected: bool,
+                  primary: bool,
+                  danger: bool| {
+        let id = id.clone();
+        let mut button = Button::new(SharedString::from(format!("{item_key}:{suffix}")))
+            .debug_selector(|| format!("conversation-request-{suffix}"))
+            .small()
+            .max_w_full()
+            .h_auto()
+            .min_h(px(26.))
+            .py(px(5.))
+            .disabled(!available)
+            .selected(selected);
+        button = if primary {
+            button
+                .primary()
+                .text_color(conversation_skin::primary_button_text(colors))
+        } else if danger {
+            button
                 .outline()
-                .disabled(!available)
-                .selected(selected)
-                .child(conversation_skin::label(
-                    label.to_owned(),
-                    if available { colors.text } else { colors.muted },
-                ))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    act(view, &id, action.clone(), window, cx)
-                }))
+                .border_color(rgba(colors.danger))
+                .text_color(rgba(colors.danger))
+        } else {
+            button.outline().text_color(rgba(colors.text))
         };
+        button = button.child(conversation_skin::label(
+            label.to_owned(),
+            if primary {
+                conversation_skin::primary_button_foreground()
+            } else if danger {
+                colors.danger
+            } else if available {
+                colors.text
+            } else {
+                colors.muted
+            },
+        ));
+        let key_action = action.clone();
+        let key_id = id.clone();
+        button = button.on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            if !event.is_held && activation_key(event.keystroke.key.as_str()) {
+                act(view, &key_id, key_action.clone(), window, cx);
+                cx.stop_propagation();
+            }
+        }));
+        button.on_click(
+            cx.listener(move |view, _, window, cx| act(view, &id, action.clone(), window, cx)),
+        )
+    };
 
-    let mut actions = div().flex_none().flex().flex_wrap().gap(px(6.));
+    let mut actions = div().w_full().min_w_0().flex().flex_wrap().gap(px(6.));
     let mut panel = framed_panel(colors)
         .id(SharedString::from(format!("{item_key}:request")))
         .child(
@@ -418,15 +518,28 @@ pub(super) fn render(
                     panel = panel.child(conversation_text(&editor.read(cx).text));
                 }
             } else if request.supports_updated_input && enabled {
-                panel = panel.child(button("edit", "修改参数", RequestAction::Edit, true, false));
+                panel = panel.child(button(
+                    "edit",
+                    "修改参数",
+                    RequestAction::Edit,
+                    true,
+                    false,
+                    false,
+                    false,
+                ));
             }
             actions = actions.children(card.options.iter().enumerate().map(|(index, option)| {
                 button(
                     &format!("option-{index}"),
-                    &option.label,
+                    &localized_approval_label(option),
                     RequestAction::Option(option.id.clone()),
                     enabled,
                     false,
+                    option.kind == ApprovalOptionKind::Allow,
+                    matches!(
+                        option.kind,
+                        ApprovalOptionKind::Deny | ApprovalOptionKind::Cancel
+                    ),
                 )
             }));
         }
@@ -458,6 +571,8 @@ pub(super) fn render(
                             },
                             enabled,
                             checked,
+                            false,
+                            false,
                         )
                     });
                 let mut group = div()
@@ -495,6 +610,8 @@ pub(super) fn render(
                     RequestAction::Answer,
                     enabled && card.response(cx).is_some(),
                     false,
+                    true,
+                    false,
                 ))
                 .when(request.cancel_supported, |actions| {
                     actions.child(
@@ -506,21 +623,55 @@ pub(super) fn render(
                                 RequestAction::CancelQuestion,
                                 enabled,
                                 false,
+                                false,
+                                true,
                             )),
                     )
                 })
-                .when(!request.cancel_supported && state == RequestState::Pending, |actions| {
-                    actions.child(
-                        div()
-                            .debug_selector(|| "conversation-question-cancel-unavailable".into())
-                            .text_size(px(11.))
-                            .text_color(rgba(colors.muted))
-                            .child("该问题不支持取消，请回答或等待"),
-                    )
-                });
+                .when(
+                    !request.cancel_supported && state == RequestState::Pending,
+                    |actions| {
+                        actions.child(
+                            div()
+                                .debug_selector(|| {
+                                    "conversation-question-cancel-unavailable".into()
+                                })
+                                .text_size(px(11.))
+                                .text_color(rgba(colors.muted))
+                                .child("该问题不支持取消，请回答或等待"),
+                        )
+                    },
+                );
         }
     }
 
+    if state == RequestState::Pending
+        && view
+            .request_focus
+            .as_ref()
+            .is_some_and(|focused| focused == id)
+    {
+        let focus_suffix = safe_focus_suffix(&request.kind, request.cancel_supported);
+        if let Some(focus_suffix) = focus_suffix {
+            let focus_id: SharedString = format!("{item_key}:{focus_suffix}").into();
+            let focus = window
+                .use_keyed_state(focus_id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+                .read(cx)
+                .clone();
+            window.focus(&focus);
+        }
+        view.request_focus = None;
+    }
+
+    panel = panel.child(
+        div()
+            .w_full()
+            .min_w_0()
+            .border_t_1()
+            .border_color(rgba(colors.border))
+            .pt(px(6.))
+            .child(actions),
+    );
     let panel = panel.capture_key_down(cx.listener({
         let id = id.clone();
         move |view, event: &KeyDownEvent, window, cx| {
@@ -541,28 +692,59 @@ pub(super) fn render(
             }
         }
     }));
-    Some((panel, actions))
+    Some((panel, div()))
 }
 
 pub(super) fn describe_arguments(input: &Value) -> String {
-    if let Some(arguments) = input.as_object() {
-        return arguments
-            .iter()
-            .map(|(key, value)| {
-                let name = if key == "path" { "路径" } else { key };
-                let value = value
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string());
-                format!("{name}  {value}")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+    let Some(arguments) = input.as_object() else {
+        return input
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| input.to_string());
+    };
+
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| value.to_string())
+    };
+    let command = ["CommandLine", "command", "cmd", "command_line"]
+        .iter()
+        .find_map(|key| arguments.get(*key).map(text));
+    let target = [
+        "path",
+        "file_path",
+        "filePath",
+        "filename",
+        "file",
+        "target",
+    ]
+    .iter()
+    .find_map(|key| arguments.get(*key).map(text));
+    let summary = ["toolSummary", "summary", "description"]
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(Value::as_str));
+
+    match (command, target, summary) {
+        (Some(command), Some(target), _) => format!("命令：{command} · 目标：{target}"),
+        (Some(command), None, _) => format!("命令：{command}"),
+        (None, Some(target), _) => format!("目标：{target}"),
+        (None, None, Some(summary)) => summary.to_owned(),
+        _ => format!("已提供 {} 项参数", arguments.len()),
     }
-    input
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| input.to_string())
+}
+
+pub(super) fn format_tool_details(input: &Value, stream: &str, output: Option<&Value>) -> String {
+    let mut sections =
+        vec![serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())];
+    if !stream.trim().is_empty() {
+        sections.push(stream.replace("\\n", "\n"));
+    }
+    if let Some(output) = output {
+        sections.push(serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string()));
+    }
+    sections.join("\n\n")
 }
 
 #[cfg(test)]
@@ -813,5 +995,156 @@ mod tests {
         })
         .unwrap();
         assert!(commands.lock().unwrap().is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn approval_copy_is_localized_without_rewriting_provider_specific_labels() {
+        let option = |label: &str, kind| ApprovalOption {
+            id: label.into(),
+            label: label.into(),
+            kind,
+        };
+        assert_eq!(
+            localized_approval_label(&option("Allow", ApprovalOptionKind::Allow)),
+            "允许一次"
+        );
+        assert_eq!(
+            localized_approval_label(&option("Allow for this session", ApprovalOptionKind::Allow)),
+            "本次会话内允许"
+        );
+        assert_eq!(
+            localized_approval_label(&option("Deny", ApprovalOptionKind::Deny)),
+            "拒绝"
+        );
+        assert_eq!(
+            localized_approval_label(&option("Cancel", ApprovalOptionKind::Cancel)),
+            "拒绝并结束回合"
+        );
+        assert_eq!(
+            localized_approval_label(&option("允许并继续执行命令", ApprovalOptionKind::Allow)),
+            "允许并继续执行命令"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn request_keyboard_activation_and_safe_focus_skip_allow_by_default() {
+        assert!(activation_key("enter"));
+        assert!(activation_key("space"));
+        assert!(!activation_key("tab"));
+        let kind = RequestKind::Approval {
+            tool: "写入".into(),
+            input: json!({}),
+            options: vec![
+                ApprovalOption {
+                    id: "allow".into(),
+                    label: "允许一次".into(),
+                    kind: ApprovalOptionKind::Allow,
+                },
+                ApprovalOption {
+                    id: "deny".into(),
+                    label: "拒绝".into(),
+                    kind: ApprovalOptionKind::Deny,
+                },
+            ],
+        };
+        assert_eq!(safe_focus_suffix(&kind, false).as_deref(), Some("option-1"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tool_summary_hides_internal_keys_and_details_are_pretty_printed() {
+        let input = json!({
+            "CommandLine": "cat report.txt",
+            "WaitMsBeforeAsync": 5000,
+            "path": "/tmp/report.txt"
+        });
+        let summary = describe_arguments(&input);
+        assert!(summary.contains("命令：cat report.txt"));
+        assert!(summary.contains("目标：/tmp/report.txt"));
+        assert!(!summary.contains("CommandLine"));
+        assert!(!summary.contains("WaitMsBeforeAsync"));
+
+        let details = format_tool_details(&input, r#"line 1\nline 2"#, Some(&json!({"ok": true})));
+        assert!(details.contains("\n  \"CommandLine\": \"cat report.txt\""));
+        assert!(details.contains("line 1\nline 2"));
+        assert!(!details.contains(r#"\\n\\n"#));
+    }
+
+    #[::core::prelude::v1::test]
+    fn narrow_approval_card_wraps_all_four_buttons_within_card_width() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::ApprovalRequested {
+                        request_id: "narrow-wrap".into(),
+                        tool: "运行命令".into(),
+                        input: json!({"command": "echo ok"}),
+                        options: [
+                            ("once", "Allow", ApprovalOptionKind::Allow),
+                            (
+                                "session",
+                                "Allow for this session",
+                                ApprovalOptionKind::Allow,
+                            ),
+                            ("deny", "Deny", ApprovalOptionKind::Deny),
+                            ("cancel", "Cancel", ApprovalOptionKind::Cancel),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, kind)| ApprovalOption {
+                            id: id.into(),
+                            label: label.into(),
+                            kind,
+                        })
+                        .collect(),
+                        supports_updated_input: false,
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        let card_width = px(320.);
+        visual.simulate_resize(size(card_width, px(540.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        let container = visual
+            .debug_bounds("conversation-pinned-narrow-wrap")
+            .expect("pinned approval container bounds");
+        const OPTION_SELECTORS: [&str; 4] = [
+            "conversation-request-option-0",
+            "conversation-request-option-1",
+            "conversation-request-option-2",
+            "conversation-request-option-3",
+        ];
+        let buttons: Vec<_> = OPTION_SELECTORS
+            .iter()
+            .enumerate()
+            .map(|(index, selector)| {
+                visual
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("missing approval option-{index} bounds"))
+            })
+            .collect();
+        for (index, bounds) in buttons.iter().enumerate() {
+            assert!(
+                bounds.size.width > px(0.) && bounds.size.height > px(0.),
+                "option-{index} has empty bounds: {bounds:?}"
+            );
+            assert!(
+                bounds.left() >= container.left(),
+                "option-{index} clipped on left: {bounds:?} vs {container:?}"
+            );
+            assert!(
+                bounds.right() <= container.right() && bounds.right() <= card_width,
+                "option-{index} clipped on right: {bounds:?} vs {container:?}"
+            );
+        }
+        assert!(
+            buttons[3].top() > buttons[0].top(),
+            "expected four long Chinese approval buttons to wrap onto multiple rows at 320px: {buttons:?}"
+        );
     }
 }

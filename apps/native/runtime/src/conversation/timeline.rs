@@ -6,6 +6,7 @@ use super::{
     ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProviderId, RequestKind,
     RequestOutcome, RequestState, ToolStatus,
 };
+use super::history::{HistoryItem, HistoryItemKind, HistoryOffset, HistoryPage};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TimelineItemId {
@@ -382,6 +383,41 @@ impl Timeline {
         }
     }
 
+    /// Project the live in-memory conversation into the read-only history
+    /// shape used by the desktop history surface. Providers without a local
+    /// transcript can still show the messages already received by this run.
+    pub fn history_page(
+        &self,
+        from: Option<HistoryOffset>,
+        through: Option<HistoryOffset>,
+        max_items: usize,
+        latest: bool,
+    ) -> (HistoryPage, HistoryOffset) {
+        let tail = HistoryOffset::at_byte(self.items.len() as u64);
+        let end = through.map_or(tail.byte as usize, |offset| {
+            (offset.byte as usize).min(tail.byte as usize)
+        });
+        let mut start = from.map_or(0, |offset| (offset.byte as usize).min(end));
+        if latest && from.is_none() {
+            start = end.saturating_sub(max_items.max(1));
+        }
+        let limit = max_items.max(1);
+        let page_end = (start + limit).min(end);
+        let items = self.items[start..page_end]
+            .iter()
+            .enumerate()
+            .map(|(offset, item)| history_item(item, start + offset))
+            .collect();
+        (
+            HistoryPage {
+                items,
+                next_offset: HistoryOffset::at_byte(page_end as u64),
+                gaps: Vec::new(),
+            },
+            tail,
+        )
+    }
+
     pub fn anchor_after(&self, id: &TimelineItemId) -> Option<usize> {
         self.positions.get(id).map(|index| index + 1)
     }
@@ -444,6 +480,55 @@ fn finished_text(role: MessageRole, text: String) -> TimelineKind {
     }
 }
 
+fn history_item(item: &TimelineItem, offset: usize) -> HistoryItem {
+    let (kind, payload) = match &item.kind {
+        TimelineKind::UserText { text } => (HistoryItemKind::User, Value::String(text.clone())),
+        TimelineKind::AssistantText { text, .. } => {
+            (HistoryItemKind::Assistant, Value::String(text.clone()))
+        }
+        TimelineKind::Tool {
+            name,
+            status,
+            detail,
+            ..
+        } => (
+            HistoryItemKind::ToolUse,
+            serde_json::json!({
+                "name": name,
+                "input": detail.input.clone(),
+                "stream": detail.stream,
+                "output": detail.output.clone(),
+                "status": status.map(|status| format!("{status:?}")),
+            }),
+        ),
+        TimelineKind::Approval { request_id, state } => (
+            HistoryItemKind::Approval,
+            serde_json::json!({"requestId": request_id, "state": format!("{state:?}")}),
+        ),
+        TimelineKind::Question { request_id, state } => (
+            HistoryItemKind::Approval,
+            serde_json::json!({"requestId": request_id, "state": format!("{state:?}")}),
+        ),
+        TimelineKind::BackgroundTask { task_id, status } => (
+            HistoryItemKind::ToolResult,
+            serde_json::json!({
+                "taskId": task_id,
+                "status": status.map(|status| format!("{status:?}")),
+            }),
+        ),
+        TimelineKind::CompactionBoundary => (
+            HistoryItemKind::Compaction,
+            Value::String("对话已压缩".into()),
+        ),
+    };
+    HistoryItem {
+        id: format!("{}:{}", item.id.native_id, item.sequence),
+        offset: HistoryOffset::at_byte(offset as u64),
+        kind,
+        payload,
+    }
+}
+
 /// Keep only byte lengths for chunks, so late frames can be inserted without
 /// storing a second copy of the streaming text.
 fn insert_chunk(chunks: &mut Vec<(u64, usize)>, text: &mut String, sequence: u64, chunk: &str) {
@@ -455,4 +540,61 @@ fn insert_chunk(chunks: &mut Vec<(u64, usize)>, text: &mut String, sequence: u64
         text.insert_str(offset, chunk);
     }
     chunks.insert(index, (sequence, chunk.len()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope(sequence: u64, event: ConversationEvent) -> EventEnvelope {
+        EventEnvelope {
+            meta: EventMeta {
+                provider: ProviderId::Dsh,
+                card_id: "history-card".into(),
+                session_id: "history-session".into(),
+                generation: 1,
+                sequence,
+            },
+            event,
+        }
+    }
+
+    #[test]
+    fn live_timeline_projects_to_readable_history_without_gaps() {
+        let mut timeline = Timeline::default();
+        timeline.apply(envelope(
+            1,
+            ConversationEvent::MessageDone {
+                turn_id: "turn".into(),
+                item_id: "user".into(),
+                role: MessageRole::User,
+                text: "用户消息".into(),
+            },
+        ));
+        timeline.apply(envelope(
+            2,
+            ConversationEvent::MessageDone {
+                turn_id: "turn".into(),
+                item_id: "assistant".into(),
+                role: MessageRole::Assistant,
+                text: "助手回复".into(),
+            },
+        ));
+        let (page, tail) = timeline.history_page(None, None, 100, true);
+        assert_eq!(tail, HistoryOffset::at_byte(2));
+        assert!(page.gaps.is_empty());
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].kind, HistoryItemKind::User);
+        assert_eq!(page.items[1].kind, HistoryItemKind::Assistant);
+    }
+
+    #[test]
+    fn empty_live_timeline_projects_to_empty_history_without_a_gap() {
+        let timeline = Timeline::default();
+        let (page, tail) = timeline.history_page(None, None, 100, true);
+        assert!(page.items.is_empty());
+        assert!(page.gaps.is_empty());
+        assert_eq!(page.next_offset, HistoryOffset::default());
+        assert_eq!(tail, HistoryOffset::default());
+    }
 }

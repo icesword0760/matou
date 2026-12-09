@@ -86,9 +86,9 @@ impl ConversationStateView {
             ),
             Self::SwitchRecoveryFailed => (
                 "会话恢复失败",
-                "两种界面都未能恢复。已保存的历史和草稿仍可查看。",
-                Next::History,
-                "查看完整历史",
+                "终端未就绪或会话身份未确认。原会话和草稿仍可查看，可以重试切回终端。",
+                Next::Retry,
+                "恢复会话",
             ),
             Self::BackfillFailed => (
                 "部分历史没能写回终端",
@@ -148,7 +148,11 @@ pub(super) fn render(
     let primary = Button::new(SharedString::from(format!("{key}:next")))
         .small()
         .primary()
-        .child(conversation_skin::label(copy.label, colors.accent_text))
+        .child(conversation_skin::label(
+            copy.label,
+            conversation_skin::primary_button_foreground(),
+        ))
+        .text_color(conversation_skin::primary_button_text(colors))
         .on_click(cx.listener(move |view, _, window, cx| act(copy.next, view, window, cx)));
     let allow_next = match copy.next {
         Next::Settings => view.open_settings.is_some(),
@@ -183,9 +187,25 @@ pub(super) fn render(
                             row.child(
                                 Button::new(SharedString::from(format!("{key}:history")))
                                     .small()
-                                    .child(conversation_skin::label("查看历史", colors.text))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        act(Next::History, view, window, cx)
+                                    .child(conversation_skin::label(
+                                        if state == ConversationStateView::SwitchRecoveryFailed {
+                                            "重试切回终端"
+                                        } else {
+                                            "查看历史"
+                                        },
+                                        colors.text,
+                                    ))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        act(
+                                            if state == ConversationStateView::SwitchRecoveryFailed {
+                                                Next::RetryCleanup
+                                            } else {
+                                                Next::History
+                                            },
+                                            view,
+                                            window,
+                                            cx,
+                                        )
                                     })),
                             )
                         },
@@ -206,6 +226,7 @@ mod tests {
             ConversationStateView::UnsupportedTarget,
             ConversationStateView::NetworkInterrupted,
             ConversationStateView::StopUnconfirmed,
+            ConversationStateView::SwitchRecoveryFailed,
             ConversationStateView::RecoveryFailed,
             ConversationStateView::BackfillFailed,
         ];
@@ -220,6 +241,10 @@ mod tests {
         assert_eq!(
             ConversationStateView::BackfillFailed.copy().next,
             Next::History
+        );
+        assert_eq!(
+            ConversationStateView::SwitchRecoveryFailed.copy().next,
+            Next::Retry
         );
     }
 

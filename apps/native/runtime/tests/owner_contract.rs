@@ -123,6 +123,7 @@ fn collect(
                 .filter_map(|event| match event {
                     OwnerEvent::Terminal(event) => Some(event),
                     OwnerEvent::Domain(_) | OwnerEvent::ProviderIdentity(_) => None,
+                    OwnerEvent::Conversation { .. } => None,
                     OwnerEvent::RebuildClaudeFork { .. } => {
                         panic!("unexpected Claude fork rebuild")
                     }

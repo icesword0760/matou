@@ -7,7 +7,7 @@ use gpui_component::{
     theme::{Theme, ThemeMode},
 };
 
-use crate::skin_engine::{ResolvedSkin, SurfaceRole};
+use crate::skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette};
 
 pub(super) type ComponentTheme = Theme;
 
@@ -45,8 +45,8 @@ pub(super) fn apply(skin: &ResolvedSkin) -> ComponentTheme {
     theme.muted_foreground = rgba(colors.muted).into();
     theme.accent = rgba(colors.hover_bg).into();
     theme.accent_foreground = rgba(colors.text).into();
-    theme.primary = rgba(colors.accent).into();
-    theme.primary_foreground = rgba(colors.accent_text).into();
+    theme.primary = rgba(primary_button_background(colors)).into();
+    theme.primary_foreground = rgba(primary_button_foreground()).into();
     theme.primary_hover = theme.primary;
     theme.primary_active = theme.primary;
     theme.secondary = rgba(colors.surface_elevated).into();
@@ -85,6 +85,25 @@ pub(super) fn mount(skin: &Arc<ResolvedSkin>, cx: &mut App) {
 
 pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div().min_w_0().text_color(rgba(color)).child(text.into())
+}
+
+pub(super) fn primary_button_text(colors: SurfaceRolePalette) -> Hsla {
+    let _ = colors;
+    rgba(primary_button_foreground()).into()
+}
+
+pub(super) const fn primary_button_foreground() -> u32 {
+    0xffffffff
+}
+
+pub(super) fn primary_button_background(colors: SurfaceRolePalette) -> u32 {
+    let red = ((colors.accent >> 24) & 0xff) as u16;
+    let green = ((colors.accent >> 16) & 0xff) as u16;
+    let blue = ((colors.accent >> 8) & 0xff) as u16;
+    ((red * 82 / 100) as u32) << 24
+        | ((green * 82 / 100) as u32) << 16
+        | ((blue * 82 / 100) as u32) << 8
+        | 0xff
 }
 
 pub(super) fn markdown_style(skin: &ResolvedSkin, cx: &App) -> TextViewStyle {
@@ -139,9 +158,17 @@ mod tests {
             host.update(&mut cx, |view, window, cx| {
                 let colors = skin.surface(SurfaceRole::Document);
                 let component = Theme::global(cx);
-                assert_eq!(component.primary, rgba(colors.accent).into());
+                assert_eq!(
+                    component.primary,
+                    rgba(primary_button_background(colors)).into()
+                );
                 assert_eq!(component.foreground, rgba(colors.text).into());
-                assert!(contrast_ratio(colors.accent_text, colors.accent) >= 4.5);
+                assert!(
+                    contrast_ratio(
+                        primary_button_foreground(),
+                        primary_button_background(colors)
+                    ) >= 4.5
+                );
                 assert!(contrast_ratio(colors.text, colors.background) >= 4.5);
                 assert_eq!(view.input.draft.read(cx).text, "跨皮肤保留的草稿");
                 assert!(view.focus().is_focused(window));

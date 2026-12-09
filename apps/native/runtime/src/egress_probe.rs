@@ -328,25 +328,48 @@ pub fn launch_plan(
     env: &BTreeMap<String, String>,
     subscription: Option<&str>,
 ) -> LaunchPlan {
-    fn matches_host(endpoint: Option<&String>, family: Family) -> bool {
+    const GOOGLE_OFFICIAL_API_HOSTS: [&str; 3] = [
+        "generativelanguage.googleapis.com",
+        "aiplatform.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+    ];
+    fn matches_hosts(endpoint: Option<&String>, official_hosts: &[&str]) -> bool {
         endpoint.map(|value| js_trim(value)).is_none_or(|endpoint| {
             endpoint.is_empty()
                 || Url::parse(endpoint).is_ok_and(|url| {
-                    url.host_str()
-                        .is_some_and(|host| host.eq_ignore_ascii_case(family.hosts().0))
+                    url.host_str().is_some_and(|host| {
+                        official_hosts
+                            .iter()
+                            .any(|official| host.eq_ignore_ascii_case(official))
+                    })
                 })
         })
     }
     let family = match (profile, subscription) {
         ("claude-code", Some("codex")) => Some(Family::ChatgptSubscription),
         ("claude-code", Some("antigravity")) => None,
-        ("claude-code", _) if matches_host(env.get("ANTHROPIC_BASE_URL"), Family::Anthropic) => {
+        ("claude-code", _)
+            if matches_hosts(
+                env.get("ANTHROPIC_BASE_URL"),
+                &[Family::Anthropic.hosts().0],
+            ) =>
+        {
             Some(Family::Anthropic)
         }
-        ("codex", _) if matches_host(env.get("OPENAI_BASE_URL"), Family::OpenAi) => {
+        ("codex", _) if matches_hosts(env.get("OPENAI_BASE_URL"), &[Family::OpenAi.hosts().0]) => {
             Some(Family::OpenAi)
         }
-        ("antigravity", _) => Some(Family::Google),
+        // Temporary custom-endpoint exemption: skip Google egress protection when
+        // Antigravity is pointed at a local gateway or custom endpoint via
+        // GOOGLE_GEMINI_BASE_URL. Replace with the formal endpoint policy later.
+        ("antigravity", _)
+            if matches_hosts(
+                env.get("GOOGLE_GEMINI_BASE_URL"),
+                &GOOGLE_OFFICIAL_API_HOSTS,
+            ) =>
+        {
+            Some(Family::Google)
+        }
         _ => None,
     };
     LaunchPlan {
@@ -3062,5 +3085,98 @@ mod tests {
             [SessionEffect::Thaw("shared".into())]
         );
         assert_eq!(monitor.recovery_deadline(), None);
+    }
+
+    #[test]
+    fn launch_plan_classifies_empty_official_custom_and_loopback_endpoints_for_all_profiles() {
+        let env_with = |key: &str, value: Option<&str>| match value {
+            Some(value) => BTreeMap::from([(key.to_owned(), value.to_owned())]),
+            None => BTreeMap::new(),
+        };
+
+        // claude-code
+        for url in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("https://api.anthropic.com"),
+            Some("https://API.ANTHROPIC.COM/v1"),
+        ] {
+            let plan = launch_plan("claude-code", &env_with("ANTHROPIC_BASE_URL", url), None);
+            assert_eq!(plan.family, Some(Family::Anthropic), "claude-code {url:?}");
+            assert_eq!(plan.exit_family, Some(Family::Anthropic));
+            assert!(plan.hide_time_zone);
+        }
+        for url in [
+            "https://gateway.example.com/anthropic",
+            "http://127.0.0.1:8317",
+            "http://localhost:8317/v1",
+        ] {
+            let plan = launch_plan(
+                "claude-code",
+                &env_with("ANTHROPIC_BASE_URL", Some(url)),
+                None,
+            );
+            assert_eq!(plan.family, None, "claude-code {url}");
+            assert_eq!(plan.exit_family, None);
+            assert!(!plan.hide_time_zone);
+        }
+
+        // codex
+        for url in [
+            None,
+            Some(""),
+            Some("https://api.openai.com"),
+            Some("https://api.openai.com/v1"),
+        ] {
+            let plan = launch_plan("codex", &env_with("OPENAI_BASE_URL", url), None);
+            assert_eq!(plan.family, Some(Family::OpenAi), "codex {url:?}");
+            assert_eq!(plan.exit_family, Some(Family::OpenAi));
+            assert!(plan.hide_time_zone);
+        }
+        for url in [
+            "https://proxy.example.com/v1",
+            "http://127.0.0.1:8317/v1",
+            "http://localhost:8317",
+        ] {
+            let plan = launch_plan("codex", &env_with("OPENAI_BASE_URL", Some(url)), None);
+            assert_eq!(plan.family, None, "codex {url}");
+            assert_eq!(plan.exit_family, None);
+            assert!(!plan.hide_time_zone);
+        }
+
+        // antigravity (temporary custom-endpoint exemption via GOOGLE_GEMINI_BASE_URL)
+        for url in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("https://generativelanguage.googleapis.com"),
+            Some("https://GENERATIVELANGUAGE.GOOGLEAPIS.COM/v1beta"),
+            Some("https://aiplatform.googleapis.com/v1"),
+            Some("https://cloudcode-pa.googleapis.com"),
+        ] {
+            let plan = launch_plan(
+                "antigravity",
+                &env_with("GOOGLE_GEMINI_BASE_URL", url),
+                None,
+            );
+            assert_eq!(plan.family, Some(Family::Google), "antigravity {url:?}");
+            assert_eq!(plan.exit_family, Some(Family::Google));
+            assert!(plan.hide_time_zone);
+        }
+        for url in [
+            "https://gemini-proxy.example.com",
+            "http://127.0.0.1:8317",
+            "http://localhost:8317/v1beta",
+        ] {
+            let plan = launch_plan(
+                "antigravity",
+                &env_with("GOOGLE_GEMINI_BASE_URL", Some(url)),
+                None,
+            );
+            assert_eq!(plan.family, None, "antigravity {url}");
+            assert_eq!(plan.exit_family, None);
+            assert!(!plan.hide_time_zone);
+        }
     }
 }

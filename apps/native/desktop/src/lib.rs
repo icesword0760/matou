@@ -10,7 +10,6 @@ mod conversation_input;
 mod conversation_skin;
 mod conversation_states;
 pub mod conversation_view;
-#[cfg(feature = "conversation-fake")]
 pub mod conversation_wiring;
 pub mod dag_canvas;
 pub mod detach_window;

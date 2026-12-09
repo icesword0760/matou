@@ -9,9 +9,8 @@ use std::{
 
 use super::{
     Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, MessageRole, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent, SendReceipt,
-    StartSpec, TurnEndReason,
-    provider::ProviderProfile,
+    EventMeta, MessageRole, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent,
+    SendReceipt, StartSpec, TurnEndReason, provider::ProviderProfile,
 };
 
 #[derive(Debug, Default)]
@@ -104,7 +103,12 @@ impl FakeAdapter {
     }
 
     #[doc(hidden)]
-    pub fn switch_fault(mut self, wrong_id: bool, shutdown_delay: Duration, shutdown_failure: bool) -> Self {
+    pub fn switch_fault(
+        mut self,
+        wrong_id: bool,
+        shutdown_delay: Duration,
+        shutdown_failure: bool,
+    ) -> Self {
         self.resume_override = wrong_id.then(|| "different-session".to_owned());
         self.shutdown_delay = shutdown_delay;
         self.shutdown_failure = shutdown_failure;
@@ -169,7 +173,9 @@ impl FakeAdapter {
     }
 
     fn finish_fixture_reply(&mut self) {
-        let Some((deadline, _)) = &self.fixture_reply else { return };
+        let Some((deadline, _)) = &self.fixture_reply else {
+            return;
+        };
         if Instant::now() < *deadline {
             return;
         }
@@ -224,9 +230,11 @@ impl Adapter for FakeAdapter {
     }
 
     fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
-        if self.fixture.as_ref().is_some_and(|(profile, card)| {
-            spec.provider != profile.id() || spec.card_id != *card
-        }) {
+        if self
+            .fixture
+            .as_ref()
+            .is_some_and(|(profile, card)| spec.provider != profile.id() || spec.card_id != *card)
+        {
             return Err(AdapterError {
                 code: "wrong_identity".into(),
                 message: "The fixture belongs to a different provider or card".into(),
@@ -259,7 +267,9 @@ impl Adapter for FakeAdapter {
         let intent = input.intent;
         if let Some((profile, _)) = &self.fixture {
             match intent {
-                SendIntent::QueueNext => return Err(AdapterError::unsupported(profile.queue_reason)),
+                SendIntent::QueueNext => {
+                    return Err(AdapterError::unsupported(profile.queue_reason));
+                }
                 SendIntent::SteerCurrent if profile.active_input != Some(intent) => {
                     return Err(AdapterError::unsupported(profile.active_input_reason));
                 }
@@ -275,7 +285,9 @@ impl Adapter for FakeAdapter {
                     self.next_turn += 1;
                     let turn_id = format!("turn-{}", self.next_turn);
                     self.active_turn = Some(turn_id.clone());
-                    self.emit(ConversationEvent::TurnStarted { turn_id: turn_id.clone() });
+                    self.emit(ConversationEvent::TurnStarted {
+                        turn_id: turn_id.clone(),
+                    });
                     if let Some(text) = fixture_text {
                         self.fixture_message(&turn_id, text);
                         self.fixture_delta(&turn_id, "已收到消息。");
@@ -328,11 +340,13 @@ impl Adapter for FakeAdapter {
     }
 
     fn cancel_question(&mut self, meta: &EventMeta, request_id: &str) -> Result<(), AdapterError> {
-        if self.fixture.is_some() && self.script.iter().any(|event| {
-            matches!(event, ConversationEvent::QuestionRequested {
+        if self.fixture.is_some()
+            && self.script.iter().any(|event| {
+                matches!(event, ConversationEvent::QuestionRequested {
                 request_id: id, cancel_supported: false, ..
             } if id == request_id)
-        }) {
+            })
+        {
             return Err(AdapterError::unsupported("该问题不支持取消，请回答或等待"));
         }
         self.calls
@@ -406,6 +420,7 @@ impl Adapter for FakeAdapter {
 pub mod controller_contract {
     pub use super::super::controller::tests::{
         approval_checks_generation_and_full_identity_before_delivering_once,
+        delivery_unknown_releases_waiting_but_preserves_request_state,
         mode_selection_is_locked_while_the_engine_is_live,
         poll_deduplicates_source_sequences_without_losing_out_of_order_items,
         question_answers_are_delivered_only_to_the_matching_request,

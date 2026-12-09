@@ -1,6 +1,6 @@
-pub mod protocol;
 mod adapter;
 mod launch;
+pub mod protocol;
 
 pub use adapter::DshAdapter;
 pub use launch::DshLaunch;

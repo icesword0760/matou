@@ -8,8 +8,8 @@ use std::{
 use super::{
     Adapter, AdapterError, ApprovalDecision, ConversationEvent, EngineState, EngineStateMachine,
     EngineTransition, EventEnvelope, EventMeta, PendingRequest, ProviderId, QuestionAnswer,
-    RequestError, RequestKind, RequestOutcome, RequestRegistry, RequestState, SendInput,
-    SendReceipt, StartSpec, TransitionError,
+    RequestError, RequestKind, RequestRegistry, RequestState, SendInput, SendReceipt, StartSpec,
+    TransitionError,
 };
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -215,26 +215,44 @@ impl SessionController {
     }
 
     pub(super) fn switch_activity(&self) -> super::switching::SwitchActivity {
-        let mut pending: Vec<_> = self.pending_requests().into_iter()
-            .map(|(request, meta)| (request, meta.sequence)).collect();
+        let mut pending: Vec<_> = self
+            .pending_requests()
+            .into_iter()
+            .map(|(request, meta)| (request, meta.sequence))
+            .collect();
         pending.sort_unstable();
         let mut tasks: Vec<_> = self.background_tasks.iter().collect();
         tasks.sort_unstable();
         super::switching::SwitchActivity {
-            generation: format!("{:?}", (self.generation(), &self.root_turn, tasks, &pending)),
+            generation: format!(
+                "{:?}",
+                (self.generation(), &self.root_turn, tasks, &pending)
+            ),
             pending: !pending.is_empty(),
             running: self.root_turn.is_some() || !self.background_tasks.is_empty(),
         }
     }
 
-    pub(super) fn accept_stopping_events(&mut self, events: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
-        events.into_iter().filter(|envelope| {
-            self.matches_identity(&envelope.meta)
-                && matches!(envelope.event,
-                    ConversationEvent::MessageDone { .. } | ConversationEvent::ToolEnded { .. } |
-                    ConversationEvent::TurnEnded { .. } | ConversationEvent::BackgroundTaskEnded { .. })
-                && self.seen.insert((envelope.meta.generation, envelope.meta.sequence))
-        }).collect()
+    pub(super) fn accept_stopping_events(
+        &mut self,
+        events: Vec<EventEnvelope>,
+    ) -> Vec<EventEnvelope> {
+        events
+            .into_iter()
+            .filter(|envelope| {
+                self.matches_identity(&envelope.meta)
+                    && matches!(
+                        envelope.event,
+                        ConversationEvent::MessageDone { .. }
+                            | ConversationEvent::ToolEnded { .. }
+                            | ConversationEvent::TurnEnded { .. }
+                            | ConversationEvent::BackgroundTaskEnded { .. }
+                    )
+                    && self
+                        .seen
+                        .insert((envelope.meta.generation, envelope.meta.sequence))
+            })
+            .collect()
     }
 
     pub(super) fn pending_requests(&self) -> Vec<(String, EventMeta)> {
@@ -290,6 +308,14 @@ impl SessionController {
                     self.requests.current_mut(request_id, meta)?.state = RequestState::Pending;
                 } else {
                     self.requests.mark_delivery_unknown(request_id, meta)?;
+                    // DeliveryUnknown describes the provider acknowledgement, not
+                    // a request that is still blocking the engine.  DSH emits
+                    // its own resolution frame after writing the answer, but
+                    // that frame is intentionally idempotent and cannot be the
+                    // only place that releases the waiting gate.
+                    if matches!(self.engine.state(), EngineState::Ready { waiting: true, .. }) {
+                        self.engine.apply(EngineTransition::ApprovalAnswered)?;
+                    }
                 }
                 Err(error.into())
             }
@@ -448,10 +474,15 @@ impl SessionController {
                 if previous.is_none() {
                     return Ok(false);
                 }
-                if *outcome == RequestOutcome::DeliveryUnknown {
+                // The provider may have accepted the answer without returning
+                // a confirmation frame. Keep that uncertainty in the request
+                // registry, but release the engine's waiting gate so the user
+                // can continue the conversation.
+                if matches!(self.engine.state(), EngineState::Ready { waiting: true, .. }) {
+                    EngineTransition::ApprovalAnswered
+                } else {
                     return Ok(true);
                 }
-                EngineTransition::ApprovalAnswered
             }
             _ => return Ok(true),
         };
@@ -699,6 +730,144 @@ pub(super) mod tests {
             controller.state(),
             EngineState::Ready { waiting: false, .. }
         ));
+    }
+
+    #[cfg_attr(test, test)]
+    pub fn delivery_unknown_releases_waiting_but_preserves_request_state() {
+        let (mut controller, incoming, _) = setup();
+        let identity = start(&mut controller);
+        let request = approval(&identity);
+        incoming.send(request.clone()).unwrap();
+        controller.poll(Duration::ZERO).unwrap();
+        incoming
+            .send(envelope(
+                &identity,
+                2,
+                ConversationEvent::RequestResolved {
+                    request_id: "r1".into(),
+                    outcome: RequestOutcome::DeliveryUnknown,
+                },
+            ))
+            .unwrap();
+        let events = controller.poll(Duration::ZERO).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [EventEnvelope {
+                event: ConversationEvent::RequestResolved {
+                    outcome: RequestOutcome::DeliveryUnknown,
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert!(matches!(
+            controller.state(),
+            EngineState::Ready { waiting: false, .. }
+        ));
+        assert_eq!(
+            controller.requests.state("r1", identity.generation),
+            Some(RequestState::DeliveryUnknown)
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    pub fn dsh_delivery_unknown_and_completed_turn_return_to_idle() {
+        let (mut controller, incoming, _) = setup();
+        let identity = start(&mut controller);
+        let request = approval(&identity);
+        incoming.send(request).unwrap();
+        controller.poll(Duration::ZERO).unwrap();
+
+        let events = [
+            envelope(
+                &identity,
+                2,
+                ConversationEvent::TurnStarted {
+                    turn_id: "turn-dsh".into(),
+                },
+            ),
+            envelope(
+                &identity,
+                3,
+                ConversationEvent::RequestResolved {
+                    request_id: "r1".into(),
+                    outcome: RequestOutcome::DeliveryUnknown,
+                },
+            ),
+            envelope(
+                &identity,
+                4,
+                ConversationEvent::MessageDone {
+                    turn_id: "turn-dsh".into(),
+                    item_id: "assistant-dsh".into(),
+                    role: MessageRole::Assistant,
+                    text: "已完成".into(),
+                },
+            ),
+            envelope(
+                &identity,
+                5,
+                ConversationEvent::TurnEnded {
+                    turn_id: "turn-dsh".into(),
+                    reason: TurnEndReason::Completed,
+                },
+            ),
+        ];
+        for event in events {
+            incoming.send(event).unwrap();
+        }
+        controller.poll(Duration::ZERO).unwrap();
+        assert_eq!(
+            controller.state(),
+            &EngineState::Ready {
+                waiting: false,
+                idle: true,
+                root_running: false,
+                background_tasks: 0,
+            }
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    pub fn ordinary_completed_turn_returns_to_idle() {
+        let (mut controller, incoming, _) = setup();
+        let identity = start(&mut controller);
+        for (sequence, event) in [
+            (
+                1,
+                ConversationEvent::TurnStarted {
+                    turn_id: "turn-ordinary".into(),
+                },
+            ),
+            (
+                2,
+                ConversationEvent::MessageDone {
+                    turn_id: "turn-ordinary".into(),
+                    item_id: "assistant-ordinary".into(),
+                    role: MessageRole::Assistant,
+                    text: "完成".into(),
+                },
+            ),
+            (
+                3,
+                ConversationEvent::TurnEnded {
+                    turn_id: "turn-ordinary".into(),
+                    reason: TurnEndReason::Completed,
+                },
+            ),
+        ] {
+            incoming.send(envelope(&identity, sequence, event)).unwrap();
+        }
+        controller.poll(Duration::ZERO).unwrap();
+        assert_eq!(
+            controller.state(),
+            &EngineState::Ready {
+                waiting: false,
+                idle: true,
+                root_running: false,
+                background_tasks: 0,
+            }
+        );
     }
 
     #[cfg_attr(test, test)]

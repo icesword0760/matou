@@ -1283,7 +1283,10 @@ impl StoragePhase {
                 Self::ReadOnly,
                 Command::ReadOnlyQuery { .. }
                 | Command::History(_)
-                | Command::Conversation { action: crate::protocol::ConversationAction::ReadHistory { .. }, .. }
+                | Command::Conversation {
+                    action: crate::protocol::ConversationAction::ReadHistory { .. },
+                    ..
+                }
                 | Command::GetTimeZoneSettings { .. }
                 | Command::ListDshSessions { .. }
                 | Command::GetDshSession { .. }
@@ -4870,6 +4873,7 @@ fn run_writable_domain(
     let mut active_task = hierarchy.task.as_ref().map(|task| task.id.clone());
     owner.rollback_interrupted_catalog_loads()?;
     owner.provider_environment = wiring.fixtures.provider_environment.take();
+    owner.antigravity_home = Some(options.shell_home.clone());
     owner.dsh_session_root = wiring
         .fixtures
         .dsh_session_root
@@ -4932,6 +4936,16 @@ fn run_writable_domain(
     let mut focused_session = graph["focusedSessionId"].as_str().map(str::to_owned);
     let mut pending_launch = unstarted_sessions(owner, &graph, &sessions)?;
     pending_launch.retain(|id| !startup_deferred.contains(id));
+    let startup_switch_candidates: HashSet<String> = startup_restores
+        .iter()
+        .map(|(id, _, _, _)| id.clone())
+        .chain(startup_deferred.iter().cloned())
+        .chain(pending_launch.iter().cloned())
+        .collect();
+    owner.recover_interrupted_switches(
+        &data_root,
+        startup_switch_candidates.iter().map(String::as_str),
+    )?;
     let mut foreground_sessions: HashSet<_> = launchable_ids(&graph).map(str::to_owned).collect();
     let mut deferred_recovery = HashSet::new();
     let mut environment_changes = HashMap::<String, EnvironmentChange>::new();
@@ -5440,6 +5454,10 @@ fn run_writable_domain(
                 && !owner.shell_worker_is_retiring(id))
             .then(|| id.clone())
         }));
+        owner.recover_interrupted_switches(
+            &data_root,
+            launch_candidates.iter().map(String::as_str),
+        )?;
         launch_candidates.retain(|id| !owner.suppress_terminal_launch(&data_root, id));
         launch_preparations.retain(|id, _| launch_candidates.contains(id));
         pending_background_stops.retain(|id, _| launch_candidates.contains(id));
@@ -6969,13 +6987,16 @@ fn run_writable_domain(
                 }
                 Command::Conversation { card_id, action } => {
                     use crate::protocol::{ConversationAction, ConversationUpdate};
-                    if matches!(&action, ConversationAction::SetMode { .. } | ConversationAction::ConfirmSwitch { .. })
-                        && (environment_changes.contains_key(&card_id)
-                            || catalog_card_busy(&catalog_loads, &card_id)
-                            || permission_changes.contains_key(&card_id)
-                            || shell_promotions.contains_key(&card_id)
-                            || shell_submissions.contains_key(&card_id)
-                            || provider_starting.contains_key(&card_id))
+                    if matches!(
+                        &action,
+                        ConversationAction::SetMode { .. }
+                            | ConversationAction::ConfirmSwitch { .. }
+                    ) && (environment_changes.contains_key(&card_id)
+                        || catalog_card_busy(&catalog_loads, &card_id)
+                        || permission_changes.contains_key(&card_id)
+                        || shell_promotions.contains_key(&card_id)
+                        || shell_submissions.contains_key(&card_id)
+                        || provider_starting.contains_key(&card_id))
                     {
                         send.send_blocking(Event::Conversation {
                             card_id,
@@ -6986,7 +7007,9 @@ fn run_writable_domain(
                         continue;
                     }
                     owner.conversation_action(&data_root, &card_id, action);
-                    if owner.shell_worker_is_retiring(&card_id) && owner.suppress_terminal_write(&card_id) {
+                    if owner.shell_worker_is_retiring(&card_id)
+                        && owner.suppress_terminal_write(&card_id)
+                    {
                         sessions.remove(&card_id);
                     }
                     continue;
@@ -8524,13 +8547,7 @@ fn run_writable_domain(
             }
         }
         for session_id in owner.advance_conversation_switches(&data_root, |owner, id| {
-            launch_terminal_relaunch(
-                owner,
-                &options,
-                id,
-                &terminal_layouts,
-                &role_requests,
-            )
+            launch_terminal_relaunch(owner, &options, id, &terminal_layouts, &role_requests)
         }) {
             pending_launch.remove(&session_id);
             startup_order.remove(&session_id);
@@ -8556,9 +8573,13 @@ fn run_writable_domain(
         for event in owner.poll(Duration::from_millis(4))? {
             match event {
                 OwnerEvent::Conversation { card_id, update } => {
-                    if matches!(&update, crate::protocol::ConversationUpdate::SwitchStarted
-                        | crate::protocol::ConversationUpdate::Mode(crate::owner::ConversationMode::Conversation))
-                    {
+                    if matches!(
+                        &update,
+                        crate::protocol::ConversationUpdate::SwitchStarted
+                            | crate::protocol::ConversationUpdate::Mode(
+                                crate::owner::ConversationMode::Conversation
+                            )
+                    ) {
                         pending_launch.remove(&card_id);
                         startup_order.remove(&card_id);
                         startup_deferred.remove(&card_id);

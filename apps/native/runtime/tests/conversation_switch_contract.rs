@@ -494,7 +494,8 @@ fn provider_cards_select_their_fixture_and_round_trip_with_the_same_identity() -
 }
 
 #[test]
-fn provider_mismatch_and_production_terminal_restore_are_refused() -> Result<()> {
+fn provider_mismatch_is_refused_and_real_terminal_restore_keeps_history_in_conversation_view()
+-> Result<()> {
     let mut production = SwitchFixture::new()?;
     production.disable_conversation_fixtures();
     production.change_kind("codex")?;
@@ -506,13 +507,13 @@ fn provider_mismatch_and_production_terminal_restore_are_refused() -> Result<()>
     fixture.change_kind("codex")?;
     fixture.switch(Conversation)?;
     let original = fixture.identity().clone();
+    fixture.accept_terminal_identity(original.session_id.clone());
     fixture.disable_conversation_fixtures();
-    fixture.action(ConversationAction::SetMode { mode: Terminal });
-    assert!(matches!(
-        fixture_failure(&mut fixture)?,
-        SwitchError::Unavailable(reason) if reason.contains("原 CLI")
-    ));
-    assert_eq!(fixture.active_writers(), (false, true));
+    std::fs::remove_file(fixture.history_path())?;
+    let outcome = fixture.switch(Terminal)?;
+    assert_eq!(outcome.mode, Terminal);
+    assert_eq!(outcome.backfill, BackfillStatus::HistoryAvailable);
+    assert_eq!(fixture.active_writers(), (true, false));
 
     let mut fixture = SwitchFixture::new()?;
     fixture.change_kind("codex")?;
@@ -734,5 +735,207 @@ fn fake_provider_cli_round_trips_echo_one_continuation_with_the_same_id() -> Res
             "{provider} did not complete three round trips"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn restart_with_interrupted_switching_record_relaunches_terminal_and_clears_via_retry() -> Result<()>
+{
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = tempfile::Builder::new()
+        .prefix(".switch-restart-")
+        .tempdir_in(repo.canonicalize()?)?;
+    let home = root.path().join("home");
+    std::fs::create_dir(&home)?;
+    let data_root = root.path().join("d");
+    let workspace = root.path().join("workspace");
+
+    let spawn_runtime = || -> Result<(Child, ChildStdin, mpsc::Receiver<serde_json::Result<ServerMessage>>, String)> {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_matou-native-runtime"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_CONFIG_DIR", home.join("absent"))
+            .env("MATOU_DISABLE_LIVE_EGRESS", "1")
+            .env("MATOU_CONVERSATION_FIXTURES", "1")
+            .args(["--shell", "/bin/zsh", "--data-root"])
+            .arg(&data_root)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--shell-home")
+            .arg(&home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = process.stdin.take().context("runtime input")?;
+        let output = process.stdout.take().context("runtime output")?;
+        let (tx, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            for event in read_messages::<ServerMessage>(output) {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        write_message(&mut input, &ClientMessage::Hello { version: VERSION })?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let card = loop {
+            if let ServerMessage::Event(Event::Ready { hierarchy, .. }) =
+                events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
+                && let Some(session) = hierarchy.session
+            {
+                break session.id;
+            }
+        };
+        Ok((process, input, events, card))
+    };
+
+    let stop_runtime = |mut process: Child, mut input: ChildStdin| {
+        let _ = write_message(&mut input, &ClientMessage::Command(HostCommand::Shutdown));
+        let _ = input.flush();
+        let until = Instant::now() + Duration::from_secs(3);
+        while matches!(process.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = process.kill();
+        let _ = process.wait();
+    };
+
+    // First run bootstraps the workspace and gives us the card ID.
+    let (process, input, _events, card) = spawn_runtime()?;
+    stop_runtime(process, input);
+
+    // Simulate a process exit/crash that left switching=true on disk.
+    let encoded: String = card.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let mode_dir = data_root.join("conversation-modes");
+    std::fs::create_dir_all(&mode_dir)?;
+    std::fs::write(
+        mode_dir.join(format!("{encoded}.json")),
+        r#"{"conversation_mode":"terminal","switching":true}"#,
+    )?;
+
+    // Second run must recover the stale switching=true record, relaunch the terminal,
+    // surface StopUnconfirmed on Inspect, and clear it via RetrySwitchCleanup.
+    let (process, mut input, events, restarted_card) = spawn_runtime()?;
+    assert_eq!(restarted_card, card);
+    let mut saw_frame = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !saw_frame {
+        if let ServerMessage::Event(Event::Frame { session_id, .. }) =
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
+            && session_id == card
+        {
+            saw_frame = true;
+        }
+    }
+    assert!(
+        saw_frame,
+        "recovered terminal must produce frames instead of hanging"
+    );
+
+    write_message(
+        &mut input,
+        &ClientMessage::Command(HostCommand::Conversation {
+            card_id: card.clone(),
+            action: ConversationAction::Inspect,
+        }),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_unconfirmed = false;
+    while !saw_unconfirmed {
+        if let ServerMessage::Event(Event::Conversation {
+            card_id,
+            update: ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed),
+        }) = events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
+            && card_id == card
+        {
+            saw_unconfirmed = true;
+        }
+    }
+    assert!(saw_unconfirmed);
+
+    write_message(
+        &mut input,
+        &ClientMessage::Command(HostCommand::Conversation {
+            card_id: card.clone(),
+            action: ConversationAction::RetrySwitchCleanup,
+        }),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_finished = false;
+    while !saw_finished {
+        if let ServerMessage::Event(Event::Conversation {
+            card_id,
+            update: ConversationUpdate::SwitchFinished(outcome),
+        }) = events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
+            && card_id == card
+            && outcome.mode == Terminal
+        {
+            saw_finished = true;
+        }
+    }
+    assert!(saw_finished);
+    stop_runtime(process, input);
+
+    // Also verify Conversation-mode interrupted switching record recovers to an
+    // actionable SwitchStopUnconfirmed state and resumes on RetrySwitchCleanup.
+    std::fs::write(
+        mode_dir.join(format!("{encoded}.json")),
+        r#"{"conversation_mode":"conversation","switching":true,"draft":{"generation":"g","version":1,"text":"kept draft"}}"#,
+    )?;
+    let (process, mut input, events, restarted_card) = spawn_runtime()?;
+    assert_eq!(restarted_card, card);
+    write_message(
+        &mut input,
+        &ClientMessage::Command(HostCommand::Conversation {
+            card_id: card.clone(),
+            action: ConversationAction::Inspect,
+        }),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_conv_mode = false;
+    let mut saw_conv_unconfirmed = false;
+    while !(saw_conv_mode && saw_conv_unconfirmed) {
+        if let ServerMessage::Event(Event::Conversation { card_id, update }) =
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
+            && card_id == card
+        {
+            match update {
+                ConversationUpdate::Mode(Conversation) => saw_conv_mode = true,
+                ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed) => {
+                    saw_conv_unconfirmed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    write_message(
+        &mut input,
+        &ClientMessage::Command(HostCommand::Conversation {
+            card_id: card.clone(),
+            action: ConversationAction::RetrySwitchCleanup,
+        }),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_conv_finished = false;
+    let mut saw_conv_ready = false;
+    while !(saw_conv_finished && saw_conv_ready) {
+        if let ServerMessage::Event(Event::Conversation { card_id, update }) =
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
+            && card_id == card
+        {
+            match update {
+                ConversationUpdate::SwitchFinished(outcome) if outcome.mode == Conversation => {
+                    saw_conv_finished = true;
+                }
+                ConversationUpdate::Envelope(e) if e.event == ConversationEvent::Ready => {
+                    saw_conv_ready = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    stop_runtime(process, input);
     Ok(())
 }

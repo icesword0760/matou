@@ -176,7 +176,8 @@ fn relaunch_rejects_identity_provider_and_working_directory_mismatches() -> Resu
 }
 
 #[test]
-fn dsh_relaunch_uses_the_same_session_and_unresumable_bindings_fail_before_any_cli_plan_is_built() -> Result<()> {
+fn dsh_relaunch_uses_the_same_session_and_unresumable_bindings_fail_before_any_cli_plan_is_built()
+-> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("project");
     fs::create_dir(&cwd)?;

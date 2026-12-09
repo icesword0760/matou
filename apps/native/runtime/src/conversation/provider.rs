@@ -1,13 +1,12 @@
 //! Provider selection for structured conversations. Construction never launches a process.
 
-use agent_client_protocol::{AcpAgent, AcpAgentConfig};
-
 use super::{
     Adapter, AdapterError, ProviderId, SendIntent, StartSpec,
     antigravity::AntigravityAdapter,
     claude::{ClaudeAdapter, ClaudeLaunch},
     codex::{CodexAdapter, CodexLaunch},
     dsh::{DshAdapter, DshLaunch},
+    launch::{self, ConversationLaunchPlan},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +112,16 @@ pub fn fixture_adapter(
     ))
 }
 
-/// Explicit construction for a future real-provider caller. The desktop fixture path
-/// never calls this factory or reads the account configuration.
+/// Construct an adapter from a prepared provider plan and the card identity.
+pub fn real_adapter_with_plan(
+    plan: ConversationLaunchPlan,
+    spec: StartSpec,
+) -> Result<Box<dyn Adapter>, AdapterError> {
+    launch::adapter(plan, spec)
+}
+
+/// Low-level compatibility factory used by protocol tests. Product owner code
+/// must use `real_adapter_with_plan` so it cannot bypass launch preparation.
 pub fn real_adapter(spec: StartSpec) -> Result<Box<dyn Adapter>, AdapterError> {
     let provider = ProviderProfile::for_provider(spec.provider)?.id();
     Ok(match provider {
@@ -129,7 +136,9 @@ pub fn real_adapter(spec: StartSpec) -> Result<Box<dyn Adapter>, AdapterError> {
         )),
         ProviderId::Codex => Box::new(CodexAdapter::new(CodexLaunch::default(), spec)),
         ProviderId::Antigravity => Box::new(AntigravityAdapter::new(
-            AcpAgent::new(AcpAgentConfig::new("agy").arg("acp")),
+            agent_client_protocol::AcpAgent::new(
+                agent_client_protocol::AcpAgentConfig::new("agy").arg("acp"),
+            ),
             spec,
         )),
         ProviderId::Dsh => Box::new(DshAdapter::new(DshLaunch::default(), spec)),

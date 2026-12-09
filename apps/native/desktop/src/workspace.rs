@@ -1,10 +1,8 @@
 use matou_native_core::fork_source::{ForkDisabledReason, RestoreFailure};
 use matou_native_desktop::conversation_view::ConversationView;
-#[cfg(feature = "conversation-fake")]
 use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring, SwitchStatus};
-#[cfg(feature = "conversation-fake")]
 use matou_native_runtime::{
-    conversation::{EngineState as ConversationEngine, provider::{ProviderProfile, fixtures_enabled}, switching::{BackfillStatus, SwitchError}},
+    conversation::{EngineState as ConversationEngine, provider::ProviderProfile, switching::{BackfillStatus, SwitchError}},
     protocol::{ConversationAction, ConversationUpdate},
 };
 use std::{
@@ -71,6 +69,24 @@ use matou_native_runtime::host::{
 use matou_native_runtime::protocol::{
     ClaudeModelCatalogReply, ClaudeModelPreferencesReply, ProviderSettingsReply,
 };
+
+impl matou_native_desktop::conversation_wiring::RuntimeSender for crate::runtime_bridge::RuntimeCommands {
+    fn send_conversation(
+        &self,
+        generation: u64,
+        card: &str,
+        action: matou_native_runtime::protocol::ConversationAction,
+    ) -> bool {
+        self.send_at(
+            generation,
+            Command::Conversation {
+                card_id: card.into(),
+                action,
+            },
+        )
+        .is_ok()
+    }
+}
 use matou_native_terminal::{Screen, Theme};
 use serde_json::Value;
 
@@ -1022,7 +1038,6 @@ struct PermissionChip {
     disabled: bool,
 }
 
-#[cfg(feature = "conversation-fake")]
 struct ConversationSwitchConfirmation {
     card: String,
     nonce: String,
@@ -4421,9 +4436,7 @@ pub struct Workspace {
     carousel_owner: Option<String>,
     hovered_child_badge: Option<String>,
     terminals: HashMap<String, Entity<TerminalSurface>>,
-    #[cfg(feature = "conversation-fake")]
     conversation: ConversationWiring,
-    #[cfg(feature = "conversation-fake")]
     conversation_switch_confirmation: Option<ConversationSwitchConfirmation>,
     recovery: HashMap<String, RecoveryState>,
     restoring_sessions: HashSet<String>,
@@ -5689,9 +5702,7 @@ impl Workspace {
             carousel_owner: None,
             hovered_child_badge: None,
             terminals: HashMap::new(),
-            #[cfg(feature = "conversation-fake")]
             conversation: ConversationWiring::default(),
-            #[cfg(feature = "conversation-fake")]
             conversation_switch_confirmation: None,
             recovery: HashMap::new(),
             restoring_sessions: HashSet::new(),
@@ -5836,7 +5847,6 @@ impl Workspace {
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
-            #[cfg(feature = "conversation-fake")]
             if let Some(id) = self.active_level_focus() {
                 let title = self
                     .graph_node(id)
@@ -5847,7 +5857,6 @@ impl Workspace {
                     title.to_owned(),
                     self.conversation.mode(id),
                     self.conversation_provider(id).is_some(),
-                    cfg!(test) || fixtures_enabled(),
                 );
             }
             settings
@@ -5991,7 +6000,6 @@ impl Workspace {
                         this.sync_notification_sound_settings(error, cx);
                     }
                 }
-                #[cfg(feature = "conversation-fake")]
                 SettingsShellEvent::SetConversationMode { card, mode } => {
                     this.set_conversation_mode(card, *mode, window, cx);
                 }
@@ -6258,7 +6266,6 @@ impl Workspace {
     fn apply_theme_palette(&self, cx: &mut Context<Self>) {
         let dark = self.skin().popover_is_dark();
         cx.set_global(WorkspaceThemeGlobal(self.skin().clone()));
-        #[cfg(feature = "conversation-fake")]
         self.conversation.set_skin(self.skin(), cx);
         if let Some(logo) = &self.startup_logo {
             logo.update(cx, |logo, cx| logo.set_skin(self.skin(), cx));
@@ -7710,7 +7717,6 @@ impl Workspace {
                 }
                 self.transport_connected = matches!(phase, ConnectionPhase::Ready);
                 if !self.transport_connected {
-                    #[cfg(feature = "conversation-fake")]
                     {
                         self.conversation_switch_confirmation = None;
                         self.conversation.disconnect(cx);
@@ -8463,7 +8469,6 @@ impl Workspace {
                     }
                     self.clear_start_failure_focus(&id, window);
                     self.terminals.remove(&id);
-                    #[cfg(feature = "conversation-fake")]
                     self.conversation.remove(&id);
                     self.recovery.remove(&id);
                     self.deferred_previews.remove(&id);
@@ -8737,7 +8742,6 @@ impl Workspace {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
-            #[cfg(feature = "conversation-fake")]
             Event::Conversation { card_id, update } => {
                 if self.graph_node(&card_id).is_some() {
                     match update {
@@ -8804,8 +8808,6 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            #[cfg(not(feature = "conversation-fake"))]
-            Event::Conversation { .. } => {}
             Event::History(reply) => self.apply_history(reply, window, cx),
             Event::SearchResults {
                 session_id,
@@ -8860,13 +8862,11 @@ impl Workspace {
                             }),
                         );
                     }
-                    #[cfg(feature = "conversation-fake")]
                     let has_screen = screen.cols > 0 && screen.rows > 0
                         && screen.cells.len() == screen.cols * screen.rows;
                     terminal.update(cx, |terminal, cx| {
                         terminal.set_screen(screen, modes, selection, scroll_request_id, cx)
                     });
-                    #[cfg(feature = "conversation-fake")]
                     if has_screen && self.conversation.terminal_frames_pending.remove(&session_id) {
                         self.present_conversation_mode(&session_id, ConversationMode::Terminal, window, cx);
                         if matches!(self.conversation.switch_status.get(&session_id), Some(SwitchStatus::InProgress)) {
@@ -9129,16 +9129,9 @@ impl Workspace {
     }
 
     fn conversation_view(&self, id: &str) -> Option<&Entity<ConversationView>> {
-        #[cfg(feature = "conversation-fake")]
-        return self.conversation.visible_view(id);
-        #[cfg(not(feature = "conversation-fake"))]
-        {
-            let _ = id;
-            None
-        }
+        self.conversation.visible_view(id)
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn present_conversation_mode(
         &mut self,
         card: &str,
@@ -9166,12 +9159,10 @@ impl Workspace {
         self.sync_terminal_input(window, cx);
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn conversation_provider(&self, id: &str) -> Option<ProviderProfile> {
         ProviderProfile::for_card_kind(self.graph_node(id)?["currentMode"].as_str()?).ok()
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn mount_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
         let provider = self.conversation_provider(id);
@@ -9195,7 +9186,6 @@ impl Workspace {
         });
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn set_conversation_mode(
         &mut self,
         id: &str,
@@ -9233,7 +9223,6 @@ impl Workspace {
         }
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn confirm_conversation_switch(
         &mut self,
         card: String,
@@ -9265,7 +9254,6 @@ impl Workspace {
         });
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn resolve_conversation_switch(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.conversation_switch_confirmation.take() else { return };
         if let Some(focus) = prompt.return_focus {
@@ -9286,7 +9274,6 @@ impl Workspace {
         cx.notify();
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn render_conversation_switch_confirmation(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let prompt = self.conversation_switch_confirmation.as_ref()?;
         let skin = self.skin().as_ref();
@@ -9314,7 +9301,6 @@ impl Workspace {
                 .child(tabs_ui::dialog_footer().child(cancel).child(confirm))))
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn render_conversation_switch_status(&self, id: &str, action_bounds: &CardActionBounds, cx: &mut Context<Self>) -> Option<Div> {
         let status = self.conversation.switch_status.get(id)?;
         let locale = self.locale;
@@ -9362,7 +9348,6 @@ impl Workspace {
             })))
     }
 
-    #[cfg(feature = "conversation-fake")]
     fn open_conversation_history(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
         let provider = self.conversation_provider(id);
@@ -9393,7 +9378,6 @@ impl Workspace {
     }
 
     fn refresh_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "conversation-fake")]
         {
             let live_cards = session_levels::nodes(&self.graph)
                 .iter()
@@ -9446,7 +9430,6 @@ impl Workspace {
             }
             if !node["archivedAt"].is_null() {
                 let terminal = self.terminals.remove(id);
-                #[cfg(feature = "conversation-fake")]
                 self.conversation.remove(id);
                 let retry = self.recovery_controls.remove(id);
                 self.clear_start_failure_focus(id, window);
@@ -11223,10 +11206,7 @@ impl Workspace {
                 || self.egress_frozen(id)
                 || self.conversation_view(id).is_some()
                 || {
-                    #[cfg(feature = "conversation-fake")]
-                    { self.conversation.blocks_input(id) }
-                    #[cfg(not(feature = "conversation-fake"))]
-                    { false }
+                    self.conversation.blocks_input(id)
                 }
                 || self
                     .history_request
@@ -11343,7 +11323,6 @@ impl Workspace {
             },
             cx,
         );
-        #[cfg(feature = "conversation-fake")]
         let conversation_history = self
             .graph_node(id)
             .filter(|node| card_history_provider(node) == Some("claude-code"))
@@ -11398,16 +11377,7 @@ impl Workspace {
                                 .text("部分历史未能恢复", "Some history was not restored"),
                         ))
                         .child(details)
-                        .children({
-                            #[cfg(feature = "conversation-fake")]
-                            {
-                                conversation_history
-                            }
-                            #[cfg(not(feature = "conversation-fake"))]
-                            {
-                                None::<Stateful<Div>>
-                            }
-                        })
+                        .children(conversation_history)
                         .child(close),
                 )
                 .when(notice.expanded, |banner| {
@@ -17115,7 +17085,6 @@ impl Workspace {
         } else {
             stroke
         };
-        #[cfg(feature = "conversation-fake")]
         if let Some(prompt) = self.conversation_switch_confirmation.as_ref() {
             match stroke.key.as_str() {
                 "escape" => self.resolve_conversation_switch(false, window, cx),
@@ -24533,21 +24502,11 @@ impl Render for Workspace {
                         && self.read_only.is_none()
                         && !has_water
                         && body_loading.is_none()
-                        && {
-                            #[cfg(feature = "conversation-fake")]
-                            { !matches!(self.conversation.switch_status.get(id), Some(SwitchStatus::BackfillFailed)) }
-                            #[cfg(not(feature = "conversation-fake"))]
-                            { true }
-                        })
+                        && !matches!(self.conversation.switch_status.get(id), Some(SwitchStatus::BackfillFailed)))
                     .then(|| self.render_history_gap_notice(id, &action_bounds, window, cx))
                     .flatten(),
                 )
-                .children({
-                    #[cfg(feature = "conversation-fake")]
-                    { self.render_conversation_switch_status(id, &action_bounds, cx) }
-                    #[cfg(not(feature = "conversation-fake"))]
-                    { None::<Div> }
-                })
+                .children(self.render_conversation_switch_status(id, &action_bounds, cx))
                 .child(if let Some(view) = conversation {
                     div()
                         .flex_1()
@@ -25110,7 +25069,6 @@ impl Render for Workspace {
             .children(self.project_instructions_overlay(window, cx))
             .children(self.render_wiring_overlay(window, cx))
             .children(permission_toast);
-        #[cfg(feature = "conversation-fake")]
         let root = root.children(self.render_conversation_switch_confirmation(window, cx));
         self.workspace_frame(root, false, window, cx)
     }
@@ -29232,7 +29190,6 @@ mod card_layout_tests {
         assert_eq!(drag.custom_width(620.), None);
     }
 }
-#[cfg(feature = "conversation-fake")]
 fn switch_error_message(error: &SwitchError, locale: InterfaceLocale) -> &str {
     match error {
         SwitchError::StopUnconfirmed => locale.text(

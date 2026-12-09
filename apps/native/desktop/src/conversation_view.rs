@@ -7,6 +7,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
+    scroll::{ScrollableElement, Scrollbar, ScrollbarShow},
     text::TextView,
 };
 use matou_native_runtime::conversation::{
@@ -36,7 +37,6 @@ const TAIL_THRESHOLD: Pixels = px(24.);
 pub struct ConversationView {
     pub(super) timeline: Timeline,
     pub(super) provider: Option<ProviderProfile>,
-    #[cfg(feature = "conversation-fake")]
     command_menu_open: bool,
     pub(super) skin: Arc<ResolvedSkin>,
     follow_tail: bool,
@@ -49,10 +49,11 @@ pub struct ConversationView {
     pub(super) request_in_flight: Option<TimelineItemId>,
     pinned_request: Option<TimelineItemId>,
     pub(super) request_scroll: ScrollHandle,
+    pub(super) request_focus: Option<TimelineItemId>,
     pub(super) input: ConversationInput,
     pub(super) engine: EngineState,
-    pub(super) history_open: bool,
-    pub(super) show_saved_draft: bool,
+    pub history_open: bool,
+    pub show_saved_draft: bool,
     switch_failed: bool,
     history_page: Option<HistoryPage>,
     history_tail: Option<HistoryOffset>,
@@ -60,9 +61,9 @@ pub struct ConversationView {
     history_detail: Option<String>,
     history_pending: bool,
     history_failed: bool,
-    pub(super) history_return: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub history_return: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) retry: Option<Arc<dyn Fn()>>,
-    pub(super) open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) state_surface: Option<ConversationStateView>,
 }
 
@@ -95,7 +96,6 @@ impl ConversationView {
             state_surface: None,
             timeline: Timeline::default(),
             provider: None,
-            #[cfg(feature = "conversation-fake")]
             command_menu_open: false,
             skin,
             follow_tail: true,
@@ -108,6 +108,7 @@ impl ConversationView {
             request_in_flight: None,
             pinned_request: None,
             request_scroll: ScrollHandle::new(),
+            request_focus: None,
         }
     }
 
@@ -115,8 +116,7 @@ impl ConversationView {
         &self.timeline
     }
 
-    #[cfg(feature = "conversation-fake")]
-    pub(super) fn configure_fixture(&mut self, profile: Option<ProviderProfile>) {
+    pub(super) fn configure_provider(&mut self, profile: Option<ProviderProfile>) {
         if self.provider != profile {
             self.provider = profile;
             self.command_menu_open = false;
@@ -180,6 +180,12 @@ impl ConversationView {
                 .map(|item| item.id.clone());
             if let Some(next) = next {
                 self.open_request(next, cx);
+            } else if self
+                .pinned_request
+                .as_ref()
+                .is_some_and(|id| matches_request(id) && self.request_is_closed(id))
+            {
+                self.pinned_request = None;
             }
         }
         let new_len = self.timeline.items().len();
@@ -237,8 +243,12 @@ impl ConversationView {
             EngineState::Starting | EngineState::Recovering | EngineState::Switching => self
                 .state_surface
                 .or(Some(ConversationStateView::LoadingHistory)),
-            EngineState::StopUnconfirmed if self.switch_failed => Some(ConversationStateView::SwitchStopUnconfirmed),
-            EngineState::RecoveryFailed if self.switch_failed => Some(ConversationStateView::SwitchRecoveryFailed),
+            EngineState::StopUnconfirmed if self.switch_failed => {
+                Some(ConversationStateView::SwitchStopUnconfirmed)
+            }
+            EngineState::RecoveryFailed if self.switch_failed => {
+                Some(ConversationStateView::SwitchRecoveryFailed)
+            }
             EngineState::StopUnconfirmed => Some(ConversationStateView::StopUnconfirmed),
             EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
             _ => self.state_surface.or_else(|| {
@@ -253,7 +263,10 @@ impl ConversationView {
     pub(super) fn set_engine(&mut self, state: EngineState, cx: &mut Context<Self>) {
         self.engine = state;
         self.show_saved_draft = self.switch_failed
-            && matches!(state, EngineState::StopUnconfirmed | EngineState::RecoveryFailed);
+            && matches!(
+                state,
+                EngineState::StopUnconfirmed | EngineState::RecoveryFailed
+            );
         if matches!(state, EngineState::Ready { .. })
             && self.state_surface == Some(ConversationStateView::NetworkInterrupted)
         {
@@ -310,7 +323,8 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         match update {
-            ConversationUpdate::Mode(_) | ConversationUpdate::SwitchConfirmation { .. }
+            ConversationUpdate::Mode(_)
+            | ConversationUpdate::SwitchConfirmation { .. }
             | ConversationUpdate::SwitchFinished(_) => {}
             ConversationUpdate::SwitchStarted => {
                 self.switch_failed = false;
@@ -414,8 +428,9 @@ impl ConversationView {
         let button = |id, label| {
             Button::new((id, cx.entity_id()))
                 .small()
-                .ghost()
-                .child(label)
+                .outline()
+                .text_color(rgba(colors.text))
+                .child(conversation_skin::label(label, colors.text))
         };
         let back = button("conversation-history-return", "返回")
             .on_click(cx.listener(|view, _, window, cx| view.close_history(window, cx)));
@@ -451,69 +466,126 @@ impl ConversationView {
             if recent {
                 items.reverse();
             }
-            items.into_iter().map(|item| {
-                let label = match item.kind {
-                    HistoryItemKind::User => "用户",
-                    HistoryItemKind::Assistant => "助手",
-                    HistoryItemKind::ToolUse => "工具调用",
-                    HistoryItemKind::ToolResult => "工具结果",
-                    HistoryItemKind::Approval => "审批",
-                    HistoryItemKind::Compaction => "对话已压缩",
-                    HistoryItemKind::CompactionSummary => "压缩摘要",
-                };
-                let row = framed_panel(colors)
-                    .child(conversation_text(label).text_color(rgba(colors.muted)));
-                let key: SharedString = format!("conversation-history:{}", item.id).into();
-                if let Some(text) = item.payload.as_str() {
-                    return if item.kind == HistoryItemKind::Assistant {
-                        row.child(TextView::markdown(key, text.to_owned(), window, cx)
-                            .style(conversation_skin::markdown_style(&self.skin, cx)).w_full().min_w_0())
-                    } else {
-                        row.child(conversation_text(text))
+            items
+                .into_iter()
+                .map(|item| {
+                    let label = match item.kind {
+                        HistoryItemKind::User => "用户",
+                        HistoryItemKind::Assistant => "助手",
+                        HistoryItemKind::ToolUse => "工具调用",
+                        HistoryItemKind::ToolResult => "工具结果",
+                        HistoryItemKind::Approval => "审批",
+                        HistoryItemKind::Compaction => "对话已压缩",
+                        HistoryItemKind::CompactionSummary => "压缩摘要",
                     };
-                }
-                let summary = item.payload["name"].as_str()
-                    .or_else(|| item.payload["content"].as_str())
-                    .or_else(|| {
-                        let decision = &item.payload["decision"];
-                        if decision == "allow" || decision.get("Allow").is_some() {
-                            Some("已允许")
-                        } else if decision == "deny" || decision.get("Deny").is_some() {
-                            Some("已拒绝")
+                    let row = framed_panel(colors)
+                        .child(conversation_text(label).text_color(rgba(colors.muted)));
+                    let key: SharedString = format!("conversation-history:{}", item.id).into();
+                    if let Some(text) = item.payload.as_str() {
+                        return if item.kind == HistoryItemKind::Assistant {
+                            row.child(
+                                TextView::markdown(key, text.to_owned(), window, cx)
+                                    .style(conversation_skin::markdown_style(&self.skin, cx))
+                                    .w_full()
+                                    .min_w_0(),
+                            )
                         } else {
-                            None
-                        }
-                    });
-                let expanded = self.history_detail.as_deref() == Some(item.id.as_str());
-                let item_id = item.id.clone();
-                row.children(summary.map(conversation_text))
-                    .child(Button::new(key).small().ghost().child(if expanded { "收起详情" } else { "查看详情" })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.history_detail = if view.history_detail.as_deref() == Some(item_id.as_str()) {
-                                None
+                            row.child(conversation_text(text))
+                        };
+                    }
+                    let summary = item.payload["name"]
+                        .as_str()
+                        .or_else(|| item.payload["content"].as_str())
+                        .or_else(|| {
+                            let decision = &item.payload["decision"];
+                            if decision == "allow" || decision.get("Allow").is_some() {
+                                Some("已允许")
+                            } else if decision == "deny" || decision.get("Deny").is_some() {
+                                Some("已拒绝")
                             } else {
-                                Some(item_id.clone())
-                            };
-                            cx.notify();
-                        })))
-                    .when(expanded, |row| row.child(conversation_text(
-                        &serde_json::to_string_pretty(&item.payload).unwrap_or_default(),
-                    )))
-            }).collect::<Vec<_>>()
+                                None
+                            }
+                        });
+                    let expanded = self.history_detail.as_deref() == Some(item.id.as_str());
+                    let item_id = item.id.clone();
+                    row.children(summary.map(conversation_text))
+                        .child(
+                            Button::new(key)
+                                .small()
+                                .ghost()
+                                .child(if expanded {
+                                    "收起详情"
+                                } else {
+                                    "查看详情"
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.history_detail = if view.history_detail.as_deref()
+                                        == Some(item_id.as_str())
+                                    {
+                                        None
+                                    } else {
+                                        Some(item_id.clone())
+                                    };
+                                    cx.notify();
+                                })),
+                        )
+                        .when(expanded, |row| {
+                            row.child(conversation_text(
+                                &serde_json::to_string_pretty(&item.payload).unwrap_or_default(),
+                            ))
+                        })
+                })
+                .collect::<Vec<_>>()
         });
+        let history_retry = Button::new(("conversation-history-retry", cx.entity_id()))
+            .small()
+            .outline()
+            .text_color(rgba(colors.text))
+            .child(conversation_skin::label("重试", colors.text))
+            .on_click(cx.listener(|view, _, _, cx| {
+                let from = view.history_starts.last().copied().flatten();
+                view.request_history(from);
+                cx.notify();
+            }));
+        let live_blank_session = self.timeline.items().is_empty()
+            && matches!(self.engine, EngineState::Ready { .. });
         let content = div()
             .id(("conversation-history-page", cx.entity_id()))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(10.))
-            .children(self.show_saved_draft.then(|| self.input.draft.read(cx).text.clone())
-                .filter(|text| !text.is_empty())
-                .map(|text| framed_panel(colors)
-                    .child(conversation_text("未发送的草稿").text_color(rgba(colors.muted)))
-                    .child(conversation_text(&text))))
+            .children(
+                self.show_saved_draft
+                    .then(|| self.input.draft.read(cx).text.clone())
+                    .filter(|text| !text.is_empty())
+                    .map(|text| {
+                        framed_panel(colors)
+                            .child(conversation_text("未发送的草稿").text_color(rgba(colors.muted)))
+                            .child(conversation_text(&text))
+                    }),
+            )
             .children(if self.history_failed {
-                Some(conversation_text("无法读取会话记录。"))
+                Some(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(conversation_text("完整历史暂不可回填"))
+                        .child(history_retry)
+                        .child(
+                            Button::new(("conversation-history-return-empty", cx.entity_id()))
+                                .small()
+                                .outline()
+                                .text_color(rgba(colors.text))
+                                .child(conversation_skin::label("返回会话界面", colors.text))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.close_history(window, cx)
+                                })),
+                        ),
+                )
             } else if self.history_pending {
                 Some(conversation_text("正在读取会话记录…"))
             } else {
@@ -524,15 +596,37 @@ impl ConversationView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .when(!page.gaps.is_empty(), |panel| {
+                    .when(!page.gaps.is_empty() && !live_blank_session, |panel| {
                         panel.child(
-                            conversation_text("部分记录缺失或无法读取。")
+                            conversation_text("完整历史暂不可回填")
                                 .text_color(rgba(colors.muted)),
                         )
                     })
-                    .when(page.items.is_empty() && page.gaps.is_empty(), |panel| {
-                        panel.child(conversation_text("这页没有会话记录。"))
-                    })
+                    .when(
+                        page.items.is_empty() && (page.gaps.is_empty() || live_blank_session),
+                        |panel| panel.child(conversation_text("暂无历史记录")),
+                    )
+                    .when(
+                        page.items.is_empty() && !page.gaps.is_empty() && !live_blank_session,
+                        |panel| {
+                            panel.child(
+                                Button::new((
+                                    "conversation-history-return-gap",
+                                    cx.entity_id(),
+                                ))
+                                .small()
+                                .outline()
+                                .text_color(rgba(colors.text))
+                                .child(conversation_skin::label(
+                                    "返回会话界面",
+                                    colors.text,
+                                ))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.close_history(window, cx)
+                                })),
+                            )
+                        },
+                    )
                     .children(rows.into_iter().flatten())
             }));
         div()
@@ -546,10 +640,14 @@ impl ConversationView {
             .child(
                 div()
                     .flex()
+                    .flex_none()
+                    .h(px(42.))
                     .items_center()
                     .justify_between()
                     .px(px(10.))
-                    .py(px(5.))
+                    .bg(rgba(colors.background))
+                    .border_b_1()
+                    .border_color(rgba(colors.border))
                     .child("会话历史")
                     .child(if recent {
                         div().flex().child(earliest).child(back)
@@ -572,6 +670,10 @@ impl ConversationView {
 
     fn open_request(&mut self, id: TimelineItemId, cx: &mut Context<Self>) {
         self.pinned_request = Some(id);
+        self.request_focus = self
+            .pinned_request
+            .clone()
+            .filter(|request| self.request_is_pending(request));
         self.request_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
@@ -594,7 +696,12 @@ impl ConversationView {
     fn request_is_closed(&self, id: &TimelineItemId) -> bool {
         matches!(
             self.request_state(id),
-            Some(RequestState::Acknowledged | RequestState::Cancelled | RequestState::Expired)
+            Some(
+                RequestState::Acknowledged
+                    | RequestState::Cancelled
+                    | RequestState::Expired
+                    | RequestState::DeliveryUnknown
+            )
         )
     }
 
@@ -621,10 +728,15 @@ impl ConversationView {
             .map(|item| &item.id)
     }
 
-    fn render_pinned_request(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let current = self.pinned_request.as_ref()?;
-        let (panel, actions) = conversation_cards::render(self, current, self.colors(), cx)?;
-        let current_pending = self.request_is_pending(current);
+    fn render_pinned_request(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let current = self.pinned_request.clone()?;
+        let colors = self.colors();
+        let (panel, _) = conversation_cards::render(self, &current, colors, window, cx)?;
+        let current_pending = self.request_is_pending(&current);
         Some(
             div()
                 .debug_selector(|| format!("conversation-pinned-{}", current.native_id))
@@ -632,7 +744,9 @@ impl ConversationView {
                 .pb(px(7.))
                 .flex_none()
                 .min_h_0()
-                .max_h(relative(0.49))
+                // Keep at least two message lines visible in a short window.
+                // The request surface scrolls inside this cap.
+                .max_h(relative(0.36))
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -644,7 +758,6 @@ impl ConversationView {
                         .min_h_0()
                         .child(panel),
                 )
-                .child(actions)
                 .when_some(self.other_pending_request().cloned(), |area, id| {
                     area.child(
                         Button::new(("next-request", cx.entity_id()))
@@ -720,6 +833,13 @@ impl ConversationView {
             .w_full()
             .px(px(12.))
             .py(px(6.));
+        if matches!(
+            item.kind,
+            TimelineKind::Approval { .. } | TimelineKind::Question { .. }
+        ) && self.pinned_request.as_ref() == Some(&item.id)
+        {
+            return row.h(px(0.));
+        }
         let item_key = SharedString::from(format!("{:?}:{:?}", cx.entity_id(), item.id));
         match &item.kind {
             TimelineKind::UserText { text } => row.flex().justify_end().child(
@@ -809,14 +929,23 @@ impl ConversationView {
                             )
                         })
                         .when(expanded, |panel| {
-                            panel
-                                .child(conversation_text(&detail.input.to_string()))
-                                .when(!detail.stream.is_empty(), |panel| {
-                                    panel.child(conversation_text(&detail.stream))
-                                })
-                                .when_some(detail.output.as_ref(), |panel, output| {
-                                    panel.child(conversation_text(&output.to_string()))
-                                })
+                            panel.child(
+                                div()
+                                    .max_h(px(180.))
+                                    .overflow_y_scrollbar()
+                                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                                    .text_size(px(11.))
+                                    .whitespace_normal()
+                                    .children(
+                                        conversation_cards::format_tool_details(
+                                            &detail.input,
+                                            &detail.stream,
+                                            detail.output.as_ref(),
+                                        )
+                                        .lines()
+                                        .map(|line| div().child(line.to_owned())),
+                                    ),
+                            )
                         }),
                 )
             }
@@ -858,7 +987,10 @@ impl ConversationView {
                                 .text_color(rgba(colors.muted))
                                 .child(format!(
                                     "{title} · {}",
-                                    conversation_cards::request_status(*state)
+                                    conversation_cards::request_status_for(
+                                        *state,
+                                        self.request_controls.get(&item.id),
+                                    )
                                 )),
                         )
                         .child(
@@ -914,35 +1046,36 @@ impl ConversationView {
                         })),
                 )
                 .when(open, |menu| {
-                    menu.child(
-                        framed_panel(colors)
-                            .mb(px(4.))
-                            .children(commands.into_iter().enumerate().map(|(index, command)| {
-                                let text = format!("/{}", command.name);
-                                Button::new(("conversation-fixture-command", index))
-                                    .debug_selector(|| "conversation-fixture-command".into())
-                                    .small()
-                                    .ghost()
-                                    .child(format!("{text} · {}", command.description))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if !view.can_run_fixture_command() {
-                                            return;
-                                        }
-                                        let sent = view.send_command.as_ref().is_some_and(|send| {
-                                            send(WorkerCommand::Send(SendInput {
-                                                text: text.clone(),
-                                                attachments: Vec::new(),
-                                                intent: SendIntent::NewTurn,
-                                            }))
-                                        });
-                                        view.command_menu_open = false;
-                                        if !sent {
-                                            view.handle_worker_event(WorkerEvent::Error(ControllerError::WorkerGone), cx);
-                                        }
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
+                    menu.child(framed_panel(colors).mb(px(4.)).children(
+                        commands.into_iter().enumerate().map(|(index, command)| {
+                            let text = format!("/{}", command.name);
+                            Button::new(("conversation-fixture-command", index))
+                                .debug_selector(|| "conversation-fixture-command".into())
+                                .small()
+                                .ghost()
+                                .child(format!("{text} · {}", command.description))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if !view.can_run_fixture_command() {
+                                        return;
+                                    }
+                                    let sent = view.send_command.as_ref().is_some_and(|send| {
+                                        send(WorkerCommand::Send(SendInput {
+                                            text: text.clone(),
+                                            attachments: Vec::new(),
+                                            intent: SendIntent::NewTurn,
+                                        }))
+                                    });
+                                    view.command_menu_open = false;
+                                    if !sent {
+                                        view.handle_worker_event(
+                                            WorkerEvent::Error(ControllerError::WorkerGone),
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
+                        }),
+                    ))
                 }),
         )
     }
@@ -956,7 +1089,7 @@ impl Render for ConversationView {
             return self.render_history(colors, window, cx);
         }
         let view = cx.weak_entity();
-        let request = self.render_pinned_request(cx);
+        let request = self.render_pinned_request(window, cx);
         let state = self
             .displayed_state()
             .map(|state| conversation_states::render(state, colors, self, cx));
@@ -977,13 +1110,20 @@ impl Render for ConversationView {
                     .justify_between()
                     .items_start()
                     .gap(px(6.))
-                    .px(px(10.));
+                    .px(px(10.))
+                    .h(px(38.))
+                    .flex_none()
+                    .items_center()
+                    .bg(rgba(colors.background))
+                    .border_b_1()
+                    .border_color(rgba(colors.border));
                 #[cfg(feature = "conversation-fake")]
                 let row = row.children(self.render_fixture_commands(colors, cx));
                 let history = Button::new(("conversation-history-open", cx.entity_id()))
                     .small()
-                    .ghost()
-                    .child("会话历史")
+                    .outline()
+                    .text_color(rgba(colors.text))
+                    .child(conversation_skin::label("会话历史", colors.text))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.history_open = true;
                         cx.notify();
@@ -1012,21 +1152,35 @@ impl Render for ConversationView {
                 )
             })
             .child(
-                list(self.list.clone(), move |index, window, cx| {
-                    view.update(cx, |view, cx| {
-                        conversation_skin::mount(&view.skin, cx);
-                        view.timeline
-                            .items()
-                            .get(index)
-                            .map(|item| view.render_row(item, window, cx).into_any_element())
-                            .unwrap_or_else(|| div().into_any_element())
-                    })
-                    .unwrap_or_else(|_| div().into_any_element())
-                })
-                // Stretch across the card's cross axis. A percentage width
-                // can resolve to zero here when the pinned request joins the column.
-                .flex_1()
-                .min_h_0(),
+                div()
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        list(self.list.clone(), move |index, window, cx| {
+                            view.update(cx, |view, cx| {
+                                conversation_skin::mount(&view.skin, cx);
+                                view.timeline
+                                    .items()
+                                    .get(index)
+                                    .map(|item| {
+                                        view.render_row(item, window, cx).into_any_element()
+                                    })
+                                    .unwrap_or_else(|| div().into_any_element())
+                            })
+                            .unwrap_or_else(|_| div().into_any_element())
+                        })
+                        .flex_1()
+                        .size_full()
+                        .min_h_0(),
+                    )
+                    .child(
+                        Scrollbar::vertical(&self.list)
+                            .id(("conversation-list-scrollbar", cx.entity_id()))
+                            .scrollbar_show(ScrollbarShow::Always),
+                    ),
             )
             .children(request)
             .child(conversation_input::render(self, colors, cx))

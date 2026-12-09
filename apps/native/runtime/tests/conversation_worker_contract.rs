@@ -534,6 +534,69 @@ fn cancelled_questions_have_an_authoritative_resolution_and_use_no_answer() {
 }
 
 #[test]
+fn delivery_unknown_resolution_unlocks_input_while_timeline_keeps_uncertainty() {
+    use matou_native_runtime::conversation::{RequestOutcome, RequestState, Timeline};
+    let card = "worker-contract-delivery-unknown";
+    let adapter = FakeAdapter::scripted(vec![question_request()]);
+    let source_events = adapter.event_sender();
+    let (handle, events) = spawn(card, adapter);
+    let ready = start(&handle, &events, card);
+    let request = question_meta(&events);
+    source_events
+        .send(EventEnvelope {
+            meta: EventMeta {
+                sequence: request.sequence + 1,
+                ..request.clone()
+            },
+            event: ConversationEvent::RequestResolved {
+                request_id: "question".into(),
+                outcome: RequestOutcome::DeliveryUnknown,
+            },
+        })
+        .unwrap();
+    let resolved = find_event(&events, EVENT_WAIT, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::RequestResolved {
+                    outcome: RequestOutcome::DeliveryUnknown,
+                    ..
+                },
+                ..
+            })
+        )
+    });
+    state(
+        &events,
+        EngineState::Ready {
+            idle: true,
+            root_running: false,
+            waiting: false,
+            background_tasks: 0,
+        },
+        EVENT_WAIT,
+    );
+    let mut timeline = Timeline::default();
+    timeline.apply(EventEnvelope {
+        meta: request,
+        event: question_request(),
+    });
+    let WorkerEvent::Envelope(resolved) = resolved else {
+        unreachable!()
+    };
+    timeline.apply(resolved);
+    assert!(matches!(
+        timeline.items()[0].kind,
+        matou_native_runtime::conversation::TimelineKind::Question {
+            state: RequestState::DeliveryUnknown,
+            ..
+        }
+    ));
+    assert_eq!(ready.provider, ProviderId::Claude);
+    handle.shutdown().unwrap();
+}
+
+#[test]
 fn unsupported_question_cancellation_keeps_the_original_question_answerable() {
     let card = "worker-contract-no-question-cancel";
     let adapter = ProbeAdapter::new(vec![question_request()]);

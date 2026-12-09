@@ -6,36 +6,37 @@ use std::{
 use gpui::{App, AppContext, Entity};
 use matou_native_runtime::{
     conversation::{EngineState, provider::ProviderProfile, switching::SwitchError},
-    host::Command,
     protocol::{ConversationAction, ConversationUpdate},
 };
 
 pub use matou_native_runtime::owner::ConversationMode;
 
-use crate::{
-    conversation_view::ConversationView, runtime_bridge::RuntimeCommands, skin_engine::ResolvedSkin,
-};
+pub trait RuntimeSender {
+    fn send_conversation(&self, generation: u64, card: &str, action: ConversationAction) -> bool;
+}
+
+use crate::{conversation_view::ConversationView, skin_engine::ResolvedSkin};
 
 #[derive(Default)]
-pub(crate) struct ConversationWiring {
+pub struct ConversationWiring {
     modes: HashMap<String, ConversationMode>,
     pending_modes: HashMap<String, ConversationMode>,
-    pub(crate) switch_status: HashMap<String, SwitchStatus>,
-    pub(crate) terminal_frames_pending: HashSet<String>,
+    pub switch_status: HashMap<String, SwitchStatus>,
+    pub terminal_frames_pending: HashSet<String>,
     inspected: HashSet<String>,
     history_cards: HashSet<String>,
     views: HashMap<String, Entity<ConversationView>>,
 }
 
 #[derive(Debug)]
-pub(crate) enum SwitchStatus {
+pub enum SwitchStatus {
     InProgress,
     Failed(SwitchError),
     BackfillFailed,
 }
 
 impl ConversationWiring {
-    pub(crate) fn inspect(&mut self, runtime: &RuntimeCommands, generation: u64, card: &str) {
+    pub fn inspect<R: RuntimeSender>(&mut self, runtime: &R, generation: u64, card: &str) {
         if !self.inspected.contains(card)
             && send(runtime, generation, card, ConversationAction::Inspect)
         {
@@ -43,11 +44,11 @@ impl ConversationWiring {
         }
     }
 
-    pub(crate) fn mode(&self, card: &str) -> ConversationMode {
+    pub fn mode(&self, card: &str) -> ConversationMode {
         self.modes.get(card).copied().unwrap_or_default()
     }
 
-    pub(crate) fn update_mode(&mut self, card: &str, mode: ConversationMode) -> bool {
+    pub fn update_mode(&mut self, card: &str, mode: ConversationMode) -> bool {
         let changed = self.mode(card) != mode;
         self.modes.insert(card.into(), mode);
         if changed && self.history_cards.remove(card) {
@@ -65,13 +66,13 @@ impl ConversationWiring {
         }
     }
 
-    pub(crate) fn reject_mode_change(&mut self, card: &str) -> bool {
+    pub fn reject_mode_change(&mut self, card: &str) -> bool {
         self.pending_modes.remove(card).is_some()
     }
 
-    pub(crate) fn change_mode(
+    pub fn change_mode(
         &mut self,
-        runtime: &RuntimeCommands,
+        runtime: &impl RuntimeSender,
         generation: u64,
         card: &str,
         mode: ConversationMode,
@@ -86,43 +87,43 @@ impl ConversationWiring {
         sent
     }
 
-    pub(crate) fn send_switch_action(
-        &self, runtime: &RuntimeCommands, generation: u64, card: &str, action: ConversationAction,
+    pub fn send_switch_action(
+        &self, runtime: &impl RuntimeSender, generation: u64, card: &str, action: ConversationAction,
     ) -> bool {
         send(runtime, generation, card, action)
     }
 
-    pub(crate) fn blocks_input(&self, card: &str) -> bool {
+    pub fn blocks_input(&self, card: &str) -> bool {
         matches!(self.switch_status.get(card),
             Some(SwitchStatus::InProgress | SwitchStatus::Failed(
                 SwitchError::StopUnconfirmed | SwitchError::RecoveryFailed { .. }
             )))
     }
 
-    pub(crate) fn visible_view(&self, card: &str) -> Option<&Entity<ConversationView>> {
+    pub fn visible_view(&self, card: &str) -> Option<&Entity<ConversationView>> {
         (self.mode(card) == ConversationMode::Conversation || self.history_cards.contains(card))
             .then(|| self.views.get(card))
             .flatten()
     }
 
-    pub(crate) fn open_history(&mut self, card: &str) {
+    pub fn open_history(&mut self, card: &str) {
         self.history_cards.insert(card.into());
     }
 
-    pub(crate) fn close_history(&mut self, card: &str) {
+    pub fn close_history(&mut self, card: &str) {
         self.history_cards.remove(card);
         if self.mode(card) == ConversationMode::Terminal {
             self.views.remove(card);
         }
     }
 
-    pub(crate) fn set_skin(&self, skin: &Arc<ResolvedSkin>, cx: &mut App) {
+    pub fn set_skin(&self, skin: &Arc<ResolvedSkin>, cx: &mut App) {
         for view in self.views.values() {
             view.update(cx, |view, cx| view.set_skin(skin.clone(), cx));
         }
     }
 
-    pub(crate) fn remove(&mut self, card: &str) {
+    pub fn remove(&mut self, card: &str) {
         self.reject_mode_change(card);
         self.switch_status.remove(card);
         self.terminal_frames_pending.remove(card);
@@ -132,7 +133,7 @@ impl ConversationWiring {
         self.history_cards.remove(card);
     }
 
-    pub(crate) fn disconnect(&mut self, cx: &mut App) {
+    pub fn disconnect(&mut self, cx: &mut App) {
         self.inspected.clear();
         self.pending_modes.clear();
         self.terminal_frames_pending.clear();
@@ -141,15 +142,15 @@ impl ConversationWiring {
         }
     }
 
-    pub(crate) fn apply(&self, card: &str, update: ConversationUpdate, cx: &mut App) {
+    pub fn apply(&self, card: &str, update: ConversationUpdate, cx: &mut App) {
         if let Some(view) = self.views.get(card) {
             view.update(cx, |view, cx| view.handle_runtime_update(update, cx));
         }
     }
 
-    pub(crate) fn mount(
+    pub fn mount<R: RuntimeSender + Clone + 'static>(
         &mut self,
-        runtime: &RuntimeCommands,
+        runtime: &R,
         generation: u64,
         card: &str,
         provider: Option<ProviderProfile>,
@@ -167,7 +168,7 @@ impl ConversationWiring {
             move |action| send(&runtime, generation, &card, action)
         });
         view.update(cx, |view, _| {
-            view.configure_fixture(provider);
+            view.configure_provider(provider);
             view.send_action = Some(bridge.clone());
             view.send_command = Some(Arc::new({
                 let bridge = bridge.clone();
@@ -182,18 +183,10 @@ impl ConversationWiring {
 }
 
 fn send(
-    runtime: &RuntimeCommands,
+    runtime: &impl RuntimeSender,
     generation: u64,
     card: &str,
     action: ConversationAction,
 ) -> bool {
-    runtime
-        .send_at(
-            generation,
-            Command::Conversation {
-                card_id: card.into(),
-                action,
-            },
-        )
-        .is_ok()
+    runtime.send_conversation(generation, card, action)
 }

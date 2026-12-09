@@ -2,12 +2,13 @@ mod adapter;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
-pub mod dsh;
 mod controller;
+pub mod dsh;
 mod events;
 #[cfg(any(test, feature = "conversation-fake"))]
 pub mod fake;
 pub mod history;
+pub mod launch;
 pub mod provider;
 mod requests;
 mod state;

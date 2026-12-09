@@ -178,11 +178,7 @@ impl ConversationInput {
         self.sync_engine(engine);
     }
 
-    pub(super) fn fail_send(
-        &mut self,
-        engine: EngineState,
-        notice: Option<&'static str>,
-    ) -> bool {
+    pub(super) fn fail_send(&mut self, engine: EngineState, notice: Option<&'static str>) -> bool {
         if self.pending.take().is_none() {
             return false;
         }
@@ -223,11 +219,21 @@ pub(super) fn sync_editor(view: &mut ConversationView, cx: &mut Context<Conversa
 }
 
 fn active_intent(view: &ConversationView) -> Option<SendIntent> {
-    let running = matches!(view.engine, EngineState::Ready { root_running: true, .. });
+    let running = matches!(
+        view.engine,
+        EngineState::Ready {
+            root_running: true,
+            ..
+        }
+    );
     if let Some(profile) = view.provider {
         profile.send_intent(running).ok()
     } else {
-        Some(if running { SendIntent::QueueNext } else { SendIntent::NewTurn })
+        Some(if running {
+            SendIntent::QueueNext
+        } else {
+            SendIntent::NewTurn
+        })
     }
 }
 
@@ -237,7 +243,9 @@ pub(super) fn send(view: &mut ConversationView, cx: &mut Context<ConversationVie
         return;
     }
     let text = view.input.draft.read(cx).text.clone();
-    let Some(intent) = active_intent(view) else { return };
+    let Some(intent) = active_intent(view) else {
+        return;
+    };
     if view.provider.is_some() && matches!(engine, EngineState::Ready { waiting: true, .. }) {
         return;
     }
@@ -274,18 +282,31 @@ pub(super) fn render(
 ) -> Div {
     let key = format!("conversation-input:{:?}", cx.entity_id());
     let intent = active_intent(view);
-    let waiting = view.provider.is_some() && matches!(view.engine, EngineState::Ready { waiting: true, .. });
-    let send_enabled = intent.is_some() && !waiting
-        && view.input.available(view.engine, cx) && view.request_in_flight.is_none();
-    let busy_reason = view.provider.filter(|_| matches!(
-        view.engine, EngineState::Ready { root_running: true, waiting: false, .. }
-    )).map(|profile| {
-        if profile.active_input.is_none() {
-            format!("{} {}", profile.active_input_reason, profile.queue_reason)
-        } else {
-            profile.queue_reason.to_owned()
-        }
-    });
+    let waiting =
+        view.provider.is_some() && matches!(view.engine, EngineState::Ready { waiting: true, .. });
+    let send_enabled = intent.is_some()
+        && !waiting
+        && view.input.available(view.engine, cx)
+        && view.request_in_flight.is_none();
+    let busy_reason = view
+        .provider
+        .filter(|_| {
+            matches!(
+                view.engine,
+                EngineState::Ready {
+                    root_running: true,
+                    waiting: false,
+                    ..
+                }
+            )
+        })
+        .map(|profile| {
+            if profile.active_input.is_none() {
+                format!("{} {}", profile.active_input_reason, profile.queue_reason)
+            } else {
+                profile.queue_reason.to_owned()
+            }
+        });
     let engine_busy = matches!(view.engine, EngineState::Ready { idle: false, .. });
     let stop_enabled = engine_busy && !view.input.stopping;
     let conflict = view.input.conflict.then(|| {
@@ -334,14 +355,19 @@ pub(super) fn render(
         .small()
         .primary()
         .child(conversation_skin::label(
-            if intent == Some(SendIntent::SteerCurrent) { "补充到当前回合" } else { "发送" },
+            if intent == Some(SendIntent::SteerCurrent) {
+                "补充到当前回合"
+            } else {
+                "发送"
+            },
             if send_enabled {
-                colors.accent_text
+                conversation_skin::primary_button_foreground()
             } else {
                 colors.muted
             },
         ))
         .disabled(!send_enabled)
+        .text_color(conversation_skin::primary_button_text(colors))
         .on_click(cx.listener(|view, _, _, cx| send(view, cx)));
     let resume = (view.engine == EngineState::Stopped && view.retry.is_some()).then(|| {
         Button::new(("resume-conversation", cx.entity_id()))
@@ -457,7 +483,9 @@ pub(super) fn render(
                         .text_color(rgba(colors.muted))
                         .child(hint)
                         .children(busy_reason.map(|reason| {
-                            div().debug_selector(|| "conversation-active-input-reason".into()).child(reason)
+                            div()
+                                .debug_selector(|| "conversation-active-input-reason".into())
+                                .child(reason)
                         })),
                 )
                 .child(
@@ -470,15 +498,18 @@ pub(super) fn render(
                         })
                         .children(resume)
                         .when(intent.is_some(), |row| {
-                            row.child(div()
-                                .debug_selector(|| {
-                                    if intent == Some(SendIntent::SteerCurrent) {
-                                        "conversation-steer"
-                                    } else {
-                                        "conversation-send"
-                                    }.into()
-                                })
-                                .child(send_button))
+                            row.child(
+                                div()
+                                    .debug_selector(|| {
+                                        if intent == Some(SendIntent::SteerCurrent) {
+                                            "conversation-steer"
+                                        } else {
+                                            "conversation-send"
+                                        }
+                                        .into()
+                                    })
+                                    .child(send_button),
+                            )
                         }),
                 ),
         )

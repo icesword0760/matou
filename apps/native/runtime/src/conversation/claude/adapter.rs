@@ -19,12 +19,16 @@ use super::{
     protocol::{ClaudeInbound, ClaudeOutbound, decode_line},
     turn::{ClaudeStream, tool_results},
 };
+use crate::subscription_service::SessionSubscriptions;
 
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 128;
 
 pub struct ClaudeAdapter {
     launch: ClaudeLaunch,
+    // A managed Claude launch may hold account-router leases. Keep them alive
+    // for the complete adapter lifetime instead of dropping them after spawn.
+    _subscriptions: Option<SessionSubscriptions>,
     spec: StartSpec,
     startup_timeout: Duration,
     control_timeout: Duration,
@@ -62,8 +66,17 @@ impl ClaudeAdapter {
         );
 
     pub fn new(launch: ClaudeLaunch, spec: StartSpec) -> Self {
+        Self::new_with_subscriptions(launch, spec, None)
+    }
+
+    pub(crate) fn new_with_subscriptions(
+        launch: ClaudeLaunch,
+        spec: StartSpec,
+        subscriptions: Option<SessionSubscriptions>,
+    ) -> Self {
         Self {
             launch,
+            _subscriptions: subscriptions,
             spec,
             startup_timeout: Duration::from_secs(60),
             control_timeout: Duration::from_secs(2),

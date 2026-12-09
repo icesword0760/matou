@@ -260,6 +260,14 @@ fn run_provider_matrix(provider: ProviderId) {
     matrix.until("question acknowledgement", |view, _| {
         request_state(view, "demo-question") == Some(RequestState::Acknowledged)
     });
+    matrix.draw();
+    assert!(
+        matrix.view(|view, _| view
+            .pinned_request
+            .as_ref()
+            .is_none_or(|id| id.native_id != "demo-question")),
+        "answered question should collapse to its timeline summary"
+    );
     if provider == ProviderId::Codex {
         matrix.request("demo-form");
         matrix.click("conversation-question-cancel");
@@ -267,7 +275,6 @@ fn run_provider_matrix(provider: ProviderId) {
             request_state(view, "demo-form") == Some(RequestState::Cancelled)
         });
     }
-    matrix.click("conversation-request-close");
     matrix.until("idle after requests", |view, _| idle(view));
     println!(
         "{provider:?} questions/forms: single and multi-select submitted; per-request cancel policy verified"
@@ -307,7 +314,11 @@ fn run_provider_matrix(provider: ProviderId) {
     } else {
         let actions = (matrix.commands)();
         assert!(actions.iter().all(|command| !matches!(
-            command, Command::Conversation { action: ConversationAction::SubmitDraft { .. }, .. }
+            command,
+            Command::Conversation {
+                action: ConversationAction::SubmitDraft { .. },
+                ..
+            }
         )));
         matrix.pump();
         assert!(!matrix.view(|view, _| user_text(view, "运行中补充")));

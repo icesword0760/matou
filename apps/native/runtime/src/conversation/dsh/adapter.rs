@@ -6,9 +6,14 @@ use std::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{INITIALIZE, SESSION_EVENT, SESSION_PROMPT, SESSION_QUERY, SESSION_QUERY_COMPLETED,
-    SESSION_RESUME, SESSION_STATUS, SESSION_WAIT, SHUTDOWN, SUBAGENT_FINISHED, SUBAGENT_STARTED};
-use super::{launch::{DshLaunch, DshProcess, failure}, protocol::{DshInbound, DshOutbound, RequestId}};
+use super::{
+    INITIALIZE, SESSION_EVENT, SESSION_PROMPT, SESSION_QUERY, SESSION_QUERY_COMPLETED,
+    SESSION_RESUME, SESSION_STATUS, SESSION_WAIT, SHUTDOWN, SUBAGENT_FINISHED, SUBAGENT_STARTED,
+};
+use super::{
+    launch::{DshLaunch, DshProcess, failure},
+    protocol::{DshInbound, DshOutbound, RequestId},
+};
 use crate::conversation::{
     Adapter, AdapterError, ApprovalDecision, ApprovalOption, ApprovalOptionKind, CommandDescriptor,
     ConversationEvent, EventEnvelope, EventMeta, ProviderId, Question, QuestionAnswer,
@@ -32,7 +37,9 @@ struct PendingDshRequest {
 
 enum PendingDshKind {
     Approval,
-    Question { options: HashMap<String, HashMap<String, String>> },
+    Question {
+        options: HashMap<String, HashMap<String, String>>,
+    },
 }
 
 pub struct DshAdapter {
@@ -110,10 +117,18 @@ impl DshAdapter {
 
     fn connect(&mut self, expected: Option<&str>) -> Result<String, AdapterError> {
         if self.process.is_some() {
-            return Err(failure("already_running", "DSH SDK is already running", false));
+            return Err(failure(
+                "already_running",
+                "DSH SDK is already running",
+                false,
+            ));
         }
         if self.spec.provider != ProviderId::Dsh {
-            return Err(failure("wrong_identity", "DSH adapter received another provider", false));
+            return Err(failure(
+                "wrong_identity",
+                "DSH adapter received another provider",
+                false,
+            ));
         }
         if expected.is_some_and(|id| id.trim().is_empty()) {
             return Err(failure("invalid_session", "DSH session ID is empty", false));
@@ -153,7 +168,13 @@ impl DshAdapter {
             .cwd
             .to_str()
             .filter(|cwd| !cwd.trim().is_empty())
-            .ok_or_else(|| failure("invalid_cwd", "DSH requires a Unicode working directory", false))?;
+            .ok_or_else(|| {
+                failure(
+                    "invalid_cwd",
+                    "DSH requires a Unicode working directory",
+                    false,
+                )
+            })?;
         let initialization = self.rpc(
             INITIALIZE,
             json!({
@@ -192,10 +213,13 @@ impl DshAdapter {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<RequestId, AdapterError> {
-        self.next_rpc = self
-            .next_rpc
-            .checked_add(1)
-            .ok_or_else(|| failure("request_id_exhausted", "DSH RPC request ids exhausted", false))?;
+        self.next_rpc = self.next_rpc.checked_add(1).ok_or_else(|| {
+            failure(
+                "request_id_exhausted",
+                "DSH RPC request ids exhausted",
+                false,
+            )
+        })?;
         let id = RequestId::Number(self.next_rpc);
         self.write(&DshOutbound::Request {
             id: id.clone(),
@@ -217,7 +241,11 @@ impl DshAdapter {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(failure(timeout_code, format!("DSH {method} timed out"), true));
+                return Err(failure(
+                    timeout_code,
+                    format!("DSH {method} timed out"),
+                    true,
+                ));
             }
             let frame = match self.buffered.pop_front() {
                 Some(frame) => frame,
@@ -229,10 +257,18 @@ impl DshAdapter {
                 },
             };
             match frame {
-                DshInbound::Response { id: response_id, result, error } if response_id == id => {
+                DshInbound::Response {
+                    id: response_id,
+                    result,
+                    error,
+                } if response_id == id => {
                     if let Some(error) = error {
                         let message = error["message"].as_str().unwrap_or("DSH RPC rejected");
-                        return Err(failure("rpc_rejected", format!("{method}: {message}"), false));
+                        return Err(failure(
+                            "rpc_rejected",
+                            format!("{method}: {message}"),
+                            false,
+                        ));
                     }
                     return Ok(result.unwrap_or(Value::Null));
                 }
@@ -252,7 +288,8 @@ impl DshAdapter {
                 SUBAGENT_FINISHED => self.map_subagent_finished(params, method),
                 super::USER_QUESTION_CANCELLED => self.map_question_cancelled(params, method),
                 _ => {
-                    self.diagnostics.push_back(DshInbound::Notification { method, params });
+                    self.diagnostics
+                        .push_back(DshInbound::Notification { method, params });
                     Ok(())
                 }
             },
@@ -291,7 +328,11 @@ impl DshAdapter {
                 code: -32000,
                 message: "DSH request targets another session".into(),
             })?;
-            self.diagnostics.push_back(DshInbound::ServerRequest { id: wire_id, method, params });
+            self.diagnostics.push_back(DshInbound::ServerRequest {
+                id: wire_id,
+                method,
+                params,
+            });
             return Ok(());
         }
         match method.as_str() {
@@ -301,35 +342,67 @@ impl DshAdapter {
                     tool: params["toolName"].as_str().unwrap_or("DSH tool").into(),
                     input: params.clone(),
                     options: vec![
-                        ApprovalOption { id: "allowed-once".into(), label: "Allow once".into(), kind: ApprovalOptionKind::Allow },
-                        ApprovalOption { id: "rejected".into(), label: "Reject".into(), kind: ApprovalOptionKind::Deny },
-                        ApprovalOption { id: "cancelled".into(), label: "Cancel".into(), kind: ApprovalOptionKind::Cancel },
+                        ApprovalOption {
+                            id: "allowed-once".into(),
+                            label: "Allow once".into(),
+                            kind: ApprovalOptionKind::Allow,
+                        },
+                        ApprovalOption {
+                            id: "rejected".into(),
+                            label: "Reject".into(),
+                            kind: ApprovalOptionKind::Deny,
+                        },
+                        ApprovalOption {
+                            id: "cancelled".into(),
+                            label: "Cancel".into(),
+                            kind: ApprovalOptionKind::Cancel,
+                        },
                     ],
                     supports_updated_input: false,
                 }) else {
                     return Ok(());
                 };
-                self.pending.insert(request_id, PendingDshRequest { wire_id, meta, kind: PendingDshKind::Approval });
+                self.pending.insert(
+                    request_id,
+                    PendingDshRequest {
+                        wire_id,
+                        meta,
+                        kind: PendingDshKind::Approval,
+                    },
+                );
             }
             super::USER_QUESTION_ASK => {
                 let Some(raw_questions) = params["questions"].as_array() else {
-                    self.write(&DshOutbound::ErrorResponse { id: wire_id, code: -32602, message: "questions must be an array".into() })?;
+                    self.write(&DshOutbound::ErrorResponse {
+                        id: wire_id,
+                        code: -32602,
+                        message: "questions must be an array".into(),
+                    })?;
                     return Ok(());
                 };
                 let mut questions = Vec::with_capacity(raw_questions.len());
                 let mut option_map = HashMap::new();
                 for raw in raw_questions {
                     let Some(id) = raw["id"].as_str().filter(|id| !id.is_empty()) else {
-                        self.write(&DshOutbound::ErrorResponse { id: wire_id, code: -32602, message: "question id is required".into() })?;
+                        self.write(&DshOutbound::ErrorResponse {
+                            id: wire_id,
+                            code: -32602,
+                            message: "question id is required".into(),
+                        })?;
                         return Ok(());
                     };
                     let mut options = Vec::new();
                     let mut labels = HashMap::new();
                     for option in raw["options"].as_array().into_iter().flatten() {
-                        let Some(label) = option["label"].as_str() else { continue };
+                        let Some(label) = option["label"].as_str() else {
+                            continue;
+                        };
                         labels.insert(label.to_owned(), label.to_owned());
                         labels.insert(label.to_ascii_lowercase(), label.to_owned());
-                        options.push(QuestionOption { id: label.to_ascii_lowercase(), label: label.to_owned() });
+                        options.push(QuestionOption {
+                            id: label.to_ascii_lowercase(),
+                            label: label.to_owned(),
+                        });
                     }
                     option_map.insert(id.to_owned(), labels);
                     questions.push(Question {
@@ -348,23 +421,46 @@ impl DshAdapter {
                 }) else {
                     return Ok(());
                 };
-                self.pending.insert(request_id, PendingDshRequest { wire_id, meta, kind: PendingDshKind::Question { options: option_map } });
+                self.pending.insert(
+                    request_id,
+                    PendingDshRequest {
+                        wire_id,
+                        meta,
+                        kind: PendingDshKind::Question {
+                            options: option_map,
+                        },
+                    },
+                );
             }
             _ => {
-                self.write(&DshOutbound::ErrorResponse { id: wire_id.clone(), code: -32601, message: format!("unknown DSH request method {method}") })?;
-                self.diagnostics.push_back(DshInbound::ServerRequest { id: wire_id, method, params });
+                self.write(&DshOutbound::ErrorResponse {
+                    id: wire_id.clone(),
+                    code: -32601,
+                    message: format!("unknown DSH request method {method}"),
+                })?;
+                self.diagnostics.push_back(DshInbound::ServerRequest {
+                    id: wire_id,
+                    method,
+                    params,
+                });
             }
         }
         Ok(())
     }
 
-    fn map_question_cancelled(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
+    fn map_question_cancelled(
+        &mut self,
+        params: Value,
+        method: String,
+    ) -> Result<(), AdapterError> {
         let Some(request_id) = params["requestId"].as_str() else {
-            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            self.diagnostics
+                .push_back(DshInbound::Notification { method, params });
             return Ok(());
         };
         if self.pending.remove(request_id).is_none() {
-            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            self.diagnostics
+                .push_back(DshInbound::Notification { method, params });
             return Ok(());
         }
         self.emit(ConversationEvent::RequestResolved {
@@ -392,13 +488,15 @@ impl DshAdapter {
         }
         let event = &params["event"];
         let Some(kind) = event["type"].as_str() else {
-            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            self.diagnostics
+                .push_back(DshInbound::Notification { method, params });
             return Ok(());
         };
         let source_seq = event["seq"].as_u64().unwrap_or(0);
         if source_seq != 0 {
             if source_seq <= self.source_seq {
-                self.diagnostics.push_back(DshInbound::Notification { method, params });
+                self.diagnostics
+                    .push_back(DshInbound::Notification { method, params });
                 return Ok(());
             }
             self.source_seq = source_seq;
@@ -418,11 +516,26 @@ impl DshAdapter {
                     reason: turn_end_reason(data),
                 });
             }
-            "user/message" => self.emit_message(data, source_seq, crate::conversation::MessageRole::User),
-            "assistant/message" => self.emit_message(data, source_seq, crate::conversation::MessageRole::Assistant),
+            "user/message" => {
+                let role = if dsh_user_message(data) {
+                    crate::conversation::MessageRole::User
+                } else {
+                    // DSH uses the same wire event for user-visible text and
+                    // injected context. Keep the latter in the diagnostic
+                    // stream so it cannot become a user bubble in the UI.
+                    crate::conversation::MessageRole::System
+                };
+                self.emit_message(data, source_seq, role)
+            }
+            "assistant/message" => self.emit_message(
+                data,
+                source_seq,
+                crate::conversation::MessageRole::Assistant,
+            ),
             "tool/call" => {
                 let call_id = string_field(data, "callId", source_seq);
-                let input = data["arguments"].as_str()
+                let input = data["arguments"]
+                    .as_str()
                     .and_then(|raw| serde_json::from_str(raw).ok())
                     .unwrap_or_else(|| data["arguments"].clone());
                 self.emit(ConversationEvent::ToolStarted {
@@ -456,14 +569,24 @@ impl DshAdapter {
                     output: Some(message["content"].clone()),
                 });
             }
-            _ => self.diagnostics.push_back(DshInbound::Notification { method, params }),
+            _ => self
+                .diagnostics
+                .push_back(DshInbound::Notification { method, params }),
         }
         Ok(())
     }
 
-    fn emit_message(&mut self, data: &Value, source_seq: u64, role: crate::conversation::MessageRole) {
-        let text = content_text(&data["message"]["content"]);
-        let item_id = data["message"]["id"]
+    fn emit_message(
+        &mut self,
+        data: &Value,
+        source_seq: u64,
+        role: crate::conversation::MessageRole,
+    ) {
+        let message = data["message"]
+            .as_object()
+            .map_or(data, |_| &data["message"]);
+        let text = content_text(&message["content"]);
+        let item_id = message["id"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("dsh-event-{source_seq}"));
@@ -484,11 +607,9 @@ impl DshAdapter {
             return Ok(());
         }
         match params["status"].as_str() {
-            Some("running") if self.active_turn.is_none() => {
-                let turn_id = format!("dsh-status-{}", self.generation.unwrap_or(self.spec.generation));
-                self.active_turn = Some(turn_id.clone());
-                self.emit(ConversationEvent::TurnStarted { turn_id });
-            }
+            Some("running") => self
+                .diagnostics
+                .push_back(DshInbound::Notification { method, params }),
             Some("idle") => {
                 if let Some(turn_id) = self.active_turn.take() {
                     self.emit(ConversationEvent::TurnEnded {
@@ -497,7 +618,9 @@ impl DshAdapter {
                     });
                 }
             }
-            _ => self.diagnostics.push_back(DshInbound::Notification { method, params }),
+            _ => self
+                .diagnostics
+                .push_back(DshInbound::Notification { method, params }),
         }
         Ok(())
     }
@@ -507,7 +630,8 @@ impl DshAdapter {
             return Ok(());
         }
         let Some(text) = params["finalResponse"].as_str() else {
-            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            self.diagnostics
+                .push_back(DshInbound::Notification { method, params });
             return Ok(());
         };
         if text.is_empty() {
@@ -515,7 +639,10 @@ impl DshAdapter {
         }
         let command_id = params["commandId"].as_str().unwrap_or("query");
         self.emit(ConversationEvent::MessageDone {
-            turn_id: self.active_turn.clone().unwrap_or_else(|| format!("query-{command_id}")),
+            turn_id: self
+                .active_turn
+                .clone()
+                .unwrap_or_else(|| format!("query-{command_id}")),
             item_id: command_id.into(),
             role: crate::conversation::MessageRole::Assistant,
             text: text.into(),
@@ -525,20 +652,28 @@ impl DshAdapter {
 
     fn map_subagent_started(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
         if params["parentSessionId"].as_str() != self.session_id.as_deref() {
-            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            self.diagnostics
+                .push_back(DshInbound::Notification { method, params });
             return Ok(());
         }
-        let task_id = params["childSessionId"].as_str().unwrap_or("subagent").to_owned();
+        let task_id = params["childSessionId"]
+            .as_str()
+            .unwrap_or("subagent")
+            .to_owned();
         self.emit(ConversationEvent::BackgroundTaskStarted {
             task_id,
-            parent_turn_id: self.active_turn.clone().unwrap_or_else(|| "subagent".into()),
+            parent_turn_id: self
+                .active_turn
+                .clone()
+                .unwrap_or_else(|| "subagent".into()),
         });
         Ok(())
     }
 
     fn map_subagent_finished(&mut self, params: Value, method: String) -> Result<(), AdapterError> {
         if params["parentSessionId"].as_str() != self.session_id.as_deref() {
-            self.diagnostics.push_back(DshInbound::Notification { method, params });
+            self.diagnostics
+                .push_back(DshInbound::Notification { method, params });
             return Ok(());
         }
         let status = if params["status"].as_str() == Some("ok") {
@@ -549,7 +684,10 @@ impl DshAdapter {
             crate::conversation::ToolStatus::Failed
         };
         self.emit(ConversationEvent::BackgroundTaskEnded {
-            task_id: params["childSessionId"].as_str().unwrap_or("subagent").into(),
+            task_id: params["childSessionId"]
+                .as_str()
+                .unwrap_or("subagent")
+                .into(),
             status,
         });
         Ok(())
@@ -571,7 +709,11 @@ impl DshAdapter {
 
     pub fn query(&mut self, text: &str) -> Result<Value, AdapterError> {
         if text.trim().is_empty() {
-            return Err(failure("invalid_input", "DSH query requires non-empty input", false));
+            return Err(failure(
+                "invalid_input",
+                "DSH query requires non-empty input",
+                false,
+            ));
         }
         let command = text.split_whitespace().next().unwrap_or_default();
         if !SUPPORTED_COMMANDS.iter().any(|(name, _)| *name == command) {
@@ -638,7 +780,11 @@ impl Adapter for DshAdapter {
 
     fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
         if self.process.is_some() {
-            return Err(failure("already_running", "DSH SDK is already running", false));
+            return Err(failure(
+                "already_running",
+                "DSH SDK is already running",
+                false,
+            ));
         }
         self.spec = spec;
         self.generation = Some(self.spec.generation);
@@ -658,10 +804,16 @@ impl Adapter for DshAdapter {
 
     fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError> {
         if input.intent != SendIntent::NewTurn {
-            return Err(AdapterError::unsupported("DSH SDK has no steer or queue method"));
+            return Err(AdapterError::unsupported(
+                "DSH SDK has no steer or queue method",
+            ));
         }
         if input.text.trim().is_empty() {
-            return Err(failure("invalid_input", "DSH requires non-empty input", false));
+            return Err(failure(
+                "invalid_input",
+                "DSH requires non-empty input",
+                false,
+            ));
         }
         if !input.attachments.is_empty() {
             return Err(AdapterError::unsupported("DSH attachments"));
@@ -680,7 +832,11 @@ impl Adapter for DshAdapter {
             "prompt_timeout",
         )?;
         if result["messageId"].as_str().is_none_or(str::is_empty) {
-            return Err(failure("invalid_response", "DSH prompt omitted messageId", false));
+            return Err(failure(
+                "invalid_response",
+                "DSH prompt omitted messageId",
+                false,
+            ));
         }
         Ok(SendReceipt {
             accepted: true,
@@ -695,11 +851,19 @@ impl Adapter for DshAdapter {
         decision: ApprovalDecision,
     ) -> Result<(), AdapterError> {
         let Some(pending) = self.pending.remove(request_id) else {
-            return Err(failure("request_not_pending", "DSH approval is no longer pending", false));
+            return Err(failure(
+                "request_not_pending",
+                "DSH approval is no longer pending",
+                false,
+            ));
         };
         if pending.meta != *meta || !matches!(pending.kind, PendingDshKind::Approval) {
             self.pending.insert(request_id.into(), pending);
-            return Err(failure("request_not_pending", "DSH approval identity is stale", false));
+            return Err(failure(
+                "request_not_pending",
+                "DSH approval identity is stale",
+                false,
+            ));
         }
         let outcome = match decision {
             ApprovalDecision::Allow { .. } => "allowed-once",
@@ -714,7 +878,11 @@ impl Adapter for DshAdapter {
             request_id: request_id.into(),
             outcome: RequestOutcome::DeliveryUnknown,
         });
-        Err(failure("delivery_unknown", "DSH has no response acknowledgement", false))
+        Err(failure(
+            "delivery_unknown",
+            "DSH has no response acknowledgement",
+            false,
+        ))
     }
 
     fn answer_question(
@@ -724,32 +892,56 @@ impl Adapter for DshAdapter {
         answers: Vec<QuestionAnswer>,
     ) -> Result<(), AdapterError> {
         let Some(pending) = self.pending.remove(request_id) else {
-            return Err(failure("request_not_pending", "DSH question is no longer pending", false));
+            return Err(failure(
+                "request_not_pending",
+                "DSH question is no longer pending",
+                false,
+            ));
         };
         let PendingDshKind::Question { options } = &pending.kind else {
             self.pending.insert(request_id.into(), pending);
-            return Err(failure("wrong_request_kind", "DSH request is not a question", false));
+            return Err(failure(
+                "wrong_request_kind",
+                "DSH request is not a question",
+                false,
+            ));
         };
         if pending.meta != *meta || answers.len() != options.len() {
             self.pending.insert(request_id.into(), pending);
-            return Err(failure("invalid_answer", "DSH requires one answer for every question id", false));
+            return Err(failure(
+                "invalid_answer",
+                "DSH requires one answer for every question id",
+                false,
+            ));
         }
         let mut seen = std::collections::HashSet::new();
         let mut wire_answers = Vec::with_capacity(answers.len());
         for answer in answers {
             let Some(question_options) = options.get(&answer.question_id) else {
                 self.pending.insert(request_id.into(), pending);
-                return Err(failure("invalid_answer", "DSH answer contains an unknown question id", false));
+                return Err(failure(
+                    "invalid_answer",
+                    "DSH answer contains an unknown question id",
+                    false,
+                ));
             };
             if !seen.insert(answer.question_id.clone()) {
                 self.pending.insert(request_id.into(), pending);
-                return Err(failure("invalid_answer", "DSH answer repeats a question id", false));
+                return Err(failure(
+                    "invalid_answer",
+                    "DSH answer repeats a question id",
+                    false,
+                ));
             }
             let mut selected = Vec::new();
             for selected_id in answer.selected_option_ids {
                 let Some(label) = question_options.get(&selected_id) else {
                     self.pending.insert(request_id.into(), pending);
-                    return Err(failure("invalid_answer", "DSH answer contains an unknown option id", false));
+                    return Err(failure(
+                        "invalid_answer",
+                        "DSH answer contains an unknown option id",
+                        false,
+                    ));
                 };
                 selected.push(label.clone());
             }
@@ -767,16 +959,28 @@ impl Adapter for DshAdapter {
             request_id: request_id.into(),
             outcome: RequestOutcome::DeliveryUnknown,
         });
-        Err(failure("delivery_unknown", "DSH has no response acknowledgement", false))
+        Err(failure(
+            "delivery_unknown",
+            "DSH has no response acknowledgement",
+            false,
+        ))
     }
 
     fn cancel_question(&mut self, meta: &EventMeta, request_id: &str) -> Result<(), AdapterError> {
         let Some(pending) = self.pending.remove(request_id) else {
-            return Err(failure("request_not_pending", "DSH question is no longer pending", false));
+            return Err(failure(
+                "request_not_pending",
+                "DSH question is no longer pending",
+                false,
+            ));
         };
         if pending.meta != *meta || !matches!(pending.kind, PendingDshKind::Question { .. }) {
             self.pending.insert(request_id.into(), pending);
-            return Err(failure("request_not_pending", "DSH question identity is stale", false));
+            return Err(failure(
+                "request_not_pending",
+                "DSH question identity is stale",
+                false,
+            ));
         }
         self.write(&DshOutbound::Response {
             id: pending.wire_id,
@@ -786,7 +990,11 @@ impl Adapter for DshAdapter {
             request_id: request_id.into(),
             outcome: RequestOutcome::DeliveryUnknown,
         });
-        Err(failure("delivery_unknown", "DSH has no response acknowledgement", false))
+        Err(failure(
+            "delivery_unknown",
+            "DSH has no response acknowledgement",
+            false,
+        ))
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
@@ -804,16 +1012,25 @@ impl Adapter for DshAdapter {
     }
 
     fn set_model(&mut self, _model: &str) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("DSH model is fixed during initialize"))
+        Err(AdapterError::unsupported(
+            "DSH model is fixed during initialize",
+        ))
     }
 
     fn set_permission_mode(&mut self, _mode: &str) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("DSH permissions are controlled by approval requests"))
+        Err(AdapterError::unsupported(
+            "DSH permissions are controlled by approval requests",
+        ))
     }
 
     fn shutdown(&mut self) -> Result<(), AdapterError> {
         if self.process.is_some() && self.session_id.is_some() {
-            let _ = self.rpc(SHUTDOWN, Value::Null, self.control_timeout, "shutdown_timeout");
+            let _ = self.rpc(
+                SHUTDOWN,
+                Value::Null,
+                self.control_timeout,
+                "shutdown_timeout",
+            );
         }
         self.close_process()?;
         self.session_id = None;
@@ -901,4 +1118,10 @@ fn content_text(content: &Value) -> String {
             .join(""),
         _ => String::new(),
     }
+}
+
+fn dsh_user_message(data: &Value) -> bool {
+    let message = data["message"].as_object().map_or(data, |_| &data["message"]);
+    message["source"]["kind"].as_str() == Some("user")
+        || data["source"]["kind"].as_str() == Some("user")
 }

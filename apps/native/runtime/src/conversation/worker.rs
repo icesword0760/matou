@@ -10,8 +10,8 @@ use std::{
 
 use super::{
     Adapter, AdapterError, ApprovalDecision, ControllerError, ConversationEvent, EngineState,
-    EventEnvelope, EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendInput, SendIntent, SendReceipt,
-    StartSpec, SwitchTarget, controller::SessionController,
+    EventEnvelope, EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendInput, SendIntent,
+    SendReceipt, StartSpec, SwitchTarget, controller::SessionController,
 };
 
 const POLL_WAIT: Duration = Duration::from_millis(50);
@@ -86,17 +86,30 @@ impl WorkerHandle {
         &self,
         approved: Option<super::switching::SwitchActivity>,
         stop: bool,
-    ) -> Result<(Receiver<super::switching::SwitchActivity>, Option<SwitchDrain>), ControllerError> {
+    ) -> Result<
+        (
+            Receiver<super::switching::SwitchActivity>,
+            Option<SwitchDrain>,
+        ),
+        ControllerError,
+    > {
         let (reply, result) = mpsc::channel();
         let (handoff, drain) = if stop {
             let (sealed, drained) = mpsc::channel();
             let (close, release) = mpsc::channel();
-            (Some(WorkerDrain { sealed, release }), Some(SwitchDrain { drained, close }))
+            (
+                Some(WorkerDrain { sealed, release }),
+                Some(SwitchDrain { drained, close }),
+            )
         } else {
             (None, None)
         };
         self.commands
-            .send(WorkerRequest::PreflightStop { approved, handoff, reply })
+            .send(WorkerRequest::PreflightStop {
+                approved,
+                handoff,
+                reply,
+            })
             .map_err(|_| ControllerError::WorkerGone)?;
         Ok((result, drain))
     }
@@ -228,7 +241,11 @@ impl ConversationWorker {
                 }
                 self.publish_state();
             }
-            WorkerRequest::PreflightStop { approved, handoff, reply } => {
+            WorkerRequest::PreflightStop {
+                approved,
+                handoff,
+                reply,
+            } => {
                 for _ in 0..4 {
                     if !self.controller.can_poll() || !self.poll(Duration::ZERO) {
                         break;
@@ -236,7 +253,8 @@ impl ConversationWorker {
                 }
                 let activity = self.controller.switch_activity();
                 if let Some(handoff) = handoff
-                    && (!(activity.pending || activity.running) || approved.as_ref() == Some(&activity))
+                    && (!(activity.pending || activity.running)
+                        || approved.as_ref() == Some(&activity))
                 {
                     self.begin_stop_inner(Some(handoff));
                 }
@@ -451,7 +469,8 @@ impl ConversationWorker {
                 if let Some((events, release)) = drained {
                     let batch = adapter.poll(Duration::ZERO);
                     let _ = events.send(batch);
-                    let _ = release.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                    let _ =
+                        release.recv_timeout(deadline.saturating_duration_since(Instant::now()));
                 }
                 let shutdown = adapter.shutdown();
                 let _ = completion_tx.send(StopResult {
@@ -510,11 +529,12 @@ impl ConversationWorker {
         let provider_unconfirmed = self.controller.provider() == ProviderId::Antigravity
             && matches!(&result, Ok(result) if matches!(&result.interrupt,
                 Err(error) if error.code == "stop_unconfirmed"));
-        let timed_out = provider_unconfirmed || match &result {
-            Ok(result) => result.finished > stop.deadline || result.shutdown.is_err(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => true,
-            Err(mpsc::RecvTimeoutError::Timeout) => Instant::now() >= stop.deadline,
-        };
+        let timed_out = provider_unconfirmed
+            || match &result {
+                Ok(result) => result.finished > stop.deadline || result.shutdown.is_err(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => true,
+                Err(mpsc::RecvTimeoutError::Timeout) => Instant::now() >= stop.deadline,
+            };
         if timed_out && !stop.timed_out {
             stop.timed_out = true;
             self.controller.miss_stop_deadline();
@@ -618,7 +638,6 @@ impl Drop for CardOwner {
     }
 }
 
-
 #[cfg(test)]
 mod checked_send_tests {
     use super::*;
@@ -632,42 +651,64 @@ mod checked_send_tests {
         let fake = FakeAdapter::scripted(Vec::new());
         let calls = fake.calls();
         let inject = fake.event_sender();
-        let (worker, events) = ConversationWorker::spawn(card_id.into(), ProviderId::Codex, Box::new(fake));
-        worker.send_command(WorkerCommand::Start(StartSpec {
-            provider: ProviderId::Codex,
-            card_id: card_id.into(),
-            generation: 0,
-            cwd: std::env::current_dir().unwrap(),
-        })).unwrap();
+        let (worker, events) =
+            ConversationWorker::spawn(card_id.into(), ProviderId::Codex, Box::new(fake));
+        worker
+            .send_command(WorkerCommand::Start(StartSpec {
+                provider: ProviderId::Codex,
+                card_id: card_id.into(),
+                generation: 0,
+                cwd: std::env::current_dir().unwrap(),
+            }))
+            .unwrap();
         let meta = loop {
-            if let WorkerEvent::Envelope(EventEnvelope { meta, event: ConversationEvent::Ready }) =
-                events.recv_timeout(Duration::from_secs(2)).unwrap()
+            if let WorkerEvent::Envelope(EventEnvelope {
+                meta,
+                event: ConversationEvent::Ready,
+            }) = events.recv_timeout(Duration::from_secs(2)).unwrap()
             {
                 break meta;
             }
         };
         let send = |generation, intent| {
-            worker.send_checked(generation, SendInput {
-                text: "checked draft".into(),
-                attachments: Vec::new(),
-                intent,
-            }).unwrap().recv_timeout(Duration::from_secs(2)).unwrap()
+            worker
+                .send_checked(
+                    generation,
+                    SendInput {
+                        text: "checked draft".into(),
+                        attachments: Vec::new(),
+                        intent,
+                    },
+                )
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
         };
 
         assert!(matches!(
             send(meta.generation, SendIntent::SteerCurrent),
-            Err(ControllerError::NotReady(EngineState::Ready { root_running: false, .. }))
+            Err(ControllerError::NotReady(EngineState::Ready {
+                root_running: false,
+                ..
+            }))
         ));
         assert_eq!(
-            send(meta.generation, SendIntent::NewTurn).unwrap().destination,
+            send(meta.generation, SendIntent::NewTurn)
+                .unwrap()
+                .destination,
             SendDestination::NewTurn
         );
         assert!(matches!(
             send(meta.generation, SendIntent::NewTurn),
-            Err(ControllerError::NotReady(EngineState::Ready { root_running: true, .. }))
+            Err(ControllerError::NotReady(EngineState::Ready {
+                root_running: true,
+                ..
+            }))
         ));
         assert_eq!(
-            send(meta.generation, SendIntent::SteerCurrent).unwrap().destination,
+            send(meta.generation, SendIntent::SteerCurrent)
+                .unwrap()
+                .destination,
             SendDestination::CurrentTurn
         );
         assert!(matches!(
@@ -675,30 +716,43 @@ mod checked_send_tests {
             Err(ControllerError::Adapter(error)) if error.code == "unsupported"
         ));
 
-        inject.send(EventEnvelope {
-            meta: EventMeta { sequence: 100, ..meta.clone() },
-            event: ConversationEvent::ApprovalRequested {
-                request_id: "pending".into(),
-                tool: "check".into(),
-                input: serde_json::Value::Null,
-                options: vec![ApprovalOption {
-                    id: "allow".into(),
-                    label: "Allow".into(),
-                    kind: ApprovalOptionKind::Allow,
-                }],
-                supports_updated_input: false,
-            },
-        }).unwrap();
+        inject
+            .send(EventEnvelope {
+                meta: EventMeta {
+                    sequence: 100,
+                    ..meta.clone()
+                },
+                event: ConversationEvent::ApprovalRequested {
+                    request_id: "pending".into(),
+                    tool: "check".into(),
+                    input: serde_json::Value::Null,
+                    options: vec![ApprovalOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: ApprovalOptionKind::Allow,
+                    }],
+                    supports_updated_input: false,
+                },
+            })
+            .unwrap();
         assert!(matches!(
             send(meta.generation, SendIntent::SteerCurrent),
-            Err(ControllerError::NotReady(EngineState::Ready { waiting: true, .. }))
+            Err(ControllerError::NotReady(EngineState::Ready {
+                waiting: true,
+                ..
+            }))
         ));
         assert_eq!(
             send(meta.generation + 1, SendIntent::SteerCurrent),
             Err(ControllerError::StaleGeneration)
         );
         let log = calls.lock().unwrap();
-        assert_eq!(log.sent.iter().map(|input| input.intent).collect::<Vec<_>>(),
-                   [SendIntent::NewTurn, SendIntent::SteerCurrent]);
+        assert_eq!(
+            log.sent
+                .iter()
+                .map(|input| input.intent)
+                .collect::<Vec<_>>(),
+            [SendIntent::NewTurn, SendIntent::SteerCurrent]
+        );
     }
 }

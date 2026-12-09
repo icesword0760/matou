@@ -1,0 +1,531 @@
+//! Provider launch preparation for headless conversation adapters.
+//!
+//! Terminal launches and conversation launches share provider configuration, cwd
+//! validation, and environment cleanup. Their final argv differs because the
+//! conversation adapters recover sessions through their protocols.
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use agent_client_protocol::{AcpAgent, AcpAgentConfig};
+use anyhow::Result;
+use matou_native_core::sessions::ProviderBinding;
+
+use crate::{
+    antigravity_launch::{self, LaunchInput, LaunchMode, PermissionMode},
+    codex_resume,
+    conversation::{AdapterError, ProviderId},
+    dsh_launch::{self, DshLaunchInput},
+    host,
+    subscription_service::SessionSubscriptions,
+};
+
+use super::{
+    Adapter, StartSpec,
+    antigravity::AntigravityAdapter,
+    claude::{ClaudeAdapter, ClaudeLaunch},
+    codex::{CodexAdapter, CodexLaunch},
+    dsh::{DshAdapter, DshLaunch},
+};
+
+/// Inputs needed to prepare one card's provider process.
+pub struct ConversationLaunchInput {
+    pub data_root: PathBuf,
+    pub cwd: PathBuf,
+    pub provider: ProviderId,
+    pub binding: Option<ProviderBinding>,
+    pub identity: Option<String>,
+    pub environment: BTreeMap<OsString, OsString>,
+    pub(crate) subscriptions: Option<Arc<crate::subscription_service::SubscriptionService>>,
+    pub antigravity_home: Option<PathBuf>,
+    pub dsh_session_root: Option<PathBuf>,
+}
+
+/// Opaque holder for the managed Claude account-router lease.
+pub struct ClaudeSubscriptionLease(SessionSubscriptions);
+
+impl ClaudeSubscriptionLease {
+    fn new(subscriptions: SessionSubscriptions) -> Self {
+        Self(subscriptions)
+    }
+
+    fn into_inner(self) -> SessionSubscriptions {
+        self.0
+    }
+}
+
+impl ConversationLaunchInput {
+    pub fn new(
+        data_root: impl Into<PathBuf>,
+        cwd: impl Into<PathBuf>,
+        provider: ProviderId,
+    ) -> Self {
+        Self {
+            data_root: data_root.into(),
+            cwd: cwd.into(),
+            provider,
+            binding: None,
+            identity: None,
+            environment: std::env::vars_os().collect(),
+            subscriptions: None,
+            antigravity_home: None,
+            dsh_session_root: None,
+        }
+    }
+}
+
+/// The prepared process configuration. A plan owns any Claude subscription
+/// lease until the adapter is shut down.
+pub enum ConversationLaunchPlan {
+    Claude {
+        launch: ClaudeLaunch,
+        subscriptions: Option<ClaudeSubscriptionLease>,
+        resume_id: Option<String>,
+    },
+    Codex {
+        launch: CodexLaunch,
+        resume_id: Option<String>,
+    },
+    Antigravity {
+        agent: AcpAgentConfig,
+        executable: PathBuf,
+        args: Vec<OsString>,
+        environment: BTreeMap<OsString, OsString>,
+        limitations: Vec<String>,
+        resume_id: Option<String>,
+    },
+    Dsh {
+        launch: DshLaunch,
+        resume_id: Option<String>,
+    },
+}
+
+impl ConversationLaunchPlan {
+    pub fn provider(&self) -> ProviderId {
+        match self {
+            Self::Claude { .. } => ProviderId::Claude,
+            Self::Codex { .. } => ProviderId::Codex,
+            Self::Antigravity { .. } => ProviderId::Antigravity,
+            Self::Dsh { .. } => ProviderId::Dsh,
+        }
+    }
+
+    pub fn resume_id(&self) -> Option<&str> {
+        match self {
+            Self::Claude { resume_id, .. }
+            | Self::Codex { resume_id, .. }
+            | Self::Antigravity { resume_id, .. }
+            | Self::Dsh { resume_id, .. } => resume_id.as_deref(),
+        }
+    }
+
+    pub fn executable(&self) -> &Path {
+        match self {
+            Self::Claude { launch, .. } => &launch.executable,
+            Self::Codex { launch, .. } => &launch.executable,
+            Self::Antigravity { executable, .. } => executable,
+            Self::Dsh { launch, .. } => &launch.executable,
+        }
+    }
+
+    pub fn args(&self) -> Vec<OsString> {
+        match self {
+            Self::Claude { launch, .. } => launch.args.clone(),
+            Self::Codex { launch, .. } => launch.args.clone(),
+            Self::Antigravity { args, .. } => args.clone(),
+            Self::Dsh { launch, .. } => launch.args.clone(),
+        }
+    }
+
+    pub fn environment(&self) -> BTreeMap<OsString, OsString> {
+        match self {
+            Self::Claude { launch, .. } => launch.env.clone(),
+            Self::Codex { launch, .. } => launch.env.clone(),
+            Self::Antigravity { environment, .. } => environment.clone(),
+            Self::Dsh { launch, .. } => launch.env.clone(),
+        }
+    }
+
+    pub fn limitations(&self) -> &[String] {
+        match self {
+            Self::Antigravity { limitations, .. } => limitations,
+            _ => &[],
+        }
+    }
+
+    /// Metadata captured with a conversation run so the terminal handoff can
+    /// reconstruct the same provider identity and launch choices.
+    pub fn binding_metadata(&self, cwd: &Path) -> serde_json::Value {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("cwd".into(), cwd.to_string_lossy().into_owned().into());
+        match self {
+            Self::Dsh { launch, .. } => {
+                metadata.insert("provider".into(), launch.provider.clone().into());
+                metadata.insert("model".into(), launch.model.clone().into());
+            }
+            Self::Antigravity { args, .. } => {
+                if let Some(model) = flag_value(args, "--model") {
+                    metadata.insert("model".into(), model.into());
+                }
+                metadata.insert("permissionMode".into(), "default".into());
+            }
+            Self::Claude { .. } | Self::Codex { .. } => {}
+        }
+        serde_json::Value::Object(metadata)
+    }
+}
+
+fn flag_value(args: &[OsString], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == OsString::from(flag))
+        .map(|pair| pair[1].to_string_lossy().into_owned())
+}
+
+/// Prepare a provider plan without starting a process.
+pub fn prepare(input: ConversationLaunchInput) -> Result<ConversationLaunchPlan, AdapterError> {
+    validate_input(&input)?;
+    let resume_id = input
+        .binding
+        .as_ref()
+        .filter(|binding| binding.resumable)
+        .map(|binding| binding.provider_session_id.clone())
+        .or_else(|| input.identity.clone());
+
+    match input.provider {
+        ProviderId::Claude => prepare_claude(input, resume_id),
+        ProviderId::Codex => prepare_codex(input, resume_id),
+        ProviderId::Antigravity => prepare_antigravity(input, resume_id),
+        ProviderId::Dsh => prepare_dsh(input, resume_id),
+    }
+}
+
+fn validate_input(input: &ConversationLaunchInput) -> Result<(), AdapterError> {
+    if !input.cwd.is_dir() {
+        return Err(error("cwd_unavailable", "工作目录不可用", true));
+    }
+    if let Some(identity) = input.identity.as_deref()
+        && identity.trim().is_empty()
+    {
+        return Err(error("session_id_mismatch", "会话身份为空", false));
+    }
+    if let Some(binding) = &input.binding {
+        if binding.provider_session_id.trim().is_empty() {
+            return Err(error("session_id_mismatch", "绑定的会话身份为空", false));
+        }
+        if input
+            .identity
+            .as_deref()
+            .is_some_and(|id| id != binding.provider_session_id)
+        {
+            return Err(error(
+                "session_id_mismatch",
+                "卡片身份与 provider 会话身份不一致",
+                false,
+            ));
+        }
+        let expected_kind = match input.provider {
+            ProviderId::Claude => "claude-code",
+            ProviderId::Codex => "codex",
+            ProviderId::Antigravity => "antigravity",
+            ProviderId::Dsh => "dsh",
+        };
+        if binding.metadata["provider"]
+            .as_str()
+            .is_some_and(|kind| kind != expected_kind)
+        {
+            return Err(error(
+                "provider_mismatch",
+                "绑定的 provider 与卡片不一致",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_claude(
+    input: ConversationLaunchInput,
+    resume_id: Option<String>,
+) -> Result<ConversationLaunchPlan, AdapterError> {
+    let binding_metadata = input
+        .binding
+        .as_ref()
+        .map(|binding| binding.metadata.clone())
+        .unwrap_or(serde_json::Value::Null);
+    let preferences = host::load_role_preferences(&input.data_root);
+    let catalog = host::native_role_catalog();
+    let target = if let Some(id) = resume_id.as_deref() {
+        Some(matou_native_core::provider_launch::ClaudeTarget::Restart {
+            resume_id: Some(id),
+            remembered: false,
+            preferences: &preferences,
+            native_catalog: &|| catalog.clone(),
+        })
+    } else {
+        Some(matou_native_core::provider_launch::ClaudeTarget::New {
+            assignments: Some(&preferences.assignments),
+            budget_preferences: Some((&preferences, &|| catalog.clone())),
+            infer_unmatched_role: true,
+        })
+    };
+    let launch = matou_native_core::provider_launch::prepare_managed_claude_launch(
+        &input.data_root,
+        &input.cwd,
+        &binding_metadata,
+        target,
+        input.environment,
+        80,
+        24,
+    )
+    .map_err(|error| classify_provider_error("Claude", error))?;
+    let prepared = match input.subscriptions {
+        Some(service) => service
+            .prepare_session(launch, &preferences)
+            .map_err(|error| classify_provider_error("Claude", error))?,
+        None => launch.into(),
+    };
+    let mut args = prepared.launch.launch.argv;
+    remove_resume_args(&mut args);
+    let launch = ClaudeLaunch {
+        executable: prepared.launch.launch.executable,
+        args: args.into_iter().map(OsString::from).collect(),
+        env: prepared.launch.launch.env,
+        inherit_env: true,
+    };
+    Ok(ConversationLaunchPlan::Claude {
+        launch,
+        subscriptions: prepared.subscriptions.map(ClaudeSubscriptionLease::new),
+        resume_id,
+    })
+}
+
+fn prepare_codex(
+    input: ConversationLaunchInput,
+    resume_id: Option<String>,
+) -> Result<ConversationLaunchPlan, AdapterError> {
+    let resumable = resume_id.is_some();
+    let launch = codex_resume::prepare(
+        &input.data_root,
+        &input.cwd,
+        input.binding.as_ref(),
+        !resumable,
+        input.environment,
+        80,
+        24,
+    )
+    .map_err(|error| classify_provider_error("Codex", error))?
+    .0;
+    Ok(ConversationLaunchPlan::Codex {
+        launch: CodexLaunch {
+            executable: launch.launch.executable,
+            args: launch.launch.argv.into_iter().map(OsString::from).collect(),
+            env: launch.launch.env,
+            inherit_env: true,
+        },
+        resume_id,
+    })
+}
+
+fn prepare_antigravity(
+    input: ConversationLaunchInput,
+    resume_id: Option<String>,
+) -> Result<ConversationLaunchPlan, AdapterError> {
+    let mut environment = input.environment;
+    if let Some(home) = input.antigravity_home.as_deref() {
+        antigravity_launch::prepare_environment(home, &mut environment)
+            .map_err(|error| classify_provider_error("Antigravity", error))?;
+    }
+    let permission = input
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.metadata["permissionMode"].as_str())
+        .map(PermissionMode::from_saved)
+        .unwrap_or_default();
+    let model = input
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.metadata["model"].as_str());
+    let plan = antigravity_launch::prepare_acp(LaunchInput {
+        cwd: &input.cwd,
+        settings_path: None,
+        model,
+        permission,
+        mode: LaunchMode::Fresh,
+        inherited_environment: environment,
+        run_environment: BTreeMap::new(),
+    })
+    .map_err(|error| classify_provider_error("Antigravity", error))?;
+    let mut args = plan.argv.clone();
+    append_acp_binding_args(
+        &mut args,
+        input.binding.as_ref().map(|binding| &binding.metadata),
+    );
+    let agent = AcpAgentConfig::new(plan.executable.clone())
+        .args(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+        .envs(plan.environment.iter().map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        }));
+    Ok(ConversationLaunchPlan::Antigravity {
+        agent,
+        executable: plan.executable,
+        args,
+        environment: plan.environment,
+        limitations: plan.limitations,
+        resume_id,
+    })
+}
+
+fn append_acp_binding_args(args: &mut Vec<OsString>, metadata: Option<&serde_json::Value>) {
+    let Some(metadata) = metadata else { return };
+    for (key, flag) in [
+        ("agent", "--agent"),
+        ("appDataDir", "--app-data-dir"),
+        ("cliLogFile", "--cli_log_file"),
+        ("logFile", "--log-file"),
+    ] {
+        if let Some(value) = metadata[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+        {
+            args.extend([flag.into(), value.into()]);
+        }
+    }
+    if let Some(values) = metadata["addDirs"].as_array() {
+        for value in values
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            args.extend(["--add-dir".into(), value.into()]);
+        }
+    }
+}
+
+fn prepare_dsh(
+    input: ConversationLaunchInput,
+    resume_id: Option<String>,
+) -> Result<ConversationLaunchPlan, AdapterError> {
+    let mut environment = input.environment;
+    if let Some(root) = input.dsh_session_root.as_deref() {
+        environment.insert("DSH_TUI_SESSION_ROOT".into(), root.as_os_str().to_owned());
+    }
+    let plan = dsh_launch::prepare(DshLaunchInput {
+        cwd: &input.cwd,
+        patch_path: None,
+        resume_session_id: None,
+        inherited_environment: environment,
+        run_environment: BTreeMap::new(),
+    })
+    .map_err(|error| classify_provider_error("DSH", error))?;
+    Ok(ConversationLaunchPlan::Dsh {
+        launch: DshLaunch {
+            executable: plan.executable,
+            args: vec!["--profile".into(), "sdk".into()],
+            env: plan.environment,
+            inherit_env: false,
+            provider: "deepseek-official".into(),
+            model: "deepseek-chat".into(),
+        },
+        resume_id,
+    })
+}
+
+fn remove_resume_args(args: &mut Vec<String>) {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--resume" {
+            args.drain(index..=usize::min(index + 1, args.len() - 1));
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn error(code: &str, message: impl Into<String>, retryable: bool) -> AdapterError {
+    AdapterError {
+        code: code.into(),
+        message: message.into(),
+        retryable,
+    }
+}
+
+fn classify_provider_error(provider: &str, source: anyhow::Error) -> AdapterError {
+    let detail = sanitize_error_detail(&source.to_string());
+    let lower = detail.to_ascii_lowercase();
+    let code = if lower.contains("working directory") || lower.contains("cwd") {
+        "cwd_unavailable"
+    } else if lower.contains("account")
+        || lower.contains("subscription")
+        || lower.contains("route")
+        || lower.contains("provider configuration")
+    {
+        "account_route_unavailable"
+    } else if lower.contains("session") || lower.contains("conversation id") {
+        "session_id_mismatch"
+    } else {
+        "provider_unavailable"
+    };
+    self::error(
+        code,
+        format!("{provider} 启动准备失败：{detail}"),
+        code != "session_id_mismatch",
+    )
+}
+
+fn sanitize_error_detail(detail: &str) -> String {
+    let mut result = detail.lines().next().unwrap_or("未知原因").to_owned();
+    for marker in [
+        "Authorization:",
+        "authorization:",
+        "apiKey=",
+        "api_key=",
+        "token=",
+    ] {
+        if let Some(index) = result.find(marker) {
+            result.truncate(index + marker.len());
+            result.push_str("[已隐藏]");
+        }
+    }
+    if result.len() > 240 {
+        result.truncate(240);
+        result.push('…');
+    }
+    result
+}
+
+/// Construct an adapter while retaining all resources held by its plan.
+pub fn adapter(
+    plan: ConversationLaunchPlan,
+    spec: StartSpec,
+) -> Result<Box<dyn Adapter>, AdapterError> {
+    if plan.provider() != spec.provider {
+        return Err(error(
+            "provider_mismatch",
+            "启动计划与卡片 provider 不一致",
+            false,
+        ));
+    }
+    Ok(match plan {
+        ConversationLaunchPlan::Claude {
+            launch,
+            subscriptions,
+            ..
+        } => Box::new(ClaudeAdapter::new_with_subscriptions(
+            launch,
+            spec,
+            subscriptions.map(ClaudeSubscriptionLease::into_inner),
+        )),
+        ConversationLaunchPlan::Codex { launch, .. } => Box::new(CodexAdapter::new(launch, spec)),
+        ConversationLaunchPlan::Antigravity { agent, .. } => {
+            Box::new(AntigravityAdapter::new(AcpAgent::new(agent), spec))
+        }
+        ConversationLaunchPlan::Dsh { launch, .. } => Box::new(DshAdapter::new(launch, spec)),
+    })
+}
