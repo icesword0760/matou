@@ -25,7 +25,7 @@ Windows 机器直连 Anthropic / Google / OpenAI 均为地区受限。为完成�
 | --- | --- | --- |
 | Claude Code 2.1.337 | `claude -p "reply ok only"` → `ok`；会话界面内发消息、回 `ok` 成功 | `send-162336.png` |
 | Codex CLI 0.169.1 | `codex exec` → 正常回复；工具调用创建 `codex-tool-ok.txt` 内容 `hi` | 终端输出 `FILE=hi` |
-| Antigravity CLI 1.5.27 | `agy -p` → `ok`；工具调用创建 `agy-tool-ok.txt` 内容 `hi` | 终端输出 `FILE=hi` |
+| Antigravity CLI 1.5.27 | `agy -p` → `ok`；工具调用创建 `agy-tool-ok.txt` 内容 `hi`；`agy acp` initialize / session/new / session/prompt 全链路返回 `ok`（stopReason=end_turn） | 终端输出 `FILE=hi`；ACP 冒烟 `PROMPT_RESULT={"stopReason":"end_turn"...}` |
 | DSH 0.2.2-rc.5 | `dsh --profile sdk` initialize 成功 | 前序冒烟报告 |
 
 Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_KEY` + `GOOGLE_GEMINI_BASE_URL` 指向本地网关；本地网关把 `gemini-*` 模型别名映射到 DeepSeek。TUI 顶部显示 `Gemini API key / Gemini 3.1 Pro (Low)`，实际请求落到 DeepSeek。
