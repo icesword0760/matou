@@ -2176,9 +2176,37 @@ impl ShellOwner {
                 record = ConversationModeRecord::load(root, card_id)?;
             }
             let mut updates = vec![ConversationUpdate::Mode(mode)];
+            if mode == ConversationMode::Terminal
+                && !record.switching
+                && matches!(record.switch_failure, Some(SwitchError::StopUnconfirmed))
+            {
+                record.switch_failure = None;
+                record.save(root, card_id)?;
+                return Ok(updates);
+            }
             if let Some(error) = record.switch_error() {
                 self.switch_blocked.insert(card_id.into());
-                if let Some(draft) = record.draft {
+                if mode == ConversationMode::Conversation {
+                    self.conversation_modes.insert(card_id.into());
+                    let saved_draft = record.draft.clone().unwrap_or_default();
+                    match self.conversation_card(root, card_id) {
+                        Ok(card) => {
+                            updates.push(ConversationUpdate::Draft(
+                                record.draft.unwrap_or(card.draft.clone()),
+                            ));
+                            updates.push(ConversationUpdate::State(card.state));
+                        }
+                        Err(error) => {
+                            // Keep recovery actionable even when the provider
+                            // worker cannot be rebuilt in this process.
+                            updates.push(ConversationUpdate::Draft(saved_draft));
+                            updates.push(ConversationUpdate::Error {
+                                code: "CONVERSATION_RESTORE_FAILED".into(),
+                                message: format!("{error:#}"),
+                            });
+                        }
+                    }
+                } else if let Some(draft) = record.draft {
                     updates.push(ConversationUpdate::Draft(draft));
                 }
                 updates.push(ConversationUpdate::SwitchFailed(error));
@@ -6496,19 +6524,42 @@ impl ShellOwner {
         #[cfg(any(unix, windows))]
         let alias_input = is_shell.then(|| ShellInput::with_shell_environment(&options.launch));
         #[cfg(windows)]
-        if !is_shell && crate::codex_launch::is_batch(&options.launch.executable) {
-            let runtime = std::env::current_exe()?;
-            let batch = options
-                .launch
-                .executable
-                .to_str()
-                .context("Agent command path is not UTF-8")?
-                .to_owned();
-            options.launch.executable = runtime;
-            options
-                .launch
-                .argv
-                .splice(0..0, ["--agent-batch".to_owned(), batch]);
+        if !is_shell {
+            let batch = crate::codex_launch::is_batch(&options.launch.executable);
+            if profile == LaunchProfile::Codex
+                && let Some(length) = crate::codex_launch::codex_command_line_over_budget(
+                    &options.launch.executable,
+                    &options.launch.argv,
+                    batch,
+                )
+            {
+                let reason = if batch {
+                    format!(
+                        "Codex 启动参数过长（Windows 批处理命令行上限 8191 字符，实际 {length} UTF-16 单元）"
+                    )
+                } else {
+                    format!(
+                        "Codex 启动参数过长（Windows 原生命令行上限 32767 字符，实际 {length} UTF-16 单元）"
+                    )
+                };
+                return Err(anyhow::anyhow!(
+                    "{reason}"
+                ));
+            }
+            if batch {
+                let runtime = std::env::current_exe()?;
+                let batch = options
+                    .launch
+                    .executable
+                    .to_str()
+                    .context("Agent command path is not UTF-8")?
+                    .to_owned();
+                options.launch.executable = runtime;
+                options
+                    .launch
+                    .argv
+                    .splice(0..0, ["--agent-batch".to_owned(), batch]);
+            }
         }
         let backfill_root = conversation_backfill
             .as_ref()
@@ -10501,7 +10552,7 @@ mod interrupted_switch_recovery_tests {
     }
 
     #[test]
-    fn startup_recovery_clears_stale_terminal_switch_and_allows_relaunch_and_cleanup() -> Result<()>
+    fn startup_recovery_clears_stale_terminal_switch_and_allows_terminal_input() -> Result<()>
     {
         let root = tempfile::tempdir()?;
         let card_id = "card-terminal-interrupted";
@@ -10522,12 +10573,12 @@ mod interrupted_switch_recovery_tests {
 
         let record = ConversationModeRecord::load(root.path(), card_id)?;
         assert!(!record.switching);
-        assert_eq!(record.switch_failure, Some(SwitchError::StopUnconfirmed));
+        assert_eq!(record.switch_failure, None);
 
         // After recovery, a Terminal-mode card is no longer excluded from terminal launch.
         assert!(!owner.suppress_terminal_launch(root.path(), card_id));
 
-        // Inspect still surfaces StopUnconfirmed so the UI offers retry/history.
+        // Inspect reports the restored terminal mode without a failure banner.
         owner.conversation_action(root.path(), card_id, ConversationAction::Inspect);
         let inspect_updates: Vec<_> = owner
             .pending
@@ -10546,14 +10597,29 @@ mod interrupted_switch_recovery_tests {
                 ConversationUpdate::Mode(ConversationMode::Terminal)
             ))
         );
-        assert!(inspect_updates.iter().any(|update| matches!(
-            update,
-            ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed)
-        )));
+        assert!(!inspect_updates
+            .iter()
+            .any(|update| matches!(update, ConversationUpdate::SwitchFailed(_))));
+        assert!(!owner.suppress_terminal_write(card_id));
+        Ok(())
+    }
 
-        // Retrying cleanup clears the persisted failure and unblocks the card.
-        owner.conversation_action(root.path(), card_id, ConversationAction::RetrySwitchCleanup);
-        let cleanup_updates: Vec<_> = owner
+    #[test]
+    fn inspect_clears_legacy_terminal_stop_unconfirmed_marker() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let card_id = "card-terminal-legacy-recovery-marker";
+        let mut owner = open_owner_with_card(root.path(), card_id)?;
+
+        ConversationModeRecord {
+            conversation_mode: ConversationMode::Terminal,
+            switching: false,
+            switch_failure: Some(SwitchError::StopUnconfirmed),
+            ..Default::default()
+        }
+        .save(root.path(), card_id)?;
+
+        owner.conversation_action(root.path(), card_id, ConversationAction::Inspect);
+        let inspect_updates: Vec<_> = owner
             .pending
             .drain(..)
             .filter_map(|event| match event {
@@ -10564,16 +10630,14 @@ mod interrupted_switch_recovery_tests {
                 _ => None,
             })
             .collect();
-        assert!(cleanup_updates.iter().any(|update| matches!(
-            update,
-            ConversationUpdate::SwitchFinished(SwitchOutcome {
-                mode: ConversationMode::Terminal,
-                ..
-            })
-        )));
-        let cleared = ConversationModeRecord::load(root.path(), card_id)?;
-        assert!(!cleared.switching);
-        assert_eq!(cleared.switch_failure, None);
+
+        let record = ConversationModeRecord::load(root.path(), card_id)?;
+        assert_eq!(record.switch_failure, None);
+        assert_eq!(inspect_updates.len(), 1);
+        assert!(matches!(
+            inspect_updates.first(),
+            Some(ConversationUpdate::Mode(ConversationMode::Terminal))
+        ));
         assert!(!owner.suppress_terminal_write(card_id));
         Ok(())
     }
@@ -10625,10 +10689,32 @@ mod interrupted_switch_recovery_tests {
             update,
             ConversationUpdate::Draft(draft) if draft.text == "unsent draft"
         )));
+        if owner.conversation_fixtures {
+            assert!(inspect_updates.iter().any(|update| matches!(
+                update,
+                ConversationUpdate::State(_)
+            )));
+        }
         assert!(inspect_updates.iter().any(|update| matches!(
             update,
             ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed)
         )));
+        // Inspect reconstructs the worker immediately, so the desktop can
+        // render the saved draft and continue polling the provider.
+        assert!(owner.conversation_modes.contains(card_id));
+        if owner.conversation_fixtures {
+            assert!(owner.conversation_cards.contains_key(card_id));
+        } else {
+            // This shell-only fixture has no provider plan. The failed
+            // rebuild leaves no half-created card while preserving the draft
+            // and an actionable error update.
+            assert!(!owner.conversation_cards.contains_key(card_id));
+            assert!(inspect_updates.iter().any(|update| matches!(
+                update,
+                ConversationUpdate::Error { code, .. }
+                    if code == "CONVERSATION_RESTORE_FAILED"
+            )));
+        }
         Ok(())
     }
 
@@ -10666,6 +10752,7 @@ mod interrupted_switch_recovery_tests {
         let recovered = owner.recover_interrupted_switches(root.path(), [card_id])?;
         assert!(recovered.is_empty());
         assert!(owner.suppress_terminal_launch(root.path(), card_id));
+        assert!(owner.suppress_terminal_write(card_id));
         let persisted = ConversationModeRecord::load(root.path(), card_id)?;
         assert!(persisted.switching);
         assert_eq!(persisted.switch_failure, None);

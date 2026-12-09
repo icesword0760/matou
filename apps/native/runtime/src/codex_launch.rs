@@ -340,17 +340,86 @@ pub(crate) fn is_batch(path: &Path) -> bool {
     })
 }
 
+const WINDOWS_BATCH_COMMAND_LINE_BUDGET: usize = 7_500;
+const WINDOWS_NATIVE_COMMAND_LINE_BUDGET: usize = 30_000;
+const CMD_WRAPPER_OVERHEAD: usize = 256;
+
+fn command_line_units(executable: &Path, argv: &[String]) -> usize {
+    executable
+        .to_string_lossy()
+        .encode_utf16()
+        .count()
+        + argv
+            .iter()
+            .map(|argument| argument.encode_utf16().count() + 1)
+            .sum::<usize>()
+}
+
+pub(crate) fn codex_command_line_over_budget(
+    executable: &Path,
+    argv: &[String],
+    batch: bool,
+) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        codex_command_line_over_budget_for_platform(executable, argv, batch, true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (executable, argv, batch);
+        None
+    }
+}
+
+pub(crate) fn codex_command_line_over_budget_for_platform(
+    executable: &Path,
+    argv: &[String],
+    batch: bool,
+    windows: bool,
+) -> Option<usize> {
+    if !windows {
+        return None;
+    }
+    let length = command_line_units(executable, argv)
+        + batch.then_some(CMD_WRAPPER_OVERHEAD).unwrap_or_default();
+    let budget = if batch {
+        WINDOWS_BATCH_COMMAND_LINE_BUDGET
+    } else {
+        WINDOWS_NATIVE_COMMAND_LINE_BUDGET
+    };
+    (length > budget).then_some(length)
+}
+
 #[cfg(windows)]
 pub(crate) fn run_batch_agent(args: impl IntoIterator<Item = OsString>) -> i32 {
     let mut args = args.into_iter();
     let Some(path) = args.next().map(PathBuf::from) else { return 2 };
     if !path.is_absolute() || !is_batch(&path) || !path.is_file() {
+        eprintln!(
+            "Codex batch agent path is invalid: {}",
+            path.to_string_lossy()
+        );
         return 2;
     }
     match std::process::Command::new(path).args(args).status() {
-        Ok(status) => status.code().unwrap_or(1),
+        Ok(status) => {
+            let code = status.code().unwrap_or(1);
+            if code != 0 {
+                eprintln!("Codex batch agent exited with code {code}");
+            }
+            code
+        }
         Err(error) => {
-            eprintln!("{error}");
+            if error
+                .to_string()
+                .contains("batch file arguments are invalid")
+            {
+                eprintln!(
+                    "Codex batch agent could not start because a batch argument contains a newline"
+                );
+            } else {
+                eprintln!("Codex batch agent could not start: {error}");
+            }
             1
         }
     }
@@ -458,5 +527,24 @@ status_line = ["approval-mode", "model-with-reasoning", "current-dir",
             assert_eq!(argv, expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn command_line_budget_counts_utf16_units_and_cmd_overhead() {
+        let executable = Path::new(r"C:\Program Files\nodejs\codex.cmd");
+        let argv = vec!["-c".into(), "x".repeat(7_300)];
+        let length =
+            codex_command_line_over_budget_for_platform(executable, &argv, true, true)
+                .expect("batch command line exceeds budget");
+        assert!(length > WINDOWS_BATCH_COMMAND_LINE_BUDGET);
+        assert_eq!(
+            codex_command_line_over_budget_for_platform(executable, &argv, true, false),
+            None
+        );
+        let unicode = vec!["😀".repeat(100)];
+        assert_eq!(
+            command_line_units(Path::new("codex.exe"), &unicode),
+            "codex.exe".encode_utf16().count() + 1 + 200
+        );
     }
 }

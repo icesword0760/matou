@@ -739,7 +739,7 @@ fn fake_provider_cli_round_trips_echo_one_continuation_with_the_same_id() -> Res
 }
 
 #[test]
-fn restart_with_interrupted_switching_record_relaunches_terminal_and_clears_via_retry() -> Result<()>
+fn restart_with_interrupted_switching_record_relaunches_terminal_ready_for_input() -> Result<()>
 {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let root = tempfile::Builder::new()
@@ -814,8 +814,7 @@ fn restart_with_interrupted_switching_record_relaunches_terminal_and_clears_via_
         r#"{"conversation_mode":"terminal","switching":true}"#,
     )?;
 
-    // Second run must recover the stale switching=true record, relaunch the terminal,
-    // surface StopUnconfirmed on Inspect, and clear it via RetrySwitchCleanup.
+    // Second run must recover the stale switching=true record and relaunch the terminal.
     let (process, mut input, events, restarted_card) = spawn_runtime()?;
     assert_eq!(restarted_card, card);
     let mut saw_frame = false;
@@ -841,40 +840,53 @@ fn restart_with_interrupted_switching_record_relaunches_terminal_and_clears_via_
         }),
     )?;
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_unconfirmed = false;
-    while !saw_unconfirmed {
-        if let ServerMessage::Event(Event::Conversation {
-            card_id,
-            update: ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed),
-        }) = events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
+    let mut saw_terminal_mode = false;
+    let mut saw_terminal_switch_failed = false;
+    while !saw_terminal_mode {
+        if let ServerMessage::Event(Event::Conversation { card_id, update }) =
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
             && card_id == card
         {
-            saw_unconfirmed = true;
+            match update {
+                ConversationUpdate::Mode(Terminal) => saw_terminal_mode = true,
+                ConversationUpdate::SwitchFailed(_) => saw_terminal_switch_failed = true,
+                _ => {}
+            }
         }
     }
-    assert!(saw_unconfirmed);
+    let drain_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < drain_deadline {
+        match events.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())) {
+            Ok(message) => {
+                if let ServerMessage::Event(Event::Conversation { card_id, update }) = message?
+                    && card_id == card
+                    && matches!(update, ConversationUpdate::SwitchFailed(_))
+                {
+                    saw_terminal_switch_failed = true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(saw_terminal_mode);
+    assert!(
+        !saw_terminal_switch_failed,
+        "terminal recovery must not emit SwitchFailed"
+    );
 
-    write_message(
-        &mut input,
-        &ClientMessage::Command(HostCommand::Conversation {
-            card_id: card.clone(),
-            action: ConversationAction::RetrySwitchCleanup,
-        }),
-    )?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_finished = false;
-    while !saw_finished {
-        if let ServerMessage::Event(Event::Conversation {
-            card_id,
-            update: ConversationUpdate::SwitchFinished(outcome),
-        }) = events.recv_timeout(deadline.saturating_duration_since(Instant::now()))??
-            && card_id == card
-            && outcome.mode == Terminal
-        {
-            saw_finished = true;
-        }
-    }
-    assert!(saw_finished);
+    let persisted: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        mode_dir.join(format!("{encoded}.json")),
+    )?)?;
+    assert!(
+        persisted.get("switch_failure").is_none(),
+        "terminal recovery must clear switch_failure"
+    );
+    assert_ne!(
+        persisted.get("switching").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "terminal recovery must clear switching"
+    );
     stop_runtime(process, input);
 
     // Also verify Conversation-mode interrupted switching record recovers to an

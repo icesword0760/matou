@@ -116,6 +116,22 @@ fn native_batch_entry_accepts_an_installed_agent_in_a_chinese_path() -> Result<(
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn native_batch_entry_exposes_a_failed_agent_exit_reason() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cli = temp.path().join("codex-fails.cmd");
+    fs::write(&cli, b"@echo off\r\nexit /b 23\r\n")?;
+    let result = Command::new(runtime_binary())
+        .arg("--agent-batch")
+        .arg(&cli)
+        .output()?;
+    assert_eq!(result.status.code(), Some(23));
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(stderr.contains("Codex batch agent exited with code 23"));
+    Ok(())
+}
+
 #[test]
 fn native_session_start_hooks_only_callback_for_their_provider_or_legacy_environment() -> Result<()>
 {

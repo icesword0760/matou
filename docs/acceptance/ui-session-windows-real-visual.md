@@ -158,3 +158,84 @@ Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_K
 - agy 启动仍提示 `gemini-3.1-pro-low` 模型名不可用并回退到同名模型，属于测试机 agy 设置问题，不影响本轮结论。
 - Codex 在受管终端内仍未被识别为 Codex 卡片（本轮未复测/未修）。
 - Conversation 模式残留切换记录的恢复路径只验证了 owner 层事件（Mode + StopUnconfirmed + Draft），未在 Windows 真机构造该场景复测 UI 骨架是否完全消失。
+
+---
+
+## 6. 第二轮收敛前的问题定位（2026-12-09 18:30–18:55，Windows 真机）
+
+本节只记录定位结果与证据，修复结果在 Codex 交回并真机复测后再补。
+
+### 6.1 启动恢复后的终端卡片不可用（P0，上一轮修复带出）
+
+- 复现：给一张终端卡片写 `switching=true` 后重启 App（与 5.1 相同），卡片回到终端并显示「停止尚未确认，可重试清理，或先看历史」。
+- 实际：往终端粘贴（`paste-183307.png`）或键入都没有任何反应；点「重试清理」横幅不变（`matou-183404.png`）。同一时间新建的卡片输入正常，说明不是自动化问题。
+- 原因：恢复把记录改成 `switch_failure=StopUnconfirmed`；`Inspect` 因此把卡片加入 `switch_blocked`，`suppress_terminal_write` 拦截全部输入；`retry_switch_cleanup` 在内存里没有进行中的切换时只处理 `RecoveryFailed` 与 `switching=true`，对恢复后的记录什么都不做。
+- 影响：被中断的切换恢复后，卡片看起来可用但永远打不了字。
+
+### 6.2 agy statusLine 在 Windows 上不能带引号或空格（P1，原因已确认）
+
+- agy 1.5.27 的 statusLine 执行器（`statusline_runner.go:272`）实测结果：
+
+| 命令 | 结果 |
+| --- | --- |
+| `"D:\...\matou-native-runtime.exe" --hook agy statusline` | 失败，token 带引号 |
+| `cmd /c ""D:\...\matou-native-runtime.exe" --hook agy statusline"` | 失败 |
+| `cmd /c call "D:\...\matou-native-runtime.exe" --hook agy statusline` | 失败 |
+| `D:\MatouTest\space dir\matou-native-runtime.exe --hook agy statusline` | 失败，按空格截断 |
+| `D:\...\matou-native-runtime.exe --hook agy statusline` | 成功 |
+| `cmd /c D:\...\matou-native-runtime.exe --hook agy statusline` | 成功 |
+
+- 结论：命令里不能出现双引号，程序路径不能含空格。默认安装目录 `{localappdata}\Programs\Matou` 通常无空格；带空格的用户名属于兜底场景。
+- 证据：`paste-174901.png`；agy 日志 `C:\Users\67521\.gemini\antigravity-cli\log\cli-20261209_175249.log`。
+
+### 6.3 Codex 托管启动失败且无提示（P1，根因待定位）
+
+- 识别正常：输入 `codex` 后 `sessions.kind` 变为 `codex`、标题为 Codex。
+- 失败现象：`session_runs` 出现 `profile=codex` 的运行，约 200ms 后 `exit_code=1`；该运行的 journal（`data/journal/<card>/segment-000001.mtj`）只有窗口标题序列和退出，没有任何错误文本；随后卡片回滚为 Shell（`matou-184307.png`）。
+- 已排除：识别逻辑；`codex_launch::prepare` 的参数（`--ask-for-approval on-request --sandbox workspace-write` 在卡片里手工运行可正常进入 TUI）；`--agent-batch` 包装本身（手工执行同一个包装命令可正常进入 TUI，Claude 走同一包装也正常）。
+- 未定位：失败发生在批处理被执行之前（把 `codex.cmd` 换成写日志的版本，托管启动时它没有被调用）；错误信息没有进入卡片输出。
+- 待办：Windows 上无界面复现并落盘 argv / 环境 / stderr / 退出码；同时托管启动失败必须把原因显示给用户，不能静默回滚。
+
+---
+
+## 7. 第二轮收敛结果（2026-12-09 21:00–23:00，Windows 真机）
+
+本节覆盖第 6 节三个问题的修复与复测。测试机安装的是包含全部修复的开发构建（旧二进制备份 `D:\MatouTest\backup\bin-20261209-225037`）。
+
+### 7.1 恢复后的终端卡片：已修复
+
+- 修复前：`matou-210150.png`（粘贴无反应，横幅常驻）。
+- 修复后：`matou-213151.png`（横幅消失，`echo recovered-ok` 正常输出 `recovered-ok`）。
+- 根因有两层：运行时把恢复后的卡片放进 `switch_blocked`（已改为恢复时清掉标记、旧标记在 Inspect 时清掉）；桌面 `conversation_wiring::blocks_input` 对 `Failed(StopUnconfirmed)` 关闭终端输入（运行时不再发布该状态后自然解除）。
+
+### 7.2 agy 状态栏：已修复
+
+- 修复后：`matou-213234.png`，TUI 不再出现红色 `Stateline error`；卡片底栏显示 agy 状态数据（`3.1 Pro ○ 1% ▲ 25%`），说明无引号的 statusLine 命令真正执行成功。
+- Windows 规则：statusLine 命令不能含双引号、程序路径不能含空格；路径不安全时不注册 statusLine，只记运行时日志。
+
+### 7.3 Codex 托管启动：已修复（根因 = 命令行超限）
+
+- 根因（临时诊断日志实测）：托管启动追加 `-c developer_instructions=<JSON>` 7,960 字符、`-c hooks={…}` 17,730 字符，合计约 2.6 万字符；Windows 上 Codex 是 `.cmd` 批处理，经 `cmd.exe /c` 启动，上限 8,191 字符，直接报「命令行太长」。
+- 修复：Windows 上 hooks 的 PowerShell 脚本写入 `<token>.callback.ps1` 并只引用路径；批处理路径下 `developer_instructions` 写入 `<token>.codex-instructions.md` 并只传一句读取提示；启动前按 UTF-16 单元做预算检查（批处理 7,500、原生 30,000），超限直接报「Codex 启动参数过长」。
+- 修复后：`matou-225119.png`（卡片识别为 Codex、TUI 正常、模型按提示读取了说明文件、底栏显示 `deepseek-chat 7%`）。
+- 会话界面：`matou-225234.png`（切换成功，会话空态）、`matou-225315.png`（用户气泡 + `reasoning` 工具卡 + 助手 `ok`）。
+
+### 7.4 测试（macOS）
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p matou-native-runtime --lib interrupted_switch_recovery_tests` | 4 passed |
+| `cargo test -p matou-native-runtime --lib native_hooks` | 1 passed |
+| `cargo test -p matou-native-runtime --lib provider_hook` | 24 passed |
+| `cargo test -p matou-native-runtime --lib codex_launch` | 3 passed |
+| `cargo test -p matou-native-runtime --lib viewport_tests` | 4 passed |
+| `cargo test -p matou-native-runtime --test native_hooks_contract` | 3 passed |
+| `cargo test -p matou-native-runtime --test conversation_switch_contract` | 15 passed |
+| Windows release 构建（含全部修复） | exit 0 |
+
+### 7.5 仍未闭环
+
+- **DSH 在 Windows 的完整会话验证未完成**：`dsh --version` 正常（0.2.2-rc.5）；在卡片里提交 `dsh dsh-tui` 时，终端只执行了 `dsh-tui` 并报 PowerShell「无法将"dsh-tui"项识别为 cmdlet」，数据库里没有出现 `profile=dsh` 的运行；随后该卡片的粘贴/键入自动化不再生效，需要下一轮用更可靠的方式复现并判断是提升失败还是自动化问题。
+- Conversation 模式残留切换记录的 UI 复验仍未在 Windows 真机做。
+- agy 启动仍提示 `gemini-3.1-pro-low` 模型名不可用并回退（测试机 agy 设置问题）。
+- Windows 上 Codex 会话读取说明文件依赖模型遵循提示；若模型不读，说明里的 `mt` / `mt-foreman` 约定会失效（当前实测读取成功）。

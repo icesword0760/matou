@@ -24,11 +24,67 @@ pub(crate) fn antigravity_command(runtime: &Path, event: &str) -> anyhow::Result
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
         .ok_or_else(|| anyhow::anyhow!("Invalid native hook path"))?;
-    #[cfg(windows)]
-    let executable = format!(r#""{path}""#);
-    #[cfg(not(windows))]
-    let executable = format!("'{}'", path.replace('\'', "'\\''"));
+    antigravity_command_for_platform(path, event, cfg!(windows))
+}
+
+pub(crate) fn antigravity_command_for_platform(
+    path: &str,
+    event: &str,
+    windows: bool,
+) -> anyhow::Result<String> {
+    let executable = if windows {
+        if event == "statusline" {
+            anyhow::ensure!(
+                !path.chars().any(char::is_whitespace) && !path.contains('"'),
+                "Antigravity statusLine disabled because the runtime path contains whitespace or a quote"
+            );
+            path.to_owned()
+        } else {
+            format!(r#""{path}""#)
+        }
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    };
     Ok(format!("{executable} {MODE} agy {event}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::antigravity_command_for_platform;
+
+    #[test]
+    fn antigravity_statusline_command_is_safe_for_each_platform() {
+        assert_eq!(
+            antigravity_command_for_platform(
+                r#"/Applications/Matou.app/Contents/MacOS/matou-native-runtime"#,
+                "statusline",
+                false,
+            )
+            .unwrap(),
+            "'/Applications/Matou.app/Contents/MacOS/matou-native-runtime' --hook agy statusline"
+        );
+        assert_eq!(
+            antigravity_command_for_platform(
+                r#"D:\\Matou\\matou-native-runtime.exe"#,
+                "statusline",
+                true,
+            )
+            .unwrap(),
+            r#"D:\\Matou\\matou-native-runtime.exe --hook agy statusline"#
+        );
+        assert!(antigravity_command_for_platform(
+            r#"D:\\Matou Test\\matou-native-runtime.exe"#,
+            "statusline",
+            true,
+        )
+        .is_err());
+        assert!(antigravity_command_for_platform(
+            r#"D:\\Matou\\runtime"quoted.exe"#,
+            "statusline",
+            true,
+        )
+        .is_err());
+    }
 }
 
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {

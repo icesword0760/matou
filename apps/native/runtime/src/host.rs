@@ -3261,6 +3261,14 @@ mod viewport_tests {
                 message
             );
         }
+        assert_eq!(
+            shell_promotion_failure_message(
+                LaunchProfile::Codex,
+                &anyhow!("process exited with code 1"),
+                false,
+            ),
+            "Codex 启动失败：process exited with code 1"
+        );
     }
 }
 
@@ -8866,6 +8874,16 @@ fn run_writable_domain(
                             &error,
                             std::env::var("MATOU_LOCALE").as_deref() == Ok("en"),
                         );
+                        if promotion.launch.profile == LaunchProfile::Codex {
+                            // Keep the failure attached to the card while the
+                            // old Shell is restored. A toast alone disappears
+                            // before the user can inspect the recovered card.
+                            send.send_blocking(Event::Recovery {
+                                session_id: id.clone(),
+                                state: RecoveryState::StartFailed(message.clone()),
+                                history_gap: None,
+                            })?;
+                        }
                         send.send_blocking(Event::Diagnostic(message))?;
                         owner.retire_sessions(std::slice::from_ref(id));
                         promotion.phase = ShellPromotionPhase::RollingBack;

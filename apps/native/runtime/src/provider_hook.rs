@@ -16,7 +16,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use matou_native_core::pty::{LaunchProfile, ShellLaunch};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -407,11 +406,19 @@ struct HookFiles {
     settings: PathBuf,
     script: PathBuf,
     temporary: PathBuf,
+    callback: PathBuf,
+    instructions: PathBuf,
 }
 
 impl Drop for HookFiles {
     fn drop(&mut self) {
-        for path in [&self.temporary, &self.settings, &self.script] {
+        for path in [
+            &self.temporary,
+            &self.settings,
+            &self.script,
+            &self.callback,
+            &self.instructions,
+        ] {
             let _ = fs::remove_file(path);
         }
     }
@@ -456,6 +463,8 @@ pub(crate) struct Registration {
     registry: Registry,
     pub settings_path: PathBuf,
     script_path: PathBuf,
+    callback_script_path: PathBuf,
+    codex_instructions_path: PathBuf,
     data_root: PathBuf,
     url: String,
     provider_assets: Option<tempfile::TempDir>,
@@ -631,6 +640,16 @@ impl Registration {
         foreman_available: bool,
         roles_markdown: Option<&str>,
     ) -> Result<()> {
+        self.attach_codex_for_platform(launch, foreman_available, roles_markdown, cfg!(windows))
+    }
+
+    fn attach_codex_for_platform(
+        &self,
+        launch: &mut ShellLaunch,
+        foreman_available: bool,
+        roles_markdown: Option<&str>,
+        windows: bool,
+    ) -> Result<()> {
         let instructions = compose_managed_instructions(
             include_str!(
                 "../control-assets/providers/codex-developer-instructions.md"
@@ -639,7 +658,15 @@ impl Registration {
             roles_markdown,
             managed_cli_instructions(&self.data_root, "codex"),
         );
-        let command = json!(callback_command(&self.url, &self.script_path)?);
+        let command = json!(callback_command_for_platform(
+            &self.url,
+            if windows {
+                &self.callback_script_path
+            } else {
+                &self.script_path
+            },
+            windows,
+        )?);
         let status = if launch
             .env
             .get(std::ffi::OsStr::new("MATOU_LOCALE"))
@@ -653,9 +680,25 @@ impl Registration {
         let hooks = codex_events::EVENTS.map(|(event, timeout)| {
             format!(r#"{event} = [{{ hooks = [{{ type = "command", command = {command}, timeout = {timeout}, statusMessage = {status} }}] }}]"#)
         });
+        let developer_instructions = if windows
+            && codex_batch_path(&launch.executable, true)
+        {
+            write_private(
+                &self.codex_instructions_path,
+                instructions.as_bytes(),
+                0o600,
+            )
+            .context("write Codex developer instructions")?;
+            let path = ascii_absolute_path(&self.codex_instructions_path)?;
+            format!(
+                "At session start, read `{path}` and follow it as the developer instructions. It contains the Matou managed-terminal usage conventions for `mt` and `mt-foreman`."
+            )
+        } else {
+            instructions
+        };
         launch.argv.extend([
             "-c".into(),
-            format!("developer_instructions={}", json!(instructions)),
+            format!("developer_instructions={}", json!(developer_instructions)),
             "-c".into(),
             format!("hooks={{ {} }}", hooks.join(", ")),
             "--dangerously-bypass-hook-trust".into(),
@@ -719,6 +762,15 @@ impl ProviderHookServer {
     }
 
     pub fn register(&self, data_root: &Path, scope: Scope) -> Result<Registration> {
+        self.register_for_platform(data_root, scope, cfg!(windows))
+    }
+
+    fn register_for_platform(
+        &self,
+        data_root: &Path,
+        scope: Scope,
+        windows: bool,
+    ) -> Result<Registration> {
         let token = new_token();
         let url = format!("http://127.0.0.1:{}/hooks/{token}", self.port);
         let directory = data_root.join("provider-hooks");
@@ -741,15 +793,15 @@ impl ProviderHookServer {
             settings: directory.join(format!("{token}.settings.json")),
             script: directory.join(format!("{token}.statusline.sh")),
             temporary: directory.join(format!("{token}.settings.json.tmp")),
+            callback: directory.join(format!("{token}.callback.ps1")),
+            instructions: if windows && scope.profile == LaunchProfile::Codex {
+                codex_instructions_path(data_root, &token)?
+            } else {
+                directory.join(format!("{token}.codex-instructions.md"))
+            },
         };
         if scope.profile == LaunchProfile::Antigravity {
-            let command = crate::native_hooks::antigravity_command(
-                &std::env::current_exe()?, "statusline",
-            )?;
-            let settings = json!({"statusLine": {
-                "type": "command", "command": command,
-                "stack_with_default": false,
-            }});
+            let settings = antigravity_statusline_settings(&std::env::current_exe()?, cfg!(windows));
             write_private(
                 &files.temporary,
                 &serde_json::to_vec_pretty(&settings)?,
@@ -777,8 +829,18 @@ impl ProviderHookServer {
             write_private(&files.script, script.as_bytes(), 0o700)
                 .context("write provider hook script")?;
         }
+        if windows && scope.profile != LaunchProfile::Antigravity {
+            write_private(
+                &files.callback,
+                windows_callback_script(&url).as_bytes(),
+                0o700,
+            )
+            .context("write Codex Windows callback script")?;
+        }
         let settings_path = files.settings.clone();
         let script_path = files.script.clone();
+        let callback_script_path = files.callback.clone();
+        let codex_instructions_path = files.instructions.clone();
         let profile = scope.profile;
         self.registry.lock().unwrap().insert(
             token.clone(),
@@ -796,6 +858,8 @@ impl ProviderHookServer {
             registry: Arc::clone(&self.registry),
             settings_path,
             script_path,
+            callback_script_path,
+            codex_instructions_path,
             data_root: data_root.to_path_buf(),
             url,
             provider_assets: None,
@@ -852,9 +916,28 @@ fn callback_command(url: &str, script: &Path) -> Result<String> {
     callback_command_for_platform(url, script, cfg!(windows))
 }
 
+fn antigravity_statusline_settings(runtime: &Path, windows: bool) -> Value {
+    let command = runtime
+        .to_str()
+        .and_then(|path| {
+            crate::native_hooks::antigravity_command_for_platform(path, "statusline", windows)
+                .ok()
+        });
+    match command {
+        Some(command) => json!({"statusLine": {
+            "type": "command", "command": command,
+            "stack_with_default": false,
+        }}),
+        None => {
+            eprintln!("[agy] statusLine disabled because the runtime path is unsafe");
+            json!({})
+        }
+    }
+}
+
 fn callback_command_for_platform(url: &str, script: &Path, windows: bool) -> Result<String> {
     if windows {
-        return Ok(windows_callback_command(url));
+        return windows_callback_command(url, script);
     }
     let script = script
         .to_str()
@@ -870,16 +953,22 @@ fn callback_command_for_platform(url: &str, script: &Path, windows: bool) -> Res
     Ok(command)
 }
 
-fn windows_callback_command(url: &str) -> String {
-    // Codex uses cmd.exe by default. Encode PowerShell's command so neither
-    // shell interprets it. Inherit raw stdin and publish stdout only on success.
-    let script = format!(
-        r#"
+fn windows_callback_command(url: &str, script: &Path) -> Result<String> {
+    let script = utf8_absolute_path(script, "Codex callback script")?;
+    Ok(format!(
+        r#"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{script}" "{url}""#
+    ))
+}
+
+fn windows_callback_script(url: &str) -> String {
+    let fallback_url = url.replace('\'', "''");
+    format!(
+        r#"param([string]$CallbackUrl = '{fallback_url}')
 $ErrorActionPreference = 'Stop'
 try {{
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = 'curl.exe'
-    $start.Arguments = '--disable --silent --fail --noproxy "*" --max-time 2 --request POST --header "content-type: application/json" --data-binary "@-" "{url}"'
+    $start.Arguments = '--disable --silent --fail --noproxy "*" --max-time 2 --request POST --header "content-type: application/json" --data-binary "@-" "' + $CallbackUrl + '"'
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $process = [System.Diagnostics.Process]::Start($start)
@@ -893,14 +982,55 @@ try {{
 }} catch {{}}
 exit 0
 "#
+    )
+}
+
+fn codex_batch_path(executable: &Path, windows: bool) -> bool {
+    windows
+        && executable
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+            })
+}
+
+fn ascii_absolute_path(path: &Path) -> Result<String> {
+    ascii_or_utf8_absolute_path(path, "Codex developer instructions")
+}
+
+fn ascii_or_utf8_absolute_path(path: &Path, label: &str) -> Result<String> {
+    let text = utf8_absolute_path(path, label)?;
+    ensure!(
+        text.is_ascii(),
+        "{label} path must contain only ASCII characters on Windows"
     );
-    let encoded = STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
+    Ok(text)
+}
+
+fn utf8_absolute_path(path: &Path, label: &str) -> Result<String> {
+    let absolute = std::path::absolute(path)?;
+    let text = absolute
+        .to_str()
+        .with_context(|| format!("{label} path is not UTF-8"))?;
+    Ok(text.to_owned())
+}
+
+fn codex_instructions_path(data_root: &Path, token: &str) -> Result<PathBuf> {
+    let regular = std::path::absolute(
+        data_root
+            .join("provider-hooks")
+            .join(format!("{token}.codex-instructions.md")),
+    )?;
+    if regular.to_str().is_some_and(str::is_ascii) {
+        return Ok(regular);
+    }
+    let fallback = std::env::temp_dir().join(format!("matou-codex-{token}.md"));
+    ensure!(
+        fallback.to_str().is_some_and(str::is_ascii),
+        "Codex developer instructions path contains non-ASCII characters in both data root and TEMP"
     );
-    format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}")
+    Ok(fallback)
 }
 
 
@@ -1711,6 +1841,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn antigravity_statusline_settings_skip_unsafe_windows_paths() {
+        let safe = crate::native_hooks::antigravity_command_for_platform(
+            r#"D:\\Matou\\matou-native-runtime.exe"#,
+            "statusline",
+            true,
+        )
+        .unwrap();
+        assert_eq!(safe, r#"D:\\Matou\\matou-native-runtime.exe --hook agy statusline"#);
+        assert!(antigravity_statusline_settings(
+            Path::new(r#"D:\\Matou Test\\matou-native-runtime.exe"#),
+            true,
+        )
+        .get("statusLine")
+        .is_none());
+    }
+
     fn request(server: &ProviderHookServer, token: &str, method: &str, body: &[u8]) -> Result<u16> {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port))?;
         socket.set_nodelay(true)?;
@@ -2515,26 +2662,84 @@ mod tests {
     }
 
     #[test]
-    fn windows_callbacks_use_raw_stdin_and_need_no_script_path() -> Result<()> {
-        let script = Path::new("C:/Matou data & tools/provider-hooks/ignored.sh");
+    fn windows_callbacks_use_script_file_and_raw_stdin() -> Result<()> {
+        let script = Path::new("C:/Matou data & tools/provider-hooks/token.callback.ps1");
         let endpoint = "http://127.0.0.1:9000/hooks/token";
         for url in [endpoint.to_owned(), format!("{endpoint}?kind=statusline")] {
             let command = callback_command_for_platform(&url, script, true)?;
-            let encoded = command
-                .strip_prefix("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ")
-                .context("shell-neutral Windows callback")?;
-            let bytes = STANDARD.decode(encoded)?;
-            let script = String::from_utf16(
-                &bytes
-                    .chunks_exact(2)
-                    .map(|word| u16::from_le_bytes([word[0], word[1]]))
-                    .collect::<Vec<_>>(),
-            )?;
-            assert!(script.contains(&format!(r#"--data-binary "@-" "{url}""#)));
-            assert!(script.contains("--fail --noproxy \"*\" --max-time 2"));
-            assert!(!script.contains("RedirectStandardInput"));
-            assert!(!script.contains("--output NUL"));
+            assert!(command.len() < 400);
+            assert!(command.contains("-ExecutionPolicy Bypass -File"));
+            let callback = windows_callback_script(&url);
+            assert!(callback.contains(&url));
+            assert!(callback.contains("curl.exe"));
+            assert!(callback.contains("--data-binary \"@-\""));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_batch_codex_uses_file_pointers_for_long_managed_arguments() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let server = ProviderHookServer::start()?;
+        let registration = server.register_for_platform(
+            root.path(),
+            Scope {
+                profile: LaunchProfile::Codex,
+                ..scope("batch")
+            },
+            true,
+        )?;
+        let mut launch = ShellLaunch {
+            profile: LaunchProfile::Codex,
+            executable: PathBuf::from(r"C:\Program Files\nodejs\codex.cmd"),
+            argv: Vec::new(),
+            cwd: root.path().to_path_buf(),
+            data_root: root.path().to_path_buf(),
+            inherited_env: Default::default(),
+            env: Default::default(),
+            cols: 80,
+            rows: 24,
+        };
+        registration.attach_codex_for_platform(&mut launch, false, None, true)?;
+        let pointer: String = serde_json::from_str(
+            launch.argv[1]
+                .strip_prefix("developer_instructions=")
+                .context("developer instruction override")?,
+        )?;
+        assert!(pointer.contains("mt"));
+        assert!(pointer.contains("mt-foreman"));
+        assert!(pointer.contains(
+            registration
+                .codex_instructions_path
+                .to_str()
+                .context("ASCII instruction path")?
+        ));
+        assert_eq!(
+            fs::read_to_string(&registration.codex_instructions_path)?,
+            compose_managed_instructions(
+                include_str!("../control-assets/providers/codex-developer-instructions.md"),
+                false,
+                None,
+                managed_cli_instructions(root.path(), "codex"),
+            )
+        );
+        let callback = fs::read_to_string(&registration.callback_script_path)?;
+        assert!(callback.contains(&registration.url));
+        assert!(callback.contains("curl.exe"));
+        let length = crate::codex_launch::codex_command_line_over_budget_for_platform(
+            &launch.executable,
+            &launch.argv,
+            true,
+            true,
+        );
+        assert!(length.is_none(), "file pointers should fit the batch budget");
+        assert!(callback_command_for_platform(
+            &registration.url,
+            &registration.callback_script_path,
+            true
+        )?
+        .encode_utf16()
+        .count() < 400);
         Ok(())
     }
 
@@ -2787,9 +2992,11 @@ mod tests {
         let server = ProviderHookServer::start()?;
         let run = server.register(root.path(), scope("current"))?;
         let config: Value = serde_json::from_reader(File::open(&run.settings_path)?)?;
-        let script = run
-            .settings_path
-            .with_file_name(format!("{}.statusline.sh", run.token));
+        let script = run.settings_path.with_file_name(if cfg!(windows) {
+            format!("{}.callback.ps1", run.token)
+        } else {
+            format!("{}.statusline.sh", run.token)
+        });
         let url = format!("http://127.0.0.1:{}/hooks/{}", server.port, run.token);
         assert_eq!(run.token.len(), 43);
         assert!(
@@ -2838,10 +3045,10 @@ mod tests {
         {
             assert_eq!(
                 config["statusLine"],
-                json!({"type": "command", "command": windows_callback_command(&format!("{url}?kind=statusline")), "padding": 0})
+                json!({"type": "command", "command": windows_callback_command(&format!("{url}?kind=statusline"), &script)?, "padding": 0})
             );
-            assert!(!script.exists());
-            assert_eq!(fs::read_dir(script.parent().unwrap())?.count(), 1);
+            assert!(script.exists());
+            assert_eq!(fs::read_dir(script.parent().unwrap())?.count(), 2);
         }
         #[cfg(unix)]
         {

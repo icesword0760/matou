@@ -139,7 +139,11 @@ impl ShellOwner {
                 continue;
             }
             record.switching = false;
-            record.switch_failure = Some(SwitchError::StopUnconfirmed);
+            if record.conversation_mode == ConversationMode::Conversation {
+                record.switch_failure = Some(SwitchError::StopUnconfirmed);
+            } else {
+                record.switch_failure = None;
+            }
             record.save(root, id)?;
             recovered.push(id.to_owned());
         }
