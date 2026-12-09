@@ -239,3 +239,34 @@ Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_K
 - Conversation 模式残留切换记录的 UI 复验仍未在 Windows 真机做。
 - agy 启动仍提示 `gemini-3.1-pro-low` 模型名不可用并回退（测试机 agy 设置问题）。
 - Windows 上 Codex 会话读取说明文件依赖模型遵循提示；若模型不读，说明里的 `mt` / `mt-foreman` 约定会失效（当前实测读取成功）。
+
+---
+
+## 8. DSH 在 Windows 的验证（2026-12-09 23:20–23:50）
+
+### 8.1 提升失败：测试机 DSH 版本与配置不匹配（环境问题）
+
+- 现象：卡片里提交 `dsh dsh-tui`，顶部失败提示「启动准备失败：DSH profile has no top-level dsh-tui entry」（`cmd-232833.png`）；数据库没有 `profile=dsh` 的运行。
+- 根因：测试机装的是 DSH `0.2.2-rc.5`，而拷过去的 `dsh-tui` 配置依赖 `@deepseek-harness-tui/dsh-tui@0.19.0`，该插件只兼容 `0.2.2-rc.1`；DSH 拒绝加载并要求「精确版本豁免」，于是配置里没有 `dsh-tui` 条目。
+- 处理：在 Mac 上装 Windows 目标的 DSH `0.2.2-rc.1`，放到 `D:\MatouTest\agents\dsh-rc1`，`dsh.cmd` 指向它（原 rc.5 shim 备份为 `dsh.cmd.rc5`）。换版本后 `dsh dsh-tui --dump-config` 出现顶层 `- id: dsh-tui` 条目。
+- 复测：卡片识别为 DSH、TUI 正常启动（`cmd-234625.png`），设置里出现 DSH 会话界面入口并切换成功（`matou-234800.png`），发 `reply ok only` 后助手返回 `ok`（`comp2-234834.png`）。
+
+### 8.2 会话无回复：DSH 缺 `DEEPSEEK_API_KEY`（环境问题）
+
+- 第一次会话只显示用户气泡、没有回复也没有错误（`comp2-233756.png`）。
+- 直接对 `dsh --profile sdk` 做 JSON-RPC 冒烟：`initialize` 正常，`turn/end` 返回
+  `{"reason":{"kind":"error","error":{"message":"llm-deepseek: no API key for provider route \"deepseek-official\"…","code":"MISSING_CREDENTIAL"}}}`。
+- 处理：把 DeepSeek API Key 加入 `D:\MatouTest\MatouUILaunch.ps1` 的启动环境并重启 App；同样的消息正常返回 `ok`。
+- 结论：DSH SDK 需要启动环境里的 `DEEPSEEK_API_KEY`（或 credentials 服务里保存的 key）。这是测试环境要求，不是产品缺陷。
+
+### 8.3 产品缺口：DSH 回合错误没有显示（修复中）
+
+- 现象：`turn/end` 带 `MISSING_CREDENTIAL` 时，会话界面没有任何错误反馈。
+- 原因：`apps/native/runtime/src/conversation/dsh/adapter.rs` 的 `turn/end` 分支只映射 `TurnEndReason`，丢弃 `reason.error`，也没有发 `ConversationEvent::Error`；Claude / Codex / Antigravity 适配器都会发。
+- 处理：已派任务在 `turn/end` 失败时补发 `Error { code, message, retryable }` 并加契约测试；完成后需要重新编译并在 Windows 上复现「缺 Key → 界面显示错误」。
+
+### 8.4 测试机 DSH 环境现状
+
+- `D:\MatouTest\agents\bin\dsh.cmd` → `D:\MatouTest\agents\dsh-rc1\node_modules\@deepseek-ai\dsh\lib\bin.js`（0.2.2-rc.1，与 Mac 一致）。
+- 原 rc.5 shim 备份：`D:\MatouTest\agents\bin\dsh.cmd.rc5`。
+- `D:\MatouTest\MatouUILaunch.ps1` 已包含 `DEEPSEEK_API_KEY`（密钥不写入任何报告或截图）。
