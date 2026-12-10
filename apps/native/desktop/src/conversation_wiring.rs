@@ -190,3 +190,79 @@ fn send(
 ) -> bool {
     runtime.send_conversation(generation, card, action)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn blocks_input_only_for_switches_that_leave_the_session_unavailable() {
+        let card = "switch-state-card";
+        let mut wiring = ConversationWiring::default();
+        let expected = [
+            (Some(SwitchStatus::InProgress), true),
+            (
+                Some(SwitchStatus::Failed(SwitchError::StopUnconfirmed)),
+                true,
+            ),
+            (
+                Some(SwitchStatus::Failed(SwitchError::RecoveryFailed {
+                    old_engine: "old".into(),
+                    new_engine: "new".into(),
+                })),
+                true,
+            ),
+            (
+                Some(SwitchStatus::Failed(SwitchError::NeedsConfirmation {
+                    pending: true,
+                    running: true,
+                })),
+                false,
+            ),
+            (
+                Some(SwitchStatus::Failed(SwitchError::WaitingForIdentity)),
+                false,
+            ),
+            (
+                Some(SwitchStatus::Failed(SwitchError::RolledBack {
+                    new_engine: "terminal".into(),
+                })),
+                false,
+            ),
+            (
+                Some(SwitchStatus::Failed(SwitchError::Unavailable(
+                    "offline".into(),
+                ))),
+                false,
+            ),
+            (Some(SwitchStatus::BackfillFailed), false),
+            (None, false),
+        ];
+
+        for (status, blocks) in expected {
+            wiring.switch_status.clear();
+            if let Some(status) = status {
+                wiring.switch_status.insert(card.into(), status);
+            }
+            assert_eq!(wiring.blocks_input(card), blocks);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn removing_a_completed_card_clears_a_stale_switch_failure() {
+        let card = "completed-switch-card";
+        let mut wiring = ConversationWiring::default();
+        wiring.switch_status.insert(
+            card.into(),
+            SwitchStatus::Failed(SwitchError::RecoveryFailed {
+                old_engine: "old".into(),
+                new_engine: "new".into(),
+            }),
+        );
+        assert!(wiring.blocks_input(card));
+
+        wiring.remove(card);
+
+        assert!(!wiring.blocks_input(card));
+    }
+}
