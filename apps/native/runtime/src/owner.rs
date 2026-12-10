@@ -1149,7 +1149,6 @@ impl ConversationCard {
         record: &ConversationModeRecord,
         plan: conversation::launch::ConversationLaunchPlan,
         binding: Option<&ProviderBinding>,
-        missing_dsh_history: bool,
     ) -> Result<Self> {
         use conversation::provider::real_adapter_with_plan;
 
@@ -1179,11 +1178,11 @@ impl ConversationCard {
         let replay_source = if provider == ProviderId::Dsh {
             let environment = plan.environment();
             let root = dsh_history_root(Some(&environment));
-            Some(if missing_dsh_history {
-                ReplaySource::missing_dsh()
-            } else {
-                ReplaySource::dsh(root.as_deref(), &spec.cwd, resume.as_deref())
-            })
+            Some(ReplaySource::dsh(
+                root.as_deref(),
+                &spec.cwd,
+                resume.as_deref(),
+            ))
         } else {
             None
         };
@@ -2411,7 +2410,6 @@ impl ShellOwner {
                             && !binding.provider_session_id.trim().is_empty()
                     })
                     .map(|binding| binding.provider_session_id.as_str());
-                let mut missing_dsh_history = false;
                 if provider == ProviderId::Dsh
                     && let Some(saved_id) = binding_identity.or(record.identity.as_deref())
                     && let Some(session_root) = self.resolved_dsh_session_root()
@@ -2424,7 +2422,6 @@ impl ShellOwner {
                         Ok(false)
                     )
                 {
-                    missing_dsh_history = true;
                     binding = None;
                     record.identity = None;
                     if let Some(override_record) = record_override.as_deref_mut() {
@@ -2448,13 +2445,7 @@ impl ShellOwner {
                         antigravity_home: self.antigravity_home.clone(),
                         dsh_session_root: self.dsh_session_root.clone(),
                     })?;
-                let card = ConversationCard::real(
-                    stored,
-                    &record,
-                    plan,
-                    binding.as_ref(),
-                    missing_dsh_history,
-                )?;
+                let card = ConversationCard::real(stored, &record, plan, binding.as_ref())?;
                 self.conversation_cards.insert(card_id.to_owned(), card);
             }
         }

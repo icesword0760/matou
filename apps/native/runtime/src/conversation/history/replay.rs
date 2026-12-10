@@ -122,14 +122,6 @@ impl ReplaySource {
             },
             (None, Some(_)) => Source::Unavailable(HistoryGapKind::MissingTranscript),
         };
-        Self::new_dsh(source)
-    }
-
-    pub(crate) fn missing_dsh() -> Arc<Self> {
-        Self::new_dsh(Source::Unavailable(HistoryGapKind::MissingTranscript))
-    }
-
-    fn new_dsh(source: Source) -> Arc<Self> {
         Arc::new(Self {
             id: Uuid::new_v4().to_string(),
             provider: ProviderId::Dsh,

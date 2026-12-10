@@ -15,10 +15,7 @@ use matou_native_runtime::{
         EventEnvelope, EventMeta, MessageRole, Question, QuestionAnswer, SendInput, SendIntent,
         ToolStatus, TurnEndReason, WorkerCommand,
         fake::FakeAdapter,
-        history::{
-            HistoryGapKind, HistoryItemKind, HistoryResult, ReplayPosition, ReplayRequest,
-            ReplayScope,
-        },
+        history::{HistoryItemKind, HistoryResult, ReplayPosition, ReplayRequest, ReplayScope},
     },
     owner::{
         ConversationMode::{Conversation, Terminal},
@@ -563,8 +560,23 @@ fn failed_worker_inspect_is_retryable_and_does_not_remain_starting() -> Result<(
     Ok(())
 }
 
+const SAVED: &str = "matou-saved";
+const CURRENT: &str = "matou-current";
+
 #[test]
 fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Result<()> {
+    check_dsh_restore(&[
+        (false, &[SAVED], Some(SAVED)),
+        (true, &[SAVED, CURRENT], Some(CURRENT)),
+    ])
+}
+
+#[test]
+fn dsh_missing_saved_transcript_starts_ready_with_empty_history() -> Result<()> {
+    check_dsh_restore(&[(false, &[], None), (true, &[SAVED], None)])
+}
+
+fn check_dsh_restore(cases: &[(bool, &[&str], Option<&str>)]) -> Result<()> {
     use std::{collections::BTreeMap, ffi::OsString, os::unix::fs::PermissionsExt, path::PathBuf};
 
     let fake_dsh =
@@ -598,14 +610,7 @@ fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Re
         Ok(env)
     };
 
-    const SAVED: &str = "matou-saved";
-    const CURRENT: &str = "matou-current";
-    for (failed_binding, transcripts, expected_resume) in [
-        (false, &[][..], None),
-        (false, &[SAVED][..], Some(SAVED)),
-        (true, &[SAVED, CURRENT][..], Some(CURRENT)),
-        (true, &[SAVED][..], None),
-    ] {
+    for &(failed_binding, transcripts, expected_resume) in cases {
         let mut fixture = SwitchFixture::new()?;
         fixture.change_kind("dsh")?;
         fixture.disable_conversation_fixtures();
@@ -700,7 +705,8 @@ fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Re
                     assert!(page.gap.is_none());
                 } else {
                     assert!(page.rows.is_empty());
-                    assert_eq!(page.gap, Some(HistoryGapKind::MissingTranscript));
+                    assert!(page.gap.is_none(), "new session reported {:?}", page.gap);
+                    assert!(!binding.read_on_mount);
                 }
                 Some(())
             }
@@ -770,6 +776,28 @@ fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Re
                         1
                     );
                     assert!(!page.rows.iter().any(|row| row.payload == "new write"));
+                    Some(())
+                }
+                _ => None,
+            })?;
+        } else {
+            let panel = ReplayRequest {
+                id: 2,
+                scope: ReplayScope::Panel,
+                position: ReplayPosition::Latest,
+            };
+            fixture.action(ConversationAction::ReadHistory {
+                from: None,
+                through: None,
+                request: Some(panel.clone()),
+            });
+            fixture.next(|update| match update {
+                ConversationUpdate::HistoryResult { request, result } if request == panel => {
+                    let HistoryResult::Page(page) = result else {
+                        panic!("{result:?}")
+                    };
+                    assert!(page.rows.is_empty());
+                    assert!(page.gap.is_none());
                     Some(())
                 }
                 _ => None,

@@ -424,6 +424,8 @@ impl ConversationView {
         self.history_failed = false;
         if let Some(return_to_terminal) = self.history_return.take() {
             return_to_terminal(window, cx);
+        } else {
+            window.focus(&self.input.focus);
         }
         cx.notify();
     }
@@ -452,6 +454,7 @@ impl ConversationView {
                 .child(conversation_skin::label(label, colors.text))
         };
         let back = button("conversation-history-return", "返回")
+            .debug_selector(|| "conversation-history-return".into())
             .on_click(cx.listener(|view, _, window, cx| view.close_history(window, cx)));
         let earlier = self
             .panel_replay
@@ -1135,9 +1138,8 @@ impl Render for ConversationView {
                                 .small()
                                 .ghost()
                                 .child(conversation_skin::label("返回", colors.text))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.history_open = false;
-                                    cx.notify();
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.close_history(window, cx);
                                 })),
                         ),
                 )
@@ -1603,10 +1605,11 @@ mod tests {
             "history must replace the timeline and composer instead of stacking over it"
         );
 
-        host.update(&mut cx, |view, window, cx| view.close_history(window, cx))
-            .unwrap();
+        let back = visual.debug_bounds("conversation-history-return").unwrap();
+        visual.simulate_click(back.center(), Modifiers::default());
         visual.update(|window, cx| window.draw(cx).clear());
-        host.update(&mut cx, |view, _, _| {
+        host.update(&mut cx, |view, window, _| {
+            assert!(view.input.focus.is_focused(window));
             assert!(!view.history_open);
             assert!(view.history_page.is_none());
         })
