@@ -1259,7 +1259,7 @@ impl ConversationCard {
                     updates.push(ConversationUpdate::Envelope(envelope));
                 }
                 ConversationWorkerEvent::State(state) => {
-                    if !self.worker_failed {
+                    if !self.worker_failed || starting_switch {
                         self.state = state;
                         updates.push(ConversationUpdate::State(state));
                     }
