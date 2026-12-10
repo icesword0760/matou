@@ -8,6 +8,7 @@ pub mod context_optimizer_settings;
 mod conversation_cards;
 mod conversation_input;
 mod conversation_skin;
+mod conversation_style;
 mod conversation_states;
 pub mod conversation_view;
 pub mod conversation_wiring;

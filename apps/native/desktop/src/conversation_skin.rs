@@ -7,7 +7,10 @@ use gpui_component::{
     theme::{Theme, ThemeMode},
 };
 
-use crate::skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette};
+use crate::{
+    conversation_style::{ConversationStyle, RADIUS_LG},
+    skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
+};
 
 pub(super) type ComponentTheme = Theme;
 
@@ -107,21 +110,30 @@ pub(super) fn primary_button_background(colors: SurfaceRolePalette) -> u32 {
 }
 
 pub(super) fn markdown_style(skin: &ResolvedSkin, cx: &App) -> TextViewStyle {
-    let colors = skin.surface(SurfaceRole::Document);
+    let style = ConversationStyle::resolve(skin);
+    let body_size = style.body_size;
     let theme = Theme::global(cx);
-    let mut style = TextViewStyle::default()
-        .paragraph_gap(rems(0.35))
+    let mut text_style = TextViewStyle::default()
+        .paragraph_gap(rems(1.0))
+        .heading_font_size(move |level, _| match level {
+            1 => px(21.),
+            2 => px(19.),
+            3 => px(18.),
+            _ => px(body_size),
+        })
         .code_block(
             div()
-                .bg(rgba(colors.surface_sunken))
-                .border_color(rgba(colors.border))
-                .rounded(px(colors.radius_sm))
+                .bg(rgba(style.code_bg))
+                .border_color(rgba(style.border_l1))
+                .rounded(px(RADIUS_LG))
+                .p(px(16.))
                 .style()
                 .clone(),
         );
-    style.is_dark = theme.is_dark();
-    style.highlight_theme = theme.highlight_theme.clone();
-    style
+    text_style.heading_base_font_size = px(body_size);
+    text_style.is_dark = theme.is_dark();
+    text_style.highlight_theme = theme.highlight_theme.clone();
+    text_style
 }
 
 #[cfg(test)]

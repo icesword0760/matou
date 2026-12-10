@@ -16,7 +16,8 @@ use serde_json::Value;
 
 use crate::{
     conversation_skin,
-    conversation_view::{ConversationView, conversation_text, framed_panel},
+    conversation_style::ConversationStyle,
+    conversation_view::{ConversationView, conversation_text},
     rename_input::RenameInput,
     skin_engine::SurfaceRolePalette,
 };
@@ -432,7 +433,7 @@ pub(super) fn render(
             .small()
             .max_w_full()
             .h_auto()
-            .min_h(px(26.))
+            .min_h(px(28.))
             .py(px(5.))
             .disabled(!available)
             .selected(selected);
@@ -473,12 +474,21 @@ pub(super) fn render(
         )
     };
 
-    let mut actions = div().w_full().min_w_0().flex().flex_wrap().gap(px(6.));
-    let mut panel = framed_panel(colors)
-        .id(SharedString::from(format!("{item_key}:request")))
+    let style = ConversationStyle::resolve(&view.skin);
+    let mut actions = div().w_full().min_w_0().flex().flex_wrap().justify_end().gap(px(8.));
+    let mut body = div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .px(px(16.))
+        .pt(px(12.))
         .child(
             div()
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(15.))
+                .line_height(px(24.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(style.text))
                 .child(match request.kind {
                     RequestKind::Approval { .. } => "需要你的批准",
                     RequestKind::Question { .. } => "需要你的回答",
@@ -486,8 +496,9 @@ pub(super) fn render(
         )
         .child(
             div()
-                .text_size(px(11.))
-                .text_color(rgba(colors.muted))
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(rgba(style.secondary))
                 .child(reason.to_owned()),
         );
 
@@ -506,19 +517,30 @@ pub(super) fn render(
                 state,
                 submitting_since: controls.submitting_since,
             };
-            panel = panel.child(conversation_text(card.tool)).child(
-                div()
-                    .text_size(px(12.))
-                    .child(conversation_text(&describe_arguments(card.input))),
-            );
+            body = body
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(style.text))
+                        .child(conversation_text(card.tool)),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(rgba(style.secondary))
+                        .child(conversation_text(&describe_arguments(card.input))),
+                );
             if let Some(editor) = &controls.editor {
                 if enabled {
-                    panel = panel.child(div().h(px(74.)).flex().flex_col().child(editor.clone()));
+                    body = body.child(div().h(px(74.)).flex().flex_col().child(editor.clone()));
                 } else {
-                    panel = panel.child(conversation_text(&editor.read(cx).text));
+                    body = body.child(conversation_text(&editor.read(cx).text));
                 }
             } else if request.supports_updated_input && enabled {
-                panel = panel.child(button(
+                body = body.child(button(
                     "edit",
                     "修改参数",
                     RequestAction::Edit,
@@ -579,6 +601,8 @@ pub(super) fn render(
                     .flex()
                     .flex_col()
                     .gap(px(4.))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
                     .child(conversation_text(&question.prompt))
                     .when(
                         question.required
@@ -587,8 +611,9 @@ pub(super) fn render(
                         |group| {
                             group.child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(rgba(colors.muted))
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(rgba(style.tertiary))
                                     .child("此题必填"),
                             )
                         },
@@ -601,7 +626,7 @@ pub(super) fn render(
                         group = group.child(conversation_text(&editor.read(cx).text));
                     }
                 }
-                panel = panel.child(group);
+                body = body.child(group);
             }
             actions = actions
                 .child(button(
@@ -636,8 +661,9 @@ pub(super) fn render(
                                 .debug_selector(|| {
                                     "conversation-question-cancel-unavailable".into()
                                 })
-                                .text_size(px(11.))
-                                .text_color(rgba(colors.muted))
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(rgba(style.tertiary))
                                 .child("该问题不支持取消，请回答或等待"),
                         )
                     },
@@ -663,15 +689,40 @@ pub(super) fn render(
         view.request_focus = None;
     }
 
-    panel = panel.child(
-        div()
-            .w_full()
-            .min_w_0()
-            .border_t_1()
-            .border_color(rgba(colors.border))
-            .pt(px(6.))
-            .child(actions),
-    );
+    let panel = div()
+        .id(SharedString::from(format!("{item_key}:request")))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(style.card_radius))
+        .border_1()
+        .border_color(rgba(style.warning_secondary))
+        .bg(rgba(style.card_bg))
+        .shadow(style.card_shadow())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(10.))
+                .bg(rgba(style.warning_surface))
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .text_color(rgba(style.warning))
+                .child(match request.kind {
+                    RequestKind::Approval { .. } => "审批请求",
+                    RequestKind::Question { .. } => "待回答的问题",
+                }),
+        )
+        .child(body)
+        .child(
+            div()
+                .px(px(16.))
+                .py(px(14.))
+                .child(actions),
+        );
     let panel = panel.capture_key_down(cx.listener({
         let id = id.clone();
         move |view, event: &KeyDownEvent, window, cx| {

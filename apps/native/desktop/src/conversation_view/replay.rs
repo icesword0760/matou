@@ -4,8 +4,8 @@ use std::{
 };
 
 use matou_native_runtime::conversation::history::{
-    HistoryResult, HistoryRow, ReplayBinding, ReplayCursor, ReplayPage, ReplayPosition,
-    ReplayRequest, ReplayScope,
+    HistoryResult, HistoryRow, ReplayBinding, ReplayCursor, ReplayPosition, ReplayRequest,
+    ReplayScope,
 };
 
 use super::*;
@@ -86,6 +86,7 @@ impl ConversationView {
             self.request_in_flight = None;
             self.pinned_request = None;
             self.request_focus = None;
+            self.usage = None;
             self.follow_tail = true;
             self.scroll_anchor = None;
             self.list.reset(0);
@@ -289,42 +290,40 @@ impl ConversationView {
     }
 
     fn render_timeline_history_control(&self, cx: &mut Context<Self>) -> Div {
-        let colors = self.colors();
-        let row = div()
-            .px(px(12.))
-            .py(px(6.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.));
+        let style = ConversationStyle::resolve(&self.skin);
+        let mut column = message_column(&style).flex().flex_wrap().items_center().gap(px(8.));
         if self.replay.pending.is_some() {
-            return row.child(conversation_text(READING_HISTORY).text_color(rgba(colors.muted)));
+            column = column.child(conversation_text(READING_HISTORY).text_color(rgba(style.tertiary)));
+        } else {
+            let position = self
+                .replay
+                .retry
+                .clone()
+                .or_else(|| self.replay.earlier.clone().map(ReplayPosition::Before));
+            if self.replay.gap || self.replay.retry.is_some() {
+                column = column.child(conversation_text(HISTORY_GAP).text_color(rgba(style.tertiary)));
+            }
+            if let Some(position) = position {
+                column = column.child(
+                    Button::new(("conversation-load-earlier", cx.entity_id()))
+                        .small()
+                        .ghost()
+                        .text_color(rgba(style.secondary))
+                        .child(conversation_skin::label(
+                            if self.replay.retry.is_some() {
+                                "重试"
+                            } else {
+                                "加载更早消息"
+                            },
+                            style.secondary,
+                        ))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.request_timeline_history(position.clone(), cx)
+                        })),
+                );
+            }
         }
-        let position = self
-            .replay
-            .retry
-            .clone()
-            .or_else(|| self.replay.earlier.clone().map(ReplayPosition::Before));
-        row.when(self.replay.gap || self.replay.retry.is_some(), |row| {
-            row.child(conversation_text(HISTORY_GAP).text_color(rgba(colors.muted)))
-        })
-        .children(position.map(|position| {
-            Button::new(("conversation-load-earlier", cx.entity_id()))
-                .small()
-                .outline()
-                .text_color(rgba(colors.text))
-                .child(conversation_skin::label(
-                    if self.replay.retry.is_some() {
-                        "重试"
-                    } else {
-                        "加载更早消息"
-                    },
-                    colors.text,
-                ))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.request_timeline_history(position.clone(), cx)
-                }))
-        }))
+        message_row(&style).child(column)
     }
 
     pub(super) fn request_panel(&mut self, position: ReplayPosition, from: Option<HistoryOffset>) {
@@ -404,6 +403,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> Div {
         let colors = self.colors();
+        let style = ConversationStyle::resolve(&self.skin);
         let inline = matches!(surface, HistorySurface::Timeline);
         let legacy_panel = !inline && self.panel_replay.is_none();
         let key = SharedString::from(format!(
@@ -424,7 +424,6 @@ impl ConversationView {
             HistoryItemKind::Compaction => "对话已压缩",
             HistoryItemKind::CompactionSummary => "压缩摘要",
         };
-        let padding = || div().min_w_0().w_full().px(px(12.)).py(px(6.));
         let framed =
             || framed_panel(colors).child(conversation_text(label).text_color(rgba(colors.muted)));
         if let Some(text) = payload.as_str() {
@@ -435,13 +434,18 @@ impl ConversationView {
                     .w_full()
                     .min_w_0();
                 return if inline {
-                    assistant_row(padding(), colors, false, markdown)
+                    message_row(&style)
+                        .child(assistant_row(message_column(&style), style, markdown))
                 } else {
                     framed().child(markdown)
                 };
             }
             if inline && kind == HistoryItemKind::User {
-                return user_row(padding(), colors, selectable_text(key, text, window, cx));
+                return message_row(&style).child(user_row(
+                    message_column(&style),
+                    style,
+                    selectable_text(key, text, window, cx),
+                ));
             }
             return if legacy_panel {
                 framed().child(conversation_text(text))
@@ -513,7 +517,11 @@ impl ConversationView {
                     row.child(selectable_text(details_key, &text, window, cx))
                 }
             });
-        if inline { padding().child(row) } else { row }
+        if inline {
+            message_row(&style).child(message_column(&style).child(row))
+        } else {
+            row
+        }
     }
 }
 
@@ -536,7 +544,10 @@ fn selectable_text(
 #[cfg(test)]
 mod tests {
     use gpui::{TestAppContext, VisualTestContext};
-    use matou_native_runtime::conversation::{EventMeta, ProviderId, history::HistoryGapKind};
+    use matou_native_runtime::conversation::{
+        EventMeta, ProviderId,
+        history::{HistoryGapKind, ReplayPage},
+    };
     use serde_json::json;
 
     use super::*;
@@ -783,8 +794,8 @@ mod tests {
             .debug_bounds("conversation-history-details-saved:14")
             .unwrap();
         visual.simulate_event(ScrollWheelEvent {
-            position: bounds.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(30.))),
+            position: point(px(150.), px(90.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(80.))),
             ..Default::default()
         });
         visual.update(|window, cx| window.draw(cx).clear());

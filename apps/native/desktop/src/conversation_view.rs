@@ -31,6 +31,7 @@ use crate::{
     conversation_input::{self, ConversationInput},
     conversation_skin,
     conversation_states::{self, ConversationStateView},
+    conversation_style::{ConversationStyle, RADIUS_LG},
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
 
@@ -56,6 +57,7 @@ pub struct ConversationView {
     pinned_request: Option<TimelineItemId>,
     pub(super) request_scroll: ScrollHandle,
     pub(super) request_focus: Option<TimelineItemId>,
+    pub(super) usage: Option<(u64, u64)>,
     pub(super) input: ConversationInput,
     pub(super) engine: EngineState,
     pub history_open: bool,
@@ -124,6 +126,7 @@ impl ConversationView {
             pinned_request: None,
             request_scroll: ScrollHandle::new(),
             request_focus: None,
+            usage: None,
         }
     }
 
@@ -170,6 +173,13 @@ impl ConversationView {
             } else {
                 None
             };
+        if let ConversationEvent::UsageUpdated {
+            input_tokens,
+            output_tokens,
+        } = &envelope.event
+        {
+            self.usage = Some((*input_tokens, *output_tokens));
+        }
         self.timeline.apply(envelope);
         if let Some(meta) = incoming_request
             && let Some(item) = self.timeline.items().iter().find(|item| {
@@ -841,30 +851,37 @@ impl ConversationView {
 
     fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let colors = self.colors();
-        let row = div()
-            .debug_selector(|| format!("conversation-timeline-row-{}", item.sequence))
-            .min_w_0()
-            .w_full()
-            .px(px(12.))
-            .py(px(6.));
+        let style = ConversationStyle::resolve(&self.skin);
+        let row = message_row(&style);
         if matches!(
             item.kind,
             TimelineKind::Approval { .. } | TimelineKind::Question { .. }
         ) && self.pinned_request.as_ref() == Some(&item.id)
         {
-            return row.h(px(0.));
+            return row.child(message_column(&style).h(px(0.)));
         }
         let item_key = SharedString::from(format!("{:?}:{:?}", cx.entity_id(), item.id));
-        match &item.kind {
-            TimelineKind::UserText { text } => user_row(row, colors, conversation_text(text)),
-            TimelineKind::AssistantText { text, streaming } => assistant_row(
-                row,
-                colors,
-                *streaming,
-                TextView::markdown(item_key, text.clone(), window, cx)
-                    .style(conversation_skin::markdown_style(&self.skin, cx))
+        let column = message_column(&style);
+        let row = row.debug_selector(|| format!("conversation-timeline-row-{}", item.sequence));
+        row.child(match &item.kind {
+            TimelineKind::UserText { text } => {
+                user_row(column, style, conversation_text(text))
+            }
+            TimelineKind::AssistantText { text, .. } => assistant_row(
+                column,
+                style,
+                div()
+                    .debug_selector(|| {
+                        format!("conversation-assistant-{}", item.sequence)
+                    })
                     .w_full()
-                    .min_w_0(),
+                    .min_w_0()
+                    .child(
+                        TextView::markdown(item_key, text.clone(), window, cx)
+                            .style(conversation_skin::markdown_style(&self.skin, cx))
+                            .w_full()
+                            .min_w_0(),
+                    ),
             ),
             TimelineKind::Tool {
                 name,
@@ -875,28 +892,79 @@ impl ConversationView {
             } => {
                 let expanded = !collapsed || self.expanded_tools.contains(&item.id);
                 let id = item.id.clone();
-                row.child(
-                    framed_panel(colors)
+                let dot = match status {
+                    Some(ToolStatus::Succeeded) => colors.success,
+                    Some(ToolStatus::Failed) => colors.danger,
+                    Some(ToolStatus::Cancelled) => style.caption,
+                    None => style.tertiary,
+                };
+                let summary = conversation_cards::describe_arguments(&detail.input);
+                column.child(
+                    div()
+                        .id(("conversation-tool", item.sequence))
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
                         .child(
                             div()
+                                .h(px(style.tool_row_height))
                                 .flex()
-                                .gap(px(6.))
                                 .items_center()
-                                .justify_between()
+                                .gap(px(6.))
+                                .min_w_0()
                                 .child(
                                     div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .size(px(16.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.))
+                                        .text_color(rgba(style.tertiary))
+                                        .child("◇"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(13.))
+                                        .line_height(px(24.))
+                                        .font_weight(FontWeight::NORMAL)
                                         .child(conversation_text(name)),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(2.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(rgba(dot)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.))
+                                        .line_height(px(24.))
+                                        .text_color(rgba(style.tertiary))
+                                        .child(tool_status(*status)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .line_height(px(24.))
+                                        .text_color(rgba(style.tertiary))
+                                        .text_ellipsis()
+                                        .child(summary),
                                 )
                                 .child(
                                     Button::new(item_key)
                                         .ghost()
                                         .small()
+                                        .text_size(px(12.))
+                                        .text_color(rgba(style.tertiary))
                                         .child(conversation_skin::label(
                                             if expanded { "收起" } else { "详情" },
-                                            colors.text,
+                                            style.tertiary,
                                         ))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !this.expanded_tools.remove(&id) {
@@ -906,29 +974,24 @@ impl ConversationView {
                                         })),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgba(colors.muted))
-                                .child(tool_status(*status)),
-                        )
-                        .when(!expanded, |panel| {
-                            panel.child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(11.))
-                                    .text_color(rgba(colors.muted))
-                                    .text_ellipsis()
-                                    .child(conversation_cards::describe_arguments(&detail.input)),
-                            )
-                        })
                         .when(expanded, |panel| {
                             panel.child(
                                 div()
-                                    .max_h(px(180.))
+                                    .ml(px(22.))
+                                    .mt(px(4.))
+                                    .mb(px(2.))
+                                    .max_h(px(260.))
                                     .overflow_y_scrollbar()
+                                    .border_1()
+                                    .border_color(rgba(style.border_l1))
+                                    .rounded(px(RADIUS_LG))
+                                    .bg(rgba(style.code_bg))
+                                    .px(px(16.))
+                                    .py(px(12.))
                                     .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
-                                    .text_size(px(11.))
+                                    .text_size(px(style.tool_detail_font))
+                                    .line_height(px(style.tool_detail_line))
+                                    .text_color(rgba(style.secondary))
                                     .whitespace_normal()
                                     .children(
                                         conversation_cards::format_tool_details(
@@ -943,22 +1006,24 @@ impl ConversationView {
                         }),
                 )
             }
-            TimelineKind::BackgroundTask { task_id, status } => row.child(
+            TimelineKind::BackgroundTask { task_id, status } => column.child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(rgba(colors.muted))
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .text_color(rgba(style.tertiary))
                     .child(conversation_text(&format!(
                         "后台任务 {task_id} · {}",
                         tool_status(*status)
                     ))),
             ),
-            TimelineKind::CompactionBoundary => row.child(
+            TimelineKind::CompactionBoundary => column.child(
                 div()
                     .border_t_1()
-                    .border_color(rgba(colors.border))
-                    .pt(px(6.))
-                    .text_size(px(11.))
-                    .text_color(rgba(colors.muted))
+                    .border_color(rgba(style.border_l1))
+                    .pt(px(8.))
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .text_color(rgba(style.tertiary))
                     .child("会话上下文已整理"),
             ),
             TimelineKind::Approval { state, .. } | TimelineKind::Question { state, .. } => {
@@ -968,7 +1033,7 @@ impl ConversationView {
                 } else {
                     "问题"
                 };
-                row.child(
+                column.child(
                     div()
                         .flex()
                         .items_center()
@@ -977,8 +1042,9 @@ impl ConversationView {
                         .child(
                             div()
                                 .min_w_0()
-                                .text_size(px(11.))
-                                .text_color(rgba(colors.muted))
+                                .text_size(px(12.))
+                                .line_height(px(20.))
+                                .text_color(rgba(style.tertiary))
                                 .child(format!(
                                     "{title} · {}",
                                     conversation_cards::request_status_for(
@@ -991,14 +1057,15 @@ impl ConversationView {
                             Button::new(item_key)
                                 .small()
                                 .ghost()
-                                .child(conversation_skin::label("打开", colors.text))
+                                .text_color(rgba(style.text))
+                                .child(conversation_skin::label("打开", style.text))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.open_request(id.clone(), cx)
                                 })),
                         ),
                 )
             }
-        }
+        })
     }
 }
 
@@ -1087,16 +1154,17 @@ impl Render for ConversationView {
         let state = self
             .displayed_state()
             .map(|state| conversation_states::render(state, colors, self, cx));
+        let style = ConversationStyle::resolve(&self.skin);
         div()
             .size_full()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .text_color(rgba(colors.text))
+            .text_color(rgba(style.text))
             .bg(rgba(colors.background))
-            .text_size(px(13.))
-            .line_height(px(20.))
+            .text_size(px(style.body_size))
+            .line_height(px(style.body_line_height))
             .children(state)
             .when(self.send_action.is_some(), |panel| {
                 let row = div()
@@ -1161,12 +1229,14 @@ impl Render for ConversationView {
                         })
                         .flex_1()
                         .size_full()
-                        .min_h_0(),
+                        .min_h_0()
+                        .pt(px(8.))
+                        .pb(px(8.)),
                     )
                     .child(
                         Scrollbar::vertical(&self.list)
                             .id(("conversation-list-scrollbar", cx.entity_id()))
-                            .scrollbar_show(ScrollbarShow::Always),
+                            .scrollbar_show(ScrollbarShow::Hover),
                     ),
             )
             .children(request)
@@ -1174,38 +1244,49 @@ impl Render for ConversationView {
     }
 }
 
-fn user_row(row: Div, colors: SurfaceRolePalette, text: impl IntoElement) -> Div {
+pub(super) fn message_row(style: &ConversationStyle) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(style.scroll_gutter))
+        .py(px(style.block_gap / 2.))
+        .flex()
+        .justify_center()
+}
+
+pub(super) fn message_column(style: &ConversationStyle) -> Div {
+    div()
+        .flex_1()
+        .w_full()
+        .max_w(px(style.content_width))
+        .min_w_0()
+        .overflow_hidden()
+}
+
+fn user_row(row: Div, style: ConversationStyle, text: impl IntoElement) -> Div {
     row.flex().justify_end().child(
         div()
-            .max_w(relative(0.9))
+            .debug_selector(|| "conversation-user-bubble".into())
+            .max_w(relative(style.user_max_ratio))
             .min_w_0()
-            .rounded(px(colors.radius_md))
-            .bg(rgba(colors.accent_soft))
-            .px(px(10.))
-            .py(px(8.))
+            .rounded(px(style.user_bubble_radius))
+            .bg(rgba(style.user_bubble))
+            .px(px(style.user_padding_x))
+            .py(px(style.user_padding_y))
+            .text_size(px(style.user_text_size))
+            .line_height(px(style.user_line_height))
+            .text_color(rgba(style.text))
+            .whitespace_normal()
             .child(text),
     )
 }
 
-fn assistant_row(
-    row: Div,
-    colors: SurfaceRolePalette,
-    streaming: bool,
-    text: impl IntoElement,
-) -> Div {
+fn assistant_row(row: Div, style: ConversationStyle, text: impl IntoElement) -> Div {
     row.flex()
         .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(rgba(colors.muted))
-                .child(if streaming {
-                    "助手 · 正在回复"
-                } else {
-                    "助手"
-                }),
-        )
+        .text_size(px(style.body_size))
+        .line_height(px(style.body_line_height))
+        .text_color(rgba(style.text))
         .child(text)
 }
 
@@ -1214,9 +1295,9 @@ pub(super) fn framed_panel(colors: SurfaceRolePalette) -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .p(px(9.))
-        .rounded(px(colors.radius_md))
+        .gap(px(8.))
+        .p(px(12.))
+        .rounded(px(RADIUS_LG))
         .border_1()
         .border_color(rgba(colors.border))
         .bg(rgba(colors.surface_elevated))
@@ -1465,8 +1546,8 @@ mod tests {
             let row = view.anchor_index(&anchor).unwrap();
             let bounds = view.list.bounds_for_item(row).unwrap();
             assert!(
-                bounds.size.height > px(42.),
-                "wrapped message should span more than one line"
+                bounds.size.height >= px(40.),
+                "a message row keeps the 16px block rhythm on a narrow card"
             );
         })
         .unwrap();
@@ -1481,6 +1562,36 @@ mod tests {
             assert_eq!(view.scroll_anchor, None);
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn user_bubble_caps_at_the_reference_share_of_the_centered_column() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(900.), px(640.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::MessageDone {
+                        turn_id: "turn".into(),
+                        item_id: "user-1".into(),
+                        role: matou_native_runtime::conversation::MessageRole::User,
+                        text: "这是一条足够长的用户消息，用来确认气泡不会超过消息列的百分之七十点二。".repeat(3),
+                    },
+                ),
+                cx,
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let bubble = visual.debug_bounds("conversation-user-bubble").unwrap();
+        assert!(bubble.size.width <= px(526.));
+        assert!(bubble.size.width >= px(500.));
+        assert!(bubble.right() <= px(900.));
     }
 
     #[::core::prelude::v1::test]

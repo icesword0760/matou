@@ -28,6 +28,7 @@ pub const INSTRUCTIONS_MAX_BYTES: usize = 2 * 1024 * 1024;
 struct DocumentLayout {
     lines: Vec<WrappedLine>,
     height: Pixels,
+    line_height: Pixels,
 }
 
 impl DocumentLayout {
@@ -37,12 +38,12 @@ impl DocumentLayout {
         for line in &self.lines {
             if index <= offset + line.len() {
                 return line
-                    .position_for_index(index - offset, EDITOR_LINE_HEIGHT)
+                    .position_for_index(index - offset, self.line_height)
                     .unwrap_or_default()
                     + point(px(0.), y);
             }
             offset += line.len() + 1;
-            y += line.size(EDITOR_LINE_HEIGHT).height;
+            y += line.size(self.line_height).height;
         }
         point(px(0.), y)
     }
@@ -51,12 +52,12 @@ impl DocumentLayout {
         let mut offset = 0;
         let mut y = px(0.);
         for line in &self.lines {
-            let height = line.size(EDITOR_LINE_HEIGHT).height;
+            let height = line.size(self.line_height).height;
             if position.y < y + height {
                 let index = line
                     .closest_index_for_position(
                         point(position.x, (position.y - y).max(px(0.))),
-                        EDITOR_LINE_HEIGHT,
+                        self.line_height,
                     )
                     .unwrap_or_else(|index| index);
                 return (offset + index).min(len);
@@ -74,6 +75,8 @@ struct DocumentEditor {
     follow_cursor: bool,
     read_only: bool,
     padding: Pixels,
+    font_size: Pixels,
+    line_height: Pixels,
     scroll_parent_at_edge: bool,
 }
 
@@ -170,6 +173,8 @@ impl RenameInput {
             follow_cursor: true,
             read_only: false,
             padding: px(18.),
+            font_size: px(13.),
+            line_height: EDITOR_LINE_HEIGHT,
             scroll_parent_at_edge: false,
         });
         input
@@ -191,6 +196,15 @@ impl RenameInput {
         if let Some(document) = &mut self.document {
             document.padding = padding;
             document.scroll_parent_at_edge = true;
+        }
+    }
+
+    /// The conversation composer opts into the reference's 14/24 rhythm while
+    /// every other document input keeps the frozen 13/20.8 defaults.
+    pub fn set_document_typography(&mut self, font_size: Pixels, line_height: Pixels) {
+        if let Some(document) = &mut self.document {
+            document.font_size = font_size;
+            document.line_height = line_height;
         }
     }
 
@@ -448,22 +462,26 @@ impl RenameInput {
             }
             "enter" => cx.emit(RenameInputEvent::Confirm),
             "up" | "down" | "pageup" | "pagedown" if self.document.is_some() => {
+                let line_height = self
+                    .document
+                    .as_ref()
+                    .map_or(EDITOR_LINE_HEIGHT, |document| document.line_height);
                 if let Some(layout) = self
                     .document
                     .as_ref()
                     .and_then(|document| document.layout.as_ref())
                 {
-                    let page = self.bounds.map_or(EDITOR_LINE_HEIGHT, |bounds| {
-                        bounds.size.height - EDITOR_LINE_HEIGHT
+                    let page = self.bounds.map_or(line_height, |bounds| {
+                        bounds.size.height - line_height
                     });
                     let delta = match key.as_str() {
-                        "up" => -EDITOR_LINE_HEIGHT,
-                        "down" => EDITOR_LINE_HEIGHT,
+                        "up" => -line_height,
+                        "down" => line_height,
                         "pageup" => -page,
                         _ => page,
                     };
                     let position = layout.position(self.cursor())
-                        + point(px(0.), delta + EDITOR_LINE_HEIGHT / 2.);
+                        + point(px(0.), delta + line_height / 2.);
                     let offset = if shortcut && key == "up" {
                         0
                     } else if shortcut && key == "down" {
@@ -600,9 +618,15 @@ impl RenameInput {
     ) {
         let cursor = self.cursor();
         let text = SharedString::from(self.text.clone());
+        let (font_size, line_height) = self
+            .document
+            .as_ref()
+            .map_or((px(13.), EDITOR_LINE_HEIGHT), |document| {
+                (document.font_size, document.line_height)
+            });
         let Ok(lines) = window.text_system().shape_text(
             text,
-            px(13.),
+            font_size,
             runs,
             Some(bounds.size.width.max(px(1.))),
             None,
@@ -610,19 +634,20 @@ impl RenameInput {
             return;
         };
         let height = lines.iter().fold(px(0.), |height, line| {
-            height + line.size(EDITOR_LINE_HEIGHT).height
+            height + line.size(line_height).height
         });
         let layout = DocumentLayout {
             lines: lines.into_vec(),
             height,
+            line_height,
         };
         let cursor = layout.position(cursor);
         let document = self.document.as_mut().unwrap();
         if document.follow_cursor {
             if cursor.y < document.scroll {
                 document.scroll = cursor.y;
-            } else if cursor.y + EDITOR_LINE_HEIGHT > document.scroll + bounds.size.height {
-                document.scroll = cursor.y + EDITOR_LINE_HEIGHT - bounds.size.height;
+            } else if cursor.y + line_height > document.scroll + bounds.size.height {
+                document.scroll = cursor.y + line_height - bounds.size.height;
             }
             document.follow_cursor = false;
         }
@@ -635,34 +660,34 @@ impl RenameInput {
         window.handle_input(&self.focus, ElementInputHandler::new(bounds, entity), cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if !self.selection.is_empty() {
-                let mut y = start.y.max(document.scroll - EDITOR_LINE_HEIGHT);
-                y = (y / EDITOR_LINE_HEIGHT).floor() * EDITOR_LINE_HEIGHT;
+                let mut y = start.y.max(document.scroll - line_height);
+                y = (y / line_height).floor() * line_height;
                 while y <= end.y && origin.y + y < bounds.bottom() {
                     let x = if y == start.y { start.x } else { px(0.) };
                     let right = if y == end.y { end.x } else { bounds.size.width };
                     window.paint_quad(fill(
                         Bounds::new(
                             origin + point(x, y),
-                            size((right - x).max(px(0.)), EDITOR_LINE_HEIGHT),
+                            size((right - x).max(px(0.)), line_height),
                         ),
                         rgba(
                             self.popover_skin
                                 .map_or(0x347fd64d, |colors| colors.selection),
                         ),
                     ));
-                    y += EDITOR_LINE_HEIGHT;
+                    y += line_height;
                 }
             }
             let mut y = origin.y;
             for line in &layout.lines {
-                let height = line.size(EDITOR_LINE_HEIGHT).height;
+                let height = line.size(line_height).height;
                 if y >= bounds.bottom() {
                     break;
                 }
                 if y + height > bounds.top() {
                     let _ = line.paint(
                         point(origin.x, y),
-                        EDITOR_LINE_HEIGHT,
+                        line_height,
                         TextAlign::Left,
                         None,
                         window,
@@ -675,7 +700,7 @@ impl RenameInput {
                 window.paint_quad(fill(
                     Bounds::new(
                         origin + cursor + point(px(0.), px(2.)),
-                        size(px(1.), EDITOR_LINE_HEIGHT - px(4.)),
+                        size(px(1.), line_height - px(4.)),
                     ),
                     self.popover_skin
                         .map_or(color, |colors| rgba(colors.cursor)),
@@ -946,7 +971,7 @@ impl EntityInputHandler for RenameInput {
                     } else {
                         px(1.)
                     },
-                    EDITOR_LINE_HEIGHT,
+                    document.line_height,
                 ),
             ));
         }
@@ -1023,7 +1048,7 @@ impl Render for RenameInput {
             .when(document, |el| {
                 el.on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                     if let Some(document) = &mut this.document {
-                        let delta = event.delta.pixel_delta(EDITOR_LINE_HEIGHT);
+                        let delta = event.delta.pixel_delta(document.line_height);
                         let height = document
                             .layout
                             .as_ref()
@@ -1227,6 +1252,7 @@ mod tests {
                         let layout = DocumentLayout {
                             lines,
                             height: EDITOR_LINE_HEIGHT,
+                            line_height: EDITOR_LINE_HEIGHT,
                         };
                         let x = layout.position(3).x;
                         document.layout = Some(layout);

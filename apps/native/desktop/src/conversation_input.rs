@@ -1,7 +1,7 @@
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
 };
 use matou_native_runtime::conversation::{
     EngineState, SendDestination, SendInput, SendIntent, SendReceipt, WorkerCommand,
@@ -11,6 +11,7 @@ use matou_native_runtime::protocol::{ConversationAction, ConversationDraft};
 
 use crate::{
     conversation_skin,
+    conversation_style::{ConversationStyle, RADIUS_SM},
     conversation_view::ConversationView,
     rename_input::RenameInput,
     skin_engine::{ResolvedSkin, SurfaceRolePalette},
@@ -65,7 +66,8 @@ impl ConversationInput {
     ) -> Entity<RenameInput> {
         let draft = cx.new(|cx| {
             let mut editor = RenameInput::instructions(text, focus, cx);
-            editor.set_inline_document_layout(px(8.));
+            editor.set_inline_document_layout(px(4.));
+            editor.set_document_typography(px(14.), px(24.));
             editor.set_popover_skin(skin);
             editor
         });
@@ -281,6 +283,7 @@ pub(super) fn render(
     cx: &mut Context<ConversationView>,
 ) -> Div {
     let key = format!("conversation-input:{:?}", cx.entity_id());
+    let style = ConversationStyle::resolve(&view.skin);
     let intent = active_intent(view);
     let waiting =
         view.provider.is_some() && matches!(view.engine, EngineState::Ready { waiting: true, .. });
@@ -314,6 +317,10 @@ pub(super) fn render(
             .flex()
             .items_center()
             .gap(px(8.))
+            .pb(px(6.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgba(style.secondary))
             .child("同一张卡的草稿刚刚更新")
             .child(
                 Button::new(("conversation-draft-keep", cx.entity_id()))
@@ -351,29 +358,50 @@ pub(super) fn render(
         InputState::Stopped => "会话已停止，草稿仍可编辑",
         _ => "Enter 发送 · Shift+Enter 换行",
     });
+    let send_style = ButtonCustomVariant::new(cx)
+        .color(rgba(style.send_bg).into())
+        .foreground(rgba(style.send_fg).into())
+        .border(rgba(0x00000000).into())
+        .hover(rgba(style.send_hover).into())
+        .active(rgba(style.send_hover).into())
+        .shadow(false);
     let send_button = Button::new(SharedString::from(format!("{key}:send")))
-        .small()
-        .primary()
-        .child(conversation_skin::label(
-            if intent == Some(SendIntent::SteerCurrent) {
-                "补充到当前回合"
-            } else {
-                "发送"
-            },
+        .with_size(px(34.))
+        .w(px(34.))
+        .h(px(34.))
+        .rounded(px(999.))
+        .custom(send_style)
+        .tooltip(if intent == Some(SendIntent::SteerCurrent) {
+            "补充到当前回合"
+        } else {
+            "发送"
+        })
+        .opacity(if send_enabled { 1.0 } else { 0.4 })
+        .cursor(if send_enabled {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::Arrow
+        })
+        .child(
+            div()
+                .text_size(px(18.))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .child("↑"),
+        )
+        .on_click(cx.listener(move |view, _, _, cx| {
             if send_enabled {
-                conversation_skin::primary_button_foreground()
-            } else {
-                colors.muted
-            },
-        ))
-        .disabled(!send_enabled)
-        .text_color(conversation_skin::primary_button_text(colors))
-        .on_click(cx.listener(|view, _, _, cx| send(view, cx)));
+                send(view, cx);
+            }
+        }));
     let resume = (view.engine == EngineState::Stopped && view.retry.is_some()).then(|| {
         Button::new(("resume-conversation", cx.entity_id()))
             .debug_selector(|| "conversation-resume".into())
-            .small()
-            .child(conversation_skin::label("恢复会话", colors.text))
+            .with_size(px(28.))
+            .outline()
+            .border_color(rgba(style.border_l3))
+            .text_color(rgba(style.secondary))
+            .child(conversation_skin::label("恢复会话", style.secondary))
             .on_click(cx.listener(|view, _, _, _| {
                 if view.engine == EngineState::Stopped
                     && let Some(retry) = &view.retry
@@ -384,7 +412,14 @@ pub(super) fn render(
     });
     let stop_button = Button::new(SharedString::from(format!("{key}:stop")))
         .debug_selector(|| "conversation-stop".into())
-        .small()
+        .with_size(px(28.))
+        .outline()
+        .border_color(rgba(style.border_l3))
+        .text_color(rgba(if stop_enabled {
+            style.secondary
+        } else {
+            style.caption
+        }))
         .child(conversation_skin::label(
             if view.input.stopping {
                 "正在停止"
@@ -392,9 +427,9 @@ pub(super) fn render(
                 "停止"
             },
             if stop_enabled {
-                colors.text
+                style.secondary
             } else {
-                colors.muted
+                style.caption
             },
         ))
         .disabled(!stop_enabled)
@@ -413,106 +448,222 @@ pub(super) fn render(
             cx.notify();
         }));
 
+    let usage = view
+        .usage
+        .map(|(input, output)| input.saturating_add(output))
+        .filter(|total| *total > 0)
+        .map(|total| {
+            div()
+                .id(("conversation-usage-pill", cx.entity_id()))
+                .px(px(8.))
+                .py(px(1.))
+                .rounded(px(RADIUS_SM))
+                .text_size(px(style.meta_size))
+                .line_height(px(style.meta_line_height))
+                .text_color(rgba(style.tertiary))
+                .hover(|style_ref| style_ref.bg(rgba(style.hover)))
+                .child(format!("{} tok", compact_tokens(total)))
+        });
+
     div()
         .debug_selector(|| "conversation-input".into())
         .flex_none()
         .flex()
         .flex_col()
+        .items_center()
         .min_w_0()
-        .gap(px(6.))
-        .p(px(10.))
-        .border_t_1()
-        .border_color(rgba(colors.border))
+        .px(px(style.scroll_gutter))
+        .pb(px(4.))
         .bg(rgba(colors.background))
         .children(conflict)
         .child(
             div()
-                .h(px(57.))
+                .debug_selector(|| "conversation-input-card".into())
                 .w_full()
+                .max_w(px(style.composer_width))
                 .flex()
                 .flex_col()
-                .relative()
-                .bg(rgba(colors.input_bg))
+                .gap(px(style.input_gap))
+                .pt(px(style.input_top_padding))
+                .rounded(px(style.input_radius))
                 .border_1()
-                .border_color(rgba(colors.input_border))
-                .rounded(px(colors.radius_sm))
-                .child(view.input.draft.clone())
-                .when(view.input.draft.read(cx).text.is_empty(), |editor| {
-                    editor.child(
-                        div()
-                            .absolute()
-                            .left(px(9.))
-                            .top(px(8.))
-                            .text_color(rgba(colors.muted))
-                            .child("输入消息…"),
-                    )
-                })
-                .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key != "enter" {
-                        return;
-                    }
-                    if view.input.composing(cx) {
-                        // Native input methods have already received the key. Do not
-                        // let a fallback key event replace the marked text with a newline.
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if event.keystroke.modifiers.shift {
-                        return;
-                    }
-                    // Keep a disabled send from falling through to the document editor's newline.
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    if !event.is_held {
-                        send(view, cx);
-                    }
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
+                .border_color(rgba(style.input_border))
+                .bg(rgba(style.input_bg))
+                .shadow(style.soft_shadow())
                 .child(
                     div()
-                        .flex_1()
+                        .relative()
+                        .h(px(40.))
+                        .w_full()
                         .min_w_0()
-                        .text_size(px(11.))
-                        .text_color(rgba(colors.muted))
-                        .child(hint)
-                        .children(busy_reason.map(|reason| {
-                            div()
-                                .debug_selector(|| "conversation-active-input-reason".into())
-                                .child(reason)
-                        })),
+                        .flex()
+                        .flex_col()
+                        .pl(px(10.))
+                        .pr(px(4.))
+                        .child(view.input.draft.clone())
+                        .when(view.input.draft.read(cx).text.is_empty(), |editor| {
+                            editor.child(
+                                div()
+                                    .absolute()
+                                    .left(px(14.))
+                                    .top(px(4.))
+                                    .text_size(px(14.))
+                                    .line_height(px(24.))
+                                    .text_color(rgba(style.caption))
+                                    .child("输入消息…"),
+                            )
+                        })
+                        .capture_key_down(cx.listener(
+                            |view, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key != "enter" {
+                                    return;
+                                }
+                                if view.input.composing(cx) {
+                                    // Native input methods have already received the key. Do not
+                                    // let a fallback key event replace the marked text with a newline.
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                if event.keystroke.modifiers.shift {
+                                    return;
+                                }
+                                // Keep a disabled send from falling through to the document editor's newline.
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                if !event.is_held {
+                                    send(view, cx);
+                                }
+                            },
+                        )),
                 )
                 .child(
                     div()
-                        .flex_none()
                         .flex()
-                        .gap(px(6.))
-                        .when(engine_busy || view.input.stopping, |row| {
-                            row.child(stop_button)
-                        })
-                        .children(resume)
-                        .when(intent.is_some(), |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(|| {
-                                        if intent == Some(SendIntent::SteerCurrent) {
-                                            "conversation-steer"
-                                        } else {
-                                            "conversation-send"
-                                        }
-                                        .into()
-                                    })
-                                    .child(send_button),
-                            )
-                        }),
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .min_w_0()
+                        .px(px(8.))
+                        .pt(px(2.))
+                        .pb(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(rgba(style.tertiary))
+                                .children(view.input.notice.map(|notice| {
+                                    div()
+                                        .debug_selector(|| "conversation-input-notice".into())
+                                        .child(notice)
+                                }))
+                                .children(busy_reason.map(|reason| {
+                                    div()
+                                        .debug_selector(|| {
+                                            "conversation-active-input-reason".into()
+                                        })
+                                        .child(reason)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .when(engine_busy || view.input.stopping, |row| {
+                                    row.child(stop_button)
+                                })
+                                .children(resume)
+                                .when(intent.is_some(), |row| {
+                                    row.child(
+                                        div()
+                                            .debug_selector(|| {
+                                                if intent == Some(SendIntent::SteerCurrent) {
+                                                    "conversation-steer"
+                                                } else {
+                                                    "conversation-send"
+                                                }
+                                                .into()
+                                            })
+                                            .child(send_button),
+                                    )
+                                }),
+                        ),
                 ),
         )
+        .child(
+            div()
+                .w_full()
+                .max_w(px(style.composer_width))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .pt(px(4.))
+                .px(px(4.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(style.meta_size))
+                        .line_height(px(style.meta_line_height))
+                        .text_color(rgba(style.tertiary))
+                        .child(hint),
+                )
+                .children(usage),
+        )
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+
+    #[::core::prelude::v1::test]
+    fn compact_token_labels_match_the_stats_pill_scale() {
+        assert_eq!(compact_tokens(0), "0");
+        assert_eq!(compact_tokens(999), "999");
+        assert_eq!(compact_tokens(1000), "1.0K");
+        assert_eq!(compact_tokens(25_100), "25.1K");
+    }
+
+    #[::core::prelude::v1::test]
+    fn composer_card_stays_within_the_reference_width_and_send_is_a_34px_circle() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.engine = EngineState::Ready {
+                idle: true,
+                root_running: false,
+                waiting: false,
+                background_tasks: 0,
+            };
+            view.input.sync_engine(view.engine);
+            view.input
+                .draft
+                .update(cx, |editor, _| editor.text = "测试发送按钮".into());
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(900.), px(700.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let card = visual.debug_bounds("conversation-input-card").unwrap();
+        assert!(card.size.width <= px(780.));
+        assert!(card.size.width >= px(700.));
+        let send = visual.debug_bounds("conversation-send").unwrap();
+        assert_eq!(send.size.width, px(34.));
+        assert_eq!(send.size.height, px(34.));
+    }
+}
+
+fn compact_tokens(total: u64) -> String {
+    if total >= 1000 {
+        format!("{:.1}K", total as f64 / 1000.)
+    } else {
+        total.to_string()
+    }
 }
 
 #[cfg(test)]
