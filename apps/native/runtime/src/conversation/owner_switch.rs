@@ -788,7 +788,7 @@ impl ShellOwner {
                 }
                 match mode {
                     ConversationMode::Conversation => {
-                        match self.start_switch_conversation(root, id, &switch.record) {
+                        match self.start_switch_conversation(root, id, &mut switch.record) {
                             Ok(()) => {
                                 switch.phase = SwitchPhase::ReadyConversation;
                                 switch.deadline = Instant::now() + SWITCH_TIMEOUT;
@@ -801,6 +801,14 @@ impl ShellOwner {
                     ConversationMode::Terminal => {
                         if let Err(error) = self.verify_switch_tail(root, id, switch) {
                             return self.start_failed(root, id, switch, format!("{error:#}"));
+                        }
+                        if let Some(stored) = self.session(id)?
+                            && let Some(binding) =
+                                self.environment_provider_binding(id, &stored.kind)?
+                            && binding.resumable
+                            && !binding.provider_session_id.trim().is_empty()
+                        {
+                            switch.record.identity = Some(binding.provider_session_id);
                         }
                         if let Some(window) = switch.record.backfill.as_mut() {
                             window.end = switch.checkpoint.as_ref().map(|tail| tail.offset);
@@ -839,12 +847,26 @@ impl ShellOwner {
                 if !self.terminal_relaunch_identity_confirmed(id, switch.record.identity.as_deref())
                 {
                     if expired {
-                        return self.start_failed(
-                            root,
-                            id,
-                            switch,
-                            "The provider did not confirm the saved session identity".into(),
-                        );
+                        let reason =
+                            "The provider did not confirm the saved session identity".to_owned();
+                        if self.shells.get(id).is_some_and(|shell| {
+                            shell.ended && shell.worker.is_finished() && !shell.retiring
+                        }) {
+                            let mut shell =
+                                self.shells.remove(id).expect("verified finished terminal");
+                            let _ = shell.worker.join_after_shutdown();
+                        } else if self.has_shell_worker(id) {
+                            let pid = self.shells.get(id).map(|shell| shell.worker.process_id());
+                            if let Ok(receiver) = self.stop_for_catalog_load(id) {
+                                switch.terminal_ready = false;
+                                switch.terminal_session = pid;
+                                switch.note_failed_start(reason);
+                                switch.phase = SwitchPhase::CleanupTerminal(receiver);
+                                switch.deadline = Instant::now() + SWITCH_TIMEOUT;
+                                return Ok(false);
+                            }
+                        }
+                        return self.start_failed(root, id, switch, reason);
                     }
                     return Ok(false);
                 }
@@ -923,11 +945,11 @@ impl ShellOwner {
             return false;
         };
         let Some(hook) = shell.hook.as_ref() else {
-            if self.conversation_fixtures && shell.is_shell {
-                return true;
-            }
             #[cfg(feature = "conversation-fake")]
-            if self.test_shell_identity.as_deref() == Some(expected) {
+            if let Some(observed) = self.test_shell_identity.as_deref() {
+                return observed == expected;
+            }
+            if self.conversation_fixtures && shell.is_shell {
                 return true;
             }
             return false;
@@ -1062,6 +1084,10 @@ impl ShellOwner {
                     applied: false,
                 });
             }
+        } else if mode == ConversationMode::Conversation && switch.record.identity.is_none() {
+            if let Some(identity) = self.conversation_cards[id].identity.as_ref() {
+                switch.record.identity = Some(identity.clone());
+            }
         } else if let Some(window) = switch.record.backfill.as_mut() {
             window.applied = backfill == BackfillStatus::Applied;
         }
@@ -1135,14 +1161,14 @@ impl ShellOwner {
         &mut self,
         root: &Path,
         id: &str,
-        record: &ConversationModeRecord,
+        record: &mut ConversationModeRecord,
     ) -> Result<()> {
         if !self.conversation_fixtures {
             let parked = self
                 .parked_conversation_deliveries
                 .remove(id)
                 .unwrap_or_default();
-            let card = self.conversation_card(root, id)?;
+            let card = self.conversation_card_with_record(root, id, Some(record))?;
             card.deliveries = parked;
             return Ok(());
         }

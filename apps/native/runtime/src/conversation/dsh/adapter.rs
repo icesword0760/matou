@@ -799,12 +799,14 @@ impl Adapter for DshAdapter {
     }
 
     fn resume(&mut self, session_id: String) -> Result<String, AdapterError> {
-        let generation = self
-            .generation
-            .unwrap_or(self.spec.generation)
-            .checked_add(1)
-            .ok_or_else(|| failure("generation_exhausted", "DSH generation exhausted", false))?;
-        self.generation = Some(generation.max(self.spec.generation));
+        let generation = match self.generation {
+            Some(previous) => previous
+                .checked_add(1)
+                .ok_or_else(|| failure("generation_exhausted", "DSH generation exhausted", false))?
+                .max(self.spec.generation),
+            None => self.spec.generation,
+        };
+        self.generation = Some(generation);
         self.close_process()?;
         self.connect(Some(&session_id))
     }

@@ -552,3 +552,108 @@ fn failed_worker_inspect_is_retryable_and_does_not_remain_starting() -> Result<(
     })?;
     Ok(())
 }
+
+#[test]
+fn dsh_restore_starts_fresh_when_transcript_is_missing_and_resumes_when_present() -> Result<()> {
+    use std::{
+        collections::BTreeMap,
+        ffi::OsString,
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+    };
+
+    let fake_dsh = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dsh/fake-dsh.cjs");
+    let build_env = |root: &std::path::Path,
+                     session_root: &std::path::Path,
+                     log_path: &std::path::Path|
+     -> Result<BTreeMap<OsString, OsString>> {
+        let wrapper = root.join("fake-dsh-wrapper.sh");
+        let script = format!(
+            "#!/bin/sh\nexec node '{}' \"$@\"\n",
+            fake_dsh.display().to_string().replace('\'', "'\\''")
+        );
+        fs::write(&wrapper, script)?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+        let mut env = BTreeMap::new();
+        if let Some(path) = std::env::var_os("PATH") {
+            env.insert("PATH".into(), path);
+        }
+        env.insert("HOME".into(), root.join("home").into_os_string());
+        env.insert("MATOU_DSH_COMMAND".into(), wrapper.into_os_string());
+        env.insert("MATOU_DSH_FIXTURE_LOG".into(), log_path.as_os_str().to_owned());
+        env.insert(
+            "DSH_TUI_SESSION_ROOT".into(),
+            session_root.as_os_str().to_owned(),
+        );
+        Ok(env)
+    };
+
+    // Case 1: unpersisted DSH session degrades to fresh Start (initialize only, no session/resume).
+    let mut fixture = SwitchFixture::new()?;
+    fixture.change_kind("dsh")?;
+    fixture.disable_conversation_fixtures();
+    fixture.force_conversation_mode_with_identity("matou-missing")?;
+    let session_root = fixture.path().join("dsh-sessions");
+    fs::create_dir_all(&session_root)?;
+    let log_path = fixture.path().join("dsh-missing.log");
+    let env = build_env(fixture.path(), &session_root, &log_path)?;
+    fixture.set_provider_environment(env);
+
+    fixture.action(ConversationAction::Inspect);
+    fixture.next(|update| match update {
+        ConversationUpdate::State(EngineState::Ready { .. }) => Some(Ok(())),
+        ConversationUpdate::Error { code, message } => {
+            Some(Err(anyhow::anyhow!("unexpected error {code}: {message}")))
+        }
+        ConversationUpdate::State(EngineState::RecoveryFailed) => {
+            Some(Err(anyhow::anyhow!("unexpected RecoveryFailed")))
+        }
+        _ => None,
+    })??;
+    let log = fs::read_to_string(&log_path)?;
+    assert!(
+        log.contains("\"method\":\"initialize\""),
+        "expected initialize in DSH log, got:\n{log}"
+    );
+    assert!(
+        !log.contains("\"method\":\"session/resume\""),
+        "expected missing transcript to skip session/resume, got:\n{log}"
+    );
+
+    // Case 2: once transcript exists on disk, Inspect preserves session/resume.
+    let mut persisted = SwitchFixture::new()?;
+    persisted.change_kind("dsh")?;
+    persisted.disable_conversation_fixtures();
+    persisted.force_conversation_mode_with_identity("matou-missing")?;
+    let persisted_root = persisted.path().join("dsh-sessions");
+    let cwd = persisted.path().join("workspace");
+    let bucket = matou_native_runtime::dsh_catalog::encode_project_path(&cwd.to_string_lossy());
+    let transcript_dir = persisted_root.join(bucket).join("matou-missing");
+    fs::create_dir_all(&transcript_dir)?;
+    fs::write(transcript_dir.join("session.v4.jsonl"), "{}\n")?;
+    let persisted_log = persisted.path().join("dsh-present.log");
+    let env = build_env(persisted.path(), &persisted_root, &persisted_log)?;
+    persisted.set_provider_environment(env);
+
+    persisted.action(ConversationAction::Inspect);
+    persisted.next(|update| match update {
+        ConversationUpdate::State(EngineState::Ready { .. }) => Some(Ok(())),
+        ConversationUpdate::Error { code, message } => {
+            Some(Err(anyhow::anyhow!("unexpected error {code}: {message}")))
+        }
+        ConversationUpdate::State(EngineState::RecoveryFailed) => {
+            Some(Err(anyhow::anyhow!("unexpected RecoveryFailed")))
+        }
+        _ => None,
+    })??;
+    let log = fs::read_to_string(&persisted_log)?;
+    assert!(
+        log.contains("\"method\":\"initialize\""),
+        "expected initialize in DSH log, got:\n{log}"
+    );
+    assert!(
+        log.contains("\"method\":\"session/resume\""),
+        "expected persisted transcript to send session/resume, got:\n{log}"
+    );
+    Ok(())
+}

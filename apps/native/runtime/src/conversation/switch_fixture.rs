@@ -127,6 +127,13 @@ impl SwitchFixture {
         self.owner.conversation_fixtures = false;
     }
 
+    pub fn set_provider_environment(
+        &mut self,
+        env: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) {
+        self.owner.provider_environment = Some(env);
+    }
+
     pub fn accept_terminal_identity(&mut self, identity: impl Into<String>) {
         self.owner.test_shell_identity = Some(identity.into());
     }
@@ -188,6 +195,41 @@ impl SwitchFixture {
             ..Default::default()
         }
         .save(self.path(), &self.card)
+    }
+
+    pub fn force_conversation_mode_with_identity(
+        &mut self,
+        identity: impl Into<String>,
+    ) -> Result<()> {
+        let kind: String = self.owner.connection.query_row(
+            "SELECT kind FROM sessions WHERE id=?",
+            [&self.card],
+            |row| row.get(0),
+        )?;
+        ConversationModeRecord {
+            conversation_mode: ConversationMode::Conversation,
+            identity: Some(identity.into()),
+            fixture_kind: Some(kind),
+            ..Default::default()
+        }
+        .save(self.path(), &self.card)
+    }
+
+    pub fn insert_resumable_binding(
+        &mut self,
+        provider: &str,
+        provider_session_id: &str,
+    ) -> Result<()> {
+        let binding_id = format!("binding-{}", Uuid::new_v4());
+        self.owner.connection.execute(
+            "INSERT INTO provider_bindings (
+                 id, session_id, provider, provider_session_id,
+                 resume_state, restore_state, metadata_json,
+                 created_at, updated_at, validated_at, invalidated_at
+             ) VALUES (?, ?, ?, ?, 'available', 'none', '{}', 2, 2, 2, NULL)",
+            (&binding_id, &self.card, provider, provider_session_id),
+        )?;
+        Ok(())
     }
 
     pub fn next<T>(&mut self, mut find: impl FnMut(ConversationUpdate) -> Option<T>) -> Result<T> {

@@ -10,7 +10,7 @@ use std::{
 use matou_native_runtime::{
     dsh_catalog::{
         CatalogError, DetailOptions, DshSessionCatalog, DshTitleState, ListOptions, SearchScope,
-        TitleSource, encode_project_path,
+        TitleSource, encode_project_path, session_has_transcript,
     },
     dsh_events::{DshEventOutcome, DshEvents},
     dsh_launch::DshLaunchMode,
@@ -628,4 +628,34 @@ fn missing_then_corrupt_history_parks_until_retried_or_expired_by_fresh_start() 
         BeginOutcome::Unavailable
     );
     assert!(path.is_file());
+}
+
+#[test]
+fn session_has_transcript_checks_plain_and_zstd_without_parsing() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let sessions = root.path().join("sessions");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&sessions).unwrap();
+
+    assert!(!session_has_transcript(&sessions, &workspace, "matou-missing").unwrap());
+    assert!(matches!(
+        session_has_transcript(&sessions, &workspace, "../bad"),
+        Err(CatalogError::InvalidId)
+    ));
+
+    let plain = transcript_path(&sessions, workspace.to_str().unwrap(), "matou-plain", false);
+    write_file(&plain, b"not-even-json", None);
+    assert!(session_has_transcript(&sessions, &workspace, "matou-plain").unwrap());
+
+    let compressed = transcript_path(&sessions, workspace.to_str().unwrap(), "matou-zstd", true);
+    write_file(&compressed, b"raw-bytes", None);
+    assert!(session_has_transcript(&sessions, &workspace, "matou-zstd").unwrap());
+
+    let not_a_dir = root.path().join("file-root");
+    fs::write(&not_a_dir, b"x").unwrap();
+    assert!(matches!(
+        session_has_transcript(&not_a_dir, &workspace, "matou-plain"),
+        Err(CatalogError::Io(_))
+    ));
 }

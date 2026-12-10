@@ -951,3 +951,55 @@ fn restart_with_interrupted_switching_record_relaunches_terminal_ready_for_input
     stop_runtime(process, input);
     Ok(())
 }
+
+#[test]
+fn dsh_switch_to_terminal_uses_resumable_binding_over_stale_record_identity() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.change_kind("dsh")?;
+    fixture.force_conversation_mode_with_identity("stale")?;
+    fixture.insert_resumable_binding("dsh", "current")?;
+    fixture.accept_terminal_identity("current");
+
+    let outcome = fixture.switch(Terminal)?;
+    assert_eq!(outcome.mode, Terminal);
+    assert_eq!(fixture.active_writers(), (true, false));
+    Ok(())
+}
+
+#[test]
+fn dsh_switch_to_terminal_identity_timeout_stops_terminal_and_rolls_back_cleanly() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.change_kind("dsh")?;
+    fixture.force_conversation_mode_with_identity("stale")?;
+    fixture.insert_resumable_binding("dsh", "current")?;
+    fixture.accept_terminal_identity("different");
+
+    fixture.action(ConversationAction::SetMode { mode: Terminal });
+    let error = fixture_failure(&mut fixture)?;
+    assert!(
+        matches!(
+            &error,
+            SwitchError::RolledBack { new_engine }
+                if new_engine.contains("confirm the saved session identity")
+        ),
+        "expected RolledBack with identity timeout reason, got {error:?}"
+    );
+    assert_eq!(fixture.active_writers(), (false, true));
+    assert_eq!(fixture.terminal_pid(), None);
+
+    fixture.action(ConversationAction::Inspect);
+    let updates = fixture.take_updates()?;
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, ConversationUpdate::State(EngineState::Ready { .. }))),
+        "expected rolled-back conversation card to remain ready, got {updates:?}"
+    );
+    assert!(
+        !updates
+            .iter()
+            .any(|update| matches!(update, ConversationUpdate::SwitchFailed(_))),
+        "expected no persisted SwitchFailed after rollback, got {updates:?}"
+    );
+    Ok(())
+}

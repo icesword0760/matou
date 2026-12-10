@@ -629,16 +629,8 @@ impl DshSessionCatalog {
     }
 
     fn paths(&self, workspace: &Workspace, id: Option<&str>) -> Result<Vec<PathBuf>> {
-        let canonical = encode_project_path(&workspace.canonical.to_string_lossy());
-        let original = encode_project_path(&workspace.original.to_string_lossy());
-        let alias = crate::provider_catalog::system_path_alias(&workspace.canonical)
-            .map(|path| encode_project_path(&path.to_string_lossy()))
-            .filter(|key| key != &original && key != &canonical);
         let mut paths = Vec::new();
-        for project in std::iter::once(&original)
-            .chain((canonical != original).then_some(&canonical))
-            .chain(alias.as_ref())
-        {
+        for project in project_bucket_keys(workspace) {
             let base = self.root.join(project);
             if let Some(id) = id {
                 find_transcript(&base.join(id), &mut paths)?;
@@ -783,6 +775,48 @@ fn ordinary_path(path: PathBuf) -> PathBuf {
 #[cfg(not(windows))]
 fn ordinary_path(path: PathBuf) -> PathBuf {
     path
+}
+
+pub fn session_has_transcript(root: &Path, cwd: &Path, id: &str) -> Result<bool> {
+    if !is_session_id(id) {
+        return Err(CatalogError::InvalidId);
+    }
+    match fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(CatalogError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DSH session root is not a directory",
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let workspace = Workspace::new(cwd)?;
+    let mut paths = Vec::new();
+    for project in project_bucket_keys(&workspace) {
+        find_transcript(&root.join(project).join(id), &mut paths)?;
+        if !paths.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn project_bucket_keys(workspace: &Workspace) -> Vec<String> {
+    let original = encode_project_path(&workspace.original.to_string_lossy());
+    let canonical = encode_project_path(&workspace.canonical.to_string_lossy());
+    let alias = crate::provider_catalog::system_path_alias(&workspace.canonical)
+        .map(|path| encode_project_path(&path.to_string_lossy()))
+        .filter(|key| key != &original && key != &canonical);
+    let mut keys = vec![original];
+    if canonical != keys[0] {
+        keys.push(canonical);
+    }
+    if let Some(alias) = alias {
+        keys.push(alias);
+    }
+    keys
 }
 
 fn find_transcript(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {

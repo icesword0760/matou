@@ -62,7 +62,7 @@ use crate::{
     codex_resume::{self, Resume as CodexResume},
     context_guard::{CardCacheHeat, HandoffBrief, SessionContextGuard, rescue},
     derived::{CwdTracker, WorkStatusTracker, terminal_summary_lines, utf16_tail},
-    dsh_catalog::DshSessionCatalog,
+    dsh_catalog::{self, DshSessionCatalog},
     dsh_events::{DshEventOutcome, DshEvents, DshWorkStatus},
     dsh_launch::{self, DshLaunchInput, DshLaunchPlan},
     dsh_resume::{BeginOutcome, DshResume, ResumeFailure},
@@ -677,7 +677,7 @@ include!("conversation/owner_switch.rs");
 #[path = "conversation/switch_fixture.rs"]
 pub mod switch_fixture;
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct ConversationModeRecord {
     #[serde(default)]
     conversation_mode: ConversationMode,
@@ -695,7 +695,7 @@ struct ConversationModeRecord {
     switch_failure: Option<SwitchError>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ConversationHistoryWindow {
     id: String,
     provider_session_id: String,
@@ -2058,6 +2058,15 @@ impl ShellOwner {
     }
 
     fn conversation_card(&mut self, root: &Path, card_id: &str) -> Result<&mut ConversationCard> {
+        self.conversation_card_with_record(root, card_id, None)
+    }
+
+    fn conversation_card_with_record(
+        &mut self,
+        root: &Path,
+        card_id: &str,
+        mut record_override: Option<&mut ConversationModeRecord>,
+    ) -> Result<&mut ConversationCard> {
         if !self.conversation_cards.contains_key(card_id) {
             ensure!(
                 !self.has_shell_worker(card_id),
@@ -2070,7 +2079,10 @@ impl ShellOwner {
                 stored.archived_at.is_none(),
                 "Conversation card was removed"
             );
-            let record = ConversationModeRecord::load(root, card_id)?;
+            let mut record = match record_override.as_deref() {
+                Some(record) => record.clone(),
+                None => ConversationModeRecord::load(root, card_id)?,
+            };
             if self.conversation_fixtures {
                 #[cfg(feature = "conversation-fake")]
                 {
@@ -2087,7 +2099,43 @@ impl ShellOwner {
             } else {
                 let provider =
                     conversation::provider::ProviderProfile::for_card_kind(&stored.kind)?.id();
-                let binding = self.environment_provider_binding(card_id, &stored.kind)?;
+                let mut binding = self.environment_provider_binding(card_id, &stored.kind)?;
+                if provider == ProviderId::Dsh {
+                    let saved_identity = binding
+                        .as_ref()
+                        .filter(|binding| binding.resumable)
+                        .map(|binding| binding.provider_session_id.as_str())
+                        .or(record.identity.as_deref());
+                    if let Some(saved_id) = saved_identity
+                        && let Some(session_root) = self.resolved_dsh_session_root()
+                        && matches!(
+                            dsh_catalog::session_has_transcript(
+                                &session_root,
+                                Path::new(&stored.cwd),
+                                saved_id,
+                            ),
+                            Ok(false)
+                        )
+                    {
+                        binding = None;
+                        record.identity = None;
+                        if let Some(override_record) = record_override.as_deref_mut() {
+                            override_record.identity = None;
+                        }
+                    }
+                }
+                if let Some(resumable_id) = binding
+                    .as_ref()
+                    .filter(|binding| {
+                        binding.resumable && !binding.provider_session_id.trim().is_empty()
+                    })
+                    .map(|binding| binding.provider_session_id.as_str())
+                {
+                    record.identity = Some(resumable_id.to_owned());
+                    if let Some(override_record) = record_override.as_deref_mut() {
+                        override_record.identity = Some(resumable_id.to_owned());
+                    }
+                }
                 let plan =
                     conversation::launch::prepare(conversation::launch::ConversationLaunchInput {
                         data_root: root.to_path_buf(),
@@ -2727,6 +2775,30 @@ impl ShellOwner {
             return crate::codex_catalog::root();
         };
         crate::codex_launch::config_root(|key| get_var(env, key))
+    }
+
+    fn resolved_dsh_session_root(&self) -> Option<PathBuf> {
+        if let Some(root) = self.dsh_session_root.clone() {
+            return Some(root);
+        }
+        if let Some(env) = &self.provider_environment {
+            let setting = |key| {
+                get_var(env, key)
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            };
+            return setting("DSH_TUI_SESSION_ROOT").or_else(|| {
+                setting("DSH_HOME")
+                    .or_else(|| {
+                        let home = setting("HOME");
+                        #[cfg(windows)]
+                        let home = home.or_else(|| setting("USERPROFILE"));
+                        home.map(|home| home.join(".dsh"))
+                    })
+                    .map(|home| home.join("sessions"))
+            });
+        }
+        dsh_catalog::default_session_root()
     }
 
     pub(crate) fn prepare_control_fork_worktree(&mut self, session_id: &str) -> Result<()> {
