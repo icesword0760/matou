@@ -424,6 +424,10 @@ impl ShellOwner {
         }
         if let Err(error) = switch.record.save(root, id) {
             switch.record.switching = false;
+            eprintln!(
+                "[switch] card={id} arm failed: kind={}",
+                conversation_failure_kind(&error),
+            );
             return Err(error);
         }
         Ok(())
@@ -464,6 +468,7 @@ impl ShellOwner {
     fn mark_switch_unconfirmed(&mut self, root: &Path, id: &str, switch: &mut ModeSwitch) {
         switch.phase = SwitchPhase::Unconfirmed;
         switch.record.switching = true;
+        eprintln!("[switch] card={id} stop or cleanup was not confirmed");
         // The initial intention was saved before asking an engine to stop.
         let _ = switch.record.save(root, id);
         self.publish_switch(
@@ -608,6 +613,11 @@ impl ShellOwner {
                     self.mode_switches.insert(id, switch);
                 }
                 Err(error) => {
+                    eprintln!(
+                        "[switch] card={id} advance failed: target={:?} kind={}",
+                        switch.launch_mode(),
+                        conversation_failure_kind(&error),
+                    );
                     if switch.record.switching {
                         self.mark_switch_unconfirmed(root, &id, &mut switch);
                         self.mode_switches.insert(id, switch);
@@ -794,13 +804,25 @@ impl ShellOwner {
                                 switch.deadline = Instant::now() + SWITCH_TIMEOUT;
                             }
                             Err(error) => {
-                                return self.start_failed(root, id, switch, error.to_string());
+                                return self.start_failed(
+                                    root,
+                                    id,
+                                    switch,
+                                    "conversation_launch",
+                                    error.to_string(),
+                                );
                             }
                         }
                     }
                     ConversationMode::Terminal => {
                         if let Err(error) = self.verify_switch_tail(root, id, switch) {
-                            return self.start_failed(root, id, switch, format!("{error:#}"));
+                            return self.start_failed(
+                                root,
+                                id,
+                                switch,
+                                "transcript_tail",
+                                format!("{error:#}"),
+                            );
                         }
                         if let Some(stored) = self.session(id)?
                             && let Some(binding) =
@@ -835,7 +857,13 @@ impl ShellOwner {
                                 self.mark_switch_unconfirmed(root, id, switch);
                                 return Ok(false);
                             }
-                            return self.start_failed(root, id, switch, format!("{error:#}"));
+                            return self.start_failed(
+                                root,
+                                id,
+                                switch,
+                                "terminal_launch",
+                                format!("{error:#}"),
+                            );
                         }
                         switch.phase = SwitchPhase::AwaitTerminalIdentity;
                         switch.deadline = Instant::now() + SWITCH_TIMEOUT;
@@ -847,6 +875,20 @@ impl ShellOwner {
                 if !self.terminal_relaunch_identity_confirmed(id, switch.record.identity.as_deref())
                 {
                     if expired {
+                        let shell = self.shells.get(id);
+                        let secrets = shell
+                            .and_then(|shell| shell.hook.as_ref())
+                            .map_or(&[][..], |hook| hook.secrets.as_slice());
+                        let expected = switch.record.identity.as_deref().map(|identity| {
+                            safe_hook_text(identity, secrets)
+                                .filter(|identity| dsh_catalog::is_session_id(identity))
+                                .unwrap_or("[redacted]")
+                        });
+                        eprintln!(
+                            "[switch] card={id} terminal identity timed out: expected_identity={expected:?} shell_worker_present={} shell_worker_active={}",
+                            shell.is_some(),
+                            self.environment_worker_active(id),
+                        );
                         let reason =
                             "The provider did not confirm the saved session identity".to_owned();
                         if self.shells.get(id).is_some_and(|shell| {
@@ -866,7 +908,7 @@ impl ShellOwner {
                                 return Ok(false);
                             }
                         }
-                        return self.start_failed(root, id, switch, reason);
+                        return self.start_failed(root, id, switch, "terminal_identity", reason);
                     }
                     return Ok(false);
                 }
@@ -899,9 +941,11 @@ impl ShellOwner {
                     .conversation_cards
                     .get(id)
                     .context("Conversation worker disappeared")?;
+                let reported_error = card.start_error.is_some();
+                let ready = matches!(card.state, EngineState::Ready { .. });
                 let failure = if let Some(error) = &card.start_error {
                     Some(error.clone())
-                } else if matches!(card.state, EngineState::Ready { .. }) {
+                } else if ready {
                     let valid = card.ready_identity_matches(id, switch.record.identity.as_deref());
                     let result = if valid {
                         self.verify_switch_tail(root, id, switch)
@@ -920,6 +964,9 @@ impl ShellOwner {
                     None
                 };
                 if let Some(error) = failure {
+                    eprintln!(
+                        "[switch] card={id} start failed: target=Conversation reported_error={reported_error} ready={ready} timed_out={expired}",
+                    );
                     switch.note_failed_start(error);
                     self.conversation_cards[id]
                         .worker
@@ -1008,6 +1055,10 @@ impl ShellOwner {
     ) -> Result<()> {
         // An incomplete or changed tail is insufficient evidence to start either writer.
         let reason = format!("{error:#}");
+        eprintln!(
+            "[switch] card={id} transcript tail verification failed: kind={}",
+            conversation_failure_kind(&error),
+        );
         if let Some(card) = self.conversation_cards.remove(id) {
             card.worker.shutdown()?;
             self.finish_conversation_run(id, &card)?;
@@ -1024,8 +1075,13 @@ impl ShellOwner {
         root: &Path,
         id: &str,
         switch: &mut ModeSwitch,
+        stage: &str,
         error: String,
     ) -> Result<bool> {
+        eprintln!(
+            "[switch] card={id} start failed: target={:?} stage={stage}",
+            switch.launch_mode(),
+        );
         switch.note_failed_start(error);
         self.after_failed_start(root, id, switch)?;
         Ok(!switch.record.switching)
@@ -1057,6 +1113,10 @@ impl ShellOwner {
         switch.record.switch_failure = Some(error.clone());
         if let Err(error) = switch.record.save(root, id) {
             switch.record.switching = true;
+            eprintln!(
+                "[switch] card={id} recovery failure could not be saved: kind={}",
+                conversation_failure_kind(&error),
+            );
             return Err(error);
         }
         self.switch_blocked.insert(id.into());
@@ -1096,6 +1156,10 @@ impl ShellOwner {
         if let Err(error) = switch.record.save(root, id) {
             switch.record.conversation_mode = previous;
             switch.record.switching = true;
+            eprintln!(
+                "[switch] card={id} commit failed: target={mode:?} kind={}",
+                conversation_failure_kind(&error),
+            );
             return Err(error);
         }
         if mode == ConversationMode::Conversation {
@@ -1168,7 +1232,14 @@ impl ShellOwner {
                 .parked_conversation_deliveries
                 .remove(id)
                 .unwrap_or_default();
-            let card = self.conversation_card_with_record(root, id, Some(record))?;
+            let card = self
+                .conversation_card_with_record(root, id, Some(record))
+                .inspect_err(|error| {
+                    eprintln!(
+                        "[switch] card={id} conversation card build failed: kind={}",
+                        conversation_failure_kind(error),
+                    );
+                })?;
             card.deliveries = parked;
             return Ok(());
         }

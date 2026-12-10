@@ -947,6 +947,67 @@ fn provider_kind(provider: ProviderId) -> &'static str {
     }
 }
 
+fn conversation_adapter_error_code(error: &conversation::AdapterError) -> &'static str {
+    // Provider error messages can include process output or launch settings.
+    // Only log codes owned by the app, even when an adapter supplies arbitrary text.
+    [
+        "unsupported",
+        "account_route_unavailable",
+        "cwd_unavailable",
+        "provider_unavailable",
+        "provider_mismatch",
+        "session_id_mismatch",
+        "session_mismatch",
+        "invalid_session",
+        "spawn_failed",
+        "pipe_open_failed",
+        "pipe_read_failed",
+        "pipe_write_failed",
+        "invalid_frame",
+        "process_exited",
+        "initialize_failed",
+        "initialize_timeout",
+        "resume_timeout",
+        "session_timeout",
+        "session_failed",
+        "stop_unconfirmed",
+    ]
+    .into_iter()
+    .find(|code| *code == error.code)
+    .unwrap_or("adapter_error")
+}
+
+fn conversation_worker_error_kind(error: &ControllerError) -> &'static str {
+    match error {
+        ControllerError::Adapter(error) => conversation_adapter_error_code(error),
+        ControllerError::WorkerGone => "worker_exited",
+        ControllerError::CardAlreadyOwned => "card_already_owned",
+        ControllerError::WorkerStartFailed(_) => "worker_start_failed",
+        ControllerError::StaleGeneration => "stale_generation",
+        ControllerError::WrongIdentity => "wrong_identity",
+        ControllerError::WrongRequestKind | ControllerError::Request(_) => "request_rejected",
+        ControllerError::NotReady(_) => "not_ready",
+        ControllerError::UnsupportedMode(_) => "unsupported_mode",
+        ControllerError::Transition(_) => "invalid_transition",
+    }
+}
+
+fn conversation_failure_kind(error: &anyhow::Error) -> &'static str {
+    if let Some(error) = error.downcast_ref::<ControllerError>() {
+        conversation_worker_error_kind(error)
+    } else if let Some(error) = error.downcast_ref::<conversation::AdapterError>() {
+        conversation_adapter_error_code(error)
+    } else if error.is::<std::io::Error>() {
+        "io_error"
+    } else if error.is::<serde_json::Error>() {
+        "invalid_json"
+    } else if error.is::<rusqlite::Error>() {
+        "database_error"
+    } else {
+        "operation_rejected"
+    }
+}
+
 struct ConversationCard {
     worker: ConversationWorkerHandle,
     events: mpsc::Receiver<ConversationWorkerEvent>,
@@ -1268,6 +1329,12 @@ impl ConversationCard {
                     updates.push(ConversationUpdate::Receipt(receipt))
                 }
                 ConversationWorkerEvent::Error(error) => {
+                    eprintln!(
+                        "[conversation] card={} worker error: provider={:?} kind={}",
+                        self.spec.card_id,
+                        self.spec.provider,
+                        conversation_worker_error_kind(&error),
+                    );
                     if starting_switch {
                         self.start_error = Some(error.to_string());
                     }
@@ -2058,7 +2125,14 @@ impl ShellOwner {
     }
 
     fn conversation_card(&mut self, root: &Path, card_id: &str) -> Result<&mut ConversationCard> {
+        let shell_worker_present = self.has_shell_worker(card_id);
         self.conversation_card_with_record(root, card_id, None)
+            .inspect_err(|error| {
+                eprintln!(
+                    "[conversation] card={card_id} build failed: kind={} shell_worker_present={shell_worker_present}",
+                    conversation_failure_kind(error),
+                );
+            })
     }
 
     fn conversation_card_with_record(
@@ -2163,7 +2237,14 @@ impl ShellOwner {
         card_id: &str,
         action: ConversationAction,
     ) {
+        let retry = matches!(action, ConversationAction::Retry);
         let result = self.apply_conversation_action(root, card_id, action);
+        if retry && let Err(error) = &result {
+            eprintln!(
+                "[conversation] card={card_id} retry failed: kind={}",
+                conversation_failure_kind(error),
+            );
+        }
         match result {
             Ok(updates) => self.pending.extend(
                 updates

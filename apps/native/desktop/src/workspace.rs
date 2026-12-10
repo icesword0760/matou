@@ -8792,12 +8792,26 @@ impl Workspace {
                             if engine.is_some() {
                                 self.conversation.apply(&card_id, ConversationUpdate::SwitchFailed(error.clone()), cx);
                             }
-                            let message = switch_error_message(&error, self.locale);
-                            if engine.is_none() {
-                                self.show_error_toast(message, cx);
+                            // RolledBack is followed by the detailed error toast.
+                            if engine.is_none() && !matches!(error, SwitchError::RolledBack { .. }) {
+                                self.show_error_toast(switch_error_message(&error, self.locale), cx);
                             }
                             self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::Failed(error));
                             self.sync_terminal_input(window, cx);
+                        }
+                        update @ ConversationUpdate::State(ConversationEngine::Ready { .. })
+                            if self.conversation.mode(&card_id) == ConversationMode::Conversation =>
+                        {
+                            // Conversation workers become usable without a terminal frame.
+                            self.recovery.remove(&card_id);
+                            self.restoring_sessions.remove(&card_id);
+                            self.first_frame_content.remove(&card_id);
+                            self.conversation.apply(&card_id, update, cx);
+                        }
+                        ConversationUpdate::Error { code, message }
+                            if code == "CONVERSATION_SWITCH_ROLLED_BACK" =>
+                        {
+                            self.show_error_toast(message, cx);
                         }
                         ConversationUpdate::Error { ref message, .. }
                             if self.conversation.reject_mode_change(&card_id)
@@ -11233,13 +11247,19 @@ impl Workspace {
         node: &Value,
         awaiting_first_frame: bool,
     ) -> Option<LoadingBadge> {
-        if !awaiting_first_frame {
+        let recovery = self.recovery.get(id);
+        let restoring = self.restoring_sessions.contains(id);
+        if !awaiting_first_frame
+            || (self.conversation.mode(id) == ConversationMode::Conversation
+                && matches!(recovery, None | Some(RecoveryState::Ready))
+                && !restoring)
+        {
             return None;
         }
         LoadingBadge::for_first_frame(
             node,
-            self.recovery.get(id),
-            self.restoring_sessions.contains(id),
+            recovery,
+            restoring,
             self.first_frame_content.contains(id),
             self.storage_fault_sessions.contains(id) || self.environment_unavailable(id),
         )
@@ -29288,6 +29308,115 @@ mod conversation_workspace_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn conversation_ready_clears_startup_recovery_badge_state() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "conversation-ready-clears-recovery";
+        let mut app = TestAppContext::single();
+        let (host, _) = open_with_kind(&mut app, &root, card, "dsh");
+
+        host.update(&mut app, |workspace, window, cx| {
+            workspace.present_conversation_mode(card, ConversationMode::Conversation, window, cx);
+            workspace.first_frame_content.remove(card);
+            workspace.recovery.insert(card.into(), RecoveryState::Restoring);
+            workspace.restoring_sessions.insert(card.into());
+            let node = workspace.graph["nodes"][0].clone();
+            assert!(matches!(
+                workspace.loading_badge(card, &node, true),
+                Some(LoadingBadge::Recovering)
+            ));
+
+            workspace.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::State(ConversationEngine::Ready {
+                            idle: true,
+                            root_running: false,
+                            waiting: false,
+                            background_tasks: 0,
+                        }),
+                    },
+                },
+                window,
+                cx,
+            );
+
+            assert!(!workspace.recovery.contains_key(card));
+            assert!(!workspace.restoring_sessions.contains(card));
+            assert!(!workspace.first_frame_content.contains(card));
+            assert!(workspace.loading_badge(card, &node, true).is_none());
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rolled_back_conversation_error_is_toast_only() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "conversation-rollback-toast";
+        let mut app = TestAppContext::single();
+        let (host, _) = open(&mut app, &root, card);
+
+        host.update(&mut app, |workspace, window, cx| {
+            workspace.present_conversation_mode(card, ConversationMode::Conversation, window, cx);
+            workspace.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::State(ConversationEngine::Ready {
+                            idle: true,
+                            root_running: false,
+                            waiting: false,
+                            background_tasks: 0,
+                        }),
+                    },
+                },
+                window,
+                cx,
+            );
+            let toast_generation = workspace.toast_generation;
+            workspace.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::SwitchFailed(SwitchError::RolledBack {
+                            new_engine: "终端未能启动".into(),
+                        }),
+                    },
+                },
+                window,
+                cx,
+            );
+            workspace.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::Error {
+                            code: "CONVERSATION_SWITCH_ROLLED_BACK".into(),
+                            message: "切换失败，已回到会话界面".into(),
+                        },
+                    },
+                },
+                window,
+                cx,
+            );
+
+            let view = workspace.conversation_view(card).unwrap().read(cx);
+            assert_eq!(view.state_surface, None);
+            assert_eq!(workspace.toast_generation, toast_generation + 1);
+            assert_eq!(
+                workspace.task_toast.as_deref(),
+                Some("切换失败，已回到会话界面")
+            );
+            assert!(workspace.task_toast_error);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn completed_switch_clears_a_previous_failure_before_new_conversation_input() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
         let card = "completed-switch-input";
@@ -29412,6 +29541,8 @@ mod conversation_workspace_tests {
                 cx,
             );
             assert!(view.conversation_view(&card).is_none());
+            assert!(view.first_frame_content.contains(&card));
+            assert_eq!(view.recovery.get(&card), Some(&RecoveryState::Ready));
         })
         .unwrap();
 
