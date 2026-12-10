@@ -157,6 +157,7 @@ impl ConversationWiring {
         skin: Arc<ResolvedSkin>,
         cx: &mut App,
     ) -> Entity<ConversationView> {
+        let created = !self.views.contains_key(card);
         let view = self
             .views
             .entry(card.into())
@@ -178,6 +179,12 @@ impl ConversationWiring {
                 bridge(ConversationAction::Retry);
             }));
         });
+        // The view now exists, so ask the runtime for an idempotent current
+        // snapshot. This closes the startup window where Ready arrived before
+        // the desktop had mounted the surface.
+        if created {
+            let _ = send(runtime, generation, card, ConversationAction::Inspect);
+        }
         view
     }
 }

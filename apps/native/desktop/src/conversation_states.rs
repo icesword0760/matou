@@ -130,6 +130,9 @@ fn act(
             }
         }
         Next::Retry => {
+            view.retrying = true;
+            view.ignore_error_after_retry = false;
+            view.state_surface = None;
             if let Some(retry) = &view.retry {
                 retry();
             }
@@ -275,6 +278,52 @@ mod tests {
             );
             assert!(view.history_open);
             assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn retry_clears_old_disconnect_and_ignores_one_late_error_after_ready() {
+        use matou_native_runtime::{
+            conversation::EngineState,
+            protocol::ConversationUpdate,
+        };
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            view.retry = Some(Arc::new(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }));
+            view.engine = EngineState::RecoveryFailed;
+            view.state_surface = Some(ConversationStateView::NetworkInterrupted);
+            view
+        });
+        host.update(&mut cx, |view, window, cx| {
+            act(Next::Retry, view, window, cx);
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            assert_eq!(view.state_surface, None);
+            view.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    root_running: false,
+                    waiting: false,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            view.handle_runtime_update(
+                ConversationUpdate::Error {
+                    code: "STALE_WORKER".into(),
+                    message: "stale worker error".into(),
+                },
+                cx,
+            );
+            assert_eq!(view.state_surface, None);
         })
         .unwrap();
     }

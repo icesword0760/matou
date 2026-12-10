@@ -100,6 +100,14 @@ impl SwitchFixture {
         assert!(self.owner.switch_test_adapter.replace(adapter).is_none());
     }
 
+    pub fn inject_inspect_start(&mut self, adapter: FakeAdapter) {
+        assert!(self
+            .owner
+            .conversation_inspect_adapter
+            .replace(adapter)
+            .is_none());
+    }
+
     pub fn fail_terminal_start(&mut self) {
         self.terminal_failures += 1;
     }
@@ -172,6 +180,14 @@ impl SwitchFixture {
             .connection
             .execute("UPDATE sessions SET kind=? WHERE id=?", (kind, &self.card))?;
         Ok(())
+    }
+
+    pub fn force_conversation_mode(&mut self) -> Result<()> {
+        ConversationModeRecord {
+            conversation_mode: ConversationMode::Conversation,
+            ..Default::default()
+        }
+        .save(self.path(), &self.card)
     }
 
     pub fn next<T>(&mut self, mut find: impl FnMut(ConversationUpdate) -> Option<T>) -> Result<T> {
