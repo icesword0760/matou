@@ -264,9 +264,35 @@ Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_K
 - 现象：`turn/end` 带 `MISSING_CREDENTIAL` 时，会话界面没有任何错误反馈。
 - 原因：`apps/native/runtime/src/conversation/dsh/adapter.rs` 的 `turn/end` 分支只映射 `TurnEndReason`，丢弃 `reason.error`，也没有发 `ConversationEvent::Error`；Claude / Codex / Antigravity 适配器都会发。
 - 处理：已派任务在 `turn/end` 失败时补发 `Error { code, message, retryable }` 并加契约测试；完成后需要重新编译并在 Windows 上复现「缺 Key → 界面显示错误」。
+- 2026-12-10 发现 01:02 安装包漏了时间线错误行（桌面二进制不含「错误：」字符串），已在 12:11 重新构建并复测，见第 9 节。
 
 ### 8.4 测试机 DSH 环境现状
 
 - `D:\MatouTest\agents\bin\dsh.cmd` → `D:\MatouTest\agents\dsh-rc1\node_modules\@deepseek-ai\dsh\lib\bin.js`（0.2.2-rc.1，与 Mac 一致）。
 - 原 rc.5 shim 备份：`D:\MatouTest\agents\bin\dsh.cmd.rc5`。
-- `D:\MatouTest\MatouUILaunch.ps1` 已包含 `DEEPSEEK_API_KEY`（密钥不写入任何报告或截图）。
+- `D:\MatouTest\MatouUILaunch.ps1` 平时包含 `DEEPSEEK_API_KEY`（密钥不写入任何报告或截图）。2026-12-10 无 Key 错误显示复测期间该行被注释，备份在 `D:\MatouTest\MatouUILaunch.ps1.bak-key`；复测结束后已恢复该行并重启 App 复核正常回复。
+
+---
+
+## 9. DSH 错误显示复测与恢复问题（2026-12-10）
+
+### 9.1 复测缺 Key 时能看到错误（通过）
+
+- 12:11 用工作树全量补丁（`git diff 76ff75f9 -- apps/native`）在 `D:\MatouBuild\repo` 重新构建 `matou-native-desktop` + `matou-native-runtime` 并替换安装目录；01:02 的旧包只包含 DSH 适配器的错误事件，不含时间线错误行（`码头.exe` 内没有「错误：」字符串，直接导致界面上看不到任何反馈）。
+- 真机路径：新建卡片执行 `dsh dsh-tui`（提升为 DSH，`sendat-121507.png`）→ 在设置「会话卡片」把该卡片切到会话界面（`matou-121715.png`，空会话就绪）→ 发送「只回复 ok」。
+- 结果：时间线出现用户气泡，随后出现「助手 / 错误：llm-deepseek: no API key for provider route "deepseek-official"; store DEEPSEEK_API_KEY through the credentials service (the web Models page writes it), or export DEEPSEEK_API_KEY in the launching environment」（`sendat-121752.png`）。缺 Key 的回合失败现在对用户可见。
+- 直接对 `dsh --profile sdk` 冒烟：`initialize` 约 2.7 秒返回，`session/prompt` 后约 2.8 秒收到 `turn/end`（`MISSING_CREDENTIAL`），SDK 侧不会长时间挂起；`session/resume` 对存在的会话约 30 毫秒返回，对不存在的会话立即报错。
+- 恢复 Key 后再冒烟：`session/prompt` 约 0.4 秒收到 `assistant/message`（文本 `ok`）并 `turn/end`（`completed`），说明测试机 Key 已恢复且可用。
+- 恢复 Key 后在 App 里实测：同一张 DSH 会话卡片（恢复后的新会话）发送「只回复 ok」，时间线返回助手「ok」（`sendat-122202.png`）。
+
+### 9.2 重启后 DSH 会话卡片可能停在「正在准备会话」（未解决）
+
+- 现象：App 重启（包括 Windows Update 强制重启后）时，处于会话界面的 DSH 卡片显示「正在准备会话 / 会话已停止，草稿仍可编辑」，发送按钮不可用；同一张卡片在不同重启里表现不一致，SDK 进程有时已经启动、有时没有（`matou-115557.png`、`matou-121349.png`）。
+- 当前可恢复操作：结束对应的 `dsh --profile sdk` 进程后，卡片变为「会话恢复失败 / 恢复会话」，点「恢复会话」会用新会话重新启动（`matou-120007.png`、`raw-115700.png`），之后发送恢复正常。
+- 初步排查：直接 SDK 的 `initialize`/`session/resume` 都很快返回，问题不在 SDK 侧；更可能是启动阶段的 Ready 状态没有到达已经挂载的会话视图（或某些重启里 worker 根本没启动）。12:18 恢复 Key 后重启时，卡片同样卡住，但对应的 `dsh --profile sdk` 进程确实在运行（`matou-121850.png`），支持「状态没有到达界面」的判断。需要单独定位，暂记为待验收项。
+- 恢复后的界面表现：结束 SDK 进程后出现「会话恢复失败」，点「恢复会话」用新会话恢复，输入框立即可用，但顶部仍保留「会话连接已断开」提示（`matou-122117.png`），属于同一处状态清理问题。
+
+### 9.3 环境
+
+- 12:11 构建前的旧二进制备份在 `D:\MatouTest\backup\bin-20261210-120732`。
+- 测试机 App 已用恢复 Key 的启动脚本重启，供后续复测。
