@@ -116,7 +116,6 @@ fn act(
         Next::FocusComposer => window.focus(&view.input.focus),
         Next::History => {
             view.history_open = true;
-            view.set_follow_tail(false);
             cx.notify();
         }
         Next::Settings => {

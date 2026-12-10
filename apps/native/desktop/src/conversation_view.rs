@@ -20,7 +20,9 @@ use matou_native_runtime::conversation::{
 use matou_native_runtime::conversation::{SendInput, SendIntent};
 
 use matou_native_runtime::{
-    conversation::history::{HistoryItemKind, HistoryOffset, HistoryPage},
+    conversation::history::{
+        HistoryItemKind, HistoryOffset, HistoryPage, ReplayPage, ReplayPosition, ReplayRequest,
+    },
     protocol::{ConversationAction, ConversationUpdate},
 };
 
@@ -32,6 +34,9 @@ use crate::{
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
 
+mod replay;
+use replay::{HistorySurface, ReplayTimeline, RowAnchor};
+
 const TAIL_THRESHOLD: Pixels = px(24.);
 
 pub struct ConversationView {
@@ -40,7 +45,8 @@ pub struct ConversationView {
     command_menu_open: bool,
     pub(super) skin: Arc<ResolvedSkin>,
     follow_tail: bool,
-    scroll_anchor: Option<TimelineItemId>,
+    scroll_anchor: Option<RowAnchor>,
+    replay: ReplayTimeline,
     list: ListState,
     expanded_tools: HashSet<TimelineItemId>,
     pub(super) send_action: Option<Arc<dyn Fn(ConversationAction) -> bool>>,
@@ -56,6 +62,8 @@ pub struct ConversationView {
     pub show_saved_draft: bool,
     switch_failed: bool,
     history_page: Option<HistoryPage>,
+    panel_replay: Option<ReplayPage>,
+    panel_request: Option<ReplayRequest>,
     history_tail: Option<HistoryOffset>,
     history_starts: Vec<Option<HistoryOffset>>,
     history_detail: Option<String>,
@@ -87,6 +95,8 @@ impl ConversationView {
             show_saved_draft: false,
             switch_failed: false,
             history_page: None,
+            panel_replay: None,
+            panel_request: None,
             history_tail: None,
             history_starts: Vec::new(),
             history_detail: None,
@@ -104,6 +114,7 @@ impl ConversationView {
             skin,
             follow_tail: true,
             scroll_anchor: None,
+            replay: ReplayTimeline::default(),
             list,
             expanded_tools: HashSet::new(),
             send_action: None,
@@ -128,6 +139,9 @@ impl ConversationView {
     }
 
     pub fn apply(&mut self, envelope: EventEnvelope, cx: &mut Context<Self>) {
+        if !self.replay.accepts(&envelope) {
+            return;
+        }
         if matches!(&envelope.event, ConversationEvent::Error { .. })
             && self.ignore_error_after_retry
         {
@@ -204,31 +218,18 @@ impl ConversationView {
         }
         let new_len = self.timeline.items().len();
         if new_len != old_len {
+            let prefix = self.replay.prefix_len();
             if previous_last
                 .as_ref()
                 .is_none_or(|id| self.timeline.anchor_after(id) == Some(old_len))
             {
-                self.list.splice(old_len..old_len, new_len - old_len);
+                self.list
+                    .splice(prefix + old_len..prefix + old_len, new_len - old_len);
             } else {
-                self.list.reset(new_len);
+                self.list.splice(prefix..prefix + old_len, new_len);
             }
         }
-
-        if self.follow_tail {
-            self.list.scroll_to(ListOffset {
-                item_ix: new_len,
-                offset_in_item: px(0.),
-            });
-        } else if let Some(index) = self
-            .scroll_anchor
-            .as_ref()
-            .and_then(|id| self.timeline.anchor_after(id))
-        {
-            self.list.scroll_to(ListOffset {
-                item_ix: index - 1,
-                offset_in_item: offset.offset_in_item,
-            });
-        }
+        self.restore_scroll(offset.offset_in_item);
         cx.notify();
     }
 
@@ -266,9 +267,7 @@ impl ConversationView {
             EngineState::StopUnconfirmed => Some(ConversationStateView::StopUnconfirmed),
             EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
             _ => self.state_surface.or_else(|| {
-                self.timeline
-                    .items()
-                    .is_empty()
+                (self.timeline.items().is_empty() && self.replay.is_empty())
                     .then_some(ConversationStateView::Empty)
             }),
         }
@@ -383,16 +382,16 @@ impl ConversationView {
                     self.history_page = Some(page);
                 }
             }
-            ConversationUpdate::HistoryBinding(_) | ConversationUpdate::HistoryResult { .. } => {}
+            ConversationUpdate::HistoryBinding(binding) => self.bind_history(binding, cx),
+            ConversationUpdate::HistoryResult { request, result } => {
+                self.receive_history(request, result)
+            }
             ConversationUpdate::Error { code, message } => {
                 if self.ignore_error_after_retry {
                     self.ignore_error_after_retry = false;
                     return cx.notify();
                 }
-                if self.history_pending {
-                    self.history_pending = false;
-                    self.history_failed = true;
-                } else if !matches!(code.as_str(), "DRAFT_VERSION_MISMATCH" | "STALE_GENERATION") {
+                if !matches!(code.as_str(), "DRAFT_VERSION_MISMATCH" | "STALE_GENERATION") {
                     self.handle_worker_event(
                         WorkerEvent::Error(ControllerError::Adapter(
                             matou_native_runtime::conversation::AdapterError {
@@ -410,20 +409,14 @@ impl ConversationView {
     }
 
     fn request_history(&mut self, from: Option<HistoryOffset>) {
-        self.history_detail = None;
-        self.history_pending = self.send_action.as_ref().is_some_and(|send| {
-            send(ConversationAction::ReadHistory {
-                from,
-                through: self.history_tail,
-                request: None,
-            })
-        });
-        self.history_failed = !self.history_pending;
+        self.request_panel(ReplayPosition::Latest, from);
     }
 
     fn close_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_open = false;
         self.history_page = None;
+        self.panel_replay = None;
+        self.panel_request = None;
         self.history_tail = None;
         self.history_starts.clear();
         self.history_detail = None;
@@ -460,31 +453,66 @@ impl ConversationView {
         };
         let back = button("conversation-history-return", "返回")
             .on_click(cx.listener(|view, _, window, cx| view.close_history(window, cx)));
+        let earlier = self
+            .panel_replay
+            .as_ref()
+            .and_then(|page| page.earlier.clone());
+        let later = self
+            .panel_replay
+            .as_ref()
+            .and_then(|page| page.later.clone());
+        let oldest = self
+            .panel_replay
+            .as_ref()
+            .and_then(|page| page.oldest.clone());
+        let common_panel = self.panel_replay.is_some();
         let previous = button("conversation-history-previous", "上一页")
-            .disabled(self.history_pending || self.history_starts.len() < 2)
-            .on_click(cx.listener(|view, _, _, cx| {
-                if view.history_starts.len() > 1 {
+            .disabled(
+                self.history_pending
+                    || if common_panel {
+                        earlier.is_none()
+                    } else {
+                        self.history_starts.len() < 2
+                    },
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if let Some(cursor) = earlier.clone() {
+                    view.request_panel(ReplayPosition::Before(cursor), None);
+                } else if view.history_starts.len() > 1 {
                     view.history_starts.pop();
                     let from = *view.history_starts.last().unwrap();
                     view.request_history(from);
-                    cx.notify();
                 }
+                cx.notify();
             }));
         let following = button("conversation-history-next", "下一页")
-            .disabled(self.history_pending || next.is_none())
+            .disabled(
+                self.history_pending
+                    || if common_panel {
+                        later.is_none()
+                    } else {
+                        next.is_none()
+                    },
+            )
             .on_click(cx.listener(move |view, _, _, cx| {
-                if let Some(next) = next {
+                if let Some(cursor) = later.clone() {
+                    view.request_panel(ReplayPosition::From(cursor), None);
+                } else if let Some(next) = next {
                     view.history_starts.push(Some(next));
                     view.request_history(Some(next));
-                    cx.notify();
                 }
+                cx.notify();
             }));
         let earliest = button("conversation-history-start", "从头查看")
-            .disabled(self.history_pending)
-            .on_click(cx.listener(|view, _, _, cx| {
-                let from = Some(HistoryOffset::default());
-                view.history_starts.push(from);
-                view.request_history(from);
+            .disabled(self.history_pending || (common_panel && oldest.is_none()))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if let Some(cursor) = oldest.clone() {
+                    view.request_panel(ReplayPosition::From(cursor), None);
+                } else {
+                    let from = Some(HistoryOffset::default());
+                    view.history_starts.push(from);
+                    view.request_history(from);
+                }
                 cx.notify();
             }));
         let rows = self.history_page.as_ref().map(|page| {
@@ -495,71 +523,29 @@ impl ConversationView {
             items
                 .into_iter()
                 .map(|item| {
-                    let label = match item.kind {
-                        HistoryItemKind::User => "用户",
-                        HistoryItemKind::Assistant => "助手",
-                        HistoryItemKind::ToolUse => "工具调用",
-                        HistoryItemKind::ToolResult => "工具结果",
-                        HistoryItemKind::Approval => "审批",
-                        HistoryItemKind::Compaction => "对话已压缩",
-                        HistoryItemKind::CompactionSummary => "压缩摘要",
-                    };
-                    let row = framed_panel(colors)
-                        .child(conversation_text(label).text_color(rgba(colors.muted)));
-                    let key: SharedString = format!("conversation-history:{}", item.id).into();
-                    if let Some(text) = item.payload.as_str() {
-                        return if item.kind == HistoryItemKind::Assistant {
-                            row.child(
-                                TextView::markdown(key, text.to_owned(), window, cx)
-                                    .style(conversation_skin::markdown_style(&self.skin, cx))
-                                    .w_full()
-                                    .min_w_0(),
-                            )
-                        } else {
-                            row.child(conversation_text(text))
-                        };
-                    }
-                    let summary = item.payload["name"]
-                        .as_str()
-                        .or_else(|| item.payload["content"].as_str())
-                        .or_else(|| {
-                            let decision = &item.payload["decision"];
-                            if decision == "allow" || decision.get("Allow").is_some() {
-                                Some("已允许")
-                            } else if decision == "deny" || decision.get("Deny").is_some() {
-                                Some("已拒绝")
-                            } else {
-                                None
-                            }
-                        });
-                    let expanded = self.history_detail.as_deref() == Some(item.id.as_str());
-                    let item_id = item.id.clone();
-                    row.children(summary.map(conversation_text))
-                        .child(
-                            Button::new(key)
-                                .small()
-                                .ghost()
-                                .child(if expanded {
-                                    "收起详情"
-                                } else {
-                                    "查看详情"
-                                })
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.history_detail = if view.history_detail.as_deref()
-                                        == Some(item_id.as_str())
-                                    {
-                                        None
-                                    } else {
-                                        Some(item_id.clone())
-                                    };
-                                    cx.notify();
-                                })),
-                        )
-                        .when(expanded, |row| {
-                            row.child(conversation_text(
-                                &serde_json::to_string_pretty(&item.payload).unwrap_or_default(),
-                            ))
-                        })
+                    self.render_history_row(
+                        HistorySurface::Panel,
+                        item.kind,
+                        &item.id,
+                        &item.payload,
+                        window,
+                        cx,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let replay_rows = self.panel_replay.as_ref().map(|page| {
+            page.rows
+                .iter()
+                .map(|row| {
+                    self.render_history_row(
+                        HistorySurface::Panel,
+                        row.kind,
+                        &row.id,
+                        &row.payload,
+                        window,
+                        cx,
+                    )
                 })
                 .collect::<Vec<_>>()
         });
@@ -569,14 +555,14 @@ impl ConversationView {
             .text_color(rgba(colors.text))
             .child(conversation_skin::label("重试", colors.text))
             .on_click(cx.listener(|view, _, _, cx| {
-                let from = view.history_starts.last().copied().flatten();
-                view.request_history(from);
+                view.retry_panel();
                 cx.notify();
             }));
-        let live_blank_session = self.timeline.items().is_empty()
-            && matches!(self.engine, EngineState::Ready { .. });
+        let live_blank_session =
+            self.timeline.items().is_empty() && matches!(self.engine, EngineState::Ready { .. });
         let content = div()
             .id(("conversation-history-page", cx.entity_id()))
+            .debug_selector(|| "conversation-history-content".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -617,6 +603,21 @@ impl ConversationView {
             } else {
                 None
             })
+            .children(self.panel_replay.as_ref().map(|page| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .when(page.gap.is_some() && !self.history_failed, |panel| {
+                        panel.child(
+                            conversation_text("完整历史暂不可回填").text_color(rgba(colors.muted)),
+                        )
+                    })
+                    .when(page.rows.is_empty() && page.gap.is_none(), |panel| {
+                        panel.child(conversation_text("暂无历史记录"))
+                    })
+                    .children(replay_rows.into_iter().flatten())
+            }))
             .children(self.history_page.as_ref().map(|page| {
                 div()
                     .flex()
@@ -624,8 +625,7 @@ impl ConversationView {
                     .gap(px(8.))
                     .when(!page.gaps.is_empty() && !live_blank_session, |panel| {
                         panel.child(
-                            conversation_text("完整历史暂不可回填")
-                                .text_color(rgba(colors.muted)),
+                            conversation_text("完整历史暂不可回填").text_color(rgba(colors.muted)),
                         )
                     })
                     .when(
@@ -636,20 +636,14 @@ impl ConversationView {
                         page.items.is_empty() && !page.gaps.is_empty() && !live_blank_session,
                         |panel| {
                             panel.child(
-                                Button::new((
-                                    "conversation-history-return-gap",
-                                    cx.entity_id(),
-                                ))
-                                .small()
-                                .outline()
-                                .text_color(rgba(colors.text))
-                                .child(conversation_skin::label(
-                                    "返回会话界面",
-                                    colors.text,
-                                ))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.close_history(window, cx)
-                                })),
+                                Button::new(("conversation-history-return-gap", cx.entity_id()))
+                                    .small()
+                                    .outline()
+                                    .text_color(rgba(colors.text))
+                                    .child(conversation_skin::label("返回会话界面", colors.text))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.close_history(window, cx)
+                                    })),
                             )
                         },
                     )
@@ -823,17 +817,10 @@ impl ConversationView {
         self.follow_tail = follow;
         if follow {
             self.scroll_anchor = None;
-            self.list.scroll_to(ListOffset {
-                item_ix: self.timeline.items().len(),
-                offset_in_item: px(0.),
-            });
+            self.restore_scroll(px(0.));
         } else {
             let offset = self.list.logical_scroll_top();
-            self.scroll_anchor = self
-                .timeline
-                .items()
-                .get(offset.item_ix)
-                .map(|item| item.id.clone());
+            self.scroll_anchor = self.anchor_at(offset.item_ix);
         }
     }
 
@@ -841,9 +828,7 @@ impl ConversationView {
         let top = self.list.logical_scroll_top();
         let distance = self.list.max_offset_for_scrollbar().height
             + self.list.scroll_px_offset_for_scrollbar().y;
-        self.set_follow_tail(
-            top.item_ix == self.timeline.items().len() || distance < TAIL_THRESHOLD,
-        );
+        self.set_follow_tail(top.item_ix == self.row_count() || distance < TAIL_THRESHOLD);
         cx.notify();
     }
 
@@ -868,36 +853,16 @@ impl ConversationView {
         }
         let item_key = SharedString::from(format!("{:?}:{:?}", cx.entity_id(), item.id));
         match &item.kind {
-            TimelineKind::UserText { text } => row.flex().justify_end().child(
-                div()
-                    .max_w(relative(0.9))
-                    .min_w_0()
-                    .rounded(px(colors.radius_md))
-                    .bg(rgba(colors.accent_soft))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .child(conversation_text(text)),
+            TimelineKind::UserText { text } => user_row(row, colors, conversation_text(text)),
+            TimelineKind::AssistantText { text, streaming } => assistant_row(
+                row,
+                colors,
+                *streaming,
+                TextView::markdown(item_key, text.clone(), window, cx)
+                    .style(conversation_skin::markdown_style(&self.skin, cx))
+                    .w_full()
+                    .min_w_0(),
             ),
-            TimelineKind::AssistantText { text, streaming } => row
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgba(colors.muted))
-                        .child(if *streaming {
-                            "助手 · 正在回复"
-                        } else {
-                            "助手"
-                        }),
-                )
-                .child(
-                    TextView::markdown(item_key, text.clone(), window, cx)
-                        .style(conversation_skin::markdown_style(&self.skin, cx))
-                        .w_full()
-                        .min_w_0(),
-                ),
             TimelineKind::Tool {
                 name,
                 status,
@@ -1188,13 +1153,7 @@ impl Render for ConversationView {
                         list(self.list.clone(), move |index, window, cx| {
                             view.update(cx, |view, cx| {
                                 conversation_skin::mount(&view.skin, cx);
-                                view.timeline
-                                    .items()
-                                    .get(index)
-                                    .map(|item| {
-                                        view.render_row(item, window, cx).into_any_element()
-                                    })
-                                    .unwrap_or_else(|| div().into_any_element())
+                                view.render_list_row(index, window, cx).into_any_element()
                             })
                             .unwrap_or_else(|_| div().into_any_element())
                         })
@@ -1211,6 +1170,41 @@ impl Render for ConversationView {
             .children(request)
             .child(conversation_input::render(self, colors, cx))
     }
+}
+
+fn user_row(row: Div, colors: SurfaceRolePalette, text: impl IntoElement) -> Div {
+    row.flex().justify_end().child(
+        div()
+            .max_w(relative(0.9))
+            .min_w_0()
+            .rounded(px(colors.radius_md))
+            .bg(rgba(colors.accent_soft))
+            .px(px(10.))
+            .py(px(8.))
+            .child(text),
+    )
+}
+
+fn assistant_row(
+    row: Div,
+    colors: SurfaceRolePalette,
+    streaming: bool,
+    text: impl IntoElement,
+) -> Div {
+    row.flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgba(colors.muted))
+                .child(if streaming {
+                    "助手 · 正在回复"
+                } else {
+                    "助手"
+                }),
+        )
+        .child(text)
 }
 
 pub(super) fn framed_panel(colors: SurfaceRolePalette) -> Div {
@@ -1466,7 +1460,7 @@ mod tests {
         window.update(|window, cx| window.draw(cx).clear());
         host.update(&mut cx, |view, _, _| {
             assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
-            let row = view.timeline().anchor_after(&anchor).unwrap() - 1;
+            let row = view.anchor_index(&anchor).unwrap();
             let bounds = view.list.bounds_for_item(row).unwrap();
             assert!(
                 bounds.size.height > px(42.),
@@ -1574,8 +1568,8 @@ mod tests {
             matou_native_runtime::protocol::ConversationAction::ReadHistory {
                 from: None,
                 through: None,
-                request: None,
-            }
+                request: Some(request),
+            } if matches!(request.scope, matou_native_runtime::conversation::history::ReplayScope::Panel)
         )));
         host.update(&mut cx, |view, _, cx| {
             view.handle_runtime_update(
@@ -1758,7 +1752,7 @@ mod tests {
                 anchor
             })
             .unwrap();
-        assert!(!anchor.native_id.is_empty());
+        assert!(matches!(anchor, RowAnchor::Live(id) if !id.native_id.is_empty()));
 
         visual.simulate_event(ScrollWheelEvent {
             position: point(px(150.), px(20.)),

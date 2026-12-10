@@ -138,7 +138,10 @@ impl ConversationWiring {
         self.pending_modes.clear();
         self.terminal_frames_pending.clear();
         for view in self.views.values() {
-            view.update(cx, |view, cx| view.set_engine(EngineState::Recovering, cx));
+            view.update(cx, |view, cx| {
+                view.history_disconnected();
+                view.set_engine(EngineState::Recovering, cx);
+            });
         }
     }
 

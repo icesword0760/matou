@@ -1,0 +1,855 @@
+use std::{
+    collections::{VecDeque, hash_map::Entry},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use matou_native_runtime::conversation::history::{
+    HistoryResult, HistoryRow, ReplayBinding, ReplayCursor, ReplayPage, ReplayPosition,
+    ReplayRequest, ReplayScope,
+};
+
+use super::*;
+
+const READING_HISTORY: &str = "正在读取会话记录…";
+const HISTORY_GAP: &str = "完整历史暂不可回填";
+
+static NEXT_READ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn request(scope: ReplayScope, position: ReplayPosition) -> ReplayRequest {
+    ReplayRequest {
+        id: NEXT_READ.fetch_add(1, Ordering::Relaxed),
+        scope,
+        position,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RowAnchor {
+    History(String),
+    Live(TimelineItemId),
+}
+
+#[derive(Default)]
+pub(super) struct ReplayTimeline {
+    binding: Option<ReplayBinding>,
+    rows: VecDeque<HistoryRow>,
+    positions_from_end: HashMap<String, usize>,
+    expanded: HashSet<String>,
+    earlier: Option<ReplayCursor>,
+    pending: Option<ReplayRequest>,
+    retry: Option<ReplayPosition>,
+    gap: bool,
+    disconnected: bool,
+}
+
+impl ReplayTimeline {
+    fn header(&self) -> bool {
+        self.pending.is_some() || self.earlier.is_some() || self.gap || self.retry.is_some()
+    }
+
+    fn header_len(&self) -> usize {
+        usize::from(self.header())
+    }
+
+    pub(super) fn prefix_len(&self) -> usize {
+        self.header_len() + self.rows.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty() && !self.header()
+    }
+
+    pub(super) fn accepts(&self, envelope: &EventEnvelope) -> bool {
+        self.binding.as_ref().is_none_or(|binding| {
+            binding.provider == envelope.meta.provider
+                && binding.session_id == envelope.meta.session_id
+                && binding.generation <= envelope.meta.generation
+        })
+    }
+}
+
+impl ConversationView {
+    pub(super) fn bind_history(&mut self, binding: ReplayBinding, cx: &mut Context<Self>) {
+        let previous = self.replay.binding.as_ref();
+        if previous == Some(&binding) && !self.replay.disconnected {
+            return;
+        }
+        let different_history = self.replay.disconnected
+            || previous.is_some_and(|old| {
+                old.provider != binding.provider || old.session_id != binding.session_id
+            });
+        if different_history {
+            self.timeline = Timeline::default();
+            self.replay = ReplayTimeline::default();
+            self.expanded_tools.clear();
+            self.request_controls.clear();
+            self.request_in_flight = None;
+            self.pinned_request = None;
+            self.request_focus = None;
+            self.follow_tail = true;
+            self.scroll_anchor = None;
+            self.list.reset(0);
+            self.panel_replay = None;
+            self.panel_request = None;
+            self.history_page = None;
+            self.history_tail = None;
+            self.history_pending = false;
+            self.history_starts.clear();
+        }
+
+        let previous = self.replay.binding.replace(binding.clone());
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.snapshot == binding.snapshot)
+        {
+            return;
+        }
+        if previous.is_some() && (!self.replay.rows.is_empty() || !self.timeline.items().is_empty())
+        {
+            // The view still has content from the same identity. A new file tail
+            // may include it, so keep this view's rows and expose the gap.
+            let old_header = self.replay.header_len();
+            let offset = self.list.logical_scroll_top();
+            self.replay.pending = None;
+            self.replay.retry = None;
+            self.replay.earlier = None;
+            self.replay.gap = true;
+            self.splice_history(old_header, 0, offset);
+        } else if binding.read_on_mount {
+            self.request_timeline_history(ReplayPosition::Latest, cx);
+        }
+    }
+
+    pub(crate) fn history_disconnected(&mut self) {
+        if self.replay.binding.is_some() {
+            self.replay.disconnected = true;
+            if let Some(read) = self.replay.pending.take() {
+                self.replay.retry = Some(read.position);
+            }
+        }
+        if self.history_pending {
+            self.history_pending = false;
+            self.history_failed = true;
+        }
+        self.panel_request = None;
+    }
+
+    pub(super) fn request_timeline_history(
+        &mut self,
+        position: ReplayPosition,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(binding) = &self.replay.binding else {
+            return;
+        };
+        if self.replay.pending.is_some() {
+            return;
+        }
+        let old_header = self.replay.header_len();
+        let offset = self.list.logical_scroll_top();
+        let read = request(
+            ReplayScope::Timeline {
+                snapshot: binding.snapshot.clone(),
+            },
+            position.clone(),
+        );
+        self.replay.retry = None;
+        if self.send_action.as_ref().is_some_and(|send| {
+            send(ConversationAction::ReadHistory {
+                from: None,
+                through: None,
+                request: Some(read.clone()),
+            })
+        }) {
+            self.replay.pending = Some(read);
+        } else {
+            self.replay.retry = Some(position);
+        }
+        self.splice_history(old_header, 0, offset);
+        cx.notify();
+    }
+
+    fn receive_timeline_history(&mut self, read: ReplayRequest, result: HistoryResult) {
+        if self.replay.pending.as_ref() != Some(&read) || self.replay.disconnected {
+            return;
+        }
+        let old_header = self.replay.header_len();
+        let offset = self.list.logical_scroll_top();
+        self.replay.pending = None;
+        let mut inserted = 0;
+        if let HistoryResult::Page(page) = result
+            && self
+                .replay
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.snapshot == page.snapshot)
+        {
+            for row in page.rows.into_iter().rev() {
+                if let Entry::Vacant(position) =
+                    self.replay.positions_from_end.entry(row.id.clone())
+                {
+                    // Earlier pages prepend, so offsets from the end stay stable.
+                    position.insert(self.replay.rows.len());
+                    self.replay.rows.push_front(row);
+                    inserted += 1;
+                }
+            }
+            self.replay.earlier = page.earlier;
+            self.replay.gap |= page.gap.is_some();
+        } else {
+            self.replay.retry = Some(read.position);
+        }
+        self.splice_history(old_header, inserted, offset);
+    }
+
+    fn splice_history(&mut self, old_header: usize, inserted: usize, offset: ListOffset) {
+        if old_header != self.replay.header_len() || inserted != 0 {
+            self.list
+                .splice(0..old_header, self.replay.header_len() + inserted);
+        }
+        self.restore_scroll(offset.offset_in_item);
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.replay.prefix_len() + self.timeline.items().len()
+    }
+
+    pub(super) fn anchor_at(&self, index: usize) -> Option<RowAnchor> {
+        if index < self.replay.prefix_len() {
+            self.replay
+                .rows
+                .get(index.saturating_sub(self.replay.header_len()))
+                .map(|row| RowAnchor::History(row.id.clone()))
+        } else {
+            self.timeline
+                .items()
+                .get(index - self.replay.prefix_len())
+                .map(|row| RowAnchor::Live(row.id.clone()))
+        }
+    }
+
+    pub(super) fn anchor_index(&self, anchor: &RowAnchor) -> Option<usize> {
+        match anchor {
+            RowAnchor::History(id) => self
+                .replay
+                .positions_from_end
+                .get(id)
+                .map(|end| self.replay.prefix_len() - 1 - end),
+            RowAnchor::Live(id) => self
+                .timeline
+                .anchor_after(id)
+                .map(|end| end - 1 + self.replay.prefix_len()),
+        }
+    }
+
+    pub(super) fn restore_scroll(&self, offset: Pixels) {
+        if self.follow_tail {
+            self.list.scroll_to(ListOffset {
+                item_ix: self.row_count(),
+                offset_in_item: px(0.),
+            });
+        } else if let Some(index) = self
+            .scroll_anchor
+            .as_ref()
+            .and_then(|anchor| self.anchor_index(anchor))
+        {
+            self.list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: offset,
+            });
+        }
+    }
+
+    pub(super) fn render_list_row(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.replay.header() && index == 0 {
+            return self.render_timeline_history_control(cx);
+        }
+        if let Some(row) = index
+            .checked_sub(self.replay.header_len())
+            .and_then(|i| self.replay.rows.get(i))
+        {
+            return self.render_history_row(
+                HistorySurface::Timeline,
+                row.kind,
+                &row.id,
+                &row.payload,
+                window,
+                cx,
+            );
+        }
+        index
+            .checked_sub(self.replay.prefix_len())
+            .and_then(|i| self.timeline.items().get(i))
+            .map_or_else(div, |item| self.render_row(item, window, cx))
+    }
+
+    fn render_timeline_history_control(&self, cx: &mut Context<Self>) -> Div {
+        let colors = self.colors();
+        let row = div()
+            .px(px(12.))
+            .py(px(6.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
+        if self.replay.pending.is_some() {
+            return row.child(conversation_text(READING_HISTORY).text_color(rgba(colors.muted)));
+        }
+        let position = self
+            .replay
+            .retry
+            .clone()
+            .or_else(|| self.replay.earlier.clone().map(ReplayPosition::Before));
+        row.when(self.replay.gap || self.replay.retry.is_some(), |row| {
+            row.child(conversation_text(HISTORY_GAP).text_color(rgba(colors.muted)))
+        })
+        .children(position.map(|position| {
+            Button::new(("conversation-load-earlier", cx.entity_id()))
+                .small()
+                .outline()
+                .text_color(rgba(colors.text))
+                .child(conversation_skin::label(
+                    if self.replay.retry.is_some() {
+                        "重试"
+                    } else {
+                        "加载更早消息"
+                    },
+                    colors.text,
+                ))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.request_timeline_history(position.clone(), cx)
+                }))
+        }))
+    }
+
+    pub(super) fn request_panel(&mut self, position: ReplayPosition, from: Option<HistoryOffset>) {
+        self.history_detail = None;
+        let read = request(ReplayScope::Panel, position);
+        self.history_pending = self.send_action.as_ref().is_some_and(|send| {
+            send(ConversationAction::ReadHistory {
+                from,
+                through: self.history_tail,
+                request: Some(read.clone()),
+            })
+        });
+        self.panel_request = Some(read);
+        self.history_failed = !self.history_pending;
+    }
+
+    pub(super) fn receive_history(&mut self, read: ReplayRequest, result: HistoryResult) {
+        if matches!(read.scope, ReplayScope::Timeline { .. }) {
+            self.receive_timeline_history(read, result);
+            return;
+        }
+        if !self.history_open || !self.history_pending || self.panel_request.as_ref() != Some(&read)
+        {
+            return;
+        }
+        self.history_pending = false;
+        match result {
+            HistoryResult::Page(page) => {
+                if matches!(
+                    read.position,
+                    ReplayPosition::Before(_) | ReplayPosition::From(_)
+                ) && self
+                    .panel_replay
+                    .as_ref()
+                    .is_some_and(|old| page.snapshot != old.snapshot)
+                {
+                    self.history_failed = true;
+                    return;
+                }
+                self.panel_replay = Some(page);
+                self.history_page = None;
+                self.history_tail = None;
+            }
+            HistoryResult::Legacy { page, tail } => {
+                self.panel_replay = None;
+                self.history_page = Some(page);
+                self.history_tail = Some(tail);
+            }
+            HistoryResult::Failed(_) => self.history_failed = true,
+        }
+    }
+
+    pub(super) fn retry_panel(&mut self) {
+        let position = self
+            .panel_request
+            .as_ref()
+            .map(|read| read.position.clone())
+            .unwrap_or(ReplayPosition::Latest);
+        self.request_panel(position, self.history_starts.last().copied().flatten());
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HistorySurface {
+    Timeline,
+    Panel,
+}
+
+impl ConversationView {
+    pub(super) fn render_history_row(
+        &self,
+        surface: HistorySurface,
+        kind: HistoryItemKind,
+        id: &str,
+        payload: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = self.colors();
+        let inline = matches!(surface, HistorySurface::Timeline);
+        let legacy_panel = !inline && self.panel_replay.is_none();
+        let key = SharedString::from(format!(
+            "{}:{:?}:{id}",
+            if inline {
+                "timeline-history"
+            } else {
+                "conversation-history"
+            },
+            cx.entity_id()
+        ));
+        let label = match kind {
+            HistoryItemKind::User => "用户",
+            HistoryItemKind::Assistant => "助手",
+            HistoryItemKind::ToolUse => "工具调用",
+            HistoryItemKind::ToolResult => "工具结果",
+            HistoryItemKind::Approval => "审批",
+            HistoryItemKind::Compaction => "对话已压缩",
+            HistoryItemKind::CompactionSummary => "压缩摘要",
+        };
+        let padding = || div().min_w_0().w_full().px(px(12.)).py(px(6.));
+        let framed =
+            || framed_panel(colors).child(conversation_text(label).text_color(rgba(colors.muted)));
+        if let Some(text) = payload.as_str() {
+            if kind == HistoryItemKind::Assistant {
+                let markdown = TextView::markdown(key, text.to_owned(), window, cx)
+                    .style(conversation_skin::markdown_style(&self.skin, cx))
+                    .selectable(!legacy_panel)
+                    .w_full()
+                    .min_w_0();
+                return if inline {
+                    assistant_row(padding(), colors, false, markdown)
+                } else {
+                    framed().child(markdown)
+                };
+            }
+            if inline && kind == HistoryItemKind::User {
+                return user_row(padding(), colors, selectable_text(key, text, window, cx));
+            }
+            return if legacy_panel {
+                framed().child(conversation_text(text))
+            } else {
+                framed().child(selectable_text(key, text, window, cx))
+            };
+        }
+
+        let summary = payload["name"]
+            .as_str()
+            .or_else(|| payload["content"].as_str().filter(|_| legacy_panel))
+            .or_else(|| {
+                let decision = &payload["decision"];
+                if decision == "allow" || decision.get("Allow").is_some() {
+                    Some("已允许")
+                } else if decision == "deny" || decision.get("Deny").is_some() {
+                    Some("已拒绝")
+                } else {
+                    None
+                }
+            });
+        let expanded = if inline {
+            self.replay.expanded.contains(id)
+        } else {
+            self.history_detail.as_deref() == Some(id)
+        };
+        let id = id.to_owned();
+        let details_key = SharedString::from(format!("{key}:details"));
+        let row = framed()
+            .children(summary.map(conversation_text))
+            .child(
+                div()
+                    .debug_selector(|| format!("conversation-history-details-{id}"))
+                    .child(
+                        Button::new(key)
+                            .small()
+                            .ghost()
+                            .child(if expanded {
+                                "收起详情"
+                            } else {
+                                "查看详情"
+                            })
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if inline {
+                                    if !view.replay.expanded.remove(&id) {
+                                        view.replay.expanded.insert(id.clone());
+                                    }
+                                } else {
+                                    view.history_detail = (!expanded).then(|| id.clone());
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(expanded, |row| {
+                let text = if legacy_panel {
+                    serde_json::to_string_pretty(payload).unwrap_or_default()
+                } else {
+                    payload["content"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            serde_json::to_string_pretty(payload).unwrap_or_default()
+                        })
+                };
+                if legacy_panel {
+                    row.child(conversation_text(&text))
+                } else {
+                    row.child(selectable_text(details_key, &text, window, cx))
+                }
+            });
+        if inline { padding().child(row) } else { row }
+    }
+}
+
+fn selectable_text(
+    key: SharedString,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>");
+    TextView::html(key, format!("<p>{escaped}</p>"), window, cx)
+        .selectable(true)
+        .min_w_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+    use matou_native_runtime::conversation::{EventMeta, ProviderId, history::HistoryGapKind};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+
+    const READY: EngineState = EngineState::Ready {
+        idle: true,
+        root_running: false,
+        waiting: false,
+        background_tasks: 0,
+    };
+
+    fn view(cx: &mut Context<ConversationView>) -> ConversationView {
+        let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+        view.send_action = Some(Arc::new(|_| true));
+        view.engine = READY;
+        view
+    }
+
+    fn binding(snapshot: &str, session: &str, generation: u64) -> ReplayBinding {
+        ReplayBinding {
+            snapshot: snapshot.into(),
+            provider: ProviderId::Dsh,
+            session_id: session.into(),
+            generation,
+            read_on_mount: true,
+        }
+    }
+
+    fn cursor(snapshot: &str, position: usize) -> ReplayCursor {
+        serde_json::from_value(json!({
+            "provider": "Dsh", "source": "Transcript", "snapshot": snapshot, "position": position,
+        }))
+        .unwrap()
+    }
+
+    fn page(snapshot: &str, from: usize, to: usize, more: bool) -> ReplayPage {
+        ReplayPage {
+            snapshot: snapshot.into(),
+            rows: (from..to)
+                .map(|id| HistoryRow {
+                    id: format!("saved:{id}"),
+                    kind: HistoryItemKind::Assistant,
+                    payload: json!(format!(
+                        "消息 {id}，{}",
+                        "用于验证真实列表中的折行与定位。".repeat(3)
+                    )),
+                })
+                .collect(),
+            earlier: more.then(|| cursor(snapshot, from)),
+            later: None,
+            oldest: None,
+            gap: None,
+        }
+    }
+
+    fn live(sequence: u64, item: &str, text: &str) -> EventEnvelope {
+        EventEnvelope {
+            meta: EventMeta {
+                provider: ProviderId::Dsh,
+                card_id: "card".into(),
+                session_id: "session".into(),
+                generation: 5,
+                sequence,
+            },
+            event: ConversationEvent::MessageDelta {
+                turn_id: "turn".into(),
+                item_id: item.into(),
+                text: text.into(),
+            },
+        }
+    }
+
+    fn deliver(view: &mut ConversationView, page: ReplayPage, cx: &mut Context<ConversationView>) {
+        view.handle_runtime_update(
+            ConversationUpdate::HistoryResult {
+                request: view.replay.pending.clone().expect("timeline request"),
+                result: HistoryResult::Page(page),
+            },
+            cx,
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn delayed_history_keeps_live_rows_and_panel_return_restores_composer_focus() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(340.)));
+        host.update(&mut cx, |view, window, cx| {
+            window.focus(view.focus());
+            view.bind_history(binding("before", "session", 5), cx);
+            let first = view.replay.pending.clone().unwrap();
+            view.bind_history(binding("before", "session", 5), cx);
+            assert_eq!(view.replay.pending.as_ref(), Some(&first));
+            assert_eq!(view.displayed_state(), None);
+            assert_eq!(view.engine, READY);
+            view.apply(live(1, "first-live", "实时输出已经到了"), cx);
+            deliver(view, page("before", 2, 4, false), cx);
+            assert_eq!(
+                view.anchor_at(0),
+                Some(RowAnchor::History("saved:2".into()))
+            );
+            assert!(matches!(view.anchor_at(2), Some(RowAnchor::Live(_))));
+            assert_eq!(view.row_count(), 3);
+            assert!(view.follow_tail);
+            assert!(view.focus().is_focused(window));
+
+            view.history_open = true;
+            view.history_starts.push(None);
+            view.request_history(None);
+            let old_panel = view.panel_request.clone().unwrap();
+            view.close_history(window, cx);
+            view.history_open = true;
+            view.history_starts.push(None);
+            view.request_history(None);
+            let open_panel = view.panel_request.clone().unwrap();
+            view.handle_runtime_update(
+                ConversationUpdate::HistoryResult {
+                    request: old_panel,
+                    result: HistoryResult::Page(page("previous-panel", 0, 1, false)),
+                },
+                cx,
+            );
+            assert!(view.panel_replay.is_none());
+            assert!(view.history_pending);
+            view.handle_runtime_update(
+                ConversationUpdate::HistoryResult {
+                    request: open_panel,
+                    result: HistoryResult::Page(page("current-panel", 3, 5, false)),
+                },
+                cx,
+            );
+            assert_eq!(
+                view.panel_replay.as_ref().unwrap().snapshot,
+                "current-panel"
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            visual
+                .debug_bounds("conversation-history-content")
+                .is_some()
+        );
+
+        host.update(&mut cx, |view, window, cx| {
+            view.close_history(window, cx);
+            assert!(view.focus().is_focused(window));
+            assert_eq!(view.row_count(), 3);
+            assert!(view.follow_tail);
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(visual.debug_bounds("conversation-input").is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn prepending_and_failed_pages_hold_the_real_scroll_anchor_during_live_output() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(340.), px(300.)));
+
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("before", "session", 5), cx);
+            deliver(view, page("before", 10, 28, true), cx);
+            assert_eq!(
+                view.displayed_state(),
+                None,
+                "a history-only session is readable"
+            );
+            view.apply(live(1, "live", "下面的实时回复"), cx);
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let scroll = |y| ScrollWheelEvent {
+            position: point(px(150.), px(135.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+            ..Default::default()
+        };
+        visual.simulate_event(scroll(530.0));
+        host.update(&mut cx, |view, _, cx| {
+            assert!(!view.follow_tail);
+            let anchor = view.scroll_anchor.clone().unwrap();
+            let RowAnchor::History(_) = anchor else {
+                panic!("expected history anchor")
+            };
+            let previous_top = view.list.logical_scroll_top();
+            let position = ReplayPosition::Before(view.replay.earlier.clone().unwrap());
+            view.request_timeline_history(position.clone(), cx);
+            view.handle_runtime_update(
+                ConversationUpdate::HistoryResult {
+                    request: view.replay.pending.clone().unwrap(),
+                    result: HistoryResult::Failed(HistoryGapKind::UnreadableTranscript),
+                },
+                cx,
+            );
+            assert_eq!(view.replay.rows.len(), 18);
+            assert_eq!(view.replay.retry.as_ref(), Some(&position));
+            let after_failure = view.list.logical_scroll_top();
+            assert_eq!(after_failure.item_ix, previous_top.item_ix);
+            assert_eq!(after_failure.offset_in_item, previous_top.offset_in_item);
+
+            view.request_timeline_history(position, cx);
+            view.apply(live(2, "live", &"下一段正在输出。".repeat(30)), cx);
+            deliver(view, page("before", 0, 11, false), cx);
+            assert_eq!(view.replay.rows.len(), 28, "overlapping rows stay unique");
+            assert_eq!(view.row_count(), 29);
+            assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
+            let after_prepend = view.list.logical_scroll_top();
+            assert_eq!(after_prepend.item_ix, view.anchor_index(&anchor).unwrap());
+            assert_eq!(after_prepend.offset_in_item, previous_top.offset_in_item);
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_event(scroll(-8000.0));
+        host.update(&mut cx, |view, _, cx| {
+            assert!(view.follow_tail);
+            view.apply(live(3, "next", "继续追尾"), cx);
+            assert_eq!(view.list.logical_scroll_top().item_ix, view.row_count());
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn read_only_tool_details_expand_inside_the_same_list_without_moving_the_anchor() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(350.), px(350.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("before", "session", 5), cx);
+            let mut history = page("before", 0, 16, false);
+            let tool = &mut history.rows[14];
+            tool.kind = HistoryItemKind::ToolResult;
+            tool.payload =
+                json!({"name":"Read","content":"一段可以展开查看的旧工具输出。".repeat(60)});
+            deliver(view, history, cx);
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let bounds = visual
+            .debug_bounds("conversation-history-details-saved:14")
+            .unwrap();
+        visual.simulate_event(ScrollWheelEvent {
+            position: bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(30.))),
+            ..Default::default()
+        });
+        visual.update(|window, cx| window.draw(cx).clear());
+        let (anchor, height) = host
+            .update(&mut cx, |view, _, _| {
+                assert!(!view.follow_tail);
+                (
+                    view.scroll_anchor.clone().unwrap(),
+                    view.list.bounds_for_item(14).unwrap().size.height,
+                )
+            })
+            .unwrap();
+        let bounds = visual
+            .debug_bounds("conversation-history-details-saved:14")
+            .unwrap();
+        visual.simulate_click(
+            point(bounds.left() + px(12.), bounds.center().y),
+            Modifiers::none(),
+        );
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.replay.expanded.contains("saved:14"));
+            assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
+            assert!(view.list.bounds_for_item(14).unwrap().size.height > height);
+            assert!(view.request_controls.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_and_unreadable_replay_differ_and_other_bindings_cannot_fill_the_view() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("old", "old-session", 4), cx);
+            let old = view.replay.pending.clone().unwrap();
+            view.bind_history(binding("current", "session", 5), cx);
+            view.handle_runtime_update(
+                ConversationUpdate::HistoryResult {
+                    request: old,
+                    result: HistoryResult::Page(page("old", 0, 5, false)),
+                },
+                cx,
+            );
+            assert!(view.replay.rows.is_empty());
+            assert!(view.replay.pending.is_some());
+            deliver(view, page("current", 0, 0, false), cx);
+            assert_eq!(view.displayed_state(), Some(ConversationStateView::Empty));
+            assert_eq!(view.row_count(), 0);
+
+            view.bind_history(binding("unreadable", "other-session", 6), cx);
+            let mut unreadable = page("unreadable", 0, 0, false);
+            unreadable.gap = Some(HistoryGapKind::MissingTranscript);
+            deliver(view, unreadable, cx);
+            assert!(view.replay.gap);
+            assert_eq!(view.displayed_state(), None);
+            assert_eq!(view.row_count(), 1);
+            assert_eq!(view.engine, READY);
+
+            let mut fresh = binding("fresh", "fresh-session", 7);
+            fresh.read_on_mount = false;
+            view.bind_history(fresh, cx);
+            assert!(view.replay.pending.is_none());
+            assert_eq!(view.displayed_state(), Some(ConversationStateView::Empty));
+        })
+        .unwrap();
+    }
+}
