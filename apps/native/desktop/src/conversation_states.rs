@@ -249,6 +249,50 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn conversation_switch_states_keep_their_user_facing_copy_and_action() {
+        let expected = [
+            (
+                ConversationStateView::StopUnconfirmed,
+                "停止尚未确认",
+                "查看历史",
+                Next::History,
+            ),
+            (
+                ConversationStateView::SwitchStopUnconfirmed,
+                "停止尚未确认",
+                "重试清理",
+                Next::RetryCleanup,
+            ),
+            (
+                ConversationStateView::RecoveryFailed,
+                "会话恢复失败",
+                "重试恢复",
+                Next::Retry,
+            ),
+            (
+                ConversationStateView::SwitchRecoveryFailed,
+                "会话恢复失败",
+                "恢复会话",
+                Next::Retry,
+            ),
+            (
+                ConversationStateView::LoadingHistory,
+                "正在准备会话",
+                "查看已加载历史",
+                Next::History,
+            ),
+        ];
+
+        for (state, title, label, next) in expected {
+            let copy = state.copy();
+            assert_eq!(copy.title, title, "unexpected title for {state:?}");
+            assert_eq!(copy.label, label, "unexpected action for {state:?}");
+            assert_eq!(copy.next, next, "unexpected action kind for {state:?}");
+            assert!(!copy.reason.is_empty(), "missing reason for {state:?}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn conversation_states_backfill_history_does_not_request_engine_recovery() {
         use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
         use std::sync::{

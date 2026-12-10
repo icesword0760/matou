@@ -1219,10 +1219,24 @@ fn tool_status(status: Option<ToolStatus>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+    use crate::{
+        conversation_wiring::{ConversationMode, ConversationWiring},
+        runtime_bridge::RuntimeCommands,
+        skin_engine::resolve_builtin_skin,
+        theme_tokens::AppTheme,
+    };
     use gpui::*;
     use matou_native_runtime::conversation::{
-        ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+        ConversationEvent, EngineState, EventEnvelope, EventMeta, ProviderId,
+        switching::SwitchError,
+    };
+    use matou_native_runtime::protocol::{ConversationDraft, ConversationUpdate};
+
+    const READY: EngineState = EngineState::Ready {
+        idle: true,
+        root_running: false,
+        waiting: false,
+        background_tasks: 0,
     };
 
     fn event(sequence: u64, event: ConversationEvent) -> EventEnvelope {
@@ -1236,6 +1250,118 @@ mod tests {
             },
             event,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn switch_failures_select_the_switch_surface_and_ready_restores_input() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+
+        host.update(&mut cx, |view, _, cx| {
+            for (error, expected_surface) in [
+                (
+                    SwitchError::StopUnconfirmed,
+                    ConversationStateView::SwitchStopUnconfirmed,
+                ),
+                (
+                    SwitchError::RecoveryFailed {
+                        old_engine: "old".into(),
+                        new_engine: "new".into(),
+                    },
+                    ConversationStateView::SwitchRecoveryFailed,
+                ),
+            ] {
+                view.handle_runtime_update(ConversationUpdate::SwitchFailed(error), cx);
+                assert_eq!(view.displayed_state(), Some(expected_surface));
+                assert!(view.show_saved_draft);
+
+                view.input.draft.update(cx, |editor, _| {
+                    editor.text = "切换失败后保留的草稿".into();
+                });
+                view.set_engine(READY, cx);
+                assert!(!view.show_saved_draft);
+                assert_eq!(view.input.state, conversation_input::InputState::Idle);
+            }
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn network_error_surface_is_cleared_by_a_following_ready_state() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+
+        host.update(&mut cx, |view, _, cx| {
+            view.handle_runtime_update(
+                ConversationUpdate::Error {
+                    code: "NETWORK_INTERRUPTED".into(),
+                    message: "连接中断".into(),
+                },
+                cx,
+            );
+            assert_eq!(
+                view.state_surface,
+                Some(ConversationStateView::NetworkInterrupted)
+            );
+
+            view.handle_runtime_update(ConversationUpdate::State(READY), cx);
+            assert_eq!(view.state_surface, None);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_mode_mount_accepts_draft_and_state_updates() {
+        struct MountedConversation(Entity<ConversationView>);
+
+        impl Render for MountedConversation {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.0.clone()
+            }
+        }
+
+        let card = "switch-complete-card";
+        let (runtime, _drain) = RuntimeCommands::recording_for_test();
+        let mut wiring = ConversationWiring::default();
+        wiring.update_mode(card, ConversationMode::Conversation);
+        assert_eq!(wiring.mode(card), ConversationMode::Conversation);
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            MountedConversation(wiring.mount(
+                &runtime,
+                0,
+                card,
+                None,
+                resolve_builtin_skin(AppTheme::Light, 0),
+                cx,
+            ))
+        });
+
+        assert!(wiring.visible_view(card).is_some());
+        host.update(&mut cx, |root, _, cx| {
+            wiring.apply(
+                card,
+                ConversationUpdate::Draft(ConversationDraft {
+                    text: "切换完成后的草稿".into(),
+                    version: 1,
+                    generation: "generation-1".into(),
+                }),
+                cx,
+            );
+            wiring.apply(card, ConversationUpdate::State(READY), cx);
+            let view = root.0.read(cx);
+            assert_eq!(view.engine, READY);
+            assert_eq!(view.input.draft.read(cx).text, "切换完成后的草稿");
+        })
+        .unwrap();
     }
 
     #[::core::prelude::v1::test]

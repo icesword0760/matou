@@ -29285,6 +29285,55 @@ mod conversation_workspace_tests {
         (host, drain)
     }
 
+    #[::core::prelude::v1::test]
+    fn completed_switch_clears_a_previous_failure_before_new_conversation_input() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "completed-switch-input";
+        let mut app = TestAppContext::single();
+        let (host, _) = open(&mut app, &root, card);
+
+        host.update(&mut app, |workspace, window, cx| {
+            workspace.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::SwitchFailed(SwitchError::RecoveryFailed {
+                            old_engine: "old".into(),
+                            new_engine: "new".into(),
+                        }),
+                    },
+                },
+                window,
+                cx,
+            );
+            assert!(workspace.conversation.blocks_input(card));
+        })
+        .unwrap();
+
+        host.update(&mut app, |workspace, window, cx| {
+            workspace.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.into(),
+                        update: ConversationUpdate::SwitchFinished(
+                            matou_native_runtime::conversation::switching::SwitchOutcome {
+                                mode: ConversationMode::Conversation,
+                                stopped_tasks: false,
+                                backfill: BackfillStatus::NotNeeded,
+                            },
+                        ),
+                    },
+                },
+                window,
+                cx,
+            );
+            assert!(!workspace.conversation.blocks_input(card));
+        })
+        .unwrap();
+    }
+
     #[cfg(unix)]
     #[::core::prelude::v1::test]
     fn conversation_workspace_mounts_the_provider_saved_on_each_card() {
