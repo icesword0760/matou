@@ -308,3 +308,22 @@ Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_K
 - 持久化：重启 App 后卡片仍是同一失败态（`matou-132131.png`）。测试机 `data/conversation-modes/<card>.json` 记录为 `conversation_mode="conversation"` + `switch_failure=RecoveryFailed{"old_engine":"The terminal still owns the card","new_engine":"The provider did not confirm the saved session identity"}`，说明切换在「终端仍持有卡片」和「provider 未确认会话身份」之间失败，模式尚未翻转。
 - 疑似原因：终端 relaunch 使用会话界面的 SDK 会话 id 恢复终端 DSH，TUI 未能在超时内确认会话身份；需要单独定位（与 9.2 的恢复问题可能同源，均涉及终端/会话两侧的身份衔接）。
 - 状态：待修复，已列入待验收项。
+
+---
+
+## 11. 2026-12-10 修复与真机验证：会话状态回放（`50013fa9`）
+
+### 11.1 改动
+
+- 桌面 `mount_conversation` 完成后强制发一次幂等 Inspect（`conversation_wiring.rs`），并允许已挂载视图接收 graph 节点短暂缺失期间的更新（`workspace.rs`）。
+- 运行时 Inspect 先非阻塞 drain 该卡片 worker 事件，再返回 Mode + Draft + 当前 State（`owner.rs`）；连续 Inspect 返回同一状态且不重复启动 worker。
+- worker 启动失败（CardAlreadyOwned / 启动准备失败 / worker gone）落成可重试的 RecoveryFailed，Retry 时重建卡片；普通 Inspect 不再永远返回 Starting。
+- Retry 清理旧断线提示，旧 Error 不覆盖新 Ready（`conversation_states.rs` / `conversation_view.rs`）；切换期间 worker 状态继续传播，保持原有 rollback 语义（`63d549f9`）。
+- 测试：桌面 546 通过 0 失败；runtime 切换契约 15/15、端到端 3/3；两个 `mt_discovery_contract` 失败为基线环境问题（缺测试运行时路径）。
+
+### 11.2 Windows 真机验证（17:24–17:31）
+
+- 安装新构建（备份 `D:\MatouTest\backup\bin-20261210-172144`）。新建 DSH 卡片 → 切到会话界面 → 空会话就绪（`matou-172803.png`）。
+- 退出并重启 App：卡片不再无限停在「正在准备会话」，而是显示「会话恢复失败 / 会话暂时无法恢复。草稿和已收到的对话仍可查看」+「重试恢复」（`matou-172845.png`），用户有明确出路。
+- 点「重试恢复」：卡片进入「正在准备会话」，随后再次回到「会话恢复失败」（`raw-172943.png`、`matou-173100.png`）；对应的 `dsh --profile sdk` 进程始终没有出现。
+- 结论：无限卡死已修复并可重试；但该卡片的自动恢复和重试启动仍然失败（启动层，SDK 未拉起）。该卡片没有发过消息，SDK 会话未落盘，resume 必然失败；重试走全新 Start 也没拉起进程，需要单独定位。已列入待验收项。
