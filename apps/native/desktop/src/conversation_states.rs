@@ -278,4 +278,56 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[::core::prelude::v1::test]
+    fn empty_state_shows_its_copy_and_keeps_the_composer_actionable() {
+        let copy = ConversationStateView::Empty.copy();
+        assert_eq!(copy.title, "还没有消息");
+        assert_eq!(copy.reason, "发送第一条消息开始会话。");
+        assert_eq!(copy.label, "输入消息");
+        assert_eq!(copy.next, Next::FocusComposer);
+
+        use crate::conversation_view::ConversationView;
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        use matou_native_runtime::{
+            conversation::EngineState,
+            protocol::{ConversationDraft, ConversationUpdate},
+        };
+        use std::sync::Arc;
+
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_action = Some(Arc::new(|_| true));
+            view.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    text: "可发送的草稿".into(),
+                    generation: "generation".into(),
+                    version: 1,
+                }),
+                cx,
+            );
+            view.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    root_running: false,
+                    waiting: false,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(360.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let input = visual
+            .debug_bounds("conversation-input")
+            .expect("empty conversation keeps the input mounted");
+        let send = visual
+            .debug_bounds("conversation-send")
+            .expect("draft makes the send action visible");
+        assert!(input.size.height > px(0.) && send.size.height > px(0.));
+        assert!(send.bottom() <= input.bottom());
+    }
 }
