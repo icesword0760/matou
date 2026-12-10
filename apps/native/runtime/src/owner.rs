@@ -91,7 +91,10 @@ use crate::{
         SendReceipt, StartSpec as ConversationStartSpec, Timeline,
         WorkerCommand as ConversationWorkerCommand, WorkerEvent as ConversationWorkerEvent,
         WorkerHandle as ConversationWorkerHandle,
-        history::{ClaudeHistory, HistoryOffset, HistoryPage},
+        history::{
+            ClaudeHistory, HistoryGapKind, HistoryOffset, HistoryPage, HistoryResult,
+            ReplayBinding, ReplayReads, ReplayRequest, ReplayScope, ReplaySource,
+        },
     },
     protocol::{ConversationAction, ConversationDraft, ConversationUpdate},
 };
@@ -1026,6 +1029,12 @@ struct ConversationCard {
     start_error: Option<String>,
     worker_failed: bool,
     history_fault: Option<String>,
+    replay_source: Option<Arc<ReplaySource>>,
+    replay_expected: Option<String>,
+    replay_binding: Option<ReplayBinding>,
+    replay_first_generation: Option<u64>,
+    recent_live: VecDeque<(conversation::EventEnvelope, usize)>,
+    recent_live_bytes: usize,
     start_updates: Vec<ConversationUpdate>,
     draft: ConversationDraft,
     composing: bool,
@@ -1114,6 +1123,12 @@ impl ConversationCard {
             start_error: None,
             worker_failed: false,
             history_fault: None,
+            replay_source: None,
+            replay_expected: None,
+            replay_binding: None,
+            replay_first_generation: None,
+            recent_live: VecDeque::new(),
+            recent_live_bytes: 0,
             start_updates: Vec::new(),
             state: EngineState::Starting,
             draft: ConversationDraft {
@@ -1134,6 +1149,7 @@ impl ConversationCard {
         record: &ConversationModeRecord,
         plan: conversation::launch::ConversationLaunchPlan,
         binding: Option<&ProviderBinding>,
+        missing_dsh_history: bool,
     ) -> Result<Self> {
         use conversation::provider::real_adapter_with_plan;
 
@@ -1160,6 +1176,18 @@ impl ConversationCard {
             }
         }
         launch_metadata["provider"] = json!(provider_kind(provider));
+        let replay_source = if provider == ProviderId::Dsh {
+            let environment = plan.environment();
+            let root = dsh_history_root(Some(&environment));
+            Some(if missing_dsh_history {
+                ReplaySource::missing_dsh()
+            } else {
+                ReplaySource::dsh(root.as_deref(), &spec.cwd, resume.as_deref())
+            })
+        } else {
+            None
+        };
+        let replay_expected = resume.clone();
         let adapter = real_adapter_with_plan(plan, spec.clone())?;
         let (worker, events) =
             conversation::ConversationWorker::spawn(spec.card_id.clone(), provider, adapter);
@@ -1187,6 +1215,12 @@ impl ConversationCard {
             start_error: None,
             worker_failed: false,
             history_fault: None,
+            replay_source,
+            replay_expected,
+            replay_binding: None,
+            replay_first_generation: None,
+            recent_live: VecDeque::new(),
+            recent_live_bytes: 0,
             start_updates: Vec::new(),
             draft: ConversationDraft {
                 generation: Uuid::new_v4().to_string(),
@@ -1288,9 +1322,43 @@ impl ConversationCard {
         Ok(())
     }
 
+    fn remember_live(&mut self, envelope: &conversation::EventEnvelope) {
+        const MAX_LIVE_BYTES: usize = 512 * 1024;
+        let Ok(bytes) = serde_json::to_vec(envelope) else {
+            return;
+        };
+        if bytes.len() > MAX_LIVE_BYTES {
+            return;
+        }
+        while self.recent_live.len() >= 128 || self.recent_live_bytes + bytes.len() > MAX_LIVE_BYTES
+        {
+            let Some((_, size)) = self.recent_live.pop_front() else {
+                break;
+            };
+            self.recent_live_bytes -= size;
+        }
+        self.recent_live_bytes += bytes.len();
+        self.recent_live.push_back((envelope.clone(), bytes.len()));
+    }
+
+    fn inspect_replay(&self) -> impl Iterator<Item = ConversationUpdate> + '_ {
+        self.replay_binding
+            .iter()
+            .cloned()
+            .map(ConversationUpdate::HistoryBinding)
+            .chain(
+                self.recent_live
+                    .iter()
+                    .map(|(event, _)| ConversationUpdate::Envelope(event.clone())),
+            )
+    }
+
     fn poll_events(&mut self, starting_switch: bool, limit: usize) -> Vec<ConversationUpdate> {
         let mut updates = Vec::new();
-        for event in self.events.try_iter().take(limit) {
+        for _ in 0..limit {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
             match event {
                 ConversationWorkerEvent::Envelope(envelope) => {
                     if matches!(envelope.event, conversation::ConversationEvent::Ready) {
@@ -1302,6 +1370,31 @@ impl ConversationCard {
                         self.draft.generation = Uuid::new_v4().to_string();
                         self.composing = false;
                         updates.push(ConversationUpdate::Draft(self.draft.clone()));
+                    }
+                    if let Some(source) = &self.replay_source {
+                        if matches!(envelope.event, conversation::ConversationEvent::Ready)
+                            && envelope.meta.provider == self.spec.provider
+                            && envelope.meta.card_id == self.spec.card_id
+                            && self
+                                .replay_expected
+                                .as_ref()
+                                .is_none_or(|id| *id == envelope.meta.session_id)
+                        {
+                            let binding = source.binding(
+                                envelope.meta.session_id.clone(),
+                                envelope.meta.generation,
+                            );
+                            self.replay_first_generation.get_or_insert(binding.generation);
+                            self.replay_binding = Some(binding.clone());
+                            self.recent_live.clear();
+                            self.recent_live_bytes = 0;
+                            updates.push(ConversationUpdate::HistoryBinding(binding));
+                        } else if self.replay_binding.as_ref().is_some_and(|binding| {
+                            binding.generation == envelope.meta.generation
+                                && binding.session_id == envelope.meta.session_id
+                        }) {
+                            self.remember_live(&envelope);
+                        }
                     }
                     #[cfg(feature = "conversation-fake")]
                     self.advance_demo(&envelope);
@@ -1506,6 +1599,12 @@ fn conversation_update(card_id: &str, update: ConversationUpdate) -> OwnerEvent 
     }
 }
 
+fn saved_history_draft(root: &Path, card_id: &str) -> Option<ConversationUpdate> {
+    let record = ConversationModeRecord::load(root, card_id).ok()?;
+    record.switch_error()?;
+    record.draft.map(ConversationUpdate::Draft)
+}
+
 fn fake_conversation_history_path(root: &Path, card_id: &str) -> PathBuf {
     conversation_mode_path(root, card_id).with_extension("fake.jsonl")
 }
@@ -1526,6 +1625,80 @@ fn conversation_transcript(
             provider_catalog::resume_transcript(&root, cwd, &binding.provider_session_id)
         });
     Some((binding.provider_session_id, path))
+}
+
+pub(crate) fn dsh_history_root(
+    environment: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+) -> Option<PathBuf> {
+    let Some(environment) = environment else {
+        return dsh_catalog::default_session_root();
+    };
+    let setting = |key| {
+        get_var(environment, key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    setting("DSH_TUI_SESSION_ROOT").or_else(|| {
+        setting("DSH_HOME")
+            .or_else(|| {
+                let home = setting("HOME");
+                #[cfg(windows)]
+                let home = home.or_else(|| setting("USERPROFILE"));
+                home.map(|home| home.join(".dsh"))
+            })
+            .map(|home| home.join("sessions"))
+    })
+}
+
+fn saved_dsh_replay(
+    connection: &Connection,
+    data_root: &Path,
+    session_root: Option<&Path>,
+    stored: &StoredSession,
+) -> Result<Arc<ReplaySource>, HistoryGapKind> {
+    let unavailable = |_| HistoryGapKind::UnreadableTranscript;
+    let binding = sessions::dsh_binding(connection, &stored.id).map_err(unavailable)?;
+    let record = ConversationModeRecord::load(data_root, &stored.id)
+        .map_err(|_| HistoryGapKind::UnreadableTranscript)?;
+    let saved = binding
+        .as_ref()
+        .map(|binding| binding.provider_session_id.as_str())
+        .filter(|id| !id.trim().is_empty())
+        .or(record.identity.as_deref());
+    Ok(ReplaySource::dsh(
+        session_root,
+        Path::new(&stored.cwd),
+        saved,
+    ))
+}
+
+pub(crate) fn read_only_replay(
+    connection: &Connection,
+    data_root: &Path,
+    session_root: Option<&Path>,
+    reads: &mut ReplayReads,
+    card: &str,
+    request: ReplayRequest,
+) -> Result<bool, HistoryGapKind> {
+    let stored = sessions::get_session(connection, card)
+        .map_err(|_| HistoryGapKind::UnreadableTranscript)?
+        .ok_or(HistoryGapKind::MissingTranscript)?;
+    if stored.kind != "dsh" {
+        return Ok(false);
+    }
+    let mut failure = None;
+    reads
+        .read(card, request, || {
+            match saved_dsh_replay(connection, data_root, session_root, &stored) {
+                Ok(source) => Some((source, Vec::new(), None)),
+                Err(gap) => {
+                    failure = Some(gap);
+                    None
+                }
+            }
+        })
+        .map_err(|gap| failure.unwrap_or(gap))?;
+    Ok(true)
 }
 
 pub(crate) fn read_only_conversation_history(
@@ -1884,6 +2057,7 @@ pub struct ShellOwner {
     /// surface can still show the messages that have not reached a provider
     /// transcript yet.
     conversation_timelines: HashMap<String, Timeline>,
+    conversation_replay: ReplayReads,
     mode_switches: HashMap<String, ModeSwitch>,
     switch_approvals: HashMap<String, SwitchApproval>,
     switch_blocked: HashSet<String>,
@@ -1985,6 +2159,7 @@ impl ShellOwner {
             conversation_modes: HashSet::new(),
             conversation_cards: HashMap::new(),
             conversation_timelines: HashMap::new(),
+            conversation_replay: ReplayReads::default(),
             mode_switches: HashMap::new(),
             switch_approvals: HashMap::new(),
             switch_blocked: HashSet::new(),
@@ -2112,6 +2287,60 @@ impl ShellOwner {
         page
     }
 
+    fn read_replay(
+        &mut self,
+        root: &Path,
+        card_id: &str,
+        request: ReplayRequest,
+    ) -> Result<bool, HistoryGapKind> {
+        let stored = self
+            .session(card_id)
+            .map_err(|_| HistoryGapKind::UnreadableTranscript)?
+            .ok_or(HistoryGapKind::MissingTranscript)?;
+        if stored.kind != "dsh" {
+            return Ok(false);
+        }
+        let active =
+            self.conversation_modes.contains(card_id) && !self.mode_switches.contains_key(card_id);
+        let card = self.conversation_cards.get(card_id).filter(|_| active);
+        let session_root = self.resolved_dsh_session_root();
+        let timeline = self.conversation_timelines.get(card_id);
+        let connection = &self.connection;
+        let panel = matches!(request.scope, ReplayScope::Panel);
+        let mut failure = None;
+        self.conversation_replay
+            .read(card_id, request, || {
+                if let Some(card) = card
+                    && let Some(binding) = &card.replay_binding
+                    && let Some(source) = &card.replay_source
+                {
+                    let (live, gap) = if panel {
+                        timeline.map_or((Vec::new(), None), |timeline| {
+                            timeline.replay_rows(
+                                card.replay_first_generation.unwrap_or(binding.generation),
+                                binding.generation,
+                            )
+                        })
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    return Some((source.clone(), live, gap));
+                }
+                if !panel {
+                    return None;
+                }
+                match saved_dsh_replay(connection, root, session_root.as_deref(), &stored) {
+                    Ok(source) => Some((source, Vec::new(), None)),
+                    Err(gap) => {
+                        failure = Some(gap);
+                        None
+                    }
+                }
+            })
+            .map_err(|gap| failure.unwrap_or(gap))?;
+        Ok(true)
+    }
+
     fn record_conversation_updates(&mut self, card_id: &str, updates: &[ConversationUpdate]) {
         let timeline = self
             .conversation_timelines
@@ -2182,6 +2411,7 @@ impl ShellOwner {
                             && !binding.provider_session_id.trim().is_empty()
                     })
                     .map(|binding| binding.provider_session_id.as_str());
+                let mut missing_dsh_history = false;
                 if provider == ProviderId::Dsh
                     && let Some(saved_id) = binding_identity.or(record.identity.as_deref())
                     && let Some(session_root) = self.resolved_dsh_session_root()
@@ -2194,6 +2424,7 @@ impl ShellOwner {
                         Ok(false)
                     )
                 {
+                    missing_dsh_history = true;
                     binding = None;
                     record.identity = None;
                     if let Some(override_record) = record_override.as_deref_mut() {
@@ -2217,7 +2448,13 @@ impl ShellOwner {
                         antigravity_home: self.antigravity_home.clone(),
                         dsh_session_root: self.dsh_session_root.clone(),
                     })?;
-                let card = ConversationCard::real(stored, &record, plan, binding.as_ref())?;
+                let card = ConversationCard::real(
+                    stored,
+                    &record,
+                    plan,
+                    binding.as_ref(),
+                    missing_dsh_history,
+                )?;
                 self.conversation_cards.insert(card_id.to_owned(), card);
             }
         }
@@ -2262,7 +2499,36 @@ impl ShellOwner {
         card_id: &str,
         action: ConversationAction,
     ) -> Result<Vec<ConversationUpdate>> {
-        if let ConversationAction::ReadHistory { from, through } = action {
+        if let ConversationAction::ReadHistory {
+            from,
+            through,
+            request,
+        } = action
+        {
+            if let Some(request) = &request {
+                let result = if self.conversation_fixtures {
+                    Ok(false)
+                } else {
+                    self.read_replay(root, card_id, request.clone())
+                };
+                match result {
+                    Ok(true) => {
+                        let draft = if matches!(request.scope, ReplayScope::Panel) {
+                            saved_history_draft(root, card_id)
+                        } else {
+                            None
+                        };
+                        return Ok(draft.into_iter().collect());
+                    }
+                    Err(gap) => {
+                        return Ok(vec![ConversationUpdate::HistoryResult {
+                            request: request.clone(),
+                            result: HistoryResult::Failed(gap),
+                        }]);
+                    }
+                    Ok(false) => {}
+                }
+            }
             ensure!(
                 self.session(card_id)?.is_some(),
                 "Conversation card was removed"
@@ -2276,13 +2542,14 @@ impl ShellOwner {
                 128 * 1024,
                 from.is_none(),
             );
-            let mut updates = vec![ConversationUpdate::History { page, tail }];
-            if let Ok(record) = ConversationModeRecord::load(root, card_id)
-                && record.switch_error().is_some()
-                && let Some(draft) = record.draft
-            {
-                updates.push(ConversationUpdate::Draft(draft));
-            }
+            let mut updates = vec![match request {
+                Some(request) => ConversationUpdate::HistoryResult {
+                    request,
+                    result: HistoryResult::Legacy { page, tail },
+                },
+                None => ConversationUpdate::History { page, tail },
+            }];
+            updates.extend(saved_history_draft(root, card_id));
             return Ok(updates);
         }
         if matches!(
@@ -2344,7 +2611,8 @@ impl ShellOwner {
                     self.conversation_modes.insert(card_id.into());
                     let saved_draft = record.draft.clone().unwrap_or_default();
                     let inspected = self.conversation_card(root, card_id).map(|card| {
-                        let drained = card.poll_events(false, 128);
+                        let mut drained: Vec<_> = card.inspect_replay().collect();
+                        drained.extend(card.poll_events(false, 128));
                         (drained, card.draft.clone(), card.state)
                     });
                     match inspected {
@@ -2376,7 +2644,8 @@ impl ShellOwner {
             if mode == ConversationMode::Conversation {
                 self.conversation_modes.insert(card_id.into());
                 let inspected = self.conversation_card(root, card_id).map(|card| {
-                    let drained = card.poll_events(false, 128);
+                    let mut drained: Vec<_> = card.inspect_replay().collect();
+                    drained.extend(card.poll_events(false, 128));
                     (drained, card.draft.clone(), card.state)
                 });
                 match inspected {
@@ -2857,24 +3126,7 @@ impl ShellOwner {
         if let Some(root) = self.dsh_session_root.clone() {
             return Some(root);
         }
-        if let Some(env) = &self.provider_environment {
-            let setting = |key| {
-                get_var(env, key)
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from)
-            };
-            return setting("DSH_TUI_SESSION_ROOT").or_else(|| {
-                setting("DSH_HOME")
-                    .or_else(|| {
-                        let home = setting("HOME");
-                        #[cfg(windows)]
-                        let home = home.or_else(|| setting("USERPROFILE"));
-                        home.map(|home| home.join(".dsh"))
-                    })
-                    .map(|home| home.join("sessions"))
-            });
-        }
-        dsh_catalog::default_session_root()
+        dsh_history_root(self.provider_environment.as_ref())
     }
 
     pub(crate) fn prepare_control_fork_worktree(&mut self, session_id: &str) -> Result<()> {
@@ -4349,6 +4601,7 @@ impl ShellOwner {
 
     fn retire_sessions_inner(&mut self, disposed: &[String], queue_shutdown: bool) {
         for id in disposed {
+            self.conversation_replay.remove(id);
             if !self.mode_switches.contains_key(id) {
                 self.conversation_modes.remove(id);
                 self.conversation_cards.remove(id);
@@ -7026,6 +7279,15 @@ impl ShellOwner {
     pub fn poll(&mut self, max_wait: Duration) -> Result<Vec<OwnerEvent>> {
         let mut events = std::mem::take(&mut self.pending);
         events.extend(self.poll_conversations());
+        events.extend(self.conversation_replay.replies().into_iter().map(|reply| {
+            conversation_update(
+                &reply.card,
+                ConversationUpdate::HistoryResult {
+                    request: reply.request,
+                    result: reply.result,
+                },
+            )
+        }));
         if let Some(control) = &self.run_control {
             for shell in self.shells.values() {
                 if !shell.ended && shell.worker.is_finished() {
@@ -10762,6 +11024,75 @@ mod interrupted_switch_recovery_tests {
             1,
         )?;
         ShellOwner::new(connection, ownership, || Uuid::new_v4().to_string())
+    }
+
+    #[test]
+    fn read_only_storage_can_page_the_saved_dsh_identity_without_starting_a_worker() -> Result<()> {
+        use crate::conversation::history::ReplayPosition;
+
+        let root = tempfile::tempdir()?;
+        let card = "dsh-read-only";
+        let owner = open_owner_with_card(root.path(), card)?;
+        owner
+            .connection
+            .execute("UPDATE sessions SET kind = 'dsh' WHERE id = ?", [card])?;
+        ConversationModeRecord {
+            identity: Some("saved".into()),
+            ..Default::default()
+        }
+        .save(root.path(), card)?;
+        let cwd = owner.session(card)?.unwrap().cwd;
+        let session_root = root.path().join("dsh-history");
+        let path = session_root
+            .join(dsh_catalog::encode_project_path(&cwd))
+            .join("saved");
+        std::fs::create_dir_all(&path)?;
+        let header = json!({"type":"session","version":4,"id":"saved","createdAt":0,"cwd":cwd});
+        let message = json!({"type":"user/message","seq":1,"surfaceOp":"append","data":{"content":"old message"}});
+        std::fs::write(
+            path.join("session.v4.jsonl"),
+            format!("{header}\n{message}\n"),
+        )?;
+        let connection = Connection::open_with_flags(
+            root.path().join("matou.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut reads = ReplayReads::default();
+        let request = ReplayRequest {
+            id: 1,
+            scope: ReplayScope::Panel,
+            position: ReplayPosition::Latest,
+        };
+        assert_eq!(
+            read_only_replay(
+                &connection,
+                root.path(),
+                Some(&session_root),
+                &mut reads,
+                card,
+                request.clone()
+            ),
+            Ok(true),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let reply = loop {
+            if let Some(reply) = reads.replies().pop() {
+                break reply;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "DSH history worker did not reply"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(reply.card, card);
+        assert_eq!(reply.request, request);
+        let HistoryResult::Page(page) = reply.result else {
+            anyhow::bail!("expected a history page")
+        };
+        assert_eq!(page.rows[0].payload, "old message");
+        assert!(owner.conversation_cards.is_empty());
+        Ok(())
     }
 
     #[test]

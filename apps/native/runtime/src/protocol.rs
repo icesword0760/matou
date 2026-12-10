@@ -59,6 +59,8 @@ pub enum ConversationAction {
     ReadHistory {
         from: Option<crate::conversation::history::HistoryOffset>,
         through: Option<crate::conversation::history::HistoryOffset>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<crate::conversation::history::ReplayRequest>,
     },
 }
 
@@ -91,6 +93,11 @@ pub enum ConversationUpdate {
     History {
         page: crate::conversation::history::HistoryPage,
         tail: crate::conversation::history::HistoryOffset,
+    },
+    HistoryBinding(crate::conversation::history::ReplayBinding),
+    HistoryResult {
+        request: crate::conversation::history::ReplayRequest,
+        result: crate::conversation::history::HistoryResult,
     },
     Error {
         code: String,

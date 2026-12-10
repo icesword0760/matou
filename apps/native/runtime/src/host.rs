@@ -47,7 +47,7 @@ use crate::{
     owner::{ClaudeForkRebuild, DshLaunch, HandoffSource, LaunchActivity, OwnerEvent, ShellOwner},
     protocol::{
         ClaudeModelCatalogReply, ClaudeModelCatalogResult, ClaudeModelPreferencesReply,
-        ClaudeRoleAssignmentsReply, ProviderSettingsReply, ProviderSettingsResult,
+        ClaudeRoleAssignmentsReply, ConversationUpdate, ProviderSettingsReply, ProviderSettingsResult,
         TimeZoneSettingsError, TimeZoneSettingsReply, TimeZoneSettingsSnapshot,
         deserialize_present,
     },
@@ -4429,8 +4429,23 @@ fn run_read_only(
     send.send_blocking(Event::ReadOnlyReady { reason, projection })?;
     thread::scope(|scope| -> Result<()> {
         let mut export: Option<(String, thread::ScopedJoinHandle<'_, Result<PathBuf>>)> = None;
+        let mut replay = crate::conversation::history::ReplayReads::default();
+        let dsh_root = wiring
+            .fixtures
+            .dsh_session_root
+            .clone()
+            .or_else(|| crate::owner::dsh_history_root(wiring.fixtures.provider_environment.as_ref()));
         let mut pending_history = 0;
         loop {
+            for reply in replay.replies() {
+                send.send_blocking(Event::Conversation {
+                    card_id: reply.card,
+                    update: ConversationUpdate::HistoryResult {
+                        request: reply.request,
+                        result: reply.result,
+                    },
+                })?;
+            }
             while let Some(reply) = history.try_recv()? {
                 pending_history -= 1;
                 send.send_blocking(Event::History(reply))?;
@@ -4456,7 +4471,7 @@ fn run_read_only(
                     },
                 )?;
             }
-            let received = if export.is_some() || pending_history != 0 {
+            let received = if export.is_some() || pending_history != 0 || replay.pending() {
                 incoming.recv_timeout(Duration::from_millis(10))
             } else {
                 incoming
@@ -4502,9 +4517,37 @@ fn run_read_only(
                 }
                 Command::Conversation {
                     card_id,
-                    action: crate::protocol::ConversationAction::ReadHistory { from, through },
+                    action:
+                        crate::protocol::ConversationAction::ReadHistory {
+                            from,
+                            through,
+                            request,
+                        },
                 } => {
-                    use crate::protocol::ConversationUpdate;
+                    use crate::conversation::history::HistoryResult;
+                    if let Some(request) = &request {
+                        match crate::owner::read_only_replay(
+                            &connection,
+                            &data_root,
+                            dsh_root.as_deref(),
+                            &mut replay,
+                            &card_id,
+                            request.clone(),
+                        ) {
+                            Ok(true) => continue,
+                            Err(gap) => {
+                                send.send_blocking(Event::Conversation {
+                                    card_id,
+                                    update: ConversationUpdate::HistoryResult {
+                                        request: request.clone(),
+                                        result: HistoryResult::Failed(gap),
+                                    },
+                                })?;
+                                continue;
+                            }
+                            Ok(false) => {}
+                        }
+                    }
                     let update = match crate::owner::read_only_conversation_history(
                         &connection,
                         &data_root,
@@ -4512,7 +4555,19 @@ fn run_read_only(
                         from,
                         through,
                     ) {
-                        Ok((page, tail)) => ConversationUpdate::History { page, tail },
+                        Ok((page, tail)) => match request {
+                            Some(request) => ConversationUpdate::HistoryResult {
+                                request,
+                                result: HistoryResult::Legacy { page, tail },
+                            },
+                            None => ConversationUpdate::History { page, tail },
+                        },
+                        Err(_) if request.is_some() => ConversationUpdate::HistoryResult {
+                            request: request.unwrap(),
+                            result: HistoryResult::Failed(
+                                crate::conversation::history::HistoryGapKind::UnreadableTranscript,
+                            ),
+                        },
                         Err(error) => ConversationUpdate::Error {
                             code: "CONVERSATION_HISTORY_FAILED".into(),
                             message: format!("{error:#}"),

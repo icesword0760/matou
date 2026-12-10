@@ -2,11 +2,13 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
+use super::history::{
+    HistoryGapKind, HistoryItem, HistoryItemKind, HistoryOffset, HistoryPage, HistoryRow, bound_row,
+};
 use super::{
     ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProviderId, RequestKind,
     RequestOutcome, RequestState, ToolStatus,
 };
-use super::history::{HistoryItem, HistoryItemKind, HistoryOffset, HistoryPage};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TimelineItemId {
@@ -434,6 +436,61 @@ impl Timeline {
             },
             tail,
         )
+    }
+
+    pub(crate) fn replay_rows(
+        &self,
+        first_generation: u64,
+        generation: u64,
+    ) -> (Vec<HistoryRow>, Option<HistoryGapKind>) {
+        let mut rows = Vec::new();
+        let mut gap = None;
+        let mut bytes = 0;
+        for item in self
+            .items
+            .iter()
+            .rev()
+            .take_while(|item| item.id.generation >= first_generation)
+        {
+            if item.id.generation > generation {
+                continue;
+            }
+            let (kind, payload) = match &item.kind {
+                TimelineKind::UserText { text } => (HistoryItemKind::User, Value::String(text.clone())),
+                TimelineKind::AssistantText { text, .. } => {
+                    (HistoryItemKind::Assistant, Value::String(text.clone()))
+                }
+                TimelineKind::Tool { name, detail, status: Some(_), .. } => {
+                    let Some(content) = detail
+                        .output
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                        .or_else(|| (!detail.stream.trim().is_empty()).then_some(detail.stream.as_str()))
+                    else {
+                        continue;
+                    };
+                    (HistoryItemKind::ToolResult, serde_json::json!({"name": name, "content": content}))
+                }
+                _ => continue,
+            };
+            let mut row = HistoryRow {
+                id: format!("live:{}:{}", item.id.generation, item.sequence),
+                kind,
+                payload,
+            };
+            if bound_row(&mut row) {
+                gap = Some(HistoryGapKind::OversizedRecord);
+            }
+            bytes += serde_json::to_vec(&row).map_or(0, |bytes| bytes.len());
+            if rows.len() == 500 || bytes > 1024 * 1024 {
+                gap = Some(HistoryGapKind::TruncatedBackfill);
+                break;
+            }
+            rows.push(row);
+        }
+        rows.reverse();
+        (rows, gap)
     }
 
     pub fn anchor_after(&self, id: &TimelineItemId) -> Option<usize> {

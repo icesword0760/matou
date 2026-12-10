@@ -339,6 +339,7 @@ impl SwitchFixture {
             self.action(ConversationAction::ReadHistory {
                 from: Some(from),
                 through,
+                request: None,
             });
             let (page, tail) = self.next(|update| match update {
                 ConversationUpdate::History { page, tail } => Some((page, tail)),

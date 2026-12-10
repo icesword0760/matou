@@ -13,7 +13,12 @@ use matou_native_runtime::{
     conversation::{
         ApprovalDecision, ApprovalOption, ApprovalOptionKind, ConversationEvent, EngineState,
         EventEnvelope, EventMeta, MessageRole, Question, QuestionAnswer, SendInput, SendIntent,
-        ToolStatus, TurnEndReason, WorkerCommand, fake::FakeAdapter, history::HistoryItemKind,
+        ToolStatus, TurnEndReason, WorkerCommand,
+        fake::FakeAdapter,
+        history::{
+            HistoryGapKind, HistoryItemKind, HistoryResult, ReplayPosition, ReplayRequest,
+            ReplayScope,
+        },
     },
     owner::{
         ConversationMode::{Conversation, Terminal},
@@ -501,10 +506,10 @@ fn inspect_is_idempotent_and_returns_the_current_ready_snapshot() -> Result<()> 
 fn failed_worker_inspect_is_retryable_and_does_not_remain_starting() -> Result<()> {
     let mut fixture = SwitchFixture::new()?;
     fixture.force_conversation_mode()?;
-    fixture.inject_inspect_start(FakeAdapter::scripted(Vec::new()).fail_start(
-        "fixture_start_failed",
-        "fixture start failed",
-    ));
+    fixture.inject_inspect_start(
+        FakeAdapter::scripted(Vec::new())
+            .fail_start("fixture_start_failed", "fixture start failed"),
+    );
     fixture.action(ConversationAction::Inspect);
     let first = fixture.take_updates()?;
     let first_states: Vec<_> = first
@@ -515,14 +520,19 @@ fn failed_worker_inspect_is_retryable_and_does_not_remain_starting() -> Result<(
         })
         .collect();
     let mut failure_seen = first_states.contains(&EngineState::RecoveryFailed);
-    let mut error_seen = first.iter().any(|update| matches!(
-        update,
-        ConversationUpdate::Error { code, .. } if code == "CONVERSATION_WORKER_ERROR"
-    ));
+    let mut error_seen = first.iter().any(|update| {
+        matches!(
+            update,
+            ConversationUpdate::Error { code, .. } if code == "CONVERSATION_WORKER_ERROR"
+        )
+    });
     while !failure_seen || !error_seen {
         let (failure, error) = fixture.next(|update| {
             Some((
-                matches!(update, ConversationUpdate::State(EngineState::RecoveryFailed)),
+                matches!(
+                    update,
+                    ConversationUpdate::State(EngineState::RecoveryFailed)
+                ),
                 matches!(
                     update,
                     ConversationUpdate::Error { code, .. } if code == "CONVERSATION_WORKER_ERROR"
@@ -555,14 +565,10 @@ fn failed_worker_inspect_is_retryable_and_does_not_remain_starting() -> Result<(
 
 #[test]
 fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Result<()> {
-    use std::{
-        collections::BTreeMap,
-        ffi::OsString,
-        os::unix::fs::PermissionsExt,
-        path::PathBuf,
-    };
+    use std::{collections::BTreeMap, ffi::OsString, os::unix::fs::PermissionsExt, path::PathBuf};
 
-    let fake_dsh = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dsh/fake-dsh.cjs");
+    let fake_dsh =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dsh/fake-dsh.cjs");
     let build_env = |root: &std::path::Path,
                      session_root: &std::path::Path,
                      log_path: &std::path::Path|
@@ -580,7 +586,11 @@ fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Re
         }
         env.insert("HOME".into(), root.join("home").into_os_string());
         env.insert("MATOU_DSH_COMMAND".into(), wrapper.into_os_string());
-        env.insert("MATOU_DSH_FIXTURE_LOG".into(), log_path.as_os_str().to_owned());
+        env.insert(
+            "MATOU_DSH_FIXTURE_LOG".into(),
+            log_path.as_os_str().to_owned(),
+        );
+        env.insert("MATOU_DSH_FIXTURE_MODE".into(), "events".into());
         env.insert(
             "DSH_TUI_SESSION_ROOT".into(),
             session_root.as_os_str().to_owned(),
@@ -624,12 +634,23 @@ fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Re
         for id in transcripts {
             let transcript_dir = session_root.join(&bucket).join(id);
             fs::create_dir_all(&transcript_dir)?;
-            fs::write(transcript_dir.join("session.v4.jsonl"), "{}\n")?;
+            let header = json!({"type":"session","version":4,"id":id,
+                "cwd":std::fs::canonicalize(&cwd)?,"createdAt":1000});
+            let row =
+                json!({"type":"user/message","seq":10,"surfaceOp":"append","data":{"content":id}});
+            fs::write(
+                transcript_dir.join("session.v4.jsonl"),
+                format!("{header}\n{row}\n"),
+            )?;
         }
         let log_path = fixture.path().join("dsh.log");
         fixture.set_provider_environment(build_env(fixture.path(), &session_root, &log_path)?);
 
         fixture.action(ConversationAction::Inspect);
+        let binding = fixture.next(|update| match update {
+            ConversationUpdate::HistoryBinding(binding) => Some(binding),
+            _ => None,
+        })?;
         fixture.next(|update| match update {
             ConversationUpdate::State(EngineState::Ready { .. }) => Some(Ok(())),
             ConversationUpdate::Error { code, message } => {
@@ -640,6 +661,120 @@ fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Re
             }
             _ => None,
         })??;
+
+        if let Some(id) = expected_resume {
+            let late = json!({"type":"user/message","seq":11,"surfaceOp":"append","data":{"content":"new write"}});
+            writeln!(
+                OpenOptions::new()
+                    .append(true)
+                    .open(session_root.join(&bucket).join(id).join("session.v4.jsonl"))?,
+                "{late}",
+            )?;
+        }
+        let request = ReplayRequest {
+            id: 1,
+            scope: ReplayScope::Timeline {
+                snapshot: binding.snapshot.clone(),
+            },
+            position: ReplayPosition::Latest,
+        };
+        fixture.action(ConversationAction::ReadHistory {
+            from: None,
+            through: None,
+            request: Some(request.clone()),
+        });
+        fixture.next(|update| match update {
+            ConversationUpdate::HistoryResult {
+                request: echoed,
+                result,
+            } => {
+                assert_eq!(echoed, request);
+                let HistoryResult::Page(page) = result else {
+                    panic!("{result:?}")
+                };
+                assert_eq!(page.snapshot, binding.snapshot);
+                if let Some(id) = expected_resume {
+                    assert_eq!(binding.session_id, id);
+                    assert_eq!(page.rows.len(), 1);
+                    assert_eq!(page.rows[0].payload, id);
+                    assert!(page.gap.is_none());
+                } else {
+                    assert!(page.rows.is_empty());
+                    assert_eq!(page.gap, Some(HistoryGapKind::MissingTranscript));
+                }
+                Some(())
+            }
+            _ => None,
+        })?;
+
+        if let Some(id) = expected_resume {
+            fixture.action(ConversationAction::Inspect);
+            let draft = fixture.next(|update| match update {
+                ConversationUpdate::Draft(draft) => Some(draft),
+                _ => None,
+            })?;
+            fixture.action(ConversationAction::EditDraft {
+                generation: draft.generation.clone(),
+                version: draft.version,
+                text: "continue after restore".into(),
+                composing: false,
+            });
+            let edited = fixture.next(|update| match update {
+                ConversationUpdate::DraftEdited {
+                    draft,
+                    accepted: true,
+                } => Some(draft),
+                _ => None,
+            })?;
+            fixture.action(ConversationAction::SubmitDraft {
+                generation: edited.generation,
+                version: edited.version,
+            });
+            fixture.next(|update| match update {
+                ConversationUpdate::Envelope(EventEnvelope {
+                    event:
+                        ConversationEvent::MessageDone {
+                            role: MessageRole::Assistant,
+                            text,
+                            ..
+                        },
+                    ..
+                }) => {
+                    assert_eq!(text, "assistant text");
+                    Some(())
+                }
+                _ => None,
+            })?;
+            let panel = ReplayRequest {
+                id: 2,
+                scope: ReplayScope::Panel,
+                position: ReplayPosition::Latest,
+            };
+            fixture.action(ConversationAction::ReadHistory {
+                from: None,
+                through: None,
+                request: Some(panel.clone()),
+            });
+            fixture.next(|update| match update {
+                ConversationUpdate::HistoryResult { request, result } if request == panel => {
+                    let HistoryResult::Page(page) = result else {
+                        panic!("{result:?}")
+                    };
+                    assert_ne!(page.snapshot, binding.snapshot);
+                    assert_eq!(page.rows[0].payload, id);
+                    assert_eq!(
+                        page.rows
+                            .iter()
+                            .filter(|row| row.payload == "assistant text")
+                            .count(),
+                        1
+                    );
+                    assert!(!page.rows.iter().any(|row| row.payload == "new write"));
+                    Some(())
+                }
+                _ => None,
+            })?;
+        }
 
         let requests = fs::read_to_string(&log_path)?
             .lines()

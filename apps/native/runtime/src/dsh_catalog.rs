@@ -5,6 +5,7 @@ use std::{
     cmp::Ordering,
     collections::{HashSet, VecDeque},
     fs::{self, File, Metadata},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -673,7 +674,7 @@ impl DshSessionCatalog {
             self.indexes.push_back(Arc::clone(&index));
             return Ok(accepts(&index.cwd).then_some(index));
         }
-        let Some(index) = read_index(path, file, stamp, accepts)? else {
+        let Some(index) = read_index(path, file, stamp, false, accepts)? else {
             return Ok(None);
         };
         let index = Arc::new(index);
@@ -1091,6 +1092,8 @@ struct LineRef {
     offset: u64,
     len: usize,
     frame: Option<Frame>,
+    decoded_bytes: usize,
+    fingerprint: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1103,6 +1106,7 @@ fn read_index(
     path: &Path,
     file: File,
     stamp: Stamp,
+    complete_lines_only: bool,
     accepts: impl Fn(&Path) -> bool,
 ) -> Result<Option<Index>> {
     let mut index = None::<Index>;
@@ -1120,9 +1124,9 @@ fn read_index(
         Ok(true)
     };
     let completed = if path.extension().is_some_and(|ext| ext == "zstd") {
-        scan_frames(file, stamp.len, &mut accept)?
+        scan_frames(file, stamp.len, complete_lines_only, &mut accept)?
     } else {
-        scan_plain(file, stamp.len, &mut accept)?
+        scan_plain(file, stamp.len, complete_lines_only, &mut accept)?
     };
     if completed {
         index.map(Some).ok_or(CatalogError::Corrupt)
@@ -1146,6 +1150,7 @@ fn parse_line(source: &[u8]) -> Result<Value> {
 fn scan_plain(
     file: File,
     size: u64,
+    complete_lines_only: bool,
     accept: &mut impl FnMut(Value, LineRef) -> Result<bool>,
 ) -> Result<bool> {
     let mut reader = BufReader::with_capacity(64 * 1024, file.take(size));
@@ -1164,6 +1169,8 @@ fn scan_plain(
             source.pop();
         } else if count > MAX_LINE_BYTES {
             return Err(CatalogError::ReadLimit);
+        } else if complete_lines_only {
+            return Ok(true);
         }
         if !source.is_empty() {
             let row = match parse_line(&source) {
@@ -1176,12 +1183,172 @@ fn scan_plain(
                     offset,
                     len: source.len(),
                     frame: None,
+                    decoded_bytes: 0,
+                    fingerprint: complete_lines_only.then(|| fingerprint(&source)),
                 },
             )? {
                 return Ok(false);
             }
         }
         offset += count as u64;
+    }
+}
+
+/// A handle and length captured before the session can write again.
+pub(crate) struct FrozenTranscript {
+    candidates: Vec<(PathBuf, File, Stamp, u64)>,
+    workspace: Workspace,
+}
+
+impl FrozenTranscript {
+    pub(crate) fn capture(root: &Path, cwd: &Path, id: &str) -> Result<Self> {
+        if !is_session_id(id) {
+            return Err(CatalogError::InvalidId);
+        }
+        let workspace = Workspace::new(cwd)?;
+        let catalog = DshSessionCatalog::new(root.to_owned());
+        let candidates = catalog
+            .paths(&workspace, Some(id))?
+            .into_iter()
+            .map(|path| {
+                let mut file = File::open(&path)?;
+                let stamp = Stamp::new(&file.metadata()?)?;
+                let edges = frozen_edges(&mut file, stamp.len)?;
+                Ok((path, file, stamp, edges))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if candidates.is_empty() {
+            return Err(CatalogError::Missing);
+        }
+        Ok(Self {
+            candidates,
+            workspace,
+        })
+    }
+
+    pub(crate) fn index(&self) -> Result<FrozenIndex> {
+        for (path, file, stamp, edges) in &self.candidates {
+            let mut input = file.try_clone()?;
+            check_frozen(&mut input, *stamp, *edges)?;
+            input.seek(SeekFrom::Start(0))?;
+            let index = read_index(path, input, *stamp, true, |cwd| {
+                cwd == self.workspace.canonical
+            })?;
+            let mut input = file.try_clone()?;
+            check_frozen(&mut input, *stamp, *edges)?;
+            if let Some(mut index) = index {
+                index.events.retain(|event| event.kind != "system");
+                return Ok(FrozenIndex {
+                    index,
+                    edges: *edges,
+                    reader: EventReader { file: input, frame: None },
+                });
+            }
+        }
+        Err(CatalogError::Missing)
+    }
+}
+
+// Detect truncation and replacement of the captured prefix while allowing
+// append. Each indexed record also carries its original content fingerprint.
+fn check_frozen(file: &mut File, stamp: Stamp, edges: u64) -> Result<()> {
+    let metadata = file.metadata()?;
+    if metadata.len() < stamp.len
+        || (metadata.len() == stamp.len && metadata.modified()? != stamp.modified)
+        || frozen_edges(file, stamp.len)? != edges
+    {
+        return Err(CatalogError::Corrupt);
+    }
+    Ok(())
+}
+
+fn frozen_edges(file: &mut File, len: u64) -> Result<u64> {
+    let mut buffer = [0; 4096];
+    let size = len.min(buffer.len() as u64) as usize;
+    let mut hasher = DefaultHasher::new();
+    read_at(file, 0, &mut buffer[..size])?;
+    buffer[..size].hash(&mut hasher);
+    if len > size as u64 {
+        read_at(file, len - size as u64, &mut buffer[..size])?;
+        buffer[..size].hash(&mut hasher);
+    }
+    Ok(hasher.finish())
+}
+
+pub(crate) struct FrozenIndex {
+    index: Index,
+    edges: u64,
+    reader: EventReader,
+}
+
+impl FrozenIndex {
+    pub(crate) fn len(&self) -> usize {
+        self.index.events.len()
+    }
+
+    pub(crate) fn verify(&mut self) -> Result<()> {
+        check_frozen(&mut self.reader.file, self.index.stamp, self.edges)
+    }
+
+    pub(crate) fn read_cost(&self, position: usize) -> usize {
+        let line = self.index.events[position].line;
+        if line.frame.is_some() && self.reader.frame.as_ref().map(|(frame, _)| *frame) != line.frame
+        {
+            line.decoded_bytes
+        } else {
+            line.len.min(MIB)
+        }
+    }
+
+    pub(crate) fn release_frame(&mut self) {
+        self.reader.frame = None;
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        position: usize,
+    ) -> Result<Option<crate::conversation::history::HistoryRow>> {
+        use crate::conversation::history::{HistoryItemKind, HistoryRow};
+
+        let event = &self.index.events[position];
+        if event.line.len > MIB {
+            return Err(CatalogError::ReadLimit);
+        }
+        // Recheck the record identity even when the file grew.
+        let row = self.reader.read(event.line)?;
+        if integer(&row["seq"]) != Some(event.seq) {
+            return Err(CatalogError::Corrupt);
+        }
+        let data = &row["data"];
+        if event.kind == "user"
+            && let Some(source) = data["message"]["source"]["kind"].as_str()
+                .or_else(|| data["source"]["kind"].as_str())
+            && source != "user"
+        {
+            return Ok(None);
+        }
+        let content = event_text(&row);
+        if content.trim().is_empty() {
+            return Ok(None);
+        }
+        let kind = match event.kind {
+            "user" => HistoryItemKind::User,
+            "assistant" => HistoryItemKind::Assistant,
+            _ => HistoryItemKind::ToolResult,
+        };
+        let payload = if kind == HistoryItemKind::ToolResult {
+            serde_json::json!({
+                "name": event.tool_name.as_deref().map(|name| prefix(name, 256)),
+                "content": content,
+            })
+        } else {
+            Value::String(content)
+        };
+        Ok(Some(HistoryRow {
+            id: format!("dsh:{}:{}", self.index.id, event.seq),
+            kind,
+            payload,
+        }))
     }
 }
 
@@ -1205,16 +1372,33 @@ impl EventReader {
             }
             let offset = line.offset as usize;
             let bytes = &self.frame.as_ref().expect("loaded frame").1;
-            return parse_line(
+            return parse_indexed_line(
                 bytes
                     .get(offset..offset + line.len)
                     .ok_or(CatalogError::Corrupt)?,
+                line,
             );
         }
         let mut source = vec![0; line.len];
         read_at(&mut self.file, line.offset, &mut source)?;
-        parse_line(&source)
+        parse_indexed_line(&source, line)
     }
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn parse_indexed_line(bytes: &[u8], line: LineRef) -> Result<Value> {
+    if line
+        .fingerprint
+        .is_some_and(|expected| expected != fingerprint(bytes))
+    {
+        return Err(CatalogError::Corrupt);
+    }
+    parse_line(bytes)
 }
 
 fn read_at(file: &mut File, offset: u64, bytes: &mut [u8]) -> Result<()> {
@@ -1233,6 +1417,7 @@ fn read_at(file: &mut File, offset: u64, bytes: &mut [u8]) -> Result<()> {
 fn scan_frames(
     mut file: File,
     size: u64,
+    frozen: bool,
     accept: &mut impl FnMut(Value, LineRef) -> Result<bool>,
 ) -> Result<bool> {
     let mut start = 0;
@@ -1254,6 +1439,8 @@ fn scan_frames(
                         offset,
                         len: source.len(),
                         frame: Some(frame),
+                        decoded_bytes: content.len(),
+                        fingerprint: frozen.then(|| fingerprint(source)),
                     },
                 )?
             {

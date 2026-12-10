@@ -9,6 +9,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod replay;
+
+pub use replay::{
+    HistoryResult, HistoryRow, ReplayBinding, ReplayCursor, ReplayPage, ReplayPosition,
+    ReplayRequest, ReplayScope,
+};
+pub(crate) use replay::{ReplayReads, ReplaySource, bound_row};
+
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_SCAN: u64 = 4 * 1024 * 1024;
 const MAX_ITEMS: usize = 5000;

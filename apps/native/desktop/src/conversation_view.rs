@@ -383,6 +383,7 @@ impl ConversationView {
                     self.history_page = Some(page);
                 }
             }
+            ConversationUpdate::HistoryBinding(_) | ConversationUpdate::HistoryResult { .. } => {}
             ConversationUpdate::Error { code, message } => {
                 if self.ignore_error_after_retry {
                     self.ignore_error_after_retry = false;
@@ -414,6 +415,7 @@ impl ConversationView {
             send(ConversationAction::ReadHistory {
                 from,
                 through: self.history_tail,
+                request: None,
             })
         });
         self.history_failed = !self.history_pending;
@@ -1572,6 +1574,7 @@ mod tests {
             matou_native_runtime::protocol::ConversationAction::ReadHistory {
                 from: None,
                 through: None,
+                request: None,
             }
         )));
         host.update(&mut cx, |view, _, cx| {

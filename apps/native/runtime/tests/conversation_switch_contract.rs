@@ -162,6 +162,7 @@ impl Runtime {
         self.action(ConversationAction::ReadHistory {
             from: None,
             through: None,
+            request: None,
         })?;
         self.update(|update| match update {
             ConversationUpdate::History { page, .. } => Some(page),
@@ -437,6 +438,7 @@ fn incomplete_save_blocks_launch_but_backfill_failure_keeps_the_target_live() ->
     fixture.action(ConversationAction::ReadHistory {
         from: None,
         through: None,
+        request: None,
     });
     fixture.next(|update| match update {
         ConversationUpdate::History { page, .. } => {

@@ -207,6 +207,7 @@ fn mt_stages_the_runtime_editor_draft_and_submits_once_to_the_selected_card() ->
         ConversationAction::ReadHistory {
             from: Default::default(),
             through: None,
+            request: None,
         },
     )?;
     fixture.update(&card, |update| match update {
@@ -479,6 +480,7 @@ fn mt_stages_the_runtime_editor_draft_and_submits_once_to_the_selected_card() ->
         ConversationAction::ReadHistory {
             from: Default::default(),
             through: None,
+            request: None,
         },
     )?;
     fixture.update(&card, |update| match update {
