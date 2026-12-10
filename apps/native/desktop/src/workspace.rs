@@ -8799,10 +8799,14 @@ impl Workspace {
                             self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::Failed(error));
                             self.sync_terminal_input(window, cx);
                         }
-                        update @ ConversationUpdate::State(ConversationEngine::Ready { .. })
-                            if self.conversation.mode(&card_id) == ConversationMode::Conversation =>
+                        update @ ConversationUpdate::State(
+                            ConversationEngine::Ready { .. }
+                            | ConversationEngine::RecoveryFailed
+                            | ConversationEngine::StopUnconfirmed
+                            | ConversationEngine::Stopped,
+                        ) if self.conversation.mode(&card_id) == ConversationMode::Conversation =>
                         {
-                            // Conversation workers become usable without a terminal frame.
+                            // Conversation recovery settles through engine state updates.
                             self.recovery.remove(&card_id);
                             self.restoring_sessions.remove(&card_id);
                             self.first_frame_content.remove(&card_id);
@@ -29346,6 +29350,60 @@ mod conversation_workspace_tests {
             assert!(!workspace.restoring_sessions.contains(card));
             assert!(!workspace.first_frame_content.contains(card));
             assert!(workspace.loading_badge(card, &node, true).is_none());
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_failure_or_stop_clears_startup_recovery_badge_state() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "conversation-failure-clears-recovery";
+        let mut app = TestAppContext::single();
+        let (host, _) = open_with_kind(&mut app, &root, card, "dsh");
+
+        host.update(&mut app, |workspace, window, cx| {
+            workspace.present_conversation_mode(card, ConversationMode::Conversation, window, cx);
+            let node = workspace.graph["nodes"][0].clone();
+            for state in [
+                ConversationEngine::RecoveryFailed,
+                ConversationEngine::StopUnconfirmed,
+                ConversationEngine::Stopped,
+            ] {
+                workspace.first_frame_content.remove(card);
+                workspace.recovery.insert(card.into(), RecoveryState::Restoring);
+                workspace.restoring_sessions.insert(card.into());
+                assert!(matches!(
+                    workspace.loading_badge(card, &node, true),
+                    Some(LoadingBadge::Recovering)
+                ));
+                if state == ConversationEngine::Stopped {
+                    workspace.first_frame_content.insert(card.into());
+                }
+
+                workspace.apply(
+                    BridgeEvent::Runtime {
+                        generation: 0,
+                        event: Event::Conversation {
+                            card_id: card.into(),
+                            update: ConversationUpdate::State(state),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+
+                assert!(!workspace.recovery.contains_key(card), "{state:?}");
+                assert!(!workspace.restoring_sessions.contains(card), "{state:?}");
+                assert!(!workspace.first_frame_content.contains(card), "{state:?}");
+                assert!(
+                    workspace.loading_badge(card, &node, true).is_none(),
+                    "{state:?}"
+                );
+                assert_eq!(
+                    workspace.conversation_view(card).unwrap().read(cx).engine,
+                    state
+                );
+            }
         })
         .unwrap();
     }

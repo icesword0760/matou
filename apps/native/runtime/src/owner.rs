@@ -2174,40 +2174,35 @@ impl ShellOwner {
                 let provider =
                     conversation::provider::ProviderProfile::for_card_kind(&stored.kind)?.id();
                 let mut binding = self.environment_provider_binding(card_id, &stored.kind)?;
-                if provider == ProviderId::Dsh {
-                    let saved_identity = binding
-                        .as_ref()
-                        .filter(|binding| binding.resumable)
-                        .map(|binding| binding.provider_session_id.as_str())
-                        .or(record.identity.as_deref());
-                    if let Some(saved_id) = saved_identity
-                        && let Some(session_root) = self.resolved_dsh_session_root()
-                        && matches!(
-                            dsh_catalog::session_has_transcript(
-                                &session_root,
-                                Path::new(&stored.cwd),
-                                saved_id,
-                            ),
-                            Ok(false)
-                        )
-                    {
-                        binding = None;
-                        record.identity = None;
-                        if let Some(override_record) = record_override.as_deref_mut() {
-                            override_record.identity = None;
-                        }
-                    }
-                }
-                if let Some(resumable_id) = binding
+                // A failed terminal handoff can leave a DSH transcript that is still resumable.
+                let binding_identity = binding
                     .as_ref()
                     .filter(|binding| {
-                        binding.resumable && !binding.provider_session_id.trim().is_empty()
+                        (provider == ProviderId::Dsh || binding.resumable)
+                            && !binding.provider_session_id.trim().is_empty()
                     })
-                    .map(|binding| binding.provider_session_id.as_str())
+                    .map(|binding| binding.provider_session_id.as_str());
+                if provider == ProviderId::Dsh
+                    && let Some(saved_id) = binding_identity.or(record.identity.as_deref())
+                    && let Some(session_root) = self.resolved_dsh_session_root()
+                    && matches!(
+                        dsh_catalog::session_has_transcript(
+                            &session_root,
+                            Path::new(&stored.cwd),
+                            saved_id,
+                        ),
+                        Ok(false)
+                    )
                 {
-                    record.identity = Some(resumable_id.to_owned());
+                    binding = None;
+                    record.identity = None;
                     if let Some(override_record) = record_override.as_deref_mut() {
-                        override_record.identity = Some(resumable_id.to_owned());
+                        override_record.identity = None;
+                    }
+                } else if let Some(binding_id) = binding_identity {
+                    record.identity = Some(binding_id.to_owned());
+                    if let Some(override_record) = record_override.as_deref_mut() {
+                        override_record.identity = Some(binding_id.to_owned());
                     }
                 }
                 let plan =

@@ -554,7 +554,7 @@ fn failed_worker_inspect_is_retryable_and_does_not_remain_starting() -> Result<(
 }
 
 #[test]
-fn dsh_restore_starts_fresh_when_transcript_is_missing_and_resumes_when_present() -> Result<()> {
+fn dsh_restore_uses_the_latest_saved_identity_when_its_transcript_exists() -> Result<()> {
     use std::{
         collections::BTreeMap,
         ffi::OsString,
@@ -588,72 +588,84 @@ fn dsh_restore_starts_fresh_when_transcript_is_missing_and_resumes_when_present(
         Ok(env)
     };
 
-    // Case 1: unpersisted DSH session degrades to fresh Start (initialize only, no session/resume).
-    let mut fixture = SwitchFixture::new()?;
-    fixture.change_kind("dsh")?;
-    fixture.disable_conversation_fixtures();
-    fixture.force_conversation_mode_with_identity("matou-missing")?;
-    let session_root = fixture.path().join("dsh-sessions");
-    fs::create_dir_all(&session_root)?;
-    let log_path = fixture.path().join("dsh-missing.log");
-    let env = build_env(fixture.path(), &session_root, &log_path)?;
-    fixture.set_provider_environment(env);
+    const SAVED: &str = "matou-saved";
+    const CURRENT: &str = "matou-current";
+    for (failed_binding, transcripts, expected_resume) in [
+        (false, &[][..], None),
+        (false, &[SAVED][..], Some(SAVED)),
+        (true, &[SAVED, CURRENT][..], Some(CURRENT)),
+        (true, &[SAVED][..], None),
+    ] {
+        let mut fixture = SwitchFixture::new()?;
+        fixture.change_kind("dsh")?;
+        fixture.disable_conversation_fixtures();
+        fixture.force_conversation_mode_with_identity(SAVED)?;
+        let mode_path = fs::read_dir(fixture.path().join("conversation-modes"))?
+            .next()
+            .expect("fixture mode record")?
+            .path();
+        let saved_mode = fs::read(&mode_path)?;
+        let db = rusqlite::Connection::open(fixture.path().join("matou.sqlite"))?;
+        if failed_binding {
+            fixture.insert_resumable_binding("dsh", CURRENT)?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE provider_bindings SET resume_state = 'failed', restore_state = 'failed'
+                     WHERE provider = 'dsh' AND provider_session_id = ?",
+                    [CURRENT],
+                )?,
+                1
+            );
+        }
+        let session_root = fixture.path().join("dsh-sessions");
+        fs::create_dir_all(&session_root)?;
+        let cwd = fixture.path().join("workspace");
+        let bucket = matou_native_runtime::dsh_catalog::encode_project_path(&cwd.to_string_lossy());
+        for id in transcripts {
+            let transcript_dir = session_root.join(&bucket).join(id);
+            fs::create_dir_all(&transcript_dir)?;
+            fs::write(transcript_dir.join("session.v4.jsonl"), "{}\n")?;
+        }
+        let log_path = fixture.path().join("dsh.log");
+        fixture.set_provider_environment(build_env(fixture.path(), &session_root, &log_path)?);
 
-    fixture.action(ConversationAction::Inspect);
-    fixture.next(|update| match update {
-        ConversationUpdate::State(EngineState::Ready { .. }) => Some(Ok(())),
-        ConversationUpdate::Error { code, message } => {
-            Some(Err(anyhow::anyhow!("unexpected error {code}: {message}")))
-        }
-        ConversationUpdate::State(EngineState::RecoveryFailed) => {
-            Some(Err(anyhow::anyhow!("unexpected RecoveryFailed")))
-        }
-        _ => None,
-    })??;
-    let log = fs::read_to_string(&log_path)?;
-    assert!(
-        log.contains("\"method\":\"initialize\""),
-        "expected initialize in DSH log, got:\n{log}"
-    );
-    assert!(
-        !log.contains("\"method\":\"session/resume\""),
-        "expected missing transcript to skip session/resume, got:\n{log}"
-    );
+        fixture.action(ConversationAction::Inspect);
+        fixture.next(|update| match update {
+            ConversationUpdate::State(EngineState::Ready { .. }) => Some(Ok(())),
+            ConversationUpdate::Error { code, message } => {
+                Some(Err(anyhow::anyhow!("unexpected error {code}: {message}")))
+            }
+            ConversationUpdate::State(EngineState::RecoveryFailed) => {
+                Some(Err(anyhow::anyhow!("unexpected RecoveryFailed")))
+            }
+            _ => None,
+        })??;
 
-    // Case 2: once transcript exists on disk, Inspect preserves session/resume.
-    let mut persisted = SwitchFixture::new()?;
-    persisted.change_kind("dsh")?;
-    persisted.disable_conversation_fixtures();
-    persisted.force_conversation_mode_with_identity("matou-missing")?;
-    let persisted_root = persisted.path().join("dsh-sessions");
-    let cwd = persisted.path().join("workspace");
-    let bucket = matou_native_runtime::dsh_catalog::encode_project_path(&cwd.to_string_lossy());
-    let transcript_dir = persisted_root.join(bucket).join("matou-missing");
-    fs::create_dir_all(&transcript_dir)?;
-    fs::write(transcript_dir.join("session.v4.jsonl"), "{}\n")?;
-    let persisted_log = persisted.path().join("dsh-present.log");
-    let env = build_env(persisted.path(), &persisted_root, &persisted_log)?;
-    persisted.set_provider_environment(env);
-
-    persisted.action(ConversationAction::Inspect);
-    persisted.next(|update| match update {
-        ConversationUpdate::State(EngineState::Ready { .. }) => Some(Ok(())),
-        ConversationUpdate::Error { code, message } => {
-            Some(Err(anyhow::anyhow!("unexpected error {code}: {message}")))
+        let requests = fs::read_to_string(&log_path)?
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            requests
+                .iter()
+                .any(|request| request["method"] == "initialize")
+        );
+        let resumes: Vec<_> = requests
+            .iter()
+            .filter(|request| request["method"] == "session/resume")
+            .map(|request| request["params"]["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(resumes, expected_resume.as_slice());
+        assert_eq!(fs::read(&mode_path)?, saved_mode);
+        if expected_resume == Some(CURRENT) {
+            let states: (String, String) = db.query_row(
+                "SELECT resume_state, restore_state FROM provider_bindings
+                 WHERE provider = 'dsh' AND provider_session_id = ?",
+                [CURRENT],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(states, ("available".into(), "none".into()));
         }
-        ConversationUpdate::State(EngineState::RecoveryFailed) => {
-            Some(Err(anyhow::anyhow!("unexpected RecoveryFailed")))
-        }
-        _ => None,
-    })??;
-    let log = fs::read_to_string(&persisted_log)?;
-    assert!(
-        log.contains("\"method\":\"initialize\""),
-        "expected initialize in DSH log, got:\n{log}"
-    );
-    assert!(
-        log.contains("\"method\":\"session/resume\""),
-        "expected persisted transcript to send session/resume, got:\n{log}"
-    );
+    }
     Ok(())
 }
