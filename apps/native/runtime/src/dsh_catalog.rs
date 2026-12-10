@@ -1327,7 +1327,11 @@ impl FrozenIndex {
         {
             return Ok(None);
         }
-        let content = event_text(&row);
+        let content = if event.kind == "assistant" {
+            crate::conversation::dsh::content_text(event_content(data))
+        } else {
+            event_text(&row)
+        };
         if content.trim().is_empty() {
             return Ok(None);
         }
@@ -1561,14 +1565,17 @@ fn normalize(value: &str) -> String {
     value.trim_matches(js_whitespace).to_lowercase()
 }
 
-fn event_text(row: &Value) -> String {
-    let data = &row["data"];
-    let content = [&data["message"]["content"], &data["content"], &data["text"]]
+fn event_content(data: &Value) -> &Value {
+    [&data["message"]["content"], &data["content"]]
         .into_iter()
-        .find(|value| !value.is_null());
-    match content {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => blocks
+        .find(|value| !value.is_null())
+        .unwrap_or(&data["text"])
+}
+
+fn event_text(row: &Value) -> String {
+    match event_content(&row["data"]) {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
             .iter()
             .filter_map(|block| block["text"].as_str())
             .collect::<Vec<_>>()

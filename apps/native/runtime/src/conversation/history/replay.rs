@@ -547,6 +547,32 @@ mod tests {
     }
 
     #[test]
+    fn replay_shows_only_visible_assistant_text() {
+        let fixture = Transcript::new(false, false);
+        let mut message = record("assistant/message", 1, "");
+        message["data"]["message"]["content"] = json!([
+            {"type": "reasoning", "text": "hidden reasoning"},
+            {"type": "text", "text": "visible "},
+            {"type": "image", "text": "hidden caption"},
+            {"text": "reply"}
+        ]);
+        fixture.append(&message);
+        message["seq"] = json!(2);
+        message["data"]["message"]["content"] = json!([{"type": "reasoning", "text": "hidden"}]);
+        fixture.append(&message);
+
+        let source = fixture.source(Some("saved"));
+        let snapshot = source.timeline(&source.id).unwrap();
+        let page = into_page(read_page(
+            &snapshot,
+            &ReplayPosition::Latest,
+            &mut VecDeque::new(),
+        ));
+        assert_eq!(page.rows[0].payload, "visible reply");
+        assert_eq!(page.rows.len(), 1);
+    }
+
+    #[test]
     fn replay_freezes_complete_plain_records_and_zstd_frames_and_pages_stably() {
         for compressed in [false, true] {
             let fixture = Transcript::new(compressed, false);

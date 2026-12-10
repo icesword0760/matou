@@ -11,6 +11,7 @@ use super::{
     SESSION_RESUME, SESSION_STATUS, SESSION_WAIT, SHUTDOWN, SUBAGENT_FINISHED, SUBAGENT_STARTED,
 };
 use super::{
+    content_text,
     launch::{DshLaunch, DshProcess, failure},
     protocol::{DshInbound, DshOutbound, RequestId},
 };
@@ -1136,24 +1137,6 @@ fn turn_end_error(data: &Value) -> Option<(String, String, bool)> {
             );
             Some((code, message, retryable))
         }
-    }
-}
-
-fn content_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| {
-                if block["type"].as_str().is_none_or(|kind| kind == "text") {
-                    block["text"].as_str()
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
     }
 }
 
