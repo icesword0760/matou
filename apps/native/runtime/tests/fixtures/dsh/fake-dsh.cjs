@@ -87,6 +87,20 @@ input.on('line', (line) => {
       event('user/message', 4, { id: 'real-user', content: [{ type: 'text', text: '真实用户消息' }], source: { kind: 'user' } })
       event('turn/end', 5, { turn: 1, reason: { kind: 'completed' } })
     }
+    if (mode === 'turn-error') {
+      const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
+      event('turn/start', 1, { turn: 1 })
+      event('turn/end', 2, {
+        turn: 1,
+        reason: {
+          kind: 'error',
+          error: {
+            message: 'llm-deepseek: no API key for provider route "deepseek-official"',
+            code: 'MISSING_CREDENTIAL',
+          },
+        },
+      })
+    }
     if (mode === 'interactions' || mode === 'question-cancel') {
       sendRequest('approval-1', 'approval/request', { sessionId, toolName: 'Write', callId: 'call-approval', reason: 'fixture approval' })
       sendRequest('question-1', 'user-question/ask', { requestId: 'question-1', sessionId, questions: [

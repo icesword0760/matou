@@ -274,6 +274,49 @@ fn filters_dsh_internal_context_messages_by_source_kind() {
 }
 
 #[test]
+fn reports_turn_error_before_failed_turn_end() {
+    let mut adapter = DshAdapter::new(fixture(Some("turn-error")), spec());
+    adapter.start(spec()).unwrap();
+    adapter.poll(Duration::ZERO).unwrap();
+    adapter
+        .send(SendInput {
+            text: "fixture input".into(),
+            attachments: Vec::new(),
+            intent: SendIntent::NewTurn,
+        })
+        .unwrap();
+
+    let events = adapter.poll(Duration::from_millis(100)).unwrap();
+    let error_index = events
+        .iter()
+        .position(|envelope| {
+            matches!(
+                &envelope.event,
+                ConversationEvent::Error {
+                    code,
+                    message,
+                    retryable: false,
+                } if code == "MISSING_CREDENTIAL" && message.contains("no API key")
+            )
+        })
+        .expect("turn error");
+    let ended_index = events
+        .iter()
+        .position(|envelope| {
+            matches!(
+                &envelope.event,
+                ConversationEvent::TurnEnded {
+                    turn_id,
+                    reason: TurnEndReason::Failed,
+                } if turn_id == "1"
+            )
+        })
+        .expect("failed turn end");
+    assert!(error_index < ended_index);
+    adapter.shutdown().unwrap();
+}
+
+#[test]
 fn resume_uses_the_same_id_and_drops_events_for_another_session() {
     let mut adapter = DshAdapter::new(fixture(Some("resume-events")), spec());
     let session_id = adapter.start(spec()).unwrap();

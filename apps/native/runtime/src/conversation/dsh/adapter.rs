@@ -509,6 +509,13 @@ impl DshAdapter {
                 self.emit(ConversationEvent::TurnStarted { turn_id });
             }
             "turn/end" => {
+                if let Some((code, message, retryable)) = turn_end_error(data) {
+                    self.emit(ConversationEvent::Error {
+                        code,
+                        message,
+                        retryable,
+                    });
+                }
                 let turn_id = turn_id(data, source_seq);
                 let turn_id = self.active_turn.take().unwrap_or(turn_id);
                 self.emit(ConversationEvent::TurnEnded {
@@ -1099,6 +1106,34 @@ fn turn_end_reason(data: &Value) -> crate::conversation::TurnEndReason {
         Some("completed") => crate::conversation::TurnEndReason::Completed,
         Some("aborted" | "interrupted") => crate::conversation::TurnEndReason::Interrupted,
         _ => crate::conversation::TurnEndReason::Failed,
+    }
+}
+
+fn turn_end_error(data: &Value) -> Option<(String, String, bool)> {
+    match data["reason"]["kind"].as_str() {
+        Some("completed" | "aborted" | "interrupted") => None,
+        _ => {
+            let code = data["reason"]["error"]["code"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("turn_failed")
+                .to_owned();
+            let message = data["reason"]["error"]["message"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    data["reason"]["failure"]["message"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .unwrap_or("DSH 回合失败")
+                .to_owned();
+            let retryable = matches!(
+                code.as_str(),
+                "rate_limited" | "timeout" | "temporarily_unavailable"
+            );
+            Some((code, message, retryable))
+        }
     }
 }
 

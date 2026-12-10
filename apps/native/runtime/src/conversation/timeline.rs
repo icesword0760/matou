@@ -302,6 +302,24 @@ impl Timeline {
                     current.get_or_insert(status);
                 }
             }
+            Error { code, message, .. } => {
+                let text = if !message.is_empty() {
+                    format!("错误：{message}")
+                } else if !code.is_empty() {
+                    format!("错误：{code}")
+                } else {
+                    "错误：未知错误".into()
+                };
+                let id = TimelineItemId::new(
+                    &meta,
+                    ItemSource::Message,
+                    format!("error-{sequence}"),
+                );
+                self.insert(id, sequence, || TimelineKind::AssistantText {
+                    text,
+                    streaming: false,
+                });
+            }
             _ => {}
         }
     }
@@ -596,5 +614,30 @@ mod tests {
         assert!(page.gaps.is_empty());
         assert_eq!(page.next_offset, HistoryOffset::default());
         assert_eq!(tail, HistoryOffset::default());
+    }
+
+    #[test]
+    fn error_is_recorded_as_a_non_streaming_assistant_text_and_deduplicated() {
+        let mut timeline = Timeline::default();
+        let event = envelope(
+            3,
+            ConversationEvent::Error {
+                code: "MISSING_CREDENTIAL".into(),
+                message: "no API key".into(),
+                retryable: false,
+            },
+        );
+        timeline.apply(event.clone());
+        timeline.apply(event);
+
+        assert_eq!(timeline.items().len(), 1);
+        assert_eq!(timeline.items()[0].id.native_id, "error-3");
+        assert_eq!(
+            timeline.items()[0].kind,
+            TimelineKind::AssistantText {
+                text: "错误：no API key".into(),
+                streaming: false,
+            }
+        );
     }
 }
