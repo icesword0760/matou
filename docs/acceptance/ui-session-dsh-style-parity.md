@@ -36,7 +36,7 @@
 | 项 | DSH 源码位置 | Matou 当前值 | 目标值 |
 | --- | --- | --- | --- |
 | 对齐 | `MessageItem.module.css` `.userRow { align-items: flex-end }` | 右对齐 | 右对齐 |
-| 最大宽度 | `MessageItem.module.css` `.userStack { max-width: min(748 * 0.702, 82%) }` | `max_w(relative(0.9))` | `max_w(relative(0.702))` |
+| 最大宽度 | `MessageItem.module.css` `.userStack { max-width: min(748 * 0.702, 82%) }` | `max_w(relative(0.9))` | 外层 82% 列宽 + 内层 525px 上限，等价于 `min(525, 82% 列宽)` |
 | 背景 | `--dsw-specific-bubble`，浅 `rgb(237,243,254)` / 深 `rgb(44,44,46)` | `colors.accent_soft`（皮肤派生，非固定浅蓝） | 内置浅/深皮肤用 DSH 精确值；其他皮肤从 accent + background 派生淡色 |
 | 圆角 | `--dsw-radius-xl` = 20px | `colors.radius_md`（内置 10px） | 20px |
 | 内边距 | `padding: 10px 16px` | `10px 8px` | `10px 16px` |
@@ -80,11 +80,11 @@
 
 | 项 | DSH 源码位置 | Matou 当前值 | 目标值 |
 | --- | --- | --- | --- |
-| 卡片宽度 | `InputBar.module.css` `max-width: chat + 32px` | 贴卡片左右 10px | 最大 780px，随可用宽度收缩，水平居中 |
+| 卡片宽度 | `InputBar.module.css` `max-width: chat + 32px` | 贴卡片左右 10px | 最大 780px；左右边缘始终比消息列文字边缘外扩 16px（宽窗靠 780/748，窄窗去掉外层 16px padding） |
 | 圆角 | `--dsw-radius-panel` = 28px | `colors.radius_sm`（6px） | 28px |
 | 背景 | `--dsw-specific-input-major` 浅 `#FFFFFF` / 深 `#2C2C2E` | `colors.input_bg`（皮肤 sunken） | 内置皮肤用 DSH 精确值；其他皮肤用 `surface_elevated` |
-| 描边 | `--dsw-elevation-stroke-color: border-l2` 0.5px | 1px `input_border` | 1px 近似 0.5px 发丝，颜色 l2 |
-| 阴影 | `--dsw-elevation-soft`：0.5px 描边 + 4/16 3% + 0/24 3% | 无 | 两层柔和阴影 |
+| 描边 | `--dsw-elevation-stroke-color: border-l2` 0.5px | 1px `input_border` | 0.5px 发丝，颜色 l2 |
+| 阴影 | `--dsw-elevation-soft`：0.5px 描边 + 4/16 3% + 0/24 3% | 无 | 两层柔和阴影，黑色 alpha 3% |
 | 顶部留白 | `padding-top: 8px` | 卡片无顶部概念，固定高 57 | 8px |
 | 内部间距 | `gap: 12px` | 6px | 12px |
 | textarea | 最小高 36、padding 4/8/0/14、14/24 | 固定卡片高 57，编辑器 13/20.8 | 最小高 36、文本区 14/24，内部 4/14/8 |
@@ -150,7 +150,7 @@
 ### 消息列与消息
 
 - `conversation_view.rs` 新增 `message_row` / `message_column`：每行 16px 侧向留白、8px 上下留白（相邻行合计 16px），内容列 `max_w(748)` 并水平居中。
-- 用户气泡：最大宽度 70.2% 列宽、20px 圆角、10/16 内边距、14/22 正文、内置浅色 `#EDF3FE`。
+- 用户气泡：最大宽度 `min(525px, 82% 列宽)`、20px 圆角、10/16 内边距、14/22 正文、内置浅色 `#EDF3FE`。
 - 助手正文：移除逐条「助手」标签，正文 14/24；Markdown 段落间距 16px，标题阶梯 21/19/18，代码块 16px 圆角、16px 内边距。
 - 历史消息行复用同一套列宽、行距、气泡和正文样式；面板式历史仍保留原有标签卡。
 
@@ -192,3 +192,63 @@
 5. 工具展开详情卡的长输出滚动和 260px 上限。
 6. 统计 pill 与输入卡底部提示同排的密度。
 7. 本轮未启动 GUI、未做真机截图对比，以上均待监工用 computer use 复核。
+
+## 视觉复核返工（2026-12-11）
+
+复核报告：`/tmp/matou-mac-review/evidence/style-visual-report.md`。本轮仍只改样式，不改数据契约、展开状态存储、按钮点击行为与测试 id。
+
+### 1. 历史工具行与实时工具行统一
+
+- 新增 `ConversationView::tool_disclosure`，实时工具与历史回放共用同一套 24px disclosure 摘要行、状态点、摘要截断、右侧「详情/收起」和独立详情卡。
+- 历史 ToolUse/ToolResult 不再使用白框 + 整行「查看详情」：折叠时行高 24px；展开体是独立卡片（16px 圆角、code 底、0.5px l1 边框、12/16 内边距、11/16 等宽、最大高 260px）。
+- 保留 `conversation-history-details-{id}` debug selector，仍包在按钮外层；点击仍只触发原展开状态（`replay.expanded` / `history_detail`），没有改成整行点击。
+- BackgroundTask（payload 带 `taskId`）不进入工具 disclosure，保持原有轻量展示路径。
+
+### 2. 输入卡与消息列左右关系
+
+- 去掉输入区外层左右 16px padding：窄窗下输入卡从卡片内容区边缘开始，消息文字仍有 16px 行内留白，因此输入卡左右各比文字外扩 16px。
+- 宽窗由 780（composer）与 748（message column）的差值实现同一关系。
+- 新增 GPUI 测试：900px 窗口下输入卡左右边缘分别等于正文列左右边缘 ±16px；440px 窄窗下输入卡占满 0–440。
+
+### 3. 用户气泡宽度上限
+
+- 改为外层 82% 列宽 + 内层 525px 上限，等价于 `min(525, 82% 列宽)`。
+- 宽列仍以 525 为上限；窄列可使用到列宽 82%。
+- 新增 440px 窄列测试，列宽 408、上限 334.56，断言实际气泡宽度误差 ≤4px；原 900px 宽列测试继续验证 500–526。
+
+### 4. 会话区底色
+
+- 内置浅色会话区 `#FFFFFF`，深色 `#151517`；自定义皮肤仍使用自身 `SurfaceRolePalette.background`。
+- 只作用于会话视图根节点和输入区外围，不改工作区外层与卡片标题栏。
+
+### 5. 输入卡描边与阴影
+
+- 输入卡描边改为 0.5px（`border(px(0.5))`）。
+- soft 阴影保持 4/16 与 0/24 两层，黑色 alpha 从约 5% 降到 3%。
+
+### 6. 输入卡高度
+
+- textarea 区从 40px 改为 36px；输入卡总高回落至约 98px，测试断言 96–104px。
+- 输入、发送、停止、恢复、焦点与键盘路径未改。
+
+### 7. 自检
+
+- `cargo test --manifest-path apps/native/Cargo.toml -p matou-native-desktop --offline --locked`：**610 passed / 0 failed / 4 ignored**。
+- `pnpm check:identifiers`：通过。
+- 本轮新增/更新测试：历史工具折叠 24px、输入卡与正文列 ±16px、窄列气泡 82%、输入卡 98px、内置底色 token。
+
+### 刻意保留的 Matou 入口与提示
+
+- 卡片内「会话历史」按钮：Matou 既有入口，不属于参考的会话卡片内部结构，本轮只保留不删。
+- 输入框下方「Enter 发送 · Shift+Enter 换行」：Matou 已有键盘提示；参考窄窗对应位置是统计行，本轮保留以不改变既有可用性。
+- 工具状态文字、右侧「详情/收起」：保留 Matou 的显式按钮与状态语义，没有改成参考的整行点击。
+- 停止/恢复按钮、草稿冲突提示：保留 Matou 既有功能入口。
+
+### 仍未验证
+
+- 审批/提问卡的**运行态**视觉（本轮无待操作请求）。
+- 统计 pill 在**真实用量事件**下的密度与对齐。
+- 深色模式实拍对比度。
+- 滚动条 hover 显隐、上滚/回到底部、自动跟随。
+- 历史工具详情卡的长输出滚动与 260px 上限只由代码与测试约束，未做真机截图。
+- 纯中文无空格长段落的 GPUI 换行限制仍未修改 vendored 文本引擎。

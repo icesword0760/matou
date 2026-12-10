@@ -27,6 +27,7 @@ pub(super) struct ConversationStyle {
     pub composer_width: f32,
     pub scroll_gutter: f32,
     pub block_gap: f32,
+    pub background: u32,
     pub text: u32,
     pub secondary: u32,
     pub tertiary: u32,
@@ -43,6 +44,7 @@ pub(super) struct ConversationStyle {
     pub user_text_size: f32,
     pub user_line_height: f32,
     pub user_max_ratio: f32,
+    pub user_max_width: f32,
     pub body_size: f32,
     pub body_line_height: f32,
     pub meta_size: f32,
@@ -138,6 +140,11 @@ impl ConversationStyle {
             composer_width: COMPOSER_WIDTH,
             scroll_gutter: SCROLL_GUTTER,
             block_gap: BLOCK_GAP,
+            background: if builtin {
+                if dark { 0x151517ff } else { 0xffffffff }
+            } else {
+                colors.background
+            },
             text,
             secondary,
             tertiary,
@@ -153,7 +160,8 @@ impl ConversationStyle {
             user_padding_y: 10.,
             user_text_size: 14.,
             user_line_height: 22.,
-            user_max_ratio: 0.702,
+            user_max_ratio: 0.82,
+            user_max_width: CONTENT_WIDTH * 0.702,
             body_size: 14.,
             body_line_height: 24.,
             meta_size: 12.,
@@ -188,13 +196,13 @@ impl ConversationStyle {
     pub(super) fn soft_shadow(&self) -> Vec<BoxShadow> {
         vec![
             BoxShadow {
-                color: rgba(0x0000000d).into(),
+                color: rgba(0x00000008).into(),
                 offset: point(px(0.), px(4.)),
                 blur_radius: px(16.),
                 spread_radius: px(0.),
             },
             BoxShadow {
-                color: rgba(0x0000000d).into(),
+                color: rgba(0x00000008).into(),
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(24.),
                 spread_radius: px(0.),
@@ -236,6 +244,9 @@ mod tests {
         let style = ConversationStyle::resolve(&skin);
         assert_eq!(style.content_width, 748.);
         assert_eq!(style.composer_width, 780.);
+        assert_eq!(style.background, 0xffffffff);
+        assert_eq!(style.user_max_ratio, 0.82);
+        assert!((style.user_max_width - 525.096).abs() < 0.01);
         assert_eq!(style.user_bubble, 0xedf3feff);
         assert_eq!(style.user_bubble_radius, 20.);
         assert_eq!(style.user_padding_x, 16.);
@@ -255,6 +266,7 @@ mod tests {
         let skin = resolve_builtin_skin(AppTheme::Dark, 0);
         let style = ConversationStyle::resolve(&skin);
         assert_eq!(style.user_bubble, 0x2c2c2eff);
+        assert_eq!(style.background, 0x151517ff);
         assert_eq!(style.text, 0xf9fafbff);
         assert_eq!(style.tertiary, 0xadb2b8ff);
         assert_eq!(style.input_bg, 0x2c2c2eff);
@@ -268,6 +280,7 @@ mod tests {
         let style = ConversationStyle::resolve(&skin);
         let colors = skin.surface(SurfaceRole::Document);
         assert_eq!(style.text, colors.text);
+        assert_eq!(style.background, colors.background);
         assert_eq!(style.input_bg, colors.surface_elevated);
         assert_ne!(style.user_bubble, colors.background);
         assert_eq!(style.send_fg, colors.accent_text);

@@ -426,6 +426,90 @@ impl ConversationView {
         };
         let framed =
             || framed_panel(colors).child(conversation_text(label).text_color(rgba(colors.muted)));
+        if matches!(kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
+            && payload.get("taskId").is_none()
+        {
+            let expanded = if inline {
+                self.replay.expanded.contains(id)
+            } else {
+                self.history_detail.as_deref() == Some(id)
+            };
+            let id = id.to_owned();
+            let details_key = SharedString::from(format!("{key}:details"));
+            let selector = format!("conversation-history-details-{id}");
+            let name = payload["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(label);
+            let status = match payload["status"].as_str() {
+                Some("Succeeded") => Some(ToolStatus::Succeeded),
+                Some("Failed") => Some(ToolStatus::Failed),
+                Some("Cancelled") => Some(ToolStatus::Cancelled),
+                _ if kind == HistoryItemKind::ToolResult => Some(ToolStatus::Succeeded),
+                _ => None,
+            };
+            let content = payload
+                .as_str()
+                .or_else(|| payload["content"].as_str())
+                .unwrap_or("");
+            let summary = if kind == HistoryItemKind::ToolUse {
+                payload
+                    .get("input")
+                    .map(conversation_cards::describe_arguments)
+                    .unwrap_or_default()
+            } else {
+                content
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let summary = if summary.trim().is_empty() {
+                name.to_owned()
+            } else {
+                summary
+            };
+            let body = if kind == HistoryItemKind::ToolUse {
+                let empty = serde_json::Value::Null;
+                conversation_cards::format_tool_details(
+                    payload.get("input").unwrap_or(&empty),
+                    payload["stream"].as_str().unwrap_or_default(),
+                    payload.get("output"),
+                )
+            } else if content.is_empty() {
+                serde_json::to_string_pretty(payload).unwrap_or_default()
+            } else {
+                content.to_owned()
+            };
+            let row_id = id.clone();
+            let row = self.tool_disclosure(
+                &style,
+                name,
+                status,
+                &summary,
+                &body,
+                expanded,
+                details_key,
+                Some(selector),
+                cx,
+                move |view, _, cx| {
+                    if inline {
+                        if !view.replay.expanded.remove(&id) {
+                            view.replay.expanded.insert(id.clone());
+                        }
+                    } else {
+                        view.history_detail = (!expanded).then(|| id.clone());
+                    }
+                    cx.notify();
+                },
+            );
+            let row = row.debug_selector(move || format!("conversation-history-tool-{row_id}"));
+            return if inline {
+                message_row(&style).child(message_column(&style).child(row))
+            } else {
+                row
+            };
+        }
         if let Some(text) = payload.as_str() {
             if kind == HistoryItemKind::Assistant {
                 let markdown = TextView::markdown(key, text.to_owned(), window, cx)
@@ -790,6 +874,11 @@ mod tests {
         })
         .unwrap();
         visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear());
+        let folded = visual
+            .debug_bounds("conversation-history-tool-saved:14")
+            .expect("collapsed history tool row");
+        assert_eq!(folded.size.height, px(24.));
         let bounds = visual
             .debug_bounds("conversation-history-details-saved:14")
             .unwrap();

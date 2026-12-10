@@ -849,8 +849,127 @@ impl ConversationView {
         self.skin.surface(SurfaceRole::Document)
     }
 
-    fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Shared disclosure row for live and replayed tool calls. The summary
+    /// stays a 24px line; the expanded body is a separate code-surface card.
+    fn tool_disclosure<F>(
+        &self,
+        style: &ConversationStyle,
+        name: &str,
+        status: Option<ToolStatus>,
+        summary: &str,
+        body: &str,
+        expanded: bool,
+        button_key: SharedString,
+        details_selector: Option<String>,
+        cx: &mut Context<Self>,
+        on_toggle: F,
+    ) -> Div
+    where
+        F: Fn(&mut ConversationView, &mut Window, &mut Context<ConversationView>) + 'static,
+    {
         let colors = self.colors();
+        let dot = match status {
+            Some(ToolStatus::Succeeded) => colors.success,
+            Some(ToolStatus::Failed) => colors.danger,
+            Some(ToolStatus::Cancelled) => style.caption,
+            None => style.tertiary,
+        };
+        let toggle = Button::new(button_key)
+            .ghost()
+            .small()
+            .text_size(px(12.))
+            .text_color(rgba(style.tertiary))
+            .child(conversation_skin::label(
+                if expanded { "收起" } else { "详情" },
+                style.tertiary,
+            ))
+            .on_click(
+                cx.listener(move |view, _, window, cx| on_toggle(view, window, cx)),
+            );
+        let toggle: AnyElement = if let Some(selector) = details_selector {
+            div()
+                .debug_selector(move || selector.clone().into())
+                .child(toggle)
+                .into_any_element()
+        } else {
+            toggle.into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
+                div()
+                    .h(px(style.tool_row_height))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .text_color(rgba(style.tertiary))
+                            .child("◇"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(13.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::NORMAL)
+                            .child(conversation_text(name)),
+                    )
+                    .child(div().size(px(2.)).flex_none().rounded_full().bg(rgba(dot)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .line_height(px(24.))
+                            .text_color(rgba(style.tertiary))
+                            .child(tool_status(status)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(24.))
+                            .text_color(rgba(style.tertiary))
+                            .text_ellipsis()
+                            .child(SharedString::from(summary.to_owned())),
+                    )
+                    .child(toggle),
+            )
+            .when(expanded, |panel| {
+                panel.child(
+                    div()
+                        .ml(px(22.))
+                        .mt(px(4.))
+                        .mb(px(2.))
+                        .max_h(px(260.))
+                        .overflow_y_scrollbar()
+                        .border(px(0.5))
+                        .border_color(rgba(style.border_l1))
+                        .rounded(px(RADIUS_LG))
+                        .bg(rgba(style.code_bg))
+                        .px(px(16.))
+                        .py(px(12.))
+                        .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                        .text_size(px(style.tool_detail_font))
+                        .line_height(px(style.tool_detail_line))
+                        .text_color(rgba(style.secondary))
+                        .whitespace_normal()
+                        .children(body.lines().map(|line| div().child(line.to_owned()))),
+                )
+            })
+    }
+
+    fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let style = ConversationStyle::resolve(&self.skin);
         let row = message_row(&style);
         if matches!(
@@ -892,118 +1011,31 @@ impl ConversationView {
             } => {
                 let expanded = !collapsed || self.expanded_tools.contains(&item.id);
                 let id = item.id.clone();
-                let dot = match status {
-                    Some(ToolStatus::Succeeded) => colors.success,
-                    Some(ToolStatus::Failed) => colors.danger,
-                    Some(ToolStatus::Cancelled) => style.caption,
-                    None => style.tertiary,
-                };
                 let summary = conversation_cards::describe_arguments(&detail.input);
+                let body = conversation_cards::format_tool_details(
+                    &detail.input,
+                    &detail.stream,
+                    detail.output.as_ref(),
+                );
                 column.child(
-                    div()
-                        .id(("conversation-tool", item.sequence))
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .h(px(style.tool_row_height))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .size(px(16.))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.))
-                                        .text_color(rgba(style.tertiary))
-                                        .child("◇"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(13.))
-                                        .line_height(px(24.))
-                                        .font_weight(FontWeight::NORMAL)
-                                        .child(conversation_text(name)),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(2.))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(rgba(dot)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(12.))
-                                        .line_height(px(24.))
-                                        .text_color(rgba(style.tertiary))
-                                        .child(tool_status(*status)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.))
-                                        .line_height(px(24.))
-                                        .text_color(rgba(style.tertiary))
-                                        .text_ellipsis()
-                                        .child(summary),
-                                )
-                                .child(
-                                    Button::new(item_key)
-                                        .ghost()
-                                        .small()
-                                        .text_size(px(12.))
-                                        .text_color(rgba(style.tertiary))
-                                        .child(conversation_skin::label(
-                                            if expanded { "收起" } else { "详情" },
-                                            style.tertiary,
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.expanded_tools.remove(&id) {
-                                                this.expanded_tools.insert(id.clone());
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .when(expanded, |panel| {
-                            panel.child(
-                                div()
-                                    .ml(px(22.))
-                                    .mt(px(4.))
-                                    .mb(px(2.))
-                                    .max_h(px(260.))
-                                    .overflow_y_scrollbar()
-                                    .border_1()
-                                    .border_color(rgba(style.border_l1))
-                                    .rounded(px(RADIUS_LG))
-                                    .bg(rgba(style.code_bg))
-                                    .px(px(16.))
-                                    .py(px(12.))
-                                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
-                                    .text_size(px(style.tool_detail_font))
-                                    .line_height(px(style.tool_detail_line))
-                                    .text_color(rgba(style.secondary))
-                                    .whitespace_normal()
-                                    .children(
-                                        conversation_cards::format_tool_details(
-                                            &detail.input,
-                                            &detail.stream,
-                                            detail.output.as_ref(),
-                                        )
-                                        .lines()
-                                        .map(|line| div().child(line.to_owned())),
-                                    ),
-                            )
-                        }),
+                    self.tool_disclosure(
+                        &style,
+                        name,
+                        *status,
+                        &summary,
+                        &body,
+                        expanded,
+                        item_key,
+                        None,
+                        cx,
+                        move |view, _, cx| {
+                            if !view.expanded_tools.remove(&id) {
+                                view.expanded_tools.insert(id.clone());
+                            }
+                            cx.notify();
+                        },
+                    )
+                    .id(("conversation-tool", item.sequence)),
                 )
             }
             TimelineKind::BackgroundTask { task_id, status } => column.child(
@@ -1162,7 +1194,7 @@ impl Render for ConversationView {
             .flex()
             .flex_col()
             .text_color(rgba(style.text))
-            .bg(rgba(colors.background))
+            .bg(rgba(style.background))
             .text_size(px(style.body_size))
             .line_height(px(style.body_line_height))
             .children(state)
@@ -1176,7 +1208,7 @@ impl Render for ConversationView {
                     .h(px(38.))
                     .flex_none()
                     .items_center()
-                    .bg(rgba(colors.background))
+                    .bg(rgba(style.background))
                     .border_b_1()
                     .border_color(rgba(colors.border));
                 #[cfg(feature = "conversation-fake")]
@@ -1240,7 +1272,7 @@ impl Render for ConversationView {
                     ),
             )
             .children(request)
-            .child(conversation_input::render(self, colors, cx))
+            .child(conversation_input::render(self, cx))
     }
 }
 
@@ -1266,18 +1298,25 @@ pub(super) fn message_column(style: &ConversationStyle) -> Div {
 fn user_row(row: Div, style: ConversationStyle, text: impl IntoElement) -> Div {
     row.flex().justify_end().child(
         div()
-            .debug_selector(|| "conversation-user-bubble".into())
-            .max_w(relative(style.user_max_ratio))
+            .w(relative(style.user_max_ratio))
             .min_w_0()
-            .rounded(px(style.user_bubble_radius))
-            .bg(rgba(style.user_bubble))
-            .px(px(style.user_padding_x))
-            .py(px(style.user_padding_y))
-            .text_size(px(style.user_text_size))
-            .line_height(px(style.user_line_height))
-            .text_color(rgba(style.text))
-            .whitespace_normal()
-            .child(text),
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .debug_selector(|| "conversation-user-bubble".into())
+                    .max_w(px(style.user_max_width))
+                    .min_w_0()
+                    .rounded(px(style.user_bubble_radius))
+                    .bg(rgba(style.user_bubble))
+                    .px(px(style.user_padding_x))
+                    .py(px(style.user_padding_y))
+                    .text_size(px(style.user_text_size))
+                    .line_height(px(style.user_line_height))
+                    .text_color(rgba(style.text))
+                    .whitespace_normal()
+                    .child(text),
+            ),
     )
 }
 
@@ -1592,6 +1631,76 @@ mod tests {
         assert!(bubble.size.width <= px(526.));
         assert!(bubble.size.width >= px(500.));
         assert!(bubble.right() <= px(900.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn narrow_user_bubble_uses_the_82_percent_column_cap() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(440.), px(640.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::MessageDone {
+                        turn_id: "turn".into(),
+                        item_id: "user-narrow".into(),
+                        role: matou_native_runtime::conversation::MessageRole::User,
+                        text: "窄列里的长消息应当使用实际可用宽度的百分之八十二，而不是固定百分之七十点二。".repeat(3),
+                    },
+                ),
+                cx,
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let bubble = visual.debug_bounds("conversation-user-bubble").unwrap();
+        // Column = 440 - 2 * 16 = 408; 82% = 334.56.
+        assert!((bubble.size.width - px(334.56)).abs() <= px(4.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn composer_edges_sit_sixteen_points_outside_the_message_column() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(900.), px(640.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::MessageDone {
+                        turn_id: "turn".into(),
+                        item_id: "user-edges".into(),
+                        role: matou_native_runtime::conversation::MessageRole::User,
+                        text: "对齐线".into(),
+                    },
+                ),
+                cx,
+            );
+            view.apply(
+                event(
+                    2,
+                    ConversationEvent::MessageDelta {
+                        turn_id: "turn".into(),
+                        item_id: "assistant-edges".into(),
+                        text: "正文列".into(),
+                    },
+                ),
+                cx,
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let text = visual.debug_bounds("conversation-assistant-2").unwrap();
+        let card = visual.debug_bounds("conversation-input-card").unwrap();
+        assert_eq!(card.left(), text.left() - px(16.));
+        assert_eq!(card.right(), text.right() + px(16.));
     }
 
     #[::core::prelude::v1::test]

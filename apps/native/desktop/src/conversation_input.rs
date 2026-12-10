@@ -14,7 +14,7 @@ use crate::{
     conversation_style::{ConversationStyle, RADIUS_SM},
     conversation_view::ConversationView,
     rename_input::RenameInput,
-    skin_engine::{ResolvedSkin, SurfaceRolePalette},
+    skin_engine::ResolvedSkin,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +279,6 @@ pub(super) fn send(view: &mut ConversationView, cx: &mut Context<ConversationVie
 
 pub(super) fn render(
     view: &ConversationView,
-    colors: SurfaceRolePalette,
     cx: &mut Context<ConversationView>,
 ) -> Div {
     let key = format!("conversation-input:{:?}", cx.entity_id());
@@ -472,9 +471,8 @@ pub(super) fn render(
         .flex_col()
         .items_center()
         .min_w_0()
-        .px(px(style.scroll_gutter))
         .pb(px(4.))
-        .bg(rgba(colors.background))
+        .bg(rgba(style.background))
         .children(conflict)
         .child(
             div()
@@ -486,14 +484,14 @@ pub(super) fn render(
                 .gap(px(style.input_gap))
                 .pt(px(style.input_top_padding))
                 .rounded(px(style.input_radius))
-                .border_1()
+                .border(px(0.5))
                 .border_color(rgba(style.input_border))
                 .bg(rgba(style.input_bg))
                 .shadow(style.soft_shadow())
                 .child(
                     div()
                         .relative()
-                        .h(px(40.))
+                        .h(px(36.))
                         .w_full()
                         .min_w_0()
                         .flex()
@@ -652,9 +650,19 @@ mod style_tests {
         let card = visual.debug_bounds("conversation-input-card").unwrap();
         assert!(card.size.width <= px(780.));
         assert!(card.size.width >= px(700.));
+        assert!(
+            card.size.height >= px(96.) && card.size.height <= px(104.),
+            "docked composer settles near the reference 98px height"
+        );
         let send = visual.debug_bounds("conversation-send").unwrap();
         assert_eq!(send.size.width, px(34.));
         assert_eq!(send.size.height, px(34.));
+
+        visual.simulate_resize(size(px(440.), px(700.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let narrow = visual.debug_bounds("conversation-input-card").unwrap();
+        assert_eq!(narrow.left(), px(0.));
+        assert_eq!(narrow.right(), px(440.));
     }
 }
 
