@@ -327,3 +327,28 @@ Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_K
 - 退出并重启 App：卡片不再无限停在「正在准备会话」，而是显示「会话恢复失败 / 会话暂时无法恢复。草稿和已收到的对话仍可查看」+「重试恢复」（`matou-172845.png`），用户有明确出路。
 - 点「重试恢复」：卡片进入「正在准备会话」，随后再次回到「会话恢复失败」（`raw-172943.png`、`matou-173100.png`）；对应的 `dsh --profile sdk` 进程始终没有出现。
 - 结论：无限卡死已修复并可重试；但该卡片的自动恢复和重试启动仍然失败（启动层，SDK 未拉起）。该卡片没有发过消息，SDK 会话未落盘，resume 必然失败；重试走全新 Start 也没拉起进程，需要单独定位。已列入待验收项。
+
+## 12. 2026-12-10 根因与修复（`121cdb89`、`efc7a544`、`4e39c117`）
+
+### 12.1 根因
+
+- **未落盘会话被反复 resume**：DSH SDK 会话只有发过消息才在 `<session_root>/<projectKey(cwd)>/<id>/session.v4.jsonl(.zstd)` 落盘。第 11 节的卡片从未发过消息，保存身份被反复 `session/resume`；SDK 0.01s 返回 `session not found`，重试只会再 resume 同一个死身份。现在对 DSH 先做 transcript 存在性检查，明确缺失时直接开新会话（用户无感），已落盘会话保持 resume。
+- **DSH resume 代际 +1**：`DshAdapter::resume` 在全新适配器上把 generation 多加 1，`SessionController` 按代际丢弃 Ready，已落盘会话恢复时一直停在 Starting。首次 resume 改为使用控制器下发的 generation（与 Claude 适配器一致）。
+- **会话记录身份过期**：卡片 c76c 的 mode 记录仍是旧身份 `matou-cbd7…`，最新 provider binding 是 `matou-fccc…`（此前一次终端交接失败把它标成 failed）。卡片构建时 `validate_input` 报「卡片身份与 provider 会话身份不一致」（`session_id_mismatch`），worker 根本没有启动——所以 SDK 能直接 resume、界面却一直失败。现在 DSH 卡片用最新 binding 身份（不论 restore_state）做 transcript 检查和 resume；成功后 binding 自动回到 available/none。
+- **切换身份来源不一致**：终端 relaunch 用 provider binding 的身份，而 `AwaitTerminalIdentity` 用 mode 记录的旧 identity 确认；App 重启后会话视图未挂载时记录不会更新，导致 30s 超时。现在切换启动前用 binding 身份覆盖确认期望值，launch/确认/回滚三者一致。
+- **回滚前没停终端**：身份确认失败后直接回滚，刚拉起的 TUI 仍持有卡片，`conversation_card` 拒建，最终落成跨重启保留的 `RecoveryFailed{"old_engine":"The terminal still owns the card"}`。现在先 `stop_for_catalog_load` 确认终端停止，再回滚到会话；回滚成功只弹一条 toast。
+- **界面残留**：启动时所有卡片被标记 Restoring，会话卡片没有终端恢复事件来清除，导致可用会话仍显示「正在恢复会话…」；回滚时的 `CONVERSATION_SWITCH_ROLLED_BACK` 错误被投给会话视图，把可用会话打成「会话连接已断开」。现在会话达到 Ready / RecoveryFailed / StopUnconfirmed / Stopped 时清除恢复标记，回滚错误只作为 toast。
+
+### 12.2 Windows 真机复测（2026-12-10 21:25–21:31，构建 `4e39c117`）
+
+- 安装新构建（旧二进制备份在 `D:\MatouTest\backup\`；测试机另设 `MATOU_DEBUG_RUNTIME_LOG=1` 以捕获运行时 stderr）。
+- 恢复：选中卡片 c76c（记录旧身份 cbd7、binding fccc 曾 failed）→ 卡片恢复为可用会话，无「会话恢复失败」、无「正在恢复会话…」徽标；binding 自动回到 available/none（`matou-212716.png`）。发送「只回复 ok」返回「ok」（`sendat-213041.png`）。
+- 重启：再次退出并重启，选中同一卡片仍恢复为可用会话（`matou-213005.png`）。
+- 切换：设置 → 会话卡片 → 终端：切换成功，DSH TUI 以同一会话 fccc 启动并显示此前内容（`matou-212834.png`）；再切回会话界面成功（`matou-212906.png`）。
+- 未持久化会话：卡片 f06a 重启后直接开新会话（新身份 `matou-8c15…`），旧身份标记 expired，发送消息正常（第 11 节场景闭环）。
+
+### 12.3 仍未闭环
+
+- **恢复/切回会话后主时间线和「会话历史」为空**：provider 上下文仍在，但界面不显示之前的消息。会话历史读取目前只接 Claude transcript，DSH v4、Codex、Antigravity 的 transcript 没有接入主时间线。用户已确认要做「主时间线回放」，正在调研统一方案。
+- 第 10 节记录的「TUI 启动约 6 秒后退出」在 `4e39c117` 复测中未再出现（切换成功）；若再现，可用新增的 `[switch]` stderr 打点（身份期望值、终端进程状态、失败阶段）定位。
+- macOS 前台视觉复核、合并 main 与发版评估仍未开始。
