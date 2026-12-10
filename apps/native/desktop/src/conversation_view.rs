@@ -1228,9 +1228,11 @@ mod tests {
     use gpui::*;
     use matou_native_runtime::conversation::{
         ConversationEvent, EngineState, EventEnvelope, EventMeta, ProviderId,
+        history::{HistoryItem, HistoryItemKind, HistoryOffset, HistoryPage},
         switching::SwitchError,
     };
     use matou_native_runtime::protocol::{ConversationDraft, ConversationUpdate};
+    use std::sync::{Arc, Mutex};
 
     const READY: EngineState = EngineState::Ready {
         idle: true,
@@ -1504,6 +1506,283 @@ mod tests {
         .unwrap();
         VisualTestContext::from_window(host.into(), &cx)
             .update(|window, cx| window.draw(cx).clear());
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_history_replaces_the_timeline_and_returns_to_the_composer() {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let recorded = actions.clone();
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_action = Some(Arc::new(move |action| {
+                recorded.lock().unwrap().push(action);
+                true
+            }));
+            view.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    root_running: false,
+                    waiting: false,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            view.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    text: "历史页测试草稿".into(),
+                    version: 1,
+                    generation: "generation".into(),
+                }),
+                cx,
+            );
+            view.history_open = true;
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(360.)));
+
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(actions.lock().unwrap().iter().any(|action| matches!(
+            action,
+            matou_native_runtime::protocol::ConversationAction::ReadHistory {
+                from: None,
+                through: None,
+            }
+        )));
+        host.update(&mut cx, |view, _, cx| {
+            view.handle_runtime_update(
+                ConversationUpdate::History {
+                    page: HistoryPage {
+                        items: vec![HistoryItem {
+                            id: "history-1".into(),
+                            offset: HistoryOffset::default(),
+                            kind: HistoryItemKind::Assistant,
+                            payload: serde_json::json!("已加载的历史消息"),
+                        }],
+                        next_offset: HistoryOffset::at_byte(1),
+                        gaps: Vec::new(),
+                    },
+                    tail: HistoryOffset::at_byte(1),
+                },
+                cx,
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.history_open);
+            assert!(!view.history_pending);
+            assert_eq!(view.history_page.as_ref().unwrap().items.len(), 1);
+            assert_eq!(view.history_page.as_ref().unwrap().items[0].id, "history-1");
+        })
+        .unwrap();
+        assert!(
+            visual.debug_bounds("conversation-input").is_none(),
+            "history must replace the timeline and composer instead of stacking over it"
+        );
+
+        host.update(&mut cx, |view, window, cx| view.close_history(window, cx))
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            assert!(!view.history_open);
+            assert!(view.history_page.is_none());
+        })
+        .unwrap();
+        let input = visual
+            .debug_bounds("conversation-input")
+            .expect("returning from history restores the composer");
+        let send = visual
+            .debug_bounds("conversation-send")
+            .expect("a ready draft keeps the send button visible");
+        assert!(send.bottom() <= input.bottom());
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_history_page_has_content_area_without_scroll_placeholder() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_action = Some(Arc::new(|_| true));
+            view.engine = EngineState::Ready {
+                idle: true,
+                root_running: false,
+                waiting: false,
+                background_tasks: 0,
+            };
+            view.history_open = true;
+            view.history_starts.push(None);
+            view.handle_runtime_update(
+                ConversationUpdate::History {
+                    page: HistoryPage {
+                        items: Vec::new(),
+                        next_offset: HistoryOffset::default(),
+                        gaps: Vec::new(),
+                    },
+                    tail: HistoryOffset::default(),
+                },
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(320.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(visual.debug_bounds("conversation-input").is_none());
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.history_open);
+            assert!(!view.history_pending);
+            assert!(!view.history_failed);
+            assert!(
+                view.history_page
+                    .as_ref()
+                    .is_some_and(|page| page.items.is_empty())
+            );
+            assert!(
+                view.history_page
+                    .as_ref()
+                    .is_some_and(|page| page.gaps.is_empty())
+            );
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_tail_follow_scrolls_new_rows_but_manual_scroll_keeps_anchor() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(320.)));
+        host.update(&mut cx, |view, _, cx| {
+            for sequence in 1..=24 {
+                view.apply(
+                    event(
+                        sequence,
+                        ConversationEvent::MessageDelta {
+                            turn_id: "tail".into(),
+                            item_id: format!("item-{sequence}"),
+                            text: format!("消息 {sequence}：{}", "内容 ".repeat(8)),
+                        },
+                    ),
+                    cx,
+                );
+            }
+            assert!(view.follows_tail());
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.list.max_offset_for_scrollbar().height > px(0.));
+            assert_eq!(
+                view.list.logical_scroll_top().item_ix,
+                view.timeline.items().len()
+            );
+        })
+        .unwrap();
+
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(
+                event(
+                    25,
+                    ConversationEvent::MessageDelta {
+                        turn_id: "tail".into(),
+                        item_id: "item-25".into(),
+                        text: "尾部追加的消息".repeat(8),
+                    },
+                ),
+                cx,
+            );
+            assert!(view.follows_tail());
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            assert_eq!(view.list.logical_scroll_top().item_ix, view.timeline.items().len());
+        })
+        .unwrap();
+
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(px(150.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(180.))),
+            ..Default::default()
+        });
+        let anchor = host
+            .update(&mut cx, |view, _, cx| {
+                assert!(!view.follows_tail());
+                let anchor = view
+                    .scroll_anchor
+                    .clone()
+                    .expect("manual scroll has an anchor");
+                view.apply(
+                    event(
+                        26,
+                        ConversationEvent::MessageDelta {
+                            turn_id: "tail".into(),
+                            item_id: "item-26".into(),
+                            text: "后来追加的消息".repeat(8),
+                        },
+                    ),
+                    cx,
+                );
+                assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
+                anchor
+            })
+            .unwrap();
+        assert!(!anchor.native_id.is_empty());
+
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(px(150.), px(20.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+            ..Default::default()
+        });
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.follows_tail());
+            assert_eq!(view.scroll_anchor, None);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_view_keeps_composer_controls_inside_short_and_extreme_viewports() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_action = Some(Arc::new(|_| true));
+            view.engine = EngineState::Ready {
+                idle: true,
+                root_running: false,
+                waiting: false,
+                background_tasks: 0,
+            };
+            view.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    text: "短窗口草稿".into(),
+                    version: 1,
+                    generation: "generation".into(),
+                }),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(360.), px(360.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let input = visual.debug_bounds("conversation-input").unwrap();
+        let send = visual.debug_bounds("conversation-send").unwrap();
+        assert!(input.size.height > px(0.) && send.size.height > px(0.));
+        assert!(input.origin.y >= px(0.) && send.bottom() <= input.bottom());
+
+        // A very small viewport is a no-panic/layout smoke check. The normal
+        // short-window contract is asserted at 360px above.
+        visual.simulate_resize(size(px(360.), px(120.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let tiny_input = visual
+            .debug_bounds("conversation-input")
+            .expect("composer remains mounted at an extreme height");
+        assert!(tiny_input.size.height > px(0.));
     }
 }
 
