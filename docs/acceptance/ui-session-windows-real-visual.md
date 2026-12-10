@@ -296,3 +296,15 @@ Antigravity 通过 `settings.json` 的 `modelProvider: "gemini"` + `GEMINI_API_K
 
 - 12:11 构建前的旧二进制备份在 `D:\MatouTest\backup\bin-20261210-120732`。
 - 测试机 App 已用恢复 Key 的启动脚本重启，供后续复测。
+
+---
+
+## 10. 2026-12-10 真机回归：DSH 会话界面 → 终端切换失败（新问题）
+
+- 场景：DSH 卡片在会话界面已正常回复「ok」，在设置「会话卡片」把它切回「终端」。
+- 现象：卡片先显示「正在停止当前会话并切换…」，随后落入「会话恢复失败 / 终端未就绪或会话身份未确认。原会话和草稿仍可查看，可以重试切回终端。」，提供「恢复会话」「重试切回终端」两个入口（`matou-131837.png`）；点「重试切回终端」后仍是同一失败态（`matou-131925.png`）。
+- 影响：DSH 用户从会话界面切回终端会失败；原对话仍可查看，界面提供了恢复入口。终端 ↔ 会话界面的另一个方向（终端 → 会话界面）此前在真机通过。
+- 恢复入口：点「重试切回终端」和「恢复会话」都会回到同一失败态（`matou-131925.png`、`matou-132046.png`），卡片停留在「会话恢复失败 / 正在恢复会话…」，无法回到可用会话。
+- 持久化：重启 App 后卡片仍是同一失败态（`matou-132131.png`）。测试机 `data/conversation-modes/<card>.json` 记录为 `conversation_mode="conversation"` + `switch_failure=RecoveryFailed{"old_engine":"The terminal still owns the card","new_engine":"The provider did not confirm the saved session identity"}`，说明切换在「终端仍持有卡片」和「provider 未确认会话身份」之间失败，模式尚未翻转。
+- 疑似原因：终端 relaunch 使用会话界面的 SDK 会话 id 恢复终端 DSH，TUI 未能在超时内确认会话身份；需要单独定位（与 9.2 的恢复问题可能同源，均涉及终端/会话两侧的身份衔接）。
+- 状态：待修复，已列入待验收项。
