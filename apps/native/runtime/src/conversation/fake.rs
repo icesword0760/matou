@@ -37,6 +37,7 @@ pub struct FakeAdapter {
     resume_override: Option<String>,
     shutdown_delay: Duration,
     shutdown_failure: bool,
+    start_error: Option<AdapterError>,
     fixture: Option<(ProviderProfile, String)>,
     fixture_reply: Option<(Instant, String)>,
 }
@@ -61,6 +62,7 @@ impl FakeAdapter {
             resume_override: None,
             shutdown_delay: Duration::ZERO,
             shutdown_failure: false,
+            start_error: None,
             fixture: None,
             fixture_reply: None,
         }
@@ -112,6 +114,16 @@ impl FakeAdapter {
         self.resume_override = wrong_id.then(|| "different-session".to_owned());
         self.shutdown_delay = shutdown_delay;
         self.shutdown_failure = shutdown_failure;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn fail_start(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
+        self.start_error = Some(AdapterError {
+            code: code.into(),
+            message: message.into(),
+            retryable: true,
+        });
         self
     }
 
@@ -230,6 +242,9 @@ impl Adapter for FakeAdapter {
     }
 
     fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError> {
+        if let Some(error) = self.start_error.take() {
+            return Err(error);
+        }
         if self
             .fixture
             .as_ref()

@@ -467,3 +467,88 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
     );
     Ok(())
 }
+
+#[test]
+fn inspect_is_idempotent_and_returns_the_current_ready_snapshot() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.switch(Conversation)?;
+    let ready = fixture.identity().clone();
+
+    let mut observed = None;
+    for _ in 0..2 {
+        fixture.action(ConversationAction::Inspect);
+        let updates = fixture.take_updates()?;
+        let states: Vec<_> = updates
+            .iter()
+            .filter_map(|update| match update {
+                ConversationUpdate::State(state) => Some(*state),
+                _ => None,
+            })
+            .collect();
+        let current = *states.last().expect("Inspect returns a state");
+        assert!(matches!(current, EngineState::Ready { .. }));
+        if let Some(previous) = observed {
+            assert_eq!(previous, current);
+        } else {
+            observed = Some(current);
+        }
+        assert_eq!(fixture.identity().generation, ready.generation);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_worker_inspect_is_retryable_and_does_not_remain_starting() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.force_conversation_mode()?;
+    fixture.inject_inspect_start(FakeAdapter::scripted(Vec::new()).fail_start(
+        "fixture_start_failed",
+        "fixture start failed",
+    ));
+    fixture.action(ConversationAction::Inspect);
+    let first = fixture.take_updates()?;
+    let first_states: Vec<_> = first
+        .iter()
+        .filter_map(|update| match update {
+            ConversationUpdate::State(state) => Some(*state),
+            _ => None,
+        })
+        .collect();
+    let mut failure_seen = first_states.contains(&EngineState::RecoveryFailed);
+    let mut error_seen = first.iter().any(|update| matches!(
+        update,
+        ConversationUpdate::Error { code, .. } if code == "CONVERSATION_WORKER_ERROR"
+    ));
+    while !failure_seen || !error_seen {
+        let (failure, error) = fixture.next(|update| {
+            Some((
+                matches!(update, ConversationUpdate::State(EngineState::RecoveryFailed)),
+                matches!(
+                    update,
+                    ConversationUpdate::Error { code, .. } if code == "CONVERSATION_WORKER_ERROR"
+                ),
+            ))
+        })?;
+        failure_seen |= failure;
+        error_seen |= error;
+    }
+
+    fixture.action(ConversationAction::Inspect);
+    let repeated = fixture.take_updates()?;
+    let repeated_states: Vec<_> = repeated
+        .iter()
+        .filter_map(|update| match update {
+            ConversationUpdate::State(state) => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repeated_states.last(), Some(&EngineState::RecoveryFailed));
+    assert!(!repeated_states.contains(&EngineState::Starting));
+
+    fixture.action(ConversationAction::Retry);
+    fixture.next(|update| match update {
+        ConversationUpdate::State(EngineState::Ready { .. }) => Some(()),
+        _ => None,
+    })?;
+    Ok(())
+}

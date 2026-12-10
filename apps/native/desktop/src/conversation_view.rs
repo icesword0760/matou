@@ -63,6 +63,8 @@ pub struct ConversationView {
     history_failed: bool,
     pub history_return: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) retry: Option<Arc<dyn Fn()>>,
+    pub(super) retrying: bool,
+    pub(super) ignore_error_after_retry: bool,
     pub open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) state_surface: Option<ConversationStateView>,
 }
@@ -92,6 +94,8 @@ impl ConversationView {
             history_failed: false,
             history_return: None,
             retry: None,
+            retrying: false,
+            ignore_error_after_retry: false,
             open_settings: None,
             state_surface: None,
             timeline: Timeline::default(),
@@ -124,8 +128,18 @@ impl ConversationView {
     }
 
     pub fn apply(&mut self, envelope: EventEnvelope, cx: &mut Context<Self>) {
+        if matches!(&envelope.event, ConversationEvent::Error { .. })
+            && self.ignore_error_after_retry
+        {
+            self.ignore_error_after_retry = false;
+            return;
+        }
         if matches!(&envelope.event, ConversationEvent::Error { .. }) {
-            self.state_surface = Some(ConversationStateView::NetworkInterrupted);
+            self.state_surface = Some(if self.retrying {
+                ConversationStateView::RecoveryFailed
+            } else {
+                ConversationStateView::NetworkInterrupted
+            });
         }
         let old_len = self.timeline.items().len();
         let previous_last = self.timeline.items().last().map(|item| item.id.clone());
@@ -272,6 +286,12 @@ impl ConversationView {
         {
             self.state_surface = None;
         }
+        if matches!(state, EngineState::Ready { .. }) {
+            if self.retrying {
+                self.ignore_error_after_retry = true;
+            }
+            self.retrying = false;
+        }
         self.input.sync_engine(state);
         cx.notify();
     }
@@ -364,6 +384,10 @@ impl ConversationView {
                 }
             }
             ConversationUpdate::Error { code, message } => {
+                if self.ignore_error_after_retry {
+                    self.ignore_error_after_retry = false;
+                    return cx.notify();
+                }
                 if self.history_pending {
                     self.history_pending = false;
                     self.history_failed = true;

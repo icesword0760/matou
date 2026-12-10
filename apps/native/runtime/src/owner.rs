@@ -963,6 +963,7 @@ struct ConversationCard {
     binding_recorded: bool,
     submitted: bool,
     start_error: Option<String>,
+    worker_failed: bool,
     history_fault: Option<String>,
     start_updates: Vec<ConversationUpdate>,
     draft: ConversationDraft,
@@ -1050,6 +1051,7 @@ impl ConversationCard {
             binding_recorded: false,
             submitted: resume.is_some(),
             start_error: None,
+            worker_failed: false,
             history_fault: None,
             start_updates: Vec::new(),
             state: EngineState::Starting,
@@ -1122,6 +1124,7 @@ impl ConversationCard {
             submitted: resume.is_some(),
             state: EngineState::Starting,
             start_error: None,
+            worker_failed: false,
             history_fault: None,
             start_updates: Vec::new(),
             draft: ConversationDraft {
@@ -1256,8 +1259,10 @@ impl ConversationCard {
                     updates.push(ConversationUpdate::Envelope(envelope));
                 }
                 ConversationWorkerEvent::State(state) => {
-                    self.state = state;
-                    updates.push(ConversationUpdate::State(state));
+                    if !self.worker_failed || starting_switch {
+                        self.state = state;
+                        updates.push(ConversationUpdate::State(state));
+                    }
                 }
                 ConversationWorkerEvent::Receipt(receipt) => {
                     updates.push(ConversationUpdate::Receipt(receipt))
@@ -1265,6 +1270,19 @@ impl ConversationCard {
                 ConversationWorkerEvent::Error(error) => {
                     if starting_switch {
                         self.start_error = Some(error.to_string());
+                    }
+                    if self.is_worker_start_failure(&error) {
+                        self.worker_failed = true;
+                        self.state = EngineState::RecoveryFailed;
+                        updates.retain(|update| {
+                            !matches!(
+                                update,
+                                ConversationUpdate::State(
+                                    EngineState::Starting | EngineState::Recovering
+                                )
+                            )
+                        });
+                        updates.push(ConversationUpdate::State(self.state));
                     }
                     updates.push(ConversationUpdate::Error {
                         code: match &error {
@@ -1331,6 +1349,15 @@ impl ConversationCard {
             })));
         }
         updates
+    }
+
+    fn is_worker_start_failure(&self, error: &ControllerError) -> bool {
+        matches!(
+            error,
+            ControllerError::CardAlreadyOwned
+                | ControllerError::WorkerGone
+                | ControllerError::WorkerStartFailed(_)
+        ) || matches!(self.state, EngineState::Starting | EngineState::Recovering)
     }
 
     #[cfg(feature = "conversation-fake")]
@@ -1799,6 +1826,8 @@ pub struct ShellOwner {
     #[cfg(feature = "conversation-fake")]
     switch_test_adapter: Option<conversation::fake::FakeAdapter>,
     #[cfg(feature = "conversation-fake")]
+    conversation_inspect_adapter: Option<conversation::fake::FakeAdapter>,
+    #[cfg(feature = "conversation-fake")]
     test_shell_identity: Option<String>,
     conversation_fixtures: bool,
     shells: HashMap<String, RunningShell>,
@@ -1897,6 +1926,7 @@ impl ShellOwner {
             parked_conversation_deliveries: HashMap::new(),
             #[cfg(feature = "conversation-fake")]
             switch_test_adapter: None,
+            conversation_inspect_adapter: None,
             #[cfg(feature = "conversation-fake")]
             test_shell_identity: None,
             conversation_fixtures: conversation::provider::fixtures_enabled(),
@@ -2048,7 +2078,7 @@ impl ShellOwner {
                         stored,
                         fake_conversation_history_path(root, card_id),
                         &record,
-                        None,
+                        self.conversation_inspect_adapter.take(),
                     )?;
                     self.conversation_cards.insert(card_id.to_owned(), card);
                 }
@@ -2189,17 +2219,24 @@ impl ShellOwner {
                 if mode == ConversationMode::Conversation {
                     self.conversation_modes.insert(card_id.into());
                     let saved_draft = record.draft.clone().unwrap_or_default();
-                    match self.conversation_card(root, card_id) {
-                        Ok(card) => {
+                    let inspected = self.conversation_card(root, card_id).map(|card| {
+                        let drained = card.poll_events(false, 128);
+                        (drained, card.draft.clone(), card.state)
+                    });
+                    match inspected {
+                        Ok((drained, draft, state)) => {
+                            self.record_conversation_updates(card_id, &drained);
+                            updates.extend(drained);
                             updates.push(ConversationUpdate::Draft(
-                                record.draft.unwrap_or(card.draft.clone()),
+                                record.draft.unwrap_or(draft),
                             ));
-                            updates.push(ConversationUpdate::State(card.state));
+                            updates.push(ConversationUpdate::State(state));
                         }
                         Err(error) => {
                             // Keep recovery actionable even when the provider
                             // worker cannot be rebuilt in this process.
                             updates.push(ConversationUpdate::Draft(saved_draft));
+                            updates.push(ConversationUpdate::State(EngineState::RecoveryFailed));
                             updates.push(ConversationUpdate::Error {
                                 code: "CONVERSATION_RESTORE_FAILED".into(),
                                 message: format!("{error:#}"),
@@ -2214,9 +2251,28 @@ impl ShellOwner {
             }
             if mode == ConversationMode::Conversation {
                 self.conversation_modes.insert(card_id.into());
-                let card = self.conversation_card(root, card_id)?;
-                updates.push(ConversationUpdate::Draft(card.draft.clone()));
-                updates.push(ConversationUpdate::State(card.state));
+                let inspected = self.conversation_card(root, card_id).map(|card| {
+                    let drained = card.poll_events(false, 128);
+                    (drained, card.draft.clone(), card.state)
+                });
+                match inspected {
+                    Ok((drained, draft, state)) => {
+                        self.record_conversation_updates(card_id, &drained);
+                        updates.extend(drained);
+                        updates.push(ConversationUpdate::Draft(draft));
+                        updates.push(ConversationUpdate::State(state));
+                    }
+                    Err(error) => {
+                        updates.push(ConversationUpdate::Draft(
+                            record.draft.clone().unwrap_or_default(),
+                        ));
+                        updates.push(ConversationUpdate::State(EngineState::RecoveryFailed));
+                        updates.push(ConversationUpdate::Error {
+                            code: "CONVERSATION_RESTORE_FAILED".into(),
+                            message: format!("{error:#}"),
+                        });
+                    }
+                }
             } else if record
                 .backfill
                 .as_ref()
@@ -2239,6 +2295,15 @@ impl ShellOwner {
             "Card is in terminal mode"
         );
         ensure!(!self.control_is_read_only()?, "Storage is read-only");
+        if self
+            .conversation_cards
+            .get(card_id)
+            .is_some_and(|card| card.worker_failed)
+        {
+            if let Some(card) = self.conversation_cards.remove(card_id) {
+                let _ = card.worker.shutdown();
+            }
+        }
         let card = self.conversation_card(root, card_id)?;
         match action {
             ConversationAction::EditDraft {

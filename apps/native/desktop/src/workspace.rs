@@ -8743,7 +8743,9 @@ impl Workspace {
                 }
             }
             Event::Conversation { card_id, update } => {
-                if self.graph_node(&card_id).is_some() {
+                if self.graph_node(&card_id).is_some()
+                    || self.conversation.visible_view(&card_id).is_some()
+                {
                     match update {
                         ConversationUpdate::Mode(mode) => {
                             if mode == ConversationMode::Terminal
@@ -29375,6 +29377,79 @@ mod conversation_workspace_tests {
                 assert!(!view.timeline().items().is_empty());
             }).unwrap();
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_mount_requests_a_snapshot_after_an_early_ready_update() {
+        use crate::conversation_states::ConversationStateView;
+        use matou_native_runtime::conversation::EngineState;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("conversation-mount-reinspect-{}", uuid::Uuid::new_v4()));
+        let card = format!("conversation-{}", uuid::Uuid::new_v4());
+        let mut app = TestAppContext::single();
+        let (host, drain) = open(&mut app, &root, &card);
+
+        // This update arrives while no conversation view exists and is therefore
+        // not directly applied. The post-mount Inspect below must provide the
+        // authoritative Ready snapshot.
+        host.update(&mut app, |view, window, cx| {
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.clone(),
+                        update: ConversationUpdate::State(EngineState::Ready {
+                            idle: true,
+                            root_running: false,
+                            waiting: false,
+                            background_tasks: 0,
+                        }),
+                    },
+                },
+                window,
+                cx,
+            );
+            assert!(view.conversation_view(&card).is_none());
+        })
+        .unwrap();
+
+        confirm_mode(&mut app, host, &card, ConversationMode::Conversation);
+        let commands = drain();
+        assert!(commands.iter().filter(|command| matches!(
+            command,
+            Command::Conversation {
+                card_id,
+                action: ConversationAction::Inspect,
+            } if card_id == &card
+        )).count() >= 2);
+
+        host.update(&mut app, |view, window, cx| {
+            view.apply(
+                BridgeEvent::Runtime {
+                    generation: 0,
+                    event: Event::Conversation {
+                        card_id: card.clone(),
+                        update: ConversationUpdate::State(EngineState::Ready {
+                            idle: true,
+                            root_running: false,
+                            waiting: false,
+                            background_tasks: 0,
+                        }),
+                    },
+                },
+                window,
+                cx,
+            );
+            let conversation = view.conversation_view(&card).unwrap().read(cx);
+            assert!(matches!(conversation.engine, EngineState::Ready { .. }));
+            assert_ne!(
+                conversation.state_surface,
+                Some(ConversationStateView::LoadingHistory)
+            );
+        })
+        .unwrap();
     }
 
     fn confirm_mode(
