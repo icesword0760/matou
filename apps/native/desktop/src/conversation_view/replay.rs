@@ -745,6 +745,66 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn wrapped_draft_keeps_history_visible_at_the_bottom_of_the_card() {
+        // Mount inside the card's clipped body. A standalone ConversationView
+        // receives a definite window width and cannot reproduce this regression.
+        struct Card(Entity<ConversationView>);
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().h(px(44.)).flex_none())
+                    .child(div().flex_1().min_h_0().overflow_hidden().child(self.0.clone()))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| Card(cx.new(view)));
+        let conversation = host.update(&mut cx, |card, _, _| card.0.clone()).unwrap();
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(620.), px(625.)));
+        conversation.update(&mut cx, |view, cx| {
+            view.bind_history(binding("before", "session", 5), cx);
+            let mut history = page("before", 0, 60, false);
+            for row in history.rows.iter_mut().step_by(2) {
+                row.kind = HistoryItemKind::User;
+            }
+            deliver(view, history, cx);
+        });
+        visual.update(|window, cx| window.draw(cx).clear());
+        conversation.read_with(&cx, |view, _| {
+            let last = view.list.bounds_for_item(59).unwrap();
+            assert!((last.bottom() - view.timeline_viewport().bottom()).abs() <= px(1.));
+        });
+
+        for draft in [
+            "Call your question tool to ask me a multiple-choice question with two short options (A / B).",
+            "first line\nsecond line\nthird line",
+            "",
+        ] {
+            visual.update(|window, cx| {
+                conversation.update(cx, |view, cx| {
+                    window.focus(view.focus());
+                    view.input.draft.update(cx, |editor, cx| {
+                        editor.clear(cx);
+                        editor.replace_text_in_range(None, draft, window, cx);
+                    });
+                });
+            });
+            visual.update(|window, cx| window.draw(cx).clear());
+            let viewport = conversation.read_with(&cx, |view, _| {
+                assert_eq!(view.row_count(), 60);
+                view.timeline_viewport()
+            });
+            assert_eq!(viewport.size.width, px(620.), "history viewport after editing draft");
+            assert!(visual.debug_bounds("conversation-user-bubble")
+                .is_some_and(|row| row.intersects(&viewport)), "no painted history bubble in viewport");
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn delayed_history_keeps_live_rows_and_panel_return_restores_composer_focus() {
         let mut cx = TestAppContext::single();
         let host = cx.add_window(|_, cx| view(cx));

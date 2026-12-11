@@ -1262,8 +1262,9 @@ impl Render for ConversationView {
             .child(
                 div()
                     .relative()
+                    // Let the column stretch the viewport across the card. A percentage
+                    // width can resolve to zero while measuring a wrapped composer.
                     .flex_1()
-                    .size_full()
                     .min_h(px(48.))
                     .min_w_0()
                     .child(
