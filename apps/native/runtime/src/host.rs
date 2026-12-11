@@ -5,7 +5,7 @@
 //! transport and additional windows remain separate migration work.
 mod project_session_catalog;
 #[path = "provider_model_discovery.rs"]
-mod provider_model_discovery;
+pub(crate) mod provider_model_discovery;
 
 use project_session_catalog::{ProjectCatalogRequest, project_scope};
 pub use project_session_catalog::{ProjectSessionCatalogOperation, ProjectSessionProvider};
@@ -1075,6 +1075,8 @@ pub enum Command {
     GetAgentHud {
         request_id: u64,
         session_id: String,
+        #[serde(default)]
+        foreground: bool,
     },
     GetSessionHandoffBrief {
         request_id: u64,
@@ -2714,12 +2716,13 @@ impl RuntimeWiring {
             Command::GetAgentHud {
                 request_id,
                 session_id,
+                foreground,
             } => (
                 "agentHudResult",
                 *request_id,
                 owner.map_or_else(
                     || Ok(Value::Null),
-                    |owner| owner.agent_hud(session_id, data_root),
+                    |owner| owner.agent_hud_for_window(session_id, data_root, *foreground),
                 ),
             ),
             Command::GetSessionHandoffBrief {

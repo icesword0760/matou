@@ -74,7 +74,7 @@ fn claude_quota_slots(
                     || locale.text("暂无重置时间", "Reset time unavailable").into(),
                     |text| format!("{} {text}", locale.text("距离重置", "resets in")),
                 );
-                let tooltip = format!("{} usage: {}% · {reset}", usage.label, usage.percent);
+                let tooltip = format!("{} {} {} · {reset}", locale.text("剩余", "Left"), usage.label, crate::ui_text::remaining_percent(100. - usage.percent));
                 QuotaSlot { usage, tooltip }
             })
             .collect();
@@ -113,9 +113,9 @@ fn claude_quota_slots(
         .into_iter()
         .filter_map(|(label, window)| {
             let window = window.as_ref().filter(|window| window.used.is_finite())?;
-            let percent = window.used.round();
+            let percent = window.used.clamp(0., 100.);
             let (reset, detail) = claude_quota_reset(window.reset_timestamp(), now, locale);
-            let mut tooltip = format!("{prefix} · {label} usage: {percent}% · {detail}");
+            let mut tooltip = format!("{prefix} · {} {label} {} · {detail}", locale.text("剩余", "Left"), crate::ui_text::remaining_percent(100. - percent));
             if let Some(problem) = problem {
                 tooltip.push_str(" · ");
                 tooltip.push_str(problem);
@@ -466,6 +466,67 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        if mode == "claude-code"
+            && let Some(reading) = hud.get("subscriptionRemaining")
+        {
+            let values = reading["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    let label = match row["label"].as_str()? {
+                        "5h" => "5h",
+                        "Weekly" => self.locale.text("周", "week"),
+                        _ => return None,
+                    };
+                    let percent = row["remaining"].as_f64()?;
+                    let value = crate::ui_text::remaining_percent(percent);
+                    Some(format!("{label} {value}"))
+                })
+                .collect::<Vec<_>>();
+            let label = if values.is_empty() {
+                self.locale.text("额度待更新", "Quota pending").to_owned()
+            } else {
+                format!(
+                    "{} {}",
+                    self.locale.text("剩余", "Left"),
+                    values.join(" · ")
+                )
+            };
+            let tip = match (
+                reading["accountMismatch"].as_bool(),
+                reading["ageSeconds"].as_u64(),
+            ) {
+                (Some(true), _) => self
+                    .locale
+                    .text(
+                        "反重力 CLI 登录的账号与这张卡的订阅不同",
+                        "Antigravity CLI is signed in to a different account",
+                    )
+                    .to_owned(),
+                (_, Some(age)) => match self.locale {
+                    InterfaceLocale::Chinese => format!("订阅剩余额度 · {} 分钟前读取", age / 60),
+                    _ => format!("Subscription remaining · read {} min ago", age / 60),
+                },
+                (_, None) => self
+                    .locale
+                    .text(
+                        "等待此订阅的额度记录",
+                        "Waiting for this subscription’s usage",
+                    )
+                    .into(),
+            };
+            return Some(
+                div()
+                    .id("footer-subscription-remaining")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(rgba(self.theme_palette().footer.usage))
+                    .children(footer_bounds_probe("subscription-remaining"))
+                    .child(footer_text("subscription-remaining", label))
+                    .tooltip(move |_, cx| cx.new(|_| CardTooltip(tip.clone().into())).into()),
+            );
+        }
         let slots = match mode {
             "claude-code" => claude_quota_slots(
                 hud,
@@ -477,7 +538,7 @@ impl Workspace {
             "codex" | "antigravity" => codex_hud::usage_windows(hud, "usageWindows")
                 .into_iter()
                 .map(|usage| QuotaSlot {
-                    tooltip: usage.summary(),
+                    tooltip: format!("{} {}", self.locale.text("剩余", "Left"), usage.summary()),
                     usage,
                 })
                 .collect(),
@@ -507,7 +568,7 @@ impl Workspace {
             .text_color(rgba(palette.usage))
             .children(footer_bounds_probe("quota"))
             .child(
-                codex_hud::footer_quota_row(first, palette, "quota-first", "quota-first-percent")
+                codex_hud::footer_quota_row(first, self.locale, true, "quota-first", "quota-first-percent")
                     .h_full(),
             )
             // Keep the separator with its quota. A wrapped row is outside the visible band.
@@ -521,7 +582,8 @@ impl Workspace {
                     .child(ui_text("·"))
                     .child(codex_hud::footer_quota_row(
                         usages[second],
-                        palette,
+                        self.locale,
+                        false,
                         "quota-second",
                         "quota-second-percent",
                     ))
@@ -1946,7 +2008,7 @@ impl Workspace {
                                 .px(px(8.))
                                 .py(px(5.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(ui_text(self.locale.text("配额明细", "Quota details"))),
+                                .child(ui_text(self.locale.text("剩余额度明细", "Remaining quota"))),
                         )
                         .children(usage.iter().map(|usage| {
                             div()
@@ -4058,15 +4120,15 @@ mod tests {
                 .iter()
                 .map(|slot| slot.usage.summary())
                 .collect::<Vec<_>>(),
-            ["5h 38% · 1h", "Weekly 62%"]
+            ["5h 62% · 1h", "Weekly 38%"]
         );
         assert_eq!(
             slots[0].tooltip,
-            "Default account: Work · 5h usage: 38% · resets in 1h · Last known; updates after use"
+            "Default account: Work · Left 5h 62% · resets in 1h · Last known; updates after use"
         );
         assert_eq!(
             slots[1].tooltip,
-            "Default account: Work · Weekly usage: 62% · Reset time unavailable · Last known; updates after use"
+            "Default account: Work · Left Weekly 38% · Reset time unavailable · Last known; updates after use"
         );
 
         let mut personal = accounts.accounts[0].clone();
@@ -4079,8 +4141,8 @@ mod tests {
         assert!(slots.is_empty());
 
         let slots = claude_quota_slots(&hud, false, Some(&accounts), InterfaceLocale::English, now);
-        assert_eq!(slots[0].usage.summary(), "5h 99%");
-        assert_eq!(slots[0].tooltip, "5h usage: 99% · Reset time unavailable");
+        assert_eq!(slots[0].usage.summary(), "5h 1%");
+        assert_eq!(slots[0].tooltip, "Left 5h 1% · Reset time unavailable");
     }
 
     #[::core::prelude::v1::test]

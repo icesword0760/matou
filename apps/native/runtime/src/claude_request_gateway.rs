@@ -379,6 +379,45 @@ impl Gateway {
         Some(resolved)
     }
 
+    pub(crate) fn footer_usage_source(
+        &self,
+        model: &str,
+    ) -> Option<crate::subscription_footer::Source> {
+        use crate::subscription_footer::Source;
+        let (_, routes) = self.state.projection.snapshot();
+        let projection = &routes.projection;
+        let selection = projection.resolve_model_selection(model, None);
+        let connection = if let Some(index) = projection.request_role(model) {
+            let role = projection.role_target(index)?;
+            &role.connection
+        } else {
+            projection.source.as_ref()?
+        };
+        if let Some(target) = &connection.subscription {
+            let Some(subscriptions) = routes.subscriptions.as_ref() else {
+                return Some(Source::Pending);
+            };
+            let binding = subscriptions.targets.get(target).cloned().or_else(|| {
+                subscriptions
+                    .cache
+                    .cell(target)
+                    .get()?
+                    .as_ref()
+                    .ok()
+                    .cloned()
+            });
+            let Some(binding) = binding.filter(|binding| !binding.is_revoked()) else {
+                return Some(Source::Pending);
+            };
+            return Some(Source::Router {
+                service: subscriptions.service.clone(),
+                binding,
+                model: selection.as_ref().map_or(model, |s| s.model()).to_owned(),
+            });
+        }
+        Source::for_endpoint(&connection.endpoint, &connection.api_key)
+    }
+
     pub(crate) fn resolve_model_selection(
         &self,
         model: &str,

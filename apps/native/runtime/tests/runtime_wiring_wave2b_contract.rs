@@ -778,6 +778,7 @@ exec /bin/cat
         Command::GetAgentHud {
             request_id: 5,
             session_id: id,
+            foreground: false,
         },
         5,
         "agentHudResult",
@@ -1734,6 +1735,7 @@ exec /bin/cat
             Command::GetAgentHud {
                 request_id,
                 session_id: id.clone(),
+                foreground: false,
             },
             request_id,
             "agentHudResult",
@@ -1816,6 +1818,7 @@ exec /bin/cat
             Command::GetAgentHud {
                 request_id,
                 session_id: id.clone(),
+                foreground: false,
             },
             request_id,
             "agentHudResult",

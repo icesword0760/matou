@@ -186,10 +186,6 @@ fn used_percent(window: &Value) -> Option<f64> {
         .filter(|percent| percent.is_finite())
 }
 
-fn percent(value: f64) -> i64 {
-    value.round().clamp(0., 100.) as i64
-}
-
 fn window_name(window: &Value, locale: InterfaceLocale) -> String {
     let zh = locale == InterfaceLocale::Chinese;
     match window["name"].as_str().unwrap_or_default() {
@@ -229,7 +225,7 @@ pub(crate) fn quota_text(kind: &str, details: Option<&Value>, locale: InterfaceL
             (pick("weekly", 604_800), if zh { "每周" } else { "Weekly" }),
         ]
         .into_iter()
-        .filter_map(|(window, label)| Some(format!("{label} {}%", percent(used_percent(window?)?))))
+        .filter_map(|(window, label)| Some(format!("{label} {} {}", locale.text("剩余", "left"), crate::ui_text::remaining_percent(100. - used_percent(window?)?))))
         .collect::<Vec<_>>()
         .join(" · ");
     }
@@ -264,11 +260,11 @@ pub(crate) fn quota_text(kind: &str, details: Option<&Value>, locale: InterfaceL
     groups
         .into_iter()
         .map(|(label, used)| {
-            let left = percent(100. - used);
+            let left = crate::ui_text::remaining_percent(100. - used);
             if zh {
-                format!("{label} 剩余 {left}%")
+                format!("{label} 剩余 {left}")
             } else {
-                format!("{label} {left}% left")
+                format!("{label} {left} left")
             }
         })
         .collect::<Vec<_>>()
@@ -285,11 +281,11 @@ pub(crate) fn quota_title(details: Option<&Value>, locale: InterfaceLocale) -> S
         .filter_map(|window| {
             let used = used_percent(window)?;
             let name = window_name(window, locale);
-            let left = percent(100. - used);
+            let left = crate::ui_text::remaining_percent(100. - used);
             let remaining = if zh {
-                format!("剩余 {left}%")
+                format!("剩余 {left}")
             } else {
-                format!("{left}% left")
+                format!("{left} left")
             };
             let reset = window["resetsAt"]
                 .as_str()
@@ -412,11 +408,11 @@ mod tests {
         ]});
         assert_eq!(
             quota_text("codex", Some(&details), InterfaceLocale::Chinese),
-            "5 小时 12% · 每周 68%"
+            "5 小时 剩余 88% · 每周 剩余 32%"
         );
         assert_eq!(
             quota_text("codex", Some(&details), InterfaceLocale::English),
-            "5h 12% · Weekly 68%"
+            "5h left 88% · Weekly left 32%"
         );
         assert_eq!(quota_text("codex", None, InterfaceLocale::Chinese), "");
     }

@@ -192,6 +192,7 @@ struct RunHook {
     claude_catalog_load: bool,
     secrets: Vec<String>,
     uses_gateway: bool,
+    direct_footer_source: Option<crate::subscription_footer::Source>,
     default_claude_login: bool,
     deadline: Option<Instant>,
     last_observation: Option<Observation>,
@@ -672,6 +673,7 @@ pub struct ShellOwner {
     hook_server: Option<ProviderHookServer>,
     codex_titles: codex_title::Reader,
     codex_hud: codex_events::HudReader,
+    footer_usage: crate::subscription_footer::Cache,
     run_control: Option<RunControl>,
     control_bin: Option<PathBuf>,
     closing: bool,
@@ -846,6 +848,7 @@ impl ShellOwner {
             hook_server: None,
             codex_titles: codex_title::Reader::default(),
             codex_hud: codex_events::HudReader::default(),
+            footer_usage: Default::default(),
             run_control: None,
             control_bin: None,
             closing: false,
@@ -1363,7 +1366,17 @@ impl ShellOwner {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(test)]
     pub(crate) fn agent_hud(&mut self, session_id: &str, data_root: &Path) -> Result<Value> {
+        self.agent_hud_for_window(session_id, data_root, false)
+    }
+
+    pub(crate) fn agent_hud_for_window(
+        &mut self,
+        session_id: &str,
+        data_root: &Path,
+        foreground: bool,
+    ) -> Result<Value> {
         let saved_noise_bytes = self
             .hook_server
             .as_ref()
@@ -1491,9 +1504,15 @@ impl ShellOwner {
         let mut hud = json!(hook.hud.snapshot_with_agents(time, agents));
         if let Some(gateway) = shell.gateway.as_ref() {
             let (model_id, model_label) = hook.hud.raw_model_candidates();
+            if let Some(source) = model_id.and_then(|id| gateway.footer_usage_source(id)) {
+                hud["subscriptionRemaining"] = self.footer_usage.read(source, foreground);
+            }
             if let Some(resolved) = gateway.resolve_hud_model(model_id, model_label) {
                 hud["model"] = json!(resolved);
             }
+        }
+        if let Some(source) = hook.direct_footer_source.clone() {
+            hud["subscriptionRemaining"] = self.footer_usage.read(source, foreground);
         }
         if let Some(percent) = context_percent {
             hud["contextPercent"] = json!(percent.round());
@@ -4813,6 +4832,9 @@ impl ShellOwner {
                 launch_metadata,
                 claude_catalog_load: false,
                 secrets,
+                direct_footer_source: (profile == LaunchProfile::ClaudeCode && gateway.is_none())
+                    .then(|| crate::subscription_footer::Source::direct(&options.launch))
+                    .flatten(),
                 uses_gateway: gateway.is_some(),
                 default_claude_login,
                 deadline,

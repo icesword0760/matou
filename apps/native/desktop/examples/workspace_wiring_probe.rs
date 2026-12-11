@@ -3367,6 +3367,7 @@ mod workspace {
                 Command::GetAgentHud {
                     request_id,
                     session_id,
+                    ..
                 } if session_id == A => Some(request_id),
                 _ => None,
             })
@@ -3413,7 +3414,7 @@ mod workspace {
         );
         assert_eq!(
             hud_text(window.into(), cx, "quota-second").as_deref(),
-            Some("Weekly")
+            Some("week")
         );
         click(
             window.into(),
@@ -4044,6 +4045,13 @@ mod workspace {
                 "remainingSec": remaining, "hitRatioPercent": 99.3,
             });
         }
+        if mode == "claude-code"
+            && std::env::var("MATOU_FOOTER_PROBE")
+                .is_ok_and(|v| v.starts_with("subscription-screenshots:"))
+        {
+            hud["model"] = json!("MiniMax-M4");
+            hud["subscriptionRemaining"] = json!({"ageSeconds":9,"windows":[{"label":"5h","remaining":100},{"label":"Weekly","remaining":89}]});
+        }
         if mode == "claude-code" {
             hud["defaultAccountUsage"] = json!(true);
             hud["usageWindows"] = Value::Null;
@@ -4085,6 +4093,7 @@ mod workspace {
                 Command::GetAgentHud {
                     request_id,
                     session_id,
+                    ..
                 } if session_id == A => {
                     hud_request = Some(request_id);
                 }
@@ -4299,9 +4308,9 @@ mod workspace {
 
     fn verify_footer_widths(cx: &mut AsyncApp, root: &std::path::Path) {
         for (mode, model, agent_count, five_hour, weekly) in [
-            ("claude-code", "opus", 2, "82%", "41%"),
-            ("codex", "gpt-5.4-codex", 1, "63%", "28%"),
-            ("antigravity", "3 Pro", 3, "72%", "55%"),
+            ("claude-code", "opus", 2, "18%", "59%"),
+            ("codex", "gpt-5.4-codex", 1, "37%", "72%"),
+            ("antigravity", "3 Pro", 3, "28%", "45%"),
         ] {
             for width in [970., 720.] {
                 let (window, sink) = open_probe_at(cx, width);
@@ -4311,8 +4320,9 @@ mod workspace {
                 let bounds = draw_hud(handle, cx);
                 let quota = bounds.get("quota");
                 assert!(quota.is_some() || width == 720., "{mode}: missing wide quota");
-                let mut row = vec!["label", "permission", "agents"];
+                let mut row = vec!["label", "permission"];
                 row.extend(quota.map(|_| "quota"));
+                if bounds.contains_key("agents") { row.push("agents"); }
                 row.extend(["git", "environment", "egress"]);
                 if mode == "claude-code" {
                     row.push("account");
@@ -4369,7 +4379,7 @@ mod workspace {
                     for (key, text) in [
                         ("quota-first", "5h"),
                         ("quota-first-percent", five_hour),
-                        ("quota-second", "Weekly"),
+                        ("quota-second", "week"),
                         ("quota-second-percent", weekly),
                     ] {
                         assert_full_hud_text(handle, cx, key, text);
@@ -4495,11 +4505,11 @@ mod workspace {
         load_footer_fixture(window, cx, &sink, "claude-code", root, 2, 2, true, None);
         draw_hud(handle, cx);
         let bounds = draw_hud(handle, cx);
-        assert_full_hud_text(handle, cx, "quota-first-percent", "82%");
-        assert_full_hud_text(handle, cx, "quota-second", "Weekly");
-        assert_full_hud_text(handle, cx, "quota-second-percent", "41%");
+        assert_full_hud_text(handle, cx, "quota-first-percent", "18%");
+        assert_full_hud_text(handle, cx, "quota-second", "week");
+        assert_full_hud_text(handle, cx, "quota-second-percent", "59%");
         assert_footer_two_quota_windows(&bounds);
-        println!("footer Claude Code 720pt | 5h 82% · Weekly 41% fit");
+        println!("footer Claude Code 720pt | Left 5h 18% · week 59% fit");
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
@@ -4515,16 +4525,17 @@ mod workspace {
     ) -> Handle {
         std::fs::write(root.join("CLAUDE.md"), "# Footer fixture instructions\n").unwrap();
         let (window, sink) = open_probe_window(cx, width, title);
+        let mode = std::env::var("MATOU_SUBSCRIPTION_PROBE_MODE").unwrap_or_else(|_| "claude-code".into());
         load_footer_fixture(
             window,
             cx,
             &sink,
-            "claude-code",
+            &mode,
             root,
             1,
             2,
             true,
-            Some(660),
+            (mode == "claude-code").then_some(660),
         );
         window
             .update(cx, |view, window, cx| {
@@ -4694,6 +4705,8 @@ mod workspace {
         use matou_native_core::skin_pack::{InstallConflictPolicy, install_skin_pack};
         use objc::{msg_send, sel, sel_impl};
 
+        let subscription = std::env::var("MATOU_FOOTER_PROBE")
+            .is_ok_and(|p| p.starts_with("subscription-screenshots:"));
         let id = "crimson-02";
         install_skin_pack(
             root,
@@ -4709,7 +4722,11 @@ mod workspace {
             1320.,
             Some("Matou · Custom skin footer"),
             ThemePreference::Light,
-            InterfaceLocale::English,
+            if subscription {
+                InterfaceLocale::Chinese
+            } else {
+                InterfaceLocale::English
+            },
         );
         window
             .update(cx, |view, window, cx| {
@@ -4739,7 +4756,7 @@ mod workspace {
                     .unwrap();
             })
         };
-        for width in [1320., 720.] {
+        for width in [1320., if subscription { 940. } else { 720. }] {
             window
                 .update(cx, |_, window, cx| {
                     window.resize(size(px(width), px(780.)));
@@ -4749,11 +4766,29 @@ mod workspace {
             cx.background_executor().timer(Duration::from_millis(100)).await;
             let bounds = draw_preview(cx);
             assert!(bounds["count"].right() <= bounds["return"].right());
-            assert_eq!(bounds["git"].size.width, px(94.));
-            assert!(bounds["agents"].right() <= bounds["primary"].right() + px(0.5));
+            if !subscription || bounds.contains_key("subscription-remaining") {
+                assert_eq!(bounds["git"].size.width, px(94.));
+            }
+            if subscription && bounds.contains_key("quota") {
+                assert!(bounds["name"].right() <= bounds["quota"].left());
+                assert!(bounds["quota"].right() <= bounds["primary"].right());
+                click(handle, cx, MouseButton::Left, bounds["quota"].center());
+                assert!(draw_preview(cx).contains_key("footer-quota-menu"));
+                press(window, cx, "escape");
+                draw_preview(cx);
+            } else if subscription {
+                assert!(
+                    bounds["name"].right() <= bounds["subscription-remaining"].left() + px(0.5)
+                );
+                assert!(
+                    bounds["subscription-remaining"].right() <= bounds["primary"].right() + px(0.5)
+                );
+            } else {
+                assert!(bounds["agents"].right() <= bounds["primary"].right() + px(0.5));
+            }
             assert!(bounds["primary"].right() <= bounds["fixed"].left());
             assert!(bounds["fixed"].right() <= px(width));
-            if width == 1320. {
+            if width == 1320. && bounds.contains_key("cache") {
                 click(handle, cx, MouseButton::Left, bounds["cache"].center());
                 assert!(draw_preview(cx).contains_key("footer-cache-menu"));
                 press(window, cx, "escape");
@@ -4968,7 +5003,10 @@ mod workspace {
                     return;
                 }
                 if let Some(probe) = footer_probe {
-                    if let Some(path) = probe.strip_prefix("skin-screenshots:") {
+                    if let Some(path) = probe
+                        .strip_prefix("skin-screenshots:")
+                        .or_else(|| probe.strip_prefix("subscription-screenshots:"))
+                    {
                         capture_skinned_footer(cx, &fixture_root, std::path::Path::new(path)).await;
                         cx.update(|cx| cx.quit()).unwrap();
                         return;

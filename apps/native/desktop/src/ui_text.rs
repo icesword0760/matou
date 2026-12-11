@@ -935,3 +935,14 @@ impl Element for PreLineText {
         }
     }
 }
+
+pub fn remaining_percent(percent: f64) -> String {
+    let percent = percent.clamp(0., 100.);
+    if percent > 0. && percent < 1. {
+        "<1%".into()
+    } else if percent > 99. && percent < 100. {
+        ">99%".into()
+    } else {
+        format!("{percent:.0}%")
+    }
+}

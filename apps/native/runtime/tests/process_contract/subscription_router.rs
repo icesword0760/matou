@@ -784,6 +784,7 @@ fn read_restored_hud_model(
     host.send(Command::GetAgentHud {
         request_id,
         session_id: launch.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     loop {

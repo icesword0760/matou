@@ -252,6 +252,7 @@ fn confirmed_claude_continuation_delivers_first_stop_and_permission_hooks() -> R
         child.send(Command::GetAgentHud {
             request_id: 17,
             session_id: session.clone(),
+            foreground: false,
         })?;
         let deadline = Instant::now() + TIMEOUT;
         loop {

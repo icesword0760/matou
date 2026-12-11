@@ -274,6 +274,17 @@ pub(crate) struct TargetBinding {
 }
 
 impl TargetBinding {
+    pub(crate) fn footer_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.target.provider, self.target.provider_id, self.auth_index
+        )
+    }
+
+    pub(crate) fn is_antigravity(&self) -> bool {
+        self.target.provider == "antigravity"
+    }
+
     pub fn is_revoked(&self) -> bool {
         *self.revoked.borrow()
     }
@@ -501,6 +512,34 @@ impl SubscriptionService {
             .lock()
             .unwrap()
             .push(Arc::downgrade(cache));
+    }
+
+    pub(crate) fn footer_windows(&self, binding: &TargetBinding) -> Result<Vec<Value>> {
+        self.assert_identity(binding)?;
+        if binding.is_antigravity() {
+            let email = binding
+                .identity
+                .email
+                .as_deref()
+                .context("Account identity unavailable")?;
+            let windows = crate::subscription_footer::antigravity_windows(
+                email,
+                self.manager.footer_environment(),
+            )?;
+            self.assert_identity(binding)?;
+            return Ok(windows);
+        }
+        let connection = self
+            .manager
+            .current_connection()
+            .context("Router offline")?;
+        let files = ManagementClient::new(&connection).credentials()?;
+        let file = credential_entry(&files, SubscriptionProvider::ChatGpt, &binding.identity)
+            .filter(|file| {
+                credential_identity_matches(file, &binding.identity, Some(&binding.auth_index))
+            })
+            .context("Account changed")?;
+        Ok(codex_footer_windows(&file["quota"]))
     }
 
     pub(crate) fn recovery_credentials(&self) -> Result<Vec<Value>> {
@@ -1284,6 +1323,35 @@ fn quota_exhausted_at(file: &Value, now: SystemTime) -> bool {
         })
 }
 
+fn codex_footer_windows(quota: &Value) -> Vec<Value> {
+    let mut windows = Vec::new();
+    if let Some(signals) = quota["signals"].as_object() {
+        for prefix in ["x-codex-primary-", "x-codex-secondary-"] {
+            let field = |suffix: &str| {
+                signals
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&format!("{prefix}{suffix}")))
+                    .map(|(_, v)| v)
+            };
+            let label = match field("window-minutes").and_then(quota_seconds) {
+                Some(300) => "5h",
+                Some(10080) => "Weekly",
+                _ => continue,
+            };
+            let reset = quota_window_reset(signals, prefix, &quota["observed_at"])
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as f64);
+            if let Some(used) =
+                field("used-percent").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+                && let Some(w) = crate::subscription_footer::window(label, 100. - used, reset)
+            {
+                windows.push(w);
+            }
+        }
+    }
+    windows
+}
+
 fn quota_window_reset(
     signals: &serde_json::Map<String, Value>,
     prefix: &str,
@@ -1484,6 +1552,17 @@ mod tests {
             model_mapping: json!({}),
             context_window: None,
         }
+    }
+
+    #[test]
+    fn subscription_footer_identifies_week_by_duration_and_omits_zero_length_window() {
+        let windows = codex_footer_windows(&json!({"signals":{
+            "X-Codex-Primary-Used-Percent":"24","X-Codex-Primary-Window-Minutes":"10080",
+            "X-Codex-Secondary-Used-Percent":"0","X-Codex-Secondary-Window-Minutes":"0"
+        }}));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["label"], "Weekly");
+        assert_eq!(windows[0]["remaining"], 76.);
     }
 
     #[test]

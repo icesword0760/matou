@@ -431,6 +431,10 @@ pub struct ClaudeModelSelection {
 }
 
 impl ClaudeModelSelection {
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     pub fn new(
         provider_id: &str,
         model: &str,

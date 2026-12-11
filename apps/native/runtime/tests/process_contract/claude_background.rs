@@ -292,6 +292,7 @@ fn claude_background_stop_timeout_reaps_the_child_and_resumes_without_blocking_t
     child.send(Command::GetAgentHud {
         request_id: 314,
         session_id: session,
+        foreground: false,
     })?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

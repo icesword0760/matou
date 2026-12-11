@@ -562,7 +562,7 @@ mod workspace {
                 loop {
                     while let Ok(command) = sink.try_recv() {
                         let event = match command {
-                            Command::GetAgentHud { request_id, session_id } => Event::Graph(json!({
+                            Command::GetAgentHud { request_id, session_id, .. } => Event::Graph(json!({
                                 "type":"agentHudResult", "requestId":request_id,
                                 "result":{"hud":{
                                     "model":"Claude Opus", "contextPercent": match session_id.as_str() { RELAY => 1, C => 90, _ => 67 },

@@ -474,6 +474,7 @@ impl Demo {
                 Command::GetAgentHud {
                     request_id,
                     session_id,
+                    ..
                 } => (
                     "agentHudResult",
                     request_id,
@@ -861,6 +862,7 @@ impl Demo {
                 Command::GetAgentHud {
                     request_id,
                     session_id,
+                    ..
                 } if session_id == CLAUDE => Some(request_id),
                 _ => None,
             })
@@ -905,6 +907,7 @@ impl Demo {
                 Command::GetAgentHud {
                     request_id,
                     session_id,
+                    ..
                 } => window
                     .update(cx, |view, window, cx| {
                         let hud = self.hud(&session_id, "Opus/deepseek-v4-pro", false);

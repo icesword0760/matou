@@ -366,6 +366,10 @@ mod tests {
 }
 
 async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str> {
+    discovery_result(&read_json(request).await?)
+}
+
+pub(crate) async fn read_json(request: Request<Empty<Bytes>>) -> Result<Value, &'static str> {
     // No redirect handler, so credentials are never sent to another URL.
     let response = if request.uri().scheme_str() == Some("http") {
         Client::builder(TokioExecutor::new())
@@ -403,7 +407,7 @@ async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str>
     }
     let body: Value =
         serde_json::from_str(&String::from_utf8_lossy(&bytes)).map_err(|_| "unsupported")?;
-    discovery_result(&body)
+    Ok(body)
 }
 
 fn discovery_result(body: &Value) -> Result<Value, &'static str> {
