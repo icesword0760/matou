@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
     thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -86,7 +86,7 @@ impl LaunchIssue {
             self,
             Self::AccountUnavailable
                 | Self::CredentialUnavailable(CredentialIssue {
-                    reason: CredentialReason::Unavailable,
+                    reason: CredentialReason::Unavailable | CredentialReason::QuotaExhausted,
                     ..
                 })
         )
@@ -1090,6 +1090,15 @@ fn credential_issue(
     file: Option<&Value>,
     fallback: CredentialReason,
 ) -> Option<LaunchIssue> {
+    credential_issue_at(row, file, fallback, SystemTime::now())
+}
+
+fn credential_issue_at(
+    row: &StoredSubscription,
+    file: Option<&Value>,
+    fallback: CredentialReason,
+    now: SystemTime,
+) -> Option<LaunchIssue> {
     let account = clean_account_name(&row.name);
     let file = file.unwrap_or(&Value::Null);
     let status = file["status"].as_str().unwrap_or_default();
@@ -1098,7 +1107,7 @@ fn credential_issue(
         CredentialReason::SignInRequired
     } else if file["disabled"] == true || matches!(status, "disabled" | "needs-activation") {
         CredentialReason::Disabled
-    } else if quota_exhausted(file)
+    } else if quota_exhausted_at(file, now)
         || matches!(
             status,
             "usage_limit_reached" | "quota-exhausted" | "rate-limited"
@@ -1143,7 +1152,7 @@ fn clean_account_name(name: &str) -> String {
     }
 }
 
-fn quota_exhausted(file: &Value) -> bool {
+fn quota_exhausted_at(file: &Value, now: SystemTime) -> bool {
     let used_percent = |value: &Value| {
         value
             .as_f64()
@@ -1152,17 +1161,61 @@ fn quota_exhausted(file: &Value) -> bool {
     };
     file["quota_blocked"] == true
         || file["recovery_stage"] == "quota_blocked"
-        || file["quota"]["signals"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(key, value)| {
-                key.to_ascii_lowercase().contains("used-percent") && used_percent(value)
+        || file["quota"]["signals"].as_object().is_some_and(|signals| {
+            signals.iter().any(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                let Some(prefix) = key.strip_suffix("used-percent") else {
+                    return false;
+                };
+                used_percent(value)
+                    && quota_window_reset(signals, prefix, &file["quota"]["observed_at"])
+                        .is_none_or(|reset| reset > now)
             })
+        })
         || file["status_message"].as_str().is_some_and(|message| {
             let message = message.to_ascii_lowercase();
             message.contains("usage_limit_reached") || message.contains("rate_limit")
         })
+}
+
+fn quota_window_reset(
+    signals: &serde_json::Map<String, Value>,
+    prefix: &str,
+    observed_at: &Value,
+) -> Option<SystemTime> {
+    let signal = |suffix: &str| {
+        let name = format!("{prefix}{suffix}");
+        signals
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+            .map(|(_, value)| value)
+    };
+    if let Some(reset) = signal("reset-at").or_else(|| signal("reset_at")) {
+        return quota_timestamp(reset);
+    }
+    let delay = quota_seconds(signal("reset-after-seconds")?)?;
+    quota_timestamp(observed_at)?.checked_add(Duration::from_secs(delay))
+}
+
+fn quota_seconds(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn quota_timestamp(value: &Value) -> Option<SystemTime> {
+    if let Some(seconds) = quota_seconds(value) {
+        return UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
+    }
+    // Validate the calendar date and retain the precision below a millisecond.
+    let date = value.as_str()?.parse::<toml::value::Datetime>().ok()?;
+    let nanos = date.time?.nanosecond.unwrap_or(0) % 1_000_000;
+    let millis = crate::agent_hud_projection::timestamp_ms(value)? as i64;
+    let offset = Duration::from_millis(millis.unsigned_abs());
+    let time = if millis < 0 {
+        UNIX_EPOCH.checked_sub(offset)?
+    } else {
+        UNIX_EPOCH.checked_add(offset)?
+    };
+    time.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
 fn retry_after(row: &StoredSubscription, file: &Value) -> Option<String> {
@@ -1348,6 +1401,85 @@ mod tests {
         let message = launch_issue_message(InterfaceLocale::English, &anyhow::Error::new(issue));
         assert!(message.contains("Expected recovery: unknown"));
         assert!(!message.contains("status_message"));
+    }
+
+    #[test]
+    fn cached_codex_snapshot_releases_at_the_window_reset() {
+        let mut account = row("active");
+        account.name = "ChatGPT".into();
+        let mut file = json!({
+            "status": "active", "quota_blocked": false, "requires_sign_in": false,
+            "quota": {
+                "observed_at": "2026-12-07T20:24:31.808069+08:00",
+                "signals": {
+                    "X-Codex-Primary-Used-Percent": "100",
+                    "X-Codex-Primary-Reset-At": "1796905421"
+                }
+            }
+        });
+        let reset = UNIX_EPOCH + Duration::from_secs(1796905421);
+        let issue_at = |file: &Value, now| {
+            credential_issue_at(&account, Some(file), CredentialReason::Unavailable, now)
+        };
+        let issue = issue_at(&file, reset - Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            issue.message(InterfaceLocale::Chinese),
+            "账号「ChatGPT」额度已用尽，预计于 2026-12-10T12:23:41.000Z 恢复。请在档位表更换账号。"
+        );
+        assert!(!issue.cacheable_for_request());
+        assert!(issue_at(&file, reset).is_none());
+        assert!(issue_at(&file, reset + Duration::from_secs(1)).is_none());
+
+        let signals = file["quota"]["signals"].as_object_mut().unwrap();
+        signals.remove("X-Codex-Primary-Reset-At");
+        signals.insert("X-Codex-Secondary-Reset-At".into(), json!(1));
+        assert!(matches!(
+            issue_at(&file, reset),
+            Some(LaunchIssue::CredentialUnavailable(CredentialIssue {
+                reason: CredentialReason::QuotaExhausted,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn quota_windows_reset_independently_and_require_valid_times() {
+        let mut file = json!({"quota": {
+            "observed_at": "1970-01-01T08:00:01.000100+08:00",
+            "signals": {
+                "Primary-Used-Percent": 100, "PRIMARY-RESET_AT": "1970-01-01T00:00:01Z",
+                "secondary-used-percent": 100, "Secondary-Reset-After-Seconds": "2"
+            }
+        }});
+        let now = UNIX_EPOCH + Duration::from_secs(3);
+        let reset = now + Duration::from_micros(100);
+        assert!(quota_exhausted_at(&file, now));
+        assert!(!quota_exhausted_at(&file, reset));
+        file["quota"]["signals"]["secondary-reset-at"] = json!("bad epoch");
+        assert!(quota_exhausted_at(&file, reset));
+        file["quota"]["signals"]
+            .as_object_mut()
+            .unwrap()
+            .remove("secondary-reset-at");
+        for invalid in [
+            Value::Null,
+            json!("2026-02-31T00:00:00Z"),
+            json!("bad date"),
+        ] {
+            file["quota"]["observed_at"] = invalid;
+            assert!(quota_exhausted_at(&file, reset));
+        }
+    }
+
+    #[test]
+    fn sign_in_failure_stays_cached_and_unavailable_is_rechecked() {
+        let account = row("expired");
+        assert!(
+            credential_issue(&account, None, CredentialReason::Unavailable)
+                .unwrap()
+                .cacheable_for_request()
+        );
+        assert!(!account_unavailable_issue(&account).cacheable_for_request());
     }
 
     #[test]
