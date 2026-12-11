@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
+    time::Duration,
 };
 #[derive(Default)]
 pub struct WorkspacePathChecks {
@@ -22,7 +23,8 @@ impl WorkspacePathChecks {
         thread::Builder::new()
             .name("workspace-path".into())
             .spawn(move || {
-                let reason = inspect(std::path::Path::new(&root));
+                let reason =
+                    inspect_with_retry(|| inspect(std::path::Path::new(&root)), thread::sleep);
                 let checked_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -51,6 +53,21 @@ impl WorkspacePathChecks {
     }
 }
 
+fn inspect_with_retry(
+    mut check: impl FnMut() -> &'static str,
+    mut wait: impl FnMut(Duration),
+) -> &'static str {
+    let mut reason = check();
+    for _ in 0..2 {
+        if reason != "no-access" {
+            break;
+        }
+        wait(Duration::from_millis(150));
+        reason = check();
+    }
+    reason
+}
+
 fn record_check(
     owner: &mut ShellOwner,
     workspace_id: &str,
@@ -77,4 +94,45 @@ fn record_check(
     };
     owner.commit_workspace_path(&state)?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_attempts(results: &[&'static str]) {
+        let mut remaining = results.iter().copied();
+        let mut waits = Vec::new();
+        let reason = inspect_with_retry(
+            || remaining.next().expect("unexpected extra check"),
+            |delay| waits.push(delay),
+        );
+        assert_eq!(remaining.len(), 0);
+        assert_eq!(reason, *results.last().unwrap());
+        assert_eq!(waits, vec![Duration::from_millis(150); results.len() - 1]);
+    }
+
+    #[test]
+    fn transient_no_access_recovers() {
+        assert_attempts(&["no-access", ""]);
+        assert_attempts(&["no-access", "no-access", ""]);
+    }
+
+    #[test]
+    fn persistent_no_access_returns_after_three_checks() {
+        assert_attempts(&["no-access"; 3]);
+    }
+
+    #[test]
+    fn other_failures_stop_immediately() {
+        for reason in ["missing", "not-directory", "unknown"] {
+            assert_attempts(&[reason]);
+            assert_attempts(&["no-access", reason]);
+        }
+    }
+
+    #[test]
+    fn valid_path_returns_immediately() {
+        assert_attempts(&[""]);
+    }
 }
