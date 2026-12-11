@@ -1,4 +1,4 @@
-//! Read-only DSH v4 transcript catalog and per-card title observation.
+//! Read-only DSH transcript catalog and per-card title observation.
 
 use std::{
     borrow::Cow,
@@ -786,7 +786,14 @@ fn ordinary_path(path: PathBuf) -> PathBuf {
 }
 
 fn find_transcript(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
-    for name in ["session.v4.jsonl.zstd", "session.v4.jsonl"] {
+    for name in [
+        "session.v4.jsonl.zstd",
+        "session.v4.jsonl",
+        "session.v3.jsonl.zstd",
+        "session.v3.jsonl",
+        "session.jsonl.zstd",
+        "session.jsonl",
+    ] {
         let path = directory.join(name);
         match path.metadata() {
             Ok(file) if file.is_file() => {
@@ -799,6 +806,30 @@ fn find_transcript(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn transcript_for_session(root: &Path, id: &str) -> Option<PathBuf> {
+    if !is_session_id(id) {
+        return None;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().ok().is_some_and(|kind| kind.is_dir()) {
+                if path.file_name().and_then(|name| name.to_str()) == Some(id) {
+                    let mut paths = Vec::new();
+                    find_transcript(&path, &mut paths).ok()?;
+                    return paths.into_iter().next();
+                }
+                stack.push(path);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1765,5 +1796,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(event_window(12, &options, 5), (0, 0));
+    }
+
+    #[test]
+    fn transcript_resolver_supports_v3_and_legacy_after_v4() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("custom-sessions");
+        let v3 = root.join("v3-session");
+        fs::create_dir_all(&v3).unwrap();
+        fs::write(v3.join("session.v3.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            transcript_for_session(&root, "v3-session").unwrap().file_name(),
+            Some(std::ffi::OsStr::new("session.v3.jsonl"))
+        );
+
+        let legacy = root.join("legacy-session");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("session.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            transcript_for_session(&root, "legacy-session").unwrap().file_name(),
+            Some(std::ffi::OsStr::new("session.jsonl"))
+        );
+
+        fs::write(v3.join("session.v4.jsonl.zstd"), "not-used\n").unwrap();
+        assert_eq!(
+            transcript_for_session(&root, "v3-session").unwrap().file_name(),
+            Some(std::ffi::OsStr::new("session.v4.jsonl.zstd"))
+        );
     }
 }

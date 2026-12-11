@@ -7,10 +7,11 @@
 
 use std::collections::{HashSet, VecDeque};
 
-pub mod cli;
 mod claude_output;
+pub mod cli;
 pub mod dedup;
 pub mod filter;
+mod handoff;
 pub mod interceptor;
 pub mod outline;
 pub mod store;
@@ -20,9 +21,9 @@ use matou_native_core::{
     sessions::InterfaceLocale,
 };
 use regex::Regex;
-use std::path::Path;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::agent_hud_projection::{ContextUsageSample, HudProvider, ToolActivity, ToolStatus};
@@ -170,6 +171,35 @@ pub struct HandoffBrief {
     pub recent_tools: Vec<ToolTraceEntry>,
     pub log_ids: Vec<String>,
     pub markdown: String,
+    pub source_kind: String,
+    pub target_kind: String,
+    pub source_session_id: String,
+    pub provider_session_id: Option<String>,
+    pub branch: Option<String>,
+    pub transcript_path: Option<String>,
+    pub turn_count: usize,
+    pub included_turns: usize,
+    pub modified_file_count: usize,
+    pub recent_tool_count: usize,
+    pub log_id_count: usize,
+    pub estimated_chars: usize,
+    pub source_busy: bool,
+    pub git_snapshot_timed_out: bool,
+    pub transcript_unavailable: bool,
+    pub redaction_count: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HandoffOptions<'a> {
+    pub source_session_id: Option<&'a str>,
+    pub target_kind: Option<&'a str>,
+    pub supplement: Option<&'a str>,
+    pub provider_session_id: Option<&'a str>,
+    pub transcript_path: Option<&'a Path>,
+    pub branch: Option<&'a str>,
+    pub source_busy: bool,
+    pub git_snapshot_timed_out: bool,
 }
 
 /// Per-session KV-cache, context pressure, and handoff state.
@@ -223,6 +253,10 @@ impl SessionContextGuard {
 
     pub fn provider_id(&self) -> &'static str {
         provider_id(self.provider)
+    }
+
+    pub(crate) fn has_active_tool(&self) -> bool {
+        self.has_active_tool
     }
 
     pub fn record_saved_noise(&mut self, bytes: u64) {
@@ -497,14 +531,40 @@ impl SessionContextGuard {
         log_ids: &[String],
         secrets: &[String],
     ) -> HandoffBrief {
-        let redact = |text: &str| rescue::redact(text, secrets);
-        let session_name = session_name.map(redact);
-        let cwd = cwd.map(redact);
+        self.build_handoff_with_options(
+            session_name,
+            cwd.as_deref(),
+            locale,
+            modified_files,
+            log_ids,
+            secrets,
+            &HandoffOptions::default(),
+        )
+    }
+
+    pub(crate) fn build_handoff_with_options(
+        &self,
+        session_name: Option<&str>,
+        cwd: Option<&str>,
+        locale: InterfaceLocale,
+        modified_files: &[String],
+        log_ids: &[String],
+        secrets: &[String],
+        options: &HandoffOptions<'_>,
+    ) -> HandoffBrief {
+        let mut redaction_count = 0;
+        let mut redact = |text: &str| {
+            let redacted = rescue::redact(text, secrets);
+            redaction_count += redaction_delta(text, &redacted);
+            redacted
+        };
+        let session_name = session_name.map(&mut redact);
+        let cwd = cwd.map(&mut redact);
         let mut seen_files = HashSet::new();
         let modified_files: Vec<String> = self
             .recorded_modified_files()
             .chain(modified_files.iter().map(String::as_str))
-            .map(redact)
+            .map(&mut redact)
             .filter(|path| seen_files.insert(path.clone()))
             .collect();
         let mut recent_tools: Vec<_> = self
@@ -512,12 +572,43 @@ impl SessionContextGuard {
             .iter()
             .map(|tool| ToolTraceEntry {
                 tool_name: redact(&tool.tool_name),
-                target: tool.target.as_deref().map(redact),
+                target: tool.target.as_deref().map(&mut redact),
                 succeeded: tool.succeeded,
                 exit_code: tool.exit_code,
             })
             .collect();
 
+        let source_kind = provider_id(self.provider).to_owned();
+        let target_kind = options
+            .target_kind
+            .unwrap_or(source_kind.as_str())
+            .to_owned();
+        let provider_session_id = options.provider_session_id.map(&mut redact);
+        let transcript_path = options
+            .transcript_path
+            .map(|path| redact(&path.to_string_lossy()));
+        let branch = options.branch.map(&mut redact);
+        let supplement = options
+            .supplement
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(&mut redact);
+        let english = matches!(locale, InterfaceLocale::English);
+        let excerpt = handoff::extract(
+            source_kind.as_str(),
+            provider_session_id.as_deref(),
+            options.transcript_path,
+            secrets,
+            english,
+        );
+        let mut warnings = excerpt.warnings.clone();
+        if options.git_snapshot_timed_out {
+            warnings.push(if english {
+                "Git snapshot exceeded 400ms, so recorded file observations were retained".into()
+            } else {
+                "Git 快照超过 400ms，已保留运行时记录的改动文件".into()
+            });
+        }
         let mut markdown = render_handoff_markdown(
             self.provider,
             session_name.as_deref(),
@@ -525,6 +616,26 @@ impl SessionContextGuard {
             self.context_percent,
             &modified_files,
             &recent_tools,
+            locale,
+        );
+        let source_session_id = redact(
+            options
+                .source_session_id
+                .or(provider_session_id.as_deref())
+                .unwrap_or_default(),
+        );
+        markdown = render_extended_handoff_markdown(
+            markdown,
+            source_kind.as_str(),
+            target_kind.as_str(),
+            &source_session_id,
+            provider_session_id.as_deref(),
+            cwd.as_deref(),
+            branch.as_deref(),
+            transcript_path.as_deref(),
+            supplement.as_deref(),
+            &excerpt,
+            &warnings,
             locale,
         );
         for tool in &mut recent_tools {
@@ -543,15 +654,37 @@ impl SessionContextGuard {
             }
         }
 
+        let markdown_before_redaction = markdown.clone();
+        let markdown = redact_secrets(&markdown);
+        redaction_count += redaction_delta(&markdown_before_redaction, &markdown);
+        redaction_count += excerpt.redaction_count;
+        let recent_tool_count = recent_tools.len();
         HandoffBrief {
             provider: self.provider,
             session_name,
             cwd,
             context_percent: self.context_percent,
+            modified_file_count: modified_files.len(),
             modified_files,
             recent_tools,
             log_ids: log_ids.to_vec(),
-            markdown: redact_secrets(&markdown),
+            markdown: markdown.clone(),
+            source_kind,
+            target_kind,
+            source_session_id,
+            provider_session_id,
+            branch,
+            transcript_path: transcript_path.or(excerpt.transcript_path),
+            turn_count: excerpt.turn_count,
+            included_turns: excerpt.included_turns,
+            recent_tool_count,
+            log_id_count: log_ids.len(),
+            estimated_chars: markdown.chars().count().min(handoff::HANDOFF_LIMIT),
+            source_busy: options.source_busy,
+            git_snapshot_timed_out: options.git_snapshot_timed_out,
+            transcript_unavailable: excerpt.unavailable,
+            redaction_count,
+            warnings,
         }
     }
 
@@ -594,8 +727,7 @@ impl SessionContextGuard {
                     timing,
                     ttl,
                 )
-            },
-        );
+            });
         let warm = remaining_sec > 0;
         let cold_since_ms = deadline
             .filter(|_| !warm)
@@ -837,6 +969,135 @@ fn render_handoff_markdown(
     lines.join("\n")
 }
 
+fn render_extended_handoff_markdown(
+    markdown: String,
+    source_kind: &str,
+    target_kind: &str,
+    source_session_id: &str,
+    provider_session_id: Option<&str>,
+    cwd: Option<&str>,
+    branch: Option<&str>,
+    transcript_path: Option<&str>,
+    supplement: Option<&str>,
+    excerpt: &handoff::TranscriptExcerpt,
+    warnings: &[String],
+    locale: InterfaceLocale,
+) -> String {
+    let english = matches!(locale, InterfaceLocale::English);
+    let mut header = String::new();
+    header.push_str(if english {
+        "# Cross-agent handoff\n"
+    } else {
+        "# 跨 Agent 现场交接\n"
+    });
+    header.push_str(&format!(
+        "- **{}**: {} → {}\n",
+        if english {
+            "Agent"
+        } else {
+            "来源 Agent → 目标 Agent"
+        },
+        source_kind,
+        target_kind
+    ));
+    header.push_str(&format!(
+        "- **{}**: `{}`\n",
+        if english {
+            "Matou session"
+        } else {
+            "Matou 会话"
+        },
+        source_session_id
+    ));
+    if let Some(provider_session_id) = provider_session_id.filter(|id| !id.is_empty()) {
+        header.push_str(&format!(
+            "- **{}**: `{}`\n",
+            if english {
+                "Provider session"
+            } else {
+                "原厂会话"
+            },
+            provider_session_id
+        ));
+    }
+    if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
+        header.push_str(&format!("- **cwd**: `{}`\n", cwd.trim()));
+    }
+    if let Some(branch) = branch.filter(|branch| !branch.trim().is_empty()) {
+        header.push_str(&format!(
+            "- **{}**: `{}`\n",
+            if english { "Branch" } else { "分支" },
+            branch.trim()
+        ));
+    }
+    if !warnings.is_empty() {
+        header.push_str(&format!(
+            "- **{}**: {}\n",
+            if english { "Status" } else { "状态" },
+            warnings.join("; ")
+        ));
+    }
+    header.push('\n');
+    if let Some(supplement) = supplement {
+        header.push_str(if english {
+            "## Handoff instructions\n"
+        } else {
+            "## 本次交接补充交代\n"
+        });
+        header.push_str(supplement.trim());
+        header.push_str("\n\n");
+    }
+    header.push_str(if english {
+        "## Original goal and recent conversation\n"
+    } else {
+        "## 原始目标与近期对话脉络\n"
+    });
+    if excerpt.text.is_empty() {
+        header.push_str(if english {
+            "Transcript content is unavailable. Continue from the runtime observations below.\n"
+        } else {
+            "原厂对话正文暂不可用，请根据下面的运行时观察值继续。\n"
+        });
+    } else {
+        header.push_str(&excerpt.text);
+        header.push('\n');
+    }
+    if let Some(path) = transcript_path.filter(|path| !path.is_empty()) {
+        header.push_str(&format!(
+            "\n- **{}**: `{}`\n",
+            if english {
+                "Read-only source pointer"
+            } else {
+                "原会话只读回查路径"
+            },
+            path
+        ));
+    }
+    header.push_str(if english {
+        "- Read the source session by provider session ID when needed. Do not modify the source session.\n\n"
+    } else {
+        "- 需要回查时按原厂会话 ID 只读打开，切勿修改源会话。\n\n"
+    });
+    header.push_str(&markdown);
+    let mut redacted = redact_secrets(&header);
+    if redacted.chars().count() > handoff::HANDOFF_LIMIT {
+        redacted.truncate(redacted.floor_char_boundary(handoff::HANDOFF_LIMIT));
+        redacted.push_str(if english {
+            "\n\n[Handoff truncated]\n"
+        } else {
+            "\n\n[交接单已按上限截断]\n"
+        });
+    }
+    redacted
+}
+
+fn redaction_delta(original: &str, redacted: &str) -> usize {
+    redacted
+        .matches("[REDACTED]")
+        .count()
+        .saturating_sub(original.matches("[REDACTED]").count())
+}
+
 fn handoff_target(step: &ToolTraceEntry, cwd: Option<&str>) -> Option<String> {
     let target = step.target.as_deref()?.trim();
     let command = matches!(
@@ -1054,7 +1315,11 @@ mod tests {
             InterfaceLocale::Chinese,
         );
         assert!(brief_zh.markdown.contains("# 会话交接摘要"));
-        assert!(brief_zh.markdown.contains("apps/native/runtime/src/host.rs"));
+        assert!(
+            brief_zh
+                .markdown
+                .contains("apps/native/runtime/src/host.rs")
+        );
         assert!(!brief_zh.markdown.contains("sk-secret1234567890abcdef"));
         assert!(brief_zh.markdown.contains("[REDACTED]"));
 
@@ -1129,7 +1394,11 @@ mod tests {
             .filter(|line| line.starts_with("- `Bash`"));
         let first = steps.next().unwrap();
         assert!(first.starts_with("- `Bash` (printf 测试"));
-        let (target, _) = first.strip_prefix("- `Bash` (").unwrap().split_once('…').unwrap();
+        let (target, _) = first
+            .strip_prefix("- `Bash` (")
+            .unwrap()
+            .split_once('…')
+            .unwrap();
         assert_eq!(target.chars().count(), 320);
         assert_eq!(steps.next(), Some("- `Bash` (cd /repo/other && pwd) — ok"));
     }

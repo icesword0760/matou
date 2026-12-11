@@ -265,6 +265,10 @@ impl Run {
         None
     }
 
+    pub fn transcript_path(&self) -> Option<PathBuf> {
+        self.rollout.as_ref().map(|(path, _)| path.clone())
+    }
+
     pub fn confirm(&mut self, rollout: Option<(PathBuf, File)>, identity: String) {
         self.title = self
             .home

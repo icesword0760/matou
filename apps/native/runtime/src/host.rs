@@ -38,13 +38,16 @@ use crate::{
     codex_launch::{self, CodexLaunch},
     codex_permissions,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::store::get_saved_stats,
+    context_guard::{HandoffBrief, store::get_saved_stats},
     dsh_catalog::{self, DshSessionCatalog},
     egress_probe::{self, EgressMonitor, EgressSample, Family, LiveEgressSampler, RuleMode},
     environment_runtime::{self, EnvironmentTarget, WorktreeExpectation},
     history_worker::{HistoryReply, HistoryRequest, HistoryWorker},
     host_control::{ControlServer, RescueDelivery, RescuePrompt},
-    owner::{ClaudeForkRebuild, DshLaunch, HandoffSource, LaunchActivity, OwnerEvent, ShellOwner},
+    owner::{
+        ClaudeForkRebuild, DshLaunch, HandoffSource, LaunchActivity, OwnerEvent, ShellOwner,
+        build_handoff_from_snapshot,
+    },
     protocol::{
         ClaudeModelCatalogReply, ClaudeModelCatalogResult, ClaudeModelPreferencesReply,
         ClaudeRoleAssignmentsReply, ProviderSettingsReply, ProviderSettingsResult,
@@ -1063,6 +1066,10 @@ pub enum Command {
     WarmSessionCache {
         request_id: u64,
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supplement: Option<String>,
     },
     ForkSession {
         scene_id: String,
@@ -1076,6 +1083,10 @@ pub enum Command {
     },
     RetryFork {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supplement: Option<String>,
     },
     CreateWorkspace {
         root_directory: String,
@@ -2010,6 +2021,34 @@ fn wiring_result(kind: &str, request_id: u64, result: Result<Value>) -> Event {
     })
 }
 
+fn handoff_brief_value(session_id: &str, brief: HandoffBrief) -> Value {
+    json!({
+        "sessionId": session_id,
+        "markdown": brief.markdown,
+        "modifiedFiles": brief.modified_files,
+        "logIds": brief.log_ids,
+        "contextPercent": brief.context_percent,
+        "sourceKind": brief.source_kind,
+        "targetKind": brief.target_kind,
+        "sourceSessionId": brief.source_session_id,
+        "providerSessionId": brief.provider_session_id,
+        "cwd": brief.cwd,
+        "branch": brief.branch,
+        "transcriptPath": brief.transcript_path,
+        "turnCount": brief.turn_count,
+        "includedTurns": brief.included_turns,
+        "modifiedFileCount": brief.modified_file_count,
+        "recentToolCount": brief.recent_tool_count,
+        "logIdCount": brief.log_id_count,
+        "estimatedChars": brief.estimated_chars,
+        "sourceBusy": brief.source_busy,
+        "gitSnapshotTimedOut": brief.git_snapshot_timed_out,
+        "transcriptUnavailable": brief.transcript_unavailable,
+        "redactionCount": brief.redaction_count,
+        "warnings": brief.warnings,
+    })
+}
+
 fn git_reply_event(command: &Command) -> Option<(u64, fn(GitReply) -> Event)> {
     Some(match command {
         Command::GitStatusDetail { request_id, .. } => (*request_id, Event::GitStatusDetail),
@@ -2665,11 +2704,20 @@ impl RuntimeWiring {
             Command::GetSessionHandoffBrief {
                 request_id,
                 session_id,
+                target_kind,
+                supplement,
             } => (
                 "sessionHandoffBriefResult",
                 *request_id,
                 Ok(owner
-                    .and_then(|owner| owner.session_handoff_brief(session_id, data_root))
+                    .and_then(|owner| {
+                        owner.session_handoff_brief_with_options(
+                            session_id,
+                            data_root,
+                            target_kind.as_deref(),
+                            supplement.as_deref(),
+                        )
+                    })
                     .map_or(Value::Null, |brief| {
                         json!({
                             "sessionId": session_id,
@@ -2677,6 +2725,24 @@ impl RuntimeWiring {
                             "modifiedFiles": brief.modified_files,
                             "logIds": brief.log_ids,
                             "contextPercent": brief.context_percent,
+                            "sourceKind": brief.source_kind,
+                            "targetKind": brief.target_kind,
+                            "sourceSessionId": brief.source_session_id,
+                            "providerSessionId": brief.provider_session_id,
+                            "cwd": brief.cwd,
+                            "branch": brief.branch,
+                            "transcriptPath": brief.transcript_path,
+                            "turnCount": brief.turn_count,
+                            "includedTurns": brief.included_turns,
+                            "modifiedFileCount": brief.modified_file_count,
+                            "recentToolCount": brief.recent_tool_count,
+                            "logIdCount": brief.log_id_count,
+                            "estimatedChars": brief.estimated_chars,
+                            "sourceBusy": brief.source_busy,
+                            "gitSnapshotTimedOut": brief.git_snapshot_timed_out,
+                            "transcriptUnavailable": brief.transcript_unavailable,
+                            "redactionCount": brief.redaction_count,
+                            "warnings": brief.warnings,
                         })
                     })),
             ),
@@ -4987,6 +5053,7 @@ fn run_writable_domain(
     let mut claude_launch_targets = HashMap::new();
     let mut permission_changes = HashMap::<String, PermissionChange>::new();
     let mut permission_results = Vec::new();
+    let mut latest_handoff_requests = HashMap::<String, u64>::new();
     let (catalog_requests, catalog_replies) = start_provider_catalog(
         owner.dsh_session_root.clone(),
         owner.codex_session_root(),
@@ -6094,6 +6161,8 @@ fn run_writable_domain(
             if let Command::RescueSessionWithHandoff {
                 request_id,
                 session_id,
+                target_kind,
+                supplement,
             } = &command
             {
                 if rescues.contains_key(request_id) {
@@ -6106,6 +6175,8 @@ fn run_writable_domain(
                     window_id,
                     *request_id,
                     session_id,
+                    target_kind.as_deref(),
+                    supplement.as_deref(),
                 );
                 match result {
                     Ok(Some((created, prompt, source))) => {
@@ -6154,6 +6225,40 @@ fn run_writable_domain(
                         send.send_blocking(with_graph_projection(reply, projection))?;
                     }
                 }
+                continue;
+            }
+            if let Command::GetSessionHandoffBrief {
+                request_id,
+                session_id,
+                target_kind,
+                supplement,
+            } = &command
+            {
+                if latest_handoff_requests
+                    .get(session_id)
+                    .is_some_and(|latest| *latest > *request_id)
+                {
+                    continue;
+                }
+                latest_handoff_requests.insert(session_id.clone(), *request_id);
+                let snapshot = owner.prepare_session_handoff(
+                    session_id,
+                    target_kind.as_deref(),
+                    supplement.as_deref(),
+                );
+                let session_id = session_id.clone();
+                let request_id = *request_id;
+                let send = send.clone();
+                thread::spawn(move || {
+                    let result = snapshot
+                        .map(|snapshot| handoff_brief_value(&session_id, build_handoff_from_snapshot(snapshot)))
+                        .unwrap_or(Value::Null);
+                    let _ = send.send_blocking(wiring_result(
+                        "sessionHandoffBriefResult",
+                        request_id,
+                        Ok(result),
+                    ));
+                });
                 continue;
             }
             if let Some(reply) = wiring.handle(&command, &data_root, Some(owner)) {
@@ -12025,8 +12130,12 @@ pub(crate) fn start_context_rescue(
     window_id: &str,
     request_id: u64,
     source: &str,
+    target_kind: Option<&str>,
+    supplement: Option<&str>,
 ) -> Result<Option<(Value, RescuePrompt, HandoffSource)>> {
-    let Some(brief) = owner.session_handoff_brief(source, data_root) else {
+    let Some(brief) =
+        owner.session_handoff_brief_with_options(source, data_root, target_kind, supplement)
+    else {
         return Ok(None);
     };
     let handoff_source = owner.handoff_source(source, &brief);
@@ -12037,7 +12146,9 @@ pub(crate) fn start_context_rescue(
     let command = CommandMetadata {
         command_id: format!("host-rescue-create:{generation}:{window_id}:{request_id}"),
         command_type: "hierarchy.rescue-session".into(),
-        request_hash: json!({"sourceSessionId": source}).to_string(),
+        request_hash:
+            json!({"sourceSessionId": source, "targetKind": target_kind, "supplement": supplement})
+                .to_string(),
         causation_id: None,
         correlation_id: None,
     };
@@ -12056,6 +12167,7 @@ pub(crate) fn start_context_rescue(
         &input,
         &canvas_ids(),
         &canvas_messages(),
+        target_kind,
     )?["created"]
         .clone();
     let session = created["session"]["id"]

@@ -934,6 +934,7 @@ async fn check_new_card_reveal(
                 Command::RescueSessionWithHandoff {
                     request_id,
                     session_id,
+                    ..
                 } if session_id == A => Some(request_id),
                 _ => None,
             })

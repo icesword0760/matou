@@ -411,6 +411,8 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
             WINDOW,
             3,
             SOURCE,
+            None,
+            None,
         )?
         .unwrap();
         assert_eq!(created["session"]["kind"], profile.kind());
@@ -494,6 +496,8 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
             WINDOW,
             3,
             SOURCE,
+            None,
+            None,
         )?
         .unwrap();
         assert_eq!(replay.session, card);
@@ -519,6 +523,49 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
 }
 
 #[test]
+fn rescue_can_create_a_cross_agent_sibling_without_touching_source() -> Result<()> {
+    let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
+    fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
+    let source_before = fixture.owner.session(SOURCE)?.unwrap();
+    let (created, prompt, _) = start_context_rescue(
+        &mut fixture.owner,
+        &fixture.data,
+        GENERATION,
+        WINDOW,
+        31,
+        SOURCE,
+        Some("codex"),
+        Some("继续检查跨 Agent 交接 api_key=secret-value"),
+    )?
+    .unwrap();
+    assert_eq!(created["session"]["kind"], "codex");
+    assert_eq!(created["session"]["cwd"], source_before.cwd);
+    assert_eq!(fixture.owner.session(SOURCE)?.unwrap().kind, "claude-code");
+    assert_eq!(
+        fixture.owner.session(SOURCE)?.unwrap().title,
+        source_before.title
+    );
+    assert!(prompt.markdown.contains("本次交接补充交代"));
+    assert!(prompt.markdown.contains("[REDACTED]"));
+
+    let error = match start_context_rescue(
+        &mut fixture.owner,
+        &fixture.data,
+        GENERATION,
+        WINDOW,
+        32,
+        SOURCE,
+        Some("unknown-agent"),
+        None,
+    ) {
+        Err(error) => error,
+        Ok(_) => anyhow::bail!("invalid target unexpectedly created a rescue"),
+    };
+    assert!(error.to_string().contains("Unsupported handoff target"));
+    Ok(())
+}
+
+#[test]
 fn rescue_timeout_after_paste_fences_enter_and_replay() -> Result<()> {
     let mut fixture = Fixture::new(LaunchProfile::Codex)?;
     fixture.launch(SOURCE, LaunchProfile::Codex)?;
@@ -529,6 +576,8 @@ fn rescue_timeout_after_paste_fences_enter_and_replay() -> Result<()> {
         WINDOW,
         4,
         SOURCE,
+        None,
+        None,
     )?
     .unwrap();
     let card = prompt.session.clone();
@@ -593,7 +642,10 @@ fn dsh_context_readings_stay_in_the_hud_without_context_reminders() -> Result<()
     let apply = |owner: &mut ShellOwner, payload| {
         owner.apply_dsh_hook(scope.clone(), &payload, &mut Vec::new())
     };
-    let scene = fixture.owner.notification_scene_id(WINDOW, SOURCE)?.unwrap();
+    let scene = fixture
+        .owner
+        .notification_scene_id(WINDOW, SOURCE)?
+        .unwrap();
     let has_notification = |owner: &mut ShellOwner| {
         owner.next_context_reminder_poll = Instant::now();
         let mut events = Vec::new();

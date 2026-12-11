@@ -86,6 +86,7 @@ pub struct RenameInput {
     /// the frozen default colors for every other caller.
     pub text_color: Option<Rgba>,
     pub placeholder_color: Option<Rgba>,
+    max_units: Option<usize>,
     dialog_dark: Option<bool>,
     popover_skin: Option<crate::skin_engine::PopoverInputStyles>,
     session_loader_search_style: bool,
@@ -113,6 +114,7 @@ impl RenameInput {
             search_style: false,
             text_color: None,
             placeholder_color: None,
+            max_units: Some(20),
             dialog_dark: None,
             popover_skin: None,
             session_loader_search_style: false,
@@ -144,6 +146,18 @@ impl RenameInput {
         } else {
             rgba(0x00000066)
         });
+    }
+
+    pub fn set_max_units(&mut self, max_units: Option<usize>) {
+        self.max_units = max_units;
+        if self.document.is_none() && !self.search_style {
+            let limit = self.max_units.unwrap_or(20);
+            let end = Self::to_byte(&self.text, limit);
+            if end < self.text.len() {
+                self.text.truncate(end);
+                self.selection = self.text.len()..self.text.len();
+            }
+        }
     }
 
     pub fn set_dialog_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin) {
@@ -314,7 +328,7 @@ impl RenameInput {
             let remaining = (if self.search_style {
                 usize::MAX
             } else {
-                20usize
+                self.max_units.unwrap_or(20)
             })
             .saturating_sub(
                 self.text[..range.start].encode_utf16().count()
@@ -1119,6 +1133,25 @@ mod tests {
     use super::*;
     use crate::skin_engine::test_warm_popover_skin;
     use matou_native_core::skin_pack::contrast_ratio;
+
+    #[::core::prelude::v1::test]
+    fn max_units_can_expand_handoff_without_changing_default_rename_limit() {
+        let mut app = TestAppContext::single();
+        let default = app.add_window(|_, cx| RenameInput::new(String::new(), cx));
+        default.update(&mut app, |input, window, cx| {
+            input.replace_text_in_range(None, &"中".repeat(30), window, cx);
+            assert_eq!(input.text.encode_utf16().count(), 20);
+        }).unwrap();
+        let handoff = app.add_window(|_, cx| {
+            let mut input = RenameInput::new(String::new(), cx);
+            input.set_max_units(Some(120));
+            input
+        });
+        handoff.update(&mut app, |input, window, cx| {
+            input.replace_text_in_range(None, &"中".repeat(130), window, cx);
+            assert_eq!(input.text.encode_utf16().count(), 120);
+        }).unwrap();
+    }
 
     #[::core::prelude::v1::test]
     fn ime_unmark_restores_windows_selection_and_accepts_appkit_preedit() {

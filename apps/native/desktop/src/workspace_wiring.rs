@@ -1,5 +1,7 @@
 use super::*;
 
+const CONTEXT_RESCUE_TIMEOUT: Duration = Duration::from_secs(25);
+
 #[path = "footer_claude_accounts.rs"]
 mod footer_claude_accounts;
 use footer_claude_accounts::AccountUi;
@@ -2970,6 +2972,16 @@ impl Workspace {
     }
 
     pub(super) fn request_context_rescue(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.request_context_rescue_with_handoff(session, None, None, cx);
+    }
+
+    pub(super) fn request_context_rescue_with_handoff(
+        &mut self,
+        session: &str,
+        target_kind: Option<&str>,
+        supplement: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.context_rescue_requests.contains_key(session) {
             return;
         }
@@ -2981,6 +2993,8 @@ impl Workspace {
                 Command::RescueSessionWithHandoff {
                     request_id,
                     session_id: session.to_owned(),
+                    target_kind: target_kind.map(str::to_owned),
+                    supplement,
                 },
             )
             .is_ok()
@@ -2995,6 +3009,30 @@ impl Workspace {
                     }),
                 },
             );
+            let session = session.to_owned();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(CONTEXT_RESCUE_TIMEOUT)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let expired = this
+                        .context_rescue_requests
+                        .get(&session)
+                        .is_some_and(|request| request.request_id == request_id);
+                    if expired {
+                        this.context_rescue_requests.remove(&session);
+                        this.show_error_toast(
+                            this.locale.text(
+                                "交接等待超时，请重试。",
+                                "Handoff timed out. Try again.",
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             cx.notify();
         } else {
             self.show_error_toast(
@@ -3076,6 +3114,8 @@ impl Workspace {
                 Command::GetSessionHandoffBrief {
                     request_id,
                     session_id,
+                    target_kind: None,
+                    supplement: None,
                 },
             )
             .is_err()
@@ -3262,6 +3302,23 @@ impl Workspace {
             return;
         }
         if kind == "sessionHandoffBriefResult" {
+            let reply_error = self.wiring_reply_error(reply);
+            if let Some(popup) = self
+                .footer_popovers
+                .values_mut()
+                .find(|popup| popup.handoff.as_ref().is_some_and(|handoff| handoff.brief_request == Some(request_id)))
+            {
+                if let Some(handoff) = popup.handoff.as_mut() {
+                    handoff.brief_request = None;
+                    handoff.brief_timeout = None;
+                    handoff.error = reply_error;
+                    if handoff.error.is_none() {
+                        handoff.brief = reply["result"].is_object().then(|| reply["result"].clone());
+                    }
+                }
+                cx.notify();
+                return;
+            }
             if let Some(markdown) = reply["result"]["markdown"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())

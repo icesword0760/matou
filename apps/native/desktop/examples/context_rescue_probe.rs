@@ -383,8 +383,10 @@ mod workspace {
         wait_for(handle, cx, "cache", true).await;
         wait_for(handle, cx, &format!("card-cache-decision-{SMALL}"), false).await;
         click(handle, cx, "cache");
-        wait_for(handle, cx, &format!("footer-rescue-{SMALL}"), true).await;
-        assert!(!draw(handle, cx).contains_key("footer-cache-compare"));
+        wait_for(handle, cx, "footer-cache-menu", true).await;
+        let small_cache = draw(handle, cx);
+        assert!(!small_cache.contains_key("footer-cache-compare"));
+        assert!(!small_cache.keys().any(|key| key.starts_with("footer-rescue-")));
         assert!(!draw(handle, cx).keys().any(|key| key.starts_with("cache-radar-")));
         capture(handle, cx, output, "cache-small-cold").await;
 
@@ -427,18 +429,23 @@ mod workspace {
         capture(handle, cx, output, "cache-cold-card").await;
 
         click(handle, cx, "cache");
-        wait_for(handle, cx, &format!("footer-cache-pack-{B}"), true).await;
+        wait_for(handle, cx, "footer-cache-menu", true).await;
         let popup = draw(handle, cx);
         assert!(!popup.contains_key(&format!("footer-cache-warm-{B}")));
-        assert!(popup.contains_key(&format!("footer-rescue-{B}")));
-        assert!(popup.contains_key("footer-cache-compare"));
-        assert!(!popup.contains_key(&format!("card-rescue-{B}")));
+        assert!(!popup.contains_key(&format!("footer-rescue-{B}")));
+        assert!(!popup.contains_key("footer-cache-compare"));
+        assert!(!popup.contains_key(&format!("footer-cache-pack-{B}")));
         capture(handle, cx, output, "cache-cold-diagnosis").await;
-        click(handle, cx, &format!("footer-cache-pack-{B}"));
-        wait_for(handle, cx, "footer-cache-pack-list", true).await;
+        handle.update(cx, |view, window, cx| view.dismiss_footer_popover(window, cx)).unwrap();
+        wait_for(handle, cx, "footer-cache-menu", false).await;
+        click(handle, cx, "handoff");
+        wait_for(handle, cx, "footer-handoff-menu", true).await;
+        wait_for(handle, cx, "footer-handoff-target-codex", true).await;
+        wait_for(handle, cx, "footer-handoff-submit", true).await;
         capture(handle, cx, output, "cache-cold-handoff").await;
-
-        click(handle, cx, &format!("footer-rescue-{B}"));
+        click(handle, cx, "footer-handoff-target-antigravity");
+        wait_for(handle, cx, "footer-handoff-submit", true).await;
+        click(handle, cx, "footer-handoff-submit");
         wait_for(handle, cx, &format!("card-handoff-source-{RELAY}"), true).await;
         cx.background_executor()
             .timer(Duration::from_millis(430))
@@ -583,7 +590,24 @@ mod workspace {
                                         "reason":if fixture.warm_hit { "" } else { "cache-missed" }}
                                 }))
                             }
-                            Command::RescueSessionWithHandoff { request_id, session_id } => {
+                            Command::GetSessionHandoffBrief { request_id, session_id, target_kind, supplement } => {
+                                assert_eq!(session_id, B);
+                                let target = target_kind.unwrap_or_else(|| "codex".to_owned());
+                                let supplement = supplement.unwrap_or_default();
+                                Event::Graph(json!({
+                                    "type":"sessionHandoffBriefResult", "requestId":request_id,
+                                    "result":{
+                                        "sessionId":B, "sourceKind":"claude-code", "targetKind":target,
+                                        "sourceSessionId":B, "turnCount":8, "includedTurns":6,
+                                        "modifiedFileCount":3, "recentToolCount":5, "estimatedChars":6200,
+                                        "contextPercent":67, "sourceBusy":false,
+                                        "gitSnapshotTimedOut":false, "transcriptUnavailable":false,
+                                        "redactionCount":1, "warnings":[],
+                                        "markdown":format!("# 交接当前现场\n\n目标 Agent：{target}\n\n{}", supplement)
+                                    }
+                                }))
+                            }
+                            Command::RescueSessionWithHandoff { request_id, session_id, .. } => {
                                 assert_eq!(session_id, B);
                                 fixture.relay = true;
                                 fixture.relay_source = true;

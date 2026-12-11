@@ -12,6 +12,12 @@ use super::{redact_secrets, store::ContextGuardStore};
 
 const LOG_LIMIT: usize = 10;
 
+#[derive(Debug, Default)]
+pub(crate) struct GitSnapshot {
+    pub modified_files: Vec<String>,
+    pub branch: Option<String>,
+}
+
 pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
     let mut text = text.to_owned();
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
@@ -33,19 +39,21 @@ pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
         .into_owned()
 }
 
-pub(crate) fn start_git_snapshot(cwd: PathBuf) -> std::io::Result<mpsc::Receiver<Vec<String>>> {
+pub(crate) fn start_git_snapshot_detailed(
+    cwd: PathBuf,
+) -> std::io::Result<mpsc::Receiver<GitSnapshot>> {
     let (send, receive) = mpsc::channel();
     std::thread::Builder::new()
         .name("context-handoff-git".into())
         .spawn(move || {
-            let _ = send.send(git_modified_files(&cwd));
+            let _ = send.send(git_snapshot(&cwd));
         })?;
     Ok(receive)
 }
 
-fn git_modified_files(cwd: &Path) -> Vec<String> {
+fn git_snapshot(cwd: &Path) -> GitSnapshot {
     let Ok(status) = git_status_porcelain(cwd) else {
-        return Vec::new();
+        return GitSnapshot::default();
     };
     let repo_root = git_command(cwd)
         .ok()
@@ -74,7 +82,16 @@ fn git_modified_files(cwd: &Path) -> Vec<String> {
             files.push(display_path(cwd, &absolute));
         }
     }
-    files
+    let branch = git_command(cwd)
+        .ok()
+        .and_then(|mut command| command.args(["branch", "--show-current"]).output().ok())
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|branch| !branch.is_empty());
+    GitSnapshot {
+        modified_files: files,
+        branch,
+    }
 }
 
 pub(crate) fn display_path(cwd: &Path, path: &Path) -> String {

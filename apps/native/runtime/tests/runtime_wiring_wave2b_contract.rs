@@ -946,10 +946,7 @@ exec /bin/cat
     let resumed_cwd = marker(&options.shell_home.join("dsh-cwd"), |value| {
         !value.trim().is_empty()
     })?;
-    assert_eq!(
-        Path::new(resumed_cwd.trim()),
-        linked.canonicalize()?
-    );
+    assert_eq!(Path::new(resumed_cwd.trim()), linked.canonicalize()?);
     let patch = marker(&options.shell_home.join("dsh-patch"), |value| {
         value.contains("runId:")
     })?;
@@ -1629,7 +1626,12 @@ fn codex_fork_leases_roll_back_unbound_checkout_and_retry_bound_checkout_after_r
     graph(&restarted, |graph| {
         node(graph, &managed).is_some_and(|child| child["workStatus"] == "exited")
     })?;
-    send(&restarted, Command::RestartSession { session_id: managed.clone() })?;
+    send(
+        &restarted,
+        Command::RestartSession {
+            session_id: managed.clone(),
+        },
+    )?;
     let args = marker(&fixture.home.join("source-argv"), |args| {
         args.lines().any(|arg| arg == third)
     })?;
@@ -1637,7 +1639,10 @@ fn codex_fork_leases_roll_back_unbound_checkout_and_retry_bound_checkout_after_r
     assert!(!args.lines().any(|arg| arg == "--approve-for-me"));
     let hook = fixture.hook("source")?;
     let cwd = fs::read_to_string(fixture.home.join("source-cwd"))?;
-    post(&hook, &codex_hook("SessionStart", third, Path::new(cwd.trim()), &rollout))?;
+    post(
+        &hook,
+        &codex_hook("SessionStart", third, Path::new(cwd.trim()), &rollout),
+    )?;
     identity(&restarted, &managed, third)?;
     restarted.shutdown()
 }
@@ -1647,7 +1652,10 @@ fn hud_projects_verified_claude_team_context_and_running_tools() -> Result<()> {
     let root = tempfile::tempdir()?;
     let options = options(root.path())?;
     git(&options.workspace, &["init", "-q"])?;
-    fs::write(options.workspace.join("worktree-only.txt"), "fixture change")?;
+    fs::write(
+        options.workspace.join("worktree-only.txt"),
+        "fixture change",
+    )?;
     let claude = root.path().join("claude-fixture");
     let config = root.path().join("claude-config");
     let projects = config.join("projects/project");
@@ -1752,11 +1760,17 @@ exec /bin/cat
         Command::GetSessionHandoffBrief {
             request_id: 71,
             session_id: id.clone(),
+            target_kind: None,
+            supplement: None,
         },
         71,
         "sessionHandoffBriefResult",
     )?;
-    assert!(brief["markdown"].as_str().is_some_and(|text| !text.is_empty()));
+    assert!(
+        brief["markdown"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
     assert_eq!(
         brief,
         json!({
@@ -1764,7 +1778,25 @@ exec /bin/cat
             "markdown": brief["markdown"],
             "modifiedFiles": ["worktree-only.txt"],
             "logIds": [],
-            "contextPercent": 21.0
+            "contextPercent": 21.0,
+            "sourceKind": "claude-code",
+            "targetKind": "claude-code",
+            "sourceSessionId": id,
+            "providerSessionId": brief["providerSessionId"],
+            "cwd": brief["cwd"],
+            "branch": brief["branch"],
+            "transcriptPath": brief["transcriptPath"],
+            "turnCount": brief["turnCount"],
+            "includedTurns": brief["includedTurns"],
+            "modifiedFileCount": 1,
+            "recentToolCount": 0,
+            "logIdCount": 0,
+            "estimatedChars": brief["estimatedChars"],
+            "sourceBusy": brief["sourceBusy"],
+            "gitSnapshotTimedOut": false,
+            "transcriptUnavailable": brief["transcriptUnavailable"],
+            "redactionCount": brief["redactionCount"],
+            "warnings": brief["warnings"]
         })
     );
     post(

@@ -8,6 +8,8 @@ use matou_native_runtime::claude_accounts::ClaudeAccountsState;
 use matou_native_runtime::host::{GitFailure, GitReply};
 use std::collections::BTreeMap;
 
+const HANDOFF_BRIEF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 const GIT_INSTALL_URL: &str = if cfg!(windows) {
     "https://git-scm.com/install/windows"
 } else {
@@ -21,6 +23,7 @@ pub(super) enum FooterMenu {
     Quota,
     Stats,
     Cache,
+    Handoff,
 }
 
 impl FooterMenu {
@@ -31,8 +34,23 @@ impl FooterMenu {
             Self::Quota => "footer-quota",
             Self::Stats => "footer-stats",
             Self::Cache => "footer-cache",
+            Self::Handoff => "footer-handoff",
         }
     }
+}
+
+pub(super) struct HandoffMenu {
+    pub(super) target_kind: String,
+    pub(super) supplement: Entity<RenameInput>,
+    pub(super) brief_request: Option<u64>,
+    pub(super) brief: Option<Value>,
+    pub(super) brief_snapshot: Option<(String, String)>,
+    pub(super) brief_debounce: Option<gpui::Task<()>>,
+    pub(super) brief_timeout: Option<gpui::Task<()>>,
+    pub(super) error: Option<String>,
+    pub(super) pack_open: bool,
+    pub(super) preview_open: bool,
+    pub(super) _subscription: Subscription,
 }
 
 struct QuotaSlot {
@@ -166,6 +184,7 @@ pub(super) struct FooterPopover {
     error: Option<String>,
     git: Option<GitMenu>,
     stats_section: Option<codex_hud::StatsSection>,
+    pub(super) handoff: Option<HandoffMenu>,
     _activation: Option<Subscription>,
 }
 
@@ -574,6 +593,49 @@ impl Workspace {
                 base_subscription: None,
             }
         });
+        let handoff = (menu == FooterMenu::Handoff).then(|| {
+            let source = self
+                .hud_node(&session)
+                .and_then(|node| node["currentMode"].as_str())
+                .unwrap_or_default();
+            let target_kind = if source == "claude-code" {
+                "codex"
+            } else {
+                "claude-code"
+            };
+            let supplement = cx.new(|cx| {
+                let mut input = RenameInput::new(String::new(), cx);
+                input.set_max_units(Some(120));
+                input.placeholder = self.locale.text(
+                    "可选：交代下一任先做什么（留空自动接续）",
+                    "Optional: tell the next agent what to do first",
+                ).into();
+                input.set_popover_skin(self.skin());
+                input
+            });
+            let subscription = cx.subscribe_in(
+                &supplement,
+                window,
+                move |this, _, event, window, cx| {
+                    if matches!(event, RenameInputEvent::Changed) {
+                        this.schedule_footer_handoff_brief(window, cx);
+                    }
+                },
+            );
+            HandoffMenu {
+                target_kind: target_kind.to_owned(),
+                supplement,
+                brief_request: None,
+                brief: None,
+                brief_snapshot: None,
+                brief_debounce: None,
+                brief_timeout: None,
+                error: None,
+                pack_open: false,
+                preview_open: false,
+                _subscription: subscription,
+            }
+        });
         if let Some(git) = &git {
             window.focus(&git.search.read(cx).focus);
         } else {
@@ -590,9 +652,10 @@ impl Workspace {
                 error: None,
                 git,
                 stats_section: None,
+                handoff,
                 _activation: matches!(
                     menu,
-                    FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache
+                    FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache | FooterMenu::Handoff
                 )
                 .then(|| {
                     cx.observe_window_activation(window, |this, window, cx| {
@@ -607,7 +670,120 @@ impl Workspace {
             FooterMenu::Git => self.refresh_footer_git(window, cx),
             FooterMenu::Environment => self.request_footer_diagnostics(window, cx),
             FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache => {}
+            FooterMenu::Handoff => self.request_footer_handoff_brief(window, cx),
         }
+        cx.notify();
+    }
+
+    pub(super) fn request_footer_handoff_brief(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = window.window_handle();
+        let Some((session_id, target_kind, supplement)) = self
+            .footer_popovers
+            .get(&handle)
+            .filter(|popup| popup.menu == FooterMenu::Handoff)
+            .and_then(|popup| {
+                let handoff = popup.handoff.as_ref()?;
+                Some((
+                    popup.session.clone(),
+                    handoff.target_kind.clone(),
+                    handoff.supplement.read(cx).text.trim().to_owned(),
+                ))
+            })
+        else {
+            return;
+        };
+        let request_id = self.next_wiring_request();
+        let sent = self
+            .commands
+            .send_at(
+                self.runtime_generation,
+                Command::GetSessionHandoffBrief {
+                    request_id,
+                    session_id,
+                    target_kind: Some(target_kind.clone()),
+                    supplement: (!supplement.is_empty()).then_some(supplement.clone()),
+                },
+            )
+            .is_ok();
+        let error = (!sent).then(|| {
+            self.locale
+                .text("无法生成交接单：运行时未就绪", "Could not load the handoff brief")
+                .to_owned()
+        });
+        if let Some(handoff) = self
+            .footer_popovers
+            .get_mut(&handle)
+            .and_then(|popup| popup.handoff.as_mut())
+        {
+            handoff.brief_request = sent.then_some(request_id);
+            handoff.brief_snapshot = sent.then(|| (target_kind, supplement));
+            handoff.error = error;
+        }
+        if sent {
+            let handle = window.window_handle();
+            let _timeout = cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(HANDOFF_BRIEF_TIMEOUT)
+                    .await;
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    let message = this.locale.text(
+                        "预览生成超时，请重试。",
+                        "Preview timed out. Try again.",
+                    ).to_owned();
+                    if let Some(handoff) = this
+                        .footer_popovers
+                        .get_mut(&handle)
+                        .and_then(|popup| popup.handoff.as_mut())
+                        .filter(|handoff| handoff.brief_request == Some(request_id))
+                    {
+                        handoff.brief_request = None;
+                        handoff.brief_snapshot = None;
+                        handoff.error = Some(message);
+                        cx.notify();
+                    }
+                });
+            });
+            if let Some(handoff) = self
+                .footer_popovers
+                .get_mut(&handle)
+                .and_then(|popup| popup.handoff.as_mut())
+            {
+                handoff.brief_timeout = Some(_timeout);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn schedule_footer_handoff_brief(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = window.window_handle();
+        let Some(handoff) = self
+            .footer_popovers
+            .get_mut(&handle)
+            .and_then(|popup| popup.handoff.as_mut())
+        else {
+            return;
+        };
+        handoff.brief = None;
+        handoff.brief_request = None;
+        handoff.brief_snapshot = None;
+        handoff.error = None;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(220))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.request_footer_handoff_brief(window, cx);
+            });
+        });
+        handoff.brief_debounce = Some(task);
         cx.notify();
     }
 
@@ -1600,7 +1776,11 @@ impl Workspace {
         if stroke.key == "tab"
             && matches!(
                 popup.menu,
-                FooterMenu::Git | FooterMenu::Environment | FooterMenu::Stats | FooterMenu::Cache
+                FooterMenu::Git
+                    | FooterMenu::Environment
+                    | FooterMenu::Stats
+                    | FooterMenu::Cache
+                    | FooterMenu::Handoff
             )
             && !stroke.modifiers.alt
             && !stroke.modifiers.control
@@ -1628,6 +1808,14 @@ impl Workspace {
             {
                 return git.busy.is_some();
             }
+        }
+        if popup.menu == FooterMenu::Handoff
+            && popup
+                .handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.supplement.read(cx).focus.is_focused(window))
+        {
+            return false;
         }
         !matches!(stroke.key.as_str(), "enter" | "space") && stroke.key != "tab"
     }
@@ -1672,6 +1860,10 @@ impl Workspace {
             FooterMenu::Cache => (
                 "footer-cache-menu",
                 self.cache_panel(&popup.session, window, cx),
+            ),
+            FooterMenu::Handoff => (
+                "footer-handoff-menu",
+                self.handoff_panel(popup, window, cx),
             ),
             FooterMenu::Stats => {
                 let node = self.hud_node(&popup.session).unwrap_or(&Value::Null);
@@ -1774,7 +1966,7 @@ impl Workspace {
             .occlude()
             .child(panel)
             .children(footer_bounds_probe(id));
-        let anchor = if matches!(popup.menu, FooterMenu::Quota | FooterMenu::Cache) {
+        let anchor = if matches!(popup.menu, FooterMenu::Quota | FooterMenu::Cache | FooterMenu::Handoff) {
             anchored()
                 .anchor(Corner::BottomLeft)
                 .position_mode(AnchoredPositionMode::Local)
@@ -3827,6 +4019,11 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn handoff_preview_has_a_bounded_wait() {
+        assert_eq!(HANDOFF_BRIEF_TIMEOUT.as_secs(), 8);
     }
 
     #[::core::prelude::v1::test]

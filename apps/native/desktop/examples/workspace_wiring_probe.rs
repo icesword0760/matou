@@ -4262,7 +4262,17 @@ mod workspace {
             })
             .unwrap();
         let normal = draw_hud(handle, cx);
-        assert!(!normal.contains_key("cache") && !normal.contains_key("handoff"));
+        assert!(!normal.contains_key("cache") && normal.contains_key("handoff"));
+        click(handle, cx, MouseButton::Left, normal["handoff"].center());
+        assert!(
+            std::iter::from_fn(|| sink.try_recv().ok()).any(|command| matches!(
+                command, Command::GetSessionHandoffBrief { session_id, .. } if session_id == A
+            )),
+            "footer handoff pill requests a brief in the normal state"
+        );
+        window
+            .update(cx, |view, window, cx| view.dismiss_footer_popover(window, cx))
+            .unwrap();
         window
             .update(cx, |view, _, cx| {
                 let hud = &mut view.graph["nodes"][0]["codexHud"];
@@ -4279,12 +4289,12 @@ mod workspace {
             std::iter::from_fn(|| sink.try_recv().ok()).any(|command| matches!(
                 command, Command::GetSessionHandoffBrief { session_id, .. } if session_id == A
             )),
-            "footer handoff pill requests a brief to copy"
+            "footer handoff pill requests a structured brief"
         );
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
-        println!("footer pressure | normal HUD stays clean, critical copy brief is clickable");
+        println!("footer handoff | normal and critical states expose the single structured entry");
     }
 
     fn verify_footer_widths(cx: &mut AsyncApp, root: &std::path::Path) {

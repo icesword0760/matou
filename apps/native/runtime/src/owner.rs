@@ -60,7 +60,7 @@ use crate::{
     },
     codex_launch::CodexLaunch,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::{CardCacheHeat, HandoffBrief, SessionContextGuard, rescue},
+    context_guard::{CardCacheHeat, HandoffBrief, HandoffOptions, SessionContextGuard, rescue},
     derived::{CwdTracker, WorkStatusTracker, terminal_summary_lines, utf16_tail},
     dsh_catalog::DshSessionCatalog,
     dsh_events::{DshEventOutcome, DshEvents, DshWorkStatus},
@@ -423,24 +423,26 @@ impl RunHook {
         }
     }
 
-    fn build_handoff(
+    fn build_handoff_with_options(
         &self,
         session_id: &str,
         title: &str,
         cwd: &str,
-        git_files: &[String],
+        snapshot: &rescue::GitSnapshot,
+        options: &HandoffOptions<'_>,
     ) -> HandoffBrief {
         let locale = sessions::current_interface_locale(sessions::read_locale_preference(
             &self.optimizer_data_root,
         ));
         let log_ids = rescue::recent_log_ids(&self.optimizer_data_root, session_id);
-        self.context_guard.build_handoff_with_observations(
+        self.context_guard.build_handoff_with_options(
             Some(title),
             Some(cwd),
             locale,
-            git_files,
+            &snapshot.modified_files,
             &log_ids,
             &self.secrets,
+            options,
         )
     }
 
@@ -518,7 +520,9 @@ impl RunHook {
         gateway: Option<&Gateway>,
     ) -> bool {
         let explicit = !observation.statusline;
-        let requested = explicit.then(|| payload["requested_model"].as_str()).flatten();
+        let requested = explicit
+            .then(|| payload["requested_model"].as_str())
+            .flatten();
         if explicit {
             self.claude_has_model_switch_hook = true;
             if !matches!(payload["source"].as_str(), Some("picker" | "command"))
@@ -686,6 +690,87 @@ pub struct ShellOwner {
     handoff_sources: HashMap<String, HandoffSource>,
 }
 
+#[derive(Clone)]
+pub(crate) struct HandoffSnapshot {
+    pub(crate) session_id: String,
+    pub(crate) title: String,
+    pub(crate) cwd: String,
+    pub(crate) context_guard: SessionContextGuard,
+    pub(crate) secrets: Vec<String>,
+    pub(crate) optimizer_data_root: PathBuf,
+    pub(crate) provider_session_id: Option<String>,
+    pub(crate) transcript_path: Option<PathBuf>,
+    pub(crate) target_kind: Option<String>,
+    pub(crate) supplement: Option<String>,
+    pub(crate) source_busy: bool,
+}
+
+pub(crate) fn build_handoff_from_snapshot(snapshot: HandoffSnapshot) -> HandoffBrief {
+    let git_snapshot = rescue::start_git_snapshot_detailed(PathBuf::from(&snapshot.cwd))
+        .ok()
+        .and_then(|result| result.recv_timeout(Duration::from_millis(400)).ok());
+    let git_snapshot_timed_out = git_snapshot.is_none();
+    let git_snapshot = git_snapshot.unwrap_or_default();
+    let locale = sessions::current_interface_locale(sessions::read_locale_preference(
+        &snapshot.optimizer_data_root,
+    ));
+    let log_ids = rescue::recent_log_ids(&snapshot.optimizer_data_root, &snapshot.session_id);
+    let options = HandoffOptions {
+        source_session_id: Some(&snapshot.session_id),
+        target_kind: snapshot.target_kind.as_deref(),
+        supplement: snapshot.supplement.as_deref(),
+        provider_session_id: snapshot.provider_session_id.as_deref(),
+        transcript_path: snapshot.transcript_path.as_deref(),
+        branch: git_snapshot.branch.as_deref(),
+        source_busy: snapshot.source_busy,
+        git_snapshot_timed_out,
+    };
+    snapshot.context_guard.build_handoff_with_options(
+        Some(&snapshot.title),
+        Some(&snapshot.cwd),
+        locale,
+        &git_snapshot.modified_files,
+        &log_ids,
+        &snapshot.secrets,
+        &options,
+    )
+}
+
+fn source_busy_for_state(
+    work_status: Option<&str>,
+    session_ended: bool,
+    active_tool: bool,
+    task_status: TaskStatus,
+) -> bool {
+    if session_ended {
+        return false;
+    }
+    match work_status {
+        Some("starting") => true,
+        Some("running") => active_tool || task_status == TaskStatus::Running,
+        _ => false,
+    }
+}
+
+fn antigravity_transcript_candidate(
+    root: &Path,
+    identity: &str,
+    explicit: Option<&Path>,
+) -> Option<PathBuf> {
+    let relative = crate::antigravity_catalog::transcript_path(identity)?;
+    let root = root.canonicalize().ok()?;
+    let candidate = explicit
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.join(&relative));
+    if candidate.exists() {
+        let canonical = candidate.canonicalize().ok()?;
+        canonical.starts_with(&root).then_some(canonical)
+    } else {
+        let allowed = root.join(relative);
+        candidate.starts_with(allowed.parent()?).then_some(candidate)
+    }
+}
+
 struct CatalogExit {
     run: String,
     pid: u32,
@@ -712,6 +797,16 @@ impl CatalogExit {
             self.time,
         )
         .map_err(|error| anyhow::anyhow!("{CATALOG_EXIT_NOT_SAVED}: {error:#}"))
+    }
+}
+
+fn parse_handoff_profile(kind: &str) -> Result<LaunchProfile> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "claude-code" => Ok(LaunchProfile::ClaudeCode),
+        "codex" => Ok(LaunchProfile::Codex),
+        "antigravity" => Ok(LaunchProfile::Antigravity),
+        "dsh" => Ok(LaunchProfile::Dsh),
+        _ => anyhow::bail!("Unsupported handoff target agent"),
     }
 }
 
@@ -1456,17 +1551,174 @@ impl ShellOwner {
     pub fn session_handoff_brief(
         &self,
         session_id: &str,
+        data_root: &Path,
+    ) -> Option<HandoffBrief> {
+        self.session_handoff_brief_with_options(session_id, data_root, None, None)
+    }
+
+    pub(crate) fn prepare_session_handoff(
+        &self,
+        session_id: &str,
+        target_kind: Option<&str>,
+        supplement: Option<&str>,
+    ) -> Option<HandoffSnapshot> {
+        let shell = self.shells.get(session_id)?;
+        let hook = shell.hook.as_ref()?;
+        let session = self.session(session_id).ok().flatten()?;
+        let provider_session_id = hook
+            .last_observation
+            .as_ref()
+            .and_then(|observation| observation.identity.clone())
+            .or_else(|| match hook.profile {
+                LaunchProfile::ClaudeCode => self
+                    .claude_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Codex => self
+                    .codex_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Antigravity => self
+                    .antigravity_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Dsh => self
+                    .dsh_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Shell => None,
+            });
+        let transcript_path = match hook.profile {
+            LaunchProfile::ClaudeCode => hook.claude_transcript.clone(),
+            LaunchProfile::Codex => hook.codex.as_ref().and_then(|run| run.transcript_path()),
+            LaunchProfile::Antigravity => hook
+                .antigravity
+                .as_ref()
+                .and_then(Self::antigravity_transcript_for_session),
+            LaunchProfile::Dsh => provider_session_id.as_deref().and_then(|id| {
+                self.dsh_session_root
+                    .clone()
+                    .or_else(crate::dsh_catalog::default_session_root)
+                    .and_then(|root| crate::dsh_catalog::transcript_for_session(&root, id))
+            }),
+            LaunchProfile::Shell => None,
+        };
+        (hook.profile.kind() != LaunchProfile::Shell.kind()).then(|| HandoffSnapshot {
+            session_id: session_id.to_owned(),
+            title: session.provider_title.clone().unwrap_or(session.title.clone()),
+            cwd: shell.cwd.clone(),
+            context_guard: hook.context_guard.clone(),
+            secrets: hook.secrets.clone(),
+            optimizer_data_root: hook.optimizer_data_root.clone(),
+            provider_session_id,
+            transcript_path,
+            target_kind: target_kind.map(str::to_owned),
+            supplement: supplement.map(str::to_owned),
+            source_busy: self.session_source_busy(session_id, hook),
+        })
+    }
+
+    pub fn session_handoff_brief_with_options(
+        &self,
+        session_id: &str,
         _data_root: &Path,
+        target_kind: Option<&str>,
+        supplement: Option<&str>,
     ) -> Option<HandoffBrief> {
         let shell = self.shells.get(session_id)?;
         let hook = shell.hook.as_ref()?;
         let session = self.session(session_id).ok().flatten()?;
         let title = session.provider_title.as_deref().unwrap_or(&session.title);
-        let files = rescue::start_git_snapshot(PathBuf::from(&shell.cwd))
+        let snapshot = rescue::start_git_snapshot_detailed(PathBuf::from(&shell.cwd))
             .ok()
-            .and_then(|result| result.recv_timeout(Duration::from_millis(400)).ok())
-            .unwrap_or_default();
-        Some(hook.build_handoff(session_id, title, &shell.cwd, &files))
+            .and_then(|result| result.recv_timeout(Duration::from_millis(400)).ok());
+        let git_snapshot_timed_out = snapshot.is_none();
+        let snapshot = snapshot.unwrap_or_default();
+        let provider_session_id = hook
+            .last_observation
+            .as_ref()
+            .and_then(|observation| observation.identity.clone())
+            .or_else(|| match hook.profile {
+                LaunchProfile::ClaudeCode => self
+                    .claude_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Codex => self
+                    .codex_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Antigravity => self
+                    .antigravity_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Dsh => self
+                    .dsh_binding(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.provider_session_id),
+                LaunchProfile::Shell => None,
+            });
+        let transcript_path = match hook.profile {
+            LaunchProfile::ClaudeCode => hook.claude_transcript.clone(),
+            LaunchProfile::Codex => hook.codex.as_ref().and_then(|run| run.transcript_path()),
+            LaunchProfile::Antigravity => hook
+                .antigravity
+                .as_ref()
+                .and_then(Self::antigravity_transcript_for_session),
+            LaunchProfile::Dsh => provider_session_id.as_deref().and_then(|id| {
+                self.dsh_session_root
+                    .clone()
+                    .or_else(crate::dsh_catalog::default_session_root)
+                    .and_then(|root| crate::dsh_catalog::transcript_for_session(&root, id))
+            }),
+            LaunchProfile::Shell => None,
+        };
+        let source_kind = hook.profile.kind();
+        let options = HandoffOptions {
+            source_session_id: Some(session_id),
+            target_kind,
+            supplement,
+            provider_session_id: provider_session_id.as_deref(),
+            transcript_path: transcript_path.as_deref(),
+            branch: snapshot.branch.as_deref(),
+            source_busy: self.session_source_busy(session_id, hook),
+            git_snapshot_timed_out,
+        };
+        let brief =
+            hook.build_handoff_with_options(session_id, title, &shell.cwd, &snapshot, &options);
+        (source_kind != LaunchProfile::Shell.kind()).then_some(brief)
+    }
+
+    fn session_source_busy(&self, session_id: &str, hook: &RunHook) -> bool {
+        let status = self
+            .connection
+            .query_row(
+                "SELECT work_status FROM sessions WHERE id = ? AND archived_at IS NULL",
+                [session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        source_busy_for_state(
+            status.as_deref(),
+            hook.context_session_ended,
+            hook.context_guard.has_active_tool(),
+            hook.hud
+                .snapshot(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0., |elapsed| elapsed.as_millis() as f64),
+                )
+                .task_status,
+        )
     }
 
     pub(crate) fn rescue_terminal(&self, session_id: &str) -> Option<&str> {
@@ -1488,17 +1740,19 @@ impl ShellOwner {
         input: &canvas::CreateShellSiblingInput,
         ids: &canvas::CanvasIds,
         messages: &canvas::CanvasMessages<'_>,
+        target_kind: Option<&str>,
     ) -> Result<Value> {
         let session = self
             .session(&input.source_session_id)?
             .context("Session does not exist")?;
-        let kind = match session.kind.as_str() {
+        let source_kind = match session.kind.as_str() {
             "claude-code" => LaunchProfile::ClaudeCode,
             "codex" => LaunchProfile::Codex,
             "antigravity" => LaunchProfile::Antigravity,
             "dsh" => LaunchProfile::Dsh,
             _ => anyhow::bail!("No handoff for a Shell session"),
         };
+        let kind = target_kind.map_or(Ok(source_kind), parse_handoff_profile)?;
         let profile = canvas::SessionSiblingProfile {
             kind,
             cwd: Some(&session.cwd),
@@ -1699,16 +1953,15 @@ impl ShellOwner {
                                 }),
                             })
                         } else {
-                            node["git"].is_object().then(|| {
-                                json!({"cwd": cwd, "state": "unavailable", "dirty": false})
-                            })
+                            node["git"].is_object().then(
+                                || json!({"cwd": cwd, "state": "unavailable", "dirty": false}),
+                            )
                         };
                         if let Some(git) = git {
                             node["git"] = git;
                         }
                     }
                 }
-
             }
         }
         Ok(graph)
@@ -3108,7 +3361,10 @@ impl ShellOwner {
     }
 
     fn flush_claude_hooks(&mut self, session_id: &str) {
-        if !self.shells.get(session_id).and_then(|shell| shell.hook.as_ref())
+        if !self
+            .shells
+            .get(session_id)
+            .and_then(|shell| shell.hook.as_ref())
             .is_some_and(|hook| hook.profile == LaunchProfile::ClaudeCode)
         {
             return;
@@ -4622,7 +4878,6 @@ impl ShellOwner {
                             }
                         }
                     }
-
                 }
                 Err(error) => eprintln!("[host-control] {error:#}"),
             }
@@ -4632,10 +4887,17 @@ impl ShellOwner {
         #[cfg(windows)]
         if !is_shell && crate::codex_launch::is_batch(&options.launch.executable) {
             let runtime = std::env::current_exe()?;
-            let batch = options.launch.executable.to_str()
-                .context("Agent command path is not UTF-8")?.to_owned();
+            let batch = options
+                .launch
+                .executable
+                .to_str()
+                .context("Agent command path is not UTF-8")?
+                .to_owned();
             options.launch.executable = runtime;
-            options.launch.argv.splice(0..0, ["--agent-batch".to_owned(), batch]);
+            options
+                .launch
+                .argv
+                .splice(0..0, ["--agent-batch".to_owned(), batch]);
         }
         let mut worker = match SessionWorker::spawn(options, self.send.clone(), run_id.clone()) {
             Ok(worker) => worker,
@@ -5632,13 +5894,9 @@ impl ShellOwner {
             let Some(identity) = agy.run.conversation_id() else {
                 continue;
             };
-            let Some(relative) = crate::antigravity_catalog::transcript_path(identity) else {
+            let Some(path) = Self::antigravity_transcript_for_session(agy) else {
                 continue;
             };
-            let path = agy
-                .transcript_path
-                .clone()
-                .unwrap_or_else(|| agy.catalog_root.join(relative));
             let more = agy
                 .transcript
                 .poll(&agy.catalog_root, &path, identity, |row| {
@@ -5652,6 +5910,15 @@ impl ShellOwner {
                     Duration::from_secs(1)
                 };
         }
+    }
+
+    fn antigravity_transcript_for_session(agy: &AntigravityObservation) -> Option<PathBuf> {
+        let identity = agy.run.conversation_id()?;
+        antigravity_transcript_candidate(
+            &agy.catalog_root,
+            identity,
+            agy.transcript_path.as_deref(),
+        )
     }
 
     fn poll_antigravity_titles(&mut self, events: &mut Vec<OwnerEvent>) {
@@ -6011,7 +6278,9 @@ impl ShellOwner {
                     && row["is_sidechain"] != true
                     && row["isApiErrorMessage"] != true
                     && row["message"]["model"] != "<synthetic>"
-                    && (content.as_array().is_some_and(|content| !content.is_empty())
+                    && (content
+                        .as_array()
+                        .is_some_and(|content| !content.is_empty())
                         || crate::provider_hook::nonempty(content).is_some())
                     && let Some(at) = timestamp_ms(&row["timestamp"])
                     && hook
@@ -6104,7 +6373,8 @@ impl ShellOwner {
             return;
         }
         if observation.event == "PostModelSwitch" && shell.provider_startup_pending {
-            hook.pending_startup_observations.push((scope, observation, received_at));
+            hook.pending_startup_observations
+                .push((scope, observation, received_at));
             return;
         }
         if observation.statusline || observation.event == "PostModelSwitch" {
@@ -6192,9 +6462,10 @@ impl ShellOwner {
         };
         if !initial_confirm
             && scope.expected_id.is_some()
-            && observation.identity.as_deref().is_some_and(|identity| {
-                safe_hook_text(identity, &hook.secrets).is_none()
-            })
+            && observation
+                .identity
+                .as_deref()
+                .is_some_and(|identity| safe_hook_text(identity, &hook.secrets).is_none())
         {
             reject_identity(events, &scope, "unexpected-child-identity");
             return;
@@ -8420,6 +8691,52 @@ mod egress_settings_tests {
     use super::*;
     use crate::egress_probe::{EgressRule, Exit, HostPair, HostSample};
     use matou_native_core::startup::{self, BootstrapResult};
+
+    #[test]
+    fn idle_live_sessions_are_not_reported_as_busy() {
+        assert!(!source_busy_for_state(
+            Some("running"),
+            false,
+            false,
+            TaskStatus::Idle
+        ));
+        assert!(source_busy_for_state(
+            Some("running"),
+            false,
+            true,
+            TaskStatus::Idle
+        ));
+        assert!(source_busy_for_state(
+            Some("running"),
+            false,
+            false,
+            TaskStatus::Running
+        ));
+        assert!(!source_busy_for_state(
+            Some("running"),
+            true,
+            true,
+            TaskStatus::Running
+        ));
+    }
+
+    #[test]
+    fn antigravity_handoff_uses_the_same_safe_default_path_as_hud() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("antigravity");
+        let transcript = root.join(
+            "brain/conversation-1/.system_generated/logs/transcript.jsonl",
+        );
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        assert_eq!(
+            antigravity_transcript_candidate(&root, "conversation-1", None).unwrap(),
+            transcript.canonicalize().unwrap()
+        );
+        let outside = temp.path().join("outside.jsonl");
+        std::fs::write(&outside, "{}\n").unwrap();
+        assert!(antigravity_transcript_candidate(&root, "conversation-1", Some(&outside)).is_none());
+    }
 
     fn open(root: &Path, prepare: impl FnOnce(&Connection) -> Result<()>) -> Result<ShellOwner> {
         let BootstrapResult::Writable {

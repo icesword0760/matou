@@ -1,55 +1,68 @@
 use super::*;
+
+fn handoff_brief_ready(
+    brief: &Value,
+    request: Option<u64>,
+    snapshot: Option<&(String, String)>,
+    target_kind: &str,
+    supplement: &str,
+) -> bool {
+    request.is_none()
+        && brief["markdown"].as_str().is_some()
+        && snapshot.is_some_and(|snapshot| {
+            snapshot.0 == target_kind && snapshot.1 == supplement
+        })
+}
 use matou_native_core::skin_pack::{MIN_CONTRAST, contrast_ratio};
 
 impl Workspace {
-    // Keep the existing copy-only shortcut for context pressure in the footer.
-    pub(super) fn footer_handoff_brief(
+    pub(super) fn footer_handoff_trigger(
         &self,
         session: &str,
+        attention: bool,
+        popup: Option<&FooterPopover>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let dark = self.wiring_dark();
-        const STOCK_HANDOFF_BACKGROUND: u32 = 0xff6b351f;
-        const STOCK_HANDOFF_LIGHT: u32 = 0x9a3412;
-        const STOCK_HANDOFF_DARK: u32 = 0xff9a73;
-        let (background, text) = if self.skin().has_authored_accent() {
-            let colors = self.skin().footer_ext;
-            (rgba(colors.cache_pill_bg), rgba(colors.cache_pill_text))
-        } else {
+        let palette = self.popover_workspace_palette();
+        let (background, border, text) = if attention {
+            let tone = CacheTone::Warm.color(self.skin());
             (
-                rgba(STOCK_HANDOFF_BACKGROUND),
-                rgb(if dark {
-                    STOCK_HANDOFF_DARK
-                } else {
-                    STOCK_HANDOFF_LIGHT
-                }),
+                rgba((tone & 0xffffff00) | 0x18),
+                rgba((tone & 0xffffff00) | 0x48),
+                rgba(tone),
             )
+        } else {
+            (rgba(palette.panel_muted), rgba(palette.line), rgba(palette.muted))
         };
-        let copy_session = session.to_owned();
-        div()
-            .id(SharedString::from(format!("footer-copy-handoff-{session}")))
+        let busy = self.context_rescue_requests.contains_key(session);
+        let label = if busy {
+            self.locale.text("正在交接…", "Handing off…")
+        } else {
+            self.locale.text("交接 ↗", "Handoff ↗")
+        };
+        let button = div()
+            .id("footer-handoff")
             .flex_none()
             .px(px(6.))
-            .py(px(1.5))
+            .py(px(2.))
             .rounded(px(5.))
+            .border_1()
+            .border_color(border)
             .bg(background)
             .text_size(px(10.))
             .font_weight(FontWeight(600.))
             .text_color(text)
             .whitespace_nowrap()
-            .child(self.locale.text("交接摘要", "Handoff brief"))
+            .when(busy, |button| button.opacity(0.62))
             .children(footer_bounds_probe("handoff"))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.request_session_handoff(copy_session.clone(), cx);
-                cx.stop_propagation();
-            }))
+            .child(ui_text(label));
+        self.footer_menu_trigger(button, FooterMenu::Handoff, popup, window, cx)
     }
 }
 
 use super::codex_hud::{
-    CacheDrop, CacheHeat, CacheTone, cache_percent, cache_time, cache_tokens, handoff_savings,
+    CacheDrop, CacheHeat, CacheTone, cache_percent, cache_time, cache_tokens,
 };
 
 pub(super) enum CacheWarmFeedback {
@@ -169,173 +182,6 @@ impl Workspace {
             activate,
             cx,
         )
-    }
-
-    fn cache_pack_list(&self) -> Div {
-        let colors = self.popover_workspace_palette();
-        let locale = self.locale;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(7.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgba(colors.line))
-            .bg(rgba(colors.panel))
-            .children([
-                (
-                    locale.text("会带走", "Take along"),
-                    locale.text(
-                        "当前改动文件、已定位的关键步骤和日志索引（约 4K）。",
-                        "Changed files, key findings and next steps, and log indexes (about 4K).",
-                    ),
-                    CacheTone::Warm.color(self.skin()),
-                ),
-                (
-                    locale.text("会甩掉", "Leave behind"),
-                    locale.text(
-                        "过时的试错对话和旧文件全文。",
-                        "Old trial-and-error messages and full copies of earlier files.",
-                    ),
-                    colors.muted,
-                ),
-                (
-                    locale.text("不丢原卡", "Keep the original"),
-                    locale.text(
-                        "原卡完整留在左侧画布，随时可切回查阅。",
-                        "The original card stays on the canvas at the left and remains available to revisit.",
-                    ),
-                    colors.accent,
-                ),
-            ].into_iter().map(|(label, detail, color)| {
-                div().flex().items_start().gap(px(7.))
-                    .child(div().flex_none().px(px(4.)).rounded(px(3.))
-                        .text_color(rgba(color)).bg(rgba((color & 0xffffff00) | 0x12))
-                        .font_weight(FontWeight::SEMIBOLD).child(ui_text(label)))
-                    .child(div().min_w_0().text_color(rgba(colors.muted)).child(ui_text(detail)))
-            }))
-    }
-
-    fn cache_rescue_button(
-        &self,
-        session: &str,
-        area: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        if self.read_only.is_some() {
-            return None;
-        }
-        let busy = self.context_rescue_requests.contains_key(session);
-        let label = if busy {
-            self.locale.text("正在交接…", "Preparing handoff…")
-        } else {
-            self.locale
-                .text("带摘要开新卡", "Start a card with summary")
-        };
-        let session = session.to_owned();
-        Some(
-            self.cache_action(
-                format!("{area}-rescue-{session}"),
-                label,
-                true,
-                window,
-                cx,
-                move |this, _, cx| this.request_context_rescue(&session, cx),
-            )
-            .when(busy, |button| button.opacity(0.65)),
-        )
-    }
-
-    fn cache_pack_toggle(
-        &self,
-        session: &str,
-        area: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let session = session.to_owned();
-        let label = if self.context_pack_open.contains(&session) {
-            self.locale.text("会带走什么？ ▾", "What comes along? ▾")
-        } else {
-            self.locale.text("会带走什么？ ›", "What comes along? ›")
-        };
-        self.cache_action(
-            format!("{area}-cache-pack-{session}"),
-            label,
-            false,
-            window,
-            cx,
-            move |this, _, cx| {
-                if !this.context_pack_open.remove(&session) {
-                    this.context_pack_open.insert(session.clone());
-                }
-                cx.notify();
-            },
-        )
-    }
-
-    fn cache_compare(&self, heat: CacheHeat) -> Div {
-        let locale = self.locale;
-        let colors = self.popover_workspace_palette();
-        let used = cache_tokens(heat.used);
-        let saved = handoff_savings(heat.used);
-        let reread = match locale {
-            InterfaceLocale::Chinese => format!("重读 {used}"),
-            InterfaceLocale::English => format!("Reread {used}"),
-        };
-        let benefit = match locale {
-            InterfaceLocale::Chinese => format!("省 {saved}% 重读 · 自动带走进度"),
-            InterfaceLocale::English => {
-                format!("{saved}% less rereading · Carries progress forward")
-            }
-        };
-        let cell = |label: &str, title: String, detail: String, color| {
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(108.))
-                .p(px(6.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(rgba(colors.line))
-                .bg(rgba(colors.panel))
-                .child(
-                    div()
-                        .text_color(rgba(colors.muted))
-                        .child(ui_text(label.to_owned())),
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgba(color))
-                        .child(ui_text(title)),
-                )
-                .child(div().text_color(rgba(colors.muted)).child(ui_text(detail)))
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(5.))
-            .children(workspace_wiring::wiring_probe_bounds(
-                "footer-cache-compare".into(),
-            ))
-            .child(cell(
-                locale.text("留在这继续聊", "Keep this card"),
-                reread,
-                locale
-                    .text("从头读取整段对话", "Read the full conversation again")
-                    .into(),
-                colors.text,
-            ))
-            .child(cell(
-                locale.text("带摘要开新卡", "New card with summary"),
-                locale.text("只读约 4K", "Read about 4K").into(),
-                benefit,
-                CacheTone::Warm.color(self.skin()),
-            ))
     }
 
     pub(super) fn render_handoff_source(
@@ -565,27 +411,431 @@ impl Workspace {
                         locale.text("缓存变化原因", "Why the cache changed"),
                     )))
                     .child(div().text_color(rgba(colors.muted)).child(ui_text(detail)))
-                    .children(
-                        (heat.cold_since.is_some() && heat.used >= 20_000)
-                            .then(|| self.cache_compare(heat)),
-                    )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(5.))
-                            .children(self.cache_rescue_button(session, "footer", window, cx))
-                            .child(self.cache_pack_toggle(session, "footer", window, cx)),
-                    )
-                    .children(self.context_pack_open.contains(session).then(|| {
-                        self.cache_pack_list()
-                            .children(workspace_wiring::wiring_probe_bounds(
-                                "footer-cache-pack-list".into(),
-                            ))
-                    })),
+                            .text_size(px(10.))
+                            .text_color(rgba(colors.muted & 0xffffff55))
+                            .child(ui_text(locale.text(
+                                "需要换新卡或换 Agent 时，点底栏「交接 ↗」",
+                                "Use “Handoff ↗” in the footer to start a new card or switch agents.",
+                            ))),
+                    ),
             );
         }
         div().child(panel)
+    }
+
+    fn handoff_agent(kind: &str, locale: InterfaceLocale) -> (&'static str, &'static str, u32) {
+        match kind {
+            "codex" => (locale.text("Codex", "Codex"), "codex", 0x10a37fff),
+            "antigravity" => (locale.text("Antigravity", "Antigravity"), "antigravity", 0x3a63e8ff),
+            "dsh" => (locale.text("DSH", "DSH"), "dsh", 0x7c5cffff),
+            _ => (locale.text("Claude Code", "Claude Code"), "claude-code", 0xd97757ff),
+        }
+    }
+
+    fn handoff_chars(value: u64) -> String {
+        if value >= 1_000_000 {
+            format!("{:.1}M", value as f64 / 1_000_000.)
+        } else if value >= 1_000 {
+            format!("{:.1}K", value as f64 / 1_000.)
+        } else {
+            value.to_string()
+        }
+    }
+
+    pub(super) fn handoff_panel(
+        &self,
+        popup: &FooterPopover,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = self.locale;
+        let colors = self.popover_workspace_palette();
+        let skin = self.skin();
+        let handoff = popup.handoff.as_ref().expect("handoff menu state");
+        let brief = handoff.brief.as_ref().unwrap_or(&Value::Null);
+        let source_kind = brief["sourceKind"]
+            .as_str()
+            .or_else(|| self.hud_node(&popup.session).and_then(|node| node["currentMode"].as_str()))
+            .unwrap_or("claude-code");
+        let target_kind = handoff.target_kind.as_str();
+        let (source_label, _, source_color) = Self::handoff_agent(source_kind, locale);
+        let redaction_count = brief["redactionCount"].as_u64().unwrap_or_default();
+        let source_busy = brief["sourceBusy"] == true;
+        let git_timed_out = brief["gitSnapshotTimedOut"] == true;
+        let transcript_unavailable = brief["transcriptUnavailable"] == true;
+        let warnings = brief["warnings"]
+            .as_array()
+            .map(|warnings| {
+                warnings
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .unwrap_or_default();
+        let urgent_warning = source_busy || git_timed_out || transcript_unavailable || !warnings.is_empty();
+        let width = (window.viewport_size().width - px(28.)).clamp(px(310.), px(430.));
+        let height = (window.viewport_size().height - px(72.)).clamp(px(250.), px(610.));
+        let source_turns = brief["turnCount"]
+            .as_u64()
+            .filter(|turns| *turns > 0)
+            .map(|turns| format!("{turns} {}", locale.text("轮", "turns")));
+        let context = brief["contextPercent"]
+            .as_f64()
+            .map(|percent| format!("{percent:.0}%"));
+
+        let mut body = div()
+            .id("footer-handoff-body")
+            .flex_1()
+            .max_h((height - px(110.)).max(px(120.)))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(7.)).rounded_full().bg(rgb(source_color)))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(ui_text(source_label)))
+                    .children(source_turns.map(|turns| {
+                        div().text_color(rgba(colors.muted)).child(ui_text(turns))
+                    }))
+                    .children(context.map(|context| {
+                        div().text_color(rgba(colors.muted)).child(ui_text(context))
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgba(colors.muted))
+                    .child(ui_text(locale.text("交给哪家 Agent？", "Choose the next agent"))),
+            );
+
+        let source_kind_owned = source_kind.to_owned();
+        let target_row = ["codex", "antigravity", "dsh", "claude-code"]
+            .into_iter()
+            .map(|kind| {
+                let (label, _, color) = Self::handoff_agent(kind, locale);
+                let selected = target_kind == kind;
+                let same = source_kind_owned == kind;
+                let session = popup.session.clone();
+                self.cache_action(
+                    format!("footer-handoff-target-{kind}"),
+                    label,
+                    selected,
+                    window,
+                    cx,
+                    move |this, window, cx| {
+                        if let Some(popup) = this
+                            .footer_popovers
+                            .get_mut(&window.window_handle())
+                            .filter(|popup| popup.menu == FooterMenu::Handoff && popup.session == session)
+                            && let Some(handoff) = popup.handoff.as_mut()
+                        {
+                            handoff.target_kind = kind.to_owned();
+                            handoff.brief = None;
+                            handoff.brief_snapshot = None;
+                        }
+                        this.schedule_footer_handoff_brief(window, cx);
+                    },
+                )
+                .text_color(rgba(if selected { color } else { colors.text }))
+                .children(same.then(|| {
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgba(colors.muted))
+                        .child(ui_text(locale.text("同家新卡", "Same agent")))
+                }))
+            })
+            .collect::<Vec<_>>();
+        body = body.child(div().flex().flex_wrap().gap(px(5.)).children(target_row));
+
+        body = body.child(
+            div()
+                .flex_none()
+                .child(handoff.supplement.clone()),
+        );
+
+        if urgent_warning {
+            let message = if !warnings.is_empty() {
+                warnings.clone()
+            } else if source_busy {
+                locale.text("原卡仍在输出，交接单会截取到最近稳定轮次。", "The source card is still running. The brief uses the latest stable turn.").into()
+            } else if git_timed_out {
+                locale.text("Git 快照超时，已保留运行时观察到的改动。", "Git snapshot timed out. Runtime file observations are retained.").into()
+            } else {
+                locale.text("原厂记录尚未落盘，已降级为运行时观察值。", "The provider transcript is not available yet. Runtime observations are used.").into()
+            };
+            body = body.child(
+                div()
+                    .px(px(7.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(rgba((0xb4530aff & 0xffffff00) | 0x18))
+                    .text_color(rgb(0xb4530a))
+                    .child(ui_text(message)),
+            );
+        } else if redaction_count > 0 {
+            let message = match locale {
+                InterfaceLocale::Chinese => {
+                    format!("预检发现 {redaction_count} 处凭据，打包时已自动替换为 [REDACTED]")
+                }
+                InterfaceLocale::English => {
+                    format!("{redaction_count} credentials were replaced with [REDACTED]")
+                }
+            };
+            body = body.child(
+                div()
+                    .px(px(7.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(rgba((0x1a7a43ff & 0xffffff00) | 0x18))
+                    .text_color(rgb(0x1a7a43))
+                    .child(ui_text(message)),
+            );
+        } else if target_kind == "dsh" {
+            body = body.child(
+                div()
+                    .px(px(7.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(rgba(colors.panel_muted))
+                    .text_color(rgba(colors.muted))
+                    .child(ui_text(locale.text(
+                        "本次交接完整带走当前现场；DSH 暂无原厂长期记忆",
+                        "This handoff carries the current scene; DSH has no provider-native long-term memory.",
+                    ))),
+            );
+        }
+
+        let pack_open = handoff.pack_open;
+        let preview_open = handoff.preview_open;
+        let session = popup.session.clone();
+        let toggle_pack = self.cache_action(
+            "footer-handoff-pack".to_owned(),
+            locale.text(
+                if pack_open { "会带走什么？ ▾" } else { "会带走什么？ ›" },
+                if pack_open { "What comes along? ▾" } else { "What comes along? ›" },
+            ),
+            false,
+            window,
+            cx,
+            move |this, window, cx| {
+                if let Some(popup) = this
+                    .footer_popovers
+                    .get_mut(&window.window_handle())
+                    .filter(|popup| popup.menu == FooterMenu::Handoff && popup.session == session)
+                    && let Some(handoff) = popup.handoff.as_mut()
+                {
+                    handoff.pack_open = !handoff.pack_open;
+                }
+                cx.notify();
+            },
+        );
+        let session = popup.session.clone();
+        let toggle_preview = self.cache_action(
+            "footer-handoff-preview".to_owned(),
+            locale.text(
+                if preview_open { "预览交接单 ▾" } else { "预览交接单 ›" },
+                if preview_open { "Preview brief ▾" } else { "Preview brief ›" },
+            ),
+            false,
+            window,
+            cx,
+            move |this, window, cx| {
+                if let Some(popup) = this
+                    .footer_popovers
+                    .get_mut(&window.window_handle())
+                    .filter(|popup| popup.menu == FooterMenu::Handoff && popup.session == session)
+                    && let Some(handoff) = popup.handoff.as_mut()
+                {
+                    handoff.preview_open = !handoff.preview_open;
+                }
+                cx.notify();
+            },
+        );
+        body = body.child(div().flex().gap(px(5.)).child(toggle_pack).child(toggle_preview));
+
+        if pack_open {
+            let files = brief["modifiedFileCount"].as_u64().unwrap_or_default();
+            let tools = brief["recentToolCount"].as_u64().unwrap_or_default();
+            let turns = brief["includedTurns"].as_u64().unwrap_or_default();
+            let chars = brief["estimatedChars"].as_u64().unwrap_or_default();
+            let turn_label = match locale {
+                InterfaceLocale::Chinese => format!("{turns} 轮"),
+                InterfaceLocale::English => format!("{turns} turns"),
+            };
+            body = body.child(
+                div()
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgba(colors.panel_muted))
+                    .text_color(rgba(colors.muted))
+                    .child(ui_text(format!(
+                        "{} {} · {} {} · {} {} · {} {}",
+                        locale.text("会带走", "Take along"),
+                        turn_label,
+                        locale.text("改动文件", "changed files"),
+                        files,
+                        locale.text("近期工具", "recent tools"),
+                        tools,
+                        locale.text("交接单", "brief"),
+                        Self::handoff_chars(chars),
+                    )))
+                    .child(div().text_color(rgba(colors.accent)).child(ui_text(locale.text(
+                        "原卡完整留在左侧，随时可切回查阅。",
+                        "The original card stays available on the left.",
+                    )))),
+            );
+        }
+        if preview_open {
+            let markdown = brief["markdown"].as_str().unwrap_or_else(|| {
+                if handoff.brief_request.is_some() {
+                    locale.text("正在准备交接单…", "Preparing the handoff brief…")
+                } else {
+                    locale.text("暂无可预览的交接单", "No handoff brief is ready")
+                }
+            });
+            body = body.child(
+                div()
+                    .id("footer-handoff-preview")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .p(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgba(colors.panel_muted))
+                    .text_size(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_color(rgba(colors.muted))
+                            .child(ui_text(locale.text("只读 · 已脱敏", "Read-only · Redacted")))
+                    )
+                    .child(ui_text(markdown.to_owned())),
+            );
+        }
+
+        let target_label = Self::handoff_agent(target_kind, locale).0;
+        let target_kind_owned = target_kind.to_owned();
+        let same_agent = source_kind == target_kind;
+        let busy = self.context_rescue_requests.contains_key(&popup.session);
+        let supplement_text = handoff.supplement.read(cx).text.trim().to_owned();
+        let brief_matches_input = handoff_brief_ready(
+            brief,
+            handoff.brief_request,
+            handoff.brief_snapshot.as_ref(),
+            target_kind,
+            &supplement_text,
+        );
+        let can_submit = brief_matches_input && !busy;
+        let session = popup.session.clone();
+        let supplement = handoff.supplement.clone();
+        let main = self.cache_action(
+            "footer-handoff-submit".to_owned(),
+            if same_agent {
+                format!("{} {target_label} {}", locale.text("开一张新", "Start a new"), locale.text("卡", "card"))
+            } else {
+                format!("{} {target_label} {}", locale.text("交给", "Hand off to"), locale.text("接着干", "to continue"))
+            },
+            true,
+            window,
+            cx,
+            move |this, window, cx| {
+                if !can_submit {
+                    return;
+                }
+                let supplement = supplement.read(cx).text.trim().to_owned();
+                this.request_context_rescue_with_handoff(
+                    &session,
+                    Some(target_kind_owned.as_str()),
+                    (!supplement.is_empty()).then_some(supplement),
+                    cx,
+                );
+                this.dismiss_footer_popover(window, cx);
+            },
+        )
+        .when(!can_submit, |button| button.opacity(0.5));
+        let markdown = brief["markdown"].as_str().map(str::to_owned);
+        let can_copy = brief_matches_input;
+        let markdown_for_copy = markdown.clone();
+        let copy = self.cache_action(
+            "footer-handoff-copy".to_owned(),
+            locale.text("仅复制交接单", "Copy brief"),
+            false,
+            window,
+            cx,
+            move |this, _, cx| {
+                let Some(markdown) = markdown_for_copy.clone() else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+                this.show_toast(this.locale.text("已复制脱敏交接单", "Redacted handoff brief copied"), cx);
+            },
+        )
+        .when(!can_copy, |button| button.opacity(0.5));
+
+        div()
+            .w(width)
+            .max_h(height)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgba(colors.line))
+            .bg(rgba(colors.panel))
+            .text_color(rgba(colors.text))
+            .text_size(px(11.))
+            .shadow(vec![skin_popover_colors(skin).menu_shadow()])
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(ui_text(locale.text("交接当前现场", "Handoff session"))))
+                            .child(div().text_size(px(10.)).text_color(rgba(colors.muted)).child(ui_text(locale.text("保留原卡 · 同目录", "Keep original · Same folder"))))
+                    )
+                    .children((redaction_count > 0).then(|| {
+                        div()
+                            .px(px(5.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(rgba((0x1a7a43ff & 0xffffff00) | 0x18))
+                            .text_color(rgb(0x1a7a43))
+                            .child(ui_text(format!("{redaction_count} {}", locale.text("处已脱敏", "redacted"))))
+                    }))
+                    .child(
+                        self.cache_action("footer-handoff-close".to_owned(), "×", false, window, cx, |this, window, cx| {
+                            this.dismiss_footer_popover(window, cx);
+                        }),
+                    ),
+            )
+            .child(body)
+            .child(div().flex_none().flex().justify_between().gap(px(6.)).child(main).child(copy))
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(rgba(colors.muted))
+                    .child(ui_text(locale.text(
+                        "打包在本地完成，不调用模型；原卡只读保留",
+                        "Packed locally without calling a model; original card stays intact.",
+                    )))
+            )
+            .children(handoff.error.as_ref().map(|error| {
+                div().text_color(rgb(0xb4530a)).child(ui_text(error.clone()))
+            }))
     }
 
     fn manual_warm_panel(
@@ -667,13 +917,38 @@ impl Workspace {
 
 #[cfg(test)]
 mod cache_ui_tests {
-    use super::{cache_time, handoff_savings};
+    use super::{cache_time, handoff_brief_ready};
 
     #[test]
-    fn cache_time_and_handoff_savings_use_readable_units() {
-        assert_eq!(handoff_savings(582_000), 99);
-        assert_eq!(handoff_savings(80_000), 95);
+    fn cache_time_uses_readable_units() {
         assert_eq!(cache_time(42), "~45s");
         assert_eq!(cache_time(44), "~45s");
+    }
+
+    #[test]
+    fn copy_requires_the_runtime_brief_for_the_current_input_snapshot() {
+        let brief = serde_json::json!({"markdown": "redacted"});
+        let snapshot = ("codex".to_owned(), "先检查状态".to_owned());
+        assert!(handoff_brief_ready(
+            &brief,
+            None,
+            Some(&snapshot),
+            "codex",
+            "先检查状态"
+        ));
+        assert!(!handoff_brief_ready(
+            &brief,
+            None,
+            Some(&snapshot),
+            "codex",
+            "先检查日志"
+        ));
+        assert!(!handoff_brief_ready(
+            &brief,
+            Some(42),
+            Some(&snapshot),
+            "codex",
+            "先检查状态"
+        ));
     }
 }

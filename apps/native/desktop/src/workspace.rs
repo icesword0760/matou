@@ -2719,6 +2719,7 @@ const CONTROLS: &[&str] = &[
     "footer-quota",
     "footer-stats",
     "footer-cache",
+    "footer-handoff",
     "permission-mode",
     "detached-permission-close",
     "detached-permission-cancel",
@@ -21543,6 +21544,11 @@ impl Workspace {
             FooterMenu::Quota => quota.is_some(),
             FooterMenu::Stats => more.is_some(),
             FooterMenu::Cache => cache.is_some(),
+            FooterMenu::Handoff => fields.as_ref().is_some_and(|fields| {
+                !fields.is_shell
+                    && self.read_only.is_none()
+                    && matches!(fields.mode, "claude-code" | "codex" | "antigravity" | "dsh")
+            }),
             FooterMenu::Git => fields
                 .as_ref()
                 .and_then(|fields| fields.git.as_ref())
@@ -22025,23 +22031,33 @@ impl Workspace {
                     );
                 }
             }
+            if let Some(session) = session
+                && !fields.is_shell
+                && self.read_only.is_none()
+                && matches!(fields.mode, "claude-code" | "codex" | "antigravity" | "dsh")
+            {
+                let pressure = matou_native_desktop::context_optimizer_settings::ContextGuardHudView::from_live_hud(live, locale)
+                    .is_some_and(|guard| guard.show_handoff_button);
+                let cache_cold = cache.is_some_and(|heat| heat.drop != codex_hud::CacheDrop::None);
+                primary.set(
+                    FooterSlot::Handoff,
+                    self.footer_handoff_trigger(
+                        session,
+                        pressure || cache_cold,
+                        footer_menu,
+                        window,
+                        cx,
+                    ),
+                );
+            }
             if let Some(agents) = agents {
                 primary.set(FooterSlot::Agents, agents);
             }
             if let Some(quota) = quota {
                 primary.set(FooterSlot::Quota, quota);
             }
-            if let Some(session) = session
-                && self.read_only.is_none()
-                && matou_native_desktop::context_optimizer_settings::ContextGuardHudView::from_live_hud(
-                    live, locale,
-                )
-                .is_some_and(|guard| guard.show_handoff_button)
-            {
-                primary.set(FooterSlot::Handoff, self.footer_handoff_brief(session, cx));
-            }
             primary.open_menu = footer_menu
-                .filter(|popup| matches!(popup.menu, FooterMenu::Cache | FooterMenu::Quota))
+                .filter(|popup| matches!(popup.menu, FooterMenu::Cache | FooterMenu::Quota | FooterMenu::Handoff))
                 .map(|popup| (popup.menu, cx.weak_entity()));
             status = status
                 .child(
@@ -25690,9 +25706,9 @@ impl FooterSlot {
         Self::Context,
         Self::Cache,
         Self::CacheMark,
+        Self::Handoff,
         Self::Agents,
         Self::Quota,
-        Self::Handoff,
     ];
 }
 
