@@ -68,7 +68,7 @@ impl ConversationInput {
             let mut editor = RenameInput::instructions(text, focus, cx);
             editor.set_inline_document_layout(px(4.));
             editor.set_document_typography(px(14.), px(24.));
-            editor.set_popover_skin(skin);
+            editor.set_composer_skin(skin);
             editor
         });
         cx.observe(&draft, |view, editor, cx| {
@@ -116,7 +116,7 @@ impl ConversationInput {
 
     pub(super) fn set_skin(&self, skin: &ResolvedSkin, cx: &mut App) {
         self.draft.update(cx, |editor, cx| {
-            editor.set_popover_skin(skin);
+            editor.set_composer_skin(skin);
             cx.notify();
         });
     }
@@ -277,10 +277,8 @@ pub(super) fn send(view: &mut ConversationView, cx: &mut Context<ConversationVie
     cx.notify();
 }
 
-pub(super) fn render(
-    view: &ConversationView,
-    cx: &mut Context<ConversationView>,
-) -> Div {
+pub(super) fn render(view: &ConversationView, cx: &mut Context<ConversationView>) -> Div {
+    let text_inset = px(14.);
     let key = format!("conversation-input:{:?}", cx.entity_id());
     let style = ConversationStyle::resolve(&view.skin);
     let intent = active_intent(view);
@@ -472,7 +470,7 @@ pub(super) fn render(
         .items_center()
         .min_w_0()
         .pb(px(4.))
-        .bg(rgba(style.background))
+        .px(px(crate::conversation_style::COMPOSER_GUTTER))
         .children(conflict)
         .child(
             div()
@@ -496,14 +494,15 @@ pub(super) fn render(
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .pl(px(10.))
+                        .pl(text_inset - px(4.))
                         .pr(px(4.))
                         .child(view.input.draft.clone())
                         .when(view.input.draft.read(cx).text.is_empty(), |editor| {
                             editor.child(
                                 div()
                                     .absolute()
-                                    .left(px(14.))
+                                    .left(text_inset)
+                                    .debug_selector(|| "conversation-placeholder".into())
                                     .top(px(4.))
                                     .text_size(px(14.))
                                     .line_height(px(24.))
@@ -545,6 +544,14 @@ pub(super) fn render(
                         .px(px(8.))
                         .pt(px(2.))
                         .pb(px(6.))
+                        .map(|row| {
+                            #[cfg(feature = "conversation-fake")]
+                            let row = row.children(view.render_fixture_commands(
+                                view.skin.surface(crate::skin_engine::SurfaceRole::Document),
+                                cx,
+                            ));
+                            row
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -601,7 +608,6 @@ pub(super) fn render(
                 .justify_between()
                 .gap(px(8.))
                 .pt(px(4.))
-                .px(px(4.))
                 .child(
                     div()
                         .min_w_0()
@@ -661,8 +667,22 @@ mod style_tests {
         visual.simulate_resize(size(px(440.), px(700.)));
         visual.update(|window, cx| window.draw(cx).clear());
         let narrow = visual.debug_bounds("conversation-input-card").unwrap();
-        assert_eq!(narrow.left(), px(0.));
-        assert_eq!(narrow.right(), px(440.));
+        assert_eq!(narrow.left(), px(16.));
+        assert_eq!(narrow.right(), px(424.));
+        host.update(&mut cx, |view, window, cx| {
+            window.focus(&view.input.focus);
+            view.input.draft.update(cx, |editor, cx| editor.clear(cx));
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let placeholder = visual.debug_bounds("conversation-placeholder").unwrap();
+        let text = host
+            .update(&mut cx, |view, _, cx| {
+                view.input.draft.read(cx).document_viewport().unwrap().0
+            })
+            .unwrap();
+        assert!((placeholder.left() - narrow.left() - px(14.)).abs() <= px(1.));
+        assert!((text.left() - placeholder.left()).abs() <= px(1.));
     }
 }
 

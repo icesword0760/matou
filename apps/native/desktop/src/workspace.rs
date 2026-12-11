@@ -27741,7 +27741,7 @@ fn sidebar_glass_highlight(highlight: u32, pointer: Rc<Cell<Option<Point<Pixels>
         )
 }
 
-fn session_card_radius(skin: &ResolvedSkin) -> Pixels {
+pub(crate) fn session_card_radius(skin: &ResolvedSkin) -> Pixels {
     if skin.is_custom {
         px(skin.card_states.radius)
     } else {

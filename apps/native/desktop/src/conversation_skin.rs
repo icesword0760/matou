@@ -136,6 +136,167 @@ pub(super) fn markdown_style(skin: &ResolvedSkin, cx: &App) -> TextViewStyle {
     text_style
 }
 
+struct MarkdownBlock {
+    offset: usize,
+    text: SharedString,
+    top_gap: f32,
+    marker: Option<String>,
+    heading_size: Option<f32>,
+}
+
+// The non-scrollable TextView passes is_last=true to every root child.
+// Parse boundaries once per message revision and give TextView the rich text
+// inside each block. A fenced example or a nested list stays inside its parent.
+fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(source, options);
+    let references: String = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, def)| format!("\n\n{}", &source[def.span.clone()]))
+        .collect();
+    let mut events = parser.into_offset_iter();
+    let mut blocks = Vec::new();
+
+    while let Some((event, range)) = events.next() {
+        let gap = if blocks.is_empty() { 0. } else { 16. };
+        if let Event::Start(Tag::List(mut number)) = event {
+            let mut item_gap = gap;
+            while let Some((event, item)) = events.next() {
+                if event == Event::End(TagEnd::List(number.is_some())) {
+                    break;
+                }
+                if event != Event::Start(Tag::Item) {
+                    continue;
+                }
+
+                let mut marker = number.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
+                let raw = source[item.clone()].trim_end();
+                let marker_end = raw.find(char::is_whitespace).unwrap_or(raw.len());
+                let mut body = raw[marker_end..].trim_start_matches([' ', '\t']);
+                let indent = raw.len() - body.len();
+                for (child, span) in events.by_ref() {
+                    if child == Event::End(TagEnd::Item) && span == item {
+                        break;
+                    }
+                    if let Event::TaskListMarker(checked) = child
+                        && span.start == item.start + indent
+                    {
+                        marker = if checked { "☑" } else { "☐" }.into();
+                        body = source[span.end..item.end].trim_start_matches([' ', '\t']);
+                    }
+                }
+                let mut lines = body.lines();
+                let mut text = lines.next().unwrap_or_default().to_owned();
+                for line in lines {
+                    let spaces = line.bytes().take(indent).take_while(|b| *b == b' ').count();
+                    text.push('\n');
+                    text.push_str(&line[spaces..]);
+                }
+                text.push_str(&references);
+                blocks.push(MarkdownBlock {
+                    offset: item.start,
+                    text: text.into(),
+                    top_gap: item_gap,
+                    marker: Some(marker),
+                    heading_size: None,
+                });
+                number = number.map(|n| n.saturating_add(1));
+                item_gap = 6.;
+            }
+            continue;
+        }
+
+        let mut inner = None::<std::ops::Range<usize>>;
+        if let Event::Start(tag) = &event {
+            for (nested, span) in events.by_ref() {
+                if nested == Event::End(tag.to_end()) && span == range {
+                    break;
+                }
+                if let Some(inner) = &mut inner {
+                    inner.end = inner.end.max(span.end);
+                } else {
+                    inner = Some(span);
+                }
+            }
+        }
+        let offset = range.start;
+        let (raw, heading_size) = if let Event::Start(Tag::Heading { level, .. }) = event {
+            let size = match level as u8 {
+                1 => 21.,
+                2 => 19.,
+                _ => 18.,
+            };
+            (inner.map_or("", |span| &source[span]), Some(size))
+        } else {
+            (source[range].trim_end(), None)
+        };
+        blocks.push(MarkdownBlock {
+            offset,
+            text: format!("{raw}{references}").into(),
+            top_gap: gap,
+            marker: None,
+            heading_size,
+        });
+    }
+    blocks
+}
+
+pub(super) fn assistant_markdown(
+    key: SharedString,
+    source: &str,
+    skin: &ResolvedSkin,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    use gpui_component::text::TextView;
+    use std::rc::Rc;
+
+    let parse = || (source.to_owned(), Rc::new(markdown_blocks(source)));
+    let cache = window.use_keyed_state(SharedString::from(format!("{key}:layout")), cx, |_, _| {
+        parse()
+    });
+    if cache.read(cx).0 != source {
+        cache.update(cx, |state, _| *state = parse());
+    }
+    let blocks = cache.read(cx).1.clone();
+    let style = markdown_style(skin, cx);
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .children(blocks.iter().map(|block| {
+            let rich = TextView::markdown(
+                SharedString::from(format!("{key}:block:{}", block.offset)),
+                block.text.clone(),
+                window,
+                cx,
+            )
+            .style(style.clone())
+            .selectable(true)
+            .min_w_0()
+            .w_full();
+            let row = div().mt(px(block.top_gap));
+            if let Some(marker) = &block.marker {
+                row.debug_selector(|| format!("conversation-md-item-{}", block.offset))
+                    .flex()
+                    .items_start()
+                    .child(div().min_w(px(18.)).flex_none().child(marker.clone()))
+                    .child(div().flex_1().min_w_0().child(rich))
+            } else {
+                row.debug_selector(|| format!("conversation-md-block-{}", block.offset))
+                    .when_some(block.heading_size, |row, size| {
+                        row.text_size(px(size)).font_weight(FontWeight::BOLD)
+                    })
+                    .child(rich)
+            }
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +306,23 @@ mod tests {
         theme_tokens::AppTheme,
     };
     use matou_native_core::skin_pack::contrast_ratio;
+
+    #[::core::prelude::v1::test]
+    fn markdown_keeps_heading_levels_list_numbers_and_multiline_blocks() {
+        let markdown = "# A\n\n## **B**\n\n### C\n\n7. First\n   - nested\n8. Second\n\n```rust\n- literal\n```\n\n> quote\n\n| A | B |\n|---|---|\n| 1 | 2 |";
+        let blocks = markdown_blocks(markdown);
+        assert_eq!(blocks.len(), 8);
+        assert_eq!(blocks[0].heading_size, Some(21.));
+        assert_eq!(blocks[1].heading_size, Some(19.));
+        assert_eq!(blocks[1].text.as_str(), "**B**");
+        assert_eq!(blocks[2].heading_size, Some(18.));
+        assert_eq!(blocks[3].marker.as_deref(), Some("7."));
+        assert_eq!(blocks[3].text.as_str(), "First\n- nested");
+        assert_eq!(blocks[4].marker.as_deref(), Some("8."));
+        assert_eq!(blocks[5].text.as_str(), "```rust\n- literal\n```");
+        assert_eq!(blocks[6].text.as_str(), "> quote");
+        assert!(blocks[7].text.ends_with("| 1 | 2 |"));
+    }
 
     #[::core::prelude::v1::test]
     fn conversation_skin_refreshes_component_colors_and_preserves_the_editor_and_scroll_mode() {

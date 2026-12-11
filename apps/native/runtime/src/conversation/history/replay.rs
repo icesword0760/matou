@@ -401,7 +401,19 @@ fn read_page(
                 if bound_row(&mut row) {
                     gap.get_or_insert(HistoryGapKind::OversizedRecord);
                 }
-                let size = serde_json::to_vec(&row).map_or(PAGE_BYTES, |bytes| bytes.len() + 1);
+                let row_size = |row: &HistoryRow| {
+                    serde_json::to_vec(row).map_or(PAGE_BYTES, |bytes| bytes.len() + 1)
+                };
+                let mut size = row_size(&row);
+                // Optional call metadata must never displace an otherwise readable result.
+                if at < disk_len
+                    && size > PAGE_BYTES - 2048
+                    && row.kind == HistoryItemKind::ToolResult
+                    && let Some(object) = row.payload.as_object_mut()
+                    && object.remove("input").is_some()
+                {
+                    size = row_size(&row);
+                }
                 if size > PAGE_BYTES - 2048 {
                     gap.get_or_insert(HistoryGapKind::OversizedRecord);
                 } else if size > bytes {
@@ -562,6 +574,39 @@ mod tests {
         ));
         assert_eq!(page.rows[0].payload, "visible reply");
         assert_eq!(page.rows.len(), 1);
+    }
+
+    #[test]
+    fn replay_pairs_interleaved_tool_results_with_frozen_call_arguments() {
+        let fixture = Transcript::new(true, false);
+        for (seq, id) in [(1, "a"), (2, "b")] {
+            fixture.append(&json!({"seq":seq,"type":"tool/call","data":{"callId":id,"name":id,"arguments":"{\"path\":\"report.md\"}"}}));
+        }
+        for (seq, id) in [(3, "b"), (4, "a"), (5, "unknown")] {
+            fixture.append(&json!({"seq":seq,"surfaceOp":"append","type":"tool/result","data":{"message":{"toolCallId":id,"content":"done"}}}));
+        }
+        fixture.append(&json!({"seq":6,"type":"tool/call","data":{"callId":"big","name":"large","arguments":{"body":"x".repeat(PAGE_BYTES)}}}));
+        fixture.append(&json!({"seq":7,"surfaceOp":"append","type":"tool/result","data":{"message":{"toolCallId":"big","content":"still readable"}}}));
+        let source = fixture.source(Some("saved"));
+        let snapshot = source.timeline(&source.id).unwrap();
+        let page = into_page(read_page(
+            &snapshot,
+            &ReplayPosition::Latest,
+            &mut VecDeque::new(),
+        ));
+        assert_eq!(page.rows.len(), 4);
+        for (row, name) in page.rows.iter().zip(["b", "a"]) {
+            assert_eq!(
+                row.payload,
+                json!({"name":name,"input":{"path":"report.md"},"content":"done"})
+            );
+        }
+        assert_eq!(
+            page.rows[3].payload,
+            json!({"name":"large","content":"still readable"})
+        );
+        assert!(page.gap.is_none());
+        assert_eq!(page.rows[2].payload, json!({"name":null,"content":"done"}));
     }
 
     #[test]

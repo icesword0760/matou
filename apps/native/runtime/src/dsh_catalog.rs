@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, Metadata},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
@@ -942,7 +942,13 @@ impl Index {
         })
     }
 
-    fn push(&mut self, row: &Value, line: LineRef, previous_seq: &mut i64) -> Result<()> {
+    fn push(
+        &mut self,
+        row: &Value,
+        line: LineRef,
+        previous_seq: &mut i64,
+        calls: &mut HashMap<String, LineRef>,
+    ) -> Result<()> {
         let seq = integer(&row["seq"])
             .filter(|seq| seq > previous_seq)
             .ok_or(CatalogError::Corrupt)?;
@@ -954,6 +960,16 @@ impl Index {
             "system/message" | "developer/message" => "system",
             "user/message" => "user",
             "assistant/message" => "assistant",
+            "tool/call" => {
+                // Only frozen replay needs the association. Keep an offset, not the argument body.
+                if line.fingerprint.is_some()
+                    && line.len <= MIB
+                    && let Some(id) = nonempty(&data["callId"])
+                {
+                    calls.insert(id.to_owned(), line);
+                }
+                return Ok(());
+            }
             "tool/result" => "tool",
             "session/title" => {
                 if let Some(title) = nonempty(&data["title"]) {
@@ -979,6 +995,14 @@ impl Index {
             seq,
             kind,
             timestamp: row.get("time").filter(|time| time.is_number()).cloned(),
+            call: if record == "tool/result" {
+                nonempty(&data["message"]["toolCallId"])
+                    .or_else(|| nonempty(&data["message"]["source"]["callId"]))
+                    .or_else(|| nonempty(&data["callId"]))
+                    .and_then(|id| calls.remove(id))
+            } else {
+                None
+            },
             tool_name: nonempty(&data["message"]["toolName"]).map(str::to_owned),
             line,
         };
@@ -1084,6 +1108,7 @@ struct EventRef {
     kind: &'static str,
     timestamp: Option<Value>,
     tool_name: Option<String>,
+    call: Option<LineRef>,
     line: LineRef,
 }
 
@@ -1111,9 +1136,10 @@ fn read_index(
 ) -> Result<Option<Index>> {
     let mut index = None::<Index>;
     let mut previous_seq = -1;
+    let mut calls = HashMap::new();
     let mut accept = |row: Value, line| {
         if let Some(index) = &mut index {
-            index.push(&row, line, &mut previous_seq)?;
+            index.push(&row, line, &mut previous_seq, &mut calls)?;
         } else {
             let header = Index::header(&row, path, stamp)?;
             if !accepts(&header.cwd) {
@@ -1291,13 +1317,23 @@ impl FrozenIndex {
     }
 
     pub(crate) fn read_cost(&self, position: usize) -> usize {
-        let line = self.index.events[position].line;
-        if line.frame.is_some() && self.reader.frame.as_ref().map(|(frame, _)| *frame) != line.frame
-        {
-            line.decoded_bytes
-        } else {
-            line.len.min(MIB)
-        }
+        let event = &self.index.events[position];
+        let line = event.line;
+        let call_cost = event.call.map_or(0, |call| {
+            if call.frame.is_some() && call.frame != line.frame {
+                call.decoded_bytes
+            } else {
+                call.len
+            }
+        });
+        call_cost
+            + if line.frame.is_some()
+                && self.reader.frame.as_ref().map(|(frame, _)| *frame) != line.frame
+            {
+                line.decoded_bytes
+            } else {
+                line.len.min(MIB)
+            }
     }
 
     pub(crate) fn release_frame(&mut self) {
@@ -1341,10 +1377,23 @@ impl FrozenIndex {
             _ => HistoryItemKind::ToolResult,
         };
         let payload = if kind == HistoryItemKind::ToolResult {
-            serde_json::json!({
+            let mut payload = serde_json::json!({
                 "name": event.tool_name.as_deref().map(|name| prefix(name, 256)),
                 "content": content,
-            })
+            });
+            if let Some(line) = event.call {
+                let call = self.reader.read(line)?;
+                if let Some(name) = nonempty(&call["data"]["name"]) {
+                    payload["name"] = Value::String(prefix(name, 256).to_owned());
+                }
+                if let Some(input) = call["data"].get("arguments").filter(|v| !v.is_null()) {
+                    payload["input"] = input
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_else(|| input.clone());
+                }
+            }
+            payload
         } else {
             Value::String(content)
         };

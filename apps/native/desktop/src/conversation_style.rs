@@ -9,12 +9,11 @@ use crate::skin_engine::{ResolvedSkin, SurfaceRole};
 
 /// Message column cap from the reference transcript.
 pub(super) const CONTENT_WIDTH: f32 = 748.;
-/// Side gutter shared by the transcript and the composer seat.
-pub(super) const SCROLL_GUTTER: f32 = 16.;
+/// Transcript inset on each side of a narrow card.
+pub(super) const SCROLL_GUTTER: f32 = 32.;
 /// The composer card is the message column plus 32px.
 pub(super) const COMPOSER_WIDTH: f32 = CONTENT_WIDTH + 32.;
-/// Vertical rhythm between flow rows.
-pub(super) const BLOCK_GAP: f32 = 16.;
+pub(super) const COMPOSER_GUTTER: f32 = 16.;
 
 pub(super) const RADIUS_SM: f32 = 8.;
 pub(super) const RADIUS_LG: f32 = 16.;
@@ -26,7 +25,6 @@ pub(super) struct ConversationStyle {
     pub content_width: f32,
     pub composer_width: f32,
     pub scroll_gutter: f32,
-    pub block_gap: f32,
     pub background: u32,
     pub text: u32,
     pub secondary: u32,
@@ -139,7 +137,6 @@ impl ConversationStyle {
             content_width: CONTENT_WIDTH,
             composer_width: COMPOSER_WIDTH,
             scroll_gutter: SCROLL_GUTTER,
-            block_gap: BLOCK_GAP,
             background: if builtin {
                 if dark { 0x151517ff } else { 0xffffffff }
             } else {

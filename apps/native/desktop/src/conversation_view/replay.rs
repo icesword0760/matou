@@ -267,6 +267,37 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let previous = index.checked_sub(1).map(|index| self.flow_kind(index));
+        self.render_list_content(index, window, cx)
+            .pt(px(flow_gap(previous, self.flow_kind(index))))
+            .when(index + 1 == self.row_count(), |row| row.pb(px(16.)))
+    }
+
+    fn flow_kind(&self, index: usize) -> FlowKind {
+        if let Some(row) = index
+            .checked_sub(self.replay.header_len())
+            .and_then(|i| self.replay.rows.get(i))
+        {
+            return row.kind.into();
+        }
+        match index
+            .checked_sub(self.replay.prefix_len())
+            .and_then(|i| self.timeline.items().get(i))
+            .map(|item| &item.kind)
+        {
+            Some(TimelineKind::AssistantText { .. }) => FlowKind::Assistant,
+            Some(TimelineKind::UserText { .. }) => FlowKind::User,
+            Some(TimelineKind::Tool { .. }) => FlowKind::Tool,
+            _ => FlowKind::Other,
+        }
+    }
+
+    fn render_list_content(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if self.replay.header() && index == 0 {
             return self.render_timeline_history_control(cx);
         }
@@ -452,7 +483,7 @@ impl ConversationView {
                 .as_str()
                 .or_else(|| payload["content"].as_str())
                 .unwrap_or("");
-            let summary = if kind == HistoryItemKind::ToolUse {
+            let summary = if kind == HistoryItemKind::ToolUse || payload.get("input").is_some() {
                 payload
                     .get("input")
                     .map(conversation_cards::describe_arguments)
@@ -491,6 +522,7 @@ impl ConversationView {
                 expanded,
                 details_key,
                 Some(selector),
+                window,
                 cx,
                 move |view, _, cx| {
                     if inline {
@@ -512,16 +544,13 @@ impl ConversationView {
         }
         if let Some(text) = payload.as_str() {
             if kind == HistoryItemKind::Assistant {
-                let markdown = TextView::markdown(key, text.to_owned(), window, cx)
-                    .style(conversation_skin::markdown_style(&self.skin, cx))
-                    .selectable(!legacy_panel)
-                    .w_full()
-                    .min_w_0();
+                let markdown =
+                    conversation_skin::assistant_markdown(key, text, &self.skin, window, cx);
                 return if inline {
                     message_row(&style)
                         .child(assistant_row(message_column(&style), style, markdown))
                 } else {
-                    framed().child(markdown)
+                    framed().child(assistant_row(div(), style, markdown))
                 };
             }
             if inline && kind == HistoryItemKind::User {
@@ -609,7 +638,7 @@ impl ConversationView {
     }
 }
 
-fn selectable_text(
+pub(super) fn selectable_text(
     key: SharedString,
     text: &str,
     window: &mut Window,
@@ -879,9 +908,6 @@ mod tests {
             .debug_bounds("conversation-history-tool-saved:14")
             .expect("collapsed history tool row");
         assert_eq!(folded.size.height, px(24.));
-        let bounds = visual
-            .debug_bounds("conversation-history-details-saved:14")
-            .unwrap();
         visual.simulate_event(ScrollWheelEvent {
             position: point(px(150.), px(90.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(80.))),
@@ -910,6 +936,17 @@ mod tests {
             assert_eq!(view.scroll_anchor.as_ref(), Some(&anchor));
             assert!(view.list.bounds_for_item(14).unwrap().size.height > height);
             assert!(view.request_controls.is_empty());
+        })
+        .unwrap();
+        let row = visual
+            .debug_bounds("conversation-history-tool-saved:14")
+            .unwrap();
+        visual.simulate_click(
+            point(row.left() + px(6.), row.top() + px(12.)),
+            Modifiers::none(),
+        );
+        host.update(&mut cx, |view, _, _| {
+            assert!(!view.replay.expanded.contains("saved:14"))
         })
         .unwrap();
     }

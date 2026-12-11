@@ -40,6 +40,34 @@ use replay::{HistorySurface, ReplayTimeline, RowAnchor};
 
 const TAIL_THRESHOLD: Pixels = px(24.);
 
+#[derive(Clone, Copy)]
+enum FlowKind {
+    Assistant,
+    User,
+    Tool,
+    Other,
+}
+
+impl From<HistoryItemKind> for FlowKind {
+    fn from(kind: HistoryItemKind) -> Self {
+        match kind {
+            HistoryItemKind::Assistant => Self::Assistant,
+            HistoryItemKind::User => Self::User,
+            HistoryItemKind::ToolUse | HistoryItemKind::ToolResult => Self::Tool,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn flow_gap(previous: Option<FlowKind>, next: FlowKind) -> f32 {
+    use FlowKind::*;
+    match (previous, next) {
+        (None, _) => 16.,
+        (Some(Assistant), _) | (_, Assistant) | (Some(User), Tool) => 12.,
+        _ => 4.,
+    }
+}
+
 pub struct ConversationView {
     pub(super) timeline: Timeline,
     pub(super) provider: Option<ProviderProfile>,
@@ -81,7 +109,7 @@ pub struct ConversationView {
 
 impl ConversationView {
     pub fn new(skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Bottom, px(360.));
+        let list = ListState::new(0, ListAlignment::Top, px(360.));
         let view = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let view = view.clone();
@@ -528,37 +556,56 @@ impl ConversationView {
                 }
                 cx.notify();
             }));
+        let history_style = ConversationStyle::resolve(&self.skin);
         let rows = self.history_page.as_ref().map(|page| {
             let mut items = page.items.iter().collect::<Vec<_>>();
             if recent {
                 items.reverse();
             }
+            let mut previous = None;
             items
                 .into_iter()
                 .map(|item| {
-                    self.render_history_row(
+                    let content = self.render_history_row(
                         HistorySurface::Panel,
                         item.kind,
                         &item.id,
                         &item.payload,
                         window,
                         cx,
-                    )
+                    );
+                    div()
+                        .flex()
+                        .justify_center()
+                        .mt(px(flow_gap(
+                            previous.replace(item.kind.into()),
+                            item.kind.into(),
+                        )))
+                        .child(message_column(&history_style).child(content))
                 })
                 .collect::<Vec<_>>()
         });
         let replay_rows = self.panel_replay.as_ref().map(|page| {
+            let mut previous = None;
             page.rows
                 .iter()
                 .map(|row| {
-                    self.render_history_row(
+                    let content = self.render_history_row(
                         HistorySurface::Panel,
                         row.kind,
                         &row.id,
                         &row.payload,
                         window,
                         cx,
-                    )
+                    );
+                    div()
+                        .flex()
+                        .justify_center()
+                        .mt(px(flow_gap(
+                            previous.replace(row.kind.into()),
+                            row.kind.into(),
+                        )))
+                        .child(message_column(&history_style).child(content))
                 })
                 .collect::<Vec<_>>()
         });
@@ -579,7 +626,7 @@ impl ConversationView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(10.))
+            .px(px(crate::conversation_style::SCROLL_GUTTER))
             .children(
                 self.show_saved_draft
                     .then(|| self.input.draft.read(cx).text.clone())
@@ -620,7 +667,7 @@ impl ConversationView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .pb(px(16.))
                     .when(page.gap.is_some() && !self.history_failed, |panel| {
                         panel.child(
                             conversation_text("完整历史暂不可回填").text_color(rgba(colors.muted)),
@@ -635,7 +682,7 @@ impl ConversationView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .pb(px(16.))
                     .when(!page.gaps.is_empty() && !live_blank_session, |panel| {
                         panel.child(
                             conversation_text("完整历史暂不可回填").text_color(rgba(colors.muted)),
@@ -662,12 +709,7 @@ impl ConversationView {
                     )
                     .children(rows.into_iter().flatten())
             }));
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(rgba(colors.background))
+        conversation_surface(&self.skin, colors.background)
             .text_color(rgba(colors.text))
             .text_size(px(13.))
             .child(
@@ -861,6 +903,7 @@ impl ConversationView {
         expanded: bool,
         button_key: SharedString,
         details_selector: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
         on_toggle: F,
     ) -> Div
@@ -874,18 +917,23 @@ impl ConversationView {
             Some(ToolStatus::Cancelled) => style.caption,
             None => style.tertiary,
         };
+        let on_toggle = std::rc::Rc::new(on_toggle);
+        let arrow_toggle = on_toggle.clone();
+        let row_key = SharedString::from(format!("{button_key}:row"));
+        let body_key = SharedString::from(format!("{button_key}:body"));
         let toggle = Button::new(button_key)
             .ghost()
             .small()
             .text_size(px(12.))
             .text_color(rgba(style.tertiary))
             .child(conversation_skin::label(
-                if expanded { "收起" } else { "详情" },
+                if expanded { "⌄" } else { "›" },
                 style.tertiary,
             ))
-            .on_click(
-                cx.listener(move |view, _, window, cx| on_toggle(view, window, cx)),
-            );
+            .on_click(cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                arrow_toggle(view, window, cx)
+            }));
         let toggle: AnyElement = if let Some(selector) = details_selector {
             div()
                 .debug_selector(move || selector.clone().into())
@@ -900,6 +948,9 @@ impl ConversationView {
             .min_w_0()
             .child(
                 div()
+                    .id(row_key)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, window, cx| on_toggle(view, window, cx)))
                     .h(px(style.tool_row_height))
                     .flex()
                     .items_center()
@@ -964,7 +1015,7 @@ impl ConversationView {
                         .line_height(px(style.tool_detail_line))
                         .text_color(rgba(style.secondary))
                         .whitespace_normal()
-                        .children(body.lines().map(|line| div().child(line.to_owned()))),
+                        .child(replay::selectable_text(body_key, body, window, cx)),
                 )
             })
     }
@@ -995,12 +1046,9 @@ impl ConversationView {
                     })
                     .w_full()
                     .min_w_0()
-                    .child(
-                        TextView::markdown(item_key, text.clone(), window, cx)
-                            .style(conversation_skin::markdown_style(&self.skin, cx))
-                            .w_full()
-                            .min_w_0(),
-                    ),
+                    .child(conversation_skin::assistant_markdown(
+                        item_key, text, &self.skin, window, cx,
+                    )),
             ),
             TimelineKind::Tool {
                 name,
@@ -1027,6 +1075,7 @@ impl ConversationView {
                         expanded,
                         item_key,
                         None,
+                        window,
                         cx,
                         move |view, _, cx| {
                             if !view.expanded_tools.remove(&id) {
@@ -1109,7 +1158,7 @@ impl ConversationView {
             && self.request_in_flight.is_none()
     }
 
-    fn render_fixture_commands(
+    pub(super) fn render_fixture_commands(
         &self,
         colors: SurfaceRolePalette,
         cx: &mut Context<Self>,
@@ -1187,43 +1236,11 @@ impl Render for ConversationView {
             .displayed_state()
             .map(|state| conversation_states::render(state, colors, self, cx));
         let style = ConversationStyle::resolve(&self.skin);
-        div()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
+        conversation_surface(&self.skin, style.background)
             .text_color(rgba(style.text))
-            .bg(rgba(style.background))
             .text_size(px(style.body_size))
             .line_height(px(style.body_line_height))
             .children(state)
-            .when(self.send_action.is_some(), |panel| {
-                let row = div()
-                    .flex()
-                    .justify_between()
-                    .items_start()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .h(px(38.))
-                    .flex_none()
-                    .items_center()
-                    .bg(rgba(style.background))
-                    .border_b_1()
-                    .border_color(rgba(colors.border));
-                #[cfg(feature = "conversation-fake")]
-                let row = row.children(self.render_fixture_commands(colors, cx));
-                let history = Button::new(("conversation-history-open", cx.entity_id()))
-                    .small()
-                    .outline()
-                    .text_color(rgba(colors.text))
-                    .child(conversation_skin::label("会话历史", colors.text))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.history_open = true;
-                        cx.notify();
-                    }));
-                panel.child(row.child(div().ml_auto().child(history)))
-            })
             .when(self.history_open, |view| {
                 view.child(
                     div()
@@ -1261,9 +1278,7 @@ impl Render for ConversationView {
                         })
                         .flex_1()
                         .size_full()
-                        .min_h_0()
-                        .pt(px(8.))
-                        .pb(px(8.)),
+                        .min_h_0(),
                     )
                     .child(
                         Scrollbar::vertical(&self.list)
@@ -1276,12 +1291,22 @@ impl Render for ConversationView {
     }
 }
 
+fn conversation_surface(skin: &ResolvedSkin, background: u32) -> Div {
+    div()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .rounded_b(crate::workspace::session_card_radius(skin))
+        .bg(rgba(background))
+}
+
 pub(super) fn message_row(style: &ConversationStyle) -> Div {
     div()
         .w_full()
         .min_w_0()
         .px(px(style.scroll_gutter))
-        .py(px(style.block_gap / 2.))
         .flex()
         .justify_center()
 }
@@ -1585,8 +1610,8 @@ mod tests {
             let row = view.anchor_index(&anchor).unwrap();
             let bounds = view.list.bounds_for_item(row).unwrap();
             assert!(
-                bounds.size.height >= px(40.),
-                "a message row keeps the 16px block rhythm on a narrow card"
+                bounds.size.height >= px(36.),
+                "a message row keeps the 12px assistant gap on a narrow card"
             );
         })
         .unwrap();
@@ -1658,8 +1683,82 @@ mod tests {
         .unwrap();
         visual.update(|window, cx| window.draw(cx).clear());
         let bubble = visual.debug_bounds("conversation-user-bubble").unwrap();
-        // Column = 440 - 2 * 16 = 408; 82% = 334.56.
-        assert!((bubble.size.width - px(334.56)).abs() <= px(4.));
+        // Column = 440 - 2 * 32 = 376; 82% = 308.32.
+        assert!((bubble.size.width - px(308.32)).abs() <= px(4.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_has_card_bottom_corners_and_starts_at_the_top_when_connected() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let skin = resolve_builtin_skin(AppTheme::Light, 0);
+            let radius = Some(crate::workspace::session_card_radius(&skin).into());
+            let mut surface = conversation_surface(&skin, 0xffffffff);
+            assert_eq!(surface.style().corner_radii.bottom_left, radius);
+            assert_eq!(surface.style().corner_radii.bottom_right, radius);
+            let mut view = ConversationView::new(skin, cx);
+            view.send_action = Some(Arc::new(|_| true));
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::MessageDelta {
+                        turn_id: "turn".into(),
+                        item_id: "short".into(),
+                        text: "Lead\n\n- First\n- Second\n\nEnd".into(),
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(440.), px(640.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let first = visual.debug_bounds("conversation-md-block-0").unwrap();
+        let item1 = visual.debug_bounds("conversation-md-item-6").unwrap();
+        let item2 = visual.debug_bounds("conversation-md-item-14").unwrap();
+        let end = visual.debug_bounds("conversation-md-block-24").unwrap();
+        assert_eq!(first.top(), px(16.));
+        assert_eq!(first.left(), px(32.));
+        assert_eq!(item1.top() - first.bottom(), px(16.));
+        assert_eq!(item2.top() - item1.bottom(), px(6.));
+        assert_eq!(end.top() - item2.bottom(), px(16.));
+        host.update(&mut cx, |view, _, cx| {
+            view.record_user_scroll(cx);
+            assert!(view.follow_tail);
+        })
+        .unwrap();
+        assert_eq!(flow_gap(Some(FlowKind::Tool), FlowKind::Tool), 4.);
+        assert_eq!(flow_gap(Some(FlowKind::User), FlowKind::Tool), 12.);
+        assert_eq!(flow_gap(Some(FlowKind::Tool), FlowKind::Assistant), 12.);
+        assert_eq!(flow_gap(Some(FlowKind::Assistant), FlowKind::User), 12.);
+    }
+
+    #[::core::prelude::v1::test]
+    fn assistant_paragraph_baselines_are_forty_points_apart() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::MessageDelta {
+                        turn_id: "turn".into(),
+                        item_id: "answer".into(),
+                        text: "First paragraph.\n\nSecond paragraph.".into(),
+                    },
+                ),
+                cx,
+            );
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let bounds = visual.debug_bounds("conversation-assistant-1").unwrap();
+        // Two single-line paragraphs have identical font metrics. Subtract the last line.
+        assert_eq!(bounds.size.height - px(24.), px(40.));
     }
 
     #[::core::prelude::v1::test]
@@ -1921,8 +2020,11 @@ mod tests {
         host.update(&mut cx, |view, _, _| {
             assert!(view.list.max_offset_for_scrollbar().height > px(0.));
             assert_eq!(
-                view.list.logical_scroll_top().item_ix,
-                view.timeline.items().len()
+                view.list
+                    .bounds_for_item(view.row_count() - 1)
+                    .unwrap()
+                    .bottom(),
+                view.list.viewport_bounds().bottom()
             );
         })
         .unwrap();
@@ -1944,7 +2046,13 @@ mod tests {
         .unwrap();
         visual.update(|window, cx| window.draw(cx).clear());
         host.update(&mut cx, |view, _, _| {
-            assert_eq!(view.list.logical_scroll_top().item_ix, view.timeline.items().len());
+            assert_eq!(
+                view.list
+                    .bounds_for_item(view.row_count() - 1)
+                    .unwrap()
+                    .bottom(),
+                view.list.viewport_bounds().bottom()
+            );
         })
         .unwrap();
 

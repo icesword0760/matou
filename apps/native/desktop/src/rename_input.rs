@@ -78,6 +78,7 @@ struct DocumentEditor {
     font_size: Pixels,
     line_height: Pixels,
     scroll_parent_at_edge: bool,
+    composer_cursor: Option<Rgba>,
 }
 
 pub struct RenameInput {
@@ -176,6 +177,7 @@ impl RenameInput {
             font_size: px(13.),
             line_height: EDITOR_LINE_HEIGHT,
             scroll_parent_at_edge: false,
+            composer_cursor: None,
         });
         input
     }
@@ -190,6 +192,17 @@ impl RenameInput {
             document.scroll,
             (height - bounds.size.height).max(px(0.)),
         ))
+    }
+
+    pub fn set_composer_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin) {
+        self.set_popover_skin(skin);
+        if let Some(document) = &mut self.document {
+            document.composer_cursor = Some(if skin.settings_is_dark() {
+                rgb(0x7aaaff)
+            } else {
+                rgb(0x4176e6)
+            });
+        }
     }
 
     pub fn set_inline_document_layout(&mut self, padding: Pixels) {
@@ -702,8 +715,10 @@ impl RenameInput {
                         origin + cursor + point(px(0.), px(2.)),
                         size(px(1.), line_height - px(4.)),
                     ),
-                    self.popover_skin
-                        .map_or(color, |colors| rgba(colors.cursor)),
+                    document.composer_cursor.unwrap_or_else(|| {
+                        self.popover_skin
+                            .map_or(color, |colors| rgba(colors.cursor))
+                    }),
                 ));
             }
         });
@@ -1014,7 +1029,16 @@ impl RenameInput {
                 frame = frame.bg(rgba(0x0000000a));
             }
         }
-        frame
+        frame.when(
+            document
+                && focused
+                && self.popover_skin.is_none()
+                && self
+                    .document
+                    .as_ref()
+                    .is_some_and(|editor| editor.composer_cursor.is_none()),
+            |el| el.border_1().border_color(rgba(0x58a6ff6b)),
+        )
     }
 }
 
@@ -1040,9 +1064,6 @@ impl Render for RenameInput {
             .w_full()
             .relative()
             .rounded(px(8.))
-            .when(document && focused && self.popover_skin.is_none(), |el| {
-                el.border_1().border_color(rgba(0x58a6ff6b))
-            })
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key))
             .when(document, |el| {
@@ -1187,6 +1208,29 @@ mod tests {
                 assert!(input.before_composition.is_none());
             })
             .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn focused_composer_uses_only_the_caret_to_show_focus() {
+        let mut cx = TestAppContext::single();
+        let editor = cx.new(|cx| RenameInput::instructions(String::new(), cx.focus_handle(), cx));
+        editor.update(&mut cx, |editor, _| {
+            assert!(
+                editor
+                    .input_frame(true, true)
+                    .style()
+                    .border_color
+                    .is_some()
+            );
+            let skin =
+                crate::skin_engine::resolve_builtin_skin(crate::theme_tokens::AppTheme::Light, 0);
+            editor.set_composer_skin(&skin);
+            assert_eq!(editor.input_frame(true, true).style().border_color, None);
+            assert_eq!(
+                editor.document.as_ref().unwrap().composer_cursor,
+                Some(rgb(0x4176e6))
+            );
+        });
     }
 
     #[::core::prelude::v1::test]
