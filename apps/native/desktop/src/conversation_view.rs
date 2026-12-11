@@ -21,7 +21,7 @@ use matou_native_runtime::conversation::{SendInput, SendIntent};
 
 use matou_native_runtime::{
     conversation::history::{
-        HistoryItemKind, HistoryOffset, HistoryPage, ReplayPage, ReplayPosition, ReplayRequest,
+        HistoryItemKind, HistoryOffset, HistoryPage, ReplayPosition, ReplayRequest,
     },
     protocol::{ConversationAction, ConversationUpdate},
 };
@@ -37,6 +37,8 @@ use crate::{
 
 pub use crate::card_status_strip::{ConversationStateView, HostStatus, StatusAction};
 
+mod history_panel;
+use history_panel::HistoryPanel;
 mod history_process_group;
 mod process_group;
 mod process_group_view;
@@ -134,10 +136,8 @@ pub struct ConversationView {
     pub show_saved_draft: bool,
     switch_failure: Option<ConversationStateView>,
     switch_in_progress: bool,
-    history_page: Option<HistoryPage>,
-    panel_replay: Option<ReplayPage>,
+    history_panel: HistoryPanel,
     panel_request: Option<ReplayRequest>,
-    history_tail: Option<HistoryOffset>,
     history_starts: Vec<Option<HistoryOffset>>,
     history_detail: Option<String>,
     history_pending: bool,
@@ -175,10 +175,8 @@ impl ConversationView {
             show_saved_draft: false,
             switch_failure: None,
             switch_in_progress: false,
-            history_page: None,
-            panel_replay: None,
+            history_panel: HistoryPanel::default(),
             panel_request: None,
-            history_tail: None,
             history_starts: Vec::new(),
             history_detail: None,
             history_pending: false,
@@ -567,8 +565,7 @@ impl ConversationView {
             ConversationUpdate::History { page, tail } => {
                 self.history_pending = false;
                 if self.history_open {
-                    self.history_tail = Some(tail);
-                    self.history_page = Some(page);
+                    self.receive_legacy_history(page, tail, cx);
                 }
             }
             ConversationUpdate::HistoryBinding(binding) => self.bind_history(binding, cx),
@@ -600,10 +597,8 @@ impl ConversationView {
 
     fn close_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_open = false;
-        self.history_page = None;
-        self.panel_replay = None;
+        self.history_panel = HistoryPanel::default();
         self.panel_request = None;
-        self.history_tail = None;
         self.history_starts.clear();
         self.history_detail = None;
         self.history_pending = false;
@@ -614,247 +609,6 @@ impl ConversationView {
             window.focus(&self.input.focus);
         }
         cx.notify();
-    }
-
-    fn render_history(
-        &mut self,
-        colors: SurfaceRolePalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        if self.history_starts.is_empty() {
-            self.history_starts.push(None);
-            self.request_history(None);
-        }
-        let recent = self.history_starts.last() == Some(&None);
-        let next = self
-            .history_page
-            .as_ref()
-            .zip(self.history_tail)
-            .and_then(|(page, tail)| (page.next_offset < tail).then_some(page.next_offset));
-        let button = |id, label| {
-            Button::new((id, cx.entity_id()))
-                .small()
-                .outline()
-                .text_color(rgba(colors.text))
-                .child(conversation_skin::label(label, colors.text))
-        };
-        let back = button("conversation-history-return", self.strip_locale.text("返回", "Back"))
-            .flex_none()
-            .h(px(24.))
-            .debug_selector(|| "conversation-history-return".into())
-            .on_click(cx.listener(|view, _, window, cx| view.close_history(window, cx)));
-        let earlier = self
-            .panel_replay
-            .as_ref()
-            .and_then(|page| page.earlier.clone());
-        let later = self
-            .panel_replay
-            .as_ref()
-            .and_then(|page| page.later.clone());
-        let oldest = self
-            .panel_replay
-            .as_ref()
-            .and_then(|page| page.oldest.clone());
-        let common_panel = self.panel_replay.is_some();
-        let previous = button("conversation-history-previous", "上一页")
-            .disabled(
-                self.history_pending
-                    || if common_panel {
-                        earlier.is_none()
-                    } else {
-                        self.history_starts.len() < 2
-                    },
-            )
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if let Some(cursor) = earlier.clone() {
-                    view.request_panel(ReplayPosition::Before(cursor), None);
-                } else if view.history_starts.len() > 1 {
-                    view.history_starts.pop();
-                    let from = *view.history_starts.last().unwrap();
-                    view.request_history(from);
-                }
-                cx.notify();
-            }));
-        let following = button("conversation-history-next", "下一页")
-            .disabled(
-                self.history_pending
-                    || if common_panel {
-                        later.is_none()
-                    } else {
-                        next.is_none()
-                    },
-            )
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if let Some(cursor) = later.clone() {
-                    view.request_panel(ReplayPosition::From(cursor), None);
-                } else if let Some(next) = next {
-                    view.history_starts.push(Some(next));
-                    view.request_history(Some(next));
-                }
-                cx.notify();
-            }));
-        let earliest = button("conversation-history-start", "从头查看")
-            .disabled(self.history_pending || (common_panel && oldest.is_none()))
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if let Some(cursor) = oldest.clone() {
-                    view.request_panel(ReplayPosition::From(cursor), None);
-                } else {
-                    let from = Some(HistoryOffset::default());
-                    view.history_starts.push(from);
-                    view.request_history(from);
-                }
-                cx.notify();
-            }));
-        let history_style = ConversationStyle::resolve(&self.skin);
-        let rows = self.history_page.as_ref().map(|page| {
-            let mut items = page.items.iter().collect::<Vec<_>>();
-            if recent {
-                items.reverse();
-            }
-            let mut previous = None;
-            items
-                .into_iter()
-                .map(|item| {
-                    let content = self.render_history_row(
-                        HistorySurface::Panel,
-                        item.kind,
-                        &item.id,
-                        &item.payload,
-                        window,
-                        cx,
-                    );
-                    div()
-                        .flex()
-                        .justify_center()
-                        .mt(px(flow_gap(
-                            previous.replace(item.kind.into()),
-                            item.kind.into(),
-                        )))
-                        .child(message_column(&history_style).child(content))
-                })
-                .collect::<Vec<_>>()
-        });
-        let replay_rows = self.panel_replay.as_ref().map(|page| {
-            let mut previous = None;
-            page.rows
-                .iter()
-                .map(|row| {
-                    let content = self.render_history_row(
-                        HistorySurface::Panel,
-                        row.kind,
-                        &row.id,
-                        &row.payload,
-                        window,
-                        cx,
-                    );
-                    div()
-                        .flex()
-                        .justify_center()
-                        .mt(px(flow_gap(
-                            previous.replace(row.kind.into()),
-                            row.kind.into(),
-                        )))
-                        .child(message_column(&history_style).child(content))
-                })
-                .collect::<Vec<_>>()
-        });
-        let history_retry = Button::new(("conversation-history-retry", cx.entity_id()))
-            .small()
-            .outline()
-            .text_color(rgba(colors.text))
-            .child(conversation_skin::label("重试", colors.text))
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.retry_panel();
-                cx.notify();
-            }));
-        let live_blank_session =
-            self.timeline.items().is_empty() && matches!(self.engine, EngineState::Ready { .. });
-        let content = div()
-            .id(("conversation-history-page", cx.entity_id()))
-            .debug_selector(|| "conversation-history-content".into())
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(crate::conversation_style::SCROLL_GUTTER))
-            .children(
-                self.show_saved_draft
-                    .then(|| self.input.draft.read(cx).text.clone())
-                    .filter(|text| !text.is_empty())
-                    .map(|text| {
-                        framed_panel(colors)
-                            .child(conversation_text("未发送的草稿").text_color(rgba(colors.muted)))
-                            .child(conversation_text(&text))
-                    }),
-            )
-            .children(if self.history_failed {
-                Some(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(conversation_text("完整历史暂不可回填"))
-                        .child(history_retry),
-                )
-            } else if self.history_pending {
-                Some(conversation_text("正在读取会话记录…"))
-            } else {
-                None
-            })
-            .children(self.panel_replay.as_ref().map(|page| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .pb(px(16.))
-                    .when(page.gap.is_some() && !self.history_failed, |panel| {
-                        panel.child(
-                            conversation_text("完整历史暂不可回填").text_color(rgba(colors.muted)),
-                        )
-                    })
-                    .when(page.rows.is_empty() && page.gap.is_none(), |panel| {
-                        panel.child(conversation_text("暂无历史记录"))
-                    })
-                    .children(replay_rows.into_iter().flatten())
-            }))
-            .children(self.history_page.as_ref().map(|page| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .pb(px(16.))
-                    .when(!page.gaps.is_empty() && !live_blank_session, |panel| {
-                        panel.child(
-                            conversation_text("完整历史暂不可回填").text_color(rgba(colors.muted)),
-                        )
-                    })
-                    .when(
-                        page.items.is_empty() && (page.gaps.is_empty() || live_blank_session),
-                        |panel| panel.child(conversation_text("暂无历史记录")),
-                    )
-                    .children(rows.into_iter().flatten())
-            }));
-        conversation_surface(&self.skin, colors.background)
-            .text_color(rgba(colors.text))
-            .text_size(px(13.))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(42.))
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.))
-                    .bg(rgba(colors.background))
-                    .border_b_1()
-                    .border_color(rgba(colors.border))
-                    .child("会话历史")
-                    .child(if recent {
-                        div().flex().child(earliest).child(back)
-                    } else {
-                        div().flex().child(previous).child(following).child(back)
-                    }),
-            )
-            .child(content)
     }
 
     pub(super) fn finish_request(&mut self, error: Option<String>) -> bool {
@@ -1446,7 +1200,7 @@ impl Render for ConversationView {
         });
         if self.history_open && self.send_action.is_some() {
             return self
-                .render_history(colors, window, cx)
+                .render_history(colors, cx)
                 .children(state)
                 .into_any_element();
         }
@@ -2448,8 +2202,8 @@ mod tests {
         host.update(&mut cx, |view, _, _| {
             assert!(view.history_open);
             assert!(!view.history_pending);
-            assert_eq!(view.history_page.as_ref().unwrap().items.len(), 1);
-            assert_eq!(view.history_page.as_ref().unwrap().items[0].id, "history-1");
+            assert_eq!(view.history_panel.entries.rows.len(), 1);
+            assert_eq!(view.history_panel.entries.rows[0].first().id, "history-1");
         })
         .unwrap();
         assert!(
@@ -2463,7 +2217,7 @@ mod tests {
         host.update(&mut cx, |view, window, _| {
             assert!(view.input.focus.is_focused(window));
             assert!(!view.history_open);
-            assert!(view.history_page.is_none());
+            assert!(view.history_panel.tail().is_none());
         })
         .unwrap();
         let input = visual
@@ -2485,15 +2239,19 @@ mod tests {
             view.send_action = Some(Arc::new(|_| true));
             view.engine = EngineState::RecoveryFailed;
             view.history_starts.push(None);
-            view.history_page = Some(HistoryPage {
-                items: vec![],
-                next_offset: HistoryOffset::default(),
-                gaps: vec![HistoryGap {
-                    start: HistoryOffset::default(),
-                    end: HistoryOffset::default(),
-                    kind: HistoryGapKind::MissingTranscript,
-                }],
-            });
+            view.receive_legacy_history(
+                HistoryPage {
+                    items: vec![],
+                    next_offset: HistoryOffset::default(),
+                    gaps: vec![HistoryGap {
+                        start: HistoryOffset::default(),
+                        end: HistoryOffset::default(),
+                        kind: HistoryGapKind::MissingTranscript,
+                    }],
+                },
+                HistoryOffset::default(),
+                cx,
+            );
             view
         });
         let mut visual = VisualTestContext::from_window(host.into(), &app);
@@ -2572,16 +2330,8 @@ mod tests {
             assert!(view.history_open);
             assert!(!view.history_pending);
             assert!(!view.history_failed);
-            assert!(
-                view.history_page
-                    .as_ref()
-                    .is_some_and(|page| page.items.is_empty())
-            );
-            assert!(
-                view.history_page
-                    .as_ref()
-                    .is_some_and(|page| page.gaps.is_empty())
-            );
+            assert!(view.history_panel.entries.rows.is_empty());
+            assert!(!view.history_panel.gap);
         })
         .unwrap();
     }

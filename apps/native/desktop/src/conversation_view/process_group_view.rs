@@ -38,6 +38,16 @@ impl GroupDisclosure {
         self.scope.clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn head(&self) -> &FocusHandle {
+        &self.head
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Returns whether this click closed the group.
     pub(super) fn toggle(&mut self, running: bool, window: &mut Window, cx: &App) -> bool {
         let closed = self.open;
@@ -279,6 +289,14 @@ impl ConversationView {
         )
     }
 
+    fn process_viewport(&self) -> Size<Pixels> {
+        if self.history_open {
+            self.history_panel.viewport.get()
+        } else {
+            self.live_rows.viewport.get()
+        }
+    }
+
     pub(super) fn render_process_group(
         &self,
         header: GroupHeader<'_>,
@@ -306,7 +324,7 @@ impl ConversationView {
             Interrupted | Unknown => Some(ToolStatus::Cancelled),
         };
         let (glyph, glyph_color) = self.tool_glyph(&style, glyph_status);
-        let width = (self.live_rows.viewport.get().width - px(style.scroll_gutter * 2.))
+        let width = (self.process_viewport().width - px(style.scroll_gutter * 2.))
             .min(px(style.content_width))
             - px(44.);
         let font = window.text_style().font();
@@ -506,7 +524,7 @@ impl ConversationView {
                 div().id(key).track_focus(&scope).flex_none().child(body)
             })
             .collect::<Vec<_>>();
-        let height = group_body_height(self.live_rows.viewport.get().height);
+        let height = group_body_height(self.process_viewport().height);
         div()
             .relative()
             .mt(px(4.))
