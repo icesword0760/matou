@@ -2977,6 +2977,101 @@ fn verify_resize_after_browsing(focused: &str, wheel_delta: f32, resized_scroll:
 }
 
 #[cfg(debug_assertions)]
+#[test]
+fn vertical_wheel_scrolls_the_conversation_inside_the_carousel() {
+    use matou_native_runtime::conversation::{
+        ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+    };
+
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, _) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let host = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    let mut visual = VisualTestContext::from_window(host.into(), &app);
+    visual.simulate_resize(size(px(1200.), px(780.)));
+    host.update(&mut app, |workspace, window, cx| {
+        workspace.present_conversation_mode("a", super::ConversationMode::Conversation, window, cx);
+        workspace
+            .conversation_view("a")
+            .unwrap()
+            .update(cx, |view, cx| {
+                for sequence in 1..=80 {
+                    view.apply(
+                        EventEnvelope {
+                            meta: EventMeta {
+                                provider: ProviderId::Dsh,
+                                card_id: "a".into(),
+                                session_id: "session".into(),
+                                generation: 1,
+                                sequence,
+                            },
+                            event: ConversationEvent::MessageDelta {
+                                turn_id: "turn".into(),
+                                item_id: sequence.to_string(),
+                                text: "历史消息".into(),
+                            },
+                        },
+                        cx,
+                    );
+                }
+            });
+    })
+    .unwrap();
+    draw_wheel_browsing_frame(&mut app, host, 1000);
+    let (position, carousel_offset) = host
+        .update(&mut app, |workspace, _, cx| {
+            let view = workspace.conversation_view("a").unwrap().read(cx);
+            let position = view.timeline_viewport().center();
+            assert_eq!(
+                workspace.carousel_hit(position, false).as_deref(),
+                Some("a")
+            );
+            (position, workspace.carousel_scroll.offset())
+        })
+        .unwrap();
+    let distance = |app: &mut TestAppContext| {
+        host.update(app, |workspace, _, cx| {
+            workspace
+                .conversation_view("a")
+                .unwrap()
+                .read(cx)
+                .distance_from_tail()
+        })
+        .unwrap()
+    };
+    assert_eq!(distance(&mut app), px(0.));
+    visual.simulate_mouse_move(position, None, Modifiers::none());
+    wheel_at(&mut visual, position, -2., 160.);
+    draw_wheel_browsing_frame(&mut app, host, 1016);
+    assert!(
+        distance(&mut app) >= px(160.),
+        "vertical wheel left the list at the bottom"
+    );
+    host.update(&mut app, |workspace, _, cx| {
+        assert!(
+            !workspace
+                .conversation_view("a")
+                .unwrap()
+                .read(cx)
+                .follows_tail()
+        );
+        assert_eq!(workspace.carousel_scroll.offset(), carousel_offset);
+    })
+    .unwrap();
+    wheel_at(&mut visual, position, 0., -1000.);
+    draw_wheel_browsing_frame(&mut app, host, 1032);
+    assert_eq!(distance(&mut app), px(0.));
+    for frame in 1..=4 {
+        wheel_at(&mut visual, position, 0., 8.);
+        draw_wheel_browsing_frame(&mut app, host, 1032 + frame * 16);
+        assert!(
+            distance(&mut app) >= px(8. * frame as f32),
+            "small wheel deltas must accumulate"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
 fn add_wheel_browsing_window(
     app: &mut TestAppContext,
     commands: RuntimeCommands,

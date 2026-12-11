@@ -4416,6 +4416,7 @@ pub struct Workspace {
     drawn_session_count: usize,
     drawn_card_radius: Pixels,
     carousel_mounted_terminals: HashSet<String>,
+    carousel_mounted_conversations: HashSet<String>,
     geometry: HashMap<String, GeometryUpdate>,
     geometry_dirty: HashSet<String>,
     reconnect_geometry: HashSet<String>,
@@ -5682,6 +5683,7 @@ impl Workspace {
             drawn_session_count: 0,
             drawn_card_radius: CARD_RADIUS,
             carousel_mounted_terminals: HashSet::new(),
+            carousel_mounted_conversations: HashSet::new(),
             geometry: HashMap::new(),
             geometry_dirty: HashSet::new(),
             reconnect_geometry: HashSet::new(),
@@ -10919,8 +10921,15 @@ impl Workspace {
                     .get(id)
                     .is_some_and(|t| t.read(cx).contains_position(event.position))
             });
-        if !horizontal && over_terminal {
-            return;
+        if !horizontal {
+            let over_messages = !self.carousel_mounted_conversations.is_empty()
+                && hit.unwrap_or_else(|| self.carousel_hit(event.position, false))
+                    .filter(|id| self.carousel_mounted_conversations.contains(id))
+                    .and_then(|id| self.conversation_view(&id))
+                    .is_some_and(|view| view.read(cx).contains_message_position(event.position));
+            if over_terminal || over_messages {
+                return;
+            }
         }
         let amount = if horizontal && delta.x != px(0.) {
             delta.x
@@ -22988,6 +22997,7 @@ impl Render for Workspace {
             self.leave_carousel(cx);
         }
         self.carousel_mounted_terminals.clear();
+        self.carousel_mounted_conversations.clear();
         let level_focus = self.level_focus().map(str::to_owned);
         self.refresh_project_instructions(window, cx);
         let active_level_focus = self.active_level_focus().map(str::to_owned);
@@ -24534,6 +24544,9 @@ impl Render for Workspace {
                 )
                 .children(self.render_conversation_switch_status(id, &action_bounds, cx))
                 .child(if let Some(view) = conversation {
+                    if !in_split {
+                        self.carousel_mounted_conversations.insert(id.clone());
+                    }
                     div()
                         .flex_1()
                         .min_h_0()

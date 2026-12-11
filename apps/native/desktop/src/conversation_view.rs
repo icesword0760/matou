@@ -755,6 +755,15 @@ impl ConversationView {
         cx.notify();
     }
 
+    pub fn contains_message_position(&self, position: Point<Pixels>) -> bool {
+        !(self.history_open && self.send_action.is_some())
+            && self.list.viewport_bounds().contains(&position)
+    }
+
+    pub(super) fn distance_from_tail(&self) -> Pixels {
+        self.list.max_offset_for_scrollbar().height + self.list.scroll_px_offset_for_scrollbar().y
+    }
+
     #[cfg(test)]
     pub(super) fn timeline_viewport(&self) -> Bounds<Pixels> {
         self.list.viewport_bounds()
@@ -864,8 +873,9 @@ impl ConversationView {
     pub fn set_follow_tail(&mut self, follow: bool) {
         self.follow_tail = follow;
         if follow {
+            // A precise wheel can advance less than the follow threshold per event.
+            // Keep its position here; incoming content restores the tail when needed.
             self.scroll_anchor = None;
-            self.restore_scroll(px(0.));
         } else {
             let offset = self.list.logical_scroll_top();
             self.scroll_anchor = self.anchor_at(offset.item_ix);
@@ -874,8 +884,7 @@ impl ConversationView {
 
     fn record_user_scroll(&mut self, cx: &mut Context<Self>) {
         let top = self.list.logical_scroll_top();
-        let distance = self.list.max_offset_for_scrollbar().height
-            + self.list.scroll_px_offset_for_scrollbar().y;
+        let distance = self.distance_from_tail();
         self.set_follow_tail(top.item_ix == self.row_count() || distance < TAIL_THRESHOLD);
         cx.notify();
     }
@@ -1267,6 +1276,18 @@ impl Render for ConversationView {
                     .flex_1()
                     .min_h(px(48.))
                     .min_w_0()
+                    // The list has already handled this wheel in the bubble phase.
+                    // Keep the surrounding horizontal scroller from using it again.
+                    .on_scroll_wheel(|event, _, cx| {
+                        let delta = event.delta.pixel_delta(px(16.));
+                        if !event.modifiers.shift
+                            && !event.modifiers.control
+                            && !event.modifiers.platform
+                            && delta.y.abs() > delta.x.abs()
+                        {
+                            cx.stop_propagation();
+                        }
+                    })
                     .child(
                         list(self.list.clone(), move |index, window, cx| {
                             view.update(cx, |view, cx| {
