@@ -30,10 +30,12 @@ use crate::{
     conversation_cards::{self, RequestControls},
     conversation_input::{self, ConversationInput},
     conversation_skin,
-    conversation_states::{self, ConversationStateView},
+    conversation_states,
     conversation_style::{ConversationStyle, RADIUS_LG},
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
+
+pub use crate::conversation_states::{ConversationStateView, HostStatus, StatusAction};
 
 mod replay;
 use replay::{HistorySurface, ReplayTimeline, RowAnchor};
@@ -91,7 +93,8 @@ pub struct ConversationView {
     pub(super) engine: EngineState,
     pub history_open: bool,
     pub show_saved_draft: bool,
-    switch_failed: bool,
+    switch_failure: Option<ConversationStateView>,
+    switch_in_progress: bool,
     history_page: Option<HistoryPage>,
     panel_replay: Option<ReplayPage>,
     panel_request: Option<ReplayRequest>,
@@ -101,10 +104,17 @@ pub struct ConversationView {
     history_pending: bool,
     history_failed: bool,
     pub history_return: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
-    pub(super) retry: Option<Arc<dyn Fn()>>,
+    pub(super) retry: Option<Arc<dyn Fn() -> bool>>,
     pub(super) retrying: bool,
-    pub(super) ignore_error_after_retry: bool,
+    latest_worker_event: Option<(u64, u64)>,
     pub open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub(super) strip: conversation_states::StripControls,
+    pub(super) host_status: Option<conversation_states::HostStatus>,
+    pub(super) strip_commands: Option<std::rc::Rc<dyn Fn(StatusAction, &mut Window, &mut App)>>,
+    pub(super) strip_locale: matou_native_core::sessions::InterfaceLocale,
+    pub(super) strip_read_only: bool,
+    pub(super) strip_blocked: bool,
+    pub(super) backfill_failed: bool,
     pub(super) state_surface: Option<ConversationStateView>,
 }
 
@@ -124,7 +134,8 @@ impl ConversationView {
             engine: EngineState::Stopped,
             history_open: false,
             show_saved_draft: false,
-            switch_failed: false,
+            switch_failure: None,
+            switch_in_progress: false,
             history_page: None,
             panel_replay: None,
             panel_request: None,
@@ -136,8 +147,15 @@ impl ConversationView {
             history_return: None,
             retry: None,
             retrying: false,
-            ignore_error_after_retry: false,
+            latest_worker_event: None,
             open_settings: None,
+            strip: conversation_states::StripControls::new(cx),
+            host_status: None,
+            strip_commands: None,
+            strip_locale: Default::default(),
+            strip_read_only: false,
+            strip_blocked: false,
+            backfill_failed: false,
             state_surface: None,
             timeline: Timeline::default(),
             provider: None,
@@ -160,6 +178,45 @@ impl ConversationView {
         }
     }
 
+    pub fn configure_status_strip(
+        &mut self,
+        locale: matou_native_core::sessions::InterfaceLocale,
+        read_only: bool,
+        blocked: bool,
+        backfill: bool,
+        host: Option<HostStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        if (
+            self.strip_locale,
+            self.strip_read_only,
+            self.strip_blocked,
+            self.backfill_failed,
+        ) != (locale, read_only, blocked, backfill)
+            || self.host_status != host
+        {
+            self.strip_locale = locale;
+            self.strip_read_only = read_only;
+            self.strip_blocked = blocked;
+            self.backfill_failed = backfill;
+            self.host_status = host;
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_status_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.strip.dismiss(window) {
+            cx.notify();
+        }
+    }
+
+    pub fn on_host_status_action(
+        &mut self,
+        action: impl Fn(StatusAction, &mut Window, &mut App) + 'static,
+    ) {
+        self.strip_commands = Some(std::rc::Rc::new(action));
+    }
+
     pub fn timeline(&self) -> &Timeline {
         &self.timeline
     }
@@ -175,18 +232,19 @@ impl ConversationView {
         if !self.replay.accepts(&envelope) {
             return;
         }
-        if matches!(&envelope.event, ConversationEvent::Error { .. })
-            && self.ignore_error_after_retry
-        {
-            self.ignore_error_after_retry = false;
-            return;
-        }
-        if matches!(&envelope.event, ConversationEvent::Error { .. }) {
-            self.state_surface = Some(if self.retrying {
-                ConversationStateView::RecoveryFailed
-            } else {
-                ConversationStateView::NetworkInterrupted
-            });
+        // Inspect can replay a previously delivered envelope. It still belongs
+        // in the timeline, but must not reopen an old connection warning.
+        let sequence = (envelope.meta.generation, envelope.meta.sequence);
+        if self.latest_worker_event.is_none_or(|latest| sequence > latest) {
+            self.latest_worker_event = Some(sequence);
+            if matches!(&envelope.event, ConversationEvent::Error { .. }) {
+                self.state_surface = Some(if self.retrying {
+                    ConversationStateView::RecoveryFailed
+                } else {
+                    ConversationStateView::NetworkInterrupted
+                });
+                self.retrying = false;
+            }
         }
         let old_len = self.timeline.items().len();
         let previous_last = self.timeline.items().last().map(|item| item.id.clone());
@@ -290,44 +348,71 @@ impl ConversationView {
     }
 
     fn displayed_state(&self) -> Option<ConversationStateView> {
-        if self.history_open {
+        if self.strip_blocked {
             return None;
         }
+        if self.host_status.as_ref().is_some_and(|s| s.state == ConversationStateView::ProviderRestoring) {
+            return Some(ConversationStateView::ProviderRestoring);
+        }
+        if self.retrying || self.switch_in_progress {
+            return Some(ConversationStateView::LoadingHistory);
+        }
+        if let Some(status) = &self.host_status {
+            return Some(status.state);
+        }
+        if self.state_surface == Some(ConversationStateView::UnsupportedTarget) {
+            return self.state_surface;
+        }
+        if let Some(failure) = self.switch_failure {
+            return Some(failure);
+        }
         match self.engine {
-            EngineState::Stopping => self.state_surface,
             EngineState::Starting | EngineState::Recovering | EngineState::Switching => self
                 .state_surface
                 .or(Some(ConversationStateView::LoadingHistory)),
-            EngineState::StopUnconfirmed if self.switch_failed => {
-                Some(ConversationStateView::SwitchStopUnconfirmed)
-            }
-            EngineState::RecoveryFailed if self.switch_failed => {
-                Some(ConversationStateView::SwitchRecoveryFailed)
-            }
             EngineState::StopUnconfirmed => Some(ConversationStateView::StopUnconfirmed),
             EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
-            _ => self.state_surface.or_else(|| {
-                (self.timeline.items().is_empty() && self.replay.is_empty())
-                    .then_some(ConversationStateView::Empty)
-            }),
+            _ => self.state_surface.or(self
+                .backfill_failed
+                .then_some(ConversationStateView::BackfillFailed)),
         }
     }
 
     pub(super) fn set_engine(&mut self, state: EngineState, cx: &mut Context<Self>) {
+        if matches!(
+            state,
+            EngineState::Starting | EngineState::Recovering | EngineState::Switching
+        ) && self.engine != state
+        {
+            self.state_surface = None;
+        }
+        if matches!(
+            state,
+            EngineState::RecoveryFailed | EngineState::StopUnconfirmed
+        ) {
+            self.retrying = false;
+        }
         self.engine = state;
-        self.show_saved_draft = self.switch_failed
+        self.show_saved_draft = self.switch_failure.is_some()
             && matches!(
                 state,
                 EngineState::StopUnconfirmed | EngineState::RecoveryFailed
             );
         if matches!(state, EngineState::Ready { .. })
-            && self.state_surface == Some(ConversationStateView::NetworkInterrupted)
+            && matches!(
+                self.state_surface,
+                Some(
+                    ConversationStateView::NetworkInterrupted
+                        | ConversationStateView::RecoveryFailed
+                        | ConversationStateView::UnsupportedTarget
+                )
+            )
         {
             self.state_surface = None;
         }
         if matches!(state, EngineState::Ready { .. }) {
             if self.retrying {
-                self.ignore_error_after_retry = true;
+                self.switch_failure = None;
             }
             self.retrying = false;
         }
@@ -358,10 +443,11 @@ impl ConversationView {
                         _ => None,
                     };
                     if !self.input.fail_send(self.engine, notice) {
+                        let retrying = std::mem::take(&mut self.retrying);
                         self.state_surface =
-                            Some(if matches!(error, ControllerError::UnsupportedMode(_)) {
+                            Some(if matches!(error, ControllerError::UnsupportedMode(_)) || matches!(&error, ControllerError::Adapter(e) if e.code == "unsupported") {
                                 ConversationStateView::UnsupportedTarget
-                            } else if matches!(
+                            } else if retrying || matches!(
                                 self.engine,
                                 EngineState::Starting | EngineState::Recovering
                             ) {
@@ -384,12 +470,18 @@ impl ConversationView {
         match update {
             ConversationUpdate::Mode(_)
             | ConversationUpdate::SwitchConfirmation { .. }
-            | ConversationUpdate::SwitchFinished(_) => {}
+            => {}
+            ConversationUpdate::SwitchFinished(_) => {
+                self.switch_failure = None;
+                self.switch_in_progress = false;
+            }
             ConversationUpdate::SwitchStarted => {
-                self.switch_failed = false;
+                self.switch_in_progress = true;
+                self.switch_failure = None;
                 self.set_engine(EngineState::Switching, cx);
             }
             ConversationUpdate::SwitchFailed(error) => {
+                self.switch_in_progress = false;
                 use matou_native_runtime::conversation::switching::SwitchError;
                 let state = match error {
                     SwitchError::StopUnconfirmed => Some(EngineState::StopUnconfirmed),
@@ -397,7 +489,7 @@ impl ConversationView {
                     _ => None,
                 };
                 if let Some(state) = state {
-                    self.switch_failed = true;
+                    self.switch_failure = Some(if state == EngineState::StopUnconfirmed { ConversationStateView::SwitchStopUnconfirmed } else { ConversationStateView::SwitchRecoveryFailed });
                     self.set_engine(state, cx);
                 }
             }
@@ -427,11 +519,8 @@ impl ConversationView {
                 self.receive_history(request, result)
             }
             ConversationUpdate::Error { code, message } => {
-                if self.ignore_error_after_retry {
-                    self.ignore_error_after_retry = false;
-                    return cx.notify();
-                }
-                if !matches!(code.as_str(), "DRAFT_VERSION_MISMATCH" | "STALE_GENERATION") {
+
+                if !matches!(code.as_str(), "DRAFT_VERSION_MISMATCH" | "STALE_GENERATION" | "STALE_WORKER") {
                     self.handle_worker_event(
                         WorkerEvent::Error(ControllerError::Adapter(
                             matou_native_runtime::conversation::AdapterError {
@@ -1232,22 +1321,26 @@ impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
         conversation_skin::mount(&self.skin, cx);
+        let current = self.displayed_state();
+        let attempt = if let Some(host) = self.host_status.as_ref().filter(|host| Some(host.state) == current) {
+            host.revision
+        } else {
+            self.latest_worker_event.map(|(generation, _)| generation)
+        };
+        self.strip.sync(current, attempt, window);
+        let state = current.map(|state| conversation_states::render(state, colors, self, window, cx));
         if self.history_open && self.send_action.is_some() {
-            return self.render_history(colors, window, cx);
+            return self.render_history(colors, window, cx).children(state);
         }
         let view = cx.weak_entity();
         let request = self.render_pinned_request(window, cx);
         let scrollbar_list = self.list.clone();
         let thumb_color = conversation_skin::ComponentTheme::global(cx).scrollbar_thumb;
-        let state = self
-            .displayed_state()
-            .map(|state| conversation_states::render(state, colors, self, cx));
         let style = ConversationStyle::resolve(&self.skin);
         conversation_surface(&self.skin, style.background)
             .text_color(rgba(style.text))
             .text_size(px(style.body_size))
             .line_height(px(style.body_line_height))
-            .children(state)
             .when(self.history_open, |view| {
                 view.child(
                     div()
@@ -1336,6 +1429,7 @@ impl Render for ConversationView {
                     ),
             )
             .children(request)
+            .children(state)
             .child(conversation_input::render(self, cx))
     }
 }
@@ -1515,11 +1609,77 @@ mod tests {
                     editor.text = "切换失败后保留的草稿".into();
                 });
                 view.set_engine(READY, cx);
+                assert_eq!(view.displayed_state(), Some(expected_surface), "an unrelated worker Ready must not clear a switch failure");
                 assert!(!view.show_saved_draft);
                 assert_eq!(view.input.state, conversation_input::InputState::Idle);
             }
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn retry_replaces_an_old_failure_without_clearing_another_source_or_card() {
+        let mut app = TestAppContext::single();
+        let first = app.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let second = app.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let failure = event(
+            1,
+            ConversationEvent::Error {
+                code: "connection".into(),
+                message: "offline".into(),
+                retryable: true,
+            },
+        );
+        first
+            .update(&mut app, |view, _, cx| {
+                view.backfill_failed = true;
+                view.apply(failure.clone(), cx);
+                assert_eq!(
+                    view.displayed_state(),
+                    Some(ConversationStateView::NetworkInterrupted)
+                );
+                view.set_engine(EngineState::Recovering, cx);
+                assert_eq!(
+                    view.displayed_state(),
+                    Some(ConversationStateView::LoadingHistory)
+                );
+                view.strip_blocked = true;
+                assert_eq!(view.displayed_state(), None);
+                view.strip_blocked = false;
+            })
+            .unwrap();
+        second
+            .update(&mut app, |view, _, cx| view.set_engine(READY, cx))
+            .unwrap();
+        first
+            .update(&mut app, |view, _, cx| {
+                assert_eq!(
+                    view.displayed_state(),
+                    Some(ConversationStateView::LoadingHistory)
+                );
+                view.set_engine(READY, cx);
+                view.apply(failure, cx);
+                assert_eq!(
+                    view.displayed_state(),
+                    Some(ConversationStateView::BackfillFailed)
+                );
+                view.handle_runtime_update(
+                    ConversationUpdate::Error {
+                        code: "NETWORK_INTERRUPTED".into(),
+                        message: "new disconnect".into(),
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    view.displayed_state(),
+                    Some(ConversationStateView::NetworkInterrupted)
+                );
+            })
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]

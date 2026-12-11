@@ -8773,6 +8773,7 @@ impl Workspace {
                             self.sync_terminal_input(window, cx);
                         }
                         ConversationUpdate::SwitchFinished(outcome) => {
+                            self.conversation.apply(&card_id, ConversationUpdate::SwitchFinished(outcome.clone()), cx);
                             if !self.conversation.terminal_frames_pending.contains(&card_id) {
                                 self.conversation.switch_status.remove(&card_id);
                             }
@@ -8789,9 +8790,7 @@ impl Workspace {
                                 SwitchError::RecoveryFailed { .. } => Some(ConversationEngine::RecoveryFailed),
                                 _ => None,
                             };
-                            if engine.is_some() {
-                                self.conversation.apply(&card_id, ConversationUpdate::SwitchFailed(error.clone()), cx);
-                            }
+                            self.conversation.apply(&card_id, ConversationUpdate::SwitchFailed(error.clone()), cx);
                             // RolledBack is followed by the detailed error toast.
                             if engine.is_none() && !matches!(error, SwitchError::RolledBack { .. }) {
                                 self.show_error_toast(switch_error_message(&error, self.locale), cx);
@@ -9189,11 +9188,37 @@ impl Workspace {
     fn mount_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
         let provider = self.conversation_provider(id);
-        let surface =
-            self.conversation
-                .mount(&self.commands, self.runtime_generation, id, provider, skin, cx);
+        let surface = self.conversation.mount(
+            &self.commands,
+            self.runtime_generation,
+            id,
+            provider,
+            skin,
+            cx,
+        );
         let parent = cx.weak_entity();
         surface.update(cx, |view, _| {
+            let workspace = parent.clone();
+            let card_id = id.to_owned();
+            view.on_host_status_action(move |action, window, cx| {
+                use matou_native_desktop::conversation_view::StatusAction as Next;
+                let _ = workspace.update(cx, |this, cx| {
+                    if this.read_only.is_some() {
+                        return;
+                    }
+                    match action {
+                        Next::RetryProvider | Next::FreshCli => this.run_provider_restore(
+                            &card_id,
+                            action == Next::FreshCli,
+                            window,
+                            cx,
+                        ),
+                        Next::RetryLaunch => this.retry_session_start(&card_id, window, cx),
+                        Next::RemoveFailed => this.remove_failed_session(&card_id, cx),
+                        _ => {}
+                    }
+                });
+            });
             view.open_settings = Some(std::rc::Rc::new(move |window, cx| {
                 let _ = parent.update(cx, |this, cx| {
                     if this.settings.is_none() {
@@ -24330,6 +24355,70 @@ impl Render for Workspace {
                         && fork_progress.is_none()
                 })
                 .and_then(|node| self.provider_restore_banner(id, node));
+            if let Some(view) = &conversation {
+                use matou_native_desktop::conversation_view::{
+                    ConversationStateView as Status, HostStatus, StatusAction as Next,
+                };
+                let blocked = !path_valid
+                    || self.environment_unavailable(id)
+                    || self.storage_fault_feedback.contains_key(id);
+                let readonly = self.read_only.is_some();
+                let backfill = matches!(
+                    self.conversation.switch_status.get(id),
+                    Some(SwitchStatus::BackfillFailed)
+                );
+                let covered = self.carousel_has_overlay(window);
+                let revision = node.and_then(|n| n["providerSpawnRevision"].as_u64());
+                let host = match &provider_banner {
+                    Some(
+                        ProviderRestoreBanner::Restoring { .. }
+                        | ProviderRestoreBanner::Failed { pending: true, .. },
+                    ) => Some(HostStatus {
+                        state: Status::ProviderRestoring,
+                        reason: String::new(),
+                        enabled: vec![],
+                        revision,
+                    }),
+                    Some(ProviderRestoreBanner::Failed {
+                        reason,
+                        retry_blocked,
+                        fresh_blocked,
+                        ..
+                    }) => {
+                        let mut enabled = Vec::new();
+                        if retry_blocked.is_none() {
+                            enabled.push(Next::RetryProvider);
+                        }
+                        if fresh_blocked.is_none() {
+                            enabled.push(Next::FreshCli);
+                        }
+                        Some(HostStatus {
+                            state: Status::ProviderFailed,
+                            reason: reason.to_string(),
+                            enabled,
+                            revision,
+                        })
+                    }
+                    None => node
+                        .and_then(|n| self.start_failure_card(id, n))
+                        .map(|failure| HostStatus {
+                            state: Status::LaunchFailed,
+                            reason: failure.reason.into_owned(),
+                            enabled: if failure.blocked.is_none() {
+                                vec![Next::RetryLaunch, Next::RemoveFailed]
+                            } else {
+                                vec![]
+                            },
+                            revision,
+                        }),
+                };
+                view.update(cx, |view, cx| {
+                    view.configure_status_strip(self.locale, readonly, blocked, backfill, host, cx);
+                    if covered {
+                        view.dismiss_status_menu(window, cx);
+                    }
+                });
+            }
             let card = if !compact
                 && !conversation_active
                 && terminal.is_some()
@@ -24544,7 +24633,7 @@ impl Render for Workspace {
                     self.render_handoff_source(id, node, &action_bounds, window, cx)
                 }))
                 .children(in_split.then(|| self.render_live_teammates(id)).flatten())
-                .children(provider_banner.map(|banner| {
+                .children(provider_banner.filter(|_| !conversation_active).map(|banner| {
                     self.render_provider_restore_banner(id, banner, &action_bounds, cx)
                 }))
                 .children(
@@ -24575,7 +24664,7 @@ impl Render for Workspace {
                     .then(|| self.render_history_gap_notice(id, &action_bounds, window, cx))
                     .flatten(),
                 )
-                .children(self.render_conversation_switch_status(id, &action_bounds, cx))
+                .children((!conversation_active).then(|| self.render_conversation_switch_status(id, &action_bounds, cx)).flatten())
                 .child(if let Some(view) = conversation {
                     if !in_split {
                         self.carousel_mounted_conversations.insert(id.clone());
@@ -24583,8 +24672,11 @@ impl Render for Workspace {
                     div()
                         .flex_1()
                         .min_h_0()
+                        .relative()
                         .overflow_hidden()
                         .child(view)
+                        .children(self.render_storage_fault(id, &action_bounds, window, cx))
+                        .children(node.and_then(|n| self.environment_card_overlay(id, n, window, cx)))
                 } else if terminal.is_none() && has_water {
                     div().flex_1().min_h_0()
                 } else if terminal.is_none() {

@@ -80,6 +80,7 @@ impl ConversationView {
             });
         if different_history {
             self.timeline = Timeline::default();
+            self.latest_worker_event = None;
             self.replay = ReplayTimeline::default();
             self.expanded_tools.clear();
             self.request_controls.clear();
@@ -1029,7 +1030,7 @@ mod tests {
             assert!(view.replay.rows.is_empty());
             assert!(view.replay.pending.is_some());
             deliver(view, page("current", 0, 0, false), cx);
-            assert_eq!(view.displayed_state(), Some(ConversationStateView::Empty));
+            assert_eq!(view.displayed_state(), None);
             assert_eq!(view.row_count(), 0);
 
             view.bind_history(binding("unreadable", "other-session", 6), cx);
@@ -1045,7 +1046,7 @@ mod tests {
             fresh.read_on_mount = false;
             view.bind_history(fresh, cx);
             assert!(view.replay.pending.is_none());
-            assert_eq!(view.displayed_state(), Some(ConversationStateView::Empty));
+            assert_eq!(view.displayed_state(), None);
         })
         .unwrap();
     }

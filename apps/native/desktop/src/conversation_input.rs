@@ -373,7 +373,7 @@ pub(super) fn render(view: &ConversationView, cx: &mut Context<ConversationView>
         InputState::Running => "正在处理",
         InputState::Sending => "正在发送…",
         InputState::Stopped if view.input.stopping => "正在停止…",
-        InputState::Stopped => "会话已停止，草稿仍可编辑",
+        InputState::Stopped => "",
         _ => "Enter 发送 · Shift+Enter 换行",
     });
     let send_style = ButtonCustomVariant::new(cx)

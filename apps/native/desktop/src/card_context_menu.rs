@@ -19,9 +19,9 @@ pub enum CardMenuAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CardMenuEvent {
+pub enum CardMenuEvent<A = CardMenuAction> {
     Dismiss,
-    Activate(CardMenuAction),
+    Activate(A),
     ReadinessHint(String),
 }
 
@@ -85,8 +85,8 @@ impl CardMenuContext<'_> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CardMenuItem {
-    pub action: CardMenuAction,
+pub struct CardMenuItem<A = CardMenuAction> {
+    pub action: A,
     pub label: String,
     pub disabled_reason: Option<String>,
     /// A click on a temporarily unavailable Fork can surface its explanation.
@@ -95,12 +95,16 @@ pub struct CardMenuItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CardMenu {
-    pub items: Vec<CardMenuItem>,
+pub struct CardMenu<A = CardMenuAction> {
+    pub items: Vec<CardMenuItem<A>>,
     opens_on_header: bool,
 }
 
-impl CardMenu {
+impl<A> CardMenu<A> {
+    pub(crate) fn actions(items: Vec<CardMenuItem<A>>) -> Self {
+        Self { items, opens_on_header: true }
+    }
+
     pub fn can_open(&self) -> bool {
         self.opens_on_header && !self.items.is_empty()
     }
@@ -226,7 +230,7 @@ pub fn resolve_card_menu(context: CardMenuContext<'_>, locale: InterfaceLocale) 
     }
 }
 
-fn card_menu_height(items: &[CardMenuItem]) -> f32 {
+fn card_menu_height<A>(items: &[CardMenuItem<A>]) -> f32 {
     let separators = items.iter().filter(|item| item.danger).count() as f32;
     2. * (MENU_PADDING + MENU_BORDER)
         + items.len() as f32 * MENU_ITEM_HEIGHT
@@ -256,7 +260,7 @@ mod view {
 
     const MENU_WIDTH: f32 = 190.;
 
-    type CardMenuHandler = Rc<dyn Fn(CardMenuEvent, &mut Window, &mut App)>;
+    type CardMenuHandler<A> = Rc<dyn Fn(CardMenuEvent<A>, &mut Window, &mut App)>;
 
     /// Render at the window root above the canvas. The caller assigns `focus`
     /// when opening and restores the previous focus after handling an event.
@@ -273,21 +277,21 @@ mod view {
         )
     }
 
-    pub fn card_context_menu_with_selection(
-        menu: &CardMenu,
+    pub fn card_context_menu_with_selection<A: Copy + 'static>(
+        menu: &CardMenu<A>,
         position: gpui::Point<gpui::Pixels>,
         viewport: gpui::Size<gpui::Pixels>,
         focus: &gpui::FocusHandle,
         light: bool,
         selected: Option<usize>,
         skin: Option<&crate::skin_engine::ResolvedSkin>,
-        handler: impl Fn(CardMenuEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+        handler: impl Fn(CardMenuEvent<A>, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> Option<gpui::AnyElement> {
         if !menu.can_open() {
             return None;
         }
 
-        let handler: CardMenuHandler = Rc::new(handler);
+        let handler: CardMenuHandler<A> = Rc::new(handler);
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
         let width = MENU_WIDTH.min(viewport_width).max(0.);
@@ -357,12 +361,12 @@ mod view {
         )
     }
 
-    fn menu_row(
+    fn menu_row<A: Copy + 'static>(
         index: usize,
-        item: &CardMenuItem,
+        item: &CardMenuItem<A>,
         colors: PopoverColors,
         dark: bool,
-        handler: CardMenuHandler,
+        handler: CardMenuHandler<A>,
     ) -> Stateful<Div> {
         let readiness_hint = item.show_readiness_hint && item.disabled_reason.is_some();
         let permanently_disabled = item.disabled_reason.is_some() && !readiness_hint;

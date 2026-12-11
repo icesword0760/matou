@@ -179,7 +179,7 @@ impl ConversationWiring {
                 move |command| bridge(ConversationAction::Worker(command))
             }));
             view.retry = Some(Arc::new(move || {
-                bridge(ConversationAction::Retry);
+                bridge(ConversationAction::Retry)
             }));
         });
         // The view now exists, so ask the runtime for an idempotent current
