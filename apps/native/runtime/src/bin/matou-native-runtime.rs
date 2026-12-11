@@ -34,6 +34,11 @@ fn main() -> Result<()> {
     let mut stdout = io::stdout().lock();
     write_message(&mut stdout, &ServerMessage::Hello { version: VERSION })?;
 
+    #[cfg(target_os = "macos")]
+    if let Err(error) = raise_session_file_limit() {
+        eprintln!("could not raise the runtime open-file limit: {error}");
+    }
+
     // No runtime, database or PTY exists before valid Hello above. Ready from the
     // real owner, not the protocol Hello, signals successful domain initialization.
     let mut host = RuntimeHost::start(options)?;
@@ -90,4 +95,48 @@ fn main() -> Result<()> {
     }
     // Do not join the stdin reader: the host may finish while it is blocked in
     // stdin. Returning exits this dedicated child and ends that I/O thread.
+}
+
+// A Finder-launched runtime commonly inherits 256 slots shared by every terminal,
+// journal and agent connection. Increase the soft limit before opening any of them.
+#[cfg(target_os = "macos")]
+fn raise_session_file_limit() -> io::Result<()> {
+    const TARGET: libc::rlim_t = 10_240;
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let target = TARGET.min(limits.rlim_max);
+    if limits.rlim_cur >= target {
+        return Ok(());
+    }
+    // Darwin can report an unlimited hard limit even when the kernel enforces
+    // a smaller per-process ceiling.
+    let mut mib = [libc::CTL_KERN, libc::KERN_MAXFILESPERPROC];
+    let mut ceiling: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&ceiling);
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&raw mut ceiling).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let target = target.min(ceiling as libc::rlim_t);
+    if target > limits.rlim_cur {
+        limits.rlim_cur = target;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }

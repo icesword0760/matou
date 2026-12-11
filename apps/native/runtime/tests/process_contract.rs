@@ -403,6 +403,40 @@ fn assert_shell_gone(pid: u32) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn gui_runtime_uses_available_file_slots_within_its_hard_limit() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let root = tempfile::tempdir()?;
+    let mut child = RuntimeChild::spawn_configured_with(
+        root.path(),
+        &format!("PROMPT='{PROMPT} '\n"),
+        Path::new("/bin/zsh"),
+        None,
+        |command| unsafe {
+            // Set limits only on the forked fixture, before executing the real runtime.
+            command.pre_exec(|| {
+                let limits = libc::rlimit {
+                    rlim_cur: 256,
+                    rlim_max: 512,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        },
+    )?;
+    child.hello()?;
+    child.input("printf 'FILE_SLOTS=%s/%s\\n' \"$(ulimit -Sn)\" \"$(ulimit -Hn)\"")?;
+    child.frame(|rows, _, _| rows.iter().any(|row| row == "FILE_SLOTS=512/512"))?;
+    child.send(Command::Shutdown)?;
+    child.closed()?;
+    let (status, stderr) = child.wait()?;
+    ensure!(status.success(), "runtime shutdown: {stderr}");
+    Ok(())
+}
+
 fn assert_runtime_released(data: &Path) -> Result<()> {
     ensure!(
         !data.join("matou.sqlite.owner").exists(),
