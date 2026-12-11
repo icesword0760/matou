@@ -23,6 +23,7 @@ struct EditState {
 }
 
 const EDITOR_LINE_HEIGHT: Pixels = px(20.8);
+const COMPOSER_BOTTOM_PADDING: Pixels = px(8.);
 pub const INSTRUCTIONS_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 struct DocumentLayout {
@@ -656,7 +657,12 @@ impl RenameInput {
         };
         let cursor = layout.position(cursor);
         let document = self.document.as_mut().unwrap();
-        if document.follow_cursor {
+        if document.follow_cursor
+            || (document.composer_cursor.is_some()
+                && self
+                    .bounds
+                    .is_none_or(|previous| previous.size != bounds.size))
+        {
             if cursor.y < document.scroll {
                 document.scroll = cursor.y;
             } else if cursor.y + line_height > document.scroll + bounds.size.height {
@@ -1042,11 +1048,113 @@ impl RenameInput {
     }
 }
 
+/// Measure with GPUI's wrapped text layout and paint with the native editor,
+/// so the composer takes its intrinsic height before the first frame is drawn.
+struct ComposerDocument(Entity<RenameInput>);
+
+impl IntoElement for ComposerDocument {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ComposerDocument {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let editor = self.0.read(cx);
+        let document = editor.document.as_ref().unwrap();
+        let (font_size, line_height) = (document.font_size, document.line_height);
+        let max_height = px(crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT)
+            - document.padding
+            - COMPOSER_BOTTOM_PADDING;
+        let text = SharedString::from(editor.text.clone());
+        let run = window.text_style().to_run(text.len());
+        let mut style = Style::default();
+        style.min_size.height = px(0.).into();
+        let id = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known.width.or(match available.width {
+                AvailableSpace::Definite(width) => Some(width.max(px(1.))),
+                _ => None,
+            });
+            // Only one line is required when the composer shares a short
+            // window with a pending request. Keep the button and hint rows intrinsic.
+            if matches!(available.height, AvailableSpace::MinContent) {
+                return size(width.unwrap_or_default(), line_height);
+            }
+            let lines = window.text_system().shape_text(
+                text.clone(),
+                font_size,
+                std::slice::from_ref(&run),
+                width,
+                None,
+            );
+            let mut measured = size(px(0.), px(0.));
+            if let Ok(lines) = lines {
+                for line in lines {
+                    let size = line.size(line_height);
+                    measured.width = measured.width.max(size.width);
+                    measured.height += size.height;
+                }
+            }
+            measured.height = measured.height.clamp(line_height, max_height);
+            measured
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.update(cx, |editor, cx| {
+            editor.paint(self.0.clone(), bounds, window, cx)
+        });
+    }
+}
+
 impl Render for RenameInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let document_padding = self.document.as_ref().map(|document| document.padding);
         let document = document_padding.is_some();
+        let composer = self
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.composer_cursor.is_some());
         let focused = self.focus.is_focused(window);
         self.input_frame(focused, document)
             .id(if document {
@@ -1059,7 +1167,13 @@ impl Render for RenameInput {
                 el.h(px(if self.search_style { 28. } else { 32. }))
             })
             .when_some(document_padding, |el, padding| {
-                el.flex_1().min_h_0().p(padding).overflow_hidden()
+                el.min_h_0()
+                    .p(padding)
+                    .overflow_hidden()
+                    .when(!composer, |frame| frame.flex_1())
+                    .when(composer, |frame| {
+                        frame.flex().flex_col().pb(COMPOSER_BOTTOM_PADDING)
+                    })
             })
             .w_full()
             .relative()
@@ -1125,22 +1239,27 @@ impl Render for RenameInput {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.selecting = false),
             )
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.paint(entity.clone(), bounds, window, cx)
-                        });
-                    },
+            .when(composer, |frame| {
+                frame.child(ComposerDocument(entity.clone()))
+            })
+            .when(!composer, |frame| {
+                frame.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.paint(entity.clone(), bounds, window, cx)
+                            });
+                        },
+                    )
+                    .w_full()
+                    .when(document, |el| el.size_full())
+                    .when(!document, |el| {
+                        el.h(px(20.))
+                            .mt(px(if self.search_style { 4. } else { 6. }))
+                    }),
                 )
-                .w_full()
-                .when(document, |el| el.size_full())
-                .when(!document, |el| {
-                    el.h(px(20.))
-                        .mt(px(if self.search_style { 4. } else { 6. }))
-                }),
-            )
+            })
             .when(
                 !document
                     && !self.search_style

@@ -1598,10 +1598,21 @@ fn conversation_update(card_id: &str, update: ConversationUpdate) -> OwnerEvent 
     }
 }
 
-fn saved_history_draft(root: &Path, card_id: &str) -> Option<ConversationUpdate> {
+fn saved_history_draft(
+    root: &Path,
+    card_id: &str,
+    live: Option<&ConversationCard>,
+) -> Option<ConversationUpdate> {
     let record = ConversationModeRecord::load(root, card_id).ok()?;
     record.switch_error()?;
-    record.draft.map(ConversationUpdate::Draft)
+    record.draft.map(|saved| {
+        ConversationUpdate::Draft(
+            live.map(|card| &card.draft)
+                .filter(|draft| saved.is_older_than(draft))
+                .cloned()
+                .unwrap_or(saved),
+        )
+    })
 }
 
 fn fake_conversation_history_path(root: &Path, card_id: &str) -> PathBuf {
@@ -2505,7 +2516,7 @@ impl ShellOwner {
                 match result {
                     Ok(true) => {
                         let draft = if matches!(request.scope, ReplayScope::Panel) {
-                            saved_history_draft(root, card_id)
+                            saved_history_draft(root, card_id, self.conversation_cards.get(card_id))
                         } else {
                             None
                         };
@@ -2540,7 +2551,11 @@ impl ShellOwner {
                 },
                 None => ConversationUpdate::History { page, tail },
             }];
-            updates.extend(saved_history_draft(root, card_id));
+            updates.extend(saved_history_draft(
+                root,
+                card_id,
+                self.conversation_cards.get(card_id),
+            ));
             return Ok(updates);
         }
         if matches!(
@@ -2611,7 +2626,10 @@ impl ShellOwner {
                             self.record_conversation_updates(card_id, &drained);
                             updates.extend(drained);
                             updates.push(ConversationUpdate::Draft(
-                                record.draft.unwrap_or(draft),
+                                record
+                                    .draft
+                                    .filter(|saved| !saved.is_older_than(&draft))
+                                    .unwrap_or(draft),
                             ));
                             updates.push(ConversationUpdate::State(state));
                         }

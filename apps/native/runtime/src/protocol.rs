@@ -71,6 +71,12 @@ pub struct ConversationDraft {
     pub generation: String,
 }
 
+impl ConversationDraft {
+    pub fn is_older_than(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.version < other.version
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ConversationUpdate {
     Mode(crate::owner::ConversationMode),

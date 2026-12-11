@@ -725,7 +725,7 @@ pub(super) fn render(
                 .id(("conversation-request-scroll", cx.entity_id()))
                 .debug_selector(|| "conversation-request-body".into())
                 .min_h_0()
-                .max_h(px(336.))
+                .max_h(px(crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT))
                 .track_scroll(&view.request_scroll)
                 .overflow_y_scroll()
                 .child(body),
@@ -1166,14 +1166,38 @@ mod tests {
             view
         });
         let mut visual = VisualTestContext::from_window(host.into(), &cx);
-        for (width, height) in [(1200., 780.), (440., 540.), (360., 360.)] {
+        for (width, height, long_draft) in [
+            (1200., 780., false),
+            (440., 540., false),
+            (360., 360., false),
+            (360., 360., true),
+        ] {
+            if long_draft {
+                host.update(&mut cx, |view, window, cx| {
+                    view.input.draft.update(cx, |editor, cx| {
+                        editor.replace_text_in_range(None, &"long draft\n".repeat(30), window, cx);
+                    });
+                })
+                .unwrap();
+            }
             visual.simulate_resize(size(px(width), px(height)));
             visual.update(|window, cx| window.draw(cx).clear());
             let body = visual.debug_bounds("conversation-request-body").unwrap();
             let footer = visual.debug_bounds("conversation-request-actions").unwrap();
             let input = visual.debug_bounds("conversation-input").unwrap();
-            assert!(body.size.height > px(0.) && body.size.height <= px(336.));
+            assert!(
+                body.size.height > px(0.) && body.size.height <= px(336.),
+                "{height}: body {body:?} footer {footer:?} input {input:?}"
+            );
             assert!(body.bottom() <= footer.top());
+            assert!(input.bottom() <= px(height));
+            let draft = visual.debug_bounds("conversation-draft-area").unwrap();
+            let send = visual.debug_bounds("conversation-send").unwrap();
+            assert!(draft.size.height >= px(36.) && draft.top() >= input.top());
+            assert!(
+                send.top() >= draft.bottom() && send.bottom() <= input.bottom(),
+                "{height}: {send:?} {input:?}"
+            );
             assert!(footer.bottom() + px(12.) <= input.top());
             assert!((footer.size.width - px((width - 64.).min(748.) - 2.)).abs() <= px(1.));
             for id in ["conversation-request-answer", "conversation-request-cancel"] {

@@ -14,6 +14,7 @@ pub(super) const SCROLL_GUTTER: f32 = 32.;
 /// The composer card is the message column plus 32px.
 pub(super) const COMPOSER_WIDTH: f32 = CONTENT_WIDTH + 32.;
 pub(super) const COMPOSER_GUTTER: f32 = 16.;
+pub(super) const COMPOSER_TEXT_MAX_HEIGHT: f32 = 336.;
 
 pub(super) const RADIUS_SM: f32 = 8.;
 pub(super) const RADIUS_LG: f32 = 16.;

@@ -35,7 +35,7 @@ pub(super) struct ConversationInput {
     notice: Option<&'static str>,
     stopping: bool,
     authority: Option<ConversationDraft>,
-    edit_in_flight: bool,
+    pending_edit_version: Option<(String, u64)>,
     conflict: bool,
     reported_composing: bool,
 }
@@ -52,7 +52,7 @@ impl ConversationInput {
             notice: None,
             stopping: false,
             authority: None,
-            edit_in_flight: false,
+            pending_edit_version: None,
             conflict: false,
             reported_composing: false,
         }
@@ -88,20 +88,38 @@ impl ConversationInput {
         skin: &ResolvedSkin,
         cx: &mut Context<ConversationView>,
     ) {
+        if let Some(current) = self
+            .authority
+            .as_ref()
+            .filter(|current| draft.is_older_than(current))
+        {
+            // A delayed receipt for this edit can release the next edit. A
+            // duplicate receipt for an earlier edit cannot release it twice.
+            let acknowledges_pending = self.pending_edit_version.as_ref().is_some_and(|(generation, version)| {
+                generation == &draft.generation && *version == draft.version
+            });
+            if edited == Some(false) {
+                self.pending_edit_version = None;
+                self.conflict = current.text != self.draft.read(cx).text;
+            } else if edited == Some(true) && acknowledges_pending {
+                self.pending_edit_version = None;
+            }
+            return;
+        }
         let local = &self.draft.read(cx).text;
         let synchronized = self
             .authority
             .as_ref()
             .is_none_or(|previous| previous.text == *local);
         if let Some(accepted) = edited {
-            self.edit_in_flight = false;
+            self.pending_edit_version = None;
             self.conflict = !accepted && draft.text != *local;
-        } else if !self.edit_in_flight && synchronized && !self.composing(cx) {
+        } else if self.pending_edit_version.is_none() && synchronized && !self.composing(cx) {
             if draft.text != *local {
                 self.draft = Self::editor(draft.text.clone(), self.focus.clone(), skin, cx);
             }
             self.conflict = false;
-        } else if !self.edit_in_flight && draft.text != *local {
+        } else if self.pending_edit_version.is_none() && draft.text != *local {
             self.conflict = true;
         }
         if self
@@ -131,7 +149,7 @@ impl ConversationInput {
 
     fn available(&self, engine: EngineState, cx: &App) -> bool {
         self.pending.is_none()
-            && !self.edit_in_flight
+            && self.pending_edit_version.is_none()
             && !self.conflict
             && self
                 .authority
@@ -195,7 +213,7 @@ pub(super) fn sync_editor(view: &mut ConversationView, cx: &mut Context<Conversa
     let (Some(send), Some(authority)) = (&view.send_action, &input.authority) else {
         return;
     };
-    if input.edit_in_flight || input.conflict {
+    if input.pending_edit_version.is_some() || input.conflict {
         return;
     }
     let composing = input.composing(cx);
@@ -207,13 +225,16 @@ pub(super) fn sync_editor(view: &mut ConversationView, cx: &mut Context<Conversa
     if text == authority.text && composing == input.reported_composing {
         return;
     }
+    let expected_version = authority
+        .version
+        .saturating_add(u64::from(text != authority.text));
     if send(ConversationAction::EditDraft {
         generation: authority.generation.clone(),
         version: authority.version,
         text,
         composing,
     }) {
-        input.edit_in_flight = true;
+        input.pending_edit_version = Some((authority.generation.clone(), expected_version));
         input.reported_composing = composing;
     } else {
         input.notice = Some("会话已断开，草稿已保留");
@@ -464,7 +485,6 @@ pub(super) fn render(view: &ConversationView, cx: &mut Context<ConversationView>
 
     div()
         .debug_selector(|| "conversation-input".into())
-        .flex_none()
         .flex()
         .flex_col()
         .items_center()
@@ -489,7 +509,9 @@ pub(super) fn render(view: &ConversationView, cx: &mut Context<ConversationView>
                 .child(
                     div()
                         .relative()
-                        .h(px(36.))
+                        .debug_selector(|| "conversation-draft-area".into())
+                        .min_h(px(36.))
+                        .max_h(px(crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT))
                         .w_full()
                         .min_w_0()
                         .flex()
@@ -706,6 +728,109 @@ mod tests {
         waiting: false,
         background_tasks: 0,
     };
+
+    #[::core::prelude::v1::test]
+    fn draft_versions_protect_local_edits_and_acknowledgements_flush_the_latest_text() {
+        use matou_native_runtime::protocol::ConversationUpdate;
+        let mut cx = TestAppContext::single();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let sent = actions.clone();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_action = Some(Arc::new(move |action| {
+                sent.lock().unwrap().push(action);
+                true
+            }));
+            view
+        });
+        let draft = |text: &str, version| ConversationDraft {
+            generation: "g".into(),
+            text: text.into(),
+            version,
+        };
+        let receipt = |text, version, accepted| ConversationUpdate::DraftEdited {
+            draft: draft(text, version),
+            accepted,
+        };
+        host.update(&mut cx, |view, window, cx| {
+            view.handle_runtime_update(ConversationUpdate::Draft(draft("A", 3)), cx);
+            view.input.draft.update(cx, |editor, cx| editor.clear(cx));
+            sync_editor(view, cx);
+            view.input.draft.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "B", window, cx);
+            });
+            view.handle_runtime_update(ConversationUpdate::Draft(draft("old", 2)), cx);
+            assert_eq!(view.input.draft.read(cx).text, "B");
+            assert!(!view.input.conflict);
+            view.handle_runtime_update(receipt("old", 2, true), cx);
+            assert_eq!(actions.lock().unwrap().len(), 1);
+            view.handle_runtime_update(receipt("", 4, true), cx);
+            assert!(matches!(
+                &actions.lock().unwrap()[1],
+                ConversationAction::EditDraft { version: 4, text, .. } if text == "B"
+            ));
+            view.handle_runtime_update(receipt("B", 5, true), cx);
+            view.handle_runtime_update(ConversationUpdate::Draft(draft("A", 3)), cx);
+            assert_eq!(view.input.draft.read(cx).text, "B");
+            assert!(!view.input.conflict);
+            assert_eq!(view.input.authority.as_ref().unwrap().version, 5);
+            view.handle_runtime_update(ConversationUpdate::Draft(draft("new", 6)), cx);
+            assert_eq!(view.input.draft.read(cx).text, "new");
+            view.input.draft.update(cx, |editor, cx| editor.clear(cx));
+            sync_editor(view, cx);
+            view.handle_runtime_update(receipt("remote", 7, false), cx);
+            assert!(view.input.conflict);
+            assert_eq!(view.input.draft.read(cx).text, "");
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn composer_grows_with_wrapped_text_and_scrolls_the_caret_into_view() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx)
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(440.), px(700.)));
+        for (text, expected) in [
+            (String::new(), 36.),
+            ("one".into(), 36.),
+            ("a\nb\nc".into(), 84.),
+            ("long word ".repeat(700), 336.),
+            ("short again".into(), 36.),
+        ] {
+            host.update(&mut cx, |view, window, cx| {
+                view.input.draft.update(cx, |editor, cx| {
+                    editor.clear(cx);
+                    editor.replace_text_in_range(None, &text, window, cx);
+                });
+            })
+            .unwrap();
+            visual.update(|window, cx| window.draw(cx).clear());
+            let area = visual.debug_bounds("conversation-draft-area").unwrap();
+            assert_eq!(area.size.height, px(expected));
+            host.update(&mut cx, |view, window, cx| {
+                assert!(view.timeline_viewport().size.height >= px(48.));
+                view.input.draft.update(cx, |editor, cx| {
+                    let (bounds, offset, max_offset) = editor.document_viewport().unwrap();
+                    let end = text.encode_utf16().count();
+                    let caret = editor
+                        .bounds_for_range(end..end, bounds, window, cx)
+                        .unwrap();
+                    assert!(
+                        bounds.top() >= area.top() && bounds.bottom() <= area.bottom(),
+                        "{bounds:?} outside {area:?}"
+                    );
+                    assert!(caret.top() >= bounds.top() && caret.bottom() <= bounds.bottom());
+                    if expected == 336. {
+                        assert!(offset > px(0.) && offset == max_offset);
+                    }
+                });
+            })
+            .unwrap();
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn conversation_input_uses_the_native_editor_and_requires_a_separate_send_enter() {

@@ -1173,7 +1173,8 @@ impl ShellOwner {
             let card = self.conversation_cards.get_mut(id).unwrap();
             let draft = card.draft.clone();
             let state = card.state;
-            let buffered = std::mem::take(&mut card.start_updates);
+            let mut buffered = std::mem::take(&mut card.start_updates);
+            buffered.retain(|update| !matches!(update, ConversationUpdate::Draft(snapshot) if snapshot.is_older_than(&draft)));
             #[cfg(feature = "conversation-fake")]
             for update in &buffered {
                 if let ConversationUpdate::Envelope(envelope) = update

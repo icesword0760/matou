@@ -1264,8 +1264,7 @@ impl Render for ConversationView {
                     .relative()
                     .flex_1()
                     .size_full()
-                    .min_h_0()
-                    .when(request.is_some(), |list| list.min_h(px(48.)))
+                    .min_h(px(48.))
                     .min_w_0()
                     .child(
                         list(self.list.clone(), move |index, window, cx| {

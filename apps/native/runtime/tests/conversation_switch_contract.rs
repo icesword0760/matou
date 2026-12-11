@@ -326,6 +326,55 @@ fn background_only_requires_confirmation_and_old_timeout_blocks_target() -> Resu
 }
 
 #[test]
+fn recovery_history_and_inspect_prefer_the_newer_live_draft_in_the_same_generation() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.switch(Conversation)?;
+    fixture.action(ConversationAction::Inspect);
+    let saved = fixture.next(|update| match update {
+        ConversationUpdate::Draft(draft) => Some(draft),
+        _ => None,
+    })?;
+    fixture.action(ConversationAction::EditDraft {
+        generation: saved.generation.clone(),
+        version: saved.version,
+        text: "latest typing".into(),
+        composing: false,
+    });
+    let live = fixture.next(|update| match update {
+        ConversationUpdate::DraftEdited {
+            accepted: true,
+            draft,
+        } => Some(draft),
+        _ => None,
+    })?;
+    let path = fixture
+        .history_path()
+        .with_extension("")
+        .with_extension("json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    record["switch_failure"] = serde_json::to_value(SwitchError::StopUnconfirmed)?;
+    record["draft"] = serde_json::to_value(saved)?;
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    for action in [
+        ConversationAction::ReadHistory {
+            from: None,
+            through: None,
+            request: None,
+        },
+        ConversationAction::Inspect,
+    ] {
+        fixture.action(action);
+        let received = fixture.next(|update| match update {
+            ConversationUpdate::Draft(draft) => Some(draft),
+            _ => None,
+        })?;
+        assert_eq!(received.version, live.version);
+        assert_eq!(received.text, live.text);
+    }
+    Ok(())
+}
+
+#[test]
 fn wrong_target_identity_and_failed_cleanup_never_reopen_the_pty() -> Result<()> {
     let mut fixture = SwitchFixture::new()?;
     fixture.switch(Conversation)?;
