@@ -23,7 +23,7 @@ pub(super) struct Tracker {
     keys: VecDeque<(Key, u64)>,
     compacted: bool,
     usage_identity: Option<uuid::Uuid>,
-    hud_usage: Option<(std::time::Instant, Option<ContextUsageSample>)>,
+    hud_usage: Option<(HudUsageScope, Option<ContextUsageSample>)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -53,6 +53,19 @@ impl Tracker {
         self.hud_usage.and_then(|(_, sample)| sample)
     }
 
+    pub(super) fn begin_context_usage(&mut self, scope: HudUsageScope, streaming: bool) {
+        // Advance the request ordering immediately. While the stream is pending,
+        // retain the last measurement only for the same model and window.
+        let previous = self.hud_usage.and_then(|(last, sample)| {
+            if streaming && last.model_key == scope.model_key && last.window == scope.window {
+                sample
+            } else {
+                None
+            }
+        });
+        self.publish_context_usage(scope, previous);
+    }
+
     pub(super) fn publish_context_usage(
         &mut self,
         scope: HudUsageScope,
@@ -61,9 +74,9 @@ impl Tracker {
         if self.usage_identity == Some(scope.identity)
             && self
                 .hud_usage
-                .is_none_or(|(started, _)| scope.started >= started)
+                .is_none_or(|(previous, _)| scope.started >= previous.started)
         {
-            self.hud_usage = Some((scope.started, sample));
+            self.hud_usage = Some((scope, sample));
         }
     }
 
@@ -473,7 +486,15 @@ impl Observer {
             return;
         };
         match event["type"].as_str() {
-            Some("message_start") => self.apply_usage(&event["message"]["usage"]),
+            Some("message_start") => {
+                let usage = &event["message"]["usage"];
+                // Some Anthropic-compatible streams start with placeholder zeros.
+                // The later message_delta carries the measured input and cache usage.
+                if ContextTokens::from_usage(usage).and_then(ContextTokens::used_tokens) != Some(0.)
+                {
+                    self.apply_usage(usage);
+                }
+            }
             Some("message_delta") => {
                 let usage = if event["usage"].is_object() {
                     &event["usage"]
@@ -623,6 +644,60 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_placeholder_preserves_previous_measurement_until_real_usage_arrives() {
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let id = uuid::Uuid::new_v4();
+        let scope = HudUsageScope {
+            identity: id,
+            started: std::time::Instant::now(),
+            at_ms: 1000.,
+            window: Some(872_000),
+            estimated_ttl_sec: None,
+            model_key: 1,
+        };
+        tracker.lock().unwrap().bind_usage_identity(Some(id));
+        let mut first = Observer::new(ObservableMedia::Sse, Arc::clone(&tracker));
+        first.hud_scope = Some(scope);
+        let zero = br#"data: {"type":"message_start","message":{"usage":{"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0}}}"#;
+        first.ingest_line(zero);
+        assert!(tracker.lock().unwrap().context_usage().is_none());
+        first.ingest_line(br#"data: {"type":"message_delta","usage":{"input_tokens":100,"cache_read_input_tokens":161000}}"#);
+        let used = || {
+            tracker
+                .lock()
+                .unwrap()
+                .context_usage()
+                .unwrap()
+                .tokens
+                .used_tokens()
+        };
+        let next = HudUsageScope {
+            started: scope.started + std::time::Duration::from_secs(1),
+            at_ms: 2000.,
+            ..scope
+        };
+        tracker.lock().unwrap().begin_context_usage(next, true);
+        let mut observer = Observer::new(ObservableMedia::Sse, Arc::clone(&tracker));
+        observer.hud_scope = Some(next);
+        observer.ingest_line(zero);
+        assert_eq!(used(), Some(161100.));
+        observer.ingest_line(
+            br#"data: {"type":"message_delta","usage":{"input_tokens":42,"output_tokens":32}}"#,
+        );
+        assert_eq!(used(), Some(74.));
+        first.finish();
+        assert_eq!(used(), Some(74.));
+        tracker.lock().unwrap().begin_context_usage(
+            HudUsageScope {
+                model_key: 2,
+                ..next
+            },
+            true,
+        );
+        assert!(tracker.lock().unwrap().context_usage().is_none());
+    }
 
     #[test]
     fn compressed_observation_stops_at_the_decoded_byte_limit() {
