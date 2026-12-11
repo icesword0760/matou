@@ -273,6 +273,7 @@ fn parse(
         }
         let fields = request.tool_call.fields;
         let event = Event::ApprovalRequested {
+            tool_id: Some(request.tool_call.tool_call_id.0.to_string()),
             request_id: id.into(),
             tool: fields
                 .title
@@ -318,6 +319,7 @@ fn parse(
         .map(|(id, schema)| Field::new(id, schema, &required, &request.message))
         .collect::<Result<Vec<_>, _>>()?;
     let event = Event::QuestionRequested {
+        tool_id: None,
         request_id: id.into(),
         questions: fields.iter().map(|field| field.question.clone()).collect(),
         cancel_supported: true,

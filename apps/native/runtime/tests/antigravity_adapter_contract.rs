@@ -156,9 +156,14 @@ fn prompt_maps_stream_tools_and_background_in_wire_order() {
     assert!(timeline.page(0, 100).items.iter().any(|item| {
         matches!(&item.kind, TimelineKind::AssistantText { text, streaming: false } if text == "fixture fixture")
     }));
-    assert!(timeline.page(0, 100).items.iter().any(|item| {
+    let command = timeline.items().iter().find(|item| {
         matches!(&item.kind, TimelineKind::Tool { tool_id, status: Some(ToolStatus::Succeeded), .. } if tool_id == "command-1")
-    }));
+    }).expect("settled command");
+    let TimelineKind::Tool { detail, .. } = &command.kind else { unreachable!() };
+    assert_eq!(detail.provider, ProviderId::Antigravity);
+    assert_eq!(detail.activity.as_ref().unwrap().kind.as_deref(), Some("execute"));
+    assert_eq!(detail.input["CommandLine"], "fixture");
+    assert_eq!(timeline.process_group_for(&command.id).unwrap().members.len(), 1);
     assert!(
         adapter.list_commands().is_empty(),
         "an empty replacement clears the directory"
@@ -243,6 +248,12 @@ fn load_replays_completed_history_once_per_adapter() {
             .count(),
         1
     );
+    let mut timeline = Timeline::default();
+    for envelope in first.iter().cloned() {
+        timeline.apply(envelope);
+    }
+    let historical_tool = timeline.items().iter().find(|item| matches!(item.kind, TimelineKind::Tool { .. })).unwrap();
+    assert!(timeline.process_group_for(&historical_tool.id).is_none());
     adapter.shutdown().unwrap();
 
     adapter.set_generation(8);
@@ -394,6 +405,7 @@ fn forms_validate_required_fields_and_keep_unsupported_schema_diagnostic() {
                 request_id,
                 questions,
                 cancel_supported,
+                ..
             } => {
                 assert!(cancel_supported);
                 Some((e.meta, request_id, questions))

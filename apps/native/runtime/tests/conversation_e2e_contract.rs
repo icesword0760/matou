@@ -65,6 +65,7 @@ fn wait_state(fixture: &mut SwitchFixture, state: impl Fn(EngineState) -> bool) 
 
 fn request(fixture: &mut SwitchFixture, script: &mut Script, id: &str, allow: bool) -> Result<()> {
     let meta = script.emit(ConversationEvent::ApprovalRequested {
+        tool_id: None,
         request_id: id.into(),
         tool: if allow {
             "Read original"
@@ -205,6 +206,7 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
                 .open(&effect)?
                 .write_all(b"approved read\n")?;
             script.emit(ConversationEvent::ToolStarted {
+                activity: None,
                 tool_id: "read-original".into(),
                 item_id: "approved-tool".into(),
                 name: "Read".into(),
@@ -222,6 +224,7 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
     }
 
     let form = script.emit(ConversationEvent::QuestionRequested {
+        tool_id: None,
         cancel_supported: true,
         request_id: "report-form".into(),
         questions: vec![Question {
@@ -284,6 +287,7 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
         parent_turn_id: "long-run".into(),
     })?;
     script.emit(ConversationEvent::TurnEnded {
+        detail: None,
         turn_id: "long-run".into(),
         reason: TurnEndReason::Completed,
     })?;

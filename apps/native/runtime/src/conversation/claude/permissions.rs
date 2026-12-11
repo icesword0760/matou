@@ -81,6 +81,7 @@ impl ToolRequest {
     pub fn event(&self) -> ConversationEvent {
         match &self.action {
             Action::Question { questions, .. } => ConversationEvent::QuestionRequested {
+                tool_id: Some(self.tool_use_id.clone()),
                 request_id: self.request_id.clone(),
                 questions: questions.clone(),
                 cancel_supported: true,
@@ -95,6 +96,7 @@ impl ToolRequest {
                 options.push(option(DENY, "拒绝", ApprovalOptionKind::Deny));
                 options.push(option(CANCEL, "取消", ApprovalOptionKind::Cancel));
                 ConversationEvent::ApprovalRequested {
+                    tool_id: Some(self.tool_use_id.clone()),
                     request_id: self.request_id.clone(),
                     tool: self.tool.clone(),
                     input: input.clone(),

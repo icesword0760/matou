@@ -1,0 +1,1095 @@
+use std::{cell::Cell, rc::Rc};
+
+use matou_native_runtime::conversation::{
+    EventMeta, ProcessGroup, ProcessGroupId, ProcessGroupStatus, ProviderId,
+};
+
+use super::{process_group::group_activity, *};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LiveRow {
+    Item(TimelineItemId),
+    Group(ProcessGroupId, TimelineItemId),
+}
+
+pub(super) struct GroupDisclosure {
+    head: FocusHandle,
+    scope: FocusHandle,
+    open: bool,
+    scroll: ScrollHandle,
+    initial_follow: Option<bool>,
+}
+
+impl GroupDisclosure {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            head: cx.focus_handle().tab_stop(true),
+            scope: cx.focus_handle().tab_stop(false),
+            open: false,
+            scroll: ScrollHandle::new(),
+            initial_follow: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveRows {
+    revision: (u64, u64),
+    identity: Option<(ProviderId, String, String)>,
+    pub(super) rows: Vec<LiveRow>,
+    pub(super) positions: HashMap<TimelineItemId, usize>,
+    pub(super) group_positions: HashMap<ProcessGroupId, usize>,
+    groups: HashMap<ProcessGroupId, GroupDisclosure>,
+    pub(super) viewport: Rc<Cell<Size<Pixels>>>,
+}
+
+impl LiveRows {
+    pub(super) fn observe_identity(&mut self, meta: &EventMeta) {
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|(provider, card, session)| {
+                *provider == meta.provider && card == &meta.card_id && session == &meta.session_id
+            })
+        {
+            return;
+        }
+        self.identity = Some((meta.provider, meta.card_id.clone(), meta.session_id.clone()));
+        // The same view can be rebound by an inspect or a history binding.
+        // Keep existing focus handles until the projection has been cleared.
+        for group in self.groups.values_mut() {
+            group.open = false;
+            group.scroll = ScrollHandle::new();
+            group.initial_follow = None;
+        }
+    }
+
+    fn update(
+        &mut self,
+        timeline: &Timeline,
+    ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let revision = timeline.live_layout_revision();
+        if revision == self.revision {
+            return None;
+        }
+        self.revision = revision;
+        let mut rows = Vec::new();
+        self.positions.clear();
+        self.group_positions.clear();
+        for item in timeline.items() {
+            if self.positions.contains_key(&item.id)
+                || timeline.tool_is_represented_by_request(&item.id)
+                || matches!(&item.kind, TimelineKind::AssistantText { text, .. } if text.trim().is_empty())
+            {
+                continue;
+            }
+            let index = rows.len();
+            if let Some(group) = timeline.process_group_for(&item.id) {
+                rows.push(LiveRow::Group(group.id, item.id.clone()));
+                self.group_positions.insert(group.id, index);
+                self.positions.extend(
+                    group
+                        .members
+                        .iter()
+                        .map(|member| (member.item_id.clone(), index)),
+                );
+            } else {
+                rows.push(LiveRow::Item(item.id.clone()));
+                self.positions.insert(item.id.clone(), index);
+            }
+        }
+        let prefix = self
+            .rows
+            .iter()
+            .zip(&rows)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let suffix = self.rows[prefix..]
+            .iter()
+            .rev()
+            .zip(rows[prefix..].iter().rev())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let old_changed = prefix..self.rows.len() - suffix;
+        let new_changed = prefix..rows.len() - suffix;
+        self.rows = rows;
+        (!old_changed.is_empty() || !new_changed.is_empty()).then_some((old_changed, new_changed))
+    }
+}
+
+impl ConversationView {
+    pub(super) fn sync_live_rows(&mut self, prefix: usize, cx: &mut Context<Self>) {
+        let Some((old, new)) = self.live_rows.update(&self.timeline) else {
+            return;
+        };
+        let focusable = self.live_rows.rows[new].iter().map(|row| match row {
+            LiveRow::Item(_) => None,
+            LiveRow::Group(id, _) => Some(
+                self.live_rows
+                    .groups
+                    .entry(*id)
+                    .or_insert_with(|| GroupDisclosure::new(cx))
+                    .scope
+                    .clone(),
+            ),
+        });
+        self.list
+            .splice_focusable(prefix + old.start..prefix + old.end, focusable);
+    }
+
+    pub(super) fn render_live_row(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        match self.live_rows.rows.get(index) {
+            Some(LiveRow::Item(id)) => self
+                .timeline
+                .item(id)
+                .map_or_else(div, |item| self.render_row(item, window, cx)),
+            Some(LiveRow::Group(_, first)) => self
+                .timeline
+                .process_group_for(first)
+                .map_or_else(div, |group| self.render_group(&group, window, cx)),
+            None => div(),
+        }
+    }
+
+    pub(super) fn live_flow_kind(&self, index: usize) -> FlowKind {
+        match self.live_rows.rows.get(index) {
+            Some(LiveRow::Group(..)) => FlowKind::Tool,
+            Some(LiveRow::Item(id)) => match self.timeline.item(id).map(|item| &item.kind) {
+                Some(TimelineKind::AssistantText { .. }) => FlowKind::Assistant,
+                Some(TimelineKind::UserText { .. }) => FlowKind::User,
+                Some(TimelineKind::Tool { .. }) => FlowKind::Tool,
+                _ => FlowKind::Other,
+            },
+            None => FlowKind::Other,
+        }
+    }
+
+    fn toggle_process_group(
+        &mut self,
+        id: ProcessGroupId,
+        running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .live_rows
+            .group_positions
+            .get(&id)
+            .map(|index| index + self.replay.prefix_len())
+        else {
+            return;
+        };
+        let group = self
+            .live_rows
+            .groups
+            .get_mut(&id)
+            .expect("projected process group");
+        let mut offset = self.list.logical_scroll_top();
+        if group.open {
+            if group.scope.contains_focused(window, cx) {
+                window.focus(&group.head);
+            }
+            if offset.item_ix == index && offset.offset_in_item > px(24.) {
+                // The old viewport may start within the body that is disappearing.
+                offset.offset_in_item = px(0.);
+            }
+        } else if group.initial_follow.is_none() && group.scroll.bounds().size.height == px(0.) {
+            group.initial_follow = Some(running);
+        }
+        group.open = !group.open;
+        let scope = group.scope.clone();
+        let anchor = self.anchor_at(offset.item_ix);
+        self.list.splice_focusable(index..index + 1, [Some(scope)]);
+        if !self.follow_tail {
+            self.scroll_anchor = anchor.or_else(|| self.scroll_anchor.clone());
+        }
+        self.restore_scroll(offset.offset_in_item);
+        cx.notify();
+    }
+
+    fn render_group(
+        &self,
+        group: &ProcessGroup<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use ProcessGroupStatus::*;
+        let state = &self.live_rows.groups[&group.id];
+        let style = ConversationStyle::resolve(&self.skin);
+        let activity = group_activity(&self.timeline, group);
+        let locale = self.strip_locale;
+        let (glyph_status, fallback_reason) = match group.status {
+            Running => (None, None),
+            Completed => (Some(ToolStatus::Succeeded), None),
+            Failed => (
+                Some(ToolStatus::Failed),
+                Some(locale.text("执行出错", "Execution failed")),
+            ),
+            Interrupted => (
+                Some(ToolStatus::Cancelled),
+                Some(locale.text("已停止", "Stopped")),
+            ),
+            Unknown => (Some(ToolStatus::Cancelled), None),
+        };
+        let (glyph, glyph_color) = self.tool_glyph(&style, glyph_status);
+        let running = group.status == Running;
+        let width = (self.live_rows.viewport.get().width - px(style.scroll_gutter * 2.))
+            .min(px(style.content_width))
+            - px(44.);
+        let font = window.text_style().font();
+        let text_width = |text: &str| {
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color: rgba(style.secondary).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(text.to_owned().into(), px(13.), &[run], None)
+                .width
+        };
+        let (summary, detail) = if running {
+            let (label, detail) = activity.running_label(locale);
+            let detail =
+                detail.filter(|detail| text_width(&format!("{label} · {detail}")) <= width);
+            (label.to_owned(), detail)
+        } else {
+            let summary = (1..=3)
+                .rev()
+                .map(|count| activity.completed_label(locale, count))
+                .find(|label| text_width(label) <= width)
+                .unwrap_or_else(|| activity.completed_label(locale, 1));
+            (summary, group.reason.or(fallback_reason))
+        };
+        let tip = detail.and_then(|display| {
+            let full = group.full_reason.unwrap_or(display);
+            (full.trim() != display || text_width(&format!("{summary} · {display}")) > width)
+                .then(|| full.to_owned())
+        });
+        let id = group.id;
+        let key: SharedString = format!("process:{}:{}", id.generation, id.anchor_sequence).into();
+        let focused = state.head.is_focused(window);
+        let head = div()
+            .id("header")
+            .group(key.clone())
+            .track_focus(&state.head)
+            .cursor_pointer()
+            .hover(|row| row.bg(rgba(style.hover)))
+            .focus(|row| row.bg(rgba(style.hover)))
+            .rounded(px(4.))
+            .h(px(style.tool_row_height))
+            .flex()
+            .items_center()
+            .min_w_0()
+            .font_weight(FontWeight::NORMAL)
+            .text_size(px(13.))
+            .line_height(px(style.tool_row_height))
+            .text_color(rgba(style.secondary))
+            .debug_selector(|| format!("conversation-process-head-{}", id.anchor_sequence))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.toggle_process_group(id, running, window, cx)
+            }))
+            .when_some(tip, |row, reason| {
+                row.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::element({
+                        let reason = reason.clone();
+                        move |_, _| {
+                            div()
+                                .max_w(px(320.))
+                                .whitespace_normal()
+                                .child(reason.clone())
+                        }
+                    })
+                    .build(window, cx)
+                })
+            })
+            .child(
+                div()
+                    .size(px(16.))
+                    .mr(px(6.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(16.))
+                    .line_height(px(16.))
+                    .text_color(rgba(glyph_color))
+                    .debug_selector(|| format!("conversation-process-icon-{glyph}"))
+                    .child(glyph),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(width.max(px(0.)))
+                            .flex_none()
+                            .truncate()
+                            .debug_selector(|| format!("conversation-process-summary:{summary}"))
+                            .child(summary),
+                    )
+                    .when_some(detail, |content, detail| {
+                        content.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_color(rgba(style.tertiary))
+                                .debug_selector(|| "conversation-process-detail".into())
+                                .child(format!(" · {detail}")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(16.))
+                    .ml(px(6.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .text_color(rgba(style.tertiary))
+                    .opacity(if focused { 1. } else { 0. })
+                    .group_hover(key.clone(), |arrow| arrow.opacity(1.))
+                    .debug_selector(|| "conversation-process-arrow".into())
+                    .child(if state.open { "⌄" } else { "›" }),
+            );
+        message_row(&style).child(
+            message_column(&style)
+                .id(key)
+                .track_focus(&state.scope)
+                .flex()
+                .flex_col()
+                .child(head)
+                .when(state.open, |column| {
+                    column.child(self.render_group_body(group, state, &style, window, cx))
+                }),
+        )
+    }
+
+    fn render_group_body(
+        &self,
+        group: &ProcessGroup<'_>,
+        state: &GroupDisclosure,
+        style: &ConversationStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let scroll = &state.scroll;
+        let follow = state
+            .initial_follow
+            .unwrap_or_else(|| group_at_bottom(scroll));
+        if follow {
+            scroll.scroll_to_bottom();
+        }
+        if state.initial_follow.is_some() {
+            let id = group.id;
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |view, _| {
+                    if let Some(group) = view.live_rows.groups.get_mut(&id) {
+                        group.initial_follow = None;
+                    }
+                });
+            });
+        }
+        let mut details = Vec::new();
+        let members =
+            group
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(|(index, member)| {
+                    let item = self.timeline.item(&member.item_id)?;
+                    let key: SharedString = format!("process-member:{:?}", item.id).into();
+                    let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
+                        GroupMember::new(index, scroll.clone(), window, cx)
+                    });
+                    let member = state.read(cx);
+                    member.index.set(index);
+                    let detail_scroll = member.details.clone();
+                    if self.expanded_tools.contains(&item.id) {
+                        details.push(detail_scroll.clone());
+                    }
+                    Some(
+                        div().id(key).track_focus(&member.scope).flex_none().child(
+                            self.render_live_tool(item, style, Some(detail_scroll), window, cx),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+        let height = group_body_height(self.live_rows.viewport.get().height);
+        div()
+            .relative()
+            .mt(px(4.))
+            .ml(px(22.))
+            .min_w_0()
+            .debug_selector(|| "conversation-process-body".into())
+            .child(
+                div()
+                    .id("members")
+                    .debug_selector(|| "conversation-process-scroll".into())
+                    .max_h(height)
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .children(members),
+            )
+            .child(process_scroll_capture(scroll.clone(), details))
+            .vertical_scrollbar(scroll)
+    }
+}
+
+struct GroupMember {
+    scope: FocusHandle,
+    index: Rc<Cell<usize>>,
+    details: ScrollHandle,
+    _reveal: Subscription,
+}
+
+impl GroupMember {
+    fn new(index: usize, group: ScrollHandle, window: &mut Window, cx: &mut App) -> Self {
+        let scope = cx.focus_handle().tab_stop(false);
+        let index = Rc::new(Cell::new(index));
+        let reveal_index = index.clone();
+        let reveal = window.on_focus_in(&scope, cx, move |window, _| {
+            let Some(item) = group.bounds_for_item(reveal_index.get()) else {
+                return;
+            };
+            let viewport = group.bounds();
+            let offset = group.offset().y;
+            let top = item.top() + offset;
+            let bottom = top + px(24.);
+            let shift = if top < viewport.top() {
+                viewport.top() - top
+            } else {
+                (viewport.bottom() - bottom).min(px(0.))
+            };
+            if !shift.is_zero() {
+                group.set_offset(point(
+                    px(0.),
+                    (offset + shift).clamp(-group.max_offset().height, px(0.)),
+                ));
+                window.refresh();
+            }
+        });
+        Self {
+            scope,
+            index,
+            details: ScrollHandle::new(),
+            _reveal: reveal,
+        }
+    }
+}
+
+fn group_body_height(viewport: Pixels) -> Pixels {
+    (viewport * 0.5).min(px(400.))
+}
+
+fn group_at_bottom(scroll: &ScrollHandle) -> bool {
+    scroll.max_offset().height + scroll.offset().y <= px(0.5)
+}
+
+fn process_scroll_capture(scroll: ScrollHandle, details: Vec<ScrollHandle>) -> impl IntoElement {
+    // GPUI's outer virtual list receives bubbling wheels before its row's
+    // children. Route a movable nested wheel during capture; at either edge
+    // allow the existing list and horizontal-card guard to handle it.
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(px(20.));
+                if delta.y.is_zero() || delta.x.abs() > delta.y.abs() {
+                    return;
+                }
+                if details
+                    .iter()
+                    .find(|detail| detail.bounds().contains(&event.position))
+                    .is_some_and(|detail| move_nested_scroll(detail, delta.y))
+                    || move_nested_scroll(&scroll, delta.y)
+                {
+                    window.refresh();
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn move_nested_scroll(scroll: &ScrollHandle, delta: Pixels) -> bool {
+    let offset = scroll.offset();
+    let next = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
+    if next == offset.y {
+        return false;
+    }
+    scroll.set_offset(point(offset.x, next));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+    use matou_native_runtime::conversation::{MessageRole, TurnEndReason};
+    use serde_json::json;
+
+    fn emit(
+        view: &mut ConversationView,
+        cx: &mut Context<ConversationView>,
+        sequence: u64,
+        event: ConversationEvent,
+    ) {
+        view.apply(
+            EventEnvelope {
+                meta: EventMeta {
+                    provider: ProviderId::Dsh,
+                    card_id: "card".into(),
+                    session_id: "session".into(),
+                    generation: 1,
+                    sequence,
+                },
+                event,
+            },
+            cx,
+        );
+    }
+
+    fn tool(sequence: u64, name: &str, input: serde_json::Value) -> ConversationEvent {
+        ConversationEvent::ToolStarted {
+            tool_id: sequence.to_string(),
+            item_id: sequence.to_string(),
+            name: name.into(),
+            input,
+            activity: None,
+        }
+    }
+
+    fn turn() -> ConversationEvent {
+        ConversationEvent::TurnStarted {
+            turn_id: "turn".into(),
+        }
+    }
+
+    fn end(reason: TurnEndReason, detail: Option<String>) -> ConversationEvent {
+        ConversationEvent::TurnEnded {
+            turn_id: "turn".into(),
+            reason,
+            detail,
+        }
+    }
+
+    fn message(sequence: u64) -> ConversationEvent {
+        ConversationEvent::MessageDone {
+            turn_id: "turn".into(),
+            item_id: format!("message-{sequence}"),
+            role: MessageRole::Assistant,
+            text: format!("Visible reply {sequence}"),
+        }
+    }
+
+    fn draw(window: &mut VisualTestContext) {
+        window.update(|window, cx| window.draw(cx).clear());
+    }
+
+    fn press(window: &mut VisualTestContext, key: &str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        window.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+        });
+        window.simulate_event(KeyUpEvent { keystroke });
+        draw(window);
+    }
+
+    fn group(view: &ConversationView) -> (&GroupDisclosure, ProcessGroupId) {
+        let LiveRow::Group(id, _) = view
+            .live_rows
+            .rows
+            .iter()
+            .find(|row| matches!(row, LiveRow::Group(..)))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        (&view.live_rows.groups[id], *id)
+    }
+
+    #[::core::prelude::v1::test]
+    fn tool_only_assistant_frames_leave_no_space_between_a_long_group_and_the_reply() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            emit(&mut view, cx, 1, turn());
+            emit(
+                &mut view,
+                cx,
+                2,
+                tool(2, "read", json!({"file_path": "file-01.txt"})),
+            );
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(480.), px(480.)));
+        draw(&mut window);
+        assert!(window.debug_bounds("conversation-process-detail").is_some());
+        host.update(&mut cx, |view, _, cx| {
+            for call in 0..35 {
+                let started = 2 + call * 3;
+                if call > 0 {
+                    emit(
+                        view,
+                        cx,
+                        started,
+                        tool(started, "read", json!({"file_path": "sample.txt"})),
+                    );
+                }
+                emit(
+                    view,
+                    cx,
+                    started + 1,
+                    ConversationEvent::MessageDone {
+                        turn_id: "turn".into(),
+                        item_id: format!("tool-only-{call}"),
+                        role: MessageRole::Assistant,
+                        text: "\n ".into(),
+                    },
+                );
+                emit(
+                    view,
+                    cx,
+                    started + 2,
+                    ConversationEvent::ToolEnded {
+                        tool_id: started.to_string(),
+                        status: ToolStatus::Succeeded,
+                        output: None,
+                    },
+                );
+            }
+            emit(
+                view,
+                cx,
+                107,
+                ConversationEvent::MessageDelta {
+                    turn_id: "turn".into(),
+                    item_id: "final-reply".into(),
+                    text: " ".into(),
+                },
+            );
+            assert_eq!(view.row_count(), 1);
+            emit(
+                view,
+                cx,
+                108,
+                ConversationEvent::MessageDelta {
+                    turn_id: "turn".into(),
+                    item_id: "final-reply".into(),
+                    text: "35".into(),
+                },
+            );
+            emit(view, cx, 109, end(TurnEndReason::Completed, None));
+            assert_eq!(view.row_count(), 2);
+            assert_eq!(
+                view.timeline
+                    .process_group_for(&view.timeline.items()[0].id)
+                    .unwrap()
+                    .members
+                    .len(),
+                35
+            );
+        })
+        .unwrap();
+        draw(&mut window);
+        let head = window.debug_bounds("conversation-process-head-2").unwrap();
+        let reply = window.debug_bounds("conversation-assistant-107").unwrap();
+        assert_eq!(reply.top() - head.bottom(), px(12.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn collapsed_group_is_one_tab_stop_and_click_enter_and_space_toggle_it() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            emit(&mut view, cx, 1, turn());
+            emit(
+                &mut view,
+                cx,
+                2,
+                tool(2, "bash", json!({"command": "pnpm test"})),
+            );
+            emit(
+                &mut view,
+                cx,
+                3,
+                tool(3, "read", json!({"path": "README.md"})),
+            );
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(500.), px(480.)));
+        draw(&mut window);
+        let head = window.debug_bounds("conversation-process-head-2").unwrap();
+        assert_eq!(head.size.height, px(24.));
+        assert!(
+            window
+                .debug_bounds("conversation-tool-summary-row")
+                .is_none()
+        );
+        host.update(&mut cx, |view, _, _| assert_eq!(view.row_count(), 1))
+            .unwrap();
+
+        window.simulate_click(head.center(), Modifiers::none());
+        draw(&mut window);
+        assert!(window.debug_bounds("conversation-process-body").is_some());
+        let member = window
+            .debug_bounds("conversation-tool-summary-row")
+            .unwrap();
+        window.simulate_click(member.center(), Modifiers::none());
+        draw(&mut window);
+        assert!(
+            window
+                .debug_bounds("conversation-tool-detail-card")
+                .is_some()
+        );
+        host.update(&mut cx, |view, window, cx| {
+            let head = group(view).0.head.clone();
+            window.focus(&head);
+            window.focus_next();
+            assert!(!head.is_focused(window));
+            assert!(
+                group(view).0.scope.contains_focused(window, cx),
+                "Tab reaches the first tool"
+            );
+            let id = group(view).1;
+            view.toggle_process_group(id, true, window, cx);
+            assert!(
+                head.is_focused(window),
+                "collapse returns focus to the group head"
+            );
+        })
+        .unwrap();
+        draw(&mut window);
+        host.update(&mut cx, |view, window, cx| {
+            assert!(!group(view).0.open);
+            assert_eq!(view.list.bounds_for_item(0).unwrap().size.height, px(56.));
+            window.focus_next();
+            assert!(
+                !group(view).0.scope.contains_focused(window, cx),
+                "hidden tools are outside Tab order"
+            );
+            window.focus(&group(view).0.head);
+        })
+        .unwrap();
+        draw(&mut window);
+
+        press(&mut window, "enter");
+        host.update(&mut cx, |view, _, _| assert!(group(view).0.open))
+            .unwrap();
+        press(&mut window, "space");
+        host.update(&mut cx, |view, _, _| assert!(!group(view).0.open))
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn failure_stays_collapsed_and_an_open_group_stays_open_on_settlement() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+            emit(&mut view, cx, 1, turn());
+            emit(
+                &mut view,
+                cx,
+                2,
+                tool(2, "bash", json!({"command": "pnpm test"})),
+            );
+            emit(
+                &mut view,
+                cx,
+                3,
+                end(
+                    TurnEndReason::Failed,
+                    Some("Provider returned a structured explanation. ".repeat(10)),
+                ),
+            );
+            emit(
+                &mut view,
+                cx,
+                4,
+                ConversationEvent::TurnStarted {
+                    turn_id: "second".into(),
+                },
+            );
+            emit(
+                &mut view,
+                cx,
+                5,
+                tool(5, "read", json!({"path": "manifest.toml"})),
+            );
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(480.), px(440.)));
+        draw(&mut window);
+        assert!(window.debug_bounds("conversation-process-icon-✕").is_some());
+        assert!(window.debug_bounds("conversation-process-body").is_none());
+        let second = window.debug_bounds("conversation-process-head-5").unwrap();
+        window.simulate_click(second.center(), Modifiers::none());
+        host.update(&mut cx, |view, _, cx| {
+            emit(
+                view,
+                cx,
+                6,
+                ConversationEvent::ToolEnded {
+                    tool_id: "5".into(),
+                    status: ToolStatus::Succeeded,
+                    output: None,
+                },
+            );
+            emit(
+                view,
+                cx,
+                7,
+                ConversationEvent::TurnEnded {
+                    turn_id: "second".into(),
+                    reason: TurnEndReason::Completed,
+                    detail: None,
+                },
+            );
+        })
+        .unwrap();
+        draw(&mut window);
+        assert!(window.debug_bounds("conversation-process-icon-✓").is_some());
+        assert!(window.debug_bounds("conversation-process-body").is_some());
+        host.update(&mut cx, |view, _, _| {
+            let failed = view.timeline.items().first().unwrap();
+            let failed = view.timeline.process_group_for(&failed.id).unwrap();
+            assert!(!view.live_rows.groups[&failed.id].open);
+            assert!(failed.full_reason.unwrap().len() > failed.reason.unwrap().len());
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn narrow_card_omits_detail_before_shortening_the_summary_and_keeps_the_arrow() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.strip_locale = matou_native_core::sessions::InterfaceLocale::English;
+            emit(&mut view, cx, 1, turn());
+            for (index, name) in ["subagent", "web_fetch", "web_search", "bash"]
+                .into_iter()
+                .enumerate()
+            {
+                let sequence = index as u64 + 2;
+                emit(
+                    &mut view,
+                    cx,
+                    sequence,
+                    tool(
+                        sequence,
+                        name,
+                        json!({"command": "a very long command ".repeat(10)}),
+                    ),
+                );
+            }
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(360.), px(440.)));
+        draw(&mut window);
+        assert!(window.debug_bounds("conversation-process-detail").is_none());
+        assert!(
+            window
+                .debug_bounds("conversation-process-summary:Running commands")
+                .is_some()
+        );
+        let arrow = window.debug_bounds("conversation-process-arrow").unwrap();
+        let head = window.debug_bounds("conversation-process-head-2").unwrap();
+        assert!(arrow.right() <= head.right() && head.right() <= px(360.));
+        host.update(&mut cx, |view, _, cx| {
+            emit(view, cx, 6, end(TurnEndReason::Completed, None))
+        })
+        .unwrap();
+        draw(&mut window);
+        assert!(
+            window
+                .debug_bounds(
+                    "conversation-process-summary:Coordinated subagents and visited web pages"
+                )
+                .is_some()
+                || window
+                    .debug_bounds("conversation-process-summary:Coordinated subagents")
+                    .is_some()
+        );
+        assert!(
+            window.debug_bounds("conversation-process-icon-–").is_some(),
+            "missing results stay neutral"
+        );
+        assert!(window.debug_bounds("conversation-process-icon-✓").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn group_body_is_capped_and_scrolling_only_follows_when_it_was_at_bottom() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            emit(&mut view, cx, 1, turn());
+            for sequence in 2..=36 {
+                emit(
+                    &mut view,
+                    cx,
+                    sequence,
+                    tool(sequence, "read", json!({"path": format!("{sequence}.txt")})),
+                );
+            }
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(480.), px(540.)));
+        draw(&mut window);
+        let head = window.debug_bounds("conversation-process-head-2").unwrap();
+        window.simulate_click(head.center(), Modifiers::none());
+        draw(&mut window);
+        let body = window.debug_bounds("conversation-process-scroll").unwrap();
+        let before = host
+            .update(&mut cx, |view, _, _| {
+                let state = group(view).0;
+                assert!(
+                    (body.size.height - group_body_height(view.timeline_viewport().size.height))
+                        .abs()
+                        <= px(1.)
+                );
+                assert!(state.scroll.max_offset().height > px(500.));
+                assert!(group_at_bottom(&state.scroll));
+                state.scroll.offset().y
+            })
+            .unwrap();
+        window.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(56.))),
+            ..Default::default()
+        });
+        let after = host
+            .update(&mut cx, |view, _, cx| {
+                let after = group(view).0.scroll.offset().y;
+                assert!(after > before);
+                emit(view, cx, 37, tool(37, "read", json!({"path":"new.txt"})));
+                after
+            })
+            .unwrap();
+        draw(&mut window);
+        host.update(&mut cx, |view, _, _| {
+            assert_eq!(group(view).0.scroll.offset().y, after)
+        })
+        .unwrap();
+        window.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+            ..Default::default()
+        });
+        draw(&mut window);
+        host.update(&mut cx, |view, _, cx| {
+            assert!(group_at_bottom(&group(view).0.scroll));
+            emit(view, cx, 38, tool(38, "read", json!({"path":"newer.txt"})));
+        })
+        .unwrap();
+        draw(&mut window);
+        host.update(&mut cx, |view, _, _| {
+            assert!(group_at_bottom(&group(view).0.scroll))
+        })
+        .unwrap();
+        assert_eq!(group_body_height(px(1000.)), px(400.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn opening_and_closing_preserves_outer_anchor_and_edges_release_the_wheel() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            emit(&mut view, cx, 1, turn());
+            for sequence in 2..=12 {
+                emit(&mut view, cx, sequence, message(sequence));
+            }
+            for sequence in 13..=32 {
+                emit(
+                    &mut view,
+                    cx,
+                    sequence,
+                    tool(sequence, "bash", json!({"command":"echo ok"})),
+                );
+            }
+            for sequence in 33..=52 {
+                emit(&mut view, cx, sequence, message(sequence));
+            }
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(480.), px(460.)));
+        host.update(&mut cx, |view, _, _| {
+            view.list.scroll_to(ListOffset {
+                item_ix: 10,
+                offset_in_item: px(4.),
+            });
+            view.set_follow_tail(false);
+        })
+        .unwrap();
+        draw(&mut window);
+        let head = window.debug_bounds("conversation-process-head-13").unwrap();
+        let anchor = window.debug_bounds("conversation-assistant-12").unwrap();
+        window.simulate_click(head.center(), Modifiers::none());
+        draw(&mut window);
+        assert_eq!(
+            window.debug_bounds("conversation-process-head-13").unwrap(),
+            head
+        );
+        assert_eq!(
+            window.debug_bounds("conversation-assistant-12").unwrap(),
+            anchor
+        );
+        window.simulate_click(head.center(), Modifiers::none());
+        draw(&mut window);
+        assert_eq!(
+            window.debug_bounds("conversation-assistant-12").unwrap(),
+            anchor
+        );
+        window.simulate_click(head.center(), Modifiers::none());
+        draw(&mut window);
+        let body = window.debug_bounds("conversation-process-scroll").unwrap();
+        host.update(&mut cx, |view, _, _| {
+            group(view).0.scroll.set_offset(point(px(0.), px(0.)))
+        })
+        .unwrap();
+        draw(&mut window);
+        let y = body.top() + px(15.);
+        let before = host
+            .update(&mut cx, |view, _, _| view.list.logical_scroll_top())
+            .unwrap();
+        window.simulate_event(ScrollWheelEvent {
+            position: point(body.center().x, y),
+            delta: ScrollDelta::Pixels(point(px(0.), px(80.))),
+            ..Default::default()
+        });
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.list.logical_scroll_top().item_ix < before.item_ix);
+        })
+        .unwrap();
+    }
+}

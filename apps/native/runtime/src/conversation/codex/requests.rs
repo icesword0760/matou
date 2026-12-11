@@ -64,8 +64,10 @@ impl Prompt {
 
     pub(super) fn event(&self, id: &RequestId, params: &Value) -> ConversationEvent {
         let request_id = key(id);
+        let tool_id = params["itemId"].as_str().map(str::to_owned);
         match self {
             Self::Approval(approval) => ConversationEvent::ApprovalRequested {
+                tool_id,
                 request_id,
                 tool: approval.tool.into(),
                 input: params.clone(),
@@ -73,6 +75,7 @@ impl Prompt {
                 supports_updated_input: false,
             },
             Self::Question(questions) => ConversationEvent::QuestionRequested {
+                tool_id,
                 request_id,
                 questions: questions.cards(),
                 cancel_supported: matches!(questions, Questions::Mcp(_)),

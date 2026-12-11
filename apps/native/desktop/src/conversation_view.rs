@@ -37,6 +37,9 @@ use crate::{
 
 pub use crate::card_status_strip::{ConversationStateView, HostStatus, StatusAction};
 
+mod process_group;
+mod process_group_view;
+use process_group_view::LiveRows;
 mod replay;
 use replay::{HistorySurface, ReplayTimeline, RowAnchor};
 
@@ -105,6 +108,7 @@ fn flow_gap(previous: Option<FlowKind>, next: FlowKind) -> f32 {
 
 pub struct ConversationView {
     pub(super) timeline: Timeline,
+    live_rows: LiveRows,
     pub(super) provider: Option<ProviderProfile>,
     command_menu_open: bool,
     pub(super) skin: Arc<ResolvedSkin>,
@@ -192,6 +196,7 @@ impl ConversationView {
             backfill_failed: false,
             state_surface: None,
             timeline: Timeline::default(),
+            live_rows: LiveRows::default(),
             provider: None,
             command_menu_open: false,
             skin,
@@ -278,7 +283,14 @@ impl ConversationView {
         // Inspect can replay a previously delivered envelope. It still belongs
         // in the timeline, but must not reopen an old connection warning.
         let sequence = (envelope.meta.generation, envelope.meta.sequence);
-        if self.latest_worker_event.is_none_or(|latest| sequence > latest) {
+        if !matches!(
+            &envelope.event,
+            ConversationEvent::TurnStoppedLocally { .. }
+        ) && self
+            .latest_worker_event
+            .is_none_or(|latest| sequence > latest)
+        {
+            self.live_rows.observe_identity(&envelope.meta);
             self.latest_worker_event = Some(sequence);
             if matches!(&envelope.event, ConversationEvent::Error { .. }) {
                 self.state_surface = Some(if self.retrying {
@@ -289,8 +301,6 @@ impl ConversationView {
                 self.retrying = false;
             }
         }
-        let old_len = self.timeline.items().len();
-        let previous_last = self.timeline.items().last().map(|item| item.id.clone());
         let offset = self.list.logical_scroll_top();
         let incoming_request = matches!(
             &envelope.event,
@@ -357,19 +367,7 @@ impl ConversationView {
                 self.pinned_request = None;
             }
         }
-        let new_len = self.timeline.items().len();
-        if new_len != old_len {
-            let prefix = self.replay.prefix_len();
-            if previous_last
-                .as_ref()
-                .is_none_or(|id| self.timeline.anchor_after(id) == Some(old_len))
-            {
-                self.list
-                    .splice(prefix + old_len..prefix + old_len, new_len - old_len);
-            } else {
-                self.list.splice(prefix..prefix + old_len, new_len);
-            }
-        }
+        self.sync_live_rows(self.replay.prefix_len(), cx);
         self.restore_scroll(offset.offset_in_item);
         cx.notify();
     }
@@ -1040,6 +1038,19 @@ impl ConversationView {
         self.skin.surface(SurfaceRole::Document)
     }
 
+    fn tool_glyph(
+        &self,
+        style: &ConversationStyle,
+        status: Option<ToolStatus>,
+    ) -> (&'static str, u32) {
+        match status {
+            Some(ToolStatus::Succeeded) => ("✓", style.secondary),
+            Some(ToolStatus::Failed) => ("✕", self.colors().danger),
+            Some(ToolStatus::Cancelled) => ("–", style.caption),
+            None => ("…", style.tertiary),
+        }
+    }
+
     /// Shared disclosure row for live and replayed tool calls. The summary
     /// stays a 24px line; the expanded body is a separate code-surface card.
     fn tool_disclosure<F>(
@@ -1052,6 +1063,7 @@ impl ConversationView {
         expanded: bool,
         button_key: SharedString,
         details_selector: Option<String>,
+        details_scroll: Option<ScrollHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_toggle: F,
@@ -1059,12 +1071,7 @@ impl ConversationView {
     where
         F: Fn(&mut ConversationView, &mut Window, &mut Context<ConversationView>) + 'static,
     {
-        let (glyph, glyph_color) = match status {
-            Some(ToolStatus::Succeeded) => ("✓", style.secondary),
-            Some(ToolStatus::Failed) => ("✕", self.colors().danger),
-            Some(ToolStatus::Cancelled) => ("–", style.caption),
-            None => ("…", style.tertiary),
-        };
+        let (glyph, glyph_color) = self.tool_glyph(style, status);
         let on_toggle = std::rc::Rc::new(on_toggle);
         let arrow_toggle = on_toggle.clone();
         let row_key = SharedString::from(format!("{button_key}:row"));
@@ -1149,27 +1156,93 @@ impl ConversationView {
                     .child(toggle),
             )
             .when(expanded, |panel| {
-                panel.child(
-                    div()
-                        .ml(px(22.))
-                        .mt(px(4.))
-                        .mb(px(2.))
-                        .max_h(px(260.))
-                        .overflow_y_scrollbar()
-                        .border(px(0.5))
-                        .border_color(rgba(style.border_l1))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgba(style.code_bg))
-                        .px(px(16.))
-                        .py(px(12.))
-                        .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
-                        .text_size(px(style.tool_detail_font))
-                        .line_height(px(style.tool_detail_line))
-                        .text_color(rgba(style.secondary))
-                        .whitespace_normal()
-                        .child(replay::selectable_text(body_key, body, window, cx)),
-                )
+                let detail = div()
+                    .debug_selector(|| "conversation-tool-detail-card".into())
+                    .ml(px(22.))
+                    .mt(px(4.))
+                    .mb(px(2.))
+                    .max_h(px(260.))
+                    .border(px(0.5))
+                    .border_color(rgba(style.border_l1))
+                    .rounded(px(RADIUS_LG))
+                    .bg(rgba(style.code_bg))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                    .text_size(px(style.tool_detail_font))
+                    .line_height(px(style.tool_detail_line))
+                    .text_color(rgba(style.secondary))
+                    .whitespace_normal();
+                let content = replay::selectable_text(body_key.clone(), body, window, cx);
+                if let Some(scroll) = details_scroll {
+                    panel.child(
+                        detail
+                            .id(body_key)
+                            .relative()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .child(content)
+                            .vertical_scrollbar(&scroll),
+                    )
+                } else {
+                    panel.child(detail.overflow_y_scrollbar().child(content))
+                }
             })
+    }
+
+    fn render_live_tool(
+        &self,
+        item: &TimelineItem,
+        style: &ConversationStyle,
+        details_scroll: Option<ScrollHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let TimelineKind::Tool {
+            name,
+            status,
+            detail,
+            collapsed,
+            ..
+        } = &item.kind
+        else {
+            return div();
+        };
+        let expanded = !collapsed || self.expanded_tools.contains(&item.id);
+        let id = item.id.clone();
+        let summary = conversation_cards::describe_arguments(&detail.input);
+        let body = if expanded {
+            conversation_cards::format_tool_details(
+                &detail.input,
+                &detail.stream,
+                detail.output.as_ref(),
+            )
+        } else {
+            String::new()
+        };
+        let button_key = SharedString::from(format!("{:?}:{:?}", cx.entity_id(), item.id));
+        div().child(
+            self.tool_disclosure(
+                style,
+                name,
+                *status,
+                &summary,
+                &body,
+                expanded,
+                button_key,
+                None,
+                details_scroll,
+                window,
+                cx,
+                move |view, _, cx| {
+                    if !view.expanded_tools.remove(&id) {
+                        view.expanded_tools.insert(id.clone());
+                    }
+                    cx.notify();
+                },
+            )
+            .id(("conversation-tool", item.sequence)),
+        )
     }
 
     fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1202,42 +1275,8 @@ impl ConversationView {
                         item_key, text, &self.skin, window, cx,
                     )),
             ),
-            TimelineKind::Tool {
-                name,
-                status,
-                detail,
-                collapsed,
-                ..
-            } => {
-                let expanded = !collapsed || self.expanded_tools.contains(&item.id);
-                let id = item.id.clone();
-                let summary = conversation_cards::describe_arguments(&detail.input);
-                let body = conversation_cards::format_tool_details(
-                    &detail.input,
-                    &detail.stream,
-                    detail.output.as_ref(),
-                );
-                column.child(
-                    self.tool_disclosure(
-                        &style,
-                        name,
-                        *status,
-                        &summary,
-                        &body,
-                        expanded,
-                        item_key,
-                        None,
-                        window,
-                        cx,
-                        move |view, _, cx| {
-                            if !view.expanded_tools.remove(&id) {
-                                view.expanded_tools.insert(id.clone());
-                            }
-                            cx.notify();
-                        },
-                    )
-                    .id(("conversation-tool", item.sequence)),
-                )
+            TimelineKind::Tool { .. } => {
+                column.child(self.render_live_tool(item, &style, None, window, cx))
             }
             TimelineKind::BackgroundTask { task_id, status } => column.child(
                 div()
@@ -1419,6 +1458,7 @@ impl Render for ConversationView {
         let measured = cx.weak_entity();
         let request = self.render_pinned_request(window, cx);
         let scrollbar_list = self.list.clone();
+        let live_viewport = self.live_rows.viewport.clone();
         let thumb_color = conversation_skin::ComponentTheme::global(cx).scrollbar_thumb;
         let style = ConversationStyle::resolve(&self.skin);
         conversation_surface(&self.skin, style.background)
@@ -1497,6 +1537,15 @@ impl Render for ConversationView {
                     // The list has already handled this wheel in the bubble phase.
                     // Keep the surrounding horizontal scroller from using it again.
                     .on_scroll_wheel(stop_vertical_scroll)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| live_viewport.set(bounds.size),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(
                         list(self.list.clone(), move |index, window, cx| {
                             view.update(cx, |view, cx| {
@@ -2014,6 +2063,7 @@ mod tests {
                 event(
                     20,
                     ConversationEvent::ApprovalRequested {
+                        tool_id: None,
                         request_id: "approval-while-reading".into(),
                         tool: "检查报告".into(),
                         input: serde_json::json!({}),
@@ -2238,10 +2288,19 @@ mod tests {
             let mut cx = TestAppContext::single();
             let host = cx.add_window(|_, cx| {
                 let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
-                view.apply(event(1, ConversationEvent::ToolStarted {
-                    tool_id: "read".into(), item_id: "tool".into(), name: "Read".into(),
-                    input: serde_json::json!({"path": "very-long-name/".repeat(20)}),
-                }), cx);
+                view.apply(
+                    event(
+                        1,
+                        ConversationEvent::ToolStarted {
+                            activity: None,
+                            tool_id: "read".into(),
+                            item_id: "tool".into(),
+                            name: "Read".into(),
+                            input: serde_json::json!({"path": "very-long-name/".repeat(20)}),
+                        },
+                    ),
+                    cx,
+                );
                 if let Some(status) = status {
                     view.apply(event(2, ConversationEvent::ToolEnded {
                         tool_id: "read".into(), status, output: None,
@@ -2251,6 +2310,9 @@ mod tests {
             });
             let mut visual = VisualTestContext::from_window(host.into(), &cx);
             visual.simulate_resize(size(px(350.), px(350.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let head = visual.debug_bounds("conversation-process-head-1").unwrap();
+            visual.simulate_click(head.center(), Modifiers::none());
             visual.update(|window, cx| window.draw(cx).clear());
             let row = visual.debug_bounds("conversation-tool-summary-row").unwrap();
             let icon = visual.debug_bounds(selector).unwrap();
@@ -2282,6 +2344,7 @@ mod tests {
                 event(
                     1,
                     ConversationEvent::ToolStarted {
+                        activity: None,
                         tool_id: "review".into(),
                         item_id: "review-tool".into(),
                         name: "检查文件".into(),

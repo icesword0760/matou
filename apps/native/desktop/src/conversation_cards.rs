@@ -858,6 +858,7 @@ mod tests {
                 event(
                     1,
                     ConversationEvent::ApprovalRequested {
+                        tool_id: None,
                         request_id: "approval".into(),
                         tool: "读取工作目录".into(),
                         input: json!({"文件": "很长的目录/".repeat(12)}),
@@ -945,6 +946,7 @@ mod tests {
                 event(
                     1,
                     ConversationEvent::QuestionRequested {
+                        tool_id: None,
                         cancel_supported: true,
                         request_id: "questions".into(),
                         questions: vec![
@@ -1040,6 +1042,7 @@ mod tests {
                 event(
                     1,
                     ConversationEvent::ApprovalRequested {
+                        tool_id: None,
                         request_id: "edit".into(),
                         tool: "读取目录".into(),
                         input: json!({"路径":"报告"}),
@@ -1151,6 +1154,7 @@ mod tests {
                 event(
                     1,
                     ConversationEvent::QuestionRequested {
+                        tool_id: None,
                         request_id: "long".into(),
                         cancel_supported: true,
                         questions: (0..20)
@@ -1265,6 +1269,7 @@ mod tests {
                 event(
                     1,
                     ConversationEvent::ApprovalRequested {
+                        tool_id: None,
                         request_id: "narrow-wrap".into(),
                         tool: "运行命令".into(),
                         input: json!({"command": "echo ok"}),

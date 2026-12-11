@@ -77,6 +77,7 @@ impl ClaudeStream {
                         text: block["text"].as_str()?.into(),
                     }),
                     "tool_use" => Some(ConversationEvent::ToolStarted {
+                        activity: None,
                         tool_id: block["id"].as_str()?.into(),
                         item_id,
                         name: block["name"].as_str()?.into(),

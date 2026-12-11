@@ -46,6 +46,14 @@ pub enum ConversationEvent {
         item_id: String,
         name: String,
         input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<ToolActivityMetadata>,
+    },
+    ToolUpdated {
+        tool_id: String,
+        name: Option<String>,
+        input: Option<Value>,
+        activity: Option<ToolActivityMetadata>,
     },
     ToolOutput {
         tool_id: String,
@@ -58,6 +66,8 @@ pub enum ConversationEvent {
     },
     ApprovalRequested {
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_id: Option<String>,
         tool: String,
         input: Value,
         options: Vec<ApprovalOption>,
@@ -66,6 +76,8 @@ pub enum ConversationEvent {
     },
     QuestionRequested {
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_id: Option<String>,
         questions: Vec<Question>,
         #[serde(default)]
         cancel_supported: bool,
@@ -86,15 +98,34 @@ pub enum ConversationEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    CompactionBoundary,
     TurnEnded {
         turn_id: String,
         reason: TurnEndReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// The user stopped the local worker and its exit was confirmed.
+    /// A provider's own TurnEnded supersedes this local observation.
+    TurnStoppedLocally {
+        turn_id: String,
     },
     Error {
         code: String,
         message: String,
         retryable: bool,
     },
+}
+
+/// Optional native activity fields for which the display name or input alone
+/// is insufficient. ACP load tool rows are retained as history, outside live groups.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolActivityMetadata {
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub locations: Vec<String>,
+    pub replay: bool,
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

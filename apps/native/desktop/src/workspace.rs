@@ -29460,6 +29460,7 @@ mod conversation_workspace_tests {
 
     fn approval(id: &str) -> ConversationEvent {
         ConversationEvent::ApprovalRequested {
+            tool_id: None,
             request_id: id.into(),
             tool: format!("Review {id}"),
             input: json!({ "路径": "项目资料/会议记录/本周/第一轮评审和后续事项/完整会议记录.md" }),
@@ -29516,6 +29517,7 @@ mod conversation_workspace_tests {
                 (
                     3,
                     ConversationEvent::ToolStarted {
+                        activity: None,
                         tool_id: "read".into(),
                         item_id: "read-row".into(),
                         name: "查看目录".into(),

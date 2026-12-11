@@ -244,7 +244,9 @@ fn projects_codex_lifecycle_into_the_existing_timeline() {
                 assert_eq!(task_id, "agent:child-1");
                 lifecycle.push("background-start");
             }
-            ConversationEvent::TurnEnded { turn_id, reason } => {
+            ConversationEvent::TurnEnded {
+                turn_id, reason, ..
+            } => {
                 assert_eq!(turn_id, "turn-1");
                 assert_eq!(*reason, TurnEndReason::Completed);
                 lifecycle.push("turn-end");

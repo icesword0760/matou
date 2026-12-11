@@ -9,6 +9,7 @@ mod events;
 pub mod fake;
 pub mod history;
 pub mod launch;
+mod process_groups;
 pub mod provider;
 mod requests;
 mod state;
@@ -19,6 +20,9 @@ mod worker;
 pub use adapter::*;
 pub use controller::{ControllerError, SwitchTarget};
 pub use events::*;
+pub use process_groups::{
+    ProcessGroup, ProcessGroupId, ProcessGroupMember, ProcessGroupStatus, one_line,
+};
 pub use requests::*;
 pub use state::*;
 pub use timeline::*;

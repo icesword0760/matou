@@ -3122,6 +3122,7 @@ fn vertical_wheel_reads_the_pending_request_inside_the_carousel() {
                             sequence: 1,
                         },
                         event: ConversationEvent::ApprovalRequested {
+                            tool_id: None,
                             request_id: "review".into(),
                             tool: "read_file".into(),
                             input: serde_json::json!({"path": "example.txt"}),

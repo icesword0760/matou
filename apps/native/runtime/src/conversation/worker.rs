@@ -256,7 +256,7 @@ impl ConversationWorker {
                     && (!(activity.pending || activity.running)
                         || approved.as_ref() == Some(&activity))
                 {
-                    self.begin_stop_inner(Some(handoff));
+                    self.begin_stop_inner(Some(handoff), false);
                 }
                 let _ = reply.send(activity);
             }
@@ -334,7 +334,7 @@ impl ConversationWorker {
                 result
             }
             WorkerCommand::Stop => {
-                self.begin_stop();
+                self.begin_stop_inner(None, true);
                 return;
             }
             WorkerCommand::Switch(target) => self.controller.set_mode(target),
@@ -425,10 +425,10 @@ impl ConversationWorker {
     }
 
     fn begin_stop(&mut self) {
-        self.begin_stop_inner(None);
+        self.begin_stop_inner(None, false);
     }
 
-    fn begin_stop_inner(&mut self, handoff: Option<WorkerDrain>) {
+    fn begin_stop_inner(&mut self, handoff: Option<WorkerDrain>, user_requested: bool) {
         if *self.controller.state() == EngineState::Stopped {
             if let Some(handoff) = handoff {
                 let _ = handoff.sealed.send(Ok(()));
@@ -466,6 +466,9 @@ impl ConversationWorker {
             .name("matou-conversation-stop".into())
             .spawn(move || {
                 let interrupt = adapter.interrupt();
+                // Use terminal frames already available from the provider.
+                // The local exit still uses the existing shutdown confirmation.
+                let provider_events = user_requested.then(|| adapter.poll(Duration::ZERO));
                 if let Some((events, release)) = drained {
                     let batch = adapter.poll(Duration::ZERO);
                     let _ = events.send(batch);
@@ -477,6 +480,7 @@ impl ConversationWorker {
                     adapter,
                     interrupt,
                     shutdown,
+                    provider_events,
                     finished: Instant::now(),
                     _card: card,
                 });
@@ -535,17 +539,32 @@ impl ConversationWorker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => true,
                 Err(mpsc::RecvTimeoutError::Timeout) => Instant::now() >= stop.deadline,
             };
-        if timed_out && !stop.timed_out {
-            stop.timed_out = true;
+        let deadline_missed_now = timed_out && !stop.timed_out;
+        stop.timed_out |= timed_out;
+        let stopped_before_deadline = !stop.timed_out;
+        if deadline_missed_now {
             self.controller.miss_stop_deadline();
             self.publish_state();
         }
         match result {
             Ok(result) => {
                 self.stop = None;
+                let confirmed_user_stop = stopped_before_deadline
+                    && result.interrupt.is_ok()
+                    && matches!(&result.provider_events, Some(Ok(_)));
+                if let Some(Ok(events)) = result.provider_events {
+                    for envelope in self.controller.accept_stopping_events(events) {
+                        self.publish(WorkerEvent::Envelope(envelope));
+                    }
+                }
                 self.controller.restore_adapter(result.adapter);
                 if result.shutdown.is_ok() && !provider_unconfirmed {
                     self.controller.confirm_stop();
+                    if confirmed_user_stop
+                        && let Some(envelope) = self.controller.take_confirmed_local_stop()
+                    {
+                        self.publish(WorkerEvent::Envelope(envelope));
+                    }
                     self.publish_state();
                 }
                 for error in [result.interrupt, result.shutdown]
@@ -613,6 +632,7 @@ struct StopResult {
     adapter: Box<dyn Adapter>,
     interrupt: Result<(), AdapterError>,
     shutdown: Result<(), AdapterError>,
+    provider_events: Option<Result<Vec<EventEnvelope>, AdapterError>>,
     finished: Instant,
     _card: Arc<CardOwner>,
 }
@@ -723,6 +743,7 @@ mod checked_send_tests {
                     ..meta.clone()
                 },
                 event: ConversationEvent::ApprovalRequested {
+                    tool_id: None,
                     request_id: "pending".into(),
                     tool: "check".into(),
                     input: serde_json::Value::Null,

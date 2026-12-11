@@ -5,9 +5,10 @@ use serde_json::Value;
 use super::history::{
     HistoryGapKind, HistoryItem, HistoryItemKind, HistoryOffset, HistoryPage, HistoryRow, bound_row,
 };
+use super::process_groups::{Boundary, ProcessGroups};
 use super::{
-    ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProviderId, RequestKind,
-    RequestOutcome, RequestState, ToolStatus,
+    ConversationEvent, EventEnvelope, EventMeta, MessageRole, ProcessGroup, ProviderId,
+    RequestKind, RequestOutcome, RequestState, ToolActivityMetadata, ToolStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -80,6 +81,10 @@ pub struct ToolDetail {
     pub input: Value,
     pub stream: String,
     pub output: Option<Value>,
+    pub provider: ProviderId,
+    pub activity: Option<ToolActivityMetadata>,
+    /// A later structured Codex activity update, kept apart from raw arguments.
+    pub activity_input: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,9 +114,35 @@ pub struct Timeline {
     positions: HashMap<TimelineItemId, usize>,
     seen: BTreeSet<(u64, u64)>,
     tools: HashMap<(u64, String), TimelineItemId>,
+    early_tool_ends: HashMap<(u64, String), (ToolStatus, Option<Value>)>,
+    tool_updates: HashMap<(u64, String), ToolUpdate>,
     stream_chunks: HashMap<TimelineItemId, Vec<(u64, usize)>>,
     requests: HashMap<TimelineItemId, TimelineRequest>,
     gaps: BTreeSet<TimelineGap>,
+    process_groups: ProcessGroups,
+    row_revision: u64,
+}
+
+#[derive(Default)]
+struct ToolUpdate {
+    name: ToolUpdateField<String>,
+    input: ToolUpdateField<Value>,
+    activity: ToolUpdateField<ToolActivityMetadata>,
+}
+
+#[derive(Default)]
+struct ToolUpdateField<T> {
+    sequence: u64,
+    value: Option<T>,
+}
+
+impl<T> ToolUpdateField<T> {
+    fn update(&mut self, sequence: u64, value: Option<T>) {
+        if sequence >= self.sequence && value.is_some() {
+            self.sequence = sequence;
+            self.value = value;
+        }
+    }
 }
 
 impl Timeline {
@@ -128,18 +159,37 @@ impl Timeline {
             self.resolve_request(&meta, &request_id, outcome);
             return;
         }
+        if let TurnStoppedLocally { turn_id } = event {
+            // A local event can share a sequence number with the later native
+            // end. Keep it out of the provider's sequence deduplication set.
+            self.process_groups.stop_turn_locally(&meta, turn_id);
+            return;
+        }
         let sequence = meta.sequence;
         if !self.seen.insert((meta.generation, sequence)) {
             return;
         }
+        self.process_groups.observe_generation(meta.generation);
 
         match event {
+            TurnStarted { turn_id } => self.process_groups.start_turn(&meta, turn_id),
+            TurnEnded {
+                turn_id,
+                reason,
+                detail,
+            } => {
+                self.process_groups.end_turn(&meta, turn_id, reason, detail);
+            }
+            CompactionBoundary => self.insert_compaction_boundary(&meta),
             MessageDelta {
                 item_id,
                 text: delta,
                 ..
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
+                if !delta.trim().is_empty() {
+                    self.process_groups.assistant_visible(&id, &meta);
+                }
                 let index = self.insert(id.clone(), sequence, || TimelineKind::AssistantText {
                     text: String::new(),
                     streaming: true,
@@ -149,12 +199,16 @@ impl Timeline {
                     streaming: true,
                 } = &mut self.items[index].kind
                 {
+                    let was_blank = text.trim().is_empty();
                     insert_chunk(
                         self.stream_chunks.entry(id.clone()).or_default(),
                         text,
                         sequence,
                         &delta,
                     );
+                    if was_blank && !text.trim().is_empty() {
+                        self.row_revision += 1;
+                    }
                 }
                 self.move_to_earlier_sequence(&id, sequence);
             }
@@ -173,6 +227,11 @@ impl Timeline {
                     return;
                 }
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
+                if role == MessageRole::Assistant && !text.trim().is_empty() {
+                    self.process_groups.assistant_visible(&id, &meta);
+                } else if role == MessageRole::User && !self.positions.contains_key(&id) {
+                    self.process_groups.cut(&meta, Boundary::VisibleRow);
+                }
                 if let Some(&index) = self.positions.get(&id) {
                     let TimelineKind::AssistantText {
                         text: previous,
@@ -181,8 +240,12 @@ impl Timeline {
                     else {
                         return;
                     };
+                    let was_blank = previous.trim().is_empty();
                     if text.is_empty() {
                         text = std::mem::take(previous);
+                    }
+                    if was_blank != text.trim().is_empty() {
+                        self.row_revision += 1;
                     }
                     self.items[index].kind = finished_text(role, text);
                     self.stream_chunks.remove(&id);
@@ -196,22 +259,62 @@ impl Timeline {
                 item_id,
                 name,
                 input,
+                activity,
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Tool, item_id);
-                self.tools
-                    .entry((meta.generation, tool_id.clone()))
-                    .or_insert_with(|| id.clone());
-                self.insert(id, sequence, || TimelineKind::Tool {
+                let key = (meta.generation, tool_id.clone());
+                if self.tools.contains_key(&key) || self.positions.contains_key(&id) {
+                    return;
+                }
+                self.tools.insert(key.clone(), id.clone());
+                let replay = activity.as_ref().is_some_and(|activity| activity.replay);
+                if request_tool(meta.provider, &name) {
+                    self.process_groups
+                        .represent_by_request(&meta, tool_id.clone(), None);
+                } else if replay {
+                    self.process_groups.cut(&meta, Boundary::VisibleRow);
+                } else if !self
+                    .process_groups
+                    .represented_by_request(meta.generation, &tool_id)
+                {
+                    self.process_groups.add(id.clone(), sequence);
+                }
+                let (status, output) = self
+                    .early_tool_ends
+                    .remove(&key)
+                    .map_or((None, None), |(status, output)| (Some(status), output));
+                let index = self.insert(id, sequence, || TimelineKind::Tool {
                     tool_id,
                     name,
-                    status: None,
+                    status,
                     detail: ToolDetail {
                         input,
                         stream: String::new(),
-                        output: None,
+                        output,
+                        provider: meta.provider,
+                        activity,
+                        activity_input: None,
                     },
                     collapsed: true,
                 });
+                if let Some(update) = self.tool_updates.get_mut(&key) {
+                    update.apply(&mut self.items[index].kind);
+                }
+            }
+            ToolUpdated {
+                tool_id,
+                name,
+                input,
+                activity,
+            } => {
+                let key = (meta.generation, tool_id);
+                let update = self.tool_updates.entry(key.clone()).or_default();
+                update.name.update(sequence, name);
+                update.input.update(sequence, input);
+                update.activity.update(sequence, activity);
+                if let Some(id) = self.tools.get(&key) {
+                    update.apply(&mut self.items[self.positions[id]].kind);
+                }
             }
             ToolOutput { tool_id, chunk } => {
                 if let Some(id) = self.tools.get(&(meta.generation, tool_id))
@@ -234,24 +337,33 @@ impl Timeline {
                 status: outcome,
                 output,
             } => {
-                if let Some(id) = self.tools.get(&(meta.generation, tool_id))
-                    && let TimelineKind::Tool { status, detail, .. } =
+                let key = (meta.generation, tool_id);
+                if let Some(id) = self.tools.get(&key) {
+                    if let TimelineKind::Tool { status, detail, .. } =
                         &mut self.items[self.positions[id]].kind
-                    && status.is_none()
-                {
-                    *status = Some(outcome);
-                    detail.output = output;
-                    self.stream_chunks.remove(id);
+                    {
+                        if status.is_none() {
+                            *status = Some(outcome);
+                            detail.output = output;
+                            self.stream_chunks.remove(id);
+                        } else if detail.output.is_none() && *status == Some(outcome) {
+                            detail.output = output;
+                        }
+                    }
+                } else if self.early_tool_ends.len() < 128 {
+                    self.early_tool_ends.entry(key).or_insert((outcome, output));
                 }
             }
             ApprovalRequested {
                 request_id,
+                tool_id,
                 tool,
                 input,
                 options,
                 supports_updated_input,
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Approval, request_id.clone());
+                self.observe_request(&meta, &id, tool_id);
                 self.insert(id.clone(), sequence, || TimelineKind::Approval {
                     request_id,
                     state: RequestState::Pending,
@@ -269,10 +381,12 @@ impl Timeline {
             }
             QuestionRequested {
                 request_id,
+                tool_id,
                 questions,
                 cancel_supported,
             } => {
                 let id = TimelineItemId::new(&meta, ItemSource::Question, request_id.clone());
+                self.observe_request(&meta, &id, tool_id);
                 self.insert(id.clone(), sequence, || TimelineKind::Question {
                     request_id,
                     state: RequestState::Pending,
@@ -286,6 +400,9 @@ impl Timeline {
             }
             BackgroundTaskStarted { task_id, .. } => {
                 let id = TimelineItemId::new(&meta, ItemSource::BackgroundTask, task_id.clone());
+                if !self.positions.contains_key(&id) {
+                    self.process_groups.cut(&meta, Boundary::Background);
+                }
                 self.insert(id, sequence, || TimelineKind::BackgroundTask {
                     task_id,
                     status: None,
@@ -293,6 +410,9 @@ impl Timeline {
             }
             BackgroundTaskEnded { task_id, status } => {
                 let id = TimelineItemId::new(&meta, ItemSource::BackgroundTask, task_id.clone());
+                if !self.positions.contains_key(&id) {
+                    self.process_groups.cut(&meta, Boundary::Background);
+                }
                 let index = self.insert(id, sequence, || TimelineKind::BackgroundTask {
                     task_id,
                     status: Some(status),
@@ -305,6 +425,7 @@ impl Timeline {
                 }
             }
             Error { code, message, .. } => {
+                self.process_groups.cut(&meta, Boundary::Error);
                 let text = if !message.is_empty() {
                     format!("错误：{message}")
                 } else if !code.is_empty() {
@@ -328,6 +449,63 @@ impl Timeline {
 
     pub fn items(&self) -> &[TimelineItem] {
         &self.items
+    }
+
+    /// Changes when live row order or process membership can change. Text,
+    /// detail and status updates can repaint without rebuilding the row index.
+    pub fn live_layout_revision(&self) -> (u64, u64) {
+        (self.row_revision, self.process_groups.layout_revision)
+    }
+
+    /// Live grouping is queried by any member ID. History rows use their
+    /// existing projection and do not consult this index.
+    pub fn process_group_for(&self, id: &TimelineItemId) -> Option<ProcessGroup<'_>> {
+        let item = self.item(id)?;
+        if !matches!(item.kind, TimelineKind::Tool { .. }) {
+            return None;
+        }
+        self.process_groups
+            .get(id.generation, item.sequence, |member| {
+                matches!(
+                    self.item(member).map(|item| &item.kind),
+                    Some(TimelineKind::Tool {
+                        status: Some(_),
+                        ..
+                    })
+                )
+            })
+    }
+
+    pub fn tool_is_represented_by_request(&self, id: &TimelineItemId) -> bool {
+        match self.item(id).map(|item| &item.kind) {
+            Some(TimelineKind::Tool {
+                tool_id, detail, ..
+            }) => {
+                !detail
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.replay)
+                    && self
+                        .process_groups
+                        .represented_by_request(id.generation, tool_id)
+            }
+            _ => false,
+        }
+    }
+
+    fn observe_request(&mut self, meta: &EventMeta, id: &TimelineItemId, tool_id: Option<String>) {
+        if !self.positions.contains_key(id) {
+            self.process_groups.cut(meta, Boundary::VisibleRow);
+        }
+        if let Some(tool_id) = tool_id {
+            let sequence = self
+                .tools
+                .get(&(meta.generation, tool_id.clone()))
+                .and_then(|id| self.item(id))
+                .map(|item| item.sequence);
+            self.process_groups
+                .represent_by_request(meta, tool_id, sequence);
+        }
     }
 
     pub fn request(&self, id: &TimelineItemId) -> Option<&TimelineRequest> {
@@ -368,14 +546,16 @@ impl Timeline {
 
     pub fn insert_compaction_boundary(&mut self, meta: &EventMeta) {
         let id = TimelineItemId::new(meta, ItemSource::Compaction, meta.sequence.to_string());
+        self.process_groups.cut(meta, Boundary::VisibleRow);
         self.insert(id, meta.sequence, || TimelineKind::CompactionBoundary);
     }
 
     /// Record an actual gap reported by history loading. A jump in live event
     /// sequences alone is inconclusive because some frames are filtered upstream.
     pub fn mark_gap(&mut self, gap: TimelineGap) {
-        if gap.first_sequence <= gap.last_sequence {
-            self.gaps.insert(gap);
+        if gap.first_sequence <= gap.last_sequence && self.gaps.insert(gap) {
+            self.process_groups
+                .cut_at(gap.generation, gap.first_sequence, Boundary::VisibleRow);
         }
     }
 
@@ -517,6 +697,7 @@ impl Timeline {
                 sequence,
             },
         );
+        self.row_revision += 1;
         self.update_positions_from(index);
         index
     }
@@ -530,6 +711,7 @@ impl Timeline {
             .partition_point(|item| item_order(item) <= (id.generation, sequence));
         self.items[target..=index].rotate_right(1);
         self.items[target].sequence = sequence;
+        self.row_revision += 1;
         self.update_positions_from(target);
     }
 
@@ -537,6 +719,35 @@ impl Timeline {
         for (offset, item) in self.items[index..].iter().enumerate() {
             self.positions.insert(item.id.clone(), index + offset);
         }
+    }
+}
+
+impl ToolUpdate {
+    fn apply(&mut self, tool: &mut TimelineKind) {
+        if let TimelineKind::Tool { name, detail, .. } = tool {
+            if let Some(updated_name) = self.name.value.take() {
+                *name = updated_name;
+            }
+            if let Some(input) = self.input.value.take() {
+                if detail.provider == ProviderId::Codex {
+                    detail.activity_input = Some(input);
+                } else {
+                    detail.input = input;
+                }
+            }
+            if let Some(activity) = self.activity.value.take() {
+                detail.activity = Some(activity);
+            }
+        }
+    }
+}
+
+fn request_tool(provider: ProviderId, name: &str) -> bool {
+    match provider {
+        ProviderId::Claude => name == "AskUserQuestion",
+        ProviderId::Codex => name == "requestUserInput",
+        ProviderId::Dsh => matches!(name, "ask_user_question" | "request_user_input"),
+        ProviderId::Antigravity => false,
     }
 }
 

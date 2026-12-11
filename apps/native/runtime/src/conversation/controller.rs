@@ -237,13 +237,14 @@ impl SessionController {
         &mut self,
         events: Vec<EventEnvelope>,
     ) -> Vec<EventEnvelope> {
-        events
+        let accepted: Vec<_> = events
             .into_iter()
             .filter(|envelope| {
                 self.matches_identity(&envelope.meta)
                     && matches!(
                         envelope.event,
                         ConversationEvent::MessageDone { .. }
+                            | ConversationEvent::ToolUpdated { .. }
                             | ConversationEvent::ToolEnded { .. }
                             | ConversationEvent::TurnEnded { .. }
                             | ConversationEvent::BackgroundTaskEnded { .. }
@@ -252,7 +253,15 @@ impl SessionController {
                         .seen
                         .insert((envelope.meta.generation, envelope.meta.sequence))
             })
-            .collect()
+            .collect();
+        for envelope in &accepted {
+            if let ConversationEvent::TurnEnded { turn_id, .. } = &envelope.event
+                && self.root_turn.as_ref() == Some(turn_id)
+            {
+                self.root_turn = None;
+            }
+        }
+        accepted
     }
 
     pub(super) fn pending_requests(&self) -> Vec<(String, EventMeta)> {
@@ -344,6 +353,30 @@ impl SessionController {
         self.engine
             .apply(EngineTransition::StopConfirmed)
             .expect("confirmation follows a stop request");
+    }
+
+    pub(super) fn take_confirmed_local_stop(&mut self) -> Option<EventEnvelope> {
+        debug_assert_eq!(*self.state(), EngineState::Stopped);
+        let generation = self.generation();
+        let sequence = self
+            .seen
+            .iter()
+            .filter(|&&(run, _)| run == generation)
+            .map(|&(_, sequence)| sequence)
+            .max()?
+            .checked_add(1)?;
+        Some(EventEnvelope {
+            meta: EventMeta {
+                provider: self.provider,
+                card_id: self.card_id.clone(),
+                session_id: self.session_id.clone()?,
+                generation,
+                sequence,
+            },
+            event: ConversationEvent::TurnStoppedLocally {
+                turn_id: self.root_turn.take()?,
+            },
+        })
     }
 
     pub(super) fn miss_stop_deadline(&mut self) {
@@ -570,6 +603,7 @@ pub(super) mod tests {
             meta,
             1,
             ConversationEvent::ApprovalRequested {
+                tool_id: None,
                 request_id: "r1".into(),
                 tool: "Edit".into(),
                 input: serde_json::json!({}),
@@ -695,6 +729,7 @@ pub(super) mod tests {
             &identity,
             2,
             ConversationEvent::QuestionRequested {
+                tool_id: None,
                 cancel_supported: true,
                 request_id: "question-a".into(),
                 questions: vec![],
@@ -808,6 +843,7 @@ pub(super) mod tests {
                 &identity,
                 5,
                 ConversationEvent::TurnEnded {
+                    detail: None,
                     turn_id: "turn-dsh".into(),
                     reason: TurnEndReason::Completed,
                 },
@@ -851,6 +887,7 @@ pub(super) mod tests {
             (
                 3,
                 ConversationEvent::TurnEnded {
+                    detail: None,
                     turn_id: "turn-ordinary".into(),
                     reason: TurnEndReason::Completed,
                 },

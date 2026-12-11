@@ -222,7 +222,9 @@ fn status_running_does_not_create_a_synthetic_turn_before_real_turn_events() {
     let ended = events
         .iter()
         .filter_map(|envelope| match &envelope.event {
-            ConversationEvent::TurnEnded { turn_id, reason } => Some((turn_id.as_str(), *reason)),
+            ConversationEvent::TurnEnded {
+                turn_id, reason, ..
+            } => Some((turn_id.as_str(), *reason)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -334,6 +336,7 @@ fn reports_turn_error_before_failed_turn_end() {
                 ConversationEvent::TurnEnded {
                     turn_id,
                     reason: TurnEndReason::Failed,
+                    ..
                 } if turn_id == "1"
             )
         })

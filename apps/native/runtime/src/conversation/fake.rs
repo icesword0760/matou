@@ -200,6 +200,7 @@ impl FakeAdapter {
             text: "已收到消息。这是离线夹具的回复。".into(),
         });
         self.emit(ConversationEvent::TurnEnded {
+            detail: None,
             turn_id,
             reason: TurnEndReason::Completed,
         });
@@ -376,6 +377,7 @@ impl Adapter for FakeAdapter {
         self.fixture_reply = None;
         if let Some(turn_id) = self.active_turn.take() {
             self.emit(ConversationEvent::TurnEnded {
+                detail: None,
                 turn_id,
                 reason: TurnEndReason::Interrupted,
             });

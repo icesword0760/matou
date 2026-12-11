@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, HashSet};
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionUpdate, StopReason, ToolCall, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, ToolKind,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use serde_json::Value;
 
 use crate::conversation::{
     AdapterError, CommandDescriptor, ConversationEvent as Event, EventEnvelope, EventMeta,
-    MessageRole, StartSpec, ToolStatus, TurnEndReason,
+    MessageRole, StartSpec, ToolActivityMetadata, ToolStatus, TurnEndReason,
 };
 
 use super::protocol::{OpenKind, OpenedSession};
@@ -45,6 +45,8 @@ struct Message {
 struct Tool {
     name: String,
     kind: ToolKind,
+    native_name: Option<String>,
+    locations: Vec<String>,
     status: ToolCallStatus,
     input: Value,
     output: Option<Value>,
@@ -156,20 +158,24 @@ impl Session {
                 }
             }
         }
-        let reason = match result {
-            Ok(StopReason::EndTurn) => TurnEndReason::Completed,
-            Ok(StopReason::Cancelled) => TurnEndReason::Interrupted,
-            Ok(_) => TurnEndReason::Failed,
+        let (reason, detail) = match result {
+            Ok(StopReason::EndTurn) => (TurnEndReason::Completed, None),
+            Ok(StopReason::Cancelled) => (TurnEndReason::Interrupted, None),
+            Ok(_) => (TurnEndReason::Failed, None),
             Err(error) => {
                 events.push(Event::Error {
                     code: error.code,
-                    message: error.message,
+                    message: error.message.clone(),
                     retryable: error.retryable,
                 });
-                TurnEndReason::Failed
+                (TurnEndReason::Failed, Some(error.message))
             }
         };
-        events.push(Event::TurnEnded { turn_id, reason });
+        events.push(Event::TurnEnded {
+            turn_id,
+            reason,
+            detail,
+        });
     }
 
     pub fn update_commands(&mut self, update: &Value) -> bool {
@@ -348,13 +354,15 @@ impl Session {
         let tool = Tool {
             name: call.title,
             kind: call.kind,
+            native_name: call.name,
+            locations: location_paths(call.locations),
             status: call.status,
             input: call.raw_input.unwrap_or(Value::Null),
             output: call.raw_output.or_else(|| tool_content(&call.content)),
             background: false,
         };
         if !replay {
-            events.push(tool.started(&id));
+            events.push(tool.started(&id, false));
         }
         self.tools.insert(id.clone(), tool);
         self.finish_tool(&id, replay, events);
@@ -375,17 +383,37 @@ impl Session {
             return false;
         };
         let fields = update.fields;
+        let previous_status = tool.status;
+        let metadata_changed =
+            fields.kind.is_some() || fields.name.is_some() || fields.locations.is_some();
         if let Some(status) = fields.status {
             tool.status = status;
         }
         if let Some(kind) = fields.kind {
             tool.kind = kind;
         }
-        if let Some(title) = fields.title {
-            tool.name = title;
+        if let Some(title) = &fields.title {
+            tool.name.clone_from(title);
         }
-        if let Some(input) = fields.raw_input {
-            tool.input = input;
+        if let Some(name) = fields.name {
+            tool.native_name = Some(name);
+        }
+        if let Some(locations) = fields.locations {
+            tool.locations = location_paths(locations);
+        }
+        if let Some(input) = &fields.raw_input {
+            tool.input.clone_from(input);
+        }
+        let activity_changed = metadata_changed
+            || (previous_status == ToolCallStatus::Pending
+                && tool.status == ToolCallStatus::InProgress);
+        if !replay && (activity_changed || fields.title.is_some() || fields.raw_input.is_some()) {
+            events.push(Event::ToolUpdated {
+                tool_id: id.into(),
+                name: fields.title,
+                input: fields.raw_input,
+                activity: activity_changed.then(|| tool.activity(false)),
+            });
         }
         if let Some(output) = fields
             .raw_output
@@ -407,7 +435,7 @@ impl Session {
             return;
         };
         if replay {
-            events.push(tool.started(id));
+            events.push(tool.started(id, true));
         }
         events.push(Event::ToolEnded {
             tool_id: id.into(),
@@ -425,14 +453,34 @@ impl Session {
 }
 
 impl Tool {
-    fn started(&self, id: &str) -> Event {
+    fn activity(&self, replay: bool) -> ToolActivityMetadata {
+        ToolActivityMetadata {
+            kind: serde_json::to_value(self.kind)
+                .ok()
+                .and_then(|kind| kind.as_str().map(str::to_owned)),
+            name: self.native_name.clone(),
+            locations: self.locations.clone(),
+            replay,
+            pending: self.status == ToolCallStatus::Pending,
+        }
+    }
+
+    fn started(&self, id: &str, replay: bool) -> Event {
         Event::ToolStarted {
+            activity: Some(self.activity(replay)),
             tool_id: id.into(),
             item_id: id.into(),
             name: self.name.clone(),
             input: self.input.clone(),
         }
     }
+}
+
+fn location_paths(locations: Vec<ToolCallLocation>) -> Vec<String> {
+    locations
+        .into_iter()
+        .map(|location| location.path.to_string_lossy().into_owned())
+        .collect()
 }
 
 fn tool_content(content: &[ToolCallContent]) -> Option<Value> {

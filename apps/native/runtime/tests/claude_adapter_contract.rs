@@ -391,6 +391,7 @@ fn ask_user_question_maps_native_labels_and_free_text_back_to_original_questions
         request_id,
         questions,
         cancel_supported,
+        ..
     } = item.event
     else {
         panic!("expected questions");

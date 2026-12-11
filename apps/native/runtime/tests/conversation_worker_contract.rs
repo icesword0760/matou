@@ -121,6 +121,7 @@ fn error(events: &Receiver<WorkerEvent>, expected: ControllerError) {
 fn the_worker_rejects_sends_after_stop_and_old_answers_after_restart() {
     let card_id = "worker-contract-restart";
     let adapter = FakeAdapter::scripted(vec![ConversationEvent::ApprovalRequested {
+        tool_id: None,
         request_id: "reuse".into(),
         tool: "Edit".into(),
         input: serde_json::json!({}),
@@ -239,7 +240,9 @@ fn a_stop_with_no_confirmation_expires_waiting_actions_and_does_not_block_anothe
     };
     let probe = ProbeAdapter {
         stop_gate: Some(gate),
+        omit_interrupt_end: true,
         ..ProbeAdapter::new(vec![ConversationEvent::ApprovalRequested {
+            tool_id: None,
             request_id: "pending".into(),
             tool: "Edit".into(),
             input: serde_json::json!({}),
@@ -251,6 +254,16 @@ fn a_stop_with_no_confirmation_expires_waiting_actions_and_does_not_block_anothe
     let (handle, events) = spawn(card_id, probe);
     start(&handle, &events, card_id);
     let pending = approval(&events);
+    send_receipt(&handle, &events);
+    find_event(&events, EVENT_WAIT, |event| {
+        matches!(
+            event,
+            WorkerEvent::Envelope(EventEnvelope {
+                event: ConversationEvent::TurnStarted { .. },
+                ..
+            })
+        )
+    });
     let stop_requested = Instant::now();
 
     handle.send_command(WorkerCommand::Stop).unwrap();
@@ -288,8 +301,74 @@ fn a_stop_with_no_confirmation_expires_waiting_actions_and_does_not_block_anothe
     );
 
     release.send(()).unwrap();
-    state(&events, EngineState::Stopped, EVENT_WAIT);
+    find_event(&events, EVENT_WAIT, |event| {
+        assert!(
+            !matches!(
+                event,
+                WorkerEvent::Envelope(EventEnvelope {
+                    event: ConversationEvent::TurnStoppedLocally { .. },
+                    ..
+                })
+            ),
+            "a stop that timed out must not be backfilled as a local turn end"
+        );
+        *event == WorkerEvent::State(EngineState::Stopped)
+    });
     handle.shutdown().unwrap();
+}
+
+#[test]
+fn confirmed_user_stop_uses_the_provider_end_or_emits_one_local_end() {
+    for omit_interrupt_end in [false, true] {
+        let card_id = format!("worker-contract-stop-origin-{omit_interrupt_end}");
+        let probe = ProbeAdapter {
+            omit_interrupt_end,
+            ..ProbeAdapter::new(vec![])
+        };
+        let (handle, events) = spawn(&card_id, probe);
+        let identity = start(&handle, &events, &card_id);
+        send_receipt(&handle, &events);
+        let WorkerEvent::Envelope(started) = find_event(&events, EVENT_WAIT, |event| {
+            matches!(
+                event,
+                WorkerEvent::Envelope(EventEnvelope {
+                    event: ConversationEvent::TurnStarted { .. },
+                    ..
+                })
+            )
+        }) else {
+            unreachable!();
+        };
+        handle.send_command(WorkerCommand::Stop).unwrap();
+        let mut terminal = Vec::new();
+        loop {
+            match events.recv_timeout(EVENT_WAIT).unwrap() {
+                WorkerEvent::Envelope(event) => terminal.push(event),
+                WorkerEvent::State(EngineState::Stopped) => break,
+                WorkerEvent::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(terminal.len(), 1);
+        let ended = terminal.pop().unwrap();
+        assert_eq!(ended.meta.generation, identity.generation);
+        assert!(ended.meta.sequence > started.meta.sequence);
+        assert_eq!(
+            ended.event,
+            if omit_interrupt_end {
+                ConversationEvent::TurnStoppedLocally {
+                    turn_id: "turn-1".into(),
+                }
+            } else {
+                ConversationEvent::TurnEnded {
+                    turn_id: "turn-1".into(),
+                    reason: matou_native_runtime::conversation::TurnEndReason::Interrupted,
+                    detail: None,
+                }
+            }
+        );
+        handle.shutdown().unwrap();
+    }
 }
 
 #[test]
@@ -337,6 +416,7 @@ struct ProbeAdapter {
     fake: FakeAdapter,
     stop_gate: Option<StopGate>,
     partial: Option<PartialFrameProbe>,
+    omit_interrupt_end: bool,
 }
 
 impl ProbeAdapter {
@@ -345,6 +425,7 @@ impl ProbeAdapter {
             fake: FakeAdapter::scripted(events),
             stop_gate: None,
             partial: None,
+            omit_interrupt_end: false,
         }
     }
 }
@@ -403,7 +484,11 @@ impl Adapter for ProbeAdapter {
     }
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
-        self.fake.interrupt()
+        if self.omit_interrupt_end {
+            Ok(())
+        } else {
+            self.fake.interrupt()
+        }
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
@@ -453,6 +538,7 @@ impl Adapter for ProbeAdapter {
 fn question_request() -> ConversationEvent {
     use matou_native_runtime::conversation::Question;
     ConversationEvent::QuestionRequested {
+        tool_id: None,
         cancel_supported: true,
         request_id: "question".into(),
         questions: vec![Question {

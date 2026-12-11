@@ -121,7 +121,9 @@ fn dsh_status_before_turn_ends_with_an_idle_controller() {
         match next_worker_event(&events, deadline) {
             WorkerEvent::Envelope(envelope) => match envelope.event {
                 ConversationEvent::TurnStarted { turn_id } => started = Some(turn_id),
-                ConversationEvent::TurnEnded { turn_id, reason } => ended = Some((turn_id, reason)),
+                ConversationEvent::TurnEnded {
+                    turn_id, reason, ..
+                } => ended = Some((turn_id, reason)),
                 _ => {}
             },
             WorkerEvent::State(state)
@@ -163,6 +165,7 @@ fn fake_interrupt_ends_the_active_turn_with_its_original_identity() {
     assert_eq!(
         events[0].event,
         ConversationEvent::TurnEnded {
+            detail: None,
             turn_id: "turn-a".into(),
             reason: TurnEndReason::Interrupted,
         }

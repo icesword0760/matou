@@ -720,6 +720,7 @@ fn a_question_without_a_root_turn_still_requires_approval_to_stop() -> Result<()
     let mut fixture = SwitchFixture::new()?;
     fixture.inject_start(FakeAdapter::scripted(vec![
         ConversationEvent::QuestionRequested {
+            tool_id: None,
             cancel_supported: true,
             request_id: "which-report".into(),
             questions: vec![Question {

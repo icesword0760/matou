@@ -339,6 +339,7 @@ impl DshAdapter {
         match method.as_str() {
             super::APPROVAL_REQUEST => {
                 let Some(meta) = self.emit(ConversationEvent::ApprovalRequested {
+                    tool_id: params["callId"].as_str().map(str::to_owned),
                     request_id: request_id.clone(),
                     tool: params["toolName"].as_str().unwrap_or("DSH tool").into(),
                     input: params.clone(),
@@ -416,6 +417,7 @@ impl DshAdapter {
                     });
                 }
                 let Some(meta) = self.emit(ConversationEvent::QuestionRequested {
+                    tool_id: None,
                     request_id: request_id.clone(),
                     questions,
                     cancel_supported: true,
@@ -513,6 +515,11 @@ impl DshAdapter {
                 self.emit(ConversationEvent::TurnStarted { turn_id });
             }
             "turn/end" => {
+                let detail = data["reason"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| data["reason"]["failure"]["message"].as_str())
+                    .or_else(|| data["reason"]["reason"]["message"].as_str())
+                    .map(str::to_owned);
                 if let Some((code, message, retryable)) = turn_end_error(data) {
                     self.emit(ConversationEvent::Error {
                         code,
@@ -520,12 +527,24 @@ impl DshAdapter {
                         retryable,
                     });
                 }
-                let turn_id = turn_id(data, source_seq);
-                let turn_id = self.active_turn.take().unwrap_or(turn_id);
+                let turn_id = if data["turn"].is_null() {
+                    self.active_turn
+                        .clone()
+                        .unwrap_or_else(|| turn_id(data, source_seq))
+                } else {
+                    turn_id(data, source_seq)
+                };
+                if self.active_turn.as_deref() == Some(&turn_id) {
+                    self.active_turn = None;
+                }
                 self.emit(ConversationEvent::TurnEnded {
+                    detail,
                     turn_id,
                     reason: turn_end_reason(data),
                 });
+            }
+            "compaction/end" => {
+                self.emit(ConversationEvent::CompactionBoundary);
             }
             "user/message" => {
                 let role = if dsh_user_message(data) {
@@ -550,6 +569,7 @@ impl DshAdapter {
                     .and_then(|raw| serde_json::from_str(raw).ok())
                     .unwrap_or_else(|| data["arguments"].clone());
                 self.emit(ConversationEvent::ToolStarted {
+                    activity: None,
                     tool_id: call_id.clone(),
                     item_id: call_id,
                     name: data["name"].as_str().unwrap_or("tool").to_owned(),
@@ -624,6 +644,7 @@ impl DshAdapter {
             Some("idle") => {
                 if let Some(turn_id) = self.active_turn.take() {
                     self.emit(ConversationEvent::TurnEnded {
+                        detail: None,
                         turn_id,
                         reason: crate::conversation::TurnEndReason::Completed,
                     });

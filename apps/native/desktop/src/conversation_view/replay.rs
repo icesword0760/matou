@@ -27,6 +27,10 @@ pub(super) fn request(scope: ReplayScope, position: ReplayPosition) -> ReplayReq
 pub(super) enum RowAnchor {
     History(String),
     Live(TimelineItemId),
+    Process(
+        matou_native_runtime::conversation::ProcessGroupId,
+        TimelineItemId,
+    ),
 }
 
 #[derive(Default)]
@@ -80,6 +84,7 @@ impl ConversationView {
             });
         if different_history {
             self.timeline = Timeline::default();
+            self.live_rows = LiveRows::default();
             self.latest_worker_event = None;
             self.replay = ReplayTimeline::default();
             self.expanded_tools.clear();
@@ -213,7 +218,7 @@ impl ConversationView {
     }
 
     pub(super) fn row_count(&self) -> usize {
-        self.replay.prefix_len() + self.timeline.items().len()
+        self.replay.prefix_len() + self.live_rows.rows.len()
     }
 
     pub(super) fn anchor_at(&self, index: usize) -> Option<RowAnchor> {
@@ -223,10 +228,15 @@ impl ConversationView {
                 .get(index.saturating_sub(self.replay.header_len()))
                 .map(|row| RowAnchor::History(row.id.clone()))
         } else {
-            self.timeline
-                .items()
+            self.live_rows
+                .rows
                 .get(index - self.replay.prefix_len())
-                .map(|row| RowAnchor::Live(row.id.clone()))
+                .map(|row| match row {
+                    super::process_group_view::LiveRow::Item(id) => RowAnchor::Live(id.clone()),
+                    super::process_group_view::LiveRow::Group(group, first) => {
+                        RowAnchor::Process(*group, first.clone())
+                    }
+                })
         }
     }
 
@@ -238,9 +248,16 @@ impl ConversationView {
                 .get(id)
                 .map(|end| self.replay.prefix_len() - 1 - end),
             RowAnchor::Live(id) => self
-                .timeline
-                .anchor_after(id)
-                .map(|end| end - 1 + self.replay.prefix_len()),
+                .live_rows
+                .positions
+                .get(id)
+                .map(|index| self.replay.prefix_len() + index),
+            RowAnchor::Process(group, first) => self
+                .live_rows
+                .group_positions
+                .get(group)
+                .or_else(|| self.live_rows.positions.get(first))
+                .map(|index| self.replay.prefix_len() + index),
         }
     }
 
@@ -281,16 +298,9 @@ impl ConversationView {
         {
             return row.kind.into();
         }
-        match index
+        index
             .checked_sub(self.replay.prefix_len())
-            .and_then(|i| self.timeline.items().get(i))
-            .map(|item| &item.kind)
-        {
-            Some(TimelineKind::AssistantText { .. }) => FlowKind::Assistant,
-            Some(TimelineKind::UserText { .. }) => FlowKind::User,
-            Some(TimelineKind::Tool { .. }) => FlowKind::Tool,
-            _ => FlowKind::Other,
-        }
+            .map_or(FlowKind::Other, |index| self.live_flow_kind(index))
     }
 
     fn render_list_content(
@@ -317,8 +327,7 @@ impl ConversationView {
         }
         index
             .checked_sub(self.replay.prefix_len())
-            .and_then(|i| self.timeline.items().get(i))
-            .map_or_else(div, |item| self.render_row(item, window, cx))
+            .map_or_else(div, |index| self.render_live_row(index, window, cx))
     }
 
     fn render_timeline_history_control(&self, cx: &mut Context<Self>) -> Div {
@@ -523,6 +532,7 @@ impl ConversationView {
                 expanded,
                 details_key,
                 Some(selector),
+                None,
                 window,
                 cx,
                 move |view, _, cx| {

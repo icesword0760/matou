@@ -1919,6 +1919,7 @@ fn demo_reply(
             text: "已收到消息。这是本地会话演示。".into(),
         },
         ConversationEvent::TurnEnded {
+            detail: None,
             turn_id: turn.into(),
             reason: TurnEndReason::Completed,
         },
@@ -1983,6 +1984,7 @@ fn demo_events(
             text: "我会先查看这周的记录，".into(),
         },
         ConversationEvent::ToolStarted {
+            activity: None,
             tool_id: "demo-reader".into(),
             item_id: "demo-tool".into(),
             name: "查看目录".into(),
@@ -2005,6 +2007,7 @@ fn demo_events(
             text: "我会先查看这周的记录，再确认报告范围。\n\n原文件会**完整保留**。".into(),
         },
         ConversationEvent::ApprovalRequested {
+            tool_id: None,
             request_id: "demo-approval".into(),
             tool: "读取会议记录".into(),
             input: json!({"路径": "项目资料/会议记录/本周/第一轮评审和后续事项/完整会议记录.md"}),
@@ -2019,6 +2022,7 @@ fn demo_events(
             supports_updated_input: profile.is_none_or(|p| p.approval_input_edit),
         },
         ConversationEvent::QuestionRequested {
+            tool_id: None,
             request_id: "demo-question".into(),
             cancel_supported: profile.is_none_or(|p| p.native_question_cancel),
             questions: vec![
@@ -2043,6 +2047,7 @@ fn demo_events(
     ];
     if profile.is_some_and(|profile| profile.id() == conversation::ProviderId::Codex) {
         events.push(ConversationEvent::QuestionRequested {
+            tool_id: None,
             request_id: "demo-form".into(),
             cancel_supported: true,
             questions: vec![Question {

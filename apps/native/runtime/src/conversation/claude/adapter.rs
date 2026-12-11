@@ -430,7 +430,21 @@ impl ClaudeAdapter {
             });
         }
         self.completed_turns.push(turn_id.clone());
-        let event = ConversationEvent::TurnEnded { turn_id, reason };
+        let detail = (reason == TurnEndReason::Failed)
+            .then(|| {
+                frame["errors"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let event = ConversationEvent::TurnEnded {
+            turn_id,
+            reason,
+            detail,
+        };
         // The root result can precede the first task notification. Keep the
         // worker busy until a lifecycle frame accounts for that work or the
         // provider explicitly reports idle.

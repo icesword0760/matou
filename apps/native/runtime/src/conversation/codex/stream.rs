@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -14,7 +14,7 @@ pub(super) struct Stream {
     pub(super) turns_started: u64,
     pub(super) completed_turns: HashSet<String>,
     pub(super) completed_items: HashSet<String>,
-    started_tools: HashSet<String>,
+    started_tools: HashMap<String, Value>,
     historical_turns: HashSet<String>,
     terminals: BTreeMap<String, Terminal>,
     background_agents: HashSet<String>,
@@ -101,6 +101,7 @@ impl Stream {
                         });
                     }
                     events.push(Event::TurnEnded {
+                        detail: turn["error"]["message"].as_str().map(str::to_owned),
                         turn_id: id.into(),
                         reason,
                     });
@@ -121,7 +122,9 @@ impl Stream {
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => {
                 let tool_id = field(params, "itemId")?;
-                if self.started_tools.contains(tool_id) && !self.completed_items.contains(tool_id) {
+                if self.started_tools.contains_key(tool_id)
+                    && !self.completed_items.contains(tool_id)
+                {
                     events.push(Event::ToolOutput {
                         tool_id: tool_id.into(),
                         chunk: field(params, "delta")?.into(),
@@ -201,11 +204,37 @@ impl Stream {
             "commandExecution"
             | "fileChange"
             | "mcpToolCall"
+            | "dynamicToolCall"
             | "reasoning"
+            | "webSearch"
+            | "plan"
+            | "imageView"
             | "collabAgentToolCall" => {
+                if !self.started_tools.contains_key(id) && self.completed_turns.contains(turn) {
+                    // A delayed item without a known start must not become a
+                    // new tool in the next live turn.
+                    return Ok(true);
+                }
                 let name = item["tool"].as_str().unwrap_or(kind);
-                if self.started_tools.insert(id.into()) {
+                let activity = activity_input(kind, item);
+                if let Some(previous) = self.started_tools.get_mut(id) {
+                    if let (Value::Object(previous), Value::Object(fields)) = (previous, activity)
+                        && fields
+                            .iter()
+                            .any(|(key, value)| previous.get(key) != Some(value))
+                    {
+                        previous.extend(fields);
+                        events.push(Event::ToolUpdated {
+                            tool_id: id.into(),
+                            name: None,
+                            input: Some(Value::Object(previous.clone())),
+                            activity: None,
+                        });
+                    }
+                } else {
+                    self.started_tools.insert(id.into(), activity);
                     events.push(Event::ToolStarted {
+                        activity: None,
                         tool_id: id.into(),
                         item_id: id.into(),
                         name: name.into(),
@@ -213,6 +242,7 @@ impl Stream {
                     });
                 }
                 if completed {
+                    self.started_tools.remove(id);
                     events.push(Event::ToolEnded {
                         tool_id: id.into(),
                         status: tool_status(item),
@@ -291,6 +321,33 @@ impl Stream {
             });
         }
     }
+}
+
+fn activity_input(kind: &str, item: &Value) -> Value {
+    let keys: &[&str] = match kind {
+        "commandExecution" => &["command", "commandActions"],
+        "fileChange" => &["changes"],
+        "webSearch" => &["query", "action"],
+        "imageView" => &["path"],
+        _ => &[],
+    };
+    Value::Object(
+        keys.iter()
+            .filter_map(|&key| {
+                let value = item.get(key).filter(|value| !value.is_null())?;
+                let value = if key == "changes" {
+                    // Patch contents already belong to the full tool result. Keep
+                    // only the paths and change kinds in the activity update.
+                    Value::Array(value.as_array()?.iter().map(|change| {
+                serde_json::json!({"path": change["path"], "kind": change["kind"]})
+            }).collect())
+                } else {
+                    value.clone()
+                };
+                Some((key.to_owned(), value))
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn field<'a>(params: &'a Value, key: &str) -> Result<&'a str, AdapterError> {

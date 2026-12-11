@@ -86,6 +86,7 @@ fn late_text_and_tool_updates_keep_the_original_item_order() {
         1,
         2,
         ConversationEvent::ToolStarted {
+            activity: None,
             tool_id: "tool".into(),
             item_id: "tool-item".into(),
             name: "读取".into(),
