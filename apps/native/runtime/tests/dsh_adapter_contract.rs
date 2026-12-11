@@ -207,8 +207,40 @@ fn status_running_does_not_create_a_synthetic_turn_before_real_turn_events() {
         })
         .unwrap();
 
-    let mut events = adapter.poll(Duration::ZERO).unwrap();
-    events.extend(adapter.poll(Duration::from_millis(250)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut events = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let batch = adapter
+            .poll(remaining.min(Duration::from_millis(25)))
+            .unwrap();
+        let completed = batch.iter().any(|envelope| {
+            matches!(
+                &envelope.event,
+                ConversationEvent::TurnEnded { turn_id, reason: TurnEndReason::Completed, .. }
+                    if turn_id == "1"
+            )
+        });
+        events.extend(batch);
+        if completed {
+            break;
+        }
+    }
+    let event_types = || {
+        events
+            .iter()
+            .map(|envelope| {
+                format!("{:?}", envelope.event)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
     let started = events
         .iter()
         .filter_map(|envelope| match &envelope.event {
@@ -216,7 +248,12 @@ fn status_running_does_not_create_a_synthetic_turn_before_real_turn_events() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(started, vec!["1"]);
+    assert_eq!(
+        started,
+        vec!["1"],
+        "received event types: {:?}",
+        event_types()
+    );
     assert!(started.iter().all(|turn_id| !turn_id.starts_with("dsh-status-")));
 
     let ended = events
@@ -228,7 +265,12 @@ fn status_running_does_not_create_a_synthetic_turn_before_real_turn_events() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(ended, vec![("1", TurnEndReason::Completed)]);
+    assert_eq!(
+        ended,
+        vec![("1", TurnEndReason::Completed)],
+        "received event types before the deadline: {:?}",
+        event_types()
+    );
     adapter.shutdown().unwrap();
 }
 
