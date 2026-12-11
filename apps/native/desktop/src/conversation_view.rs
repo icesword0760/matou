@@ -910,12 +910,11 @@ impl ConversationView {
     where
         F: Fn(&mut ConversationView, &mut Window, &mut Context<ConversationView>) + 'static,
     {
-        let colors = self.colors();
-        let dot = match status {
-            Some(ToolStatus::Succeeded) => colors.success,
-            Some(ToolStatus::Failed) => colors.danger,
-            Some(ToolStatus::Cancelled) => style.caption,
-            None => style.tertiary,
+        let (glyph, glyph_color) = match status {
+            Some(ToolStatus::Succeeded) => ("✓", style.secondary),
+            Some(ToolStatus::Failed) => ("✕", self.colors().danger),
+            Some(ToolStatus::Cancelled) => ("–", style.caption),
+            None => ("…", style.tertiary),
         };
         let on_toggle = std::rc::Rc::new(on_toggle);
         let arrow_toggle = on_toggle.clone();
@@ -954,45 +953,49 @@ impl ConversationView {
                     .h(px(style.tool_row_height))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
                     .min_w_0()
+                    .text_size(px(13.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgba(style.secondary))
+                    .debug_selector(|| "conversation-tool-summary-row".into())
                     .child(
                         div()
+                            .debug_selector(|| format!("conversation-tool-icon-{glyph}"))
                             .size(px(16.))
+                            .mr(px(6.))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.))
-                            .text_color(rgba(style.tertiary))
-                            .child("◇"),
+                            .text_size(px(16.))
+                            .line_height(px(16.))
+                            .text_color(rgba(glyph_color))
+                            .child(glyph),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "conversation-tool-title".into())
                             .flex_none()
-                            .text_size(px(13.))
-                            .line_height(px(24.))
-                            .font_weight(FontWeight::NORMAL)
                             .child(conversation_text(name)),
                     )
-                    .child(div().size(px(2.)).flex_none().rounded_full().bg(rgba(dot)))
                     .child(
                         div()
+                            .debug_selector(|| "conversation-tool-separator".into())
+                            .mx(px(8.))
+                            .size(px(2.))
                             .flex_none()
-                            .text_size(px(12.))
-                            .line_height(px(24.))
-                            .text_color(rgba(style.tertiary))
-                            .child(tool_status(status)),
+                            .rounded_full()
+                            .bg(rgba(style.caption)),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "conversation-tool-summary".into())
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.))
-                            .line_height(px(24.))
-                            .text_color(rgba(style.tertiary))
-                            .text_ellipsis()
-                            .child(SharedString::from(summary.to_owned())),
+                            .mr(px(6.))
+                            .truncate()
+                            .child(SharedString::from(summary.lines().collect::<Vec<_>>().join(" "))),
                     )
                     .child(toggle),
             )
@@ -1800,6 +1803,50 @@ mod tests {
         let card = visual.debug_bounds("conversation-input-card").unwrap();
         assert_eq!(card.left(), text.left() - px(16.));
         assert_eq!(card.right(), text.right() + px(16.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tool_summary_uses_one_status_glyph_and_leaves_the_rest_for_arguments() {
+        for (status, selector) in [
+            (None, "conversation-tool-icon-…"),
+            (Some(ToolStatus::Succeeded), "conversation-tool-icon-✓"),
+            (Some(ToolStatus::Failed), "conversation-tool-icon-✕"),
+            (Some(ToolStatus::Cancelled), "conversation-tool-icon-–"),
+        ] {
+            let mut cx = TestAppContext::single();
+            let host = cx.add_window(|_, cx| {
+                let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+                view.apply(event(1, ConversationEvent::ToolStarted {
+                    tool_id: "read".into(), item_id: "tool".into(), name: "Read".into(),
+                    input: serde_json::json!({"path": "very-long-name/".repeat(20)}),
+                }), cx);
+                if let Some(status) = status {
+                    view.apply(event(2, ConversationEvent::ToolEnded {
+                        tool_id: "read".into(), status, output: None,
+                    }), cx);
+                }
+                view
+            });
+            let mut visual = VisualTestContext::from_window(host.into(), &cx);
+            visual.simulate_resize(size(px(350.), px(350.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let row = visual.debug_bounds("conversation-tool-summary-row").unwrap();
+            let icon = visual.debug_bounds(selector).unwrap();
+            let title = visual.debug_bounds("conversation-tool-title").unwrap();
+            let dot = visual.debug_bounds("conversation-tool-separator").unwrap();
+            let summary = visual.debug_bounds("conversation-tool-summary").unwrap();
+
+            assert_eq!(row.size.height, px(24.));
+            assert_eq!(icon.size, size(px(16.), px(16.)));
+            assert_eq!(icon.left(), row.left());
+            assert_eq!(title.left() - icon.right(), px(6.));
+            assert_eq!(dot.left() - title.right(), px(8.));
+            assert_eq!(dot.size, size(px(2.), px(2.)));
+            // Arguments immediately follow the dot. A status label here would consume width.
+            assert_eq!(summary.left() - dot.right(), px(8.));
+            assert_eq!(summary.size.height, px(24.));
+            assert!(summary.right() < row.right());
+        }
     }
 
     #[::core::prelude::v1::test]
