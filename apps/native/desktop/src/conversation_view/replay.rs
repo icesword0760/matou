@@ -651,6 +651,25 @@ pub(super) enum HistorySurface {
     Panel,
 }
 
+fn history_tool_status(kind: HistoryItemKind, payload: &serde_json::Value) -> Option<ToolStatus> {
+    match payload["status"].as_str() {
+        Some("Succeeded") => Some(ToolStatus::Succeeded),
+        Some("Failed") => Some(ToolStatus::Failed),
+        Some("Cancelled") => Some(ToolStatus::Cancelled),
+        _ if kind == HistoryItemKind::ToolResult => {
+            let flags = [payload["is_error"].as_bool(), payload["isError"].as_bool()];
+            if flags.contains(&Some(true)) {
+                Some(ToolStatus::Failed)
+            } else if flags.contains(&Some(false)) {
+                Some(ToolStatus::Succeeded)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 impl ConversationView {
     fn history_detail_expanded(&self, surface: HistorySurface, id: &str) -> bool {
         match surface {
@@ -717,13 +736,11 @@ impl ConversationView {
                 .as_str()
                 .filter(|name| !name.is_empty())
                 .unwrap_or(label);
-            let status = match payload["status"].as_str() {
-                Some("Succeeded") => Some(ToolStatus::Succeeded),
-                Some("Failed") => Some(ToolStatus::Failed),
-                Some("Cancelled") => Some(ToolStatus::Cancelled),
-                _ if kind == HistoryItemKind::ToolResult => Some(ToolStatus::Succeeded),
-                _ => None,
-            };
+            let status = history_tool_status(kind, payload);
+            // An unmarked historical result uses the shared dash glyph at
+            // display time. Its recorded status is still unknown.
+            let display_status =
+                status.or((kind == HistoryItemKind::ToolResult).then_some(ToolStatus::Cancelled));
             let content = payload
                 .as_str()
                 .or_else(|| payload["content"].as_str())
@@ -761,7 +778,7 @@ impl ConversationView {
             let row = self.tool_disclosure(
                 &style,
                 name,
-                status,
+                display_status,
                 &summary,
                 &body,
                 expanded,
@@ -987,6 +1004,85 @@ mod tests {
             },
             cx,
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn historical_tool_status_requires_an_explicit_result_flag_or_status() {
+        for (payload, expected) in [
+            (json!({"content": "output"}), None),
+            (json!({"status": "unknown", "is_error": "false"}), None),
+            (json!({"status": "Succeeded"}), Some(ToolStatus::Succeeded)),
+            (json!({"status": "Failed"}), Some(ToolStatus::Failed)),
+            (
+                json!({"status": "Cancelled", "is_error": false}),
+                Some(ToolStatus::Cancelled),
+            ),
+            (json!({"is_error": false}), Some(ToolStatus::Succeeded)),
+            (json!({"isError": false}), Some(ToolStatus::Succeeded)),
+            (json!({"is_error": true}), Some(ToolStatus::Failed)),
+            (json!({"isError": true}), Some(ToolStatus::Failed)),
+            (
+                json!({"is_error": false, "isError": true}),
+                Some(ToolStatus::Failed),
+            ),
+        ] {
+            assert_eq!(
+                history_tool_status(HistoryItemKind::ToolResult, &payload),
+                expected,
+                "{payload}"
+            );
+        }
+        assert_eq!(
+            history_tool_status(HistoryItemKind::ToolUse, &json!({"is_error": false})),
+            None
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn expanded_history_result_rows_show_evidence_based_glyphs() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(480.), px(480.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("statuses", "session", 5), cx);
+            let mut history = page("statuses", 0, 3, false);
+            for (row, payload) in history.rows.iter_mut().zip([
+                json!({"name": "read", "input": {"path": "unknown.txt"}, "content": "output"}),
+                json!({"name": "read", "input": {"path": "success.txt"}, "is_error": false}),
+                json!({"name": "read", "input": {"path": "failure.txt"}, "isError": true}),
+            ]) {
+                row.kind = HistoryItemKind::ToolResult;
+                row.payload = payload;
+            }
+            deliver(view, history, cx);
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        let head = visual
+            .debug_bounds("conversation-history-process-head-saved:0")
+            .unwrap();
+        visual.simulate_click(head.center(), Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear());
+        for (icon, row) in [
+            (
+                "conversation-tool-icon-–",
+                "conversation-history-tool-saved:0",
+            ),
+            (
+                "conversation-tool-icon-✓",
+                "conversation-history-tool-saved:1",
+            ),
+            (
+                "conversation-tool-icon-✕",
+                "conversation-history-tool-saved:2",
+            ),
+        ] {
+            let glyph = visual.debug_bounds(icon).unwrap();
+            let member = visual.debug_bounds(row).unwrap();
+            assert!(glyph.intersects(&member));
+        }
+        assert!(visual.debug_bounds("conversation-tool-icon-…").is_none());
     }
 
     #[::core::prelude::v1::test]
