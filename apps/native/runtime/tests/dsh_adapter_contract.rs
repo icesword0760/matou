@@ -169,6 +169,32 @@ fn projects_new_session_events_tools_background_tasks_and_query_completion() {
 }
 
 #[test]
+fn assistant_settlements_emit_only_provider_reported_usage_once_per_notification() {
+    let mut adapter = DshAdapter::new(fixture(Some("usage")), spec());
+    adapter.start(spec()).unwrap();
+    adapter
+        .send(SendInput {
+            text: "test".into(),
+            attachments: vec![],
+            intent: SendIntent::NewTurn,
+        })
+        .unwrap();
+    let events = adapter.poll(Duration::from_millis(100)).unwrap();
+    let samples: Vec<_> = events
+        .iter()
+        .filter_map(|entry| match entry.event {
+            ConversationEvent::UsageUpdated {
+                input_tokens,
+                output_tokens,
+            } => Some((input_tokens, output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(samples, [(24074, 690), (20, 3)]);
+    adapter.shutdown().unwrap();
+}
+
+#[test]
 fn status_running_does_not_create_a_synthetic_turn_before_real_turn_events() {
     let mut adapter = DshAdapter::new(fixture(Some("status-before-turn")), spec());
     adapter.start(spec()).unwrap();

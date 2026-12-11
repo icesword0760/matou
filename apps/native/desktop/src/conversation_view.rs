@@ -77,6 +77,7 @@ pub struct ConversationView {
     scroll_anchor: Option<RowAnchor>,
     replay: ReplayTimeline,
     list: ListState,
+    scrollbar_hovered: bool,
     expanded_tools: HashSet<TimelineItemId>,
     pub(super) send_action: Option<Arc<dyn Fn(ConversationAction) -> bool>>,
     pub(super) send_command: Option<Arc<dyn Fn(WorkerCommand) -> bool>>,
@@ -146,6 +147,7 @@ impl ConversationView {
             scroll_anchor: None,
             replay: ReplayTimeline::default(),
             list,
+            scrollbar_hovered: false,
             expanded_tools: HashSet::new(),
             send_action: None,
             send_command: None,
@@ -810,29 +812,20 @@ impl ConversationView {
     ) -> Option<Div> {
         let current = self.pinned_request.clone()?;
         let colors = self.colors();
-        let (panel, _) = conversation_cards::render(self, &current, colors, window, cx)?;
+        let panel = conversation_cards::render(self, &current, colors, window, cx)?;
         let current_pending = self.request_is_pending(&current);
         Some(
             div()
                 .debug_selector(|| format!("conversation-pinned-{}", current.native_id))
-                .px(px(9.))
-                .pb(px(7.))
-                .flex_none()
+                .px(px(crate::conversation_style::SCROLL_GUTTER))
+                .pt(px(8.))
+                .pb(px(12.))
                 .min_h_0()
-                // Keep at least two message lines visible in a short window.
-                // The request surface scrolls inside this cap.
-                .max_h(relative(0.36))
                 .flex()
                 .flex_col()
+                .items_center()
                 .gap(px(3.))
-                .child(
-                    div()
-                        .id(("conversation-request-scroll", cx.entity_id()))
-                        .track_scroll(&self.request_scroll)
-                        .overflow_y_scroll()
-                        .min_h_0()
-                        .child(panel),
-                )
+                .child(panel)
                 .when_some(self.other_pending_request().cloned(), |area, id| {
                     area.child(
                         Button::new(("next-request", cx.entity_id()))
@@ -1235,6 +1228,8 @@ impl Render for ConversationView {
         }
         let view = cx.weak_entity();
         let request = self.render_pinned_request(window, cx);
+        let scrollbar_list = self.list.clone();
+        let thumb_color = conversation_skin::ComponentTheme::global(cx).scrollbar_thumb;
         let state = self
             .displayed_state()
             .map(|state| conversation_states::render(state, colors, self, cx));
@@ -1270,6 +1265,7 @@ impl Render for ConversationView {
                     .flex_1()
                     .size_full()
                     .min_h_0()
+                    .when(request.is_some(), |list| list.min_h(px(48.)))
                     .min_w_0()
                     .child(
                         list(self.list.clone(), move |index, window, cx| {
@@ -1284,14 +1280,59 @@ impl Render for ConversationView {
                         .min_h_0(),
                     )
                     .child(
-                        Scrollbar::vertical(&self.list)
-                            .id(("conversation-list-scrollbar", cx.entity_id()))
-                            .scrollbar_show(ScrollbarShow::Hover),
+                        div()
+                            .id(("conversation-scrollbar-edge", cx.entity_id()))
+                            .debug_selector(|| "conversation-list-scrollbar".into())
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(px(16.))
+                            .opacity(if self.scrollbar_hovered { 1. } else { 0.6 })
+                            .on_hover(cx.listener(|view, hovered, _, cx| {
+                                view.scrollbar_hovered = *hovered;
+                                cx.notify();
+                            }))
+                            .child(
+                                div().absolute().size_full().opacity(0.).child(
+                                    Scrollbar::vertical(&self.list)
+                                        .id(("conversation-list-scrollbar", cx.entity_id()))
+                                        .scrollbar_show(ScrollbarShow::Always),
+                                ),
+                            )
+                            .child(
+                                canvas(
+                                    move |edge, _, _| scrollbar_thumb_bounds(edge, &scrollbar_list),
+                                    move |_, thumb, window, _| {
+                                        if let Some(thumb) = thumb {
+                                            window.paint_quad(fill(thumb, thumb_color).corner_radii(px(2.5)));
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .size_full(),
+                            ),
                     ),
             )
             .children(request)
             .child(conversation_input::render(self, cx))
     }
+}
+
+/// Keep the painted thumb centered on the component's vertical drag target.
+/// Its minimum length is 48pt, including a 4pt inset at each end.
+fn scrollbar_thumb_bounds(edge: Bounds<Pixels>, list: &ListState) -> Option<Bounds<Pixels>> {
+    let height = edge.size.height;
+    let overflow = list.max_offset_for_scrollbar().height;
+    if overflow <= px(0.) || height <= px(8.) {
+        return None;
+    }
+    let length = (height * (height / (height + overflow))).max(px(48.)).min(height);
+    let fraction = (-list.scroll_px_offset_for_scrollbar().y / overflow).clamp(0., 1.);
+    Some(Bounds::new(
+        point(edge.center().x - px(2.5), edge.top() + (height - length) * fraction + px(4.)),
+        size(px(5.), length - px(8.)),
+    ))
 }
 
 fn conversation_surface(skin: &ResolvedSkin, background: u32) -> Div {
@@ -1534,6 +1575,77 @@ mod tests {
             assert_eq!(view.input.draft.read(cx).text, "切换完成后的草稿");
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn overflowing_transcript_has_a_visible_thumb_and_highlights_the_right_edge() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            for n in 1..=40 {
+                view.apply(
+                    event(
+                        n,
+                        ConversationEvent::MessageDelta {
+                            turn_id: "turn".into(),
+                            item_id: n.to_string(),
+                            text: "测试滚动范围".into(),
+                        },
+                    ),
+                    cx,
+                );
+            }
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(440.), px(400.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let edge = visual.debug_bounds("conversation-list-scrollbar").unwrap();
+        let before = host
+            .update(&mut cx, |view, _, cx| {
+                let viewport = view.timeline_viewport();
+                assert_eq!(edge.top_right(), viewport.top_right());
+                assert_eq!(edge.bottom_right(), viewport.bottom_right());
+                assert_eq!(edge.size.width, px(16.));
+                let thumb = scrollbar_thumb_bounds(edge, &view.list).unwrap();
+                assert_eq!(thumb.size.width, px(5.));
+                assert_eq!(thumb.center().x, edge.center().x);
+                assert!(view.list.max_offset_for_scrollbar().height > px(0.));
+                assert!(
+                    conversation_skin::ComponentTheme::global(cx)
+                        .scrollbar_thumb
+                        .a
+                        > 0.
+                );
+                assert!(!view.scrollbar_hovered);
+                view.list.scroll_px_offset_for_scrollbar().y
+            })
+            .unwrap();
+        let target = point(edge.center().x, edge.top() + px(12.));
+        visual.simulate_mouse_move(target, None, Modifiers::none());
+        host.update(&mut cx, |view, _, cx| {
+            assert!(view.scrollbar_hovered);
+            assert!(
+                conversation_skin::ComponentTheme::global(cx)
+                    .scrollbar_thumb_hover
+                    .a
+                    > 0.
+            );
+        })
+        .unwrap();
+        // A click on the track also proves the component prepared an active vertical axis.
+        visual.simulate_click(target, Modifiers::none());
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.list.scroll_px_offset_for_scrollbar().y > before)
+        })
+        .unwrap();
+        visual.simulate_mouse_move(
+            point(edge.left() - px(8.), target.y),
+            None,
+            Modifiers::none(),
+        );
+        host.update(&mut cx, |view, _, _| assert!(!view.scrollbar_hovered))
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]

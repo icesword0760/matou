@@ -64,6 +64,15 @@ input.on('line', (line) => {
       notify('subagent.started', { parentSessionId: sessionId, childSessionId: 'child-1' })
       notify('subagent.finished', { provider: 'fixture', agentId: 'child-1', parentSessionId: sessionId, childSessionId: 'child-1', status: 'ok', stopReason: { kind: 'completed' } })
     }
+    if (mode === 'usage') {
+      const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
+      const usage = { inputTokens: 138, cacheReadTokens: 23936, cacheWriteTokens: 0, outputTokens: 690, totalTokens: 24764 }
+      const chunk = usage => ({ type: 'chunk', chunk: { type: 'usage', usage } })
+      event('assistant/message', 1, { message: { content: 'settled' }, usage, stream: [chunk(usage)] })
+      event('assistant/message', 2, { message: { content: 'no usage reported' } })
+      event('assistant/attempt', 3, { stream: [chunk(usage), chunk({ inputTokens: 19, cacheWriteTokens: 1, outputTokens: 3 })] })
+      event('assistant/message', 4, { message: { content: 'incomplete counters' }, usage: { inputTokens: 10 } })
+    }
     if (mode === 'status-before-turn') {
       const event = (type, seq, data) => notify('session.event', { sessionId, event: { type, seq, data } })
       notify('session.status', { sessionId, status: 'running' })

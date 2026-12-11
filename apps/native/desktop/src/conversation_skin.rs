@@ -59,6 +59,15 @@ pub(super) fn apply(skin: &ResolvedSkin) -> ComponentTheme {
     theme.link = rgba(colors.accent).into();
     theme.link_active = theme.link;
     theme.link_hover = theme.link;
+    // The component's default ThemeColor has zero alpha for both thumb states.
+    theme.scrollbar_thumb = if skin.is_custom {
+        rgba(colors.muted).into()
+    } else if dark {
+        rgb(0x545557).into()
+    } else {
+        rgb(0xd4d4d4).into()
+    };
+    theme.scrollbar_thumb_hover = theme.scrollbar_thumb;
     theme.list = theme.background;
     theme.list_hover = theme.accent;
     theme.list_active = theme.selection;

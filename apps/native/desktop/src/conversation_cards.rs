@@ -406,7 +406,7 @@ pub(super) fn render(
     colors: SurfaceRolePalette,
     window: &mut Window,
     cx: &mut Context<ConversationView>,
-) -> Option<(Stateful<Div>, Div)> {
+) -> Option<Stateful<Div>> {
     let item = view.timeline.item(id)?;
     let state = request_state(&item.kind)?;
     let request = view.timeline.request(id)?;
@@ -691,6 +691,9 @@ pub(super) fn render(
 
     let panel = div()
         .id(SharedString::from(format!("{item_key}:request")))
+        .w_full()
+        .max_w(px(style.content_width))
+        .min_h_0()
         .min_w_0()
         .flex()
         .flex_col()
@@ -702,6 +705,7 @@ pub(super) fn render(
         .shadow(style.card_shadow())
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -716,9 +720,20 @@ pub(super) fn render(
                     RequestKind::Question { .. } => "待回答的问题",
                 }),
         )
-        .child(body)
         .child(
             div()
+                .id(("conversation-request-scroll", cx.entity_id()))
+                .debug_selector(|| "conversation-request-body".into())
+                .min_h_0()
+                .max_h(px(336.))
+                .track_scroll(&view.request_scroll)
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .child(
+            div()
+                .flex_none()
+                .debug_selector(|| "conversation-request-actions".into())
                 .px(px(16.))
                 .py(px(14.))
                 .child(actions),
@@ -743,7 +758,7 @@ pub(super) fn render(
             }
         }
     }));
-    Some((panel, div()))
+    Some(panel)
 }
 
 pub(super) fn describe_arguments(input: &Value) -> String {
@@ -1121,6 +1136,76 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn long_question_scrolls_only_the_body_and_keeps_submit_and_cancel_visible() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.apply(
+                event(
+                    1,
+                    ConversationEvent::QuestionRequested {
+                        request_id: "long".into(),
+                        cancel_supported: true,
+                        questions: (0..20)
+                            .map(|i| Question {
+                                id: i.to_string(),
+                                prompt: format!("问题 {i}"),
+                                required: true,
+                                multiple: false,
+                                allow_free_text: false,
+                                options: vec![QuestionOption {
+                                    id: "ok".into(),
+                                    label: "确认".into(),
+                                }],
+                            })
+                            .collect(),
+                    },
+                ),
+                cx,
+            );
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        for (width, height) in [(1200., 780.), (440., 540.), (360., 360.)] {
+            visual.simulate_resize(size(px(width), px(height)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let body = visual.debug_bounds("conversation-request-body").unwrap();
+            let footer = visual.debug_bounds("conversation-request-actions").unwrap();
+            let input = visual.debug_bounds("conversation-input").unwrap();
+            assert!(body.size.height > px(0.) && body.size.height <= px(336.));
+            assert!(body.bottom() <= footer.top());
+            assert!(footer.bottom() + px(12.) <= input.top());
+            assert!((footer.size.width - px((width - 64.).min(748.) - 2.)).abs() <= px(1.));
+            for id in ["conversation-request-answer", "conversation-request-cancel"] {
+                let button = visual.debug_bounds(id).unwrap();
+                assert!(
+                    button.size.height >= px(28.)
+                        && button.top() >= footer.top()
+                        && button.bottom() <= footer.bottom()
+                );
+            }
+            host.update(&mut cx, |view, _, _| {
+                assert!(view.timeline_viewport().size.height >= px(48.));
+                assert!(view.request_scroll.max_offset().height > px(0.));
+            })
+            .unwrap();
+            visual.simulate_event(ScrollWheelEvent {
+                position: body.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                ..Default::default()
+            });
+            host.update(&mut cx, |view, _, _| {
+                assert!(view.request_scroll.offset().y < px(0.))
+            })
+            .unwrap();
+            assert_eq!(
+                visual.debug_bounds("conversation-request-actions"),
+                Some(footer)
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn narrow_approval_card_wraps_all_four_buttons_within_card_width() {
         let mut cx = TestAppContext::single();
         let host = cx.add_window(|_, cx| {
@@ -1184,6 +1269,7 @@ mod tests {
                 bounds.size.width > px(0.) && bounds.size.height > px(0.),
                 "option-{index} has empty bounds: {bounds:?}"
             );
+            assert!(bounds.bottom() <= container.bottom() - px(12.));
             assert!(
                 bounds.left() >= container.left(),
                 "option-{index} clipped on left: {bounds:?} vs {container:?}"

@@ -503,6 +503,9 @@ impl DshAdapter {
             self.source_seq = source_seq;
         }
         let data = &event["data"];
+        if let Some(usage) = assistant_usage(kind, data) {
+            self.emit(usage);
+        }
         match kind {
             "turn/start" => {
                 let turn_id = turn_id(data, source_seq);
@@ -1102,6 +1105,34 @@ fn string_field(data: &Value, field: &str, source_seq: u64) -> String {
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("dsh-item-{source_seq}"))
+}
+
+/// The SDK settles each model call with one sample. Cache reads and writes
+/// are disjoint input buckets; reasoning is already part of outputTokens.
+fn assistant_usage(kind: &str, data: &Value) -> Option<ConversationEvent> {
+    let settled_usage = match kind {
+        "assistant/message" => data.get("usage"),
+        "assistant/attempt" => None,
+        _ => return None,
+    };
+    let usage = settled_usage.or_else(|| {
+        data["stream"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|record| record["type"] == "chunk" && record["chunk"]["type"] == "usage")
+            .and_then(|record| record["chunk"].get("usage"))
+    })?;
+    let mut input_tokens = usage["inputTokens"].as_u64()?;
+    for field in ["cacheReadTokens", "cacheWriteTokens"] {
+        if let Some(count) = usage.get(field) {
+            input_tokens = input_tokens.checked_add(count.as_u64()?)?;
+        }
+    }
+    Some(ConversationEvent::UsageUpdated {
+        input_tokens,
+        output_tokens: usage["outputTokens"].as_u64()?,
+    })
 }
 
 fn turn_end_reason(data: &Value) -> crate::conversation::TurnEndReason {
