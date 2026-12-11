@@ -45,8 +45,9 @@ use crate::{
     history_worker::{HistoryReply, HistoryRequest, HistoryWorker},
     host_control::{ControlServer, RescueDelivery, RescuePrompt},
     owner::{
-        ClaudeForkRebuild, DshLaunch, HandoffOperation, HandoffPhase, HandoffPreviewKey,
-        HandoffSource, LaunchActivity, OwnerEvent, ShellOwner, build_handoff_from_snapshot,
+        ClaudeForkRebuild, DshLaunch, HANDOFF_FORK_COMMAND, HANDOFF_FORK_KEY_PREFIX,
+        HandoffOperation, HandoffPhase, HandoffPreviewKey, HandoffSource, LaunchActivity,
+        OwnerEvent, ShellOwner, build_handoff_from_snapshot,
     },
     protocol::{
         ClaudeModelCatalogReply, ClaudeModelCatalogResult, ClaudeModelPreferencesReply,
@@ -6322,6 +6323,9 @@ fn run_writable_domain(
                                 result["operationId"] = json!(operation_id);
                                 result["phase"] = json!(HandoffPhase::CardCreated);
                             }
+                            if pending.native_resume {
+                                result["nativeResume"] = json!(true);
+                            }
                             send.send_blocking(wiring_result(
                                 "rescueSessionCreated",
                                 request_id,
@@ -6332,22 +6336,28 @@ fn run_writable_domain(
                                 .context("Rescue card has no workspace")?
                                 .to_owned();
                             if let Err(error) = checks.request(owner, &workspace_id) {
-                                send.send_blocking(Event::Diagnostic(format!(
-                                    "Rescue workspace validation: {error:#}"
-                                )))?;
-                            } else {
+                                let message = format!("Rescue workspace validation: {error:#}");
+                                if pending.native_resume {
+                                    let failure = report_session_launch_failure(
+                                        owner, send, &pending.prompt.session, false, false, message,
+                                    )?;
+                                    failed_launches.insert(pending.prompt.session.clone(), failure);
+                                } else {
+                                    send.send_blocking(Event::Diagnostic(message))?;
+                                }
+                            } else if !pending.native_resume
+                                || owner.can_launch_provider(&pending.prompt.session)
+                            {
                                 failed_launches.remove(&pending.prompt.session);
-                                launch_retries.insert(
-                                    pending.prompt.session.clone(),
-                                    LaunchRetry {
+                                launch_retries.entry(pending.prompt.session.clone())
+                                    .or_insert(LaunchRetry {
                                         activity: LaunchActivity::Record,
                                         workspace_id,
                                         recovering: false,
                                         validated: false,
                                         fresh_codex: false,
                                         claude_rebuild: None,
-                                    },
-                                );
+                                    });
                             }
                             graph_dirty = true;
                         }
@@ -7115,9 +7125,17 @@ fn run_writable_domain(
                     bytes,
                     defer_ordering,
                 } => {
-                    if let Some(pending) = rescues
-                        .values_mut()
-                        .find(|pending| pending.prompt.session == session_id)
+                    // Navigating the Codex startup dialog is separate from
+                    // composing the first message in the new conversation.
+                    let trust_navigation = owner.codex_handoff_waiting_for_trust(&session_id)
+                        && matches!(
+                            bytes.as_slice(),
+                            b"\r" | b"\n" | b"\x1b" | b"\x1b[A" | b"\x1b[B" | b"\x1bOA" | b"\x1bOB"
+                        );
+                    if !trust_navigation
+                        && let Some(pending) = rescues
+                            .values_mut()
+                            .find(|pending| pending.prompt.session == session_id)
                     {
                         pending.prompt.yield_to_user_input();
                     }
@@ -9328,14 +9346,21 @@ fn run_writable_domain(
             let has_worker = owner.has_shell_worker(&prompt.session);
             let failed = failed_launches.contains_key(&prompt.session)
                 || (!has_worker && !launch_retries.contains_key(&prompt.session));
-            let known_unsent =
-                pending.operation_id.is_some() && failed && !has_worker && prompt.needs_launch();
+            let known_unsent = pending.operation_id.is_some() && failed
+                && if pending.native_resume {
+                    prompt.may_retry_launch()
+                } else {
+                    !has_worker && prompt.needs_launch()
+                };
             if let Some(delivery) = prompt.poll(owner, failed, Instant::now(), self::now()) {
                 let mut result = rescue_card_result(&pending.created, &prompt.session);
-                result["refreshed"] = json!(pending.brief_id.is_none());
+                result["refreshed"] = json!(!pending.native_resume && pending.brief_id.is_none());
+                if pending.native_resume {
+                    result["nativeResume"] = json!(true);
+                }
                 let phase = match delivery {
                     RescueDelivery::Delivered => HandoffPhase::Delivered,
-                    RescueDelivery::ClipboardFallback
+                    RescueDelivery::ClipboardFallback | RescueDelivery::NotSent
                         if known_unsent
                             && owner
                                 .release_unsent_handoff(&prompt.session)
@@ -9344,6 +9369,7 @@ fn run_writable_domain(
                         HandoffPhase::CardCreated
                     }
                     RescueDelivery::ClipboardFallback => HandoffPhase::Uncertain,
+                    RescueDelivery::NotSent => HandoffPhase::NotSent,
                 };
                 if let Some(operation_id) = &pending.operation_id {
                     if let Some(operation) = owner.handoff_operations.get_mut(operation_id) {
@@ -12815,12 +12841,15 @@ fn canvas_messages() -> CanvasMessages<'static> {
         detached_session_must_return: "独立窗口中的会话需要先回到原会话列表",
     }
 }
+#[derive(Clone)]
 pub(crate) struct HandoffSubmission<'a> {
     request_id: u64,
     key: HandoffPreviewKey,
     brief_id: Option<&'a str>,
     operation_id: Option<&'a str>,
     origin_canvas_id: Option<&'a str>,
+    resume_native: bool,
+    native_supplement: Option<&'a str>,
 }
 
 impl<'a> HandoffSubmission<'a> {
@@ -12834,6 +12863,7 @@ impl<'a> HandoffSubmission<'a> {
             brief_id,
             operation_id,
             origin_canvas_id,
+            resume_native,
         ) = match command {
             Command::RescueSessionWithHandoff {
                 request_id,
@@ -12849,6 +12879,7 @@ impl<'a> HandoffSubmission<'a> {
                 None,
                 None,
                 None,
+                false,
             ),
             Command::SubmitHandoffPreview {
                 request_id,
@@ -12859,7 +12890,7 @@ impl<'a> HandoffSubmission<'a> {
                 brief_id,
                 operation_id,
                 origin_canvas_id,
-                resume_native: _,
+                resume_native,
             } => (
                 request_id,
                 session_id,
@@ -12869,6 +12900,7 @@ impl<'a> HandoffSubmission<'a> {
                 brief_id.as_deref(),
                 operation_id.as_deref(),
                 origin_canvas_id.as_deref(),
+                *resume_native,
             ),
             _ => return None,
         };
@@ -12884,18 +12916,23 @@ impl<'a> HandoffSubmission<'a> {
             brief_id,
             operation_id,
             origin_canvas_id,
+            resume_native,
+            native_supplement: supplement.as_deref().filter(|text| !text.trim().is_empty()),
         })
     }
 
-    fn command(&self, generation: &str, window: &str) -> CommandMetadata {
+    fn command(&self, generation: &str, window: &str, native: bool) -> CommandMetadata {
         use sha2::{Digest, Sha256};
-        let hash = json!({
+        let mut hash = json!({
             "sourceSessionId": self.key.session_id,
             "targetKind": self.key.target_kind,
             "supplement": self.key.supplement,
             "contentMode": self.key.content_mode,
             "originCanvasId": self.origin_canvas_id,
         });
+        if native {
+            hash["nativeSupplement"] = json!(self.native_supplement);
+        }
         let request_hash = if self.operation_id.is_some() {
             format!(
                 "{:x}:{}",
@@ -12921,6 +12958,12 @@ impl<'a> HandoffSubmission<'a> {
             correlation_id: None,
         }
     }
+
+    fn native_target(&self) -> Option<&str> {
+        self.key.target_kind.as_deref().filter(|target| {
+            self.resume_native && matches!(*target, "claude-code" | "codex")
+        })
+    }
 }
 
 pub(crate) struct PendingRescue {
@@ -12929,6 +12972,7 @@ pub(crate) struct PendingRescue {
     source: Option<HandoffSource>,
     operation_id: Option<String>,
     brief_id: Option<String>,
+    native_resume: bool,
 }
 
 pub(crate) enum RescueStart {
@@ -12945,6 +12989,150 @@ fn rescue_card_result(created: &Value, session: &str) -> Value {
     })
 }
 
+fn start_native_resume_handoff(
+    owner: &mut ShellOwner,
+    request: &HandoffSubmission<'_>,
+    target: &str,
+    generation: &str,
+    window_id: &str,
+    active_canvas: Option<&str>,
+) -> Result<RescueStart> {
+    let id = request
+        .operation_id
+        .context("Native handoff requires an operation ID")?;
+    let source = &request.key.session_id;
+    let mut command = request.command(generation, window_id, true);
+    command.command_type = HANDOFF_FORK_COMMAND.into();
+    let inputs_hash = command.request_hash.split(':').next().unwrap_or_default();
+    let created = if let Some((created, _)) = owner.handoff_creation_receipt(&command)? {
+        created
+    } else {
+        ensure!(
+            owner.handoff_in_main_window(source)?,
+            "Handoff is available in the main window"
+        );
+        let scene = request
+            .origin_canvas_id
+            .map(str::to_owned)
+            .or(owner.notification_scene_id(window_id, source)?)
+            .context("Source card has no canvas")?;
+        ensure!(
+            active_canvas == Some(scene.as_str()) && owner.handoff_in_canvas(source, &scene)?,
+            "The source canvas changed. Open the handoff again"
+        );
+        let binding = match owner.native_handoff_source_for_submission(source, target)? {
+            Ok(binding) => binding,
+            Err(reason) => {
+                let mut fallback = request.clone();
+                fallback.resume_native = false;
+                fallback.key.content_mode = HandoffContentMode::Brief;
+                fallback.brief_id = None;
+                let RescueStart::Reply(mut result) = start_handoff_submission(
+                    owner,
+                    &fallback,
+                    generation,
+                    window_id,
+                    active_canvas,
+                )?
+                else {
+                    unreachable!("handoff fallback requires a confirmed brief")
+                };
+                result["nativeResume"] = json!(false);
+                result["nativeResumeFallback"] = json!(true);
+                result["reason"] = json!(reason);
+                return Ok(RescueStart::Reply(result));
+            }
+        };
+        let origin = owner.session(source)?.context("Session does not exist")?;
+        let input = ForkSessionInput {
+            window_id: window_id.into(),
+            scene_id: scene,
+            source_session_id: source.clone(),
+            expected_binding_id: Some(binding.id),
+            placement: ForkPlacement::Peer,
+            name: format!("{} · 续", origin.provider_title.unwrap_or(origin.title)),
+            worktree_mode: ForkWorktreeMode::Current,
+            submission_key: format!("{HANDOFF_FORK_KEY_PREFIX}{id}"),
+            now: now(),
+        };
+        match owner.create_fork_child(&command, &input, &canvas_ids(), &canvas_messages()) {
+            Ok(result) => hierarchy::read_created_path(
+                owner.control_storage(),
+                result["sessionId"]
+                    .as_str()
+                    .context("Handoff fork has no session ID")?,
+            )?,
+            Err(error) => {
+                return Ok(RescueStart::Reply(json!({
+                    "operationId": id, "nativeResume": true, "phase": HandoffPhase::Failed,
+                    "reason": format!("{error:#}"),
+                })));
+            }
+        }
+    };
+    let session = created["session"]["id"]
+        .as_str()
+        .context("Handoff fork has no session ID")?;
+    let reply = |phase, reason: Option<String>| {
+        let mut result = rescue_card_result(&created, session);
+        result["operationId"] = json!(id);
+        result["nativeResume"] = json!(true);
+        result["phase"] = json!(phase);
+        result["delivery"] = json!(phase);
+        result["reason"] = json!(reason);
+        RescueStart::Reply(result)
+    };
+    let phase = owner
+        .handoff_operations
+        .get(id)
+        .filter(|operation| operation.target_session_id.as_deref() == Some(session))
+        .map_or_else(
+            || owner.handoff_delivery_receipt(session),
+            |operation| Ok(operation.phase),
+        )?;
+    if phase != HandoffPhase::CardCreated {
+        return Ok(reply(phase, None));
+    }
+    match owner.handoff_fork_state(session)?.as_deref() {
+        Some("pending") => {}
+        Some("failed") => {
+            let retry = metadata("hierarchy.retry-fork", &json!({"sessionId": session}));
+            if let Err(error) = owner.retry_fork(&retry, window_id, session, now()) {
+                return Ok(reply(HandoffPhase::CardCreated, Some(format!("{error:#}"))));
+            }
+        }
+        // A previous launch may have taken user input without this operation's reservation.
+        _ => return Ok(reply(HandoffPhase::NotSent, None)),
+    }
+    let text = request
+        .native_supplement
+        .unwrap_or("接着上一段继续；先说你停在哪，有活就干，完成就说完成并等我指令。")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let prompt = match RescuePrompt::native(owner, session.into(), text, now()) {
+        Ok(prompt) => prompt,
+        Err(error) => return Ok(reply(HandoffPhase::CardCreated, Some(format!("{error:#}")))),
+    };
+    owner.handoff_operations.insert(
+        id.into(),
+        HandoffOperation {
+            request_hash: inputs_hash.into(),
+            brief_id: None,
+            phase: HandoffPhase::Delivering,
+            target_session_id: Some(session.into()),
+            created_at: Instant::now(),
+        },
+    );
+    Ok(RescueStart::Pending(PendingRescue {
+        created,
+        prompt,
+        source: None,
+        operation_id: Some(id.into()),
+        brief_id: None,
+        native_resume: true,
+    }))
+}
+
 pub(crate) fn start_handoff_submission(
     owner: &mut ShellOwner,
     request: &HandoffSubmission<'_>,
@@ -12959,7 +13147,27 @@ pub(crate) fn start_handoff_submission(
             "Invalid handoff operation ID"
         );
     }
-    let command = request.command(generation, window_id);
+    let clock = Instant::now();
+    owner.handoff_operations.retain(|_, operation| {
+        operation.phase == HandoffPhase::Delivering
+            || clock.duration_since(operation.created_at) < Duration::from_secs(600)
+    });
+    if let Some(target) = request.native_target()
+        && (target == "claude-code"
+            || owner
+                .session(source)?
+                .is_some_and(|session| session.kind == target))
+    {
+        return start_native_resume_handoff(
+            owner,
+            request,
+            target,
+            generation,
+            window_id,
+            active_canvas,
+        );
+    }
+    let command = request.command(generation, window_id, false);
     let existing_card = owner.handoff_creation_receipt(&command)?;
     let inputs_hash = command.request_hash.split(':').next().unwrap_or_default();
     if let (Some(id), Some((created, created_brief_id))) = (request.operation_id, &existing_card) {
@@ -13006,11 +13214,6 @@ pub(crate) fn start_handoff_submission(
             "The source canvas changed. Open the handoff again"
         );
     }
-    let clock = Instant::now();
-    owner.handoff_operations.retain(|_, operation| {
-        operation.phase == HandoffPhase::Delivering
-            || clock.duration_since(operation.created_at) < Duration::from_secs(600)
-    });
     if let Some(id) = request.operation_id
         && let Some(operation) = owner.handoff_operations.get(id)
     {
@@ -13155,6 +13358,7 @@ pub(crate) fn start_handoff_submission(
         source: Some(handoff_source),
         operation_id: request.operation_id.map(str::to_owned),
         brief_id: brief.brief_id,
+        native_resume: false,
     }))
 }
 
@@ -13181,6 +13385,8 @@ pub(crate) fn start_context_rescue(
         brief_id: None,
         operation_id: None,
         origin_canvas_id: None,
+        resume_native: false,
+        native_supplement: None,
     };
     match start_handoff_submission(owner, &request, generation, window_id, None)? {
         RescueStart::Pending(pending) => Ok(Some((

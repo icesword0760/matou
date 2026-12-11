@@ -1,7 +1,7 @@
 //! Visible GPUI probe for cache heat, warming, and handoff using isolated fixtures.
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use matou_native_desktop::{
-    assets, macos, recovery_water_view, rename_input, tab_dialog_style, workspace_drag,
+    assets, macos, recovery_water_view, skin_engine, tab_dialog_style, workspace_drag,
 };
 
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -13,6 +13,9 @@ mod history_view;
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "../src/provider_settings.rs"]
 mod provider_settings;
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[path = "../src/rename_input.rs"]
+mod rename_input;
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[path = "support/runtime_probe.rs"]
 mod runtime_bridge;
@@ -69,6 +72,7 @@ mod workspace {
     struct Fixture {
         relay: bool,
         relay_source: bool,
+        codex_handoff: bool,
         warm_used: u64,
         warm_hit: bool,
         warm_attempts: u64,
@@ -110,7 +114,10 @@ mod workspace {
                 .filter(|id| *id != RELAY || self.relay)
                 .map(|id| {
                     let mut node = json!({
-                        "sessionId":id, "currentMode":"claude-code", "title":title(id),
+                        "sessionId":id, "currentMode":if self.codex_handoff && matches!(id, B | RELAY) {
+                            "codex"
+                        } else { "claude-code" },
+                        "title":if self.codex_handoff && id == RELAY { "排查构建问题 · 续" } else { title(id) },
                         "workStatus":"idle", "permissionMode":"default", "terminalActive":true,
                     });
                     if id != RELAY {
@@ -149,7 +156,8 @@ mod workspace {
             Event::Navigation {
                 hierarchy: serde_json::from_value(json!({
                     "workspace":workspace, "task":task, "scene":scene,
-                    "session":{"id":focused,"taskId":"task","executionContextId":"local","kind":"claude-code",
+                    "session":{"id":focused,"taskId":"task","executionContextId":"local",
+                        "kind":if self.codex_handoff && matches!(focused, B | RELAY) { "codex" } else { "claude-code" },
                         "status":"active","title":title(focused),"cwd":".","createdAt":0,"updatedAt":0,
                         "lastActivityAt":0,"version":1},
                     "navigation":{"windowId":"context-rescue-probe","activeWorkspaceId":"workspace",
@@ -503,10 +511,44 @@ mod workspace {
         );
     }
 
+    async fn verify_codex_handoff(
+        handle: WindowHandle<Workspace>,
+        cx: &mut AsyncApp,
+        output: Option<&std::path::Path>,
+    ) {
+        wait_for(handle, cx, "handoff", true).await;
+        click(handle, cx, "handoff");
+        wait_for(handle, cx, "footer-handoff-target-codex", true).await;
+        click(handle, cx, "footer-handoff-target-codex");
+        wait_for(handle, cx, "footer-handoff-mode-brief", false).await;
+        handle
+            .update(cx, |view, window, cx| {
+                let handoff = view.handoff_menu(window).unwrap();
+                assert!(handoff.native_resume());
+                handoff.supplement.update(cx, |editor, cx| {
+                    editor.replace_text_in_range(None, "请继续检查刚才的构建结果。", window, cx);
+                });
+            })
+            .unwrap();
+        let bounds = draw(handle, cx);
+        assert!(
+            !bounds
+                .keys()
+                .any(|key| key.starts_with("footer-handoff-mode-"))
+        );
+        assert!(bounds.contains_key("footer-handoff-copy"));
+        capture(handle, cx, output, "codex-handoff-native").await;
+        click(handle, cx, "footer-handoff-submit");
+        wait_for(handle, cx, "footer-handoff-open-target", true).await;
+        capture(handle, cx, output, "codex-handoff-waiting").await;
+        println!("Codex native handoff opened and submitted through the desktop footer");
+    }
+
     pub(super) fn run() {
         let output = std::env::var_os("MATOU_CONTEXT_CACHE_OUTPUT").map(PathBuf::from);
+        let codex_handoff = std::env::var_os("MATOU_CODEX_HANDOFF_VERIFY").is_some();
         let verify_mode =
-            output.is_some() || std::env::var_os("MATOU_CONTEXT_CACHE_VERIFY").is_some();
+            codex_handoff || output.is_some() || std::env::var_os("MATOU_CONTEXT_CACHE_VERIFY").is_some();
         let theme = match std::env::var("MATOU_CONTEXT_CACHE_THEME").as_deref() {
             Ok("dark") => ThemePreference::Dark,
             _ => ThemePreference::Light,
@@ -521,7 +563,8 @@ mod workspace {
         Application::new().with_assets(NativeAssets).run(move |cx| {
             let (commands, sink) = crate::runtime_bridge::probe_channel();
             let (send, events) = async_channel::unbounded();
-            let mut fixture = Fixture::default();
+            let mut fixture = Fixture { codex_handoff, ..Fixture::default() };
+            let initial = if codex_handoff { B } else { A };
             let bounds = Bounds::centered(None, size(px(1420.), px(820.)), cx);
             let handle = cx.open_window(
                 WindowOptions {
@@ -542,7 +585,7 @@ mod workspace {
                 view.runtime_generation = 1;
                 view.transport_connected = true;
                 view.domain_ready = true;
-                let event = fixture.navigation(A);
+                let event = fixture.navigation(initial);
                 if let Event::Navigation { hierarchy, .. } = &event {
                     view.apply_workspaces(hierarchy.workspace.clone().into_iter().collect(), cx);
                     view.apply_tasks(hierarchy.task.clone().into_iter().collect(), cx);
@@ -557,7 +600,7 @@ mod workspace {
             cx.activate(true);
             println!("context-rescue-probe: visible");
             cx.spawn(async move |cx| {
-                let mut focused = A.to_owned();
+                let mut focused = initial.to_owned();
                 let mut sequence = 0;
                 loop {
                     while let Ok(command) = sink.try_recv() {
@@ -565,7 +608,10 @@ mod workspace {
                             Command::GetAgentHud { request_id, session_id, .. } => Event::Graph(json!({
                                 "type":"agentHudResult", "requestId":request_id,
                                 "result":{"hud":{
-                                    "model":"Claude Opus", "contextPercent": match session_id.as_str() { RELAY => 1, C => 90, _ => 67 },
+                                    "model":if fixture.codex_handoff && matches!(session_id.as_str(), B | RELAY) {
+                                        "gpt-5.4"
+                                    } else { "Claude Opus" },
+                                    "contextPercent": match session_id.as_str() { RELAY => 1, C => 90, _ => 67 },
                                     "contextWindowSize":872000, "contextUsedTokens":fixture.cache(&session_id)["usedTokens"],
                                     "taskStatus":"idle", "contextGuard":{
                                         "cache":fixture.cache(&session_id),
@@ -590,21 +636,43 @@ mod workspace {
                                         "reason":if fixture.warm_hit { "" } else { "cache-missed" }}
                                 }))
                             }
-                            Command::GetSessionHandoffBrief { request_id, session_id, target_kind, supplement } => {
+                            Command::GetHandoffCapabilities { request_id, .. } => Event::Graph(json!({
+                                "type":"handoffCapabilitiesResult", "requestId":request_id,
+                                "result":{"nativeResume":fixture.codex_handoff,"fullTranscript":true}
+                            })),
+                            Command::GetSessionHandoffBrief { request_id, session_id, target_kind, supplement, .. } => {
                                 assert_eq!(session_id, B);
                                 let target = target_kind.unwrap_or_else(|| "codex".to_owned());
                                 let supplement = supplement.unwrap_or_default();
                                 Event::Graph(json!({
                                     "type":"sessionHandoffBriefResult", "requestId":request_id,
                                     "result":{
-                                        "sessionId":B, "sourceKind":"claude-code", "targetKind":target,
+                                        "sessionId":B, "sourceKind":if fixture.codex_handoff { "codex" } else { "claude-code" }, "targetKind":target,
                                         "sourceSessionId":B, "turnCount":8, "includedTurns":6,
                                         "modifiedFileCount":3, "recentToolCount":5, "estimatedChars":6200,
                                         "contextPercent":67, "sourceBusy":false,
                                         "gitSnapshotTimedOut":false, "transcriptUnavailable":false,
-                                        "redactionCount":1, "warnings":[],
+                                        "redactionCount":1, "warnings":[], "contentMode":"brief", "briefId":"probe-brief",
                                         "markdown":format!("# 交接当前现场\n\n目标 Agent：{target}\n\n{}", supplement)
                                     }
+                                }))
+                            }
+                            Command::SubmitHandoffPreview {
+                                request_id, session_id, target_kind, supplement, brief_id,
+                                operation_id, resume_native, ..
+                            } if fixture.codex_handoff => {
+                                assert_eq!(session_id, B);
+                                assert_eq!(target_kind.as_deref(), Some("codex"));
+                                assert_eq!(supplement.as_deref(), Some("请继续检查刚才的构建结果。"));
+                                assert!(resume_native && brief_id.is_none());
+                                fixture.relay = true;
+                                let _ = send.send(BridgeEvent::Runtime {
+                                    generation: 1, event: Event::Graph(fixture.graph(&focused)),
+                                }).await;
+                                Event::Graph(json!({
+                                    "type":"rescueSessionCreated", "requestId":request_id,
+                                    "result":{"sceneId":"main","sessionId":RELAY,"phase":"cardCreated",
+                                        "operationId":operation_id, "nativeResume":true}
                                 }))
                             }
                             Command::RescueSessionWithHandoff { request_id, session_id, .. } => {
@@ -657,7 +725,11 @@ mod workspace {
             }).detach();
             if verify_mode {
                 cx.spawn(async move |cx| {
-                    verify(handle, cx, output.as_deref()).await;
+                    if codex_handoff {
+                        verify_codex_handoff(handle, cx, output.as_deref()).await;
+                    } else {
+                        verify(handle, cx, output.as_deref()).await;
+                    }
                     cx.update(|cx| cx.quit()).unwrap();
                 }).detach();
             }

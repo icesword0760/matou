@@ -41,6 +41,7 @@ impl FooterMenu {
 }
 
 pub(super) struct HandoffMenu {
+    pub(super) source_kind: String,
     pub(super) target_kind: String,
     pub(super) supplement: Entity<RenameInput>,
     pub(super) content_mode: HandoffContentMode,
@@ -102,6 +103,7 @@ pub(super) enum HandoffPhase {
     Submitting,
     Delivering,
     CardCreated,
+    NotSent,
     Uncertain,
     Failed,
 }
@@ -111,9 +113,28 @@ pub(super) struct HandoffOperation {
     pub(super) request_id: Option<u64>,
     pub(super) phase: HandoffPhase,
     pub(super) target: Option<(String, String)>,
+    pub(super) native_resume: bool,
+    pub(super) inputs: HandoffInputs,
+}
+
+impl HandoffOperation {
+    pub(super) fn waits_for_codex_startup(&self) -> bool {
+        self.native_resume && self.inputs.target_kind == "codex" && self.target.is_some()
+    }
 }
 
 impl HandoffMenu {
+    pub(super) fn native_resume(&self) -> bool {
+        self.operation.as_ref().map_or_else(
+            || {
+                self.target_kind == self.source_kind
+                    && matches!(self.target_kind.as_str(), "claude-code" | "codex")
+                    && self.capabilities["nativeResume"] == true
+            },
+            |op| op.native_resume,
+        )
+    }
+
     pub(super) fn inputs(
         &self,
         locale: InterfaceLocale,
@@ -171,17 +192,27 @@ impl HandoffMenu {
     }
 
     pub(super) fn update_capabilities(&mut self, capabilities: &Value) -> bool {
+        let was_native = self.native_resume();
         self.capabilities = capabilities.clone();
-        if self.content_mode == HandoffContentMode::Full
-            && capabilities["fullTranscript"] == false
+        if !self.native_resume()
+            && (was_native
+                || (self.content_mode == HandoffContentMode::Full
+                    && capabilities["fullTranscript"] == false))
             && !self.editing_locked()
         {
+            self.mode_fell_back = !was_native;
             self.content_mode = HandoffContentMode::Brief;
-            self.mode_fell_back = true;
             true
         } else {
-            false
+            was_native != self.native_resume()
         }
+    }
+
+    pub(super) fn update_brief_capabilities(&mut self, capabilities: &Value) -> bool {
+        let mut current = self.capabilities.clone();
+        current["fullTranscript"] = capabilities["fullTranscript"].clone();
+        current["fullTranscriptReason"] = capabilities["fullTranscriptReason"].clone();
+        self.update_capabilities(&current)
     }
 
     pub(super) fn clear_brief_request(&mut self) {
@@ -917,6 +948,7 @@ impl Workspace {
                 }
             });
         HandoffMenu {
+            source_kind: source.unwrap_or("claude-code").into(),
             target_kind: target_kind.into(),
             supplement,
             content_mode: cx.default_global::<HandoffMemory>().mode,
@@ -951,7 +983,7 @@ impl Workspace {
             .as_mut()
     }
 
-    fn request_handoff_capabilities(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn request_handoff_capabilities(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(session_id) = self
             .footer_popovers
             .get(&window.window_handle())
@@ -990,6 +1022,9 @@ impl Workspace {
         let Some(handoff) = popup.handoff.as_ref() else {
             return;
         };
+        if handoff.native_resume() {
+            return;
+        }
         let Some(inputs) = handoff.inputs(self.locale, self.runtime_generation, cx) else {
             return;
         };
@@ -1079,7 +1114,7 @@ impl Workspace {
         handoff.operation = None;
         handoff.error = None;
         handoff.needs_confirmation = false;
-        if !handoff.supplement.read(cx).composing() {
+        if !handoff.native_resume() && !handoff.supplement.read(cx).composing() {
             handoff.brief_debounce = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(220))

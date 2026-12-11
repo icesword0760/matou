@@ -15,6 +15,7 @@ use matou_native_core::{
     backup::{BackupService, CLEAN_EXIT_BACKUP_TIMEOUT},
     context_optimizer_config::{ContextOptimizerConfig, ContextOptimizerSnapshot},
     dispatch_roles::{DispatchRolesStore, format_roles_markdown},
+    fork_source::{self, ForkBinding},
     git_repo::{self, Head},
     hierarchy::{
         self, HierarchyIds, HierarchyResult, Scene, Session as StoredSession, Task, Workspace,
@@ -229,6 +230,7 @@ struct RunHook {
     antigravity: Option<AntigravityObservation>,
     dsh_pending: Vec<(Scope, Value)>,
     fork: Option<(String, CodexForkAuthority)>,
+    codex_handoff: Option<CodexHandoffStartup>,
     codex_fork_ready: bool,
     dsh_status: Option<DshWorkStatus>,
     claude_projects: Option<PathBuf>,
@@ -239,6 +241,57 @@ struct RunHook {
     claude_transcript_poll: Option<Instant>,
     claude_observed_title: Option<String>,
     permission_identity_error: Option<String>,
+}
+
+#[derive(Default)]
+struct CodexHandoffStartup {
+    output_tail: String,
+    waiting_for_trust: bool,
+    rollout_hint: Option<(String, Instant)>,
+    confirmed: bool,
+}
+
+impl CodexHandoffStartup {
+    fn observe_output(&mut self, data: &str) -> bool {
+        if self.confirmed {
+            return false;
+        }
+        static TITLE_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"\x1b\](?:0|2);([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{4,12})(?:\.\.\.|…)?(?:\x07|\x1b\\)",
+            ).expect("Codex terminal title pattern")
+        });
+        static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("terminal CSI pattern")
+        });
+        let recent = &mut self.output_tail;
+        recent.push_str(data);
+        let keep = recent.ceil_char_boundary(recent.len().saturating_sub(8192));
+        recent.drain(..keep);
+        if let Some(capture) = TITLE_ID.captures(recent) {
+            let prefix = &capture[1];
+            if self.rollout_hint.as_ref().is_none_or(|(previous, _)| previous != prefix) {
+                self.rollout_hint = Some((prefix.to_owned(), Instant::now()));
+            }
+            recent.clear();
+            return std::mem::take(&mut self.waiting_for_trust);
+        }
+        if self.waiting_for_trust {
+            return false;
+        }
+        let plain = ANSI.replace_all(recent, "");
+        let compact = plain
+            .split(|ch: char| ch.is_control() || ch.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("trustthisfolder?")
+            && compact.contains("trustandcontinue")
+            && (compact.contains("openrestricted") || compact.contains("backtoagentcommandcenter"))
+        {
+            self.waiting_for_trust = true;
+        }
+        false
+    }
 }
 
 impl RunHook {
@@ -828,6 +881,7 @@ pub(crate) enum HandoffPhase {
     CardCreated,
     Delivering,
     Delivered,
+    NotSent,
     Uncertain,
     Failed,
 }
@@ -839,6 +893,9 @@ pub(crate) struct HandoffOperation {
     pub target_session_id: Option<String>,
     pub created_at: Instant,
 }
+
+pub(crate) const HANDOFF_FORK_KEY_PREFIX: &str = "handoff:";
+pub(crate) const HANDOFF_FORK_COMMAND: &str = "hierarchy.fork-session.handoff";
 
 #[derive(Clone)]
 pub(crate) struct HandoffSnapshot {
@@ -1244,6 +1301,16 @@ impl ShellOwner {
         let record = self
             .pending_codex_fork(session_id)?
             .context("Codex Fork intent unavailable")?;
+        let handoff = record.submission_key.starts_with(HANDOFF_FORK_KEY_PREFIX);
+        if handoff {
+            let binding = self
+                .native_handoff_source_for_submission(&record.source_session_id, "codex")?
+                .map_err(|reason| anyhow::anyhow!("Codex handoff cannot fork the source: {reason}"))?;
+            ensure!(
+                binding.provider_session_id == record.source_provider_session_id,
+                "The Codex handoff source conversation changed"
+            );
+        }
         let identity = ForkIdentity {
             operation_id: record.operation_id,
             submission_key: record.submission_key.clone(),
@@ -1357,6 +1424,15 @@ impl ShellOwner {
                 |binding, lease| save(ForkStage::RestoringProvider, lease, Some(binding)),
             )?;
         let mut launch = prepared.launch;
+        if handoff {
+            // Recent Codex builds defer SessionStart until the first user turn.
+            // Its terminal title identifies the thread before that first turn.
+            let fork = launch.argv.len() - 2;
+            launch.argv.splice(
+                fork..fork,
+                ["-c".into(), r#"tui.terminal_title=["thread-id"]"#.into()],
+            );
+        }
         let stored = self
             .session(session_id)?
             .context("Codex Fork child unavailable")?;
@@ -1885,26 +1961,110 @@ impl ShellOwner {
         session_id: &str,
         path: Option<&Path>,
     ) -> Result<HandoffCapabilities> {
-        use matou_native_core::fork_source;
         let mut capabilities = HandoffCapabilities::for_path(path);
-        let source = fork_source::current(&self.connection, session_id)?;
-        capabilities.native_resume_reason = match source {
-            None => Some("source-unavailable"),
-            Some((kind, _, status, binding)) => {
-                if !matches!(kind.as_str(), "claude-code" | "codex") {
-                    Some("unsupported-provider")
-                } else if self.pending_claude_fork(session_id)?.is_some() {
-                    Some("restoring")
-                } else if matches!(status.as_str(), "running" | "starting" | "needs-input") {
-                    Some("source-busy")
-                } else if fork_source::disabled_reason(&kind, &status, binding.as_ref()).is_some() {
-                    Some("source-not-ready")
-                } else {
-                    Some("handoff-brief-only")
-                }
-            }
-        };
+        let source = self.native_handoff_source(session_id, None)?;
+        capabilities.native_resume = source.is_ok();
+        capabilities.native_resume_reason = source.err();
         Ok(capabilities)
+    }
+
+    fn native_handoff_source(
+        &self,
+        session_id: &str,
+        target: Option<&str>,
+    ) -> Result<std::result::Result<ForkBinding, &'static str>> {
+        let Some((kind, cwd, status, binding)) =
+            fork_source::current(&self.connection, session_id)?
+        else {
+            return Ok(Err("source-unavailable"));
+        };
+        if !matches!(kind.as_str(), "claude-code" | "codex") {
+            return Ok(Err("unsupported-provider"));
+        }
+        if target.is_some_and(|target| target != kind) {
+            return Ok(Err("handoff-brief-only"));
+        }
+        let live = self.shells.get(session_id).filter(|shell| !shell.ended);
+        let pending_fork = if kind == "codex" {
+            self.pending_codex_fork(session_id)?.is_some()
+        } else {
+            self.pending_claude_fork(session_id)?.is_some()
+        };
+        if pending_fork
+            || binding
+                .as_ref()
+                .is_some_and(|binding| binding.restore_state == "restoring")
+            || live.is_some_and(|shell| shell.provider_startup_pending || shell.retiring)
+        {
+            return Ok(Err("restoring"));
+        }
+        if matches!(status.as_str(), "starting" | "running" | "needs-input") {
+            return Ok(Err("source-busy"));
+        }
+        let Some(binding) = binding else {
+            return Ok(Err("no-fork-binding"));
+        };
+        if fork_source::disabled_reason(&kind, &status, Some(&binding)).is_some()
+            || !Path::new(&cwd).is_dir()
+        {
+            return Ok(Err("source-not-ready"));
+        }
+        if let Some(shell) = live {
+            let Some(hook) = &shell.hook else {
+                return Ok(Err("source-boundary-unknown"));
+            };
+            if shell.worker.is_finished()
+                || hook
+                    .last_observation
+                    .as_ref()
+                    .and_then(|event| event.identity.as_deref())
+                    != Some(binding.provider_session_id.as_str())
+            {
+                return Ok(Err("source-boundary-unknown"));
+            }
+            let hud = hook.hud.snapshot(now() as f64);
+            if hook.context_guard.has_active_tool()
+                || RunHook::awaiting_user(hook.context_tools(&hud))
+                || matches!(
+                    hud.task_status,
+                    TaskStatus::Running | TaskStatus::NeedsInput
+                )
+            {
+                return Ok(Err("source-busy"));
+            }
+        }
+        if !matches!(status.as_str(), "idle" | "exited" | "interrupted" | "error") {
+            return Ok(Err("source-boundary-unknown"));
+        }
+        if kind == "codex" {
+            let history_available = if let Some(shell) = live {
+                shell
+                    .hook
+                    .as_ref()
+                    .and_then(|hook| hook.codex.as_ref())
+                    .and_then(|codex| codex.transcript_path())
+                    .is_some_and(|path| path.is_file())
+            } else {
+                self.codex_session_root().is_some_and(|root| {
+                    crate::codex_catalog::Catalog::new(Some(root))
+                        .load(&cwd, &binding.provider_session_id)
+                        .is_ok()
+                })
+            };
+            if !history_available {
+                return Ok(Err("source-not-ready"));
+            }
+        }
+        Ok(Ok(binding))
+    }
+
+    pub(crate) fn native_handoff_source_for_submission(
+        &mut self,
+        session_id: &str,
+        target: &str,
+    ) -> Result<std::result::Result<ForkBinding, &'static str>> {
+        self.flush_handoff_source_hooks(session_id, target);
+        self.native_handoff_source(session_id, Some(target))
     }
 
     pub(crate) fn prepare_session_handoff(
@@ -1973,10 +2133,15 @@ impl ShellOwner {
                     "Handoff operation ID was used with different inputs"
                 );
                 let response: Value = serde_json::from_str(&response)?;
-                Ok((
-                    response["created"].clone(),
-                    (!brief_id.is_empty()).then(|| brief_id.into()),
-                ))
+                let created = if command.command_type == HANDOFF_FORK_COMMAND {
+                    hierarchy::read_created_path(
+                        &self.connection,
+                        response["sessionId"].as_str().context("Handoff fork has no session ID")?,
+                    )?
+                } else {
+                    response["created"].clone()
+                };
+                Ok((created, (!brief_id.is_empty()).then(|| brief_id.into())))
             })
             .transpose()
     }
@@ -2000,6 +2165,7 @@ impl ShellOwner {
         Ok(match state.as_deref() {
             None => HandoffPhase::CardCreated,
             Some("completed") => HandoffPhase::Delivered,
+            Some("unsent") => HandoffPhase::NotSent,
             // A previous owner may have written part or all of the prompt.
             Some(_) => HandoffPhase::Uncertain,
         })
@@ -2010,12 +2176,22 @@ impl ShellOwner {
     pub(crate) fn release_unsent_handoff(&self, session_id: &str) -> Result<bool> {
         Ok(self.connection.execute(
             "DELETE FROM command_deduplication WHERE command_id = ?
-             AND command_type = 'rescue.prompt.delivery' AND response_json = ?",
+             AND command_type = 'rescue.prompt.delivery' AND response_json IN (?, ?)",
             params![
                 format!("host-rescue-prompt:{session_id}"),
-                json!("uncertain").to_string()
+                json!("uncertain").to_string(),
+                json!("unsent").to_string()
             ],
         )? == 1)
+    }
+
+    pub(crate) fn handoff_fork_state(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self.connection.query_row(
+            "SELECT state FROM session_fork_intents WHERE session_id = ?
+             AND source_provider IN ('claude-code', 'codex')
+             AND substr(submission_key, 1, length(?2)) = ?2",
+            params![session_id, HANDOFF_FORK_KEY_PREFIX], |row| row.get(0),
+        ).optional()?)
     }
 
     fn session_source_busy(&self, session_id: &str, hook: &RunHook) -> bool {
@@ -2043,7 +2219,7 @@ impl ShellOwner {
         )
     }
 
-    pub(crate) fn rescue_terminal(&self, session_id: &str) -> Option<&str> {
+    pub(crate) fn rescue_terminal(&self, session_id: &str, native: bool) -> Option<&str> {
         let shell = self.shells.get(session_id)?;
         let hook = shell.hook.as_ref()?;
         if !shell.emitted_output
@@ -2053,7 +2229,46 @@ impl ShellOwner {
         {
             return None;
         }
+        if native {
+            let confirmed = match hook.profile {
+                LaunchProfile::ClaudeCode => hook.resume.as_ref().is_some_and(|resume| {
+                    resume.binding_id.is_none()
+                        && resume.expected_id.is_some()
+                        && resume.rebuild_parent.is_none()
+                }),
+                LaunchProfile::Codex => {
+                    hook.codex_handoff
+                        .as_ref()
+                        .is_some_and(|startup| startup.confirmed)
+                        && !hook.context_session_ended
+                }
+                _ => false,
+            };
+            if !confirmed {
+                return None;
+            }
+        }
         self.control_terminal(session_id).map(|(run, _)| run)
+    }
+
+    pub(crate) fn codex_handoff_waiting_for_trust(&self, session_id: &str) -> bool {
+        self.shells.get(session_id).is_some_and(|shell| {
+            !shell.ended
+                && !shell.retiring
+                && !shell.worker.is_finished()
+                && shell.hook.as_ref().is_some_and(|hook| {
+                    hook.codex_handoff
+                        .as_ref()
+                        .is_some_and(|startup| startup.waiting_for_trust)
+                })
+        })
+    }
+
+    pub(crate) fn is_codex_handoff_run(&self, session_id: &str) -> bool {
+        self.shells
+            .get(session_id)
+            .and_then(|shell| shell.hook.as_ref())
+            .is_some_and(|hook| hook.codex_handoff.is_some())
     }
 
     pub(crate) fn create_rescue_sibling(
@@ -2712,7 +2927,10 @@ impl ShellOwner {
         ids: &canvas::CanvasIds,
         messages: &canvas::CanvasMessages<'_>,
     ) -> Result<Value> {
-        self.flush_claude_hooks(&input.source_session_id);
+        // The native handoff checks idle status after flushing and before this transaction.
+        if command.command_type != HANDOFF_FORK_COMMAND {
+            self.flush_claude_hooks(&input.source_session_id);
+        }
         canvas::create_fork_child(
             &mut self.connection,
             command,
@@ -3693,11 +3911,15 @@ impl ShellOwner {
     }
 
     fn flush_claude_hooks(&mut self, session_id: &str) {
+        self.flush_handoff_source_hooks(session_id, "claude-code");
+    }
+
+    fn flush_handoff_source_hooks(&mut self, session_id: &str, provider: &str) {
         if !self
             .shells
             .get(session_id)
             .and_then(|shell| shell.hook.as_ref())
-            .is_some_and(|hook| hook.profile == LaunchProfile::ClaudeCode)
+            .is_some_and(|hook| hook.profile.kind() == provider)
         {
             return;
         }
@@ -4288,6 +4510,26 @@ impl ShellOwner {
             .pending_claude_fork(&session_id)?
             .filter(|fork| fork.source_id == source_id)
             .context("Fork launch no longer owns its pending operation")?;
+        let handoff_source: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT source_session_id FROM session_fork_intents
+             WHERE session_id = ? AND substr(submission_key, 1, length(?2)) = ?2",
+                params![session_id, HANDOFF_FORK_KEY_PREFIX],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(source) = handoff_source {
+            let binding = self
+                .native_handoff_source_for_submission(&source, "claude-code")?
+                .map_err(|reason| {
+                    anyhow::anyhow!("Claude handoff cannot fork the source: {reason}")
+                })?;
+            ensure!(
+                binding.provider_session_id == source_id,
+                "Claude handoff source changed"
+            );
+        }
         self.verify_fork_source(&fork)?;
         let monitor = ResumeMonitor::for_id(source_id);
         self.launch_claude_with_monitor(
@@ -5165,6 +5407,9 @@ impl ShellOwner {
                 dsh,
                 antigravity,
                 dsh_pending: Vec::new(),
+                codex_handoff: fork.as_ref()
+                    .filter(|(key, _)| key.starts_with(HANDOFF_FORK_KEY_PREFIX))
+                    .map(|_| CodexHandoffStartup::default()),
                 fork,
                 codex_fork_ready: false,
                 dsh_status: None,
@@ -5791,6 +6036,7 @@ impl ShellOwner {
         // Transcript reads can see output from hooks still queued in the next batch.
         self.poll_claude_transcripts(events, hooks_drained);
         self.poll_codex_titles(events);
+        self.poll_codex_handoff_identities(events);
         self.poll_antigravity_titles(events);
         self.poll_antigravity_transcripts();
         let expired_codex_forks = self
@@ -5800,6 +6046,7 @@ impl ShellOwner {
                 let hook = shell.hook.as_ref()?;
                 (!shell.ended
                     && !shell.retiring
+                    && !hook.codex_handoff.as_ref().is_some_and(|startup| startup.waiting_for_trust)
                     && hook
                         .deadline
                         .is_some_and(|deadline| deadline <= Instant::now()))
@@ -7311,6 +7558,22 @@ impl ShellOwner {
                 .unwrap_or_else(|| Path::new(""));
             let header = codex_fork_header(&rollout.1);
             if let Some(header) = &header {
+                if hook.codex_handoff.is_some()
+                    && let Some(parent) = header["forked_from_id"].as_str()
+                    && !canvas::native_codex_fork(&self.connection, &scope.session_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|fork| fork.source_provider_session_id.eq_ignore_ascii_case(parent))
+                {
+                    self.fail_codex_fork_run(
+                        &scope.session_id,
+                        &key,
+                        &authority,
+                        "Codex Fork rollout does not match the handoff source",
+                        events,
+                    );
+                    return;
+                }
                 let candidate = CodexForkCandidate {
                     provider_session_id: header["id"].as_str().unwrap_or_default(),
                     forked_from_id: header["forked_from_id"].as_str().unwrap_or_default(),
@@ -7365,6 +7628,12 @@ impl ShellOwner {
                     codex.confirm(Some(rollout), identity_text.clone());
                     hook.deadline = None;
                     hook.fork = None;
+                    if let Some(startup) = &mut hook.codex_handoff {
+                        *startup = CodexHandoffStartup { confirmed: true, ..Default::default() };
+                        hook.rescue_ready = shell.emitted_output
+                            && !shell.provider_startup_pending
+                            && !shell.worker.is_finished();
+                    }
                     observation.identity = Some(identity_text);
                     if let Some(raw) = observation.hud_payload.take() {
                         hook.hud.ingest_provider(&raw, now() as f64);
@@ -7611,6 +7880,100 @@ impl ShellOwner {
         if let Some((id, run, watch)) = next {
             self.codex_titles
                 .submit(watch.request(id.clone(), run.clone(), now));
+        }
+    }
+
+    fn poll_codex_handoff_identities(&mut self, events: &mut Vec<OwnerEvent>) {
+        let tick = Instant::now();
+        let mut ready = Vec::new();
+        for (session_id, shell) in &mut self.shells {
+            if shell.ended
+                || shell.retiring
+                || shell.provider_startup_pending
+                || shell.worker.is_finished()
+            {
+                continue;
+            }
+            let Some(hook) = &mut shell.hook else {
+                continue;
+            };
+            let Some((key, authority)) = &hook.fork else {
+                continue;
+            };
+            let Some((prefix, next_poll)) = hook
+                .codex_handoff
+                .as_mut()
+                .and_then(|startup| startup.rollout_hint.as_mut())
+            else {
+                continue;
+            };
+            if tick < *next_poll {
+                continue;
+            }
+            *next_poll = tick + Duration::from_secs(1);
+            let Some(home) = hook.codex.as_ref().and_then(|codex| codex.home()) else {
+                continue;
+            };
+            let Some((identity, path)) = codex_rollout_for_title(home, prefix) else {
+                continue;
+            };
+            let Some(header) = std::fs::File::open(&path)
+                .ok()
+                .and_then(|file| codex_fork_header(&file))
+            else {
+                continue;
+            };
+            let Some(cwd) = header["cwd"].as_str() else {
+                continue;
+            };
+            let Some(created_at) = timestamp_ms(&header["timestamp"]) else {
+                continue;
+            };
+            let candidate = CodexForkCandidate {
+                provider_session_id: header["id"].as_str().unwrap_or_default(),
+                forked_from_id: header["forked_from_id"].as_str().unwrap_or_default(),
+                cwd: Path::new(cwd),
+                created_at_ms: created_at as u64,
+            };
+            // The title belongs to this PTY. The active fork lease must also
+            // corroborate the child UUID, parent, directory and creation time.
+            if self
+                .codex_forks
+                .get_mut(key)
+                .and_then(|intent| intent.discover_candidate(authority, &[candidate]))
+                != Some(identity)
+            {
+                continue;
+            }
+            let scope = Scope {
+                profile: LaunchProfile::Codex,
+                session_id: session_id.clone(),
+                run_id: shell.run_id.clone(),
+                generation: self.generation.clone(),
+                expected_id: None,
+                fork_source_id: None,
+            };
+            let payload = json!({"transcript_path": path});
+            // This is the same start confirmation the hook would provide.
+            // Codex may defer that hook until the first prompt is submitted.
+            let observation = Observation {
+                event: "SessionStart",
+                identity: Some(identity.to_string()),
+                model: None,
+                permission_mode: None,
+                cwd: Some(cwd.to_owned()),
+                notification: None,
+                codex: Some(codex_events::Hook::parse(
+                    payload.as_object().unwrap(),
+                    "SessionStart",
+                )),
+                hud_payload: None,
+                statusline: false,
+            };
+            ready.push((scope, observation));
+        }
+        for (scope, observation) in ready {
+            self.apply_hook_at(scope, observation, tick, events);
         }
     }
 
@@ -7988,6 +8351,19 @@ impl ShellOwner {
         let shell = self.shells.get_mut(id).expect("registered session output");
         shell.emitted_output = true;
         shell.last_output = Some(Instant::now());
+        if let Some(hook) = &mut shell.hook
+            && let Some(startup) = &mut hook.codex_handoff
+        {
+            if startup.observe_output(data) {
+                hook.deadline = Some(Instant::now() + FORK_IDENTITY_WAIT);
+            }
+            if startup.confirmed
+                && !shell.provider_startup_pending
+                && !shell.worker.is_finished()
+            {
+                hook.rescue_ready = true;
+            }
+        }
         #[cfg(any(unix, windows))]
         if !self.closing
             && let Some(input) = shell.alias_preheat.take()
@@ -8918,6 +9294,43 @@ fn codex_fork_header(file: &std::fs::File) -> Option<Value> {
         .ok()?;
     let row: Value = serde_json::from_str(&line).ok()?;
     (row["type"] == "session_meta").then(|| row["payload"].clone())
+}
+
+fn codex_rollout_for_title(home: &Path, prefix: &str) -> Option<(Uuid, PathBuf)> {
+    let home = home.canonicalize().ok()?;
+    let sessions = home.join("sessions").canonicalize().ok()?;
+    if !sessions.starts_with(home) {
+        return None;
+    }
+    let mut directories = vec![sessions];
+    let mut matched = None;
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+                && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+                && stem.starts_with("rollout-")
+                && let Some(suffix) = stem.get(stem.len().saturating_sub(36)..)
+                && suffix.starts_with(prefix)
+                && let Ok(identity) = Uuid::parse_str(suffix)
+            {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some((identity, path));
+            }
+        }
+    }
+    matched
 }
 
 fn os_arguments(argv: Vec<std::ffi::OsString>) -> Result<Vec<String>> {

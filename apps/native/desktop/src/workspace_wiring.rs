@@ -1,9 +1,9 @@
 use super::footer_controls::{
-    HandoffMemory, HandoffMenu, HandoffOperation, HandoffPhase, HandoffSnapshot,
+    HandoffContentMode, HandoffMemory, HandoffMenu, HandoffOperation, HandoffPhase, HandoffSnapshot,
 };
 use super::*;
 
-fn handoff_reason<'a>(locale: InterfaceLocale, reason: &'a str) -> &'a str {
+pub(super) fn handoff_reason<'a>(locale: InterfaceLocale, reason: &'a str) -> &'a str {
     match reason {
         "preview-expired" => locale.text("预览已过期。", "The preview expired."),
         "preview-evicted" | "preview-not-found" => locale.text(
@@ -11,6 +11,13 @@ fn handoff_reason<'a>(locale: InterfaceLocale, reason: &'a str) -> &'a str {
             "The previous preview is no longer available.",
         ),
         "preview-inputs-changed" => locale.text("交接选项已变化。", "The handoff options changed."),
+        "source-busy" => locale.text("原卡正在工作或等待输入。", "The original card is working or waiting for input."),
+        "restoring" => locale.text("原卡正在恢复会话。", "The original card is restoring its conversation."),
+        "no-fork-binding" => locale.text("原卡还没有可续接的会话。", "The original card has no conversation to resume yet."),
+        "source-not-ready" => locale.text("原卡暂时无法分出新会话。", "The original card cannot fork its conversation right now."),
+        "source-boundary-unknown" => locale.text("暂时无法确认续接边界。", "The fork point cannot be confirmed right now."),
+        "handoff-brief-only" => locale.text("当前只能用交接单。", "This handoff requires a brief."),
+        "source-unavailable" | "Source card has no canvas" => locale.text("原卡已归档或不在当前画布。", "The original card was archived or moved."),
         "preview-too-large" => locale.text(
             "交接单过大，无法锁定预览。",
             "The brief is too large to hold a preview.",
@@ -3186,6 +3193,7 @@ impl Workspace {
             .operation
             .as_ref()
             .is_some_and(|op| op.phase == HandoffPhase::CardCreated);
+        let native_resume = handoff.native_resume();
         // A created card can only recover using the original ID, even if its
         // preview has expired. The runtime looks up the receipt before delivery.
         let snapshot = if retry_card {
@@ -3193,10 +3201,15 @@ impl Workspace {
         } else {
             handoff.matching_snapshot(&inputs)
         };
-        let Some((snapshot, brief_id)) =
-            snapshot.and_then(|snapshot| Some((snapshot, snapshot.brief_id()?)))
-        else {
-            return;
+        let (inputs, brief_id) = if native_resume {
+            (handoff.operation.as_ref().map_or(inputs, |op| op.inputs.clone()), None)
+        } else {
+            let Some((snapshot, brief_id)) =
+                snapshot.and_then(|snapshot| Some((snapshot, snapshot.brief_id()?)))
+            else {
+                return;
+            };
+            (snapshot.inputs.clone(), Some(brief_id.to_owned()))
         };
         let session_id = popup.session.clone();
         if !retry_card && let Some(reason) = self.handoff_block_reason(&session_id, handoff, window)
@@ -3208,8 +3221,6 @@ impl Workspace {
             return;
         }
         let origin_canvas_id = handoff.origin_canvas_id.clone();
-        let inputs = snapshot.inputs.clone();
-        let brief_id = brief_id.to_owned();
         // The runtime already exposes a UUID factory for durable request IDs.
         let operation_id = handoff.operation.as_ref().map_or_else(
             matou_native_runtime::host::database_recovery_request_id,
@@ -3222,11 +3233,15 @@ impl Workspace {
             Command::SubmitHandoffPreview {
                 request_id,
                 session_id,
-                target_kind: Some(inputs.target_kind),
-                supplement: inputs.supplement,
-                content_mode: inputs.content_mode,
-                resume_native: false,
-                brief_id: Some(brief_id),
+                target_kind: Some(inputs.target_kind.clone()),
+                supplement: inputs.supplement.clone(),
+                content_mode: if native_resume {
+                    HandoffContentMode::Brief
+                } else {
+                    inputs.content_mode
+                },
+                resume_native: native_resume,
+                brief_id,
                 operation_id: Some(operation_id.clone()),
                 origin_canvas_id,
             },
@@ -3248,6 +3263,8 @@ impl Workspace {
                 HandoffPhase::Failed
             },
             target,
+            native_resume,
+            inputs,
         });
         handoff.supplement.update(cx, |editor, cx| {
             editor.set_document_read_only(sent || retry_card, cx)
@@ -3263,6 +3280,7 @@ impl Workspace {
                     if let Some(handoff) = this.handoff_for_operation_reply(request_id, window, cx)
                         && let Some(operation) = &mut handoff.operation
                         && matches!(operation.phase, HandoffPhase::Submitting | HandoffPhase::Delivering)
+                        && !operation.waits_for_codex_startup()
                     {
                         // Keep the request match so a late receipt can still resolve the uncertainty.
                         operation.phase = HandoffPhase::Uncertain;
@@ -3364,7 +3382,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if brief["capabilities"].is_object() && handoff.update_capabilities(&brief["capabilities"])
+        if brief["capabilities"].is_object() && handoff.update_brief_capabilities(&brief["capabilities"])
         {
             self.schedule_footer_handoff_brief(window, cx);
             return;
@@ -3480,7 +3498,11 @@ impl Workspace {
                     .retain(|_, draft| draft.supplement != editor);
             }
             self.show_toast(
-                locale.text("交接单已送达目标卡", "Handoff delivered to the target card"),
+                if result["nativeResume"] == true {
+                    locale.text("已续原会话，首轮已发送", "Conversation resumed and first message sent")
+                } else {
+                    locale.text("交接单已送达目标卡", "Handoff delivered to the target card")
+                },
                 cx,
             );
             cx.notify();
@@ -3488,7 +3510,22 @@ impl Workspace {
         }
         operation.request_id = None;
         let raw_reason = result["reason"].as_str().or(error.as_deref());
-        if result["refreshed"] == true || result["phase"] == "previewed" {
+        if result["nativeResumeFallback"] == true {
+            operation.phase = HandoffPhase::Previewed;
+            operation.native_resume = false;
+            let mut inputs = operation.inputs.clone();
+            inputs.content_mode = HandoffContentMode::Brief;
+            handoff.capabilities["nativeResume"] = Value::Bool(false);
+            handoff.capabilities["nativeResumeReason"] = result["reason"].clone();
+            handoff.content_mode = HandoffContentMode::Brief;
+            handoff.clear_brief_request();
+            handoff.needs_confirmation = true;
+            handoff.preview_open = true;
+            let preview = &result["preview"];
+            handoff.brief_snapshot = (preview["briefId"].is_string() && preview["markdown"].is_string())
+                .then(|| HandoffSnapshot::new(inputs, preview.clone()));
+            handoff.error = raw_reason.map(|reason| handoff_reason(locale, reason).to_owned());
+        } else if result["refreshed"] == true || result["phase"] == "previewed" {
             let previous = handoff.brief_snapshot.take();
             let inputs = previous.as_ref().map(|snapshot| snapshot.inputs.clone());
             operation.phase = HandoffPhase::Previewed;
@@ -3512,7 +3549,7 @@ impl Workspace {
             }
             let preview = &result["preview"];
             let fell_back = preview["capabilities"].is_object()
-                && handoff.update_capabilities(&preview["capabilities"]);
+                && handoff.update_brief_capabilities(&preview["capabilities"]);
             if fell_back {
                 handoff.operation = None;
             }
@@ -3531,6 +3568,7 @@ impl Workspace {
         } else {
             operation.phase = match result["phase"].as_str() {
                 Some("cardCreated") => HandoffPhase::CardCreated,
+                Some("notSent") => HandoffPhase::NotSent,
                 Some("failed") => HandoffPhase::Failed,
                 _ if error.is_some() && operation.target.is_none() => HandoffPhase::Failed,
                 _ => HandoffPhase::Uncertain,

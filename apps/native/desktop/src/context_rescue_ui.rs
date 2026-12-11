@@ -693,8 +693,9 @@ impl Workspace {
             .or_else(|| self.hud_node(source_session).and_then(|node| node["currentMode"].as_str()))
             .unwrap_or("claude-code");
         let target_kind = handoff.target_kind.as_str();
+        let native_resume = handoff.native_resume();
         let (source_label, _, source_color) = Self::handoff_agent(source_kind, locale);
-        let redaction_count = brief["redactionCount"].as_u64().unwrap_or_default();
+        let redaction_count = if native_resume { 0 } else { brief["redactionCount"].as_u64().unwrap_or_default() };
         let source_busy = brief["sourceBusy"] == true;
         let messages = |key: &str| brief[key].as_array().into_iter().flatten().filter_map(Value::as_str);
         let width = (window.viewport_size().width - px(16.)).clamp(px(220.), px(430.));
@@ -749,12 +750,19 @@ impl Workspace {
                             !handoff.editing_locked() && handoff.target_kind != kind
                         }) {
                             handoff.target_kind = kind.to_owned();
+                            let same_native = same && matches!(kind, "claude-code" | "codex");
+                            if same_native && !handoff.native_resume() {
+                                handoff.content_mode = footer_controls::HandoffContentMode::Brief;
+                            }
+                            if same_native {
+                                this.request_handoff_capabilities(window, cx);
+                            }
                             this.schedule_footer_handoff_brief(window, cx);
                         }
                     },
                 )
                 .text_color(rgba(if selected { color } else { colors.text }))
-                .children(same.then(|| {
+                .children((same && !(selected && native_resume)).then(|| {
                     div()
                         .text_size(px(9.))
                         .text_color(rgba(colors.muted))
@@ -764,11 +772,40 @@ impl Workspace {
             .collect::<Vec<_>>();
         body = body.child(div().flex().flex_wrap().gap(px(5.)).children(target_row));
 
-        body = body
-            .child(div().flex_none().child(handoff.supplement.clone()))
-            .child(self.handoff_modes(handoff, window, cx));
+        body = body.child(div().flex_none().child(handoff.supplement.clone()));
+        if native_resume {
+            body = body.child(
+                div().id("footer-handoff-native-preview")
+                    .flex_none().flex().flex_col().gap(px(4.)).p(px(7.)).rounded(px(6.))
+                    .bg(rgba(colors.panel_muted))
+                    .child(handoff_paragraph(locale.text("续原会话 · 零复制", "Resume conversation · Zero copy"))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .debug_selector(|| "handoff-native-resume".into()))
+                    .child(handoff_paragraph(locale.text(
+                        "从此处开新卡，原卡之后的新消息不会自动同步。",
+                        "Start a new card here. Later messages on the original card do not sync.",
+                    )).text_color(rgba(colors.muted)))
+                    .child(handoff_paragraph(locale.text(
+                        "原会话完整历史（原生恢复）+ 你的补充",
+                        "Full conversation history (native resume) + your instructions",
+                    )))
+                    .child(handoff_paragraph(locale.text(
+                        "补充按原文发送，未经脱敏。",
+                        "Your instructions are sent verbatim, without redaction.",
+                    )).text_color(rgba(colors.muted))),
+            );
+        } else {
+            body = body.child(self.handoff_modes(handoff, window, cx));
+            if matches!(source_kind, "claude-code" | "codex")
+                && target_kind == source_kind && handoff.error.is_none()
+                && let Some(reason) = handoff.capabilities["nativeResumeReason"].as_str()
+            {
+                body = body.child(handoff_paragraph(super::workspace_wiring::handoff_reason(locale, reason))
+                    .text_color(rgba(colors.muted)));
+            }
+        }
 
-        if messages("warnings").next().is_some() {
+        if !native_resume && messages("warnings").next().is_some() {
             body = body.child(
                 div().flex_none().flex().flex_col().gap(px(4.)).whitespace_normal()
                     .px(px(7.)).py(px(5.)).rounded(px(5.))
@@ -811,8 +848,8 @@ impl Workspace {
             );
         }
 
-        let pack_open = handoff.pack_open;
-        let preview_open = handoff.preview_open;
+        let pack_open = !native_resume && handoff.pack_open;
+        let preview_open = !native_resume && handoff.preview_open;
         let session = source_session.to_owned();
         let toggle_pack = self.cache_action(
             "footer-handoff-pack".to_owned(),
@@ -872,14 +909,16 @@ impl Workspace {
                 cx.notify();
             },
         );
-        body = body.child(
+        if !native_resume {
+            body = body.child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap(px(5.))
                 .child(toggle_pack)
                 .child(toggle_preview),
-        );
+            );
+        }
 
         if pack_open {
             let files = brief["modifiedFileCount"].as_u64().unwrap_or_default();
@@ -917,7 +956,7 @@ impl Workspace {
                     )))),
             );
         }
-        if source_busy {
+        if source_busy && !native_resume {
             body = body.child(handoff_paragraph(locale.text(
                 "原卡还在运行，本次交接只带走已读到的内容。",
                 "The source card is still running. This handoff carries what has been read so far.",
@@ -987,7 +1026,7 @@ impl Workspace {
         );
         let can_submit = handoff.can_submit()
             && (phase == Some(HandoffPhase::CardCreated)
-                || (matching.is_some() && block_reason.is_none()))
+                || ((matching.is_some() || (native_resume && inputs.is_some())) && block_reason.is_none()))
             && !self.context_rescue_requests.contains_key(source_session);
         let main_label = match phase {
             Some(HandoffPhase::Submitting) => locale
@@ -998,6 +1037,7 @@ impl Workspace {
                 locale.text("可能已送达", "Possibly delivered").to_owned()
             }
             _ if retry => locale.text("重试", "Retry").to_owned(),
+            _ if native_resume => locale.text("续原会话", "Resume conversation").to_owned(),
             _ if same_agent => match locale {
                 InterfaceLocale::Chinese => format!("开一张新 {target_label} 卡"),
                 InterfaceLocale::English => format!("Start a new {target_label} card"),
@@ -1027,11 +1067,17 @@ impl Workspace {
         let copy_id = matching
             .and_then(HandoffSnapshot::brief_id)
             .map(str::to_owned);
-        let can_copy = copy_id.is_some() && handoff.can_copy();
+        let can_copy = handoff.can_copy() && if native_resume {
+            inputs.as_ref().is_some_and(|inputs| inputs.supplement.is_some())
+        } else {
+            copy_id.is_some()
+        };
         let copy = self
             .popover_action(
                 "footer-handoff-copy".into(),
-                if handoff
+                if native_resume {
+                    locale.text("仅复制补充", "Copy instructions only")
+                } else if handoff
                     .brief_request
                     .as_ref()
                     .is_some_and(|request| request.copy_id.is_some())
@@ -1046,7 +1092,15 @@ impl Workspace {
                 window,
                 cx,
                 move |this, window, cx| {
-                    if let Some(id) = &copy_id {
+                    if native_resume {
+                        if let Some(text) = this.handoff_menu(window)
+                            .filter(|handoff| handoff.native_resume() && handoff.can_copy())
+                            .and_then(|handoff| handoff.inputs(this.locale, this.runtime_generation, cx))
+                            .and_then(|inputs| inputs.supplement)
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    } else if let Some(id) = &copy_id {
                         this.request_footer_handoff_brief(Some(id.clone()), window, cx);
                     }
                 },
@@ -1054,6 +1108,10 @@ impl Workspace {
             .debug_selector(|| "handoff-copy".into());
 
         let status = match phase {
+            Some(HandoffPhase::CardCreated | HandoffPhase::NotSent) if native_resume => Some(locale.text(
+                "目标卡已创建，首轮未发送。",
+                "Target card created. The first message was not sent.",
+            )),
             Some(HandoffPhase::CardCreated) => Some(locale.text(
                 "目标卡已创建，交接单未发送。",
                 "Target card created. The brief was not sent.",
@@ -1062,8 +1120,8 @@ impl Workspace {
                 if operation.and_then(|op| op.target.as_ref()).is_some() =>
             {
                 Some(locale.text(
-                    "交接单可能已送达，请打开目标卡核对。",
-                    "The brief may have arrived. Open the target card to check.",
+                    "消息可能已送达，请打开目标卡核对。",
+                    "The message may have arrived. Open the target card to check.",
                 ))
             }
             Some(HandoffPhase::Uncertain) => Some(locale.text(
@@ -1077,8 +1135,8 @@ impl Workspace {
             .filter(|op| {
                 matches!(
                     op.phase,
-                    HandoffPhase::CardCreated | HandoffPhase::Uncertain
-                )
+                    HandoffPhase::CardCreated | HandoffPhase::NotSent | HandoffPhase::Uncertain
+                ) || (op.waits_for_codex_startup() && op.phase == HandoffPhase::Delivering)
             })
             .and_then(|op| op.target.clone())
             .map(|target| {
@@ -1270,6 +1328,16 @@ mod tests {
         locale: InterfaceLocale,
         theme: ThemePreference,
     ) -> (Entity<Panel>, &mut VisualTestContext) {
+        open_handoff_for(app, commands, locale, theme, None)
+    }
+
+    fn open_handoff_for<'a>(
+        app: &'a mut TestAppContext,
+        commands: RuntimeCommands,
+        locale: InterfaceLocale,
+        theme: ThemePreference,
+        source_kind: Option<&'static str>,
+    ) -> (Entity<Panel>, &'a mut VisualTestContext) {
         app.add_window_view(|window, cx| {
             let (_, events) = async_channel::unbounded();
             let view = cx.new(|cx| {
@@ -1278,12 +1346,21 @@ mod tests {
                 view.theme.set_preference(theme);
                 view.skins = SkinManager::new(view.theme.effective());
                 view.order = vec!["source".into()];
+                if let Some(source_kind) = source_kind {
+                    view.graph = json!({"nodes":[{"sessionId":"source", "currentMode":source_kind}]});
+                }
                 view.hierarchy = Some(serde_json::from_value(json!({
                     "scene": {"id":"canvas","taskId":"task","name":"Canvas","mode":"canvas",
                         "sortKey":"1","titlePinned":false,"layoutRevision":0,"createdAt":0,"updatedAt":0},
                     "navigation": {"windowId":"main","taskByWorkspace":{},"sceneByTask":{},"sessionByScene":{}}
                 })).unwrap());
                 view.toggle_footer_popover(FooterMenu::Handoff, window, cx);
+                if let Some(source_kind) = source_kind {
+                    let handoff = view.handoff_menu_mut(window).unwrap();
+                    handoff.target_kind = source_kind.into();
+                    handoff.capabilities = json!({"nativeResume":true, "fullTranscript":true});
+                    handoff.clear_brief_request();
+                }
                 view
             });
             Panel(view)
@@ -1386,6 +1463,154 @@ mod tests {
             );
             assert_eq!(copy, cx.debug_bounds("handoff-copy").unwrap());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn claude_native_handoff_copies_the_draft_and_can_fall_back_at_310px() {
+        exercise_native_handoff_at_310px("claude-code", "codex");
+    }
+
+    #[::core::prelude::v1::test]
+    fn codex_native_handoff_copies_the_draft_and_can_fall_back_at_310px() {
+        exercise_native_handoff_at_310px("codex", "claude-code");
+    }
+
+    fn exercise_native_handoff_at_310px(source_kind: &'static str, other_kind: &str) {
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (panel, cx) = open_handoff_for(
+            &mut app,
+            commands,
+            InterfaceLocale::Chinese,
+            ThemePreference::Dark,
+            Some(source_kind),
+        );
+        cx.simulate_resize(size(px(310.), px(450.)));
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.0.update(cx, |view, cx| {
+                    view.handoff_menu_mut(window).unwrap().target_kind = other_kind.into();
+                    view.request_footer_handoff_brief(None, window, cx);
+                    let id = view
+                        .handoff_menu(window)
+                        .unwrap()
+                        .capability_request
+                        .unwrap();
+                    receive(
+                        view,
+                        "handoffCapabilitiesResult",
+                        id,
+                        json!({
+                            "nativeResume": true, "fullTranscript": true, "resumeBoundary": null
+                        }),
+                        window,
+                        cx,
+                    );
+                    let request = view
+                        .handoff_menu(window)
+                        .unwrap()
+                        .brief_request
+                        .as_ref()
+                        .unwrap()
+                        .id;
+                    receive(
+                        view,
+                        "sessionHandoffBriefResult",
+                        request,
+                        brief("cross", other_kind, Mode::Brief, "A"),
+                        window,
+                        cx,
+                    );
+                    assert!(!view.handoff_menu(window).unwrap().native_resume());
+                    view.handoff_menu_mut(window).unwrap().target_kind = source_kind.into();
+                    view.schedule_footer_handoff_brief(window, cx);
+                    assert!(view.handoff_menu(window).unwrap().native_resume());
+                    assert!(view.handoff_menu(window).unwrap().brief_request.is_none());
+                    cx.write_to_clipboard(ClipboardItem::new_string("clipboard sentinel".into()));
+                })
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("handoff-native-resume").unwrap().right() <= px(310.));
+        for selector in [
+            "footer-handoff-mode-brief",
+            "footer-handoff-mode-recent",
+            "footer-handoff-mode-full",
+        ] {
+            assert!(cx.debug_bounds(selector).is_none());
+        }
+        let copy = cx.debug_bounds("handoff-copy").unwrap();
+        assert!(copy.right() <= px(310.) && copy.bottom() <= px(450.));
+        cx.simulate_click(copy.center(), Modifiers::none());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("clipboard sentinel")
+            )
+        });
+        drain();
+
+        let text = "  继续做\n保留原文  ";
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.0.update(cx, |view, cx| {
+                    let editor = view.handoff_menu(window).unwrap().supplement.clone();
+                    editor.update(cx, |input, cx| {
+                        window.focus(&input.focus);
+                        input.replace_and_mark_text_in_range(None, "ji", None, window, cx);
+                    });
+                    view.submit_footer_handoff(window, cx);
+                    assert!(editor.read(cx).composing());
+                    editor.update(cx, |input, cx| {
+                        input.replace_text_in_range(None, text, window, cx)
+                    });
+                })
+            })
+        });
+        assert!(drain().is_empty());
+        cx.run_until_parked();
+        let copy = cx.debug_bounds("handoff-copy").unwrap();
+        cx.simulate_click(copy.center(), Modifiers::none());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(text)
+            )
+        });
+        let submit = cx.debug_bounds("handoff-submit").unwrap();
+        cx.simulate_click(submit.center(), Modifiers::none());
+        let (request, operation) = drain()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::SubmitHandoffPreview {
+                    request_id,
+                    resume_native: true,
+                    brief_id: None,
+                    operation_id: Some(id),
+                    supplement: Some(raw),
+                    target_kind: Some(target),
+                    ..
+                } => {
+                    assert_eq!(raw, text);
+                    assert_eq!(target, source_kind);
+                    Some((request_id, id))
+                }
+                _ => None,
+            })
+            .unwrap();
+        cx.update(|window, cx| panel.update(cx, |panel, cx| panel.0.update(cx, |view, cx| {
+            receive(view, "rescueSessionWithHandoffResult", request, json!({
+                "nativeResumeFallback": true, "reason": "source-busy", "operationId": operation,
+                "phase": "previewed", "preview": brief("fallback-a", source_kind, Mode::Brief, "A")
+            }), window, cx);
+            let handoff = view.handoff_menu(window).unwrap();
+            assert!(!handoff.native_resume());
+            assert!(handoff.needs_confirmation);
+            assert_eq!(handoff.supplement.read(cx).text, text);
+            assert_eq!(handoff.brief_snapshot.as_ref().unwrap().brief_id(), Some("fallback-a"));
+        })));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("footer-handoff-mode-brief").is_some());
     }
 
     #[::core::prelude::v1::test]
@@ -1566,33 +1791,41 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn timed_out_handoff_accepts_late_delivery_while_disallowing_resubmission() {
+        exercise_handoff_delivery_timeout(false);
+    }
+
+    #[::core::prelude::v1::test]
+    fn codex_handoff_can_open_its_target_while_waiting_for_first_delivery() {
+        exercise_handoff_delivery_timeout(true);
+    }
+
+    fn exercise_handoff_delivery_timeout(codex: bool) {
         let mut app = TestAppContext::single();
         let executor = app.executor();
         let (commands, drain) = RuntimeCommands::recording_for_test();
-        let (panel, cx) = open_handoff(
+        let (panel, cx) = open_handoff_for(
             &mut app,
             commands,
             InterfaceLocale::Chinese,
             ThemePreference::Dark,
+            codex.then_some("codex"),
         );
         let (operation_id, request_id) = cx.update(|window, cx| {
             panel.update(cx, |panel, cx| {
                 panel.0.update(cx, |view, cx| {
-                    let pending = view
+                    let handoff = view
                         .handoff_menu(window)
-                        .unwrap()
-                        .brief_request
-                        .as_ref()
-                        .unwrap()
-                        .id;
-                    receive(
-                        view,
-                        "sessionHandoffBriefResult",
-                        pending,
-                        brief("frozen", "claude-code", Mode::Brief, "body"),
-                        window,
-                        cx,
-                    );
+                        .unwrap();
+                    if codex {
+                        let request = handoff.capability_request.unwrap();
+                        view.handoff_menu_mut(window).unwrap().target_kind = "codex".into();
+                        receive(view, "handoffCapabilitiesResult", request,
+                            json!({"nativeResume":true}), window, cx);
+                    } else {
+                        let pending = handoff.brief_request.as_ref().unwrap().id;
+                        receive(view, "sessionHandoffBriefResult", pending,
+                            brief("frozen", "claude-code", Mode::Brief, "body"), window, cx);
+                    }
                     view.submit_footer_handoff(window, cx);
                     let op = view
                         .handoff_menu(window)
@@ -1604,18 +1837,32 @@ mod tests {
                 })
             })
         });
+        let created = json!({
+            "operationId":operation_id, "phase":"cardCreated", "sceneId":"canvas", "sessionId":"target"
+        });
+        if codex {
+            cx.update(|window, cx| panel.update(cx, |panel, cx| panel.0.update(cx, |view, cx| {
+                receive(view, "rescueSessionCreated", request_id, created.clone(), window, cx);
+            })));
+        }
         cx.run_until_parked();
         executor.advance_clock(Duration::from_secs(26));
         cx.run_until_parked();
+        let waiting_phase = if codex {
+            assert!(cx.debug_bounds("footer-handoff-open-target").is_some());
+            HandoffPhase::Delivering
+        } else {
+            HandoffPhase::Uncertain
+        };
         cx.update(|window, cx| panel.update(cx, |panel, cx| panel.0.update(cx, |view, cx| {
             let op = view.handoff_menu(window).unwrap().operation.as_ref().unwrap();
-            assert_eq!(op.phase, HandoffPhase::Uncertain);
+            assert_eq!(op.phase, waiting_phase);
             view.submit_footer_handoff(window, cx);
-            receive(view, "rescueSessionCreated", request_id, json!({
-                "operationId":operation_id, "phase":"cardCreated", "sceneId":"canvas", "sessionId":"target"
-            }), window, cx);
+            if !codex {
+                receive(view, "rescueSessionCreated", request_id, created, window, cx);
+            }
             let op = view.handoff_menu(window).unwrap().operation.as_ref().unwrap();
-            assert_eq!(op.phase, HandoffPhase::Uncertain);
+            assert_eq!(op.phase, waiting_phase);
             assert_eq!(op.target.as_ref().unwrap().1, "target");
             receive(view, "rescueSessionWithHandoffResult", request_id, json!({
                 "operationId":operation_id, "phase":"delivered", "sceneId":"canvas", "sessionId":"target"

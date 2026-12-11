@@ -900,6 +900,595 @@ fn handoff_operation_recovers_the_card_without_rereading_or_resending() -> Resul
 }
 
 #[test]
+fn claude_native_handoff_falls_back_or_recovers_one_fork_and_one_prompt() -> Result<()> {
+    exercise_claude_native_handoff(
+        Some("  保留原文\n下一行  "),
+        "\x1b[200~  保留原文\r下一行  \x1b[201~\r",
+    )
+}
+
+#[test]
+fn claude_native_handoff_delivers_the_default_prompt_once() -> Result<()> {
+    exercise_claude_native_handoff(
+        None,
+        "\x1b[200~接着上一段继续；先说你停在哪，有活就干，完成就说完成并等我指令。\x1b[201~\r",
+    )
+}
+
+#[test]
+fn codex_native_handoff_waits_for_trust_and_delivers_only_once() -> Result<()> {
+    exercise_codex_native_handoff(false)
+}
+
+#[test]
+fn codex_native_handoff_yields_to_user_input_and_replays_not_sent() -> Result<()> {
+    exercise_codex_native_handoff(true)
+}
+
+fn exercise_codex_native_handoff(yield_to_user: bool) -> Result<()> {
+    let mut fixture = Fixture::new(LaunchProfile::Codex)?;
+    assert_eq!(
+        fixture
+            .owner
+            .handoff_capabilities(SOURCE)?
+            .native_resume_reason,
+        Some("no-fork-binding")
+    );
+    let original_input = fixture.launch(SOURCE, LaunchProfile::Codex)?;
+    let codex_home = fixture.root.path().join("home/.codex");
+    let sessions_dir = codex_home.join("sessions");
+    fs::create_dir_all(&sessions_dir)?;
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let cwd = fixture.cwd.clone();
+    let rollout = |id: Uuid, forked_from: Option<Uuid>, timestamp: Value| -> Result<PathBuf> {
+        let path = sessions_dir.join(format!("rollout-fixture-{id}.jsonl"));
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"type":"session_meta","payload":{
+                    "id": id.to_string(), "cwd": cwd, "timestamp": timestamp,
+                    "forked_from_id": forked_from.map(|parent| parent.to_string()),
+                }})
+            ),
+        )?;
+        Ok(path)
+    };
+    let parent_rollout = rollout(parent, None, json!("2026-01-01T12:00:00.000Z"))?;
+    let hook = |fixture: &mut Fixture, card: &str, event: &str, id: Uuid, path: &Path| {
+        let scope = fixture.scope(card);
+        let payload = json!({
+            "hook_event_name":event, "session_id":id.to_string(), "cwd":fixture.cwd,
+            "transcript_path":path, "turn_id":"test-turn",
+        });
+        let payload = payload.as_object().unwrap();
+        let mut observation = Observation::parse(payload);
+        observation.codex = Some(codex_events::Hook::parse(payload, event));
+        fixture
+            .owner
+            .apply_hook(scope, observation, &mut Vec::new());
+    };
+
+    hook(
+        &mut fixture,
+        SOURCE,
+        "SessionStart",
+        parent,
+        &parent_rollout,
+    );
+    fixture
+        .owner
+        .set_work_status(SOURCE, &mut Vec::new(), |_| Some("idle"))?;
+    assert_eq!(
+        fixture
+            .owner
+            .handoff_capabilities(SOURCE)?
+            .native_resume_reason,
+        Some("source-not-ready")
+    );
+    hook(
+        &mut fixture,
+        SOURCE,
+        "UserPromptSubmit",
+        parent,
+        &parent_rollout,
+    );
+    let canvas = fixture
+        .owner
+        .notification_scene_id(WINDOW, SOURCE)?
+        .unwrap();
+    let data = fixture.data.clone();
+    let draft = "  请继续\n保留空格  ";
+    let submit = |owner: &mut ShellOwner, operation: &str, supplement: Option<&str>| {
+        let command = HostCommand::SubmitHandoffPreview {
+            request_id: 1,
+            session_id: SOURCE.into(),
+            target_kind: Some("codex".into()),
+            supplement: supplement.map(str::to_owned),
+            content_mode: HandoffContentMode::Brief,
+            brief_id: None,
+            operation_id: Some(operation.into()),
+            origin_canvas_id: Some(canvas.clone()),
+            resume_native: true,
+        };
+        let request = HandoffSubmission::from_command(&command, &data).unwrap();
+        start_handoff_submission(owner, &request, GENERATION, WINDOW, Some(&canvas))
+    };
+    assert_eq!(
+        fixture
+            .owner
+            .handoff_capabilities(SOURCE)?
+            .native_resume_reason,
+        Some("source-busy")
+    );
+    let RescueStart::Reply(fallback) = submit(&mut fixture.owner, "busy", Some(draft))? else {
+        panic!("a busy Codex card must show a brief before creating a card");
+    };
+    assert_eq!(fallback["nativeResumeFallback"], true);
+    assert_eq!(fallback["reason"], "source-busy");
+    assert_eq!(fallback["preview"]["contentMode"], "brief");
+    assert!(fallback["sessionId"].is_null());
+    assert!(fallback["briefId"].is_string());
+
+    hook(&mut fixture, SOURCE, "Stop", parent, &parent_rollout);
+    let available = fixture.owner.handoff_capabilities(SOURCE)?;
+    assert!(available.native_resume, "{available:?}");
+    assert!(available.resume_boundary.is_none());
+    let original = fixture.owner.session(SOURCE)?.unwrap();
+    let original_run = fixture.owner.shells[SOURCE].run_id.clone();
+    let supplement = (!yield_to_user).then_some(draft);
+    let RescueStart::Pending(pending) = submit(&mut fixture.owner, "native", supplement)? else {
+        panic!("an idle Codex card must create a native fork");
+    };
+    assert_eq!(pending.created["session"]["title"], "Original card · 续");
+    assert_eq!(pending.created["session"]["cwd"], original.cwd);
+    let mut prompt = pending.prompt;
+    if yield_to_user {
+        assert_eq!(
+            prompt.markdown,
+            "接着上一段继续；先说你停在哪，有活就干，完成就说完成并等我指令。"
+        );
+    }
+    let target = prompt.session.clone();
+    let record = fixture.owner.pending_codex_fork(&target)?.unwrap();
+    assert_eq!(record.worktree_mode, "current");
+    assert_eq!(record.source_provider_session_id, parent.to_string());
+    assert_eq!(record.source_session_id, SOURCE);
+    assert!(!fixture.owner.connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session_relations_current WHERE from_session_id = ?
+         AND relation_kind IN ('forked-from', 'derived-from'))",
+        [&target],
+        |row| row.get::<_, bool>(0),
+    )?);
+    let RescueStart::Reply(duplicate) = submit(&mut fixture.owner, "native", supplement)? else {
+        panic!("a repeated click must reuse the active card");
+    };
+    assert_eq!(duplicate["phase"], "delivering");
+    assert_eq!(duplicate["sessionId"], target);
+    fixture.owner.handoff_operations.clear();
+    let RescueStart::Reply(restarted) = submit(&mut fixture.owner, "native", supplement)? else {
+        panic!("an unacknowledged reservation must fence replay");
+    };
+    assert_eq!(restarted["phase"], "uncertain");
+    assert_eq!(restarted["sessionId"], target);
+
+    if !yield_to_user {
+        assert!(
+            fixture
+                .owner
+                .fail_claude_fork(&target, "fixture failed before launch")?
+        );
+        assert!(prompt.may_retry_launch());
+        assert_eq!(
+            prompt.poll(&mut fixture.owner, true, Instant::now(), now()),
+            Some(RescueDelivery::NotSent)
+        );
+        assert!(fixture.owner.release_unsent_handoff(&target)?);
+        let RescueStart::Pending(retried) = submit(&mut fixture.owner, "native", supplement)?
+        else {
+            panic!("a failed Codex fork must retry on its existing card");
+        };
+        assert_eq!(retried.prompt.session, target);
+        prompt = retried.prompt;
+    }
+    let capture = fixture.root.path().join("codex-fork-input");
+    let executable = fixture.root.path().join("codex-fork-fixture");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+/bin/stty raw -echo
+printf '%s\n' "$@" > "$CAPTURE_FILE.argv"
+printf '\033[1mTrust this folder?\033[0m\r\n Trust and continue\r\n Back to Agent Command Center\r\n'
+/bin/dd bs=1 count=1 of="$CAPTURE_FILE.consent" 2>/dev/null
+printf '\033[?2004hREADY\r\n'
+if [ -n "$FIXTURE_TITLE_ID" ]; then
+    printf '\033]0;%s...\007' "$FIXTURE_TITLE_ID"
+fi
+exec /bin/cat > "$CAPTURE_FILE"
+"#,
+    )?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+    fixture.owner.provider_environment = Some(
+        [
+            ("CODEX_HOME".into(), codex_home.clone().into_os_string()),
+            ("MATOU_CODEX_COMMAND".into(), executable.into_os_string()),
+            ("CAPTURE_FILE".into(), capture.clone().into_os_string()),
+            (
+                "HOME".into(),
+                fixture.root.path().join("home").into_os_string(),
+            ),
+            (
+                "FIXTURE_TITLE_ID".into(),
+                if yield_to_user {
+                    "".into()
+                } else {
+                    child.to_string()[..29].into()
+                },
+            ),
+        ]
+        .into(),
+    );
+    fixture.owner.launch_codex_fork(
+        &target,
+        TerminalOptions::new(80, 24, 7, 14),
+        &fixture.data,
+        LaunchActivity::Record,
+    )?;
+    let end = Instant::now() + Duration::from_secs(5);
+    while !fixture.owner.codex_handoff_waiting_for_trust(&target) {
+        ensure!(Instant::now() < end, "Codex trust screen did not arrive");
+        fixture.owner.poll(Duration::from_millis(10))?;
+    }
+    let argv = fs::read_to_string(capture.with_extension("argv"))?;
+    assert!(argv.ends_with(&format!("fork\n{parent}\n")), "{argv}");
+    assert!(argv.contains(r#"tui.terminal_title=["thread-id"]"#));
+    let after_trust_wait = Instant::now() + Duration::from_secs(75);
+    fixture
+        .owner
+        .shells
+        .get_mut(&target)
+        .unwrap()
+        .hook
+        .as_mut()
+        .unwrap()
+        .deadline = Some(Instant::now() - Duration::from_secs(1));
+    fixture.owner.poll(Duration::ZERO)?;
+    assert_eq!(
+        fixture.owner.handoff_fork_state(&target)?.as_deref(),
+        Some("starting")
+    );
+    assert_eq!(
+        prompt.poll(&mut fixture.owner, false, after_trust_wait, now()),
+        None
+    );
+    assert!(fixture.owner.rescue_terminal(&target, true).is_none());
+
+    let write_user = |owner: &ShellOwner, bytes: &[u8]| -> Result<()> {
+        let (reply, result) = mpsc::channel();
+        owner.send(
+            &target,
+            WorkerCommand::Write {
+                bytes: bytes.to_vec(),
+                origin: InputOrigin::User,
+                reply,
+            },
+        )?;
+        result.recv_timeout(Duration::from_secs(2))??;
+        Ok(())
+    };
+    let child_rollout = rollout(child, Some(parent), json!(now() + 1))?;
+    write_user(&fixture.owner, b"\r")?;
+    while !capture.exists() {
+        ensure!(
+            Instant::now() < end,
+            "Codex fixture did not leave the trust screen"
+        );
+        fixture.owner.poll(Duration::from_millis(10))?;
+    }
+    if yield_to_user {
+        hook(&mut fixture, &target, "SessionStart", child, &child_rollout);
+    } else {
+        while fixture.owner.rescue_terminal(&target, true).is_none() {
+            ensure!(
+                Instant::now() < end,
+                "Codex did not bind its child rollout from the terminal title"
+            );
+            fixture.owner.poll(Duration::from_millis(10))?;
+        }
+    }
+    hook(&mut fixture, &target, "SessionStart", child, &child_rollout);
+    assert_eq!(
+        fixture.owner.handoff_fork_state(&target)?.as_deref(),
+        Some("succeeded")
+    );
+    assert!(fixture.owner.rescue_terminal(&target, true).is_some());
+    assert_eq!(
+        prompt.poll(&mut fixture.owner, false, after_trust_wait, now()),
+        None
+    );
+
+    if yield_to_user {
+        let (reply, received) = mpsc::channel();
+        fixture.owner.send(&target, WorkerCommand::View { reply })?;
+        received.recv_timeout(Duration::from_secs(2))??;
+        assert_eq!(
+            prompt.poll(&mut fixture.owner, false, after_trust_wait, now()),
+            None
+        );
+        prompt.yield_to_user_input();
+        write_user(&fixture.owner, b"my own first message")?;
+    }
+    let expected = if yield_to_user {
+        RescueDelivery::NotSent
+    } else {
+        RescueDelivery::Delivered
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.owner.poll(Duration::from_millis(10))?;
+        if let Some(delivery) = prompt.poll(&mut fixture.owner, false, after_trust_wait, now()) {
+            assert_eq!(delivery, expected);
+            break;
+        }
+        ensure!(
+            Instant::now() < end,
+            "Codex handoff did not produce a delivery receipt"
+        );
+    }
+    fixture.owner.handoff_operations.clear();
+    let RescueStart::Reply(replay) = submit(&mut fixture.owner, "native", supplement)? else {
+        panic!("a completed operation must replay the original receipt");
+    };
+    assert_eq!(
+        replay["phase"],
+        if yield_to_user {
+            "notSent"
+        } else {
+            "delivered"
+        }
+    );
+    assert_eq!(replay["sessionId"], target);
+    let expected_input = if yield_to_user {
+        "my own first message"
+    } else {
+        "\x1b[200~  请继续\r保留空格  \x1b[201~\r"
+    };
+    while fs::read_to_string(&capture)? != expected_input {
+        ensure!(
+            Instant::now() < end,
+            "unexpected Codex input: {:?}",
+            fs::read_to_string(&capture)?
+        );
+        fixture.owner.poll(Duration::from_millis(10))?;
+    }
+    assert_eq!(fs::read(&original_input)?, b"");
+    assert_eq!(fixture.owner.shells[SOURCE].run_id, original_run);
+    assert_eq!(fixture.owner.session(SOURCE)?.unwrap(), original);
+    Ok(())
+}
+
+fn exercise_claude_native_handoff(
+    supplement: Option<&str>,
+    expected_pty_input: &str,
+) -> Result<()> {
+    use matou_native_core::provider_launch::prepare_claude_fork;
+
+    let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
+    let original_input = fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
+    fixture.hook("SessionStart", json!({}));
+    fixture.hook("UserPromptSubmit", json!({}));
+    fixture.hook("Stop", json!({}));
+    fixture.owner.connection.execute(
+        "UPDATE provider_bindings SET metadata_json=json_set(metadata_json, '$.canFork', json('true'))
+         WHERE session_id = ?",
+        [SOURCE],
+    )?;
+    let canvas = fixture
+        .owner
+        .notification_scene_id(WINDOW, SOURCE)?
+        .unwrap();
+    let data = fixture.data.clone();
+    let submit = |owner: &mut ShellOwner,
+                  op: &str,
+                  native: bool,
+                  brief_id: Option<&str>,
+                  supplement: Option<&str>| {
+        let command = HostCommand::SubmitHandoffPreview {
+            request_id: 1,
+            session_id: SOURCE.into(),
+            target_kind: Some("claude-code".into()),
+            supplement: supplement.map(str::to_owned),
+            content_mode: HandoffContentMode::Brief,
+            brief_id: brief_id.map(str::to_owned),
+            operation_id: Some(op.into()),
+            origin_canvas_id: Some(canvas.clone()),
+            resume_native: native,
+        };
+        let request = HandoffSubmission::from_command(&command, &data).unwrap();
+        start_handoff_submission(owner, &request, GENERATION, WINDOW, Some(&canvas))
+    };
+    let fallback_supplement = Some("保留原文");
+    fixture
+        .owner
+        .set_work_status(SOURCE, &mut Vec::new(), |_| Some("running"))?;
+    let capabilities = fixture.owner.handoff_capabilities(SOURCE)?;
+    assert!(!capabilities.native_resume);
+    assert_eq!(capabilities.native_resume_reason, Some("source-busy"));
+    let RescueStart::Reply(fallback) =
+        submit(&mut fixture.owner, "busy", true, None, fallback_supplement)?
+    else {
+        panic!("a busy source must return preview A before creating a target");
+    };
+    assert_eq!(fallback["nativeResumeFallback"], true);
+    assert_eq!(fallback["preview"]["contentMode"], "brief");
+    assert!(fallback["sessionId"].is_null());
+    assert_eq!(
+        fixture.owner.connection.query_row(
+            "SELECT count(*) FROM sessions WHERE archived_at IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        1
+    );
+    assert_eq!(
+        fixture.owner.connection.query_row(
+            "SELECT count(*) FROM session_fork_intents",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0
+    );
+    let RescueStart::Pending(brief) = submit(
+        &mut fixture.owner,
+        "busy",
+        false,
+        fallback["briefId"].as_str(),
+        fallback_supplement,
+    )?
+    else {
+        panic!("confirming fallback A must create a normal Claude card");
+    };
+    assert_eq!(brief.created["session"]["kind"], "claude-code");
+    assert!(brief.prompt.markdown.contains("保留原文"));
+    assert!(
+        fixture
+            .owner
+            .pending_claude_fork(&brief.prompt.session)?
+            .is_none()
+    );
+
+    fixture
+        .owner
+        .set_work_status(SOURCE, &mut Vec::new(), |_| Some("idle"))?;
+    let capabilities = fixture.owner.handoff_capabilities(SOURCE)?;
+    assert!(capabilities.native_resume, "{capabilities:?}");
+    assert!(capabilities.resume_boundary.is_none());
+    let original = fixture.owner.session(SOURCE)?.unwrap();
+    let original_run = fixture.owner.shells[SOURCE].run_id.clone();
+    let submit_native = |owner: &mut ShellOwner| submit(owner, "resume", true, None, supplement);
+    let RescueStart::Pending(initial) = submit_native(&mut fixture.owner)? else {
+        panic!("an idle Claude session must create a native fork");
+    };
+    let target = initial.prompt.session.clone();
+    assert_eq!(initial.created["session"]["title"], "Original card · 续");
+    assert_eq!(initial.created["session"]["cwd"], original.cwd);
+    assert_eq!(fixture.owner.session(SOURCE)?.unwrap(), original);
+    let RescueStart::Reply(delivering) = submit_native(&mut fixture.owner)? else {
+        panic!("a repeated request must reuse the active delivery");
+    };
+    assert_eq!(delivering["phase"], "delivering");
+    assert_eq!(delivering["sessionId"], target);
+
+    // After a crash the surviving reservation fences any automatic delivery.
+    fixture.owner.handoff_operations.clear();
+    let RescueStart::Reply(uncertain) = submit_native(&mut fixture.owner)? else {
+        panic!("an unacknowledged reservation must fence replay");
+    };
+    assert_eq!(uncertain["phase"], "uncertain");
+    assert_eq!(uncertain["sessionId"], target);
+
+    // A failed launch with no PTY writes can explicitly reopen the same fork.
+    let mut initial = initial.prompt;
+    assert!(
+        fixture
+            .owner
+            .fail_claude_fork(&target, "fixture launch failed")?
+    );
+    assert!(initial.may_retry_launch());
+    assert_eq!(
+        initial.poll(&mut fixture.owner, true, Instant::now(), now()),
+        Some(RescueDelivery::NotSent)
+    );
+    assert!(fixture.owner.release_unsent_handoff(&target)?);
+    let RescueStart::Pending(mut retried) = submit_native(&mut fixture.owner)? else {
+        panic!("a safely unsent prompt can retry on the same fork");
+    };
+    assert_eq!(retried.prompt.session, target);
+    let fork = fixture.owner.pending_claude_fork(&target)?.unwrap();
+    assert_eq!(fork.source_id, "provider-fixture-id");
+    let capture = fixture.root.path().join("fork-input");
+    let plan = prepare_claude_fork(
+        &fixture.data,
+        &fixture.cwd,
+        &fork.metadata,
+        &fork.source_id,
+        [
+            (
+                "MATOU_CLAUDE_COMMAND".into(),
+                fixture.executable.clone().into_os_string(),
+            ),
+            ("CAPTURE_FILE".into(), capture.clone().into_os_string()),
+            ("TERM".into(), "xterm-256color".into()),
+        ]
+        .into(),
+        80,
+        24,
+    )?;
+    assert_eq!(
+        plan.launch.argv,
+        [
+            "--model",
+            "fixture",
+            "--resume",
+            "provider-fixture-id",
+            "--fork-session"
+        ]
+    );
+    fixture.owner.launch_claude_fork(
+        target.clone(),
+        TerminalOptions::new(80, 24, 7, 14),
+        plan,
+        fork.source_id.clone(),
+        LaunchActivity::Record,
+    )?;
+    assert!(
+        retried
+            .prompt
+            .poll(&mut fixture.owner, false, Instant::now(), now())
+            .is_none()
+    );
+    let mut scope = fixture.scope(&target);
+    scope.fork_source_id = Some(fork.source_id);
+    let payload = json!({"hook_event_name":"SessionStart", "session_id":"new-claude-id"});
+    let mut observation = Observation::parse(payload.as_object().unwrap());
+    observation.hud_payload = Some(payload);
+    fixture
+        .owner
+        .apply_hook(scope, observation, &mut Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.owner.poll(Duration::from_millis(10))?;
+        if let Some(delivery) =
+            retried
+                .prompt
+                .poll(&mut fixture.owner, false, Instant::now(), now())
+        {
+            assert_eq!(delivery, RescueDelivery::Delivered);
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Claude fork did not become ready"
+        );
+    }
+    fixture.owner.handoff_operations.clear();
+    let RescueStart::Reply(delivered) = submit_native(&mut fixture.owner)? else {
+        panic!("completed delivery must replay its receipt");
+    };
+    assert_eq!(delivered["phase"], "delivered");
+    assert_eq!(delivered["sessionId"], target);
+    let captured = fs::read_to_string(capture)?;
+    assert_eq!(captured, expected_pty_input);
+    println!("Captured exactly one first prompt: {captured:?}");
+    assert!(fs::read(original_input)?.is_empty());
+    assert_eq!(fixture.owner.shells[SOURCE].run_id, original_run);
+    assert_eq!(fixture.owner.session(SOURCE)?.unwrap(), original);
+    Ok(())
+}
+
+#[test]
 fn handoff_keeps_history_roles_in_an_unbracketed_terminal() -> Result<()> {
     let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
     let script = fs::read_to_string(&fixture.executable)?.replace("\\033[?2004h", "");
@@ -1075,6 +1664,59 @@ fn rescue_timeout_after_paste_fences_enter_and_replay() -> Result<()> {
     );
     assert_eq!(replay.markdown, prompt.markdown);
     assert_eq!(fs::read(&capture)?, pasted);
+    Ok(())
+}
+
+#[test]
+fn native_first_prompt_yields_before_writing_and_cannot_replay() -> Result<()> {
+    let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
+    let capture = fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
+    fixture.hook("SessionStart", json!({}));
+    let mut prompt = RescuePrompt::native(
+        &mut fixture.owner,
+        SOURCE.into(),
+        "automated first message".into(),
+        now(),
+    )?;
+    assert!(
+        prompt
+            .poll(&mut fixture.owner, false, Instant::now(), now())
+            .is_none()
+    );
+    prompt.yield_to_user_input();
+    let (reply, written) = mpsc::channel();
+    fixture.owner.send(
+        SOURCE,
+        WorkerCommand::Write {
+            bytes: b"user typing".to_vec(),
+            origin: InputOrigin::User,
+            reply,
+        },
+    )?;
+    written.recv_timeout(Duration::from_secs(5))??;
+    assert!(!prompt.may_retry_launch());
+    assert_eq!(
+        prompt.poll(&mut fixture.owner, false, Instant::now(), now()),
+        Some(RescueDelivery::NotSent)
+    );
+    let mut replay = RescuePrompt::native(
+        &mut fixture.owner,
+        SOURCE.into(),
+        "automated first message".into(),
+        now(),
+    )?;
+    assert_eq!(
+        replay.poll(&mut fixture.owner, false, Instant::now(), now()),
+        Some(RescueDelivery::NotSent)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read(&capture)? != b"user typing" {
+        ensure!(
+            Instant::now() < deadline,
+            "user input was interrupted by the first prompt"
+        );
+        fixture.owner.poll(Duration::from_millis(10))?;
+    }
     Ok(())
 }
 
