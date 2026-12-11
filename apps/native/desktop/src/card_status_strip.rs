@@ -446,6 +446,7 @@ impl StatusStrip {
                 !skin.card_header_is_dark(),
                 Some(idx),
                 Some(skin),
+                8.,
                 move |event, window, cx| {
                     let _ = owner.update(cx, |view, cx| {
                         strip(view).close(window);

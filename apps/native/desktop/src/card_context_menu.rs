@@ -284,7 +284,7 @@ mod view {
         handler: impl Fn(CardMenuEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> Option<gpui::AnyElement> {
         card_context_menu_with_selection(
-            menu, position, viewport, focus, light, None, None, handler,
+            menu, position, viewport, focus, light, None, None, 0., handler,
         )
     }
 
@@ -296,6 +296,7 @@ mod view {
         light: bool,
         selected: Option<usize>,
         skin: Option<&crate::skin_engine::ResolvedSkin>,
+        window_margin: f32,
         handler: impl Fn(CardMenuEvent<A>, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> Option<gpui::AnyElement> {
         if !menu.can_open() {
@@ -303,8 +304,8 @@ mod view {
         }
 
         let handler: CardMenuHandler<A> = Rc::new(handler);
-        let viewport_width = f32::from(viewport.width);
-        let viewport_height = f32::from(viewport.height);
+        let viewport_width = f32::from(viewport.width) - 2. * window_margin;
+        let viewport_height = f32::from(viewport.height) - 2. * window_margin;
         let width = MENU_WIDTH.min(viewport_width).max(0.);
         let menu_height = card_menu_height(&menu.items)
             + if menu.section.is_some() {
@@ -315,7 +316,7 @@ mod view {
         let rendered_height = menu_height.min(viewport_height).max(0.);
         let scrollable = menu_height > rendered_height;
         let origin = clamp_menu_origin(
-            (f32::from(position.x), f32::from(position.y)),
+            (f32::from(position.x) - window_margin, f32::from(position.y) - window_margin),
             (width, rendered_height),
             (viewport_width, viewport_height),
         );
@@ -330,11 +331,12 @@ mod view {
         let escape_handler = handler.clone();
         let mut menu_panel = div()
             .id("card-context-menu")
+            .debug_selector(|| "card-context-menu-panel".into())
             .absolute()
             .flex()
             .flex_col()
-            .left(px(origin.0))
-            .top(px(origin.1))
+            .left(px(origin.0 + window_margin))
+            .top(px(origin.1 + window_margin))
             .w(px(width))
             .p(px(MENU_PADDING))
             .rounded(px(10.))

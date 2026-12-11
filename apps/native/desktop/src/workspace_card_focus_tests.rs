@@ -3125,7 +3125,7 @@ fn vertical_wheel_reads_the_pending_request_inside_the_carousel() {
                             tool_id: None,
                             request_id: "review".into(),
                             tool: "read_file".into(),
-                            input: serde_json::json!({"path": "example.txt"}),
+                            input: json!({"path": "example.txt with a long folder name ".repeat(24)}),
                             options: vec![ApprovalOption {
                                 id: "deny".into(),
                                 kind: ApprovalOptionKind::Deny,
@@ -3164,6 +3164,188 @@ fn vertical_wheel_reads_the_pending_request_inside_the_carousel() {
         assert_eq!(v.carousel_scroll.offset(), carousel);
     })
     .unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace() {
+    use matou_native_runtime::{
+        conversation::{
+            ApprovalOption, ApprovalOptionKind, ConversationEvent, EngineState, EventEnvelope,
+            EventMeta, ProviderId, Question, QuestionOption, WorkerCommand,
+        },
+        protocol::{ConversationDraft, ConversationUpdate},
+    };
+    for approval in [true, false] {
+        let (answers, submitted) = std::sync::mpsc::channel();
+        let (_events, incoming) = async_channel::unbounded();
+        let (commands, _) = RuntimeCommands::recording_for_test();
+        let mut app = TestAppContext::single();
+        let host = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[("a", 442.)]);
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(952.), px(480.)));
+        host.update(&mut app, |workspace, window, cx| {
+            workspace.present_conversation_mode(
+                "a",
+                super::ConversationMode::Conversation,
+                window,
+                cx,
+            );
+            workspace
+                .conversation_view("a")
+                .unwrap()
+                .update(cx, |view, cx| {
+                    view.send_command = Some(std::sync::Arc::new(move |command| {
+                        answers.send(command).is_ok()
+                    }));
+                    let event = if approval {
+                        ConversationEvent::ApprovalRequested {
+                            tool_id: None,
+                            request_id: "review".into(),
+                            tool: "read_file".into(),
+                            input: json!({"path": "example.txt"}),
+                            options: [
+                                ("allow", ApprovalOptionKind::Allow, "允许一次"),
+                                ("deny", ApprovalOptionKind::Deny, "拒绝"),
+                            ]
+                            .into_iter()
+                            .map(|(id, kind, label)| ApprovalOption {
+                                id: id.into(),
+                                kind,
+                                label: label.into(),
+                            })
+                            .collect(),
+                            supports_updated_input: false,
+                        }
+                    } else {
+                        ConversationEvent::QuestionRequested {
+                            tool_id: None,
+                            request_id: "review".into(),
+                            cancel_supported: false,
+                            questions: vec![Question {
+                                id: "choice".into(),
+                                prompt: "请选择 A 或 B".into(),
+                                required: true,
+                                multiple: false,
+                                allow_free_text: false,
+                                options: ["A", "B"]
+                                    .into_iter()
+                                    .map(|value| QuestionOption {
+                                        id: value.into(),
+                                        label: value.into(),
+                                    })
+                                    .collect(),
+                            }],
+                        }
+                    };
+                    view.apply(
+                        EventEnvelope {
+                            meta: EventMeta {
+                                provider: ProviderId::Dsh,
+                                card_id: "a".into(),
+                                session_id: "session".into(),
+                                generation: 1,
+                                sequence: 1,
+                            },
+                            event,
+                        },
+                        cx,
+                    );
+                    view.set_engine(EngineState::StopUnconfirmed, cx);
+                    view.handle_runtime_update(
+                        ConversationUpdate::Draft(ConversationDraft {
+                            text: "Draft line one\nDraft line two\nDraft line three".into(),
+                            generation: "saved".into(),
+                            version: 1,
+                        }),
+                        cx,
+                    );
+                });
+        })
+        .unwrap();
+        for height in [480., 452.] {
+            visual.simulate_resize(size(px(952.), px(height)));
+            host.update(&mut app, |v, _, cx| {
+                v.conversation_view("a").unwrap().update(cx, |view, cx| {
+                    view.request_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            draw_wheel_browsing_frame(&mut app, host, 1000);
+            draw_wheel_browsing_frame(&mut app, host, 1000);
+            let body = visual.debug_bounds("conversation-request-body").unwrap();
+            let actions = visual.debug_bounds("conversation-request-actions").unwrap();
+            let draft = visual.debug_bounds("conversation-draft-area").unwrap();
+            let subject = if approval {
+                "conversation-approval-tool"
+            } else {
+                "conversation-question-prompt-0"
+            };
+            let end = if approval {
+                "conversation-approval-target"
+            } else {
+                "conversation-request-question-0-1"
+            };
+            let subject_bounds = visual.debug_bounds(subject).unwrap();
+            assert!(
+                subject_bounds.top() >= body.top() && subject_bounds.bottom() <= body.bottom(),
+                "{height} {subject_bounds:?} outside {body:?}"
+            );
+            let visible_footer = if approval {
+                &[
+                    "conversation-request-option-0",
+                    "conversation-request-option-1",
+                ][..]
+            } else {
+                &["conversation-request-answer"][..]
+            };
+            for button in visible_footer {
+                let bounds = visual.debug_bounds(button).unwrap();
+                assert!(bounds.top() >= actions.top() && bounds.bottom() <= actions.bottom());
+                assert!(bounds.bottom() < px(height));
+            }
+            assert!(draft.top() >= actions.bottom() && draft.bottom() < px(height));
+            let carousel = host
+                .update(&mut app, |v, _, _| v.carousel_scroll.offset())
+                .unwrap();
+            visual.simulate_mouse_move(body.center(), None, Modifiers::none());
+            for _ in 0..8 {
+                wheel_at(&mut visual, body.center(), 0., -24.);
+                draw_wheel_browsing_frame(&mut app, host, 1000);
+            }
+            host.update(&mut app, |v, _, c| {
+                let view = v.conversation_view("a").unwrap().read(c);
+                assert!(view.request_scroll.offset().y < px(0.));
+                assert_eq!(v.carousel_scroll.offset(), carousel);
+            })
+            .unwrap();
+            let end_bounds = visual.debug_bounds(end).unwrap();
+            assert!(
+                end_bounds.top() >= body.top() && end_bounds.bottom() <= body.bottom(),
+                "{height} {end_bounds:?} outside {body:?}"
+            );
+            assert_eq!(
+                visual.debug_bounds("conversation-request-actions"),
+                Some(actions)
+            );
+            if !approval && height == 452. {
+                let other = visual
+                    .debug_bounds("conversation-request-question-0-0")
+                    .unwrap();
+                assert!(other.top() >= body.top() && other.bottom() <= body.bottom());
+                visual.simulate_click(end_bounds.center(), Modifiers::none());
+                draw_wheel_browsing_frame(&mut app, host, 1000);
+                let answer = visual.debug_bounds("conversation-request-answer").unwrap();
+                visual.simulate_click(answer.center(), Modifiers::none());
+                let WorkerCommand::AnswerQuestion { answers, .. } = submitted.try_recv().unwrap()
+                else {
+                    panic!("expected a question reply")
+                };
+                assert_eq!(answers[0].selected_option_ids, ["B"]);
+            }
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

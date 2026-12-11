@@ -1224,11 +1224,11 @@ impl Render for ConversationView {
             })
             .child(
                 canvas(
-                    move |bounds, window, _| {
+                    move |bounds, _, cx| {
                         let next = RequestSpace::for_height(bounds.size.height);
                         if next != space {
                             let measured = measured.clone();
-                            window.on_next_frame(move |_, cx| {
+                            cx.defer(move |cx| {
                                 let _ = measured.update(cx, |view, cx| {
                                     view.request_space = Some(next);
                                     cx.notify();
@@ -2293,6 +2293,32 @@ mod tests {
                 .bottom(),
             px(360.)
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_recovery_more_menu_leaves_eight_points_at_the_window_edge() {
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+            view.history_open = true;
+            view.send_action = Some(Arc::new(|_| true));
+            view.host_statuses.push(HostStatus {
+                state: ConversationStateView::ProviderFailed,
+                reason: "Provider recovery failed".into(),
+                enabled: vec![StatusAction::RetryProvider, StatusAction::FreshCli],
+                revision: None,
+            });
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(1200.), px(780.)));
+        visual.update(|w, cx| w.draw(cx).clear());
+        let more = visual.debug_bounds("card-status-more").unwrap();
+        visual.simulate_click(more.center(), Modifiers::none());
+        visual.update(|w, cx| w.draw(cx).clear());
+        let menu = visual.debug_bounds("card-context-menu-panel").unwrap();
+        assert!(menu.bottom() <= px(772.) && menu.right() <= px(1192.), "{menu:?}");
+        assert!(menu.origin.y <= more.center().y && menu.size.height >= px(56.));
     }
 
     #[::core::prelude::v1::test]

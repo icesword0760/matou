@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::{
     conversation_skin,
     conversation_style::ConversationStyle,
-    conversation_view::{ConversationView, conversation_text},
+    conversation_view::{ConversationView, RequestSpace, conversation_text},
     rename_input::RenameInput,
     skin_engine::SurfaceRolePalette,
 };
@@ -475,6 +475,13 @@ pub(super) fn render(
     };
 
     let style = ConversationStyle::resolve(&view.skin);
+    let space = view.request_space(window);
+    // The card header already identifies the request. Give the first visible
+    // body line to the tool or question when the composer limits this viewport.
+    let show_status = space == RequestSpace::Normal
+        || state != RequestState::Pending
+        || controls.error.is_some()
+        || controls.submitting_since.is_some();
     let mut actions = div().w_full().min_w_0().flex().flex_wrap().justify_end().gap(px(8.));
     let mut body = div()
         .min_w_0()
@@ -483,24 +490,26 @@ pub(super) fn render(
         .gap(px(6.))
         .px(px(16.))
         .pt(px(12.))
-        .child(
-            div()
-                .text_size(px(15.))
-                .line_height(px(24.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(style.text))
-                .child(match request.kind {
-                    RequestKind::Approval { .. } => "需要你的批准",
-                    RequestKind::Question { .. } => "需要你的回答",
-                }),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .line_height(px(20.))
-                .text_color(rgba(style.secondary))
-                .child(reason.to_owned()),
-        );
+        .when(show_status, |body| {
+            body.child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(style.text))
+                    .child(match request.kind {
+                        RequestKind::Approval { .. } => "需要你的批准",
+                        RequestKind::Question { .. } => "需要你的回答",
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(rgba(style.secondary))
+                    .child(reason.to_owned()),
+            )
+        });
 
     match &request.kind {
         RequestKind::Approval {
@@ -520,6 +529,7 @@ pub(super) fn render(
             body = body
                 .child(
                     div()
+                        .debug_selector(|| "conversation-approval-tool".into())
                         .text_size(px(13.))
                         .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
@@ -528,6 +538,7 @@ pub(super) fn render(
                 )
                 .child(
                     div()
+                        .debug_selector(|| "conversation-approval-target".into())
                         .text_size(px(13.))
                         .line_height(px(20.))
                         .text_color(rgba(style.secondary))
@@ -603,7 +614,11 @@ pub(super) fn render(
                     .gap(px(4.))
                     .text_size(px(13.))
                     .line_height(px(20.))
-                    .child(conversation_text(&question.prompt))
+                    .child(
+                        div()
+                            .debug_selector(|| format!("conversation-question-prompt-{index}"))
+                            .child(conversation_text(&question.prompt)),
+                    )
                     .when(
                         question.required
                             && !card.answered(question, cx)

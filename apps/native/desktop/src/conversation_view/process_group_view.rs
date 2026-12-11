@@ -1,5 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
+use matou_native_core::sessions::InterfaceLocale;
 use matou_native_runtime::conversation::{
     EventMeta, ProcessGroup, ProcessGroupId, ProcessGroupStatus, ProviderId,
 };
@@ -248,10 +249,11 @@ impl ConversationView {
         }
         let anchor = self.anchor_at(offset.item_ix);
         self.list.splice_focusable(index..index + 1, [Some(scope)]);
-        if !self.follow_tail {
-            self.scroll_anchor = anchor.or_else(|| self.scroll_anchor.clone());
-        }
-        self.restore_scroll(offset.offset_in_item);
+        // Manual disclosure preserves the reading position even when the
+        // closed list was at the tail. Only a subsequent user scroll follows it.
+        self.follow_tail = false;
+        self.scroll_anchor = anchor.or_else(|| self.scroll_anchor.clone());
+        self.list.scroll_to(offset);
         cx.notify();
     }
 
@@ -265,11 +267,7 @@ impl ConversationView {
         let state = &self.live_rows.groups[&group.id];
         let activity = group_activity(&self.timeline, group);
         let locale = self.strip_locale;
-        let fallback_reason = match group.status {
-            Failed => Some(locale.text("执行出错", "Execution failed")),
-            Interrupted => Some(locale.text("已停止", "Stopped")),
-            _ => None,
-        };
+        let fallback_reason = terminal_group_label(group.status, locale);
         let id = group.id;
         let running = group.status == Running;
         self.render_process_group(
@@ -342,21 +340,36 @@ impl ConversationView {
                 .shape_line(text.to_owned().into(), px(13.), &[run], None)
                 .width
         };
-        let (summary, detail) = if status == Running {
+        let terminal_label = reason.and(terminal_group_label(status, locale));
+        let (summary, detail, summary_width) = if status == Running {
             let (label, detail) = activity.running_label(locale);
             let detail =
                 detail.filter(|detail| text_width(&format!("{label} · {detail}")) <= width);
-            (label.to_owned(), detail)
+            (label.to_owned(), detail, width)
         } else {
-            let summary = (1..=3)
-                .rev()
-                .map(|count| activity.completed_label(locale, count))
-                .find(|label| text_width(label) <= width)
-                .unwrap_or_else(|| activity.completed_label(locale, 1));
-            (summary, reason)
+            let full_summary = activity.completed_label(locale, 3);
+            let detail = reason.map(|reason| {
+                if text_width(&format!("{full_summary} · {reason}")) <= width {
+                    reason
+                } else {
+                    terminal_label.unwrap_or(reason)
+                }
+            });
+            let summary_width =
+                width - detail.map_or(px(0.), |detail| text_width(&format!(" · {detail}")).ceil());
+            let summary = if text_width(&full_summary) <= summary_width {
+                full_summary
+            } else {
+                (1..=2)
+                    .rev()
+                    .map(|count| activity.completed_label(locale, count))
+                    .find(|label| text_width(label) <= summary_width)
+                    .unwrap_or_else(|| activity.completed_label(locale, 1))
+            };
+            (summary, detail, summary_width)
         };
         let tip = detail.and_then(|display| {
-            let full = full_reason.unwrap_or(display);
+            let full = full_reason.or(reason).unwrap_or(display);
             (full.trim() != display || text_width(&format!("{summary} · {display}")) > width)
                 .then(|| full.to_owned())
         });
@@ -416,7 +429,7 @@ impl ConversationView {
                     .child(
                         div()
                             .min_w_0()
-                            .max_w(width.max(px(0.)))
+                            .max_w(summary_width.max(px(0.)))
                             .flex_none()
                             .truncate()
                             .debug_selector(|| format!("conversation-process-summary:{summary}"))
@@ -426,10 +439,17 @@ impl ConversationView {
                         content.child(
                             div()
                                 .min_w_0()
-                                .flex_1()
                                 .truncate()
+                                .when(terminal_label.is_some(), |suffix| suffix.flex_none())
+                                .when(terminal_label.is_none(), |detail| detail.flex_1())
                                 .text_color(rgba(style.tertiary))
-                                .debug_selector(|| "conversation-process-detail".into())
+                                .debug_selector(|| {
+                                    if terminal_label.is_some() {
+                                        format!("conversation-process-terminal-status:{detail}")
+                                    } else {
+                                        "conversation-process-detail".into()
+                                    }
+                                })
                                 .child(format!(" · {detail}")),
                         )
                     }),
@@ -588,6 +608,17 @@ impl GroupMember {
             details: ScrollHandle::new(),
             _reveal: reveal,
         }
+    }
+}
+
+fn terminal_group_label(
+    status: ProcessGroupStatus,
+    locale: InterfaceLocale,
+) -> Option<&'static str> {
+    match status {
+        ProcessGroupStatus::Failed => Some(locale.text("执行出错", "Execution failed")),
+        ProcessGroupStatus::Interrupted => Some(locale.text("已停止", "Stopped")),
+        _ => None,
     }
 }
 
@@ -1042,6 +1073,49 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn narrow_english_group_reserves_the_stopped_and_failed_labels() {
+        for (reason, detail, status, glyph) in [
+            (
+                TurnEndReason::Interrupted,
+                None,
+                "conversation-process-terminal-status:Stopped",
+                "conversation-process-icon-–",
+            ),
+            (
+                TurnEndReason::Failed,
+                Some("A long failure reason that does not fit on the group header".repeat(3)),
+                "conversation-process-terminal-status:Execution failed",
+                "conversation-process-icon-✕",
+            ),
+        ] {
+            let mut cx = TestAppContext::single();
+            let host = cx.add_window(|_, cx| {
+                let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+                view.strip_locale = InterfaceLocale::English;
+                emit(&mut view, cx, 1, turn());
+                for (index, name) in ["read", "bash", "edit"].into_iter().enumerate() {
+                    let sequence = index as u64 + 2;
+                    emit(&mut view, cx, sequence, tool(sequence, name, json!({})));
+                }
+                emit(&mut view, cx, 5, end(reason, detail));
+                view
+            });
+            let mut window = VisualTestContext::from_window(host.into(), &cx);
+            window.simulate_resize(size(px(360.), px(440.)));
+            draw(&mut window);
+            let state = window.debug_bounds(status).unwrap();
+            let arrow = window.debug_bounds("conversation-process-arrow").unwrap();
+            assert!(state.size.width >= px(42.) && state.right() <= arrow.left());
+            assert!(window.debug_bounds(glyph).is_some());
+            let summary = window
+                .debug_bounds("conversation-process-summary:Read files and ran commands")
+                .or_else(|| window.debug_bounds("conversation-process-summary:Read files"))
+                .unwrap();
+            assert!(summary.right() <= state.left());
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn group_body_is_capped_and_scrolling_only_follows_when_it_was_at_bottom() {
         let mut cx = TestAppContext::single();
         let host = cx.add_window(|_, cx| {
@@ -1186,5 +1260,74 @@ mod tests {
             assert!(view.list.logical_scroll_top().item_ix < before.item_ix);
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn manual_toggle_keeps_the_head_at_the_same_y_when_the_list_was_at_the_tail() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+            emit(&mut view, cx, 1, turn());
+            for sequence in 2..=19 {
+                emit(&mut view, cx, sequence, message(sequence));
+            }
+            for sequence in 20..=54 {
+                emit(
+                    &mut view,
+                    cx,
+                    sequence,
+                    tool(sequence, "read", json!({"path":"report.txt"})),
+                );
+            }
+            for sequence in 55..=59 {
+                emit(&mut view, cx, sequence, message(sequence));
+            }
+            view
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(622.), px(460.)));
+        draw(&mut window);
+        host.update(&mut cx, |view, _, _| view.restore_scroll(px(0.)))
+            .unwrap();
+        draw(&mut window);
+        let (initial, viewport) = host
+            .update(&mut cx, |view, _, _| {
+                assert!(view.follows_tail());
+                let distance = view.distance_from_tail();
+                assert!(distance <= px(1.), "{distance:?}");
+                (view.list.logical_scroll_top(), view.timeline_viewport())
+            })
+            .unwrap();
+        assert!(initial.item_ix > 0);
+        let head = window.debug_bounds("conversation-process-head-20").unwrap();
+        assert!(head.top() >= viewport.top() && head.bottom() <= viewport.bottom());
+
+        for _ in 0..2 {
+            window.simulate_click(head.center(), Modifiers::none());
+            draw(&mut window);
+            assert_eq!(
+                window.debug_bounds("conversation-process-head-20"),
+                Some(head)
+            );
+            host.update(&mut cx, |view, _, _| assert!(!view.follows_tail()))
+                .unwrap();
+        }
+        window.simulate_click(head.center(), Modifiers::none());
+        draw(&mut window);
+        let body = window.debug_bounds("conversation-process-scroll").unwrap();
+        assert!(
+            body.bottom() > viewport.bottom()
+                || host
+                    .update(&mut cx, |view, _, _| view.distance_from_tail() > px(1.))
+                    .unwrap()
+        );
+        let position = point(head.center().x, head.center().y);
+        window.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+            ..Default::default()
+        });
+        host.update(&mut cx, |view, _, _| assert!(view.follows_tail()))
+            .unwrap();
     }
 }

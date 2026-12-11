@@ -1682,6 +1682,7 @@ impl Workspace {
                     !dark,
                     self.wiring.card_menu_index,
                     Some(self.skin()),
+                    0.,
                     move |event, window, cx| {
                         let _ = owner.update(cx, |this, cx| {
                             this.wiring_card_action(&target, event, window, cx)
