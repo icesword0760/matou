@@ -1121,8 +1121,10 @@ mod probe {
         );
     }
 
-    fn verify_provider_editors(cx: &mut AsyncApp) {
-        let (window, sink) = cx.update(|cx| open_window(None, cx)).unwrap();
+    async fn verify_provider_editors(cx: &mut AsyncApp, visible: bool) {
+        let (window, sink) = cx.update(|cx| {
+            open_window(visible.then_some("provider-model-picker"), cx)
+        }).unwrap();
         let api = json!({
             "id": "api", "name": "隔离 API", "cli": "claude-code", "hasApiKey": true,
             "endpoint": "https://api.deepseek.com/anthropic", "model": "saved-model",
@@ -1225,8 +1227,7 @@ mod probe {
             "API Key and its link must share one heading row"
         );
         assert!(view.bounds["key-link"].left() > view.bounds["key-label"].left());
-        text(&view, "model-detail", "Saved name");
-        text(&view, "model-detail", "200,000 tokens");
+        text(&view, "model-window", "200K");
         assert!(!view.bounds.contains_key("mapping-0"));
         assert!(!view.bounds.contains_key("save-switch"));
         text(&view, "recommendations", "默认推荐模型");
@@ -1259,21 +1260,39 @@ mod probe {
         );
         let view = frame(cx);
         text(&view, "option-saved-model", "✓");
+        if visible {
+            capture_visible_window(window.into(), "provider-model-picker", cx).await;
+        }
+        press(window, "cmd-a", cx);
+        press(window, "x", cx);
+        press(window, "escape", cx);
+        let view = frame(cx);
+        text(&view, "model-window", "200K");
+        assert!(!view.bounds.contains_key("option-saved-model"));
+
+        press(window, "cmd-a", cx);
+        press(window, "x", cx);
+        press(window, "enter", cx);
+        let view = frame(cx);
+        assert!(!view.bounds.contains_key("model-window"));
+        assert!(!view.bounds.contains_key("option-saved-model"));
+
         let view = activate(cx, "close");
         text(&view, "confirmation", "有尚未保存的修改");
         activate(cx, "keep-editing");
         focus(cx, "search");
+        press(window, "cmd-a", cx);
         for key in ["u", "n", "i", "q"] {
             press(window, key, cx);
         }
         let view = frame(cx);
         assert!(!view.bounds.contains_key("option-saved-model"));
         text(&view, "option-other-model", "Unique display");
+        press(window, "down", cx);
         press(window, "enter", cx);
         let view = frame(cx);
         assert!(!view.bounds.contains_key("option-other-model"));
-        text(&view, "model-detail", "other-model");
-        text(&view, "model-detail", "512,000 tokens");
+        text(&view, "model-window", "512K");
         text(&view, "model-source", "本次获取");
 
         assert_eq!(view.labels["mapping-1"], "请选择模型");
@@ -1455,7 +1474,7 @@ mod probe {
                     "supportedEfforts": ["low", "high"]}],
             })),
         );
-        text(&frame(cx), "model-detail", "272,000 tokens");
+        text(&frame(cx), "model-window", "272K");
         press(window, "escape", cx);
         let view = activate(cx, "effort-0");
         click(cx, &view, "effort-option-low");
@@ -3974,8 +3993,7 @@ mod probe {
                     update_shell(window, cx, |shell, window, _| shell.probe_scroll_provider_body(window));
                     let editor = probe_provider_editor(|| draw(window, cx));
                     let model = if id == "kimi" { "kimi-k3[1m]" } else { "glm-5.4[1m]" };
-                    assert!(editor.labels["model-detail"].contains(model));
-                    assert!(editor.labels["model-detail"].contains("1,000,000 tokens"));
+                    assert_eq!(editor.labels["model-window"], "1M");
                     assert_eq!(editor.labels["mapping-0"], model);
                     assert_eq!(editor.labels["context-default-tokens"], "1,000,000 tokens");
                 }
@@ -4142,6 +4160,16 @@ mod probe {
 
     pub(super) fn run() {
         let args = std::env::args().skip(1).collect::<Vec<_>>();
+        if args == ["--model-picker"] {
+            Application::new().with_assets(NativeAssets).run(|cx| {
+                cx.activate(true);
+                cx.spawn(async |cx| {
+                    verify_provider_editors(cx, true).await;
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+            });
+            return;
+        }
         if let Ok(mode) = std::env::var("MATOU_TIER_BADGE_PROBE") {
             Application::new().with_assets(NativeAssets).run(move |cx| {
                 if mode != "verify" {
@@ -4436,7 +4464,7 @@ mod probe {
                     verify_dispatch_window(cx);
                     verify_narrow_dispatch_scroll(cx);
                     verify_theme_window(cx);
-                    verify_provider_editors(cx);
+                    verify_provider_editors(cx, false).await;
                     assert!(verify_subscription_window(cx, None).is_none());
                     verify_window(cx);
                     verify_delete_window(cx);

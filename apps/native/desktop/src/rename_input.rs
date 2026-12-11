@@ -234,6 +234,20 @@ impl RenameInput {
         input.session_loader_search_style = true;
         input
     }
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection = 0..self.text.len();
+        self.reversed = false;
+        cx.notify();
+    }
+
+    pub fn set_model_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.text = text;
+        self.selection = self.text.len()..self.text.len();
+        self.marked = None;
+        self.before_composition = None;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.replace(0..self.text.len(), "", false, cx);
     }
