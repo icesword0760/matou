@@ -56,6 +56,9 @@ fn models_urls(endpoint: &str) -> Result<Vec<Url>, &'static str> {
         return Err("invalid");
     }
     match (url.host_str(), url.path().trim_end_matches('/')) {
+        (Some("opencode.ai"), "/inference/go/anthropic") => {
+            url.set_path("/inference/go/v1/models");
+        }
         (Some("api.minimax.cn" | "api.minimax.io" | "api.minimaxi.com"), "/anthropic") => {
             url.set_path("/anthropic/v1/models");
         }
@@ -150,6 +153,10 @@ mod tests {
     #[test]
     fn maps_only_the_known_anthropic_endpoints() {
         for (endpoint, path) in [
+            (
+                "https://opencode.ai/inference/go/anthropic",
+                "/inference/go/v1/models",
+            ),
             ("https://api.minimax.cn/anthropic", "/anthropic/v1/models"),
             ("https://api.minimax.io/anthropic/", "/anthropic/v1/models"),
             ("https://api.minimaxi.com/anthropic", "/anthropic/v1/models"),
