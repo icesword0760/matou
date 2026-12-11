@@ -1860,7 +1860,7 @@ mod probe {
             press(window, "enter", cx);
         };
         check_shell(window, cx, |shell, _| {
-            assert!(shell.probe_subscription_quota("codex").contains("20%"))
+            assert!(shell.probe_subscription_quota("codex").contains("80%"))
         });
         update_shell(window, cx, |shell, _, cx| {
             shell.probe_compaction_mode("custom", cx);

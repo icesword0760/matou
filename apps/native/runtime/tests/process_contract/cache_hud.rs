@@ -114,6 +114,7 @@ fn hud(runtime: &mut RuntimeChild, session: &str, id: u64) -> Result<Value> {
     runtime.send(Command::GetAgentHud {
         request_id: id,
         session_id: session.to_owned(),
+        foreground: false,
     })?;
     let graph = wiring(runtime, "agentHudResult", id)?;
     Ok(graph["result"]["hud"]["contextGuard"]["cache"].clone())
@@ -689,6 +690,7 @@ exec /bin/sleep 60
             resumed.send(Command::GetAgentHud {
                 request_id,
                 session_id: seed.session.clone(),
+                foreground: false,
             })?;
             let graph = wiring(&mut resumed, "agentHudResult", request_id)?;
             let hud = &graph["result"]["hud"];

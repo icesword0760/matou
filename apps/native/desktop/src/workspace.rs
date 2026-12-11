@@ -4244,6 +4244,7 @@ pub struct Workspace {
     #[cfg(target_os = "windows")]
     quit_confirmation: QuitConfirmation<QuitConfirmationFocus>,
     main_theme_window: AnyWindowHandle,
+    main_window_active: bool,
     locale: InterfaceLocale,
     locale_preference: LocalePreference,
     data_root: Option<PathBuf>,
@@ -5364,6 +5365,7 @@ impl Workspace {
             }
         });
         cx.observe_window_activation(window, |this, window, cx| {
+            this.main_window_active = window.is_window_active();
             if !window.is_window_active() {
                 this.cancel_card_drag(cx);
             }
@@ -5510,6 +5512,7 @@ impl Workspace {
             last_shortcut_alt: None,
             locale_save_pending: false,
             main_theme_window: workspace_window,
+            main_window_active: window.is_window_active(),
             theme,
             theme_config,
             skins,
@@ -22099,6 +22102,7 @@ impl Workspace {
                 primary.set(FooterSlot::Agents, agents);
             }
             if let Some(quota) = quota {
+                primary.subscription_quota = live["subscriptionRemaining"].is_object();
                 primary.set(FooterSlot::Quota, quota);
             }
             primary.open_menu = footer_menu
@@ -25759,25 +25763,31 @@ impl FooterSlot {
         Self::Instructions,
         Self::Permission,
         Self::Model,
+        Self::Quota,
         Self::Context,
         Self::Cache,
         Self::CacheMark,
         Self::Handoff,
         Self::Agents,
-        Self::Quota,
     ];
 }
 
 type FooterSlotWidths = [Option<Pixels>; FooterSlot::DISPLAY_ORDER.len()];
 
-fn fit_footer_primary(
+fn fit_footer_primary(widths: FooterSlotWidths, budget: Pixels, gap: Pixels) -> FooterSlotWidths {
+    fit_footer_in_order(widths, budget, gap, std::array::from_fn(|i| i))
+}
+
+fn fit_footer_in_order(
     widths: FooterSlotWidths,
     mut budget: Pixels,
     gap: Pixels,
+    order: [usize; 9],
 ) -> FooterSlotWidths {
     let mut fitted = FooterSlotWidths::default();
     let mut has_item = false;
-    for (index, width) in widths.into_iter().enumerate() {
+    for index in order {
+        let width = widths[index];
         let Some(width) = width else { continue };
         if index == FooterSlot::CacheMark as usize {
             continue;
@@ -25809,6 +25819,7 @@ fn fit_footer_primary(
 /// This element receives the remaining width in the same frame, including
 /// during resize. Selection never feeds back into the measured row width.
 struct FooterPrimary {
+    subscription_quota: bool,
     gap: Pixels,
     items: [Option<AnyElement>; FooterSlot::DISPLAY_ORDER.len()],
     open_menu: Option<(FooterMenu, WeakEntity<Workspace>)>,
@@ -25826,6 +25837,7 @@ impl FooterPrimary {
     fn new(gap: Pixels) -> Self {
         Self {
             gap,
+            subscription_quota: false,
             items: Default::default(),
             open_menu: None,
         }
@@ -25885,11 +25897,28 @@ impl Element for FooterPrimary {
             window.compute_layout(layout, intrinsic, cx);
             Some((layout, window.layout_bounds(layout).size))
         });
-        let widths = fit_footer_primary(
-            layouts.map(|layout| layout.map(|(_, size)| size.width)),
-            bounds.size.width,
-            self.gap,
-        );
+        let intrinsic_widths = layouts.map(|layout| layout.map(|(_, size)| size.width));
+        let widths = if self.subscription_quota {
+            let order = [
+                FooterSlot::Permission,
+                FooterSlot::Model,
+                FooterSlot::Quota,
+                FooterSlot::Context,
+                FooterSlot::Handoff,
+                FooterSlot::Agents,
+                FooterSlot::Cache,
+                FooterSlot::CacheMark,
+                FooterSlot::Instructions,
+            ];
+            fit_footer_in_order(
+                intrinsic_widths,
+                bounds.size.width,
+                self.gap,
+                order.map(|s| s as usize),
+            )
+        } else {
+            fit_footer_primary(intrinsic_widths, bounds.size.width, self.gap)
+        };
         let mut x = bounds.left();
         for slot in FooterSlot::DISPLAY_ORDER {
             let index = slot as usize;

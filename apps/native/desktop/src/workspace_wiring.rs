@@ -2900,6 +2900,11 @@ impl Workspace {
             if state.request.is_some() || state.refresh_at.is_some_and(|at| now < at) {
                 continue;
             }
+            let foreground = if let Some(child) = self.wiring.children.get(&session_id) {
+                child.window.is_active(cx).unwrap_or(false)
+            } else {
+                self.main_window_active && self.level_focus() == Some(session_id.as_str())
+            };
             let request_id = self.next_wiring_request();
             if self
                 .commands
@@ -2908,6 +2913,7 @@ impl Workspace {
                     Command::GetAgentHud {
                         request_id,
                         session_id: session_id.clone(),
+                        foreground,
                     },
                 )
                 .is_ok()

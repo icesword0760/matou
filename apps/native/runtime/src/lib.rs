@@ -50,6 +50,7 @@ mod safe_browser;
 pub mod search;
 pub mod session;
 mod shell_input;
+mod subscription_footer;
 pub mod subscription_launch;
 mod subscription_service;
 mod transcript_backfill;

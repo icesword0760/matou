@@ -138,6 +138,12 @@ impl ModelRouterManager {
         }
     }
 
+    pub(crate) fn footer_environment(
+        &self,
+    ) -> &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+        &self.environment
+    }
+
     pub fn current_connection(&self) -> Option<RouterConnection> {
         self.shared.state.lock().unwrap().connection.clone()
     }

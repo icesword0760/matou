@@ -1359,7 +1359,10 @@ fn quota_label(key: &str) -> String {
     key.to_owned()
 }
 
-fn match_antigravity_quota(windows: &[UsageWindow], model: Option<&str>) -> Vec<UsageWindow> {
+pub(crate) fn match_antigravity_quota(
+    windows: &[UsageWindow],
+    model: Option<&str>,
+) -> Vec<UsageWindow> {
     let Some(model) = model else {
         return windows.to_vec();
     };

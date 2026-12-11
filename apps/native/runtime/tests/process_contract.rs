@@ -4570,6 +4570,7 @@ fn claude_restore_rejects_a_child_hook_and_keeps_serving_the_confirmed_session()
     child.send(Command::GetAgentHud {
         request_id: 1,
         session_id: child.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -6689,6 +6690,7 @@ while IFS= read -r line; do :; done
     child.send(Command::GetAgentHud {
         request_id: 55,
         session_id: child.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     let hud = loop {
@@ -6752,6 +6754,7 @@ while IFS= read -r line; do :; done
     child.send(Command::GetAgentHud {
         request_id: 56,
         session_id: child.session.clone(),
+        foreground: false,
     })?;
     let deadline = Instant::now() + TIMEOUT;
     loop {

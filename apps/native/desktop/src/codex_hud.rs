@@ -19,7 +19,7 @@ use super::{
     popover_colors, shadow, skin_popover_colors, tooltip_box, workspace_popover_colors,
     workspace_skin,
 };
-use crate::ui_text::ui_text;
+use crate::ui_text::{remaining_percent, ui_text};
 
 pub(super) const HANDOFF_ESTIMATED_TOKENS: u64 = 4_000;
 
@@ -1509,7 +1509,7 @@ pub(super) struct UsageWindow {
 
 impl UsageWindow {
     pub(super) fn summary(&self) -> String {
-        let mut label = format!("{} {}", self.label, format_context_percent(self.percent));
+        let mut label = format!("{} {}", self.label, remaining_percent(100. - self.percent));
         if let Some(reset) = &self.reset {
             label.push_str(&format!(" · {reset}"));
         }
@@ -1562,10 +1562,13 @@ pub(super) fn footer_usage_windows(usages: &[&UsageWindow]) -> Vec<usize> {
 
 pub(super) fn footer_quota_row(
     usage: &UsageWindow,
-    palette: FooterPalette,
+    locale: InterfaceLocale,
+    first: bool,
     key: &'static str,
     percent_key: &'static str,
 ) -> Div {
+    let label = usage.label.as_ref();
+    let label = if label == "Weekly" { locale.text("周", "week") } else { label };
     div()
         .flex_none()
         .flex()
@@ -1573,15 +1576,10 @@ pub(super) fn footer_quota_row(
         .gap(px(3.))
         .whitespace_nowrap()
         .children(footer_bounds_probe(key))
-        .child(footer_text(key, usage.label.clone()))
+        .when(first, |el| el.child(ui_text(locale.text("剩余", "Left"))))
+        .child(footer_text(key, label.to_owned()))
         .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgba(palette.usage_accent))
-                .child(footer_text(
-                    percent_key,
-                    format_context_percent(usage.percent),
-                )),
+            footer_text(percent_key, remaining_percent(100. - usage.percent)),
         )
 }
 
@@ -1604,7 +1602,7 @@ fn quota_row_with_colors(usage: &UsageWindow, percent: Rgba, reset: Rgba) -> Div
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(percent)
-                .child(ui_text(format_context_percent(usage.percent))),
+                .child(ui_text(remaining_percent(100. - usage.percent))),
         )
         .children(
             usage
@@ -1781,10 +1779,10 @@ mod tests {
         });
         let current = usage_windows(&hud, "usageWindows");
         let groups = usage_windows(&hud, "allUsageWindows");
-        assert_eq!(current[0].summary(), "Current model 91% · 12:00");
+        assert_eq!(current[0].summary(), "Current model 9% · 12:00");
         assert_eq!(current[0].color(false), rgb(0xcf222e));
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].summary(), "Other models 77%");
+        assert_eq!(groups[0].summary(), "Other models 23%");
         assert_eq!(groups[0].color(true), rgb(0xd29922));
     }
 
