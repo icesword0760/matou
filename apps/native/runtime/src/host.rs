@@ -2067,6 +2067,7 @@ fn handoff_brief_value(session_id: &str, brief: HandoffBrief) -> Value {
         "transcriptUnavailable": brief.transcript_unavailable,
         "redactionCount": brief.redaction_count,
         "warnings": brief.warnings,
+        "coverageNotes": brief.coverage_notes,
     })
 }
 
@@ -2739,33 +2740,7 @@ impl RuntimeWiring {
                             supplement.as_deref(),
                         )
                     })
-                    .map_or(Value::Null, |brief| {
-                        json!({
-                            "sessionId": session_id,
-                            "markdown": brief.markdown,
-                            "modifiedFiles": brief.modified_files,
-                            "logIds": brief.log_ids,
-                            "contextPercent": brief.context_percent,
-                            "sourceKind": brief.source_kind,
-                            "targetKind": brief.target_kind,
-                            "sourceSessionId": brief.source_session_id,
-                            "providerSessionId": brief.provider_session_id,
-                            "cwd": brief.cwd,
-                            "branch": brief.branch,
-                            "transcriptPath": brief.transcript_path,
-                            "turnCount": brief.turn_count,
-                            "includedTurns": brief.included_turns,
-                            "modifiedFileCount": brief.modified_file_count,
-                            "recentToolCount": brief.recent_tool_count,
-                            "logIdCount": brief.log_id_count,
-                            "estimatedChars": brief.estimated_chars,
-                            "sourceBusy": brief.source_busy,
-                            "gitSnapshotTimedOut": brief.git_snapshot_timed_out,
-                            "transcriptUnavailable": brief.transcript_unavailable,
-                            "redactionCount": brief.redaction_count,
-                            "warnings": brief.warnings,
-                        })
-                    })),
+                    .map_or(Value::Null, |brief| handoff_brief_value(session_id, brief))),
             ),
             _ => return None,
         };

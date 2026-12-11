@@ -1,5 +1,30 @@
 use super::*;
 
+fn handoff_paragraph(message: &str) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .whitespace_normal()
+        // The trigger uses nowrap. Explicitly restore unlimited wrapping on
+        // both platforms, including when a parent supplies a line clamp.
+        .line_clamp(usize::MAX)
+        .child(ui_text(message.to_owned()).pre_line())
+}
+
+fn handoff_scroll_body(height: Pixels) -> Stateful<Div> {
+    div()
+        .id("footer-handoff-body")
+        .debug_selector(|| "handoff-scroll".into())
+        .min_h_0()
+        .flex_1()
+        .max_h((height - px(110.)).max(px(120.)))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+}
+
 fn handoff_brief_ready(
     brief: &Value,
     request: Option<u64>,
@@ -450,32 +475,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.render_handoff_menu(&popup.session, popup.handoff.as_ref().expect("handoff menu state"), window, cx)
+    }
+
+    fn render_handoff_menu(
+        &self,
+        source_session: &str,
+        handoff: &footer_controls::HandoffMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let locale = self.locale;
         let colors = self.popover_workspace_palette();
         let skin = self.skin();
-        let handoff = popup.handoff.as_ref().expect("handoff menu state");
         let brief = handoff.brief.as_ref().unwrap_or(&Value::Null);
         let source_kind = brief["sourceKind"]
             .as_str()
-            .or_else(|| self.hud_node(&popup.session).and_then(|node| node["currentMode"].as_str()))
+            .or_else(|| self.hud_node(source_session).and_then(|node| node["currentMode"].as_str()))
             .unwrap_or("claude-code");
         let target_kind = handoff.target_kind.as_str();
         let (source_label, _, source_color) = Self::handoff_agent(source_kind, locale);
         let redaction_count = brief["redactionCount"].as_u64().unwrap_or_default();
         let source_busy = brief["sourceBusy"] == true;
-        let git_timed_out = brief["gitSnapshotTimedOut"] == true;
-        let transcript_unavailable = brief["transcriptUnavailable"] == true;
-        let warnings = brief["warnings"]
-            .as_array()
-            .map(|warnings| {
-                warnings
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            })
-            .unwrap_or_default();
-        let urgent_warning = source_busy || git_timed_out || transcript_unavailable || !warnings.is_empty();
+        let messages = |key: &str| brief[key].as_array().into_iter().flatten().filter_map(Value::as_str);
         let width = (window.viewport_size().width - px(28.)).clamp(px(310.), px(430.));
         let height = (window.viewport_size().height - px(72.)).clamp(px(250.), px(610.));
         let source_turns = brief["turnCount"]
@@ -486,14 +508,7 @@ impl Workspace {
             .as_f64()
             .map(|percent| format!("{percent:.0}%"));
 
-        let mut body = div()
-            .id("footer-handoff-body")
-            .flex_1()
-            .max_h((height - px(110.)).max(px(120.)))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+        let mut body = handoff_scroll_body(height)
             .child(
                 div()
                     .flex()
@@ -522,7 +537,7 @@ impl Workspace {
                 let (label, _, color) = Self::handoff_agent(kind, locale);
                 let selected = target_kind == kind;
                 let same = source_kind_owned == kind;
-                let session = popup.session.clone();
+                let session = source_session.to_owned();
                 self.cache_action(
                     format!("footer-handoff-target-{kind}"),
                     label,
@@ -560,24 +575,15 @@ impl Workspace {
                 .child(handoff.supplement.clone()),
         );
 
-        if urgent_warning {
-            let message = if !warnings.is_empty() {
-                warnings.clone()
-            } else if source_busy {
-                locale.text("原卡仍在输出，交接单会截取到最近稳定轮次。", "The source card is still running. The brief uses the latest stable turn.").into()
-            } else if git_timed_out {
-                locale.text("Git 快照超时，已保留运行时观察到的改动。", "Git snapshot timed out. Runtime file observations are retained.").into()
-            } else {
-                locale.text("原厂记录尚未落盘，已降级为运行时观察值。", "The provider transcript is not available yet. Runtime observations are used.").into()
-            };
+        if messages("warnings").next().is_some() {
             body = body.child(
-                div()
-                    .px(px(7.))
-                    .py(px(5.))
-                    .rounded(px(5.))
+                div().flex_none().flex().flex_col().gap(px(4.)).whitespace_normal()
+                    .px(px(7.)).py(px(5.)).rounded(px(5.))
                     .bg(rgba((0xb4530aff & 0xffffff00) | 0x18))
                     .text_color(rgb(0xb4530a))
-                    .child(ui_text(message)),
+                    .children(messages("warnings").enumerate().map(|(index, message)|
+                        handoff_paragraph(message).debug_selector(|| format!("handoff-warning-{index}"))
+                    )),
             );
         } else if redaction_count > 0 {
             let message = match locale {
@@ -614,7 +620,7 @@ impl Workspace {
 
         let pack_open = handoff.pack_open;
         let preview_open = handoff.preview_open;
-        let session = popup.session.clone();
+        let session = source_session.to_owned();
         let toggle_pack = self.cache_action(
             "footer-handoff-pack".to_owned(),
             locale.text(
@@ -636,7 +642,7 @@ impl Workspace {
                 cx.notify();
             },
         );
-        let session = popup.session.clone();
+        let session = source_session.to_owned();
         let toggle_preview = self.cache_action(
             "footer-handoff-preview".to_owned(),
             locale.text(
@@ -671,6 +677,7 @@ impl Workspace {
             };
             body = body.child(
                 div()
+                    .flex_none()
                     .p(px(7.))
                     .rounded(px(6.))
                     .bg(rgba(colors.panel_muted))
@@ -686,6 +693,9 @@ impl Workspace {
                         locale.text("交接单", "brief"),
                         Self::handoff_chars(chars),
                     )))
+                    .children(messages("coverageNotes").enumerate().map(|(index, message)|
+                        handoff_paragraph(message).debug_selector(|| format!("handoff-coverage-{index}"))
+                    ))
                     .child(div().text_color(rgba(colors.accent)).child(ui_text(locale.text(
                         "原卡完整留在左侧，随时可切回查阅。",
                         "The original card stays available on the left.",
@@ -723,7 +733,7 @@ impl Workspace {
         let target_label = Self::handoff_agent(target_kind, locale).0;
         let target_kind_owned = target_kind.to_owned();
         let same_agent = source_kind == target_kind;
-        let busy = self.context_rescue_requests.contains_key(&popup.session);
+        let busy = self.context_rescue_requests.contains_key(source_session);
         let supplement_text = handoff.supplement.read(cx).text.trim().to_owned();
         let brief_matches_input = handoff_brief_ready(
             brief,
@@ -733,7 +743,7 @@ impl Workspace {
             &supplement_text,
         );
         let can_submit = brief_matches_input && !busy;
-        let session = popup.session.clone();
+        let session = source_session.to_owned();
         let supplement = handoff.supplement.clone();
         let main = self.cache_action(
             "footer-handoff-submit".to_owned(),
@@ -759,6 +769,11 @@ impl Workspace {
                 this.dismiss_footer_popover(window, cx);
             },
         )
+        .min_w_0()
+        .flex_shrink()
+        .whitespace_normal()
+        .line_clamp(usize::MAX)
+        .debug_selector(|| "handoff-submit".into())
         .when(!can_submit, |button| button.opacity(0.5));
         let markdown = brief["markdown"].as_str().map(str::to_owned);
         let can_copy = brief_matches_input;
@@ -777,6 +792,7 @@ impl Workspace {
                 this.show_toast(this.locale.text("已复制脱敏交接单", "Redacted handoff brief copied"), cx);
             },
         )
+        .debug_selector(|| "handoff-copy".into())
         .when(!can_copy, |button| button.opacity(0.5));
 
         div()
@@ -823,6 +839,12 @@ impl Workspace {
                     ),
             )
             .child(body)
+            .children(source_busy.then(|| {
+                div().flex_none().text_color(rgba(colors.muted)).child(handoff_paragraph(locale.text(
+                    "原卡还在运行，本次交接只带走已读到的内容。",
+                    "The source card is still running. This handoff carries what has been read so far.",
+                )))
+            }))
             .child(div().flex_none().flex().justify_between().gap(px(6.)).child(main).child(copy))
             .child(
                 div()
@@ -923,6 +945,81 @@ mod cache_ui_tests {
     fn cache_time_uses_readable_units() {
         assert_eq!(cache_time(42), "~45s");
         assert_eq!(cache_time(44), "~45s");
+    }
+
+    #[test]
+    fn handoff_messages_wrap_and_scroll_at_minimum_size() {
+        use super::{footer_controls::HandoffMenu, InterfaceLocale, RenameInput, RuntimeCommands, Workspace};
+        use gpui::{prelude::*, *};
+
+        struct NarrowPanel(Entity<Workspace>, HandoffMenu);
+        impl Render for NarrowPanel {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |view, cx| {
+                    div().whitespace_nowrap().line_clamp(1)
+                        .child(view.render_handoff_menu("source", &self.1, window, cx))
+                })
+            }
+        }
+
+        for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+            let mut app = TestAppContext::single();
+            let (_, cx) = app.add_window_view(|window, cx| {
+                let (_, events) = async_channel::unbounded();
+                let workspace = cx.new(|cx| {
+                    let mut view = Workspace::with_launch_options(RuntimeCommands::for_test(), events, window, cx, None);
+                    view.locale = locale;
+                    view
+                });
+                let menu = HandoffMenu {
+                    target_kind: "antigravity".into(),
+                    supplement: cx.new(|cx| RenameInput::new(String::new(), cx)),
+                    brief_request: None,
+                    brief: Some(serde_json::json!({
+                        "markdown": "static preview",
+                        "sourceBusy": true,
+                        "warnings": [
+                            locale.text("最后一条记录没能读全，最近的要求可能没带上。请先预览交接单，或在补充框里写下要交代的事。", "The last transcript record could not be read completely; the latest instruction may be missing. Preview the brief or add the instruction in the supplement box."),
+                            locale.text("有内容没能读全，可能少带了要求；请预览交接单确认。", "Some transcript content could not be read; the brief may be missing a request. Preview the brief to check.")
+                        ],
+                        "coverageNotes": [format!("Provider ID {}", "a".repeat(160))]
+                    })),
+                    brief_snapshot: Some(("antigravity".into(), String::new())),
+                    brief_debounce: None,
+                    brief_timeout: None,
+                    error: None,
+                    pack_open: true,
+                    preview_open: false,
+                    _subscription: Subscription::new(|| {}),
+                };
+                NarrowPanel(workspace, menu)
+            });
+            cx.simulate_resize(size(px(310.), px(250.)));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let body = cx.debug_bounds("handoff-scroll").unwrap();
+            let copy = cx.debug_bounds("handoff-copy").unwrap();
+            let submit = cx.debug_bounds("handoff-submit").unwrap();
+            assert!(body.size.width <= px(310.) && body.bottom() <= copy.top());
+            assert!(copy.bottom() <= px(250.) && copy.right() <= px(310.), "{locale:?}: body={body:?}, submit={submit:?}, copy={copy:?}");
+            assert!(submit.left() >= px(0.) && submit.right() <= copy.left());
+            let first = cx.debug_bounds("handoff-warning-0").unwrap();
+            let second = cx.debug_bounds("handoff-warning-1").unwrap();
+            assert!(first.size.height > px(20.) && second.top() >= first.bottom());
+            assert!(cx.debug_bounds("handoff-coverage-0").unwrap().bottom() > body.bottom());
+            cx.simulate_event(ScrollWheelEvent {
+                position: body.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-1500.))),
+                ..Default::default()
+            });
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let note = cx.debug_bounds("handoff-coverage-0").unwrap();
+            assert!(note.size.height > px(20.) && note.bottom() <= body.bottom() + px(1.));
+            assert_eq!(copy, cx.debug_bounds("handoff-copy").unwrap());
+            cx.simulate_click(copy.center(), Modifiers::none());
+            cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("static preview")));
+        }
     }
 
     #[test]

@@ -188,6 +188,7 @@ pub struct HandoffBrief {
     pub transcript_unavailable: bool,
     pub redaction_count: usize,
     pub warnings: Vec<String>,
+    pub coverage_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -594,19 +595,19 @@ impl SessionContextGuard {
             .filter(|text| !text.is_empty())
             .map(&mut redact);
         let english = matches!(locale, InterfaceLocale::English);
-        let excerpt = handoff::extract(
+        let mut excerpt = handoff::extract(
             source_kind.as_str(),
             provider_session_id.as_deref(),
             options.transcript_path,
             secrets,
             english,
+            options.source_busy,
         );
-        let mut warnings = excerpt.warnings.clone();
         if options.git_snapshot_timed_out {
-            warnings.push(if english {
-                "Git snapshot exceeded 400ms, so recorded file observations were retained".into()
+            excerpt.coverage_notes.push(if english {
+                "Changed files come from runtime observations and may be incomplete.".into()
             } else {
-                "Git 快照超过 400ms，已保留运行时记录的改动文件".into()
+                "改动文件来自运行时观察，可能不全。".into()
             });
         }
         let mut markdown = render_handoff_markdown(
@@ -635,7 +636,6 @@ impl SessionContextGuard {
             transcript_path.as_deref(),
             supplement.as_deref(),
             &excerpt,
-            &warnings,
             locale,
         );
         for tool in &mut recent_tools {
@@ -655,8 +655,13 @@ impl SessionContextGuard {
         }
 
         let markdown_before_redaction = markdown.clone();
-        let markdown = redact_secrets(&markdown);
+        let mut markdown = redact_secrets(&markdown);
         redaction_count += redaction_delta(&markdown_before_redaction, &markdown);
+        if markdown.len() > handoff::HANDOFF_LIMIT {
+            let marker = locale.text("\n\n[交接单已按上限截断]\n", "\n\n[Handoff truncated]\n");
+            markdown.truncate(markdown.floor_char_boundary(handoff::HANDOFF_LIMIT - marker.len()));
+            markdown.push_str(marker);
+        }
         redaction_count += excerpt.redaction_count;
         let recent_tool_count = recent_tools.len();
         HandoffBrief {
@@ -684,7 +689,8 @@ impl SessionContextGuard {
             git_snapshot_timed_out: options.git_snapshot_timed_out,
             transcript_unavailable: excerpt.unavailable,
             redaction_count,
-            warnings,
+            warnings: excerpt.warnings,
+            coverage_notes: excerpt.coverage_notes,
         }
     }
 
@@ -980,7 +986,6 @@ fn render_extended_handoff_markdown(
     transcript_path: Option<&str>,
     supplement: Option<&str>,
     excerpt: &handoff::TranscriptExcerpt,
-    warnings: &[String],
     locale: InterfaceLocale,
 ) -> String {
     let english = matches!(locale, InterfaceLocale::English);
@@ -1030,28 +1035,38 @@ fn render_extended_handoff_markdown(
             branch.trim()
         ));
     }
-    if !warnings.is_empty() {
+    if !excerpt.warnings.is_empty() {
         header.push_str(&format!(
             "- **{}**: {}\n",
             if english { "Status" } else { "状态" },
-            warnings.join("; ")
+            excerpt.warnings.join("; ")
         ));
     }
-    header.push('\n');
-    if let Some(supplement) = supplement {
-        header.push_str(if english {
-            "## Handoff instructions\n"
-        } else {
-            "## 本次交接补充交代\n"
-        });
-        header.push_str(supplement.trim());
-        header.push_str("\n\n");
+    if !excerpt.coverage_notes.is_empty() {
+        header.push_str(&format!("- **{}**: {}\n", locale.text("覆盖范围", "Coverage"), excerpt.coverage_notes.join(" ")));
     }
-    header.push_str(if english {
-        "## Original goal and recent conversation\n"
-    } else {
-        "## 原始目标与近期对话脉络\n"
-    });
+    header.push('\n');
+    // Reserve the rendered conversation before spending any space on the
+    // supplement. Header pointers can themselves be unusually long.
+    let conversation_heading = locale.text("## 原始目标与近期对话脉络\n", "## Original goal and recent conversation\n");
+    let marker = locale.text("\n\n[交接单已按上限截断]\n", "\n\n[Handoff truncated]\n");
+    let before_conversation = handoff::HANDOFF_LIMIT - excerpt.text.len() - conversation_heading.len() - marker.len() - 3;
+    header.truncate(header.floor_char_boundary(header.len().min(before_conversation)));
+    if let Some(supplement) = supplement {
+        let title = locale.text("## 本次交接补充交代\n", "## Handoff instructions\n");
+        let available = before_conversation.saturating_sub(header.len() + title.len() + 2);
+        if available >= "…".len() {
+            header.push_str(title);
+            if supplement.len() <= available {
+                header.push_str(supplement);
+            } else {
+                header.push_str(&supplement[..supplement.floor_char_boundary(available - "…".len())]);
+                header.push('…');
+            }
+            header.push_str("\n\n");
+        }
+    }
+    header.push_str(conversation_heading);
     if excerpt.text.is_empty() {
         header.push_str(if english {
             "Transcript content is unavailable. Continue from the runtime observations below.\n"
@@ -1079,16 +1094,7 @@ fn render_extended_handoff_markdown(
         "- 需要回查时按原厂会话 ID 只读打开，切勿修改源会话。\n\n"
     });
     header.push_str(&markdown);
-    let mut redacted = redact_secrets(&header);
-    if redacted.chars().count() > handoff::HANDOFF_LIMIT {
-        redacted.truncate(redacted.floor_char_boundary(handoff::HANDOFF_LIMIT));
-        redacted.push_str(if english {
-            "\n\n[Handoff truncated]\n"
-        } else {
-            "\n\n[交接单已按上限截断]\n"
-        });
-    }
-    redacted
+    header
 }
 
 fn redaction_delta(original: &str, redacted: &str) -> usize {
@@ -1329,6 +1335,49 @@ mod tests {
             InterfaceLocale::English,
         );
         assert!(brief_en.markdown.contains("# Session Handoff Brief"));
+    }
+
+    #[test]
+    fn handoff_reserves_the_latest_request_in_the_final_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let text = "中文🙂".repeat(900);
+        let mut rows = Vec::new();
+        for index in 0..9 {
+            rows.push(serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"text","text":format!("要求{index}-{text}-结尾{index}")},
+                {"type":"image","source":{"data":"IMAGE_BYTES_MUST_STAY_OUT"}}
+            ]}}).to_string());
+            rows.push(serde_json::json!({"type":"assistant","message":{"role":"assistant","content":text}}).to_string());
+        }
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        let supplement = "很长的补充交代".repeat(3000);
+        let observations = vec!["很长的运行记录".repeat(2000)];
+        let logs = vec!["log".repeat(1000)];
+        let guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+            let options = HandoffOptions {
+                transcript_path: Some(&path),
+                git_snapshot_timed_out: true,
+                supplement: Some(&supplement),
+                ..Default::default()
+            };
+            let build = || guard.build_handoff_with_options(None, None, locale, &observations, &logs, &[], &options);
+            let brief = build();
+            assert_eq!(brief.markdown, build().markdown);
+            assert!(brief.markdown.len() <= handoff::HANDOFF_LIMIT);
+            assert!(brief.markdown.contains("要求0-") && brief.markdown.contains("要求8-"));
+            assert!(brief.markdown.contains(&format!("结尾8\n{}", locale.text("（原消息含截图，交接单仅含文字）", "(Original message included a screenshot; only text is included.)"))));
+            assert!(!brief.markdown.contains("IMAGE_BYTES_MUST_STAY_OUT"));
+            assert!(brief.warnings.is_empty());
+            assert!(!brief.markdown.contains(locale.text("**状态**", "**Status**")));
+            assert!(brief.markdown.contains(locale.text("**覆盖范围**", "**Coverage**")));
+            assert!(brief.coverage_notes.iter().all(|s| brief.markdown.contains(s)));
+            assert_eq!(brief.included_turns, brief.markdown.matches("要求").count());
+            assert!(brief.coverage_notes[0].contains(&(9-brief.included_turns).to_string()));
+            let excerpt = handoff::extract("claude-code", None, Some(&path), &[], matches!(locale,InterfaceLocale::English), false);
+            assert!(excerpt.text.len() <= handoff::CONVERSATION_BUDGET);
+        }
     }
 
     #[test]

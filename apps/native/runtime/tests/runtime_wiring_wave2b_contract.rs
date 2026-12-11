@@ -1771,6 +1771,9 @@ exec /bin/cat
             .as_str()
             .is_some_and(|text| !text.is_empty())
     );
+    assert!(brief["coverageNotes"].as_array().is_some_and(|notes| notes.iter().all(|note|
+        note.as_str().is_some_and(|note| brief["markdown"].as_str().unwrap().contains(note))
+    )));
     assert_eq!(
         brief,
         json!({
@@ -1796,6 +1799,7 @@ exec /bin/cat
             "gitSnapshotTimedOut": false,
             "transcriptUnavailable": brief["transcriptUnavailable"],
             "redactionCount": brief["redactionCount"],
+            "coverageNotes": brief["coverageNotes"],
             "warnings": brief["warnings"]
         })
     );

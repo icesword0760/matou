@@ -526,6 +526,18 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
 fn rescue_can_create_a_cross_agent_sibling_without_touching_source() -> Result<()> {
     let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
     fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
+    let transcript = fixture.root.path().join("static.jsonl");
+    fs::write(&transcript, json!({"type":"user","message":{"role":"user","content":[
+        {"type":"text","text":"下一任请先核对截图描述"},
+        {"type":"image","source":{"type":"base64","data":"IMAGE_BYTES_MUST_STAY_OUT"}}
+    ]}}).to_string())?;
+    source_hook(&mut fixture.owner).claude_transcript = Some(transcript);
+    let supplement = "继续检查跨 Agent 交接 api_key=secret-value";
+    let preview = fixture.owner.session_handoff_brief_with_options(
+        SOURCE, &fixture.data, Some("codex"), Some(supplement),
+    ).unwrap();
+    assert!(preview.markdown.contains("下一任请先核对截图描述\n（原消息含截图，交接单仅含文字）"));
+    assert!(!preview.markdown.contains("IMAGE_BYTES_MUST_STAY_OUT"));
     let source_before = fixture.owner.session(SOURCE)?.unwrap();
     let (created, prompt, _) = start_context_rescue(
         &mut fixture.owner,
@@ -535,9 +547,10 @@ fn rescue_can_create_a_cross_agent_sibling_without_touching_source() -> Result<(
         31,
         SOURCE,
         Some("codex"),
-        Some("继续检查跨 Agent 交接 api_key=secret-value"),
+        Some(supplement),
     )?
     .unwrap();
+    assert_eq!(preview.markdown, prompt.markdown);
     assert_eq!(created["session"]["kind"], "codex");
     assert_eq!(created["session"]["cwd"], source_before.cwd);
     assert_eq!(fixture.owner.session(SOURCE)?.unwrap().kind, "claude-code");
