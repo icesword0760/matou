@@ -149,6 +149,8 @@ pub struct SessionWorker {
     wake: SessionWaker,
     process_id: u32,
     pub(crate) recovery_history_gap: Option<crate::history::HistoryGapCode>,
+    pub(crate) conversation_backfill_status:
+        matou_native_runtime::conversation::switching::BackfillStatus,
     shell_input: Arc<Mutex<ShellInput>>,
     thread: Option<JoinHandle<Result<()>>>,
 }
@@ -216,6 +218,7 @@ impl SessionWorker {
                                 session.waker(),
                                 session.process_id(),
                                 session.recovery_history_gap(),
+                                session.conversation_backfill_status(),
                             )))
                             .is_err()
                         {
@@ -240,14 +243,17 @@ impl SessionWorker {
             })
             .context("start Shell session worker")?;
         match startup.recv() {
-            Ok(Ok((wake, process_id, recovery_history_gap))) => Ok(Self {
-                commands,
-                wake,
-                process_id,
-                recovery_history_gap,
-                shell_input,
-                thread: Some(thread),
-            }),
+            Ok(Ok((wake, process_id, recovery_history_gap, conversation_backfill_status))) => {
+                Ok(Self {
+                    commands,
+                    wake,
+                    process_id,
+                    recovery_history_gap,
+                    conversation_backfill_status,
+                    shell_input,
+                    thread: Some(thread),
+                })
+            }
             Ok(Err(error)) => {
                 let _ = join(thread);
                 Err(error)

@@ -708,6 +708,12 @@ struct ConversationHistoryWindow {
     applied: bool,
 }
 
+impl ConversationHistoryWindow {
+    fn has_unapplied_history(&self) -> bool {
+        !self.applied && self.start != self.end
+    }
+}
+
 fn conversation_mode_path(root: &Path, card_id: &str) -> PathBuf {
     let encoded: String = card_id
         .as_bytes()
@@ -786,7 +792,9 @@ fn prepare_conversation_backfill(
         // conversation mode. A terminal launch that already exists stays intact.
         return None;
     }
-    if window.applied && provider_session_id == Some(window.provider_session_id.as_str()) {
+    if (window.applied || (window.start.is_some() && window.start == window.end))
+        && provider_session_id == Some(window.provider_session_id.as_str())
+    {
         return Some(TerminalBackfill::without_output(None));
     }
     let gap = match (path, window.start, window.end) {
@@ -2413,6 +2421,15 @@ impl ShellOwner {
                 let provider =
                     conversation::provider::ProviderProfile::for_card_kind(&stored.kind)?.id();
                 let mut binding = self.environment_provider_binding(card_id, &stored.kind)?;
+                if provider == ProviderId::Claude
+                    && self.claude_switch_binding_is_empty(&stored.cwd, binding.as_ref(), &record)
+                {
+                    binding = None;
+                    record.identity = None;
+                    if let Some(override_record) = record_override.as_deref_mut() {
+                        override_record.identity = None;
+                    }
+                }
                 // A failed terminal handoff can leave a DSH transcript that is still resumable.
                 let binding_identity = binding
                     .as_ref()
@@ -2678,7 +2695,7 @@ impl ShellOwner {
             } else if record
                 .backfill
                 .as_ref()
-                .is_some_and(|window| window.end.is_some() && !window.applied)
+                .is_some_and(ConversationHistoryWindow::has_unapplied_history)
             {
                 updates.push(ConversationUpdate::SwitchFinished(SwitchOutcome {
                     mode,
@@ -6580,7 +6597,10 @@ impl ShellOwner {
             {
                 recovery.transcript_path = resume_transcript.clone();
             }
-            if profile == LaunchProfile::ClaudeCode && expected_id.is_some() {
+            if profile == LaunchProfile::ClaudeCode
+                && expected_id.is_some()
+                && conversation_backfill.is_none()
+            {
                 conversation_backfill = prepare_conversation_backfill(
                     &options.launch.data_root,
                     &session_id,
@@ -7098,7 +7118,7 @@ impl ShellOwner {
         };
         if let Some(root) = backfill_root
             && !switch_backfill
-            && worker.recovery_history_gap.is_none()
+            && worker.conversation_backfill_status != BackfillStatus::HistoryAvailable
             && let Err(error) = finish_conversation_backfill(&root, &session_id)
         {
             // The journal marker still makes a retry safe if the mode

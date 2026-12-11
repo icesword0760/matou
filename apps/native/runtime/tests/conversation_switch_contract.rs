@@ -482,6 +482,7 @@ fn incomplete_save_blocks_launch_but_backfill_failure_keeps_the_target_live() ->
         .open(fixture.history_path())?
         .write_all(b"{bad json}\n")?;
     let outcome = fixture.switch(Terminal)?;
+    println!("partial backfill: {outcome:?}");
     assert_eq!(outcome.backfill, BackfillStatus::HistoryAvailable);
     assert_eq!(fixture.active_writers(), (true, false));
     fixture.action(ConversationAction::ReadHistory {
@@ -545,6 +546,45 @@ fn provider_cards_select_their_fixture_and_round_trip_with_the_same_identity() -
 }
 
 #[test]
+fn switch_back_without_a_saved_identity_starts_a_terminal() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.change_kind("claude-code")?;
+    fixture.force_conversation_mode()?;
+
+    let outcome = fixture.switch(Terminal)?;
+    assert_eq!(outcome.mode, Terminal);
+    assert_eq!(outcome.backfill, BackfillStatus::NotNeeded);
+    assert_eq!(fixture.active_writers(), (true, false));
+    println!("no saved identity: {outcome:?}, one terminal writer");
+    Ok(())
+}
+
+#[test]
+fn switch_back_with_no_new_history_resumes_twice_without_a_warning() -> Result<()> {
+    let mut fixture = SwitchFixture::new()?;
+    fixture.inject_start(FakeAdapter::scripted(Vec::new()));
+    fixture.switch(Conversation)?;
+    let identity = fixture.identity().session_id.clone();
+    fixture.accept_terminal_identity(identity.clone());
+
+    for visit in 1..=2 {
+        let outcome = fixture.switch(Terminal)?;
+        println!("resumed visit {visit}: {outcome:?}");
+        assert_eq!(outcome.backfill, BackfillStatus::NotNeeded);
+        assert_eq!(fixture.active_writers(), (true, false));
+        fixture.action(ConversationAction::Inspect);
+        assert!(!fixture.take_updates()?.iter().any(|update| matches!(
+            update,
+            ConversationUpdate::SwitchFinished(outcome)
+                if outcome.backfill == BackfillStatus::HistoryAvailable
+        )));
+        fixture.switch(Conversation)?;
+        assert_eq!(fixture.identity().session_id, identity);
+    }
+    Ok(())
+}
+
+#[test]
 fn provider_mismatch_is_refused_and_real_terminal_restore_keeps_history_in_conversation_view()
 -> Result<()> {
     let mut production = SwitchFixture::new()?;
@@ -559,11 +599,13 @@ fn provider_mismatch_is_refused_and_real_terminal_restore_keeps_history_in_conve
     fixture.switch(Conversation)?;
     let original = fixture.identity().clone();
     fixture.accept_terminal_identity(original.session_id.clone());
+    fixture.insert_resumable_binding("codex", &original.session_id)?;
     fixture.disable_conversation_fixtures();
     std::fs::remove_file(fixture.history_path())?;
     let outcome = fixture.switch(Terminal)?;
     assert_eq!(outcome.mode, Terminal);
-    assert_eq!(outcome.backfill, BackfillStatus::HistoryAvailable);
+    println!("resumed provider without terminal backfill: {outcome:?}");
+    assert_eq!(outcome.backfill, BackfillStatus::NotNeeded);
     assert_eq!(fixture.active_writers(), (true, false));
 
     let mut fixture = SwitchFixture::new()?;
@@ -630,7 +672,12 @@ fn three_round_trips_each_append_one_turn_on_both_sides() -> Result<()> {
             }
             _ => None,
         })?;
-        fixture.switch(Terminal)?;
+        let outcome = fixture.switch(Terminal)?;
+        println!(
+            "complete history writeback on visit {}: {outcome:?}",
+            index + 1
+        );
+        assert_eq!(outcome.backfill, BackfillStatus::Applied);
         let terminal_text = format!("terminal continuation {index}");
         let record = json!({
             "type": "assistant",

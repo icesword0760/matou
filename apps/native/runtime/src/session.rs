@@ -418,6 +418,7 @@ pub struct Session {
     delivery: Delivery,
     events: Vec<SessionEvent>,
     recovery_history_gap: Option<crate::history::HistoryGapCode>,
+    conversation_backfill_status: matou_native_runtime::conversation::switching::BackfillStatus,
     ended_after_storage_fault: bool,
     exit_enqueued: bool,
     disposed: bool,
@@ -452,7 +453,8 @@ impl Session {
             "initial Shell PTY and terminal geometry differ"
         );
         let mut recovery_diagnostic = None;
-        let mut backfill_diagnostic = None;
+        use matou_native_runtime::conversation::switching::BackfillStatus;
+        let mut conversation_backfill_status = BackfillStatus::NotNeeded;
         let mut recovery_history_gap = None;
         let mut screen_epoch = 0;
         let mut terminals = if options.launch.profile != LaunchProfile::Shell {
@@ -551,9 +553,8 @@ impl Session {
                     HistoryGapKind::MissingTranscript => HistoryGapCode::MissingSegment,
                     _ => HistoryGapCode::CorruptSegment,
                 });
-                backfill_diagnostic = Some(diagnostic(format!(
-                    "conversation history backfill: {gap:?}"
-                )));
+                conversation_backfill_status = BackfillStatus::HistoryAvailable;
+                eprintln!("[conversation] history backfill: {gap:?}");
             }
             if !backfill.buffer.is_empty() {
                 let apply = (|| -> Result<()> {
@@ -586,9 +587,10 @@ impl Session {
                 })();
                 if let Err(error) = apply {
                     recovery_history_gap.get_or_insert(HistoryGapCode::CorruptSegment);
-                    backfill_diagnostic = Some(diagnostic(format!(
-                        "persist conversation history backfill: {error:#}"
-                    )));
+                    conversation_backfill_status = BackfillStatus::HistoryAvailable;
+                    eprintln!("[conversation] persist history backfill: {error:#}");
+                } else if backfill.gap.is_none() {
+                    conversation_backfill_status = BackfillStatus::Applied;
                 }
             }
         }
@@ -604,7 +606,6 @@ impl Session {
         let (reader, waker) = start_reader(reader, read_control.clone())?;
         let mut events = vec![SessionEvent::Started { pid, sequence }];
         events.extend(recovery_diagnostic);
-        events.extend(backfill_diagnostic);
         Ok(Self {
             data_root: options.launch.data_root,
             session_id: options.session_id,
@@ -637,6 +638,7 @@ impl Session {
             },
             events,
             recovery_history_gap,
+            conversation_backfill_status,
             ended_after_storage_fault: false,
             exit_enqueued: false,
             disposed: false,
@@ -650,6 +652,12 @@ impl Session {
 
     pub(crate) fn recovery_history_gap(&self) -> Option<crate::history::HistoryGapCode> {
         self.recovery_history_gap
+    }
+
+    pub(crate) fn conversation_backfill_status(
+        &self,
+    ) -> matou_native_runtime::conversation::switching::BackfillStatus {
+        self.conversation_backfill_status
     }
 
     pub fn poll(&mut self, max_wait: Duration) -> Result<Vec<SessionEvent>> {
