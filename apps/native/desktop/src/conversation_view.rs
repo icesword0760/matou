@@ -37,6 +37,7 @@ use crate::{
 
 pub use crate::card_status_strip::{ConversationStateView, HostStatus, StatusAction};
 
+mod history_process_group;
 mod process_group;
 mod process_group_view;
 use process_group_view::LiveRows;
@@ -572,7 +573,7 @@ impl ConversationView {
             }
             ConversationUpdate::HistoryBinding(binding) => self.bind_history(binding, cx),
             ConversationUpdate::HistoryResult { request, result } => {
-                self.receive_history(request, result)
+                self.receive_history(request, result, cx)
             }
             ConversationUpdate::Error { code, message } => {
 

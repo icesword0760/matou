@@ -1,5 +1,5 @@
 use std::{
-    collections::{VecDeque, hash_map::Entry},
+    collections::VecDeque,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -8,7 +8,11 @@ use matou_native_runtime::conversation::history::{
     ReplayScope,
 };
 
-use super::*;
+use super::{
+    history_process_group::{HistoryEntry, HistoryProcessGroup, project_page},
+    process_group_view::{GroupDisclosure, GroupHeader},
+    *,
+};
 
 const READING_HISTORY: &str = "正在读取会话记录…";
 const HISTORY_GAP: &str = "完整历史暂不可回填";
@@ -33,10 +37,28 @@ pub(super) enum RowAnchor {
     ),
 }
 
+enum ReplayRow {
+    Plain(HistoryRow),
+    Group {
+        snapshot: String,
+        group: HistoryProcessGroup,
+        disclosure: GroupDisclosure,
+    },
+}
+
+impl ReplayRow {
+    fn first(&self) -> &HistoryRow {
+        match self {
+            Self::Plain(row) => row,
+            Self::Group { group, .. } => &group.members[0],
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReplayTimeline {
     binding: Option<ReplayBinding>,
-    rows: VecDeque<HistoryRow>,
+    rows: VecDeque<ReplayRow>,
     positions_from_end: HashMap<String, usize>,
     expanded: HashSet<String>,
     earlier: Option<ReplayCursor>,
@@ -176,7 +198,12 @@ impl ConversationView {
         cx.notify();
     }
 
-    fn receive_timeline_history(&mut self, read: ReplayRequest, result: HistoryResult) {
+    fn receive_timeline_history(
+        &mut self,
+        read: ReplayRequest,
+        result: HistoryResult,
+        cx: &mut Context<Self>,
+    ) {
         if self.replay.pending.as_ref() != Some(&read) || self.replay.disconnected {
             return;
         }
@@ -185,21 +212,55 @@ impl ConversationView {
         self.replay.pending = None;
         let mut inserted = 0;
         if let HistoryResult::Page(page) = result
-            && self
+            && let Some(binding) = self
                 .replay
                 .binding
                 .as_ref()
-                .is_some_and(|binding| binding.snapshot == page.snapshot)
+                .filter(|binding| binding.snapshot == page.snapshot)
         {
-            for row in page.rows.into_iter().rev() {
-                if let Entry::Vacant(position) =
-                    self.replay.positions_from_end.entry(row.id.clone())
+            let mut seen = HashSet::new();
+            let rows = page.rows.into_iter().map(|row| {
+                if self.replay.positions_from_end.contains_key(&row.id)
+                    || !seen.insert(row.id.clone())
                 {
-                    // Earlier pages prepend, so offsets from the end stay stable.
-                    position.insert(self.replay.rows.len());
-                    self.replay.rows.push_front(row);
-                    inserted += 1;
+                    None
+                } else {
+                    Some(row)
                 }
+            });
+            let entries = if page.gap.is_none() {
+                project_page(binding.provider, rows)
+            } else {
+                // A page-level gap does not say which rows straddle it.
+                rows.flatten()
+                    .filter(|row| !super::history_process_group::blank_assistant(row))
+                    .map(HistoryEntry::Row)
+                    .collect()
+            };
+            for entry in entries.into_iter().rev() {
+                let position = self.replay.rows.len();
+                let row = match entry {
+                    HistoryEntry::Row(row) => {
+                        self.replay
+                            .positions_from_end
+                            .insert(row.id.clone(), position);
+                        ReplayRow::Plain(row)
+                    }
+                    HistoryEntry::Group(group) => {
+                        for member in &group.members {
+                            self.replay
+                                .positions_from_end
+                                .insert(member.id.clone(), position);
+                        }
+                        ReplayRow::Group {
+                            snapshot: page.snapshot.clone(),
+                            group,
+                            disclosure: GroupDisclosure::new(cx),
+                        }
+                    }
+                };
+                self.replay.rows.push_front(row);
+                inserted += 1;
             }
             self.replay.earlier = page.earlier;
             self.replay.gap |= page.gap.is_some();
@@ -211,8 +272,13 @@ impl ConversationView {
 
     fn splice_history(&mut self, old_header: usize, inserted: usize, offset: ListOffset) {
         if old_header != self.replay.header_len() || inserted != 0 {
+            let header = (0..self.replay.header_len()).map(|_| None);
+            let rows = self.replay.rows.iter().take(inserted).map(|row| match row {
+                ReplayRow::Plain(_) => None,
+                ReplayRow::Group { disclosure, .. } => Some(disclosure.scope()),
+            });
             self.list
-                .splice(0..old_header, self.replay.header_len() + inserted);
+                .splice_focusable(0..old_header, header.chain(rows));
         }
         self.restore_scroll(offset.offset_in_item);
     }
@@ -226,7 +292,7 @@ impl ConversationView {
             self.replay
                 .rows
                 .get(index.saturating_sub(self.replay.header_len()))
-                .map(|row| RowAnchor::History(row.id.clone()))
+                .map(|row| RowAnchor::History(row.first().id.clone()))
         } else {
             self.live_rows
                 .rows
@@ -296,7 +362,7 @@ impl ConversationView {
             .checked_sub(self.replay.header_len())
             .and_then(|i| self.replay.rows.get(i))
         {
-            return row.kind.into();
+            return row.first().kind.into();
         }
         index
             .checked_sub(self.replay.prefix_len())
@@ -316,25 +382,116 @@ impl ConversationView {
             .checked_sub(self.replay.header_len())
             .and_then(|i| self.replay.rows.get(i))
         {
-            return self.render_history_row(
-                HistorySurface::Timeline,
-                row.kind,
-                &row.id,
-                &row.payload,
-                window,
-                cx,
-            );
+            return match row {
+                ReplayRow::Plain(row) => self.render_history_row(
+                    HistorySurface::Timeline,
+                    row.kind,
+                    &row.id,
+                    &row.payload,
+                    window,
+                    cx,
+                ),
+                ReplayRow::Group {
+                    snapshot,
+                    group,
+                    disclosure,
+                } => self.render_history_group(snapshot, group, disclosure, window, cx),
+            };
         }
         index
             .checked_sub(self.replay.prefix_len())
             .map_or_else(div, |index| self.render_live_row(index, window, cx))
     }
 
+    fn render_history_group(
+        &self,
+        snapshot: &str,
+        group: &HistoryProcessGroup,
+        disclosure: &GroupDisclosure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let first = group.members[0].id.clone();
+        let snapshot = snapshot.to_owned();
+        self.render_process_group(
+            GroupHeader {
+                key: format!("history-process:{snapshot}:{first}").into(),
+                selector: format!("conversation-history-process-head-{first}"),
+                status: group.status,
+                activity: &group.activity,
+                reason: None,
+                full_reason: None,
+            },
+            disclosure,
+            window,
+            cx,
+            move |view, window, cx| view.toggle_history_group(&snapshot, &first, window, cx),
+            |_, window, cx| {
+                let members = group
+                    .members
+                    .iter()
+                    .map(|row| (format!("history-process-member:{}", row.id).into(), row));
+                self.render_process_members(
+                    disclosure,
+                    members,
+                    window,
+                    cx,
+                    |row, scroll, window, cx| {
+                        (
+                            self.render_history_content(
+                                HistorySurface::Timeline,
+                                row.kind,
+                                &row.id,
+                                &row.payload,
+                                Some(scroll),
+                                window,
+                                cx,
+                            ),
+                            self.replay.expanded.contains(&row.id),
+                        )
+                    },
+                )
+            },
+        )
+    }
+
+    fn toggle_history_group(
+        &mut self,
+        snapshot: &str,
+        first: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from_end) = self.replay.positions_from_end.get(first) else {
+            return;
+        };
+        let index = self.replay.rows.len() - 1 - from_end;
+        let ReplayRow::Group {
+            snapshot: current,
+            group,
+            disclosure,
+        } = &mut self.replay.rows[index]
+        else {
+            return;
+        };
+        if snapshot != current || group.members[0].id != first {
+            return;
+        }
+        let closed = disclosure.toggle(false, window, cx);
+        let scope = disclosure.scope();
+        self.refresh_process_row(self.replay.header_len() + index, scope, closed, cx);
+    }
+
     fn render_timeline_history_control(&self, cx: &mut Context<Self>) -> Div {
         let style = ConversationStyle::resolve(&self.skin);
-        let mut column = message_column(&style).flex().flex_wrap().items_center().gap(px(8.));
+        let mut column = message_column(&style)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
         if self.replay.pending.is_some() {
-            column = column.child(conversation_text(READING_HISTORY).text_color(rgba(style.tertiary)));
+            column =
+                column.child(conversation_text(READING_HISTORY).text_color(rgba(style.tertiary)));
         } else {
             let position = self
                 .replay
@@ -342,7 +499,8 @@ impl ConversationView {
                 .clone()
                 .or_else(|| self.replay.earlier.clone().map(ReplayPosition::Before));
             if self.replay.gap || self.replay.retry.is_some() {
-                column = column.child(conversation_text(HISTORY_GAP).text_color(rgba(style.tertiary)));
+                column =
+                    column.child(conversation_text(HISTORY_GAP).text_color(rgba(style.tertiary)));
             }
             if let Some(position) = position {
                 column = column.child(
@@ -381,9 +539,14 @@ impl ConversationView {
         self.history_failed = !self.history_pending;
     }
 
-    pub(super) fn receive_history(&mut self, read: ReplayRequest, result: HistoryResult) {
+    pub(super) fn receive_history(
+        &mut self,
+        read: ReplayRequest,
+        result: HistoryResult,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(read.scope, ReplayScope::Timeline { .. }) {
-            self.receive_timeline_history(read, result);
+            self.receive_timeline_history(read, result, cx);
             return;
         }
         if !self.history_open || !self.history_pending || self.panel_request.as_ref() != Some(&read)
@@ -443,6 +606,20 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.render_history_content(surface, kind, id, payload, None, window, cx)
+    }
+
+    fn render_history_content(
+        &self,
+        surface: HistorySurface,
+        kind: HistoryItemKind,
+        id: &str,
+        payload: &serde_json::Value,
+        details_scroll: Option<ScrollHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let grouped = details_scroll.is_some();
         let colors = self.colors();
         let style = ConversationStyle::resolve(&self.skin);
         let inline = matches!(surface, HistorySurface::Timeline);
@@ -532,7 +709,7 @@ impl ConversationView {
                 expanded,
                 details_key,
                 Some(selector),
-                None,
+                details_scroll,
                 window,
                 cx,
                 move |view, _, cx| {
@@ -547,7 +724,7 @@ impl ConversationView {
                 },
             );
             let row = row.debug_selector(move || format!("conversation-history-tool-{row_id}"));
-            return if inline {
+            return if inline && !grouped {
                 message_row(&style).child(message_column(&style).child(row))
             } else {
                 row
@@ -558,8 +735,11 @@ impl ConversationView {
                 let markdown =
                     conversation_skin::assistant_markdown(key, text, &self.skin, window, cx);
                 return if inline {
-                    message_row(&style)
-                        .child(assistant_row(message_column(&style), style, markdown))
+                    message_row(&style).child(assistant_row(
+                        message_column(&style),
+                        style,
+                        markdown,
+                    ))
                 } else {
                     framed().child(assistant_row(div(), style, markdown))
                 };
@@ -756,6 +936,105 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn history_prefix_projects_one_row_per_group_and_keeps_the_previous_page_anchor() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(480.), px(480.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("groups", "session", 5), cx);
+            let mut newer = page("groups", 2, 4, true);
+            for row in &mut newer.rows {
+                row.kind = HistoryItemKind::ToolResult;
+                row.payload = json!({
+                    "name": "read",
+                    "input": {"file_path": "sample.txt"},
+                    "content": "file contents",
+                });
+            }
+            deliver(view, newer, cx);
+            view.apply(live(1, "answer", "Live reply"), cx);
+            assert_eq!(view.row_count(), 3);
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(
+            visual
+                .debug_bounds("conversation-history-process-head-saved:2")
+                .is_some()
+        );
+        assert!(visual.debug_bounds("conversation-process-icon-–").is_some());
+        assert!(
+            visual
+                .debug_bounds("conversation-history-tool-saved:3")
+                .is_none()
+        );
+        host.update(&mut cx, |view, _, cx| {
+            let anchor = RowAnchor::History("saved:2".into());
+            view.follow_tail = false;
+            view.scroll_anchor = Some(anchor.clone());
+            view.list.scroll_to(ListOffset {
+                item_ix: 1,
+                offset_in_item: px(3.),
+            });
+            let earlier = view.replay.earlier.clone().unwrap();
+            view.request_timeline_history(ReplayPosition::Before(earlier), cx);
+            let mut older = page("groups", 1, 2, true);
+            older.rows[0].kind = HistoryItemKind::ToolResult;
+            older.rows[0].payload = json!({
+                "name": "bash",
+                "input": {"command": "exit 1"},
+                "is_error": true,
+            });
+            deliver(view, older, cx);
+            assert_eq!(view.row_count(), 4);
+            assert_eq!(view.anchor_at(2), Some(anchor));
+            assert_eq!(
+                view.anchor_index(&RowAnchor::History("saved:3".into())),
+                Some(2)
+            );
+            assert_eq!(view.list.logical_scroll_top().item_ix, 2);
+            assert_eq!(view.list.logical_scroll_top().offset_in_item, px(3.));
+            view.list.scroll_to(ListOffset {
+                item_ix: 1,
+                offset_in_item: px(0.),
+            });
+        })
+        .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(visual.debug_bounds("conversation-process-icon-✕").is_some());
+        assert!(
+            visual
+                .debug_bounds("conversation-history-tool-saved:1")
+                .is_none()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_unlocated_replay_gap_leaves_tools_visible_without_claiming_continuity() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("gap", "session", 5), cx);
+            let mut history = page("gap", 0, 2, false);
+            history.gap = Some(HistoryGapKind::OversizedRecord);
+            for row in &mut history.rows {
+                row.kind = HistoryItemKind::ToolUse;
+                row.payload = json!({"name":"read"});
+            }
+            deliver(view, history, cx);
+            assert_eq!(view.row_count(), 3);
+            assert!(
+                view.replay
+                    .rows
+                    .iter()
+                    .all(|row| matches!(row, ReplayRow::Plain(_)))
+            );
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn wrapped_draft_keeps_history_visible_at_the_bottom_of_the_card() {
         // Mount inside the card's clipped body. A standalone ConversationView
         // receives a definite window width and cannot reproduce this regression.
@@ -767,7 +1046,13 @@ mod tests {
                     .flex()
                     .flex_col()
                     .child(div().h(px(44.)).flex_none())
-                    .child(div().flex_1().min_h_0().overflow_hidden().child(self.0.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(self.0.clone()),
+                    )
             }
         }
 
@@ -809,9 +1094,17 @@ mod tests {
                 assert_eq!(view.row_count(), 60);
                 view.timeline_viewport()
             });
-            assert_eq!(viewport.size.width, px(620.), "history viewport after editing draft");
-            assert!(visual.debug_bounds("conversation-user-bubble")
-                .is_some_and(|row| row.intersects(&viewport)), "no painted history bubble in viewport");
+            assert_eq!(
+                viewport.size.width,
+                px(620.),
+                "history viewport after editing draft"
+            );
+            assert!(
+                visual
+                    .debug_bounds("conversation-user-bubble")
+                    .is_some_and(|row| row.intersects(&viewport)),
+                "no painted history bubble in viewport"
+            );
         }
     }
 

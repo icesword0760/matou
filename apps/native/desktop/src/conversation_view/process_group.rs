@@ -106,13 +106,31 @@ struct Activity {
 
 fn classify<'a>(name: &str, detail: &'a ToolDetail) -> (Category, Option<&'a str>) {
     let input = &detail.input;
-    let (category, specific) = match detail.provider {
+    classify_tool(
+        detail.provider,
+        name,
+        input,
+        detail.activity_input.as_ref().unwrap_or(input),
+        detail.activity.as_ref(),
+    )
+}
+
+pub(super) fn historical_category(provider: ProviderId, name: &str, input: &Value) -> Category {
+    classify_tool(provider, name, input, input, None).0
+}
+
+fn classify_tool<'a>(
+    provider: ProviderId,
+    name: &str,
+    input: &'a Value,
+    activity_input: &'a Value,
+    metadata: Option<&'a ToolActivityMetadata>,
+) -> (Category, Option<&'a str>) {
+    let (category, specific) = match provider {
         ProviderId::Claude => (claude_category(name), None),
         ProviderId::Dsh => (dsh_category(name), None),
-        ProviderId::Codex => {
-            codex_activity(name, input, detail.activity_input.as_ref().unwrap_or(input))
-        }
-        ProviderId::Antigravity => acp_activity(input, detail.activity.as_ref()),
+        ProviderId::Codex => codex_activity(name, input, activity_input),
+        ProviderId::Antigravity => acp_activity(input, metadata),
     };
     (
         category,
@@ -328,13 +346,7 @@ pub(super) fn group_activity(timeline: &Timeline, group: &ProcessGroup<'_>) -> G
             continue;
         };
         let (category, parameter) = classify(name, detail);
-        if category != Category::Analysis {
-            if let Some((_, count)) = counts.iter_mut().find(|(current, _)| *current == category) {
-                *count += 1;
-            } else {
-                counts.push((category, 1));
-            }
-        }
+        count_category(&mut counts, category);
         if group.status == ProcessGroupStatus::Running
             && status.is_none()
             && !detail
@@ -345,9 +357,8 @@ pub(super) fn group_activity(timeline: &Timeline, group: &ProcessGroup<'_>) -> G
             running = Some((category, parameter));
         }
     }
-    counts.sort_by(|left, right| right.1.cmp(&left.1));
     GroupActivity {
-        ranked: counts.into_iter().map(|(category, _)| category).collect(),
+        ranked: ranked_categories(counts),
         running: running.map(|(category, parameter)| Activity {
             category,
             detail: parameter.and_then(|text| one_line(text, 160)),
@@ -355,7 +366,33 @@ pub(super) fn group_activity(timeline: &Timeline, group: &ProcessGroup<'_>) -> G
     }
 }
 
+fn count_category(counts: &mut Vec<(Category, usize)>, category: Category) {
+    if category != Category::Analysis {
+        if let Some((_, count)) = counts.iter_mut().find(|(current, _)| *current == category) {
+            *count += 1;
+        } else {
+            counts.push((category, 1));
+        }
+    }
+}
+
+fn ranked_categories(mut counts: Vec<(Category, usize)>) -> Vec<Category> {
+    counts.sort_by(|left, right| right.1.cmp(&left.1));
+    counts.into_iter().map(|(category, _)| category).collect()
+}
+
 impl GroupActivity {
+    pub(super) fn completed(categories: impl IntoIterator<Item = Category>) -> Self {
+        let mut counts = Vec::new();
+        for category in categories {
+            count_category(&mut counts, category);
+        }
+        Self {
+            ranked: ranked_categories(counts),
+            running: None,
+        }
+    }
+
     pub(super) fn running_label(&self, locale: InterfaceLocale) -> (&'static str, Option<&str>) {
         self.running
             .as_ref()

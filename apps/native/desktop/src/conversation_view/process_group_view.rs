@@ -4,7 +4,10 @@ use matou_native_runtime::conversation::{
     EventMeta, ProcessGroup, ProcessGroupId, ProcessGroupStatus, ProviderId,
 };
 
-use super::{process_group::group_activity, *};
+use super::{
+    process_group::{GroupActivity, group_activity},
+    *,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LiveRow {
@@ -21,7 +24,7 @@ pub(super) struct GroupDisclosure {
 }
 
 impl GroupDisclosure {
-    fn new(cx: &mut App) -> Self {
+    pub(super) fn new(cx: &mut App) -> Self {
         Self {
             head: cx.focus_handle().tab_stop(true),
             scope: cx.focus_handle().tab_stop(false),
@@ -30,6 +33,33 @@ impl GroupDisclosure {
             initial_follow: None,
         }
     }
+
+    pub(super) fn scope(&self) -> FocusHandle {
+        self.scope.clone()
+    }
+
+    /// Returns whether this click closed the group.
+    pub(super) fn toggle(&mut self, running: bool, window: &mut Window, cx: &App) -> bool {
+        let closed = self.open;
+        if closed {
+            if self.scope.contains_focused(window, cx) {
+                window.focus(&self.head);
+            }
+        } else if self.initial_follow.is_none() && self.scroll.bounds().size.height == px(0.) {
+            self.initial_follow = Some(running);
+        }
+        self.open = !self.open;
+        closed
+    }
+}
+
+pub(super) struct GroupHeader<'a> {
+    pub(super) key: SharedString,
+    pub(super) selector: String,
+    pub(super) status: ProcessGroupStatus,
+    pub(super) activity: &'a GroupActivity,
+    pub(super) reason: Option<&'a str>,
+    pub(super) full_reason: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -189,20 +219,23 @@ impl ConversationView {
             .groups
             .get_mut(&id)
             .expect("projected process group");
+        let closed = group.toggle(running, window, cx);
+        let scope = group.scope();
+        self.refresh_process_row(index, scope, closed, cx);
+    }
+
+    pub(super) fn refresh_process_row(
+        &mut self,
+        index: usize,
+        scope: FocusHandle,
+        closed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut offset = self.list.logical_scroll_top();
-        if group.open {
-            if group.scope.contains_focused(window, cx) {
-                window.focus(&group.head);
-            }
-            if offset.item_ix == index && offset.offset_in_item > px(24.) {
-                // The old viewport may start within the body that is disappearing.
-                offset.offset_in_item = px(0.);
-            }
-        } else if group.initial_follow.is_none() && group.scroll.bounds().size.height == px(0.) {
-            group.initial_follow = Some(running);
+        if closed && offset.item_ix == index && offset.offset_in_item > px(24.) {
+            // The old viewport may start within the body that is disappearing.
+            offset.offset_in_item = px(0.);
         }
-        group.open = !group.open;
-        let scope = group.scope.clone();
         let anchor = self.anchor_at(offset.item_ix);
         self.list.splice_focusable(index..index + 1, [Some(scope)]);
         if !self.follow_tail {
@@ -220,24 +253,59 @@ impl ConversationView {
     ) -> Div {
         use ProcessGroupStatus::*;
         let state = &self.live_rows.groups[&group.id];
-        let style = ConversationStyle::resolve(&self.skin);
         let activity = group_activity(&self.timeline, group);
         let locale = self.strip_locale;
-        let (glyph_status, fallback_reason) = match group.status {
-            Running => (None, None),
-            Completed => (Some(ToolStatus::Succeeded), None),
-            Failed => (
-                Some(ToolStatus::Failed),
-                Some(locale.text("执行出错", "Execution failed")),
-            ),
-            Interrupted => (
-                Some(ToolStatus::Cancelled),
-                Some(locale.text("已停止", "Stopped")),
-            ),
-            Unknown => (Some(ToolStatus::Cancelled), None),
+        let fallback_reason = match group.status {
+            Failed => Some(locale.text("执行出错", "Execution failed")),
+            Interrupted => Some(locale.text("已停止", "Stopped")),
+            _ => None,
+        };
+        let id = group.id;
+        let running = group.status == Running;
+        self.render_process_group(
+            GroupHeader {
+                key: format!("process:{}:{}", id.generation, id.anchor_sequence).into(),
+                selector: format!("conversation-process-head-{}", id.anchor_sequence),
+                status: group.status,
+                activity: &activity,
+                reason: group.reason.or(fallback_reason),
+                full_reason: group.full_reason,
+            },
+            state,
+            window,
+            cx,
+            move |view, window, cx| view.toggle_process_group(id, running, window, cx),
+            |style, window, cx| self.render_group_body(group, state, style, window, cx),
+        )
+    }
+
+    pub(super) fn render_process_group(
+        &self,
+        header: GroupHeader<'_>,
+        state: &GroupDisclosure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        toggle: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        body: impl FnOnce(&ConversationStyle, &mut Window, &mut Context<Self>) -> Div,
+    ) -> Div {
+        use ProcessGroupStatus::*;
+        let GroupHeader {
+            key,
+            selector,
+            status,
+            activity,
+            reason,
+            full_reason,
+        } = header;
+        let style = ConversationStyle::resolve(&self.skin);
+        let locale = self.strip_locale;
+        let glyph_status = match status {
+            Running => None,
+            Completed => Some(ToolStatus::Succeeded),
+            Failed => Some(ToolStatus::Failed),
+            Interrupted | Unknown => Some(ToolStatus::Cancelled),
         };
         let (glyph, glyph_color) = self.tool_glyph(&style, glyph_status);
-        let running = group.status == Running;
         let width = (self.live_rows.viewport.get().width - px(style.scroll_gutter * 2.))
             .min(px(style.content_width))
             - px(44.);
@@ -256,7 +324,7 @@ impl ConversationView {
                 .shape_line(text.to_owned().into(), px(13.), &[run], None)
                 .width
         };
-        let (summary, detail) = if running {
+        let (summary, detail) = if status == Running {
             let (label, detail) = activity.running_label(locale);
             let detail =
                 detail.filter(|detail| text_width(&format!("{label} · {detail}")) <= width);
@@ -267,15 +335,13 @@ impl ConversationView {
                 .map(|count| activity.completed_label(locale, count))
                 .find(|label| text_width(label) <= width)
                 .unwrap_or_else(|| activity.completed_label(locale, 1));
-            (summary, group.reason.or(fallback_reason))
+            (summary, reason)
         };
         let tip = detail.and_then(|display| {
-            let full = group.full_reason.unwrap_or(display);
+            let full = full_reason.unwrap_or(display);
             (full.trim() != display || text_width(&format!("{summary} · {display}")) > width)
                 .then(|| full.to_owned())
         });
-        let id = group.id;
-        let key: SharedString = format!("process:{}:{}", id.generation, id.anchor_sequence).into();
         let focused = state.head.is_focused(window);
         let head = div()
             .id("header")
@@ -293,10 +359,8 @@ impl ConversationView {
             .text_size(px(13.))
             .line_height(px(style.tool_row_height))
             .text_color(rgba(style.secondary))
-            .debug_selector(|| format!("conversation-process-head-{}", id.anchor_sequence))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.toggle_process_group(id, running, window, cx)
-            }))
+            .debug_selector(|| selector)
+            .on_click(cx.listener(move |view, _, window, cx| toggle(view, window, cx)))
             .when_some(tip, |row, reason| {
                 row.tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::element({
@@ -372,9 +436,7 @@ impl ConversationView {
                 .flex()
                 .flex_col()
                 .child(head)
-                .when(state.open, |column| {
-                    column.child(self.render_group_body(group, state, &style, window, cx))
-                }),
+                .when(state.open, |column| column.child(body(&style, window, cx))),
         )
     }
 
@@ -404,31 +466,46 @@ impl ConversationView {
                 });
             });
         }
+        let items = group.members.iter().filter_map(|member| {
+            let item = self.timeline.item(&member.item_id)?;
+            let key = format!("process-member:{:?}", item.id).into();
+            Some((key, item))
+        });
+        self.render_process_members(state, items, window, cx, |item, scroll, window, cx| {
+            (
+                self.render_live_tool(item, style, Some(scroll), window, cx),
+                self.expanded_tools.contains(&item.id),
+            )
+        })
+    }
+
+    pub(super) fn render_process_members<T>(
+        &self,
+        state: &GroupDisclosure,
+        items: impl Iterator<Item = (SharedString, T)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut render: impl FnMut(T, ScrollHandle, &mut Window, &mut Context<Self>) -> (Div, bool),
+    ) -> Div {
+        let scroll = &state.scroll;
         let mut details = Vec::new();
-        let members =
-            group
-                .members
-                .iter()
-                .enumerate()
-                .filter_map(|(index, member)| {
-                    let item = self.timeline.item(&member.item_id)?;
-                    let key: SharedString = format!("process-member:{:?}", item.id).into();
-                    let state = window.use_keyed_state(key.clone(), cx, |window, cx| {
-                        GroupMember::new(index, scroll.clone(), window, cx)
-                    });
-                    let member = state.read(cx);
-                    member.index.set(index);
-                    let detail_scroll = member.details.clone();
-                    if self.expanded_tools.contains(&item.id) {
-                        details.push(detail_scroll.clone());
-                    }
-                    Some(
-                        div().id(key).track_focus(&member.scope).flex_none().child(
-                            self.render_live_tool(item, style, Some(detail_scroll), window, cx),
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>();
+        let members = items
+            .enumerate()
+            .map(|(index, (key, item))| {
+                let member = window.use_keyed_state(key.clone(), cx, |window, cx| {
+                    GroupMember::new(index, scroll.clone(), window, cx)
+                });
+                let member = member.read(cx);
+                member.index.set(index);
+                let detail_scroll = member.details.clone();
+                let scope = member.scope.clone();
+                let (body, expanded) = render(item, detail_scroll.clone(), window, cx);
+                if expanded {
+                    details.push(detail_scroll);
+                }
+                div().id(key).track_focus(&scope).flex_none().child(body)
+            })
+            .collect::<Vec<_>>();
         let height = group_body_height(self.live_rows.viewport.get().height);
         div()
             .relative()
