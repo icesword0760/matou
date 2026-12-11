@@ -3414,7 +3414,7 @@ mod workspace {
         );
         assert_eq!(
             hud_text(window.into(), cx, "quota-second").as_deref(),
-            Some("week")
+            Some(locale.text("周", "week"))
         );
         click(
             window.into(),
@@ -4149,7 +4149,7 @@ mod workspace {
     }
 
     fn assert_footer_two_quota_windows(bounds: &HashMap<&'static str, Bounds<Pixels>>) {
-        assert!(bounds["quota-first"].right() < bounds["quota-second"].left());
+        assert!(bounds["quota-first"].bottom() <= bounds["quota-second"].top() + px(0.5));
         assert!(
             bounds["quota-second"].right() <= bounds["primary"].right(),
             "quota-second {:?} is clipped by primary {:?}",
@@ -4307,10 +4307,10 @@ mod workspace {
     }
 
     fn verify_footer_widths(cx: &mut AsyncApp, root: &std::path::Path) {
-        for (mode, model, agent_count, five_hour, weekly) in [
-            ("claude-code", "opus", 2, "18%", "59%"),
-            ("codex", "gpt-5.4-codex", 1, "37%", "72%"),
-            ("antigravity", "3 Pro", 3, "28%", "45%"),
+        for (mode, model, agent_count, remaining) in [
+            ("claude-code", "opus", 2, [0.18, 0.59]),
+            ("codex", "gpt-5.4-codex", 1, [0.37, 0.72]),
+            ("antigravity", "3 Pro", 3, [0.28, 0.45]),
         ] {
             for width in [970., 720.] {
                 let (window, sink) = open_probe_at(cx, width);
@@ -4321,8 +4321,8 @@ mod workspace {
                 let quota = bounds.get("quota");
                 assert!(quota.is_some() || width == 720., "{mode}: missing wide quota");
                 let mut row = vec!["label", "permission"];
-                row.extend(quota.map(|_| "quota"));
                 if bounds.contains_key("agents") { row.push("agents"); }
+                row.extend(quota.map(|_| "quota"));
                 row.extend(["git", "environment", "egress"]);
                 if mode == "claude-code" {
                     row.push("account");
@@ -4376,13 +4376,12 @@ mod workspace {
                     assert_eq!(hud_text(handle, cx, stat), None);
                 }
                 if let Some(quota) = quota {
-                    for (key, text) in [
-                        ("quota-first", "5h"),
-                        ("quota-first-percent", five_hour),
-                        ("quota-second", "week"),
-                        ("quota-second-percent", weekly),
-                    ] {
+                    let weekly = window.update(cx, |view, _, _| view.locale.text("周", "week")).unwrap();
+                    for (key, text) in [("quota-first", "5h"), ("quota-second", weekly)] {
                         assert_full_hud_text(handle, cx, key, text);
+                    }
+                    for (key, fraction) in ["quota-first-fill", "quota-second-fill"].into_iter().zip(remaining) {
+                        assert!((bounds[key].size.width - px(38. * fraction)).abs() <= px(1.));
                     }
                     click(handle, cx, MouseButton::Left, quota.center());
                     assert!(draw_hud(handle, cx).contains_key("footer-quota-menu"));
@@ -4505,11 +4504,10 @@ mod workspace {
         load_footer_fixture(window, cx, &sink, "claude-code", root, 2, 2, true, None);
         draw_hud(handle, cx);
         let bounds = draw_hud(handle, cx);
-        assert_full_hud_text(handle, cx, "quota-first-percent", "18%");
-        assert_full_hud_text(handle, cx, "quota-second", "week");
-        assert_full_hud_text(handle, cx, "quota-second-percent", "59%");
+        let weekly = window.update(cx, |view, _, _| view.locale.text("周", "week")).unwrap();
+        assert_full_hud_text(handle, cx, "quota-second", weekly);
         assert_footer_two_quota_windows(&bounds);
-        println!("footer Claude Code 720pt | Left 5h 18% · week 59% fit");
+        println!("footer Claude Code 720pt | compact layout checked");
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
@@ -4611,6 +4609,7 @@ mod workspace {
             assert!(bounds["primary"].right() <= bounds["fixed"].left());
             assert!(bounds["account"].left() - bounds["egress"].right() <= px(6.));
             if width >= 720. {
+                assert!(bounds.contains_key("context") && bounds.contains_key("agents"), "{width}pt session indicators missing: {bounds:?}");
                 assert_full_hud_text(handle, cx, "context", "45%");
                 assert_full_hud_text(handle, cx, "agents", "1");
             }

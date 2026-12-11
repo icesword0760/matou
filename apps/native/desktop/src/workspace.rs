@@ -21646,6 +21646,13 @@ impl Workspace {
             if show_count { count_width } else { 0. },
             compact,
         );
+        // In a crowded child view the back arrow and count are enough to navigate.
+        // Let the session indicators use the space normally occupied by its title.
+        let breadcrumb_width = if child_level && compact && compact_controls {
+            breadcrumb_width.min(count_width + 39.)
+        } else {
+            breadcrumb_width
+        };
         let chip = session.and_then(|id| self.permission_chip_for(id));
         let menu_open =
             self.permission_menu_open(window) && chip.as_ref().is_some_and(|chip| !chip.disabled);
@@ -25743,8 +25750,7 @@ fn compact_git_label(label: &str) -> &str {
         .unwrap_or(label)
 }
 
-// Discriminants follow retention priority. Display order keeps the existing
-// positions and keyboard traversal of the independent controls.
+// Discriminants follow retention priority, independently of placement.
 #[derive(Clone, Copy)]
 enum FooterSlot {
     Permission,
@@ -25763,12 +25769,12 @@ impl FooterSlot {
         Self::Instructions,
         Self::Permission,
         Self::Model,
-        Self::Quota,
         Self::Context,
+        Self::Agents,
+        Self::Quota,
         Self::Cache,
         Self::CacheMark,
         Self::Handoff,
-        Self::Agents,
     ];
 }
 
@@ -25919,8 +25925,16 @@ impl Element for FooterPrimary {
         } else {
             fit_footer_primary(intrinsic_widths, bounds.size.width, self.gap)
         };
+        let right_width = [FooterSlot::Quota, FooterSlot::Cache, FooterSlot::CacheMark, FooterSlot::Handoff]
+            .into_iter()
+            .filter_map(|slot| widths[slot as usize])
+            .reduce(|total, width| total + self.gap + width)
+            .unwrap_or_default();
         let mut x = bounds.left();
         for slot in FooterSlot::DISPLAY_ORDER {
+            if matches!(slot, FooterSlot::Quota) {
+                x = bounds.right() - right_width;
+            }
             let index = slot as usize;
             let (Some(width), Some((layout, natural)), Some(item)) =
                 (widths[index], layouts[index], self.items[index].as_mut())

@@ -469,30 +469,14 @@ impl Workspace {
         if mode == "claude-code"
             && let Some(reading) = hud.get("subscriptionRemaining")
         {
-            let values = reading["windows"]
-                .as_array()
+            let windows = reading["windows"].as_array();
+            let rows = ["5h", "Weekly"]
                 .into_iter()
-                .flatten()
-                .filter_map(|row| {
-                    let label = match row["label"].as_str()? {
-                        "5h" => "5h",
-                        "Weekly" => self.locale.text("周", "week"),
-                        _ => return None,
-                    };
-                    let percent = row["remaining"].as_f64()?;
-                    let value = crate::ui_text::remaining_percent(percent);
-                    Some(format!("{label} {value}"))
+                .filter_map(|label| {
+                    let row = windows?.iter().find(|row| row["label"] == label)?;
+                    Some((label, row["remaining"].as_f64()?))
                 })
                 .collect::<Vec<_>>();
-            let label = if values.is_empty() {
-                self.locale.text("额度待更新", "Quota pending").to_owned()
-            } else {
-                format!(
-                    "{} {}",
-                    self.locale.text("剩余", "Left"),
-                    values.join(" · ")
-                )
-            };
             let tip = match (
                 reading["accountMismatch"].as_bool(),
                 reading["ageSeconds"].as_u64(),
@@ -516,6 +500,27 @@ impl Workspace {
                     )
                     .into(),
             };
+            let details = rows
+                .iter()
+                .map(|(label, percent)| {
+                    let label = if *label == "Weekly" {
+                        self.locale.text("周", "week")
+                    } else {
+                        label
+                    };
+                    format!(
+                        "{label} {} {}",
+                        self.locale.text("剩余", "left"),
+                        crate::ui_text::remaining_percent(*percent)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let tip = if details.is_empty() {
+                tip
+            } else {
+                format!("{details}\n{tip}")
+            };
             return Some(
                 div()
                     .id("footer-subscription-remaining")
@@ -523,7 +528,24 @@ impl Workspace {
                     .whitespace_nowrap()
                     .text_color(rgba(self.theme_palette().footer.usage))
                     .children(footer_bounds_probe("subscription-remaining"))
-                    .child(footer_text("subscription-remaining", label))
+                    .flex()
+                    .flex_col()
+                    .when(rows.is_empty(), |el| {
+                        el.child(ui_text(self.locale.text("额度待更新", "Quota pending")))
+                    })
+                    .children(rows.into_iter().enumerate().map(|(i, (label, remaining))| {
+                        codex_hud::footer_quota_row(
+                            label,
+                            remaining,
+                            self.locale,
+                            self.theme_palette().footer,
+                            if i == 0 {
+                                "quota-first"
+                            } else {
+                                "quota-second"
+                            },
+                        )
+                    }))
                     .tooltip(move |_, cx| cx.new(|_| CardTooltip(tip.clone().into())).into()),
             );
         }
@@ -546,7 +568,7 @@ impl Workspace {
         };
         let usages: Vec<_> = slots.iter().map(|slot| &slot.usage).collect();
         let selected = codex_hud::footer_usage_windows(&usages);
-        let first = usages[*selected.first()?];
+        selected.first()?;
         let palette = self.theme_palette().footer;
         let tooltip: SharedString = selected
             .iter()
@@ -556,37 +578,25 @@ impl Workspace {
             .into();
         let quota = div()
             .id("footer-quota")
-            .flex_shrink()
-            .min_w_0()
-            .h(px(18.))
-            .overflow_hidden()
+            .flex_none()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(4.))
+            .flex_col()
             .whitespace_nowrap()
             .text_color(rgba(palette.usage))
             .children(footer_bounds_probe("quota"))
-            .child(
-                codex_hud::footer_quota_row(first, self.locale, true, "quota-first", "quota-first-percent")
-                    .h_full(),
-            )
-            // Keep the separator with its quota. A wrapped row is outside the visible band.
-            .children(selected.get(1).map(|&second| {
-                div()
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(ui_text("·"))
-                    .child(codex_hud::footer_quota_row(
-                        usages[second],
-                        self.locale,
-                        false,
-                        "quota-second",
-                        "quota-second-percent",
-                    ))
+            .children(selected.iter().enumerate().map(|(i, &index)| {
+                let usage = usages[index];
+                codex_hud::footer_quota_row(
+                    &usage.label,
+                    100. - usage.percent,
+                    self.locale,
+                    palette,
+                    if i == 0 {
+                        "quota-first"
+                    } else {
+                        "quota-second"
+                    },
+                )
             }))
             .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.clone())).into());
         Some(self.footer_menu_trigger(quota, FooterMenu::Quota, popup, window, cx))

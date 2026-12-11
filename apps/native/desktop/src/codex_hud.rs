@@ -1561,25 +1561,50 @@ pub(super) fn footer_usage_windows(usages: &[&UsageWindow]) -> Vec<usize> {
 }
 
 pub(super) fn footer_quota_row(
-    usage: &UsageWindow,
+    label: &str,
+    remaining: f64,
     locale: InterfaceLocale,
-    first: bool,
+    palette: FooterPalette,
     key: &'static str,
-    percent_key: &'static str,
 ) -> Div {
-    let label = usage.label.as_ref();
-    let label = if label == "Weekly" { locale.text("周", "week") } else { label };
+    let label = if label.eq_ignore_ascii_case("Weekly") {
+        locale.text("周", "week")
+    } else {
+        label
+    };
+    let width = 38.;
+    let remaining = remaining.clamp(0., 100.);
     div()
         .flex_none()
         .flex()
         .items_center()
+        .justify_between()
         .gap(px(3.))
-        .whitespace_nowrap()
+        .h(px(11.))
+        .text_size(px(9.))
+        .line_height(px(11.))
         .children(footer_bounds_probe(key))
-        .when(first, |el| el.child(ui_text(locale.text("剩余", "Left"))))
         .child(footer_text(key, label.to_owned()))
         .child(
-            footer_text(percent_key, remaining_percent(100. - usage.percent)),
+            div()
+                .w(px(width))
+                .h(px(3.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgba(palette.divider))
+                .child(
+                    div()
+                        .relative()
+                        .children(footer_bounds_probe(if key == "quota-first" {
+                            "quota-first-fill"
+                        } else {
+                            "quota-second-fill"
+                        }))
+                        .w(px(width * remaining as f32 / 100.))
+                        .h_full()
+                        .rounded_full()
+                        .bg(rgba(palette.usage_accent)),
+                ),
         )
 }
 
