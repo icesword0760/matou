@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>额度用尽 · 一键恢复 Mockup</title>
+<style>
+  :root {
+    --bg:#f4f2ec; --surface:#ffffff; --fg:#1f1b18; --muted:#78716a;
+    --line:#e3ded3; --line-strong:#cfc7b8;
+    --warn:#9a4b12; --warn-bg:#fff7eb; --warn-line:#efcfaa;
+    --good:#1f7a4a; --good-bg:#eef9f2; --good-line:#bfe3cf;
+    --accent:#b43a2b; --accent-ink:#7d1f14; --accent-soft:#f7e6e2;
+    --blue:#2f5fa8; --blue-bg:#edf4ff; --blue-line:#c6d8f5;
+    --card-head-a:#6d1111; --card-head-b:#3f0909;
+    --terminal:#efe8d3; --terminal-ink:#3c2f25;
+    --shadow:0 18px 50px rgba(40,28,20,.16);
+    color-scheme: light;
+  }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; background:var(--bg); color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased; padding:0 20px 80px;
+  }
+  .wrap { max-width:1080px; margin:0 auto; }
+  header { padding:42px 0 10px; }
+  .eyebrow { font-size:12px; font-weight:700; letter-spacing:.14em; text-transform:uppercase; color:var(--accent-ink); margin:0 0 12px; }
+  h1 { font-size:clamp(24px,3.6vw,34px); line-height:1.22; letter-spacing:-.01em; margin:0 0 12px; text-wrap:balance; }
+  .lede { max-width:70ch; margin:0; color:var(--muted); font-size:15px; line-height:1.75; }
+  .lede b { color:var(--fg); font-weight:600; }
+
+  .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:26px 0 16px; }
+  .seg { display:flex; gap:4px; padding:4px; background:#eae6dc; border-radius:12px; }
+  .seg button { appearance:none; border:0; background:transparent; color:#6a6259; font:inherit; font-size:13px; font-weight:600; padding:8px 14px; border-radius:9px; cursor:pointer; }
+  .seg button.active { background:#fff; color:#1f1b18; box-shadow:0 2px 8px rgba(40,28,20,.10); }
+  .ghost { appearance:none; border:1px solid var(--line-strong); background:#fff; color:#4b443c; font:inherit; font-size:12.5px; font-weight:600; padding:8px 13px; border-radius:9px; cursor:pointer; }
+  .ghost:hover { border-color:#a99f8e; }
+  .hint { color:var(--muted); font-size:12px; }
+
+  .stage { display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:26px; align-items:start; }
+  @media (max-width:900px) { .stage { grid-template-columns:minmax(0,1fr); } }
+
+  /* ---- card ---- */
+  .card { position:relative; border-radius:14px; overflow:hidden; box-shadow:var(--shadow); border:1px solid #2a0707; }
+  .card-head { display:flex; align-items:center; gap:10px; padding:13px 16px; background:linear-gradient(135deg,var(--card-head-a),var(--card-head-b)); color:#f2d3bf; }
+  .sun { width:20px; height:20px; flex:none; color:#e9b24c; }
+  .card-title { font-size:15px; font-weight:700; letter-spacing:.01em; }
+  .badge-dir { font-size:10.5px; font-weight:700; padding:3px 7px; border-radius:5px; background:#e9b24c; color:#4a2500; }
+  .card-head .spacer { flex:1; }
+  .branch { display:flex; align-items:center; gap:5px; font-size:11px; color:#e7c3ad; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.14); border-radius:999px; padding:4px 9px; }
+  .card-icons { display:flex; gap:10px; color:#d9a58a; font-size:12px; }
+
+  .terminal { background:var(--terminal); color:var(--terminal-ink); min-height:430px; display:flex; flex-direction:column; }
+
+  /* ---- banner ---- */
+  .banner { border-bottom:1px solid var(--warn-line); background:var(--warn-bg); color:var(--warn); padding:9px 12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .banner .main { flex:1; min-width:220px; display:flex; flex-direction:column; gap:3px; }
+  .banner .line1 { display:flex; align-items:center; gap:8px; }
+  .warn-ico { width:16px; height:16px; flex:none; }
+  .banner b { font-size:12px; font-weight:800; letter-spacing:.01em; }
+  .banner .sub { font-size:11px; color:#9a6b43; line-height:1.45; }
+  .banner .actions { display:flex; align-items:center; gap:6px; flex:none; }
+  .btn { appearance:none; font:inherit; font-size:11px; font-weight:700; border-radius:6px; padding:5px 9px; cursor:pointer; border:1px solid #daa86d; background:#fff; color:#7c440d; white-space:nowrap; }
+  .btn:hover { background:#fff4e3; }
+  .btn.primary { background:#9a4b12; border-color:#9a4b12; color:#fff; }
+  .btn.primary:hover { background:#7f3c0c; }
+  .btn.ghosty { background:transparent; }
+  .countdown { display:flex; align-items:center; gap:5px; font-size:10.5px; color:#9a6b43; background:rgba(154,75,18,.07); border:1px dashed #e3bf93; border-radius:999px; padding:4px 8px; white-space:nowrap; }
+  .countdown svg { width:11px; height:11px; }
+
+  /* ---- picker ---- */
+  .picker-wrap { padding:10px 12px 12px; background:#fbf7ef; border-bottom:1px solid #eadfca; }
+  .picker { background:#fff; border:1px solid #e4d9c6; border-radius:10px; box-shadow:0 12px 28px rgba(60,35,15,.12); overflow:hidden; animation:pop .16s ease-out; }
+  @keyframes pop { from { transform:translateY(-4px); opacity:.4; } to { transform:none; opacity:1; } }
+  .picker-head { padding:10px 12px 8px; border-bottom:1px solid #f0e8d9; }
+  .picker-head h3 { margin:0; font-size:12px; font-weight:800; color:#3c2f25; }
+  .picker-head p { margin:3px 0 0; font-size:10.5px; color:#8a7c6c; line-height:1.4; }
+  .rows { display:flex; flex-direction:column; }
+  .row { display:flex; align-items:center; gap:10px; padding:9px 12px; border-top:1px solid #f5eee2; cursor:pointer; background:#fff; }
+  .row:first-child { border-top:0; }
+  .row:hover { background:#fffaf2; }
+  .row.disabled { cursor:default; background:#fcfaf6; opacity:.72; }
+  .row.disabled:hover { background:#fcfaf6; }
+  .row .radio { width:13px; height:13px; border-radius:50%; border:1.5px solid #c9bda9; flex:none; }
+  .row.current .radio { border-color:#9a4b12; background:radial-gradient(circle at center,#9a4b12 0 4px,transparent 4.5px); }
+  .row .who { flex:1; min-width:0; }
+  .row .who .n { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:700; color:#3c2f25; }
+  .row .who .n .rec { font-size:9px; font-weight:800; color:#1f7a4a; background:var(--good-bg); border:1px solid var(--good-line); padding:1px 5px; border-radius:999px; }
+  .row .who .meta { font-size:10.5px; color:#8a7c6c; margin-top:2px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .tag { font-size:9.5px; font-weight:700; padding:1.5px 6px; border-radius:999px; white-space:nowrap; }
+  .tag.ok { color:#1f7a4a; background:var(--good-bg); border:1px solid var(--good-line); }
+  .tag.bad { color:#9a4b12; background:#fff3e2; border:1px solid #eccf9f; }
+  .tag.info { color:#4b5a70; background:#f0f3f7; border:1px solid #dde4ec; }
+  .usage { display:flex; gap:10px; margin-top:3px; }
+  .meter { width:54px; }
+  .meter .lab { font-size:8.5px; color:#a0927f; display:flex; justify-content:space-between; }
+  .meter .bar { height:3px; border-radius:2px; background:#efe7d8; margin-top:2px; overflow:hidden; }
+  .meter .bar i { display:block; height:100%; border-radius:2px; background:#c7a06a; }
+  .meter .bar i.hot { background:#b45309; }
+  .row .go { flex:none; font-size:10.5px; font-weight:800; color:#7c440d; }
+  .picker-foot { padding:8px 12px; border-top:1px solid #f0e8d9; display:flex; align-items:center; justify-content:space-between; gap:8px; background:#fdfaf4; }
+  .picker-foot .note { font-size:10px; color:#8a7c6c; line-height:1.4; }
+  .picker-foot .link { font-size:10px; font-weight:700; color:#2f5fa8; cursor:pointer; white-space:nowrap; }
+  .picker-foot .link:hover { text-decoration:underline; }
+
+  /* ---- terminal body ---- */
+  .term-body { flex:1; padding:14px 18px; font-family:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace; font-size:11.5px; line-height:1.7; color:#5b4a3b; }
+  .term-body .dim { color:#a79782; }
+  .term-body .prompt { color:#8a5a2b; }
+  .term-body .ok { color:#2f7a4a; }
+  .term-body .empty { height:100%; display:flex; align-items:center; justify-content:center; color:#b3a48d; font-family:-apple-system,"PingFang SC",system-ui,sans-serif; font-size:12px; }
+
+  .switching { padding:14px 12px; background:#f4f8ff; border-bottom:1px solid var(--blue-line); color:var(--blue); display:flex; align-items:center; gap:9px; font-size:11.5px; font-weight:600; }
+  .spinner { width:13px; height:13px; border-radius:50%; border:2px solid #c6d8f5; border-top-color:var(--blue); animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+
+  .toast { position:absolute; top:64px; right:14px; background:#fff; border:1px solid var(--good-line); color:#1f6f45; border-radius:9px; padding:8px 11px; font-size:11px; font-weight:700; box-shadow:0 10px 24px rgba(30,60,40,.16); opacity:0; transform:translateY(-4px); transition:opacity .2s,transform .2s; pointer-events:none; z-index:5; }
+  .toast.show { opacity:1; transform:none; }
+
+  /* ---- side notes ---- */
+  .notes { display:flex; flex-direction:column; gap:12px; }
+  .note-card { background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:14px 15px; box-shadow:0 6px 18px rgba(40,28,20,.05); }
+  .note-card h3 { margin:0 0 7px; font-size:13px; font-weight:800; }
+  .note-card p { margin:0 0 7px; font-size:12px; line-height:1.65; color:#6d655c; }
+  .note-card p:last-child { margin-bottom:0; }
+  .note-card b { color:#2b2520; }
+  .kv { display:grid; grid-template-columns:64px 1fr; gap:5px 8px; font-size:11.5px; line-height:1.55; color:#6d655c; }
+  .kv dt { color:#9a9085; }
+  .kv dd { margin:0; color:#3c352e; }
+  .good { color:#1f7a4a; font-weight:700; }
+  .bad { color:#9a4b12; font-weight:700; }
+
+  footer { margin-top:44px; border-top:1px solid var(--line); padding-top:20px; color:var(--muted); font-size:12.5px; line-height:1.8; max-width:80ch; }
+  footer b { color:var(--fg); }
+  @media (prefers-reduced-motion:reduce) { * { animation-duration:.001ms!important; transition-duration:.001ms!important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <p class="eyebrow">Matou · 会话卡片 · 额度用尽</p>
+    <h1>额度用尽之后，怎样一键换掉，又不用自己记时间？</h1>
+    <p class="lede">三种做法：<b>A</b> 只改这张卡的档位；<b>B</b> 改档位表、一次修好这一类卡；<b>C</b> 直接给一个推荐按钮。三种都保留“到点自动重试”。点开卡片里的按钮可以走一遍完整流程。</p>
+  </header>
+
+  <div class="controls">
+    <div class="seg" id="tabs">
+      <button data-v="A" class="active">A · 就地换档位</button>
+      <button data-v="B">B · 换账号（改档位表）</button>
+      <button data-v="C">C · 一键推荐</button>
+    </div>
+    <button class="ghost" id="simulate">模拟额度到点</button>
+    <button class="ghost" id="reset">重置演示</button>
+    <span class="hint">演示用倒计时，真实场景按账号恢复时间计算</span>
+  </div>
+
+  <div class="stage">
+    <div class="card">
+      <div class="card-head">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3.6"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>
+        <span class="card-title">灯效方案</span>
+        <span class="badge-dir">共享工作目录</span>
+        <span class="spacer"></span>
+        <span class="branch">● 3 分支 · 1 准备中</span>
+        <span class="card-icons">◷ ⇩ ▤ ⧉ ＋ ⊖</span>
+      </div>
+      <div class="terminal">
+        <div id="banner"></div>
+        <div id="picker"></div>
+        <div id="switching"></div>
+        <div class="term-body" id="term"></div>
+      </div>
+      <div class="toast" id="toast"></div>
+    </div>
+
+    <aside class="notes" id="notes"></aside>
+  </div>
+
+  <footer>
+    <b>共同规则（三版都成立）</b>：横幅第一行先说人能行动的事，去掉内部前缀；恢复时间显示成本地时间；额度类错误把“新开”换成“换档位/换账号”；到点自动重试一次，失败就保留横幅并重新计时。<br>
+    <b>差异只在“换”的作用范围</b>：A 只影响这张卡；B 改档位表、影响所有使用该档位的会话；C 由系统替你选一个可用档位，点一下就重试。<br>
+    真实数据来源：账号额度与恢复时间来自订阅凭据的结构化字段；各档位的可用性来自档位表与订阅账号状态。Mockup 里的用量数字是示意。
+  </footer>
+</div>
+
+<script>
+const variants = {
+  A: {
+    tab: '就地换档位',
+    banner: {
+      title: 'ChatGPT 额度用尽，今晚 20:23 恢复',
+      sub: '这张卡现在用的是 Haiku 档。换个档位就能马上继续，不用等。',
+      actions: ['立即重试', '换档位'],
+      countdown: true
+    },
+    pickerTitle: '把这张卡换到哪个档位？',
+    pickerSub: '只改这一张卡，档位表不动。',
+    rows: [
+      { name:'Opus', provider:'DeepSeek', model:'deepseek-flash', status:'可用', ok:true, rec:true,
+        usage:[['5h',18,false],['周',46,false]], current:false },
+      { name:'Fable', provider:'MiniMax', model:'MiniMax-M4', status:'可用', ok:true,
+        usage:[['5h',7,false],['周',22,false]], current:false },
+      { name:'Sonnet', provider:'Anthropic 官方', model:'claude-sonnet-5-5', status:'可用', ok:true,
+        usage:[['5h',12,false],['周',31,false]], current:false },
+      { name:'Haiku', provider:'ChatGPT', model:'gpt-6.2-sol', status:'额度用尽 · 20:23', ok:false, current:true,
+        usage:[['5h',100,true],['周',97,true]] }
+    ],
+    footNote: '只改这张卡；其他 Haiku 卡仍会在同一账号上报错。',
+    footLink: '以后都用它？改档位表',
+    switching: '正在切到 Opus 档（DeepSeek）并重试…',
+    toast: '已恢复 · Opus 档（DeepSeek）',
+    notes: [
+      ['用户看到什么','横幅一句话说清“谁额度用尽、什么时候恢复、现在能做什么”。点“换档位”就地列出可用档位，选中后自动重试。'],
+      ['代价','每张卡各自选一次；如果同一账号挂了很多卡，要逐张处理。'],
+      ['适合','想让“换档”只影响眼前这张卡、不惊动其他会话。']
+    ]
+  },
+  B: {
+    tab: '换账号（改档位表）',
+    banner: {
+      title: 'Haiku 档的 ChatGPT 额度用尽，今晚 20:23 恢复',
+      sub: 'Haiku 档现在指向 ChatGPT。换一个账号，所有用这个档位的卡都会恢复。',
+      actions: ['立即重试', '换账号'],
+      countdown: true
+    },
+    pickerTitle: '把 Haiku 档换成哪个账号？',
+    pickerSub: '这是一次档位表修改，会立即作用于所有 Haiku 会话。',
+    rows: [
+      { name:'DeepSeek', provider:'API', model:'deepseek-flash', status:'可用 · 无额度限制', ok:true, rec:true,
+        usage:[], current:false },
+      { name:'MiniMax', provider:'API', model:'MiniMax-M4', status:'可用', ok:true,
+        usage:[], current:false },
+      { name:'Anthropic 官方', provider:'API', model:'claude-sonnet-5-5', status:'可用', ok:true,
+        usage:[], current:false },
+      { name:'ChatGPT', provider:'Codex 订阅 · Pro 500', model:'gpt-6.2-sol', status:'额度用尽 · 20:23', ok:false, current:true,
+        usage:[['5h',100,true],['周',97,true]] }
+    ],
+    footNote: '将修改档位表：Haiku 档 → DeepSeek。所有 Haiku 会话同步生效。',
+    footLink: '只改这张卡？',
+    switching: 'Haiku 档已改为 DeepSeek，正在重试这张卡…',
+    toast: 'Haiku 档已改为 DeepSeek · 已恢复',
+    notes: [
+      ['用户看到什么','横幅点名“Haiku 档”，换账号时明确告诉你会影响所有 Haiku 会话，选完立即重试当前卡。'],
+      ['代价','一次改动波及所有同档位会话；需要把影响写清楚，避免用户改完才发现别的卡也变了。'],
+      ['适合','同一档位挂了很多卡、想一次修好；或者用户本来就希望“这个档以后都用这个账号”。']
+    ]
+  },
+  C: {
+    tab: '一键推荐',
+    banner: {
+      title: 'ChatGPT 额度用尽，今晚 20:23 恢复',
+      sub: '推荐直接换到 Opus 档（DeepSeek），马上继续。',
+      actions: ['换到 Opus 并重试', '其他档位'],
+      countdown: true
+    },
+    pickerTitle: '把这张卡换到哪个档位？',
+    pickerSub: '推荐只是帮你预选，最终仍由你点。',
+    rows: [
+      { name:'Opus', provider:'DeepSeek', model:'deepseek-flash', status:'可用', ok:true, rec:true,
+        usage:[['5h',18,false],['周',46,false]], current:false },
+      { name:'Fable', provider:'MiniMax', model:'MiniMax-M4', status:'可用', ok:true,
+        usage:[['5h',7,false],['周',22,false]], current:false },
+      { name:'Sonnet', provider:'Anthropic 官方', model:'claude-sonnet-5-5', status:'可用', ok:true,
+        usage:[['5h',12,false],['周',31,false]], current:false },
+      { name:'Haiku', provider:'ChatGPT', model:'gpt-6.2-sol', status:'额度用尽 · 20:23', ok:false, current:true,
+        usage:[['5h',100,true],['周',97,true]] }
+    ],
+    footNote: '推荐规则：可用 > 同供应商 > 强度接近 > 成本低。换完自动重试。',
+    footLink: '查看推荐依据',
+    switching: '正在切到 Opus 档（DeepSeek）并重试…',
+    toast: '已恢复 · Opus 档（DeepSeek）',
+    notes: [
+      ['用户看到什么','只看到一个主按钮“换到 Opus 并重试”，点一下就继续；不想用推荐再点“其他档位”。'],
+      ['代价','“推荐”必须足够可信：选错会让用户意外换到更贵或更弱的模型。所以必须展示推荐依据，并保留其他选项。'],
+      ['适合','额度问题很常见、用户只想最快继续。点击次数最少。']
+    ]
+  }
+};
+
+let current = 'A';
+let state = { picker:false, switching:false, done:false };
+let remaining = 8*3600 + 16*60 + 32;
+
+const el = id => document.getElementById(id);
+const fmt = s => {
+  const h = Math.floor(s/3600), m = Math.floor(s%3600/60), sec = s%60;
+  return [h,m,sec].map(x => String(x).padStart(2,'0')).join(':');
+};
+const warnIco = `<svg class="warn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9v5"/><circle cx="12" cy="17.2" r=".9" fill="currentColor" stroke="none"/></svg>`;
+
+function usageHtml(usage) {
+  if (!usage || !usage.length) return '';
+  return `<div class="usage">${usage.map(([lab,pct,hot]) => `
+    <div class="meter"><div class="lab"><span>${lab}</span><span>${pct}%</span></div>
+    <div class="bar"><i class="${hot?'hot':''}" style="width:${pct}%"></i></div></div>`).join('')}</div>`;
+}
+
+function render() {
+  const v = variants[current];
+
+  // banner
+  const actions = v.banner.actions.map((label,i) => {
+    const cls = (current==='C' && i===0) ? 'btn primary' : (i===1 ? 'btn ghosty' : 'btn');
+    return `<button class="${cls}" data-act="${i}">${label}</button>`;
+  }).join('');
+  const cd = v.banner.countdown ? `<span class="countdown"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>${fmt(remaining)} 后自动重试</span>` : '';
+  el('banner').innerHTML = `
+    <div class="banner">
+      <div class="main">
+        <div class="line1">${warnIco}<b>${v.banner.title}</b></div>
+        <div class="sub">${v.banner.sub}</div>
+      </div>
+      <div class="actions">${cd}${actions}</div>
+    </div>`;
+
+  // picker
+  if (state.picker) {
+    const rows = v.rows.map((r,idx) => `
+      <div class="row ${r.ok?'':'disabled'} ${r.current?'current':''}" data-row="${idx}">
+        <span class="radio"></span>
+        <div class="who">
+          <div class="n">${r.name} <span style="color:#a0927f;font-weight:600">· ${r.provider}</span>${r.rec?'<span class="rec">推荐</span>':''}</div>
+          <div class="meta"><span>${r.model}</span><span class="tag ${r.ok?'ok':'bad'}">${r.status}</span></div>
+          ${usageHtml(r.usage)}
+        </div>
+        <span class="go">${r.ok?'选这个':'不可用'}</span>
+      </div>`).join('');
+    el('picker').innerHTML = `
+      <div class="picker-wrap">
+        <div class="picker">
+          <div class="picker-head"><h3>${v.pickerTitle}</h3><p>${v.pickerSub}</p></div>
+          <div class="rows">${rows}</div>
+          <div class="picker-foot"><span class="note">${v.footNote}</span><span class="link">${v.footLink}</span></div>
+        </div>
+      </div>`;
+  } else {
+    el('picker').innerHTML = '';
+  }
+
+  // switching
+  el('switching').innerHTML = state.switching ? `<div class="switching"><span class="spinner"></span>${v.switching}</div>` : '';
+
+  // terminal
+  if (state.done) {
+    el('term').innerHTML = `
+      <div><span class="prompt">⏺</span> 已恢复，可以继续输入。</div>
+      <div class="dim">— Opus 档 · DeepSeek · deepseek-flash —</div>
+      <div>&nbsp;</div>
+      <div><span class="prompt">❯</span> 继续刚才的编排改造…</div>`;
+  } else {
+    el('term').innerHTML = `<div class="empty">恢复成功后，终端内容会回到这里</div>`;
+  }
+
+  // toast
+  el('toast').textContent = v.toast;
+  el('toast').classList.toggle('show', state.done);
+
+  // notes
+  el('notes').innerHTML = v.notes.map(([h,p]) => `<div class="note-card"><h3>${h}</h3><p>${p}</p></div>`).join('') +
+    `<div class="note-card"><h3>共同细节</h3><dl class="kv">
+      <dt>时间</dt><dd>显示本地时间（今晚 20:23），不显示 ISO 和微秒</dd>
+      <dt>前缀</dt><dd>去掉“provider process could not start:”</dd>
+      <dt>到点</dt><dd>自动重试一次；失败保留横幅并重新计时</dd>
+      <dt>用量</dt><dd>账号行直接显示 5 小时 / 每周已用</dd>
+    </dl></div>`;
+}
+
+function openPicker() { state.picker = true; render(); }
+function closePicker() { state.picker = false; render(); }
+function choose(idx) {
+  const v = variants[current];
+  const r = v.rows[idx];
+  if (!r || !r.ok) return;
+  state.picker = false;
+  state.switching = true;
+  render();
+  setTimeout(() => { state.switching = false; state.done = true; render(); }, 1200);
+}
+function autoRetry() {
+  if (state.done || state.switching) return;
+  state.picker = false;
+  state.switching = true;
+  render();
+  setTimeout(() => { state.switching = false; state.done = true; render(); }, 1200);
+}
+
+el('banner').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const v = variants[current];
+  const i = Number(btn.dataset.act);
+  const label = v.banner.actions[i];
+  if (current === 'C' && i === 0) { // one click recommendation
+    choose(0);
+    return;
+  }
+  if (i === 0) { autoRetry(); return; } // retry now
+  openPicker(); // switch
+});
+el('picker').addEventListener('click', e => {
+  const row = e.target.closest('.row');
+  if (!row) return;
+  choose(Number(row.dataset.row));
+});
+el('tabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-v]');
+  if (!b) return;
+  current = b.dataset.v;
+  [...el('tabs').children].forEach(x => x.classList.toggle('active', x === b));
+  state = { picker:false, switching:false, done:false };
+  render();
+});
+el('simulate').addEventListener('click', () => {
+  state = { picker:false, switching:false, done:false };
+  remaining = 2;
+  render();
+});
+el('reset').addEventListener('click', () => {
+  state = { picker:false, switching:false, done:false };
+  remaining = 8*3600 + 16*60 + 32;
+  render();
+});
+
+setInterval(() => {
+  if (remaining > 0) {
+    remaining -= 1;
+    document.querySelectorAll('.countdown').forEach(node => {
+      node.innerHTML = node.innerHTML.replace(/\d{2}:\d{2}:\d{2}/, fmt(remaining));
+    });
+  } else if (!state.done && !state.switching) {
+    autoRetry();
+  }
+}, 1000);
+
+render();
+</script>
+</body>
+</html>

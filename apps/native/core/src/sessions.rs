@@ -552,7 +552,7 @@ pub fn promote_shell_to_agent(
                     restore_error = NULL, invalidated_at = ?, updated_at = ?,
                     metadata_json = json_patch(
                         CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
-                        '{\"canFork\":false,\"observedUserPrompt\":false,\"observedNormalStop\":false}'
+                        '{\"canFork\":false,\"observedUserPrompt\":false,\"observedNormalStop\":false,\"restoreIssue\":null}'
                     )
                  WHERE session_id = ?",
                 params![now, now, session_id],
@@ -1479,6 +1479,7 @@ pub fn load_provider_catalog_binding_with_rollback(
             .unwrap_or_default();
         metadata.remove("invalidationReason");
         metadata.remove("restoreFailure");
+        metadata.remove("restoreIssue");
         metadata.remove("provisional");
         metadata.remove("lastHookEvent");
         if let Some(title) = &manual_title {
@@ -1747,6 +1748,8 @@ fn expire_other_catalog_bindings(
     db.execute(
         "UPDATE provider_bindings SET resume_state = 'expired', restore_state = 'none',
             restore_error = NULL, invalidated_at = ?,
+            metadata_json = CASE WHEN provider = 'claude-code' AND json_valid(metadata_json)
+                THEN json_remove(metadata_json, '$.restoreIssue') ELSE metadata_json END,
             updated_at = CASE WHEN resume_state = 'expired' AND invalidated_at IS NOT NULL
                               THEN updated_at ELSE ? END
          WHERE session_id = ? AND provider = ? AND id <> ?",
@@ -1944,6 +1947,17 @@ pub fn change_claude_restore(
     change: ClaudeRestore<'_>,
     now: i64,
 ) -> Result<Option<DomainCommit>> {
+    change_claude_restore_with_issue(db, command, session_id, change, None, now)
+}
+
+pub fn change_claude_restore_with_issue(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    session_id: &str,
+    change: ClaudeRestore<'_>,
+    issue: Option<&Value>,
+    now: i64,
+) -> Result<Option<DomainCommit>> {
     let Some(binding) = claude_binding(db, session_id)? else {
         return Ok(None);
     };
@@ -1976,6 +1990,12 @@ pub fn change_claude_restore(
         }
         _ => return Ok(None),
     };
+    metadata.remove("restoreIssue");
+    if restore == "failed"
+        && let Some(issue) = issue
+    {
+        metadata.insert("restoreIssue".into(), issue.clone());
+    }
     record_restore_failure(&mut metadata, change, error);
     execute(db, command, now, |tx, events| {
         let session = require_session(tx, session_id)?;
@@ -2476,6 +2496,7 @@ fn write_claude_continuation(
         ensure!(!blocked, "Claude continuation target cannot be reactivated");
 
         let mut metadata = source.metadata.as_object().cloned().unwrap_or_default();
+        metadata.remove("restoreIssue");
         for key in ["invalidationReason", "restoreFailure", "provisional"] {
             metadata.remove(key);
         }
@@ -2511,7 +2532,9 @@ fn write_claude_continuation(
         )?;
         tx.execute(
             "UPDATE provider_bindings SET resume_state = 'expired', restore_state = 'none',
-                 restore_error = NULL, invalidated_at = COALESCE(invalidated_at, ?)
+                 restore_error = NULL, invalidated_at = COALESCE(invalidated_at, ?),
+                 metadata_json = CASE WHEN json_valid(metadata_json)
+                    THEN json_remove(metadata_json, '$.restoreIssue') ELSE metadata_json END
              WHERE id = ?",
             params![now, source.id],
         )?;
@@ -2909,6 +2932,7 @@ fn record_provider_identity(
         );
         metadata.remove("invalidationReason");
         metadata.remove("restoreFailure");
+        metadata.remove("restoreIssue");
         metadata.remove("provisional");
         metadata.insert("lastHookEvent".into(), json!(input.event_name));
         let title = trim(&session.title);
@@ -3717,6 +3741,51 @@ mod tests {
             .to_string()],
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn quota_recovery_projects_only_the_current_failed_claude_binding() -> Result<()> {
+        let mut db = claude_continuation_db()?;
+        let node = |db: &Connection| -> Result<Value> {
+            Ok(crate::session_graph::project_scene_graph(db, "scene", None)?["nodes"][0].clone())
+        };
+        assert!(node(&db)?.get("providerRestoreIssue").is_none());
+        let issue = json!({"kind":"quota","account":"ChatGPT","role":"haiku","retryAt":1796905421002_i64,
+            "providerId":"chatgpt","model":"test-model","message":"fixture"});
+        let failed = ClaudeRestore::FailToStart {
+            binding_id: "z-source",
+            error: "fixture",
+        };
+        change_claude_restore_with_issue(
+            &mut db,
+            &command("quota"),
+            "session",
+            failed,
+            Some(&issue),
+            20,
+        )?;
+        assert_eq!(
+            claude_binding(&db, "session")?.unwrap().metadata["restoreIssue"],
+            issue
+        );
+        assert_eq!(node(&db)?["providerRestoreIssue"], issue);
+        change_claude_restore(
+            &mut db,
+            &command("retry"),
+            "session",
+            ClaudeRestore::Retry,
+            21,
+        )?;
+        assert!(
+            claude_binding(&db, "session")?
+                .unwrap()
+                .metadata
+                .get("restoreIssue")
+                .is_none()
+        );
+        change_claude_restore(&mut db, &command("missing-cli"), "session", failed, 22)?;
+        assert!(node(&db)?.get("providerRestoreIssue").is_none());
+        Ok(())
     }
 
     #[test]

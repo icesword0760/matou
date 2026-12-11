@@ -2967,6 +2967,30 @@ impl ShellOwner {
         run_id: Option<&str>,
         events: &mut Vec<OwnerEvent>,
     ) -> Result<bool> {
+        self.commit_claude_restore_issue(session_id, change, run_id, events, None)
+    }
+
+    pub(crate) fn fail_claude_with_issue(
+        &mut self,
+        session_id: &str,
+        change: ClaudeRestore<'_>,
+        issue: Option<&Value>,
+    ) -> Result<bool> {
+        let mut events = Vec::new();
+        let changed =
+            self.commit_claude_restore_issue(session_id, change, None, &mut events, issue)?;
+        self.pending.extend(events);
+        Ok(changed)
+    }
+
+    fn commit_claude_restore_issue(
+        &mut self,
+        session_id: &str,
+        change: ClaudeRestore<'_>,
+        run_id: Option<&str>,
+        events: &mut Vec<OwnerEvent>,
+        issue: Option<&Value>,
+    ) -> Result<bool> {
         let (result, mismatch) = match change {
             ClaudeRestore::Begin(_) => ("restoring", false),
             ClaudeRestore::Fail { error, .. } | ClaudeRestore::FailToStart { error, .. } => (
@@ -2978,11 +3002,12 @@ impl ShellOwner {
             ClaudeRestore::Ready { .. } => unreachable!(),
         };
         let id = (self.next_id)();
-        let Some(commit) = sessions::change_claude_restore(
+        let Some(commit) = sessions::change_claude_restore_with_issue(
             &mut self.connection,
             &command(id.clone(), "session.restore-state-changed", id),
             session_id,
             change,
+            issue,
             now(),
         )?
         else {

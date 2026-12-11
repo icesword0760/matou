@@ -662,6 +662,14 @@ fn map_node(
         "providerRestoreError",
         row.get::<_, Option<String>>("restore_error")?,
     );
+    if kind == "claude-code"
+        && restore_state.as_deref() == Some("failed")
+        && let Some(issue) = metadata
+            .and_then(|fields| fields.get("restoreIssue"))
+            .filter(|issue| issue.is_object())
+    {
+        node["providerRestoreIssue"] = issue.clone();
+    }
     map_fork(&mut node, row, &session_id, fork_stage, fork_state)?;
     insert_optional(
         &mut node,

@@ -13,6 +13,11 @@ mod macos {
 
     std::thread_local! {
         pub(super) static MOUNT_HIDDEN_WATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static REDUCED_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub fn reduced_motion() -> bool {
+        REDUCED_MOTION.get() || matou_native_desktop::macos::reduced_motion()
     }
 
     pub fn is_window_visible(window: &gpui::Window) -> anyhow::Result<bool> {
@@ -2010,6 +2015,10 @@ mod workspace {
             window.focus(&self.provider_restore_controls[id][button]);
         }
 
+        pub(super) fn quota_switch_focused(&self, window: &Window) -> bool {
+            self.provider_restore_controls.get(PEER).is_some_and(|f| f[1].is_focused(window))
+        }
+
         pub(super) fn provider_restore_probe_theme(
             &mut self,
             dark: bool,
@@ -2022,6 +2031,9 @@ mod workspace {
             } else {
                 ThemePreference::Light
             });
+            self.skins = SkinManager::new(if dark { AppTheme::Dark } else { AppTheme::Light });
+            self.apply_theme_palette(cx);
+            assert_eq!(self.skin().terminal_is_dark(), dark);
             cx.notify();
         }
 
@@ -2177,6 +2189,7 @@ mod workspace {
 
 #[cfg(target_os = "macos")]
 mod probe {
+    mod quota_recovery { include!("support/quota_recovery_probe.rs"); }
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -2700,6 +2713,8 @@ mod probe {
                     | Command::RestartSession { .. }
                     | Command::RetryRecovery { .. }
                     | Command::RetryProviderRestore { .. }
+                    | Command::GetClaudeQuotaRecovery { .. }
+                    | Command::ApplyClaudeQuotaRecovery { .. }
                     | Command::StartFreshProviderSession { .. }
                     | Command::SetProviderPermissionMode { .. }
                     | Command::CloseSessionCard { .. }
@@ -9356,6 +9371,7 @@ mod probe {
     }
 
     pub(super) fn run() {
+        let quota_recovery = std::env::args().any(|arg| arg == "--quota-recovery");
         let history_scroll_perf = std::env::args().any(|arg| arg == "--history-scroll-perf");
         let locale_only = std::env::args().any(|arg| arg == "--locale-layout");
         let footer_only = std::env::args().any(|arg| arg == "--footer-base");
@@ -9388,6 +9404,10 @@ mod probe {
             .unwrap_or(900.);
         let show_english = std::env::args().any(|arg| arg == "--english");
         Application::new().with_assets(NativeAssets).run(move |cx| {
+            if quota_recovery {
+                cx.spawn(async |cx| { quota_recovery::run(cx).await; cx.update(|cx| cx.quit()).unwrap(); }).detach();
+                return;
+            }
             if let Some(has_git) = show_fork {
                 cx.spawn(async move |cx| {
                     show_fork_worktree(cx, loader_width, has_git, show_english);

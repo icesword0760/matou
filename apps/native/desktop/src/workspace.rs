@@ -81,6 +81,10 @@ mod quit_confirmation_dialog;
 mod dag_window;
 use dag_window::DagWindow;
 
+#[path = "quota_recovery.rs"]
+mod quota_recovery;
+use quota_recovery::QuotaRecovery;
+
 #[path = "workspace_wiring.rs"]
 mod workspace_wiring;
 use workspace_wiring::WorkspaceWiring;
@@ -4411,6 +4415,7 @@ pub struct Workspace {
     deferred_controls: HashMap<String, [FocusHandle; 2]>,
     start_failure_controls: HashMap<String, [FocusHandle; 2]>,
     provider_restore_controls: HashMap<String, [FocusHandle; 2]>,
+    quota: QuotaRecovery,
     pending_provider_restores: HashMap<String, PendingProviderRestore>,
     pending_loader_loads: HashMap<String, LoaderLoad>,
     loader_terminal_focus: Option<LoaderTerminalFocus>,
@@ -5675,6 +5680,7 @@ impl Workspace {
             deferred_controls: HashMap::new(),
             start_failure_controls: HashMap::new(),
             provider_restore_controls: HashMap::new(),
+            quota: QuotaRecovery::new(cx),
             pending_provider_restores: HashMap::new(),
             pending_loader_loads: HashMap::new(),
             loader_terminal_focus: None,
@@ -7299,6 +7305,7 @@ impl Workspace {
         self.recovery_controls.clear();
         self.start_failure_controls.clear();
         self.pending_provider_restores.clear();
+        self.quota.disconnected();
         self.copy_request_id += 1;
         self.resize_revisions.clear();
         self.reconnect_geometry = self.geometry_dirty.clone();
@@ -7673,6 +7680,7 @@ impl Workspace {
                     self.domain_ready = false;
                     self.pending_card_action = None;
                     self.pending_provider_restores.clear();
+                    self.quota.disconnected();
                     self.session_frames.clear();
                     self.restoring_sessions.clear();
                     if matches!(phase, ConnectionPhase::Reconnecting) {
@@ -7874,6 +7882,14 @@ impl Workspace {
                 return;
             }
             Event::TimeZoneSettings(reply) => {
+                if let Ok(zone) = &reply.result {
+                    self.quota.zone = Some(if zone.time_zone == "auto" {
+                        zone.system_time_zone.clone()
+                    } else {
+                        zone.time_zone.clone()
+                    });
+                    cx.notify();
+                }
                 if let Some((settings, _)) = &self.settings {
                     settings.update(cx, |settings, cx| settings.receive_time_zone(reply, cx));
                 }
@@ -8201,6 +8217,9 @@ impl Workspace {
                 }
                 self.scenes = scenes;
                 let search_focus_changed = self.focused != next_focus;
+                if search_focus_changed && let Some(id) = &self.focused {
+                    self.quota.discard_card(id);
+                }
                 self.focused = next_focus;
                 if let Some(read_only) = &mut self.read_only
                     && (fresh_read_only || scene_changed || focus_changed)
@@ -8413,6 +8432,7 @@ impl Workspace {
                     self.start_failure_controls.remove(&id);
                     self.provider_restore_controls.remove(&id);
                     self.pending_provider_restores.remove(&id);
+                    self.quota.discard_card(&id);
                     self.pending_loader_loads.remove(&id);
                     self.loader_remembered.remove(&id);
                     self.permission_changes.remove(&id);
@@ -8573,6 +8593,7 @@ impl Workspace {
                 {
                     // Runtime can attach a scene projection to a command reply. Only
                     // navigation and standalone snapshots may replace the active graph.
+                    self.receive_quota_reply(kind, request_id, &graph, window, cx);
                     self.receive_wiring_reply(kind, request_id, &graph, window, cx);
                     self.receive_provider_loader_reply(kind, request_id, &graph, window, cx);
                     if let Some((settings, _)) = &self.settings {
@@ -9014,7 +9035,8 @@ impl Workspace {
                     .entry(id.to_owned())
                     .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
             }
-            if node["archivedAt"].is_null() && Self::provider_restore_state(node) == Some("failed")
+            if node["archivedAt"].is_null()
+                && (Self::provider_restore_state(node) == Some("failed") || self.quota.applying(id))
             {
                 self.provider_restore_controls
                     .entry(id.to_owned())
@@ -9139,6 +9161,7 @@ impl Workspace {
             self.dismiss_history_context(cx);
         }
         self.refresh_level(cx);
+        self.sync_quota_cards(window, cx);
         self.fork_controls
             .retain(|id, _| self.terminals.contains_key(id));
     }
@@ -15598,7 +15621,7 @@ impl Workspace {
             && !self.wiring.is_detached(id)
             && !self.is_deferred(id)
             && self.graph_node(id).is_some_and(|node| {
-                Self::provider_restore_state(node) == Some("failed")
+                (Self::provider_restore_state(node) == Some("failed") || self.quota.applying(id))
                     && node["archivedAt"].is_null()
                     && fork_failure_copy(node).is_none()
                     && fork_progress_copy(node).is_none()
@@ -15696,6 +15719,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_provider_restore(id, fresh, true, window, cx);
+    }
+
+    fn send_provider_restore(
+        &mut self,
+        id: &str,
+        fresh: bool,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quota.busy(id) {
+            return;
+        }
         if !self.order.iter().any(|session| session == id)
             || self.dialog.is_some()
             || self.pending_close.is_some()
@@ -15719,6 +15756,7 @@ impl Workspace {
         if blocked.is_some() {
             return;
         }
+        let retry_at = quota_recovery::deadline(node);
         let revision = node["providerSpawnRevision"].as_u64();
         let session_id = id.to_owned();
         let command = if fresh {
@@ -15728,6 +15766,9 @@ impl Workspace {
         };
         match self.commands.send_at(self.runtime_generation, command) {
             Ok(()) => {
+                if let Some(at) = retry_at {
+                    self.quota.record_attempt(id, at);
+                }
                 let session_id = id.to_owned();
                 let watchdog = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(8)).await;
@@ -15754,7 +15795,9 @@ impl Workspace {
                 ) {
                     self.recovery.remove(id);
                 }
-                window.blur();
+                if interactive {
+                    window.blur();
+                }
             }
             Err(error) => self.show_toast(error.to_string(), cx),
         }
@@ -16397,7 +16440,7 @@ impl Workspace {
         }
     }
 
-    fn open_child_level(&mut self, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_child_level(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.active_scene_id().map(str::to_owned) else {
             return;
         };
@@ -16418,6 +16461,7 @@ impl Workspace {
         self.level_parent_by_scene
             .insert(scene.clone(), Some(id.to_owned()));
         self.refresh_level(cx);
+        self.sync_quota_cards(window, cx);
         if let Some(session_id) = preferred {
             self.send(
                 Command::FocusSession {
@@ -16433,7 +16477,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn return_to_parent(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn return_to_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scene) = self.active_scene_id().map(str::to_owned) else {
             return;
         };
@@ -16448,6 +16492,7 @@ impl Workspace {
         self.cancel_new_card_reveal();
         self.level_parent_by_scene.insert(scene.clone(), ancestor);
         self.refresh_level(cx);
+        self.sync_quota_cards(window, cx);
         self.send(
             Command::FocusSession {
                 scene_id: scene,
@@ -24042,9 +24087,20 @@ impl Render for Workspace {
                     self.render_handoff_source(id, node, &action_bounds, window, cx)
                 }))
                 .children(in_split.then(|| self.render_live_teammates(id)).flatten())
-                .children(provider_banner.map(|banner| {
-                    self.render_provider_restore_banner(id, banner, &action_bounds, cx)
-                }))
+                .children(
+                    if (provider_banner.is_some() || self.quota.applying(id))
+                        && !compact
+                        && self.read_only.is_none()
+                        && !self.is_deferred(id)
+                        && let Some(issue) = self.quota_issue_for_banner(id, node)
+                    {
+                        Some(self.render_quota_banner(id, issue, width, &action_bounds, window, cx))
+                    } else {
+                        provider_banner.map(|banner| {
+                            self.render_provider_restore_banner(id, banner, &action_bounds, cx)
+                        })
+                    },
+                )
                 .children(
                     (terminal.is_some()
                         && self.read_only.is_none()

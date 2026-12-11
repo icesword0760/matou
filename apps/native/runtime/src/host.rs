@@ -819,6 +819,27 @@ pub enum Command {
         session_id: String,
         target: SessionEnvironmentTarget,
     },
+    GetClaudeQuotaRecovery {
+        request_id: u64,
+        session_id: String,
+    },
+    ApplyClaudeQuotaRecovery {
+        request_id: u64,
+        session_id: String,
+        role: String,
+        provider_id: String,
+        model: String,
+        effort: String,
+    },
+    #[serde(skip)]
+    CommitClaudeQuotaRecovery {
+        request_id: u64,
+        session_id: String,
+        role: String,
+        target: Value,
+        binding_id: String,
+        issue: Value,
+    },
     RetryProviderRestore {
         session_id: String,
     },
@@ -1058,18 +1079,22 @@ pub enum Command {
     GetSessionHandoffBrief {
         request_id: u64,
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supplement: Option<String>,
     },
     RescueSessionWithHandoff {
-        request_id: u64,
-        session_id: String,
-    },
-    WarmSessionCache {
         request_id: u64,
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supplement: Option<String>,
+    },
+    WarmSessionCache {
+        request_id: u64,
+        session_id: String,
     },
     ForkSession {
         scene_id: String,
@@ -1083,10 +1108,6 @@ pub enum Command {
     },
     RetryFork {
         session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_kind: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        supplement: Option<String>,
     },
     CreateWorkspace {
         root_directory: String,
@@ -3637,6 +3658,7 @@ impl EnvironmentChange {
 }
 
 enum RoleAssignmentsRequest {
+    Recover(String, Value, Sender<Result<()>>),
     Get {
         request_id: u64,
         include_compaction: bool,
@@ -3657,6 +3679,7 @@ enum RoleAssignmentsRequest {
 }
 
 enum ProviderSettingsRequest {
+    QuotaRecovery(ProviderBinding, Option<String>, Sender<Result<Value>>),
     Get(u64),
     Save(u64, Value),
     FetchModels(u64, Value),
@@ -3717,6 +3740,26 @@ impl ProviderSettingsWorker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let (request_id, result) = match request {
+                        ProviderSettingsRequest::QuotaRecovery(binding, selected, reply) => {
+                            let read_credentials = match selected {
+                                Some(id) => store.subscription(&id).ok().flatten().is_some(),
+                                None => {
+                                    binding.metadata["modelSelection"] != "exact"
+                                        && (store.has_subscription("codex").unwrap_or(false)
+                                            || store
+                                                .has_subscription("antigravity")
+                                                .unwrap_or(false))
+                                }
+                            };
+                            let files = subscriptions
+                                .as_ref()
+                                .filter(|_| read_credentials)
+                                .and_then(|service| service.recovery_credentials().ok())
+                                .unwrap_or_default();
+                            let _ = reply
+                                .send(quota_recovery_options(&data_root, &store, &binding, &files));
+                            continue;
+                        }
                         ProviderSettingsRequest::Get(id) => {
                             (id, store.snapshot().map(&project_windows))
                         }
@@ -4131,6 +4174,8 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
     }
     let request_id = match &command {
         Command::GetClaudeModelCatalog { request_id }
+        | Command::GetClaudeQuotaRecovery { request_id, .. }
+        | Command::ApplyClaudeQuotaRecovery { request_id, .. }
         | Command::GetClaudeRoleAssignments { request_id }
         | Command::GetClaudeModelPreferences { request_id }
         | Command::GetTimeZoneSettings { request_id }
@@ -5037,6 +5082,9 @@ fn run_writable_domain(
     let mut dirty = HashSet::<String>::new();
     let mut sequence = HashMap::<String, u64>::new();
     let mut views = HashMap::<String, PendingView>::new();
+    let mut quota_reads = Vec::<(u64, String, Option<Command>, Receiver<Result<Value>>)>::new();
+    let mut quota_retry_results = HashMap::<String, (u64, String, Value)>::new();
+    let mut quota_applies = HashSet::<String>::new();
     let mut scroll_requests = HashMap::<String, u64>::new();
     let mut frame_delivery = HashMap::<String, FrameDelivery>::new();
     let mut operations = Vec::<WorkerOperation>::new();
@@ -5085,6 +5133,10 @@ fn run_writable_domain(
         .spawn(move || {
             for request in role_commands {
                 let reply = match request {
+                    RoleAssignmentsRequest::Recover(role, target, reply) => {
+                        let _ = reply.send(save_quota_role(&role_data_root, &role, &target));
+                        continue;
+                    }
                     RoleAssignmentsRequest::Get {
                         request_id,
                         include_compaction,
@@ -5641,6 +5693,25 @@ fn run_writable_domain(
         }
         let mut started_shell = false;
         for (session_id, launch, approval) in completed_launches {
+            let launch = launch.and_then(|prepared| {
+                if let Some((_, role, target)) = quota_retry_results.get(&session_id) {
+                    let matches = match &prepared {
+                        PreparedLaunch::ClaudeCode { launch, .. } => launch
+                            .launch
+                            .gateway
+                            .as_ref()
+                            .and_then(|g| g.role_assignments().get(role))
+                            .is_some_and(|assignment| {
+                                target["providerId"] == assignment.provider_id
+                                    && target["model"] == assignment.model
+                                    && assignment.effort.as_deref() == target["effort"].as_str()
+                            }),
+                        _ => false,
+                    };
+                    ensure!(matches, "档位设置已变化，请重新选择账号");
+                }
+                Ok(prepared)
+            });
             if let Some(approval) = &approval
                 && !approval.is_current(owner, &session_id, &catalog_loads, &environment_changes)?
             {
@@ -5950,7 +6021,7 @@ fn run_writable_domain(
                     claude_launch_targets.remove(&session_id);
                     pending_input.retain(|input| input.session_id != session_id);
                     let recovering = rebuilding && error.downcast_ref::<HookSetup>().is_none();
-                    let failure = report_session_launch_failure(
+                    let failure = report_session_launch_issue(
                         owner,
                         send,
                         &session_id,
@@ -5961,6 +6032,9 @@ fn run_writable_domain(
                         } else {
                             fork_launch_error(&error)
                         },
+                        error
+                            .downcast_ref::<crate::subscription_service::LaunchMessage>()
+                            .and_then(|message| message.1.clone()),
                     )?;
                     failed_launches.insert(session_id, failure);
                 }
@@ -6077,6 +6151,43 @@ fn run_writable_domain(
                 send.send_blocking(with_graph_projection(reply, projection))?;
             }
         }
+        let mut quota_replies = Vec::new();
+        quota_reads.retain_mut(|(request, session, apply, receiver)| {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(_) => Err(anyhow!("账号列表读取失败，请重试")),
+            };
+            if let Some(command @ Command::CommitClaudeQuotaRecovery { .. }) = apply.take() {
+                let Command::CommitClaudeQuotaRecovery { role, target, .. } = &command else {
+                    unreachable!()
+                };
+                let valid = result.and_then(|result| {
+                    ensure!(
+                        result["applyAllowed"] == true
+                            && result["role"] == *role
+                            && result["options"]
+                                .as_array()
+                                .is_some_and(|rows| rows.iter().any(|row| row["available"]
+                                    == true
+                                    && ["providerId", "model", "effort"]
+                                        .iter()
+                                        .all(|k| row[*k] == target[*k]))),
+                        "所选账号或模型已不可用，请重新选择"
+                    );
+                    Ok(Value::Null)
+                });
+                if valid.is_ok() {
+                    replay_shell_inputs.push_back(command);
+                } else {
+                    quota_applies.remove(session);
+                    quota_replies.push(("applyClaudeQuotaRecoveryResult", *request, valid));
+                }
+            } else {
+                quota_replies.push(("claudeQuotaRecoveryResult", *request, result));
+            }
+            false
+        });
         let mut commands = (0..128).map(|_| {
             replay_shell_inputs
                 .pop_front()
@@ -7722,12 +7833,101 @@ fn run_writable_domain(
                     }
                     continue;
                 }
-                Command::RetryProviderRestore { ref session_id }
+                Command::GetClaudeQuotaRecovery {
+                    request_id,
+                    ref session_id,
+                }
+                | Command::ApplyClaudeQuotaRecovery {
+                    request_id,
+                    ref session_id,
+                    ..
+                } => {
+                    let apply = matches!(command, Command::ApplyClaudeQuotaRecovery { .. });
+                    let result = (|| -> Result<()> {
+                        let binding = owner
+                            .claude_binding(session_id)?
+                            .filter(|b| {
+                                b.restore_state == "failed"
+                                    && b.metadata["restoreIssue"].is_object()
+                            })
+                            .context("这张卡没有可处理的账号恢复问题")?;
+                        let commit = if let Command::ApplyClaudeQuotaRecovery {
+                            ref role,
+                            ref provider_id,
+                            ref model,
+                            ref effort,
+                            ..
+                        } = command
+                        {
+                            ensure!(
+                                !quota_applies.contains(session_id)
+                                    && !provider_starting.contains_key(session_id)
+                                    && !permission_changes.contains_key(session_id)
+                                    && !shell_promotions.contains_key(session_id)
+                                    && !catalog_card_busy(&catalog_loads, session_id)
+                                    && !environment_changes.contains_key(session_id)
+                                    && !launch_retries.contains_key(session_id)
+                                    && !pending_launch.contains(session_id)
+                                    && !recovering.contains_key(session_id),
+                                "卡片正在恢复或切换环境，请稍后重试"
+                            );
+                            ensure!(
+                                binding.metadata["modelSelection"] != "exact"
+                                    && binding.metadata["restoreIssue"]["role"] == *role,
+                                "无法确定失败档位，请打开设置"
+                            );
+                            Some(Command::CommitClaudeQuotaRecovery {
+                                request_id,
+                                session_id: session_id.clone(),
+                                role: role.clone(),
+                                target: json!({"providerId":provider_id,"model":model,"effort":effort}),
+                                binding_id: binding.id.clone(),
+                                issue: binding.metadata["restoreIssue"].clone(),
+                            })
+                        } else {
+                            None
+                        };
+                        let (reply, rx) = mpsc::channel();
+                        let selected = match &command {
+                            Command::ApplyClaudeQuotaRecovery { provider_id, .. } => {
+                                Some(provider_id.clone())
+                            }
+                            _ => None,
+                        };
+                        provider_settings.send(ProviderSettingsRequest::QuotaRecovery(
+                            binding, selected, reply,
+                        ))?;
+                        if apply {
+                            quota_applies.insert(session_id.clone());
+                        }
+                        quota_reads.push((request_id, session_id.clone(), commit, rx));
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        let kind = if apply {
+                            "applyClaudeQuotaRecoveryResult"
+                        } else {
+                            "claudeQuotaRecoveryResult"
+                        };
+                        quota_replies.push((kind, request_id, Err(error)));
+                    }
+                    continue;
+                }
+                Command::CommitClaudeQuotaRecovery { ref session_id, .. }
+                | Command::RetryProviderRestore { ref session_id }
                 | Command::StartFreshProviderSession { ref session_id } => {
                     let Some(stored) = owner
                         .session(session_id)?
                         .filter(|session| session.archived_at.is_none())
                     else {
+                        if let Command::CommitClaudeQuotaRecovery { request_id, .. } = command {
+                            quota_applies.remove(session_id);
+                            quota_replies.push((
+                                "applyClaudeQuotaRecoveryResult",
+                                request_id,
+                                Err(anyhow!("卡片已关闭")),
+                            ));
+                        }
                         continue;
                     };
                     let codex = stored.kind == "codex";
@@ -7749,6 +7949,51 @@ fn run_writable_domain(
                         || (!owner.can_launch_provider(session_id)
                             && !((codex || antigravity)
                                 && owner.shell_worker_is_retiring(session_id)));
+                    if let Command::CommitClaudeQuotaRecovery {
+                        request_id,
+                        ref role,
+                        ref target,
+                        ref binding_id,
+                        ref issue,
+                        ..
+                    } = command
+                    {
+                        let result = (|| -> Result<()> {
+                            ensure!(
+                                !blocked
+                                    && !recovering.contains_key(session_id)
+                                    && !provider_starting.contains_key(session_id),
+                                "卡片正在恢复或切换环境，请稍后重试"
+                            );
+                            ensure!(
+                                stored.kind == "claude-code"
+                                    && owner
+                                        .claude_binding(session_id)?
+                                        .is_some_and(|b| b.id == *binding_id
+                                            && b.restore_state == "failed"
+                                            && b.metadata["restoreIssue"] == *issue),
+                                "卡片状态已变化，请重新选择账号"
+                            );
+                            let (reply, rx) = mpsc::channel();
+                            role_requests.send(RoleAssignmentsRequest::Recover(
+                                role.clone(),
+                                target.clone(),
+                                reply,
+                            ))?;
+                            rx.recv()?
+                                .map_err(|_| anyhow!("档位表保存失败，原设置已保留，请重试"))?;
+                            Ok(())
+                        })();
+                        if let Err(error) = result {
+                            quota_applies.remove(session_id);
+                            quota_replies.push((
+                                "applyClaudeQuotaRecoveryResult",
+                                request_id,
+                                Err(error),
+                            ));
+                            continue;
+                        }
+                    }
                     if codex
                         && !fresh
                         && !blocked
@@ -7770,29 +8015,49 @@ fn run_writable_domain(
                             continue;
                         }
                     }
-                    let accepted = if blocked {
-                        false
-                    } else if codex {
-                        owner.change_codex_restore(session_id, change)?
-                    } else if antigravity {
-                        owner.change_antigravity_restore(session_id, change)?
-                    } else if stored.kind == "dsh" {
-                        owner.change_dsh_restore(session_id, change)?
+                    let workspace_id = if let Command::CommitClaudeQuotaRecovery {
+                        request_id,
+                        ..
+                    } = command
+                    {
+                        let workspace = owner.session_workspace(session_id);
+                        let Some(workspace_id) = quota_retry_workspace(
+                            session_id,
+                            request_id,
+                            workspace,
+                            || owner.change_claude_restore(session_id, change),
+                            &mut quota_applies,
+                            &mut quota_replies,
+                        ) else {
+                            continue;
+                        };
+                        workspace_id
                     } else {
-                        stored.kind == "claude-code"
-                            && owner.change_claude_restore(session_id, change)?
-                    };
-                    if !accepted {
-                        if codex {
-                            provider_identity_events.push(json!({
-                                "result": "rejected", "provider": "codex", "sessionId": session_id,
-                                "reason": "restore-action-not-available", "error": codex_resume::action_error(fresh),
-                            }));
+                        let accepted = if blocked {
+                            false
+                        } else if codex {
+                            owner.change_codex_restore(session_id, change)?
+                        } else if antigravity {
+                            owner.change_antigravity_restore(session_id, change)?
+                        } else if stored.kind == "dsh" {
+                            owner.change_dsh_restore(session_id, change)?
+                        } else {
+                            stored.kind == "claude-code"
+                                && owner.change_claude_restore(session_id, change)?
+                        };
+                        if !accepted {
+                            if codex {
+                                provider_identity_events.push(json!({
+                                    "result": "rejected", "provider": "codex", "sessionId": session_id,
+                                    "reason": "restore-action-not-available", "error": codex_resume::action_error(fresh),
+                                }));
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let Some(workspace_id) = owner.session_workspace(session_id)? else {
-                        continue;
+                        let Some(workspace_id) = owner.session_workspace(session_id)? else {
+                            continue;
+                        };
+                        workspace_id
                     };
                     failed_launches.remove(session_id);
                     sessions.remove(session_id);
@@ -7814,6 +8079,18 @@ fn run_writable_domain(
                             state: RecoveryState::Restoring,
                             history_gap: None,
                         })?;
+                    }
+                    if let Command::CommitClaudeQuotaRecovery {
+                        request_id,
+                        ref role,
+                        ref target,
+                        ..
+                    } = command
+                    {
+                        quota_retry_results.insert(
+                            session_id.clone(),
+                            (request_id, role.clone(), target.clone()),
+                        );
                     }
                     checks.request(owner, &workspace_id)?;
                     launch_retries.insert(
@@ -9078,6 +9355,41 @@ fn run_writable_domain(
         }
         while let Some(reply) = history.try_recv()? {
             send.send_blocking(Event::History(reply))?;
+        }
+        let mut completed = Vec::new();
+        for (session, (id, _, _)) in &quota_retry_results {
+            if launch_retries.contains_key(session)
+                || launch_preparations.contains_key(session)
+                || provider_starting.contains_key(session)
+            {
+                continue;
+            }
+            let binding = owner.claude_binding(session)?;
+            let issue = binding.as_ref().map(|b| &b.metadata["restoreIssue"]);
+            let error = failed_launches.get(session).and_then(|s| match s {
+                RecoveryState::Failed(s) | RecoveryState::StartFailed(s) => Some(s.as_str()),
+                _ => None,
+            });
+            let success = error.is_none()
+                && sessions.contains(session)
+                && binding
+                    .as_ref()
+                    .is_some_and(|b| b.resumable && b.restore_state == "none");
+            let result = json!({"restored":success,"issue":issue,"error":if success {None} else {Some(error.unwrap_or("恢复未完成，请重试"))}});
+            quota_replies.push(("applyClaudeQuotaRecoveryResult", *id, Ok(result)));
+            completed.push(session.clone());
+        }
+        for session in completed {
+            quota_retry_results.remove(&session);
+            quota_applies.remove(&session);
+        }
+        for (kind, request, result) in quota_replies {
+            let projection =
+                active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
+            send.send_blocking(with_graph_projection(
+                wiring_result(kind, request, result),
+                projection,
+            ))?;
         }
         let role_graph_replies = role_replies
             .try_iter()
@@ -10726,6 +11038,26 @@ fn report_session_launch_failure(
     fresh_codex: bool,
     message: String,
 ) -> Result<RecoveryState> {
+    report_session_launch_issue(
+        owner,
+        send,
+        session_id,
+        recovering,
+        fresh_codex,
+        message,
+        None,
+    )
+}
+
+fn report_session_launch_issue(
+    owner: &mut ShellOwner,
+    send: &async_channel::Sender<Event>,
+    session_id: &str,
+    recovering: bool,
+    fresh_codex: bool,
+    message: String,
+    issue: Option<Value>,
+) -> Result<RecoveryState> {
     if owner.pending_codex_fork(session_id)?.is_some() {
         let reason = if read_stored_failure(&message).is_some() {
             message
@@ -10820,12 +11152,34 @@ fn report_session_launch_failure(
             .is_some_and(|session| session.kind == "claude-code")
     {
         let reason = format!("provider process could not start: {message}");
-        if owner.change_claude_restore(
+        let issue = issue.map(|mut issue| {
+            if binding.metadata["modelSelection"] == "exact" {
+                issue["role"] = Value::Null;
+            } else if issue["role"].is_null() {
+                issue["role"] = json!(
+                    binding.metadata["assignedRole"]
+                        .as_str()
+                        .or_else(|| binding.metadata["model"]
+                            .as_str()?
+                            .strip_prefix("matou-role/"))
+                        .filter(|role| matou_native_core::claude_role_budget::CLAUDE_ROLES
+                            .contains(role))
+                );
+            }
+            for (key, fallback) in [("providerId", "providerConfigId"), ("model", "model")] {
+                if issue[key].is_null() {
+                    issue[key] = binding.metadata[fallback].clone();
+                }
+            }
+            issue
+        });
+        if owner.fail_claude_with_issue(
             session_id,
             ClaudeRestore::FailToStart {
                 binding_id: &binding.id,
                 error: &reason,
             },
+            issue.as_ref(),
         )? {
             return report_launch_failure(send, session_id, true, reason);
         }
@@ -11239,6 +11593,236 @@ fn time_zone_snapshot(time_zone: String) -> TimeZoneSettingsSnapshot {
         auto_time_zone,
         zones,
     }
+}
+
+// A saved route still needs a live card and an accepted retry. Always finish
+// the original request when either condition changes during the selection.
+fn quota_retry_workspace(
+    session: &str,
+    request: u64,
+    workspace: Result<Option<String>>,
+    accept_retry: impl FnOnce() -> Result<bool>,
+    applies: &mut HashSet<String>,
+    replies: &mut Vec<(&'static str, u64, Result<Value>)>,
+) -> Option<String> {
+    let result = workspace.and_then(|workspace| {
+        let workspace = workspace.context("卡片状态已变化，请重新选择账号")?;
+        ensure!(accept_retry()?, "卡片状态已变化，请重新选择账号");
+        Ok(workspace)
+    });
+    match result {
+        Ok(id) => Some(id),
+        Err(error) => {
+            applies.remove(session);
+            replies.push(("applyClaudeQuotaRecoveryResult", request, Err(error)));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quota_saved_but_retry_unavailable_finishes_request() {
+    for (accepted, workspace) in [
+        (false, Ok(Some("workspace".to_owned()))),
+        (true, Ok(None)),
+        (true, Err(anyhow!("workspace unavailable"))),
+    ] {
+        let mut applies = HashSet::from(["card".to_owned()]);
+        let mut replies = Vec::new();
+        let may_retry = matches!(workspace, Ok(Some(_)));
+        let mut attempted = false;
+        assert!(
+            quota_retry_workspace(
+                "card",
+                47,
+                workspace,
+                || {
+                    attempted = true;
+                    Ok(accepted)
+                },
+                &mut applies,
+                &mut replies
+            )
+            .is_none()
+        );
+        assert_eq!(attempted, may_retry);
+        assert!(applies.is_empty());
+        assert!(matches!(
+            replies.as_slice(),
+            [("applyClaudeQuotaRecoveryResult", 47, Err(_))]
+        ));
+    }
+}
+
+fn quota_recovery_options(
+    root: &Path,
+    store: &ProviderConfigStore,
+    binding: &ProviderBinding,
+    files: &[Value],
+) -> Result<Value> {
+    use matou_native_core::claude_role_budget::{CLAUDE_ROLE_LABELS, CLAUDE_ROLES};
+    let issue = &binding.metadata["restoreIssue"];
+    ensure!(
+        binding.restore_state == "failed" && issue.is_object(),
+        "这张卡没有可处理的账号恢复问题"
+    );
+    if binding.metadata["modelSelection"] == "exact" {
+        return Ok(
+            json!({"issue":issue,"currentProviderId":issue["providerId"],"role":null,
+            "roleLabel":null,"applyAllowed":false,"options":[]}),
+        );
+    }
+    let role = issue["role"].as_str().filter(|r| CLAUDE_ROLES.contains(r));
+    let label = role
+        .and_then(|r| CLAUDE_ROLES.iter().position(|key| *key == r))
+        .map(|i| CLAUDE_ROLE_LABELS[i]);
+    let preferences = load_role_preferences(root);
+    let snapshot = store.snapshot()?;
+    let providers = snapshot["providers"]["claude-code"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let active_id = snapshot["activeProviderIds"]["claude-code"].as_str();
+    let active = providers.iter().find(|p| p["id"].as_str() == active_id);
+    let effective = role.map(|r| {
+        matou_native_core::provider_config::claude_effective_role(
+            r,
+            &preferences.assignments,
+            active,
+        )
+    });
+    let assigned = effective.and_then(|r| preferences.assignments.get(r));
+    let current = if role.is_some() {
+        assigned.map(|a| a.provider_id.as_str()).or(active_id)
+    } else {
+        issue["providerId"].as_str()
+    };
+    let native = native_role_catalog();
+    let mut options = Vec::new();
+    let mut best = None;
+    for provider in providers {
+        let Some(id) = provider["id"].as_str() else {
+            continue;
+        };
+        let saved = assigned.filter(|a| a.provider_id == id);
+        let mapping = &provider["modelMapping"];
+        let mapped_role = role.map(|r| {
+            if r == "fable" && mapping[r].as_str().unwrap_or("").is_empty() {
+                "opus"
+            } else {
+                r
+            }
+        });
+        let official = provider["builtIn"] == true
+            && provider.get("modelMetadata").is_none()
+            && provider["endpoint"]
+                .as_str()
+                .is_some_and(|url| url.trim_end_matches('/') == "https://api.anthropic.com");
+        let model = saved
+            .map(|a| a.model.as_str())
+            .or_else(|| {
+                mapped_role
+                    .and_then(|r| mapping[r].as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                if !official {
+                    return None;
+                }
+                let r = role.unwrap_or("opus");
+                let prefix = format!("claude-{r}-");
+                native
+                    .iter()
+                    .filter_map(|m| m["id"].as_str())
+                    .find(|m| *m == r || m.starts_with(&prefix))
+            })
+            .or_else(|| {
+                provider["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty() && *m != "CLI 默认")
+            })
+            .or_else(|| {
+                (issue["providerId"] == id)
+                    .then(|| issue["model"].as_str())
+                    .flatten()
+                    .filter(|m| !m.starts_with("matou-"))
+            })
+            .or_else(|| {
+                role.is_none()
+                    .then(|| {
+                        provider["subscription"]["modelMetadata"]
+                            .as_array()?
+                            .first()?["id"]
+                            .as_str()
+                    })
+                    .flatten()
+            });
+        let Some(model) = model else { continue };
+        let effort = saved
+            .and_then(|a| a.effort.as_deref())
+            .or_else(|| mapped_role.and_then(|r| provider["effortMapping"][r].as_str()))
+            .or_else(|| provider["reasoningEffort"].as_str())
+            .unwrap_or("follow");
+        let target = json!({"providerId":id,"model":model,"effort":effort});
+        if validate_claude_role_assignments(root, &json!({(role.unwrap_or("opus")): target}))
+            .is_err()
+        {
+            continue;
+        }
+        let subscription = provider["kind"] == "subscription";
+        let info = if subscription {
+            let Some(row) = store.subscription(id)? else {
+                continue;
+            };
+            crate::subscription_service::recovery_account(&row, files)
+        } else {
+            let configured = provider["hasApiKey"] == true
+                && provider["endpoint"]
+                    .as_str()
+                    .and_then(|s| url::Url::parse(s).ok())
+                    .is_some_and(|url| url.has_host() && matches!(url.scheme(), "http" | "https"));
+            json!({"status":if configured {"available"} else {"unavailable"}})
+        };
+        let available = info["status"] == "available";
+        let text = match info["status"].as_str() {
+            Some("available") if subscription => "可用",
+            Some("available") => "无额度限制",
+            Some("quota") => "额度用尽",
+            Some("sign-in") => "需要重新登录",
+            Some("disabled") => "已禁用",
+            _ => "不可用",
+        };
+        let rank = (
+            !available,
+            binding.metadata["providerConfigId"] != id,
+            !preferences
+                .assignments
+                .iter()
+                .any(|(r, a)| Some(r.as_str()) != role && a.provider_id == id),
+            subscription,
+        );
+        if best.is_none_or(|(old, _)| rank < old) {
+            best = Some((rank, options.len()));
+        }
+        options.push(json!({"providerId":id,"providerName":provider["name"],"kind":if subscription {"subscription"} else {"api"},
+            "model":model,"effort":effort,"available":available,"status":info["status"],"statusText":text,"retryAt":info["retryAt"],"recommended":false,"usage":info["usage"]}));
+    }
+    if let Some((_, index)) = best {
+        options[index]["recommended"] = json!(true);
+    }
+    Ok(
+        json!({"issue":issue,"currentProviderId":current,"role":role,"roleLabel":label,"applyAllowed":role.is_some() && options.iter().any(|option| option["available"] == true),"options":options}),
+    )
+}
+
+fn save_quota_role(root: &Path, role: &str, target: &Value) -> Result<()> {
+    // Run on the same queue as Settings saves and launch snapshots.
+    let db = startup::open_read_only(&root.join("matou.sqlite"))?;
+    let mut assignments =
+        serde_json::to_value(read_claude_role_launch_preferences(&db).assignments)?;
+    assignments[role] = target.clone();
+    save_role_assignments_inner(root, 0, &assignments, None, None, None)?;
+    Ok(())
 }
 
 pub(crate) fn native_role_catalog() -> Vec<Value> {
@@ -13030,6 +13614,37 @@ mod tests {
                 .any(|row| row["id"] == stale)
         );
         assert_eq!(load_role_preferences(path).assignments.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_role_and_exact_binding_cannot_apply_a_table_edit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::ZhCn);
+        store.upsert(&json!({"name":"API","cli":"claude-code","endpoint":"https://example.invalid","apiKey":"fixture","model":"default-model"}))?;
+        let mut binding = ProviderBinding {
+            id: "b".into(),
+            provider_session_id: "conversation".into(),
+            resumable: false,
+            restore_state: "failed".into(),
+            metadata: json!({"restoreIssue":{"role":null,"providerId":"subscription","kind":"quota","retryAt":123}}),
+        };
+        let unknown = quota_recovery_options(root.path(), &store, &binding, &[])?;
+        assert!(unknown["role"].is_null());
+        assert_eq!(unknown["applyAllowed"], false);
+        assert!(
+            unknown["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["model"] == "default-model")
+        );
+        binding.metadata["modelSelection"] = json!("exact");
+        binding.metadata["assignedRole"] = json!("haiku");
+        let fixed = quota_recovery_options(root.path(), &store, &binding, &[])?;
+        assert_eq!(fixed["options"], json!([]));
+        assert_eq!(fixed["applyAllowed"], false);
+        assert_eq!(fixed["issue"]["retryAt"], 123);
         Ok(())
     }
 

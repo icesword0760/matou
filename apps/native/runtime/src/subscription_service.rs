@@ -65,6 +65,26 @@ enum CredentialReason {
     Unavailable,
 }
 
+impl CredentialReason {
+    fn status(self) -> &'static str {
+        match self {
+            Self::QuotaExhausted => "quota",
+            Self::SignInRequired => "sign-in",
+            Self::Disabled => "disabled",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+fn epoch_millis(timestamp: &str) -> Option<i64> {
+    quota_timestamp(&Value::String(timestamp.to_owned()))?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
+}
+
 impl std::fmt::Display for LaunchIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -93,7 +113,7 @@ impl LaunchIssue {
     }
 
     pub(crate) fn localized(&self, locale: InterfaceLocale) -> LaunchMessage {
-        LaunchMessage(self.message(locale))
+        LaunchMessage(self.message(locale), None)
     }
 
     pub(crate) fn message(&self, locale: InterfaceLocale) -> String {
@@ -181,7 +201,7 @@ impl CredentialIssue {
 
 /// Safe to display in the terminal card or the environment transition footer.
 #[derive(Debug)]
-pub(crate) struct LaunchMessage(pub(crate) String);
+pub(crate) struct LaunchMessage(pub(crate) String, pub(crate) Option<Value>);
 
 impl std::fmt::Display for LaunchMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -483,16 +503,18 @@ impl SubscriptionService {
             .push(Arc::downgrade(cache));
     }
 
+    pub(crate) fn recovery_credentials(&self) -> Result<Vec<Value>> {
+        let (connection, _lease) = self.manager.acquire()?;
+        ManagementClient::new(&connection).credentials()
+    }
+
     pub fn prepare_session(
         self: &Arc<Self>,
         launch: ClaudeLaunch,
         preferences: &ClaudeRoleLaunchPreferences,
     ) -> Result<PreparedClaudeLaunch> {
         self.prepare_session_routes(launch, preferences, true)
-            .map_err(|error| {
-                let locale = current_interface_locale(read_locale_preference(&self.root));
-                LaunchMessage(launch_issue_message(locale, &error)).into()
-            })
+            .map_err(|error| self.safe_launch_error(error))
     }
 
     pub fn prepare_fork_session(
@@ -501,10 +523,15 @@ impl SubscriptionService {
         preferences: &ClaudeRoleLaunchPreferences,
     ) -> Result<PreparedClaudeLaunch> {
         self.prepare_session_routes(launch, preferences, false)
-            .map_err(|error| {
-                let locale = current_interface_locale(read_locale_preference(&self.root));
-                LaunchMessage(launch_issue_message(locale, &error)).into()
-            })
+            .map_err(|error| self.safe_launch_error(error))
+    }
+
+    fn safe_launch_error(&self, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<LaunchMessage>() {
+            return error;
+        }
+        let locale = current_interface_locale(read_locale_preference(&self.root));
+        LaunchMessage(launch_issue_message(locale, &error), None).into()
     }
 
     fn prepare_session_routes(
@@ -530,7 +557,32 @@ impl SubscriptionService {
                 .store
                 .subscription(&target.provider_id)?
                 .context(LaunchIssue::AccountUnavailable)?;
-            let account = self.prepare_account(&target, row, record_sign_in_status)?;
+            let model = target.model.clone().or_else(|| {
+                current_role
+                    .and_then(|role| row.model_mapping[role].as_str())
+                    .map(str::to_owned)
+            });
+            let account = self
+                .prepare_account(&target, row, record_sign_in_status)
+                .map_err(|error| {
+                    let Some(issue @ LaunchIssue::CredentialUnavailable(credential)) =
+                        error.downcast_ref::<LaunchIssue>()
+                    else {
+                        return error;
+                    };
+                    let message =
+                        issue.message(current_interface_locale(read_locale_preference(&self.root)));
+                    let snapshot = json!({
+                        "kind": credential.reason.status(),
+                        "account": credential.account,
+                        "role": current_role,
+                        "providerId": target.provider_id,
+                        "model": model,
+                        "retryAt": credential.retry_after.as_deref().and_then(epoch_millis),
+                        "message": message,
+                    });
+                    anyhow::Error::new(LaunchMessage(message, Some(snapshot)))
+                })?;
             if let Some(model) = target.model.as_deref() {
                 self.prepare_exact_model(&account, model)?;
             } else {
@@ -585,6 +637,7 @@ impl SubscriptionService {
         })
     }
 
+    #[cfg(test)]
     pub fn prepare_model_target(
         &self,
         target: &PreparedSubscriptionTarget,
@@ -1105,7 +1158,10 @@ fn credential_issue_at(
     let saved_status = row.account["status"].as_str().unwrap_or_default();
     let reason = if needs_sign_in(file) || matches!(saved_status, "needs-sign-in" | "expired") {
         CredentialReason::SignInRequired
-    } else if file["disabled"] == true || matches!(status, "disabled" | "needs-activation") {
+    } else if file["disabled"] == true
+        || matches!(status, "disabled" | "needs-activation")
+        || matches!(saved_status, "disabled" | "needs-activation")
+    {
         CredentialReason::Disabled
     } else if quota_exhausted_at(file, now)
         || matches!(
@@ -1129,6 +1185,56 @@ fn credential_issue_at(
         reason,
         retry_after: retry_after(row, file),
     }))
+}
+
+/// Only the fixed status and quota window fields leave the subscription service.
+pub(crate) fn recovery_account(row: &StoredSubscription, files: &[Value]) -> Value {
+    let file = provider(row)
+        .ok()
+        .and_then(|p| credential_entry(files, p, &row.identity));
+    let issue = credential_issue(row, file, CredentialReason::Unavailable);
+    let mut retry = None;
+    let status = match issue {
+        Some(LaunchIssue::CredentialUnavailable(credential)) => {
+            retry = credential.retry_after.as_deref().and_then(epoch_millis);
+            credential.reason.status()
+        }
+        _ if file.is_some_and(credential_active) => "available",
+        _ => "unavailable",
+    };
+    let mut usage = serde_json::Map::new();
+    if row.provider == "codex"
+        && let Some(file) = file
+        && let Some(signals) = file["quota"]["signals"].as_object()
+    {
+        for (key, value) in signals {
+            let lowercase = key.to_ascii_lowercase();
+            let Some(prefix) = lowercase.strip_suffix("used-percent") else {
+                continue;
+            };
+            let window = match prefix {
+                "x-codex-primary-" | "primary-" => "fiveHour",
+                "x-codex-secondary-" | "secondary-" => "weekly",
+                _ => continue,
+            };
+            if let Some(used) = value
+                .as_f64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .filter(|n| (0.0..=100.0).contains(n))
+            {
+                let mut data = json!({"used":used});
+                if let Some(reset) =
+                    quota_window_reset(signals, prefix, &file["quota"]["observed_at"])
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .and_then(|d| i64::try_from(d.as_millis()).ok())
+                {
+                    data["resetsAt"] = json!(reset);
+                }
+                usage.insert(window.into(), data);
+            }
+        }
+    }
+    json!({"status":status,"retryAt":retry,"usage":(!usage.is_empty()).then_some(usage)})
 }
 
 fn account_unavailable_issue(row: &StoredSubscription) -> LaunchIssue {
@@ -1223,20 +1329,24 @@ fn retry_after(row: &StoredSubscription, file: &Value) -> Option<String> {
         .into_iter()
         .find_map(|source| retry_time_value(&source["next_retry_after"]));
     direct.or_else(|| {
-        file["quota"]["signals"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .find_map(|(key, value)| {
-                let key = key.to_ascii_lowercase();
-                if !key.contains("reset-at") && !key.contains("reset_at") {
-                    return None;
-                }
-                let seconds = value
-                    .as_u64()
-                    .or_else(|| value.as_str().and_then(|value| value.parse().ok()))?;
-                iso_time(UNIX_EPOCH.checked_add(Duration::from_secs(seconds))?).ok()
-            })
+        let signals = file["quota"]["signals"].as_object()?;
+        // Every exhausted window must reset. An unrelated window cannot tell us when.
+        let mut latest = None;
+        for (key, value) in signals {
+            let key = key.to_ascii_lowercase();
+            let Some(prefix) = key.strip_suffix("used-percent") else {
+                continue;
+            };
+            if value
+                .as_f64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .is_some_and(|used| used >= 100.0)
+            {
+                let reset = quota_window_reset(signals, prefix, &file["quota"]["observed_at"])?;
+                latest = latest.max(Some(reset));
+            }
+        }
+        iso_time(latest?).ok()
     })
 }
 
@@ -1374,6 +1484,20 @@ mod tests {
             model_mapping: json!({}),
             context_window: None,
         }
+    }
+
+    #[test]
+    fn recovery_usage_keeps_only_reported_windows_and_known_reset_times() {
+        let account = row("ready");
+        let mut file = json!({"provider":"codex","name":"codex.json","auth_index":"idx","status":"active",
+            "quota":{"signals":{"X-Codex-Secondary-Used-Percent":"97","primary-used-percent":"bad"}}});
+        let result = recovery_account(&account, std::slice::from_ref(&file));
+        assert_eq!(result["usage"], json!({"weekly":{"used":97.0}}));
+        assert_eq!(result["status"], "available");
+        file["quota"]["signals"] = json!({"primary-used-percent":100,"secondary-reset-at":1500});
+        let result = recovery_account(&account, &[file]);
+        assert_eq!(result["status"], "quota");
+        assert!(result["retryAt"].is_null());
     }
 
     #[test]

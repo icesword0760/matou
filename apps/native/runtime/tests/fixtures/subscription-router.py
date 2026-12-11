@@ -145,6 +145,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     (credentials / name).unlink(missing_ok=True)
                     return self.response(200, {})
                 files = [dict(read_credential(p.name), name=p.name, id=p.name) for p in credentials.glob("*.json")]
+                # Stage a credential transition between selection and launch.
+                staged = directory / "fixture-next-credential"
+                if staged.exists():
+                    next_file = json.loads(staged.read_text())
+                    write_credential(next_file["name"], next_file["value"])
+                    staged.unlink()
                 audit("credentials-ready")
                 return self.response(200, {"files": files})
             if route == "oauth/auth-url":
