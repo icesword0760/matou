@@ -8424,19 +8424,16 @@ impl Workspace {
                             .terminals
                             .values()
                             .any(|terminal| terminal.read(cx).focus.is_focused(window)))
-                    && let Some(terminal) = self
-                        .focused
-                        .as_ref()
-                        .filter(|id| self.active_level_focus() == Some(id.as_str()))
-                        .filter(|id| !self.provider_restore_hides_terminal(id))
-                        .and_then(|id| self.terminals.get(id))
+                    && let Some(focus) = self.focused.as_deref()
+                        .filter(|id| self.active_level_focus() == Some(*id))
+                        .and_then(|id| self.card_content_focus(id, cx))
                 {
                     if self.read_only.is_some()
                         && let Some(view) = &self.history_view
                     {
                         window.focus(&view.read(cx).focus);
                     } else {
-                        window.focus(&terminal.read(cx).focus);
+                        window.focus(&focus);
                     }
                 }
             }
@@ -8489,6 +8486,7 @@ impl Workspace {
                     self.card_controls.remove(&id);
                     self.card_history_controls.remove(&id);
                     self.remove_card_controls.remove(&id);
+                    self.fork_controls.remove(&id);
                     self.card_motion.remove(&id);
                     self.resize_revisions.remove(&id);
                     self.session_frames.remove(&id);
@@ -9169,7 +9167,10 @@ impl Workspace {
             self.conversation.switch_status.get(card),
             Some(SwitchStatus::InProgress | SwitchStatus::BackfillFailed)
         );
-        if (requested || finishing) && self.active_level_focus() == Some(card) {
+        if (requested || finishing)
+            && self.active_level_focus() == Some(card)
+            && self.dialog.is_none()
+        {
             self.close_settings(window, cx);
             let focus = self.conversation_view(card)
                 .map(|view| view.read(cx).focus())
@@ -9480,6 +9481,9 @@ impl Workspace {
             if Self::team_member_node(node) {
                 continue;
             }
+            self.card_controls
+                .entry(id.to_owned())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
             let history_binding = terminal_history_binding(node);
             let terminal_active = node["terminalActive"].as_bool();
             if let Some(terminal) = self.terminals.get(id) {
@@ -9539,8 +9543,6 @@ impl Workspace {
                 surface.set_input_disabled(disabled || self.recovery_blocked(id), cx);
                 surface
             });
-            self.card_controls
-                .insert(id.to_owned(), cx.focus_handle().tab_stop(true));
             let session_id = id.to_owned();
             cx.subscribe(&terminal, move |this, source, event: &SurfaceEvent, cx| {
                 if this.terminals.get(&session_id) == Some(&source) {
@@ -9562,7 +9564,7 @@ impl Workspace {
         }
         self.refresh_level(cx);
         self.fork_controls
-            .retain(|id, _| self.terminals.contains_key(id));
+            .retain(|id, _| self.card_controls.contains_key(id));
     }
 
     fn zoom_terminal_font(&mut self, zoom: terminal_surface::FontZoom, cx: &mut Context<Self>) {
@@ -13676,6 +13678,11 @@ impl Workspace {
                 "终端存储异常，请先恢复或结束当前会话",
                 "Terminal storage failed. Recover or end the current session first.",
             ))
+        } else if self.conversation.mode(id) == ConversationMode::Conversation {
+            Some(self.locale.text(
+                "请切换到终端后更改权限模式，再返回会话界面。",
+                "Switch to terminal to change the permission mode, then return to conversation.",
+            ))
         } else {
             permission_recovery_blocked_reason(
                 node,
@@ -14193,9 +14200,18 @@ impl Workspace {
         }
     }
 
+    fn card_recovery_blocked(&self, id: &str) -> bool {
+        if self.conversation.mode(id) == ConversationMode::Conversation {
+            !self.domain_ready || !self.transport_connected || self.conversation.blocks_input(id)
+        } else {
+            self.recovery_blocked(id)
+        }
+    }
+
     fn card_action_blocked_reason(&self, id: &str, node: &Value) -> Option<&'static str> {
         self.card_mutation_blocked_reason(id, node).or_else(|| {
-            (self.terminals.contains_key(id) && self.recovery_blocked(id)).then_some(
+            ((self.terminals.contains_key(id) || self.conversation.mode(id) == ConversationMode::Conversation)
+                && self.card_recovery_blocked(id)).then_some(
                 self.locale
                     .text("当前终端仍在恢复", "This terminal is still recovering."),
             )
@@ -14252,7 +14268,7 @@ impl Workspace {
     fn session_loader_blocked_reason(&self, id: &str, node: &Value) -> Option<&'static str> {
         self.launch_action_blocked_reason(id, node).or_else(|| {
             (!self.settled_failed_provider_restore(id, node)
-                && (self.recovery_blocked(id) || Self::provider_restore_state(node) == Some("failed")))
+                && (self.card_recovery_blocked(id) || Self::provider_restore_state(node) == Some("failed")))
             .then_some(
                 self.locale
                     .text("当前终端仍在恢复", "This terminal is still recovering."),
@@ -14740,7 +14756,7 @@ impl Workspace {
     fn session_loader_can_submit(&self, state: &SessionLoader) -> bool {
         !state.history
             && state.selected_session().is_some()
-            && state.blocked_owner().is_none()
+            && self.session_loader_owner_notice(state).is_none()
             && !self.pending_loader_loads.contains_key(&state.session_id)
             && self.graph_node(&state.session_id).is_some_and(|node| {
                 node["archivedAt"].is_null()
@@ -14751,6 +14767,14 @@ impl Workspace {
     }
 
     fn session_loader_owner_notice(&self, state: &SessionLoader) -> Option<String> {
+        if state.takeover_from().is_some_and(|source| {
+            self.conversation.mode(source) == ConversationMode::Conversation
+        }) {
+            return Some(self.locale.text(
+                "请先将来源卡片切换到终端，再接管会话。",
+                "Switch the source card to terminal before taking over its session.",
+            ).into());
+        }
         let owner = state.blocked_owner()?;
         Some(if owner.session_id == state.session_id {
             self.locale
@@ -15479,6 +15503,17 @@ impl Workspace {
             return;
         };
         if state.confirmation.is_some() || !self.session_loader_can_submit(state) {
+            return;
+        }
+        if self.conversation.mode(&state.session_id) == ConversationMode::Conversation {
+            let id = state.session_id.clone();
+            if !self.conversation.change_mode(
+                &self.commands, self.runtime_generation, &id, ConversationMode::Terminal,
+            ) {
+                self.show_error_toast(self.locale.text(
+                    "未能切换到终端，当前会话已保留。", "Could not switch to terminal. Your session was kept.",
+                ), cx);
+            }
             return;
         }
         let takeover_from = state.takeover_from().map(str::to_owned);
@@ -20477,6 +20512,8 @@ impl Workspace {
             self.locale
                 .text(SESSION_LOADER_LOADING, "Loading…")
                 .to_owned()
+        } else if self.conversation.mode(&state.session_id) == ConversationMode::Conversation {
+            self.locale.text("切换到终端以载入", "Switch to terminal to load").to_owned()
         } else if state.error.as_deref().is_some_and(|error| {
             error.starts_with(LOADER_EXIT_NOT_SAVED) || error.starts_with(LOADER_EXIT_NOT_SAVED_ZH)
         }) {
@@ -24440,11 +24477,7 @@ impl Render for Workspace {
                     .children(badge);
                 if let Some(node) = node {
                     actions = actions.children(
-                        card_header_actions(
-                            node,
-                            self.scene_membership_count() > 1 || terminal.is_none(),
-                        )
-                        .filter(|action| terminal.is_some() || *action == CardHeaderAction::Remove)
+                        card_header_actions(node, self.scene_membership_count() > 1)
                         .filter_map(|action| match action {
                             CardHeaderAction::History => self.card_history_button(id, cx),
                             CardHeaderAction::Load => {

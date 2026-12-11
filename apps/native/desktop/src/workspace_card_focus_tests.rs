@@ -2978,6 +2978,124 @@ fn verify_resize_after_browsing(focused: &str, wheel_delta: f32, resized_scroll:
 
 #[cfg(debug_assertions)]
 #[test]
+fn card_header_actions_work_with_and_without_a_terminal_surface() {
+    use super::{ConversationMode, TabDialog};
+
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, drain) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let host = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    let mut visual = VisualTestContext::from_window(host.into(), &app);
+    visual.simulate_resize(size(px(1400.), px(780.)));
+    host.update(&mut app, |workspace, window, cx| {
+        let node = &mut workspace.graph["nodes"][0];
+        node["currentMode"] = "claude-code".into();
+        node["cwd"] = "/project".into();
+        node["canFork"] = true.into();
+        node["historyProviderSessionId"] = "saved".into();
+        workspace.refresh_terminals(window, cx);
+    })
+    .unwrap();
+    let selectors = [
+        "session-history-open-a",
+        "session-loader-open-a",
+        "fork-child-a",
+        "remove-session-a",
+    ];
+    for mode in [ConversationMode::Terminal, ConversationMode::Conversation] {
+        if mode == ConversationMode::Conversation {
+            host.update(&mut app, |workspace, window, cx| {
+                workspace.present_conversation_mode("a", mode, window, cx);
+                workspace.terminals.remove("a");
+                workspace.session_frames.remove("a");
+                workspace.recovery.remove("a");
+                assert_eq!(
+                    workspace.active_terminal_focus(cx),
+                    Some(
+                        workspace
+                            .conversation_view("a")
+                            .unwrap()
+                            .read(cx)
+                            .focus()
+                            .clone()
+                    )
+                );
+            })
+            .unwrap();
+        }
+        let bounds = super::workspace_wiring::capture_wiring_bounds(|| {
+            draw_wheel_browsing_frame(&mut app, host, 1000);
+        });
+        let centers = selectors.map(|key| bounds[key].center());
+        assert!(centers.windows(2).all(|pair| pair[0].x < pair[1].x));
+        assert!(!bounds.contains_key("fork-sibling-a"));
+        for (index, center) in centers.into_iter().enumerate() {
+            visual.simulate_click(center, Modifiers::none());
+            host.update(&mut app, |workspace, window, cx| {
+                match (&mut workspace.dialog, index) {
+                    (Some(TabDialog::SessionLoader(state)), 0) => assert!(state.history),
+                    (Some(TabDialog::SessionLoader(state)), 1) => {
+                        assert!(!state.history);
+                        if mode == ConversationMode::Conversation {
+                            state.sessions = vec![super::LoaderSession::from_graph(&json!({
+                                "providerSessionId":"new-session", "title":"Saved", "cwd":"/project",
+                                "permissionMode":"default", "messageCount":1, "updatedAt":1
+                            })).unwrap()];
+                            state.selected = Some("new-session".into());
+                            drain();
+                            workspace.submit_session_loader(window, cx);
+                            assert!(drain().iter().any(|cmd| matches!(cmd,
+                                super::Command::Conversation { action: super::ConversationAction::SetMode { mode: ConversationMode::Terminal }, .. }
+                            )));
+                            assert!(workspace.pending_loader_loads.is_empty());
+                            // An acknowledged handoff retains the selection. Only the next
+                            // submit may replace the binding through the terminal loader.
+                            workspace.present_conversation_mode("a", ConversationMode::Terminal, window, cx);
+                            workspace.session_frames.insert("a".into());
+                            workspace.recovery.insert("a".into(), RecoveryState::Ready);
+                            workspace.submit_session_loader(window, cx);
+                            workspace.confirm_loader_load(window, cx);
+                            assert!(drain().iter().any(|cmd| matches!(cmd,
+                                super::Command::LoadProviderSession { session_id, provider_session_id, .. }
+                                    if session_id == "a" && provider_session_id == "new-session"
+                            )));
+                            workspace.finish_session_loader(&[json!({
+                                "sessionId":"a", "providerSessionId":"new-session", "error":"fixture unavailable"
+                            })], window, cx);
+                            assert!(matches!(&workspace.dialog, Some(TabDialog::SessionLoader(state))
+                                if state.error.is_some() && state.selected.as_deref() == Some("new-session")));
+                            workspace.present_conversation_mode("a", mode, window, cx);
+                            workspace.session_frames.remove("a");
+                            workspace.recovery.remove("a");
+                        }
+                    }
+                    (Some(TabDialog::Branch(state)), 2) => {
+                        assert_eq!(state.session_id, "a");
+                        state.input.update(cx, |input, _| input.text = "Child".into());
+                        workspace.submit_fork(window, cx);
+                        assert!(drain().iter().any(|cmd| matches!(cmd,
+                            super::Command::ForkSession { source_session_id, .. } if source_session_id == "a"
+                        )));
+                    }
+                    (Some(TabDialog::RemoveSession { session_id, .. }), 3) => {
+                        assert_eq!(session_id, "a");
+                        workspace.confirm_dialog(window, cx);
+                        assert!(drain().iter().any(|cmd| matches!(cmd,
+                            super::Command::RemoveSessionBranch { session_id, .. } if session_id == "a"
+                        )));
+                        workspace.pending_card_action = None;
+                    }
+                    _ => panic!("header action {} failed in {mode:?}", selectors[index]),
+                }
+                workspace.close_dialog(window, cx);
+            }).unwrap();
+            draw_wheel_browsing_frame(&mut app, host, 1016);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn vertical_wheel_scrolls_the_conversation_inside_the_carousel() {
     use matou_native_runtime::conversation::{
         ConversationEvent, EventEnvelope, EventMeta, ProviderId,

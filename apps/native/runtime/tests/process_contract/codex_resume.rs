@@ -2247,6 +2247,21 @@ fn codex_catalog_load_replaces_same_card_and_rejects_duplicate_and_occupied() ->
 
     let db = open_data(&child)?;
     let old = list_runs(&db, &session)?.pop().context("initial shell")?;
+    // A stale desktop may submit a catalog command while the conversation owns
+    // this card. The host must reject it before touching its binding or process.
+    let modes = child.data.join("conversation-modes");
+    fs::create_dir_all(&modes)?;
+    let key: String = session.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let mode_file = modes.join(format!("{key}.json"));
+    fs::write(&mode_file, r#"{"conversation_mode":"conversation"}"#)?;
+    load_catalog(&mut child, &session, UUID)?;
+    let refused = catalog_receipt(&mut child, "providerSessionLoadErrors", |row| {
+        row["sessionId"] == session
+    })?;
+    assert!(refused["error"].as_str().is_some_and(|error| error.contains("terminal")));
+    assert!(codex_binding(&db, &session)?.is_none());
+    assert_eq!(list_runs(&db, &session)?.last().unwrap().id, old.id);
+    fs::remove_file(mode_file)?;
     load_catalog(&mut child, &session, UUID)?;
     load_catalog(&mut child, &session, UUID)?;
     let duplicate = catalog_receipt(&mut child, "providerSessionLoadErrors", |row| {

@@ -7577,6 +7577,14 @@ fn run_writable_domain(
                                 && !shell_promotions.contains_key(&session_id),
                             "AI Session is already stopping or recovering"
                         );
+                        ensure!(
+                            !owner.suppress_terminal_launch(&data_root, &session_id),
+                            "Switch the target card to terminal before loading a session"
+                        );
+                        ensure!(
+                            takeover_from.as_ref().is_none_or(|source| !owner.suppress_terminal_launch(&data_root, source)),
+                            "Switch the source card to terminal before taking over its session"
+                        );
                         if provider == "codex" {
                             owner.ensure_codex_catalog_available(
                                 &session_id,

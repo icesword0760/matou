@@ -741,10 +741,8 @@ impl Workspace {
     fn focus_split_pane(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.wiring.is_detached(id) {
             self.focus_detached_card(id, cx);
-        } else if !self.provider_restore_hides_terminal(id)
-            && let Some(terminal) = self.terminals.get(id)
-        {
-            terminal.read(cx).focus.focus(window);
+        } else if let Some(focus) = self.card_content_focus(id, cx) {
+            window.focus(&focus);
         }
         if self.geometry_focus() != Some(id)
             && let Some(scene) = self.active_scene_id().map(str::to_owned)
@@ -875,8 +873,7 @@ impl Workspace {
             || self.read_only.is_some()
             || self.wiring.is_detached(id)
             || !self.active_path_valid()
-            || self.recovery_blocked(id)
-            || self.provider_restore_hides_terminal(id)
+            || self.card_recovery_blocked(id)
             || self
                 .history_request
                 .as_ref()
@@ -884,9 +881,17 @@ impl Workspace {
         {
             return None;
         }
-        self.terminals
-            .get(id)
-            .map(|terminal| terminal.read(cx).focus.clone())
+        self.card_content_focus(id, cx)
+    }
+
+    pub(super) fn card_content_focus(&self, id: &str, cx: &App) -> Option<FocusHandle> {
+        if let Some(view) = self.conversation_view(id) {
+            Some(view.read(cx).focus().clone())
+        } else if self.provider_restore_hides_terminal(id) {
+            None
+        } else {
+            self.terminals.get(id).map(|terminal| terminal.read(cx).focus.clone())
+        }
     }
 
     pub(super) fn return_terminal_focus(
@@ -1418,7 +1423,7 @@ impl Workspace {
                 storage_fault: self.storage_fault_sessions.contains(id),
                 environment_unavailable: !self.active_path_valid()
                     || self.environment_unavailable(id),
-                recovering: has_terminal && self.recovery_blocked(id),
+                recovering: (has_terminal || self.conversation_view(id).is_some()) && self.card_recovery_blocked(id),
             },
             self.locale,
         );
