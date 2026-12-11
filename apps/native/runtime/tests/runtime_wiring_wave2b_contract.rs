@@ -1757,6 +1757,20 @@ exec /bin/cat
             "handoffReady": guard["handoffReady"]
         })
     );
+    let capability_reply = reply(
+        &host,
+        Command::GetHandoffCapabilities {
+            request_id: 70,
+            session_id: id.clone(),
+        },
+        70,
+        "handoffCapabilitiesResult",
+    )?;
+    assert!(capability_reply.get("nodes").is_none());
+    let capabilities = &capability_reply["result"];
+    assert_eq!(capabilities["nativeResume"], false);
+    assert!(capabilities["resumeBoundary"].is_null());
+    assert_eq!(capabilities["fullTranscript"], true);
     let brief = result(
         &host,
         Command::GetSessionHandoffBrief {
@@ -1773,9 +1787,15 @@ exec /bin/cat
             .as_str()
             .is_some_and(|text| !text.is_empty())
     );
-    assert!(brief["coverageNotes"].as_array().is_some_and(|notes| notes.iter().all(|note|
-        note.as_str().is_some_and(|note| brief["markdown"].as_str().unwrap().contains(note))
-    )));
+    assert!(
+        brief["coverageNotes"]
+            .as_array()
+            .is_some_and(|notes| notes
+                .iter()
+                .all(|note| note
+                    .as_str()
+                    .is_some_and(|note| brief["markdown"].as_str().unwrap().contains(note))))
+    );
     assert_eq!(
         brief,
         json!({
@@ -1802,9 +1822,33 @@ exec /bin/cat
             "transcriptUnavailable": brief["transcriptUnavailable"],
             "redactionCount": brief["redactionCount"],
             "coverageNotes": brief["coverageNotes"],
-            "warnings": brief["warnings"]
+            "warnings": brief["warnings"],
+            "contentMode": "brief",
+            "modifiedFileGroups": [{ "dir": brief["modifiedFileGroups"][0]["dir"], "count": 1 }],
+            "snapshot": brief["snapshot"],
+            "nativeResume": false,
+            "resumeBoundary": null,
+            "briefId": brief["briefId"],
+            "capabilities": brief["capabilities"],
+            "gitUnavailable": false
         })
     );
+    assert!(brief["briefId"].as_str().is_some());
+    assert_eq!(brief["snapshot"]["path"], brief["transcriptPath"]);
+    let fallback_mode = serde_json::from_value::<Command>(json!({
+        "GetSessionHandoffBrief": { "request_id": 72, "session_id": id, "content_mode": "future-mode" }
+    }))?;
+    let unchanged = result(&host, fallback_mode, 72, "sessionHandoffBriefResult")?;
+    assert_eq!(unchanged, brief);
+    let full = serde_json::from_value::<Command>(json!({
+        "GetSessionHandoffBrief": { "request_id": 73, "session_id": id, "content_mode": "full" }
+    }))?;
+    let full = result(&host, full, 73, "sessionHandoffBriefResult")?;
+    assert_eq!(full["contentMode"], "full");
+    assert_ne!(full["briefId"], brief["briefId"]);
+    let markdown = full["markdown"].as_str().unwrap();
+    assert!(markdown.contains("## 完整对话") || markdown.contains("## Full transcript"));
+    assert!(markdown.contains(full["transcriptPath"].as_str().unwrap()));
     post(
         &format!("{url}?kind=statusline"),
         &json!({

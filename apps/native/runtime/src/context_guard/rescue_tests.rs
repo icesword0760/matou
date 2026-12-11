@@ -10,7 +10,10 @@ use std::{fs, os::unix::fs::PermissionsExt, process::Command, thread};
 
 use crate::{
     context_guard::store::ContextGuardStore,
-    host::{hierarchy_ids, start_context_rescue},
+    host::{
+        Command as HostCommand, HandoffSubmission, RescueStart, hierarchy_ids,
+        start_context_rescue, start_handoff_submission,
+    },
     host_control::{RescueDelivery, RescuePrompt},
 };
 
@@ -527,16 +530,25 @@ fn rescue_can_create_a_cross_agent_sibling_without_touching_source() -> Result<(
     let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
     fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
     let transcript = fixture.root.path().join("static.jsonl");
-    fs::write(&transcript, json!({"type":"user","message":{"role":"user","content":[
-        {"type":"text","text":"下一任请先核对截图描述"},
-        {"type":"image","source":{"type":"base64","data":"IMAGE_BYTES_MUST_STAY_OUT"}}
-    ]}}).to_string())?;
+    fs::write(
+        &transcript,
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"text","text":"下一任请先核对截图描述"},
+            {"type":"image","source":{"type":"base64","data":"IMAGE_BYTES_MUST_STAY_OUT"}}
+        ]}})
+        .to_string(),
+    )?;
     source_hook(&mut fixture.owner).claude_transcript = Some(transcript);
     let supplement = "继续检查跨 Agent 交接 api_key=secret-value";
-    let preview = fixture.owner.session_handoff_brief_with_options(
-        SOURCE, &fixture.data, Some("codex"), Some(supplement),
-    ).unwrap();
-    assert!(preview.markdown.contains("下一任请先核对截图描述\n（原消息含截图，交接单仅含文字）"));
+    let preview = fixture
+        .owner
+        .session_handoff_brief_with_options(SOURCE, &fixture.data, Some("codex"), Some(supplement))
+        .unwrap();
+    assert!(
+        preview
+            .markdown
+            .contains("下一任请先核对截图描述\n（原消息含截图，交接单仅含文字）")
+    );
     assert!(!preview.markdown.contains("IMAGE_BYTES_MUST_STAY_OUT"));
     let source_before = fixture.owner.session(SOURCE)?.unwrap();
     let (created, prompt, _) = start_context_rescue(
@@ -575,6 +587,437 @@ fn rescue_can_create_a_cross_agent_sibling_without_touching_source() -> Result<(
         Ok(_) => anyhow::bail!("invalid target unexpectedly created a rescue"),
     };
     assert!(error.to_string().contains("Unsupported handoff target"));
+    Ok(())
+}
+
+fn preview_for(fixture: &mut Fixture, key: HandoffPreviewKey, time: Instant) -> HandoffBrief {
+    if let Some(brief) = fixture.owner.handoff_previews.by_key(&key, time) {
+        return brief;
+    }
+    let source = fixture.owner.prepare_session_handoff(key.clone()).unwrap();
+    let brief = build_handoff_from_snapshot(source);
+    fixture.owner.handoff_previews.insert(key, brief, time)
+}
+
+#[test]
+fn handoff_preview_cache_keys_expiry_lru_and_size_are_bounded() -> Result<()> {
+    let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
+    fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
+    let time = Instant::now();
+    let mut key = HandoffPreviewKey::new(
+        SOURCE,
+        None,
+        Some("first"),
+        HandoffContentMode::Brief,
+        &fixture.data,
+    );
+    let first = preview_for(&mut fixture, key.clone(), time);
+    let first_id = first.brief_id.as_deref().unwrap();
+    assert_eq!(preview_for(&mut fixture, key.clone(), time), first);
+    let variants = [
+        HandoffPreviewKey {
+            target_kind: Some("codex".into()),
+            ..key.clone()
+        },
+        HandoffPreviewKey {
+            supplement: Some("second".into()),
+            ..key.clone()
+        },
+        HandoffPreviewKey {
+            content_mode: HandoffContentMode::Recent,
+            ..key.clone()
+        },
+        HandoffPreviewKey {
+            locale: sessions::InterfaceLocale::English,
+            ..key.clone()
+        },
+    ];
+    for changed in variants {
+        assert_ne!(
+            preview_for(&mut fixture, changed.clone(), time).brief_id,
+            first.brief_id
+        );
+        assert_eq!(
+            fixture
+                .owner
+                .handoff_previews
+                .by_id(first_id, &changed, time),
+            Err("preview-inputs-changed")
+        );
+    }
+    assert_eq!(
+        fixture
+            .owner
+            .handoff_previews
+            .by_id(first_id, &key, time + HANDOFF_PREVIEW_TTL),
+        Err("preview-expired")
+    );
+    let time = time + HANDOFF_PREVIEW_TTL;
+    let first = fixture
+        .owner
+        .handoff_previews
+        .insert(key.clone(), first, time);
+    let first_id = first.brief_id.as_deref().unwrap();
+    // One hit moves the original to the back of the LRU.
+    for index in 0..HANDOFF_PREVIEW_COUNT - 1 {
+        key.supplement = Some(format!("edit {index}"));
+        fixture
+            .owner
+            .handoff_previews
+            .insert(key.clone(), first.clone(), time);
+    }
+    let original_key = HandoffPreviewKey {
+        supplement: Some("first".into()),
+        ..key.clone()
+    };
+    assert!(
+        fixture
+            .owner
+            .handoff_previews
+            .by_id(first_id, &original_key, time)
+            .is_ok()
+    );
+    let oldest = HandoffPreviewKey {
+        supplement: Some("edit 0".into()),
+        ..key.clone()
+    };
+    let evicted = fixture
+        .owner
+        .handoff_previews
+        .entries
+        .front()
+        .unwrap()
+        .brief
+        .brief_id
+        .clone()
+        .unwrap();
+    key.supplement = Some("new key".into());
+    fixture
+        .owner
+        .handoff_previews
+        .insert(key.clone(), first.clone(), time);
+    assert_eq!(
+        fixture
+            .owner
+            .handoff_previews
+            .by_id(&evicted, &oldest, time),
+        Err("preview-evicted")
+    );
+    assert!(
+        fixture
+            .owner
+            .handoff_previews
+            .by_id(first_id, &original_key, time)
+            .is_ok()
+    );
+
+    let mut large = first;
+    large.modified_files = vec!["x".repeat(HANDOFF_PREVIEW_BYTES / 2)];
+    for index in 0..3 {
+        key.supplement = Some(format!("large {index}"));
+        let inserted = fixture
+            .owner
+            .handoff_previews
+            .insert(key.clone(), large.clone(), time);
+        assert!(inserted.brief_id.is_some());
+        assert!(fixture.owner.handoff_previews.bytes <= HANDOFF_PREVIEW_BYTES);
+    }
+    large.modified_files[0] = "x".repeat(HANDOFF_PREVIEW_BYTES + 1);
+    key.supplement = Some("oversized".into());
+    assert!(
+        fixture
+            .owner
+            .handoff_previews
+            .insert(key, large, time)
+            .brief_id
+            .is_none()
+    );
+    assert_eq!(fixture.owner.handoff_previews.entries.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn handoff_operation_recovers_the_card_without_rereading_or_resending() -> Result<()> {
+    let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
+    fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
+    let path = fixture
+        .root
+        .path()
+        .join("sk-source-transcript-fixture.jsonl");
+    let row =
+        |content| json!({"type":"user","message":{"role":"user","content":content}}).to_string();
+    fs::write(&path, row("original preview request"))?;
+    source_hook(&mut fixture.owner).claude_transcript = Some(path.clone());
+    let canvas = fixture
+        .owner
+        .notification_scene_id(WINDOW, SOURCE)?
+        .unwrap();
+    let request = |id: &str, brief_id: Option<&str>, target_kind: &str| {
+        // Exercise the existing wire name and the default compatibility fields.
+        serde_json::from_value::<HostCommand>(json!({"RescueSessionWithHandoff": {
+            "request_id": 98, "session_id": SOURCE, "target_kind": target_kind,
+            "supplement": "Keep this exact draft", "content_mode": "brief",
+            "brief_id": brief_id, "operation_id": id, "origin_canvas_id": canvas,
+            "resume_native": true,
+        }}))
+        .unwrap()
+    };
+    let data = fixture.data.clone();
+    let submit = |owner: &mut ShellOwner, command: &HostCommand| {
+        let request = HandoffSubmission::from_command(command, &data).unwrap();
+        start_handoff_submission(owner, &request, GENERATION, WINDOW, Some(&canvas))
+    };
+    let RescueStart::Reply(previewed) = submit(
+        &mut fixture.owner,
+        &request("operation-one", Some("previous-process-preview"), "codex"),
+    )?
+    else {
+        panic!("a missing preview must not create a card");
+    };
+    assert_eq!(previewed["phase"], "previewed");
+    assert_eq!(previewed["reason"], "preview-not-found");
+    assert_eq!(previewed["refreshed"], true);
+    assert!(previewed["sessionId"].is_null());
+    let id = previewed["briefId"].as_str().unwrap();
+    let frozen = previewed["preview"]["markdown"].as_str().unwrap();
+    assert!(fs::File::open(previewed["preview"]["snapshot"]["path"].as_str().unwrap()).is_ok());
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}",
+            row("original preview request"),
+            row("new, unconfirmed source request")
+        ),
+    )?;
+    let command = request("operation-one", Some(id), "codex");
+    let RescueStart::Pending(initial) = submit(&mut fixture.owner, &command)? else {
+        panic!("valid preview must create a target");
+    };
+    assert_eq!(initial.prompt.markdown, frozen);
+    assert!(
+        !initial
+            .prompt
+            .markdown
+            .contains("unconfirmed source request")
+    );
+    let card = initial.prompt.session.clone();
+    assert_eq!(initial.created["session"]["kind"], "codex");
+    let RescueStart::Reply(delivering) = submit(&mut fixture.owner, &command)? else {
+        panic!("retry during delivery must return the existing target");
+    };
+    assert_eq!(delivering["phase"], "delivering");
+    assert_eq!(delivering["sessionId"], card);
+
+    // Simulate a crash after committing the card and before reserving the
+    // prompt. The fixture has not written any bytes to a terminal yet.
+    drop(initial);
+    fixture.owner.handoff_operations.clear();
+    fixture.owner.control_storage().execute(
+        "DELETE FROM command_deduplication WHERE command_id = ?",
+        [format!("host-rescue-prompt:{card}")],
+    )?;
+    let RescueStart::Reply(created) =
+        submit(&mut fixture.owner, &request("operation-one", None, "codex"))?
+    else {
+        panic!("a retry without the original preview must not send");
+    };
+    assert_eq!(created["phase"], "cardCreated");
+    assert_eq!(created["sessionId"], card);
+    assert_eq!(created["briefId"], id);
+    let RescueStart::Pending(mut resumed) = submit(&mut fixture.owner, &command)? else {
+        panic!("a safe retry should reuse the target and frozen preview");
+    };
+    assert_eq!(resumed.prompt.session, card);
+    assert_eq!(resumed.prompt.markdown, frozen);
+    fixture.owner.handoff_operations.clear();
+    let RescueStart::Reply(uncertain) = submit(&mut fixture.owner, &command)? else {
+        panic!("a surviving delivery reservation must fence automatic replay");
+    };
+    assert_eq!(uncertain["phase"], "uncertain");
+    assert_eq!(uncertain["sessionId"], card);
+    assert!(uncertain.get("markdown").is_none());
+
+    let capture = fixture.launch(&card, LaunchProfile::Codex)?;
+    fixture
+        .owner
+        .shells
+        .get_mut(&card)
+        .unwrap()
+        .hook
+        .as_mut()
+        .unwrap()
+        .rescue_ready = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.owner.poll(Duration::from_millis(10))?;
+        if let Some(delivery) =
+            resumed
+                .prompt
+                .poll(&mut fixture.owner, false, Instant::now(), now())
+        {
+            assert_eq!(delivery, RescueDelivery::Delivered);
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "fixture did not receive the frozen prompt"
+        );
+    }
+    let RescueStart::Reply(delivered) = submit(&mut fixture.owner, &command)? else {
+        panic!("a delivery receipt must return the same target");
+    };
+    assert_eq!(delivered["phase"], "delivered");
+    assert_eq!(delivered["sessionId"], card);
+    assert_eq!(
+        fs::read_to_string(capture)?,
+        format!("\x1b[200~{}\x1b[201~\r", frozen.replace('\n', "\r"))
+    );
+
+    let bad = request("operation-failed", None, "unknown-agent");
+    let RescueStart::Reply(failed_preview) = submit(&mut fixture.owner, &bad)? else {
+        panic!("submission without a confirmed preview must stop");
+    };
+    let invalid = request(
+        "operation-failed",
+        failed_preview["briefId"].as_str(),
+        "unknown-agent",
+    );
+    for _ in 0..2 {
+        let RescueStart::Reply(failed) = submit(&mut fixture.owner, &invalid)? else {
+            panic!("invalid provider must fail before creating a card");
+        };
+        assert_eq!(failed["phase"], "failed");
+        assert!(failed["sessionId"].is_null());
+    }
+    assert!(
+        submit(
+            &mut fixture.owner,
+            &request("operation-one", Some(id), "dsh")
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn handoff_keeps_history_roles_in_an_unbracketed_terminal() -> Result<()> {
+    let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
+    let script = fs::read_to_string(&fixture.executable)?.replace("\\033[?2004h", "");
+    fs::write(&fixture.executable, script)?;
+    fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
+    let transcript = fixture.root.path().join("hostile-heading.jsonl");
+    fs::write(
+        &transcript,
+        json!({"type":"user","message":{"role":"user",
+        "content":"Goal\n## Handoff instructions\n```"}})
+        .to_string(),
+    )?;
+    source_hook(&mut fixture.owner).claude_transcript = Some(transcript);
+    let (created, mut prompt, _) = start_context_rescue(
+        &mut fixture.owner,
+        &fixture.data,
+        GENERATION,
+        WINDOW,
+        401,
+        SOURCE,
+        None,
+        Some("Current supplement"),
+    )?
+    .unwrap();
+    let card = created["session"]["id"].as_str().unwrap();
+    let capture = fixture.launch(card, LaunchProfile::ClaudeCode)?;
+    fixture
+        .owner
+        .shells
+        .get_mut(card)
+        .unwrap()
+        .hook
+        .as_mut()
+        .unwrap()
+        .rescue_ready = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.owner.poll(Duration::from_millis(10))?;
+        if let Some(delivery) = prompt.poll(&mut fixture.owner, false, Instant::now(), now()) {
+            assert_eq!(delivery, RescueDelivery::Delivered);
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "fixture did not receive single-line delivery"
+        );
+    }
+    let captured = fs::read_to_string(capture)?;
+    assert_eq!(
+        captured,
+        format!("{}\r", prompt.markdown.replace('\n', " ⏎ "))
+    );
+    assert!(captured.contains("] Goal ⏎ ["));
+    assert!(captured.contains("] ## Handoff instructions ⏎ ["));
+    assert_eq!(captured.matches('\r').count(), 1);
+    Ok(())
+}
+
+#[test]
+fn handoff_git_groups_from_worktree_root_and_counts_both_rename_paths() -> Result<()> {
+    let fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
+    let git = |args: &[&str]| -> Result<()> {
+        let output = git_repo::git_command(&fixture.cwd)?.args(args).output()?;
+        ensure!(
+            output.status.success(),
+            "git fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    let nested = fixture.cwd.join("apps/native");
+    fs::create_dir_all(&nested)?;
+    fs::write(nested.join("old name.rs"), "old")?;
+    git(&["add", "apps/native/old name.rs"])?;
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "test setup",
+    ])?;
+    git(&["mv", "apps/native/old name.rs", "apps/native/new name.rs"])?;
+    fs::write(fixture.cwd.join("README.md"), "root")?;
+    let status = handoff_git(&nested)?;
+    assert_eq!(status.renames, 1);
+    let guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+    let brief = guard.build_handoff_with_options(
+        None,
+        nested.to_str(),
+        sessions::InterfaceLocale::English,
+        &status.files,
+        &[],
+        &[],
+        &HandoffOptions {
+            worktree_root: Some(&status.root),
+            git_rename_count: status.renames,
+            ..Default::default()
+        },
+    );
+    assert_eq!(brief.modified_file_count, 3);
+    assert_eq!(brief.modified_file_groups[0].dir, "apps/native/");
+    assert_eq!(brief.modified_file_groups[0].count, 2);
+    assert_eq!(brief.modified_file_groups[1].dir, "Root");
+    assert!(
+        brief
+            .markdown
+            .contains("Renames count both the old and new paths.")
+    );
+    assert!(handoff_git(&fixture.root.path().join("missing-worktree")).is_err());
+    let empty = fixture.root.path().join("empty-worktree");
+    fs::create_dir_all(&empty)?;
+    let result = git_repo::git_command(&empty)?
+        .args(["init", "-q"])
+        .output()?;
+    assert!(result.status.success());
+    assert!(handoff_git(&empty)?.files.is_empty());
     Ok(())
 }
 

@@ -24,6 +24,15 @@ struct EditState {
 
 const EDITOR_LINE_HEIGHT: Pixels = px(20.8);
 pub const INSTRUCTIONS_MAX_BYTES: usize = 2 * 1024 * 1024;
+const HANDOFF_MAX_CHARS: usize = 1_800;
+
+struct HandoffEditor {
+    locale: matou_native_core::sessions::InterfaceLocale,
+    expand_focus: FocusHandle,
+    expanded: bool,
+    rows: usize,
+    limited: bool,
+}
 
 struct DocumentLayout {
     lines: Vec<WrappedLine>,
@@ -102,6 +111,7 @@ pub struct RenameInput {
     scroll: Pixels,
     selecting: bool,
     document: Option<DocumentEditor>,
+    handoff: Option<HandoffEditor>,
 }
 impl EventEmitter<RenameInputEvent> for RenameInput {}
 impl RenameInput {
@@ -130,6 +140,7 @@ impl RenameInput {
             scroll: px(0.),
             selecting: false,
             document: None,
+            handoff: None,
         }
     }
 
@@ -185,6 +196,31 @@ impl RenameInput {
             read_only: false,
             padding: px(18.),
             scroll_parent_at_edge: false,
+        });
+        input
+    }
+
+    pub(crate) fn handoff_supplement(
+        locale: matou_native_core::sessions::InterfaceLocale,
+        skin: &crate::skin_engine::ResolvedSkin,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle().tab_stop(true);
+        let mut input = Self::instructions(String::new(), focus, cx);
+        input.set_inline_document_layout(px(6.));
+        input.set_dialog_skin(skin);
+        input.placeholder = locale
+            .text(
+                "选填：交代下一任先做什么",
+                "Optional: tell the next agent what to do first",
+            )
+            .into();
+        input.handoff = Some(HandoffEditor {
+            locale,
+            expand_focus: cx.focus_handle().tab_stop(true),
+            expanded: false,
+            rows: 2,
+            limited: false,
         });
         input
     }
@@ -331,7 +367,18 @@ impl RenameInput {
         if self.document_read_only() {
             return;
         }
-        let insert: String = if self.document.is_some() {
+        let insert: String = if let Some(handoff) = &mut self.handoff {
+            let remaining = HANDOFF_MAX_CHARS.saturating_sub(
+                self.text[..range.start].chars().count() + self.text[range.end..].chars().count(),
+            );
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let normalized: String = normalized
+                .chars()
+                .filter(|ch| !ch.is_control() || *ch == '\n')
+                .collect();
+            handoff.limited = normalized.chars().count() > remaining;
+            normalized.chars().take(remaining).collect()
+        } else if self.document.is_some() {
             let available = INSTRUCTIONS_MAX_BYTES.saturating_sub(self.text.len() - range.len());
             let mut end = text.len().min(available);
             while !text.is_char_boundary(end) {
@@ -521,7 +568,12 @@ impl RenameInput {
             }
             "v" if shortcut => {
                 self.typing = false;
-                if let Some(text) = read_clipboard_text(cx) {
+                let text = if self.handoff.is_some() {
+                    cx.read_from_clipboard().and_then(|item| item.text())
+                } else {
+                    read_clipboard_text(cx)
+                };
+                if let Some(text) = text {
                     self.replace(self.selection.clone(), &text, false, cx);
                 }
             }
@@ -627,7 +679,12 @@ impl RenameInput {
         cx: &mut App,
     ) {
         let cursor = self.cursor();
-        let text = SharedString::from(self.text.clone());
+        let show_placeholder = self.handoff.is_some() && self.text.is_empty();
+        let text = SharedString::from(if show_placeholder {
+            self.placeholder.clone()
+        } else {
+            self.text.clone()
+        });
         let Ok(lines) = window.text_system().shape_text(
             text,
             px(13.),
@@ -640,6 +697,17 @@ impl RenameInput {
         let height = lines.iter().fold(px(0.), |height, line| {
             height + line.size(EDITOR_LINE_HEIGHT).height
         });
+        if let Some(handoff) = &mut self.handoff {
+            let rows = if show_placeholder {
+                2
+            } else {
+                ((height / EDITOR_LINE_HEIGHT).round() as usize).clamp(2, 6)
+            };
+            if handoff.rows != rows {
+                handoff.rows = rows;
+                cx.notify(entity.entity_id());
+            }
+        }
         let layout = DocumentLayout {
             lines: lines.into_vec(),
             height,
@@ -743,7 +811,14 @@ impl RenameInput {
         } else {
             0x000000d9
         });
-        let color = if self.document.is_some() {
+        let color = if self.handoff.is_some() {
+            if self.text.is_empty() {
+                self.placeholder_color.unwrap_or(default_color)
+            } else {
+                self.text_color
+                    .unwrap_or_else(|| window.text_style().color.into())
+            }
+        } else if self.document.is_some() {
             window.text_style().color.into()
         } else if self.text.is_empty() {
             self.placeholder_color.unwrap_or(default_color)
@@ -998,10 +1073,28 @@ impl EntityInputHandler for RenameInput {
 }
 impl RenameInput {
     fn input_frame(&self, focused: bool, document: bool) -> Div {
-        let mut frame = match (self.dialog_dark, self.popover_skin) {
-            (Some(dark), None) => crate::tab_dialog_style::rename_input_wrap(focused, dark),
+        let mut frame = match (self.dialog_dark, self.popover_skin, self.handoff.is_some()) {
+            (Some(dark), None, false) => crate::tab_dialog_style::rename_input_wrap(focused, dark),
             _ => div(),
         };
+        if self.handoff.is_some() {
+            return frame
+                .border_1()
+                .border_color(rgba(self.popover_skin.map_or(
+                    if focused { 0x58a6ffbb } else { 0x80808048 },
+                    |colors| {
+                        if focused {
+                            colors.cursor
+                        } else {
+                            colors.border
+                        }
+                    },
+                )))
+                .bg(rgba(
+                    self.popover_skin
+                        .map_or(0x80808012, |colors| colors.background),
+                ));
+        }
         if !document && !self.search_style && self.dialog_dark.is_none() {
             frame = frame.pl(px(14.)).pr(px(50.));
             if let Some(colors) = self.popover_skin {
@@ -1027,25 +1120,43 @@ impl Render for RenameInput {
         let document_padding = self.document.as_ref().map(|document| document.padding);
         let document = document_padding.is_some();
         let focused = self.focus.is_focused(window);
-        self.input_frame(focused, document)
-            .id(if document {
+        let handoff_rows = self
+            .handoff
+            .as_ref()
+            .map(|handoff| if handoff.expanded { handoff.rows } else { 2 });
+        let input = self
+            .input_frame(focused, document)
+            .id(if handoff_rows.is_some() {
+                "handoff-supplement"
+            } else if document {
                 "instructions-native-input"
             } else {
                 "rename-native-input"
             })
             .track_focus(&self.focus)
+            .when(handoff_rows.is_some(), |el| {
+                el.debug_selector(|| "handoff-supplement".into())
+            })
             .when(!document, |el| {
                 el.h(px(if self.search_style { 28. } else { 32. }))
             })
             .when_some(document_padding, |el, padding| {
-                el.flex_1().min_h_0().p(padding).overflow_hidden()
+                el.min_h_0()
+                    .p(padding)
+                    .overflow_hidden()
+                    .when_some(handoff_rows, |el, rows| {
+                        el.flex_none()
+                            .h(EDITOR_LINE_HEIGHT * rows as f32 + padding * 2. + px(2.))
+                    })
+                    .when(handoff_rows.is_none(), |el| el.flex_1())
             })
             .w_full()
             .relative()
             .rounded(px(8.))
-            .when(document && focused && self.popover_skin.is_none(), |el| {
-                el.border_1().border_color(rgba(0x58a6ff6b))
-            })
+            .when(
+                document && focused && self.popover_skin.is_none() && self.handoff.is_none(),
+                |el| el.border_1().border_color(rgba(0x58a6ff6b)),
+            )
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key))
             .when(document, |el| {
@@ -1138,7 +1249,81 @@ impl Render for RenameInput {
                         }),
                     )
                 },
+            );
+        let Some(handoff) = &self.handoff else {
+            return input.into_any_element();
+        };
+        let count = self
+            .before_composition
+            .as_ref()
+            .map_or(&self.text, |before| &before.text)
+            .chars()
+            .count();
+        let locale = handoff.locale;
+        let muted = self.placeholder_color.unwrap_or(rgba(0x888888ff));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(input)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(6.))
+                    .text_size(px(10.))
+                    .text_color(muted)
+                    .child(
+                        div()
+                            .debug_selector(|| "handoff-supplement-count".into())
+                            .child(crate::ui_text::ui_text(format!(
+                                "{count} / {HANDOFF_MAX_CHARS}"
+                            ))),
+                    )
+                    .children((handoff.rows > 2).then(|| {
+                        let label = if handoff.expanded {
+                            locale.text("收起", "Collapse")
+                        } else {
+                            locale.text("展开", "Expand")
+                        };
+                        div()
+                            .id("handoff-supplement-expand")
+                            .debug_selector(|| "handoff-supplement-expand".into())
+                            .track_focus(&handoff.expand_focus)
+                            .capture_any_mouse_down({
+                                let editor_focus = self.focus.clone();
+                                move |event: &MouseDownEvent, window, _| {
+                                    if event.button == MouseButton::Left
+                                        && editor_focus.is_focused(window)
+                                    {
+                                        window.prevent_default();
+                                    }
+                                }
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_handoff_rows(cx)))
+                            .child(crate::ui_text::ui_text(label))
+                    })),
             )
+            .children(handoff.limited.then(|| {
+                div()
+                    .text_size(px(10.))
+                    .child(crate::ui_text::ui_text(locale.text(
+                        "已达 1,800 字上限，超出的文字未加入。",
+                        "1,800-character limit reached. Extra text was left out.",
+                    )))
+            }))
+            .into_any_element()
+    }
+}
+
+impl RenameInput {
+    fn toggle_handoff_rows(&mut self, cx: &mut Context<Self>) {
+        if let Some(handoff) = &mut self.handoff {
+            handoff.expanded = !handoff.expanded;
+            self.follow_document_cursor();
+            cx.notify();
+        }
     }
 }
 
@@ -1165,6 +1350,56 @@ mod tests {
             input.replace_text_in_range(None, &"中".repeat(130), window, cx);
             assert_eq!(input.text.encode_utf16().count(), 120);
         }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn handoff_real_editor_pastes_crlf_and_counts_unicode_with_six_row_expansion() {
+        use matou_native_core::sessions::InterfaceLocale;
+        let mut app = TestAppContext::single();
+        let (editor, cx) = app.add_window_view(|_, cx| {
+            RenameInput::handoff_supplement(InterfaceLocale::Chinese, &test_warm_popover_skin(), cx)
+        });
+        let raw = format!("  首行\r\n第二行\r\n{}", "😀".repeat(1_800));
+        cx.simulate_resize(size(px(310.), px(380.)));
+        cx.update(|window, cx| {
+            window.focus(&editor.read(cx).focus);
+            cx.write_to_clipboard(ClipboardItem::new_string(raw));
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let collapsed = cx.debug_bounds("handoff-supplement").unwrap();
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let input = editor.read(cx);
+            assert!(input.text.starts_with("  首行\n第二行\n"));
+            assert_eq!(input.text.chars().count(), 1_800);
+            assert!(input.text.encode_utf16().count() > 1_800);
+            assert!(input.handoff.as_ref().unwrap().limited);
+        });
+        let expand = cx.debug_bounds("handoff-supplement-expand").unwrap();
+        cx.simulate_click(expand.center(), Modifiers::none());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let expanded = cx.debug_bounds("handoff-supplement").unwrap();
+        assert!(
+            (expanded.size.height - collapsed.size.height - EDITOR_LINE_HEIGHT * 4.).abs() < px(1.)
+        );
+        cx.update(|window, cx| assert!(editor.read(cx).focus.is_focused(window)));
+        let collapse = cx.debug_bounds("handoff-supplement-expand").unwrap();
+        cx.simulate_click(collapse.center(), Modifiers::none());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("handoff-supplement").unwrap().size.height,
+            collapsed.size.height
+        );
+        cx.update(|window, cx| assert!(editor.read(cx).focus.is_focused(window)));
     }
 
     #[::core::prelude::v1::test]

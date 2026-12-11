@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
@@ -60,7 +60,10 @@ use crate::{
     },
     codex_launch::CodexLaunch,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::{CardCacheHeat, HandoffBrief, HandoffOptions, SessionContextGuard, rescue},
+    context_guard::{
+        CardCacheHeat, HandoffBrief, HandoffCapabilities, HandoffContentMode, HandoffOptions,
+        SessionContextGuard, rescue,
+    },
     derived::{CwdTracker, WorkStatusTracker, terminal_summary_lines, utf16_tail},
     dsh_catalog::DshSessionCatalog,
     dsh_events::{DshEventOutcome, DshEvents, DshWorkStatus},
@@ -424,29 +427,6 @@ impl RunHook {
         }
     }
 
-    fn build_handoff_with_options(
-        &self,
-        session_id: &str,
-        title: &str,
-        cwd: &str,
-        snapshot: &rescue::GitSnapshot,
-        options: &HandoffOptions<'_>,
-    ) -> HandoffBrief {
-        let locale = sessions::current_interface_locale(sessions::read_locale_preference(
-            &self.optimizer_data_root,
-        ));
-        let log_ids = rescue::recent_log_ids(&self.optimizer_data_root, session_id);
-        self.context_guard.build_handoff_with_options(
-            Some(title),
-            Some(cwd),
-            locale,
-            &snapshot.modified_files,
-            &log_ids,
-            &self.secrets,
-            options,
-        )
-    }
-
     fn remember_claude_transcript(&mut self, payload: &Value) {
         let identity = self
             .last_observation
@@ -690,11 +670,179 @@ pub struct ShellOwner {
     next_context_reminder_poll: Instant,
     context_cards_changed: bool,
     handoff_sources: HashMap<String, HandoffSource>,
+    pub(crate) handoff_previews: HandoffPreviews,
+    pub(crate) handoff_operations: HashMap<String, HandoffOperation>,
+}
+
+const HANDOFF_PREVIEW_TTL: Duration = Duration::from_secs(600);
+const HANDOFF_PREVIEW_COUNT: usize = 24;
+const HANDOFF_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandoffPreviewKey {
+    pub session_id: String,
+    pub target_kind: Option<String>,
+    pub supplement: Option<String>,
+    pub content_mode: HandoffContentMode,
+    pub locale: sessions::InterfaceLocale,
+}
+
+impl HandoffPreviewKey {
+    pub fn new(
+        session_id: &str,
+        target_kind: Option<&str>,
+        supplement: Option<&str>,
+        content_mode: HandoffContentMode,
+        data_root: &Path,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            target_kind: target_kind.map(|kind| kind.trim().to_ascii_lowercase()),
+            supplement: supplement
+                .map(crate::context_guard::canonical_text)
+                .filter(|text| !text.trim().is_empty()),
+            content_mode,
+            locale: sessions::current_interface_locale(sessions::read_locale_preference(data_root)),
+        }
+    }
+}
+
+struct HandoffPreview {
+    brief: HandoffBrief,
+    key: HandoffPreviewKey,
+    created_at: Instant,
+    bytes: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct HandoffPreviews {
+    entries: VecDeque<HandoffPreview>,
+    removed: VecDeque<(String, &'static str)>,
+    bytes: usize,
+}
+
+impl HandoffPreviews {
+    fn remove(&mut self, index: usize, reason: &'static str) {
+        let old = self.entries.remove(index).expect("preview index was found");
+        self.bytes -= old.bytes;
+        if let Some(id) = old.brief.brief_id {
+            self.removed.push_back((id, reason));
+            if self.removed.len() > HANDOFF_PREVIEW_COUNT * 2 {
+                self.removed.pop_front();
+            }
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        for index in (0..self.entries.len()).rev() {
+            if now.saturating_duration_since(self.entries[index].created_at) >= HANDOFF_PREVIEW_TTL
+            {
+                self.remove(index, "preview-expired");
+            }
+        }
+    }
+
+    pub fn by_key(&mut self, key: &HandoffPreviewKey, now: Instant) -> Option<HandoffBrief> {
+        self.expire(now);
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(index)?;
+        let brief = entry.brief.clone();
+        self.entries.push_back(entry);
+        Some(brief)
+    }
+
+    pub fn by_id(
+        &mut self,
+        id: &str,
+        key: &HandoffPreviewKey,
+        now: Instant,
+    ) -> std::result::Result<HandoffBrief, &'static str> {
+        self.expire(now);
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.brief.brief_id.as_deref() == Some(id))
+        {
+            if &self.entries[index].key != key {
+                return Err("preview-inputs-changed");
+            }
+            let entry = self.entries.remove(index).expect("preview index was found");
+            let brief = entry.brief.clone();
+            self.entries.push_back(entry);
+            return Ok(brief);
+        }
+        Err(self
+            .removed
+            .iter()
+            .find_map(|(removed, reason)| (removed == id).then_some(*reason))
+            .unwrap_or("preview-not-found"))
+    }
+
+    pub fn insert(
+        &mut self,
+        key: HandoffPreviewKey,
+        mut brief: HandoffBrief,
+        now: Instant,
+    ) -> HandoffBrief {
+        if let Some(existing) = self.by_key(&key, now) {
+            return existing;
+        }
+        brief.brief_id = None;
+        let id = Uuid::new_v4().to_string();
+        let bytes = crate::host::handoff_brief_value(&key.session_id, &brief)
+            .to_string()
+            .len()
+            + key.supplement.as_ref().map_or(0, String::len)
+            + key.session_id.len()
+            + key.target_kind.as_ref().map_or(0, String::len)
+            + brief
+                .recent_tools
+                .iter()
+                .map(|tool| tool.tool_name.len() + tool.target.as_ref().map_or(0, String::len))
+                .sum::<usize>()
+            + id.len();
+        if bytes > HANDOFF_PREVIEW_BYTES {
+            return brief;
+        }
+        while self.entries.len() >= HANDOFF_PREVIEW_COUNT
+            || self.bytes + bytes > HANDOFF_PREVIEW_BYTES
+        {
+            self.remove(0, "preview-evicted");
+        }
+        brief.brief_id = Some(id);
+        self.entries.push_back(HandoffPreview {
+            brief: brief.clone(),
+            key,
+            created_at: now,
+            bytes,
+        });
+        self.bytes += bytes;
+        brief
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum HandoffPhase {
+    Previewed,
+    CardCreated,
+    Delivering,
+    Delivered,
+    Uncertain,
+    Failed,
+}
+
+pub(crate) struct HandoffOperation {
+    pub request_hash: String,
+    pub brief_id: Option<String>,
+    pub phase: HandoffPhase,
+    pub target_session_id: Option<String>,
+    pub created_at: Instant,
 }
 
 #[derive(Clone)]
 pub(crate) struct HandoffSnapshot {
-    pub(crate) session_id: String,
+    pub(crate) key: HandoffPreviewKey,
     pub(crate) title: String,
     pub(crate) cwd: String,
     pub(crate) context_guard: SessionContextGuard,
@@ -702,40 +850,119 @@ pub(crate) struct HandoffSnapshot {
     pub(crate) optimizer_data_root: PathBuf,
     pub(crate) provider_session_id: Option<String>,
     pub(crate) transcript_path: Option<PathBuf>,
-    pub(crate) target_kind: Option<String>,
-    pub(crate) supplement: Option<String>,
     pub(crate) source_busy: bool,
+    pub(crate) capabilities: HandoffCapabilities,
+}
+
+#[derive(Default)]
+struct HandoffGit {
+    root: PathBuf,
+    files: Vec<String>,
+    branch: Option<String>,
+    renames: usize,
+}
+
+fn handoff_git(cwd: &Path) -> Result<HandoffGit> {
+    let output = git_repo::git_command(cwd)?
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    ensure!(output.status.success(), "Git worktree is unavailable");
+    let root =
+        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end_matches(['\n', '\r']));
+    let status = git_repo::git_command(cwd)?
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ])
+        .output()?;
+    ensure!(status.status.success(), "Git status is unavailable");
+    let mut snapshot = HandoffGit {
+        root,
+        ..Default::default()
+    };
+    let mut rows = status.stdout.split(|byte| *byte == 0);
+    while let Some(row) = rows.next() {
+        let fields = match row.first() {
+            Some(b'1') => 9,
+            Some(b'2') => 10,
+            Some(b'u') => 11,
+            Some(b'?') => 2,
+            _ => {
+                if let Some(branch) = row.strip_prefix(b"# branch.head ")
+                    && branch != b"(detached)"
+                {
+                    snapshot.branch = Some(String::from_utf8_lossy(branch).into_owned());
+                }
+                continue;
+            }
+        };
+        if let Some(path) = row.splitn(fields, |byte| *byte == b' ').nth(fields - 1) {
+            let path = snapshot.root.join(String::from_utf8_lossy(path).as_ref());
+            snapshot.files.push(rescue::display_path(cwd, &path));
+        }
+        if row[0] == b'2'
+            && let Some(path) = rows.next()
+        {
+            snapshot.renames += usize::from(
+                row.split(|byte| *byte == b' ')
+                    .nth(8)
+                    .is_some_and(|score| score.starts_with(b"R")),
+            );
+            let path = snapshot.root.join(String::from_utf8_lossy(path).as_ref());
+            snapshot.files.push(rescue::display_path(cwd, &path));
+        }
+    }
+    Ok(snapshot)
 }
 
 pub(crate) fn build_handoff_from_snapshot(snapshot: HandoffSnapshot) -> HandoffBrief {
-    let git_snapshot = rescue::start_git_snapshot_detailed(PathBuf::from(&snapshot.cwd))
-        .ok()
-        .and_then(|result| result.recv_timeout(Duration::from_millis(400)).ok());
-    let git_snapshot_timed_out = git_snapshot.is_none();
-    let git_snapshot = git_snapshot.unwrap_or_default();
-    let locale = sessions::current_interface_locale(sessions::read_locale_preference(
-        &snapshot.optimizer_data_root,
-    ));
-    let log_ids = rescue::recent_log_ids(&snapshot.optimizer_data_root, &snapshot.session_id);
+    let (send, receive) = mpsc::channel();
+    let cwd = PathBuf::from(&snapshot.cwd);
+    let worker = std::thread::Builder::new()
+        .name("context-handoff-git".into())
+        .spawn(move || {
+            let _ = send.send(handoff_git(&cwd));
+        });
+    let (git, timed_out, unavailable) = if worker.is_ok() {
+        match receive.recv_timeout(Duration::from_millis(400)) {
+            Ok(Ok(git)) => (git, false, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => (HandoffGit::default(), true, false),
+            _ => (HandoffGit::default(), false, true),
+        }
+    } else {
+        (HandoffGit::default(), false, true)
+    };
+    let log_ids = rescue::recent_log_ids(&snapshot.optimizer_data_root, &snapshot.key.session_id);
     let options = HandoffOptions {
-        source_session_id: Some(&snapshot.session_id),
-        target_kind: snapshot.target_kind.as_deref(),
-        supplement: snapshot.supplement.as_deref(),
+        source_session_id: Some(&snapshot.key.session_id),
+        target_kind: snapshot.key.target_kind.as_deref(),
+        supplement: snapshot.key.supplement.as_deref(),
         provider_session_id: snapshot.provider_session_id.as_deref(),
         transcript_path: snapshot.transcript_path.as_deref(),
-        branch: git_snapshot.branch.as_deref(),
+        branch: git.branch.as_deref(),
         source_busy: snapshot.source_busy,
-        git_snapshot_timed_out,
+        git_snapshot_timed_out: timed_out,
+        git_unavailable: unavailable,
+        worktree_root: (!git.root.as_os_str().is_empty()).then_some(git.root.as_path()),
+        git_rename_count: git.renames,
+        content_mode: snapshot.key.content_mode,
     };
-    snapshot.context_guard.build_handoff_with_options(
+    let mut brief = snapshot.context_guard.build_handoff_with_options(
         Some(&snapshot.title),
         Some(&snapshot.cwd),
-        locale,
-        &git_snapshot.modified_files,
+        snapshot.key.locale,
+        &git.files,
         &log_ids,
         &snapshot.secrets,
         &options,
-    )
+    );
+    brief.capabilities.native_resume_reason = snapshot.capabilities.native_resume_reason;
+    brief
 }
 
 fn source_busy_for_state(
@@ -864,6 +1091,8 @@ impl ShellOwner {
             next_context_reminder_poll: Instant::now(),
             context_cards_changed: false,
             handoff_sources: HashMap::new(),
+            handoff_previews: HandoffPreviews::default(),
+            handoff_operations: HashMap::new(),
         };
         let runs = {
             let mut query = owner.connection.prepare("SELECT id FROM session_runs WHERE status IN ('starting','running') AND runtime_generation <> ? ORDER BY started_at")?;
@@ -1575,15 +1804,11 @@ impl ShellOwner {
         self.session_handoff_brief_with_options(session_id, data_root, None, None)
     }
 
-    pub(crate) fn prepare_session_handoff(
+    fn handoff_transcript(
         &self,
         session_id: &str,
-        target_kind: Option<&str>,
-        supplement: Option<&str>,
-    ) -> Option<HandoffSnapshot> {
-        let shell = self.shells.get(session_id)?;
-        let hook = shell.hook.as_ref()?;
-        let session = self.session(session_id).ok().flatten()?;
+        hook: &RunHook,
+    ) -> (Option<String>, Option<PathBuf>) {
         let provider_session_id = hook
             .last_observation
             .as_ref()
@@ -1626,93 +1851,171 @@ impl ShellOwner {
             }),
             LaunchProfile::Shell => None,
         };
-        (hook.profile.kind() != LaunchProfile::Shell.kind()).then(|| HandoffSnapshot {
-            session_id: session_id.to_owned(),
-            title: session.provider_title.clone().unwrap_or(session.title.clone()),
+        (provider_session_id, transcript_path)
+    }
+
+    /// The agent's own conversation file, so a colleague it dispatches work to can consult it.
+    pub(crate) fn session_transcript_path(&self, session_id: &str) -> Option<PathBuf> {
+        let hook = self.shells.get(session_id)?.hook.as_ref()?;
+        self.handoff_transcript(session_id, hook).1
+    }
+
+    pub(crate) fn handoff_in_main_window(&self, session_id: &str) -> Result<bool> {
+        Ok(!self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_mounts WHERE session_id = ? AND scene_window_id IS NOT NULL)",
+            [session_id], |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    pub(crate) fn handoff_capabilities(&self, session_id: &str) -> Result<HandoffCapabilities> {
+        ensure!(
+            self.handoff_in_main_window(session_id)?,
+            "Handoff is available in the main window"
+        );
+        let path = self
+            .shells
+            .get(session_id)
+            .and_then(|shell| shell.hook.as_ref())
+            .and_then(|hook| self.handoff_transcript(session_id, hook).1);
+        self.handoff_capabilities_for_path(session_id, path.as_deref())
+    }
+
+    fn handoff_capabilities_for_path(
+        &self,
+        session_id: &str,
+        path: Option<&Path>,
+    ) -> Result<HandoffCapabilities> {
+        use matou_native_core::fork_source;
+        let mut capabilities = HandoffCapabilities::for_path(path);
+        let source = fork_source::current(&self.connection, session_id)?;
+        capabilities.native_resume_reason = match source {
+            None => Some("source-unavailable"),
+            Some((kind, _, status, binding)) => {
+                if !matches!(kind.as_str(), "claude-code" | "codex") {
+                    Some("unsupported-provider")
+                } else if self.pending_claude_fork(session_id)?.is_some() {
+                    Some("restoring")
+                } else if matches!(status.as_str(), "running" | "starting" | "needs-input") {
+                    Some("source-busy")
+                } else if fork_source::disabled_reason(&kind, &status, binding.as_ref()).is_some() {
+                    Some("source-not-ready")
+                } else {
+                    Some("handoff-brief-only")
+                }
+            }
+        };
+        Ok(capabilities)
+    }
+
+    pub(crate) fn prepare_session_handoff(
+        &self,
+        key: HandoffPreviewKey,
+    ) -> Option<HandoffSnapshot> {
+        let session_id = &key.session_id;
+        let shell = self.shells.get(session_id)?;
+        let hook = shell.hook.as_ref()?;
+        let session = self.session(session_id).ok().flatten()?;
+        if session.kind == LaunchProfile::Shell.kind()
+            || !self.handoff_in_main_window(session_id).ok()?
+        {
+            return None;
+        }
+        let (provider_session_id, transcript_path) = self.handoff_transcript(session_id, hook);
+        let capabilities = self
+            .handoff_capabilities_for_path(session_id, transcript_path.as_deref())
+            .ok()?;
+        let source_busy = self.session_source_busy(session_id, hook);
+        Some(HandoffSnapshot {
+            key,
+            title: session.provider_title.unwrap_or(session.title),
             cwd: shell.cwd.clone(),
             context_guard: hook.context_guard.clone(),
             secrets: hook.secrets.clone(),
             optimizer_data_root: hook.optimizer_data_root.clone(),
             provider_session_id,
             transcript_path,
-            target_kind: target_kind.map(str::to_owned),
-            supplement: supplement.map(str::to_owned),
-            source_busy: self.session_source_busy(session_id, hook),
+            source_busy,
+            capabilities,
         })
     }
 
     pub fn session_handoff_brief_with_options(
         &self,
         session_id: &str,
-        _data_root: &Path,
+        data_root: &Path,
         target_kind: Option<&str>,
         supplement: Option<&str>,
     ) -> Option<HandoffBrief> {
-        let shell = self.shells.get(session_id)?;
-        let hook = shell.hook.as_ref()?;
-        let session = self.session(session_id).ok().flatten()?;
-        let title = session.provider_title.as_deref().unwrap_or(&session.title);
-        let snapshot = rescue::start_git_snapshot_detailed(PathBuf::from(&shell.cwd))
-            .ok()
-            .and_then(|result| result.recv_timeout(Duration::from_millis(400)).ok());
-        let git_snapshot_timed_out = snapshot.is_none();
-        let snapshot = snapshot.unwrap_or_default();
-        let provider_session_id = hook
-            .last_observation
-            .as_ref()
-            .and_then(|observation| observation.identity.clone())
-            .or_else(|| match hook.profile {
-                LaunchProfile::ClaudeCode => self
-                    .claude_binding(session_id)
-                    .ok()
-                    .flatten()
-                    .map(|binding| binding.provider_session_id),
-                LaunchProfile::Codex => self
-                    .codex_binding(session_id)
-                    .ok()
-                    .flatten()
-                    .map(|binding| binding.provider_session_id),
-                LaunchProfile::Antigravity => self
-                    .antigravity_binding(session_id)
-                    .ok()
-                    .flatten()
-                    .map(|binding| binding.provider_session_id),
-                LaunchProfile::Dsh => self
-                    .dsh_binding(session_id)
-                    .ok()
-                    .flatten()
-                    .map(|binding| binding.provider_session_id),
-                LaunchProfile::Shell => None,
-            });
-        let transcript_path = match hook.profile {
-            LaunchProfile::ClaudeCode => hook.claude_transcript.clone(),
-            LaunchProfile::Codex => hook.codex.as_ref().and_then(|run| run.transcript_path()),
-            LaunchProfile::Antigravity => hook
-                .antigravity
-                .as_ref()
-                .and_then(Self::antigravity_transcript_for_session),
-            LaunchProfile::Dsh => provider_session_id.as_deref().and_then(|id| {
-                self.dsh_session_root
-                    .clone()
-                    .or_else(crate::dsh_catalog::default_session_root)
-                    .and_then(|root| crate::dsh_catalog::transcript_for_session(&root, id))
-            }),
-            LaunchProfile::Shell => None,
-        };
-        let source_kind = hook.profile.kind();
-        let options = HandoffOptions {
-            source_session_id: Some(session_id),
+        self.prepare_session_handoff(HandoffPreviewKey::new(
+            session_id,
             target_kind,
             supplement,
-            provider_session_id: provider_session_id.as_deref(),
-            transcript_path: transcript_path.as_deref(),
-            branch: snapshot.branch.as_deref(),
-            source_busy: self.session_source_busy(session_id, hook),
-            git_snapshot_timed_out,
-        };
-        let brief =
-            hook.build_handoff_with_options(session_id, title, &shell.cwd, &snapshot, &options);
-        (source_kind != LaunchProfile::Shell.kind()).then_some(brief)
+            HandoffContentMode::Brief,
+            data_root,
+        ))
+        .map(build_handoff_from_snapshot)
+    }
+
+    pub(crate) fn handoff_creation_receipt(
+        &self,
+        command: &CommandMetadata,
+    ) -> Result<Option<(Value, Option<String>)>> {
+        let stored: Option<(String, String)> = self.connection.query_row(
+            "SELECT request_hash, response_json FROM command_deduplication WHERE command_id = ?",
+            [&command.command_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        stored
+            .map(|(hash, response)| {
+                let (inputs, brief_id) = hash.split_once(':').unwrap_or((&hash, ""));
+                let submitted_inputs = command.request_hash.split(':').next().unwrap_or_default();
+                ensure!(
+                    inputs == submitted_inputs,
+                    "Handoff operation ID was used with different inputs"
+                );
+                let response: Value = serde_json::from_str(&response)?;
+                Ok((
+                    response["created"].clone(),
+                    (!brief_id.is_empty()).then(|| brief_id.into()),
+                ))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn handoff_in_canvas(&self, session_id: &str, scene_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM session_mounts WHERE session_id = ? AND scene_id = ?
+                AND scene_node_id IS NOT NULL AND scene_window_id IS NULL
+            )",
+            [session_id, scene_id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    pub(crate) fn handoff_delivery_receipt(&self, session_id: &str) -> Result<HandoffPhase> {
+        let state: Option<String> = self.connection.query_row(
+            "SELECT json_extract(response_json, '$') FROM command_deduplication WHERE command_id = ?",
+            [format!("host-rescue-prompt:{session_id}")], |row| row.get(0),
+        ).optional()?;
+        Ok(match state.as_deref() {
+            None => HandoffPhase::CardCreated,
+            Some("completed") => HandoffPhase::Delivered,
+            // A previous owner may have written part or all of the prompt.
+            Some(_) => HandoffPhase::Uncertain,
+        })
+    }
+
+    /// Only called for a failed launch while the prompt was still waiting.
+    /// Removing that reservation lets a retry use the same card and preview.
+    pub(crate) fn release_unsent_handoff(&self, session_id: &str) -> Result<bool> {
+        Ok(self.connection.execute(
+            "DELETE FROM command_deduplication WHERE command_id = ?
+             AND command_type = 'rescue.prompt.delivery' AND response_json = ?",
+            params![
+                format!("host-rescue-prompt:{session_id}"),
+                json!("uncertain").to_string()
+            ],
+        )? == 1)
     }
 
     fn session_source_busy(&self, session_id: &str, hook: &RunHook) -> bool {
@@ -1794,27 +2097,12 @@ impl ShellOwner {
     pub fn runs(&self, id: &str) -> Result<Vec<SessionRun>> {
         sessions::list_runs(&self.connection, id)
     }
-    pub(crate) fn handoff_source(
-        &mut self,
-        session_id: &str,
-        brief: &HandoffBrief,
-    ) -> HandoffSource {
-        let (percent, used) = self
-            .shells
-            .get_mut(session_id)
-            .and_then(|shell| {
-                let (percent, used, _) = shell
-                    .hook
-                    .as_mut()?
-                    .observe_context_usage(shell.gateway.as_ref());
-                Some((percent, used))
-            })
-            .unwrap_or_default();
+    pub(crate) fn handoff_source(session_id: &str, brief: &HandoffBrief) -> HandoffSource {
         HandoffSource {
             source_session_id: session_id.to_owned(),
             source_title: brief.session_name.clone().unwrap_or_default(),
-            source_used_tokens: used,
-            source_context_percent: percent.or(brief.context_percent),
+            source_used_tokens: brief.source_used_tokens,
+            source_context_percent: brief.context_percent,
         }
     }
 
@@ -8771,9 +9059,7 @@ mod egress_settings_tests {
     fn antigravity_handoff_uses_the_same_safe_default_path_as_hud() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("antigravity");
-        let transcript = root.join(
-            "brain/conversation-1/.system_generated/logs/transcript.jsonl",
-        );
+        let transcript = root.join("brain/conversation-1/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{}\n").unwrap();
         assert_eq!(
@@ -8782,7 +9068,9 @@ mod egress_settings_tests {
         );
         let outside = temp.path().join("outside.jsonl");
         std::fs::write(&outside, "{}\n").unwrap();
-        assert!(antigravity_transcript_candidate(&root, "conversation-1", Some(&outside)).is_none());
+        assert!(
+            antigravity_transcript_candidate(&root, "conversation-1", Some(&outside)).is_none()
+        );
     }
 
     fn open(root: &Path, prepare: impl FnOnce(&Connection) -> Result<()>) -> Result<ShellOwner> {
