@@ -416,6 +416,7 @@ pub fn format_roles_markdown(config: &DispatchRolesConfig) -> String {
         )
     };
     lines.push(format!("- **二次转包策略**：{policy}"));
+    lines.push("- 派活时不要显式传 `--speed`、`--model` 或 `--effort`。这些默认值由 `mt-foreman` 在派活时从本设置读取，改设置后对新派活立即生效。".into());
     lines.join("\n")
 }
 
@@ -763,7 +764,8 @@ mod tests {
                 "- **Codex**（按职责自动派 | 模型: sol · 推理: 高 · 速度: 超快）：编码\n",
                 "- **Antigravity（反重力）**（默认兜底主力 | 模型: gemini-4-neon-xhigh · 推理: 超高）：执行\n",
                 "- **已停用（禁止派活）**：DSH\n",
-                "- **二次转包策略**：允许当前执行者遇到其他「启用 + 按职责自动派」协作者（Codex、Antigravity（反重力））职责范围内的子任务时，跨执行者转派 1 层子任务",
+                "- **二次转包策略**：允许当前执行者遇到其他「启用 + 按职责自动派」协作者（Codex、Antigravity（反重力））职责范围内的子任务时，跨执行者转派 1 层子任务\n",
+                "- 派活时不要显式传 `--speed`、`--model` 或 `--effort`。这些默认值由 `mt-foreman` 在派活时从本设置读取，改设置后对新派活立即生效。",
             )
         );
         config.agents[2].model = "gemini-pro-orchestrator-neon".into();

@@ -207,81 +207,218 @@ printf '%s\n' 'fixture diagnostic' >&2
 }
 
 #[test]
-fn codex_speed_keeps_precedence_and_normalizes_legacy_inputs() {
-    let fixture = Fixture::new(
-        r#"
-printf '%s\n' "$@" > actual-speed-argv.txt
-printf '%s\n' '{"type":"thread.started","thread_id":"fixture-speed-thread"}'
-printf '%s\n' '{"type":"turn.completed"}'
-"#,
-    );
+fn codex_dispatch_uses_current_roles_over_start_flags_and_environment() {
+    let fixture = codex_dispatch_roles_fixture();
     let roles = fixture.base.join("dispatch-roles.json");
-    let write_role_speed = |speed| {
-        let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
-        config.agents[0].speed = Some(speed);
-        fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
-    };
-    let assert_speed = |task: &str, tier, label| {
-        assert!(
-            read(fixture.cwd.join("actual-speed-argv.txt"))
-                .lines()
-                .any(|arg| arg == format!("service_tier={}", json!(tier)))
-        );
-        let indicator: Value = serde_json::from_str(&read(
-            fixture
-                .base
-                .join("agent-status")
-                .join(format!("codex-{task}.json")),
-        ))
-        .unwrap();
-        assert!(indicator["label"].as_str().unwrap().contains(label));
-    };
-    for (task, role, env, flags, tier, label) in [
+    let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+    config.agents[0].model = "sol".into();
+    config.agents[0].effort = "high".into();
+    fs::write(
+        fixture.base.join("config.json"),
+        json!({"version": 1, "defaults": {"model": "best", "effort": "low"}}).to_string(),
+    )
+    .unwrap();
+
+    for (task, speed, env, flags, tier, label) in [
         (
             "explicit",
+            Some("default"),
             "ultrafast",
-            "ultrafast",
-            &["--speed", "priority"][..],
-            "fast",
-            "快速",
-        ),
-        (
-            "explicit-default",
-            "ultrafast",
-            "fast",
-            &["--speed", "default"],
+            &["--speed", "ultrafast", "--model", "best", "--effort", "low"][..],
             "default",
             "标准",
         ),
-        ("environment", "ultrafast", "priority", &[], "fast", "快速"),
+        (
+            "environment",
+            Some("default"),
+            "ultrafast",
+            &[],
+            "default",
+            "标准",
+        ),
         (
             "configured",
-            "ultrafast",
+            Some("ultrafast"),
             "default",
             &[],
             "ultrafast",
             "超快",
         ),
-        ("legacy-priority", "priority", "flex", &[], "fast", "快速"),
-        ("legacy-flex", "flex", "", &[], "default", "标准"),
+        (
+            "legacy-priority",
+            Some("priority"),
+            "ultrafast",
+            &[],
+            "fast",
+            "快速",
+        ),
+        ("missing-speed", None, "ultrafast", &[], "default", "标准"),
     ] {
-        write_role_speed(role.to_owned());
-        check(
+        config.agents[0].speed = speed.map(str::to_owned);
+        fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+        let watch = check(
             fixture
                 .start(task, flags)
-                .args(["--model", "gpt-6.1-terra"])
                 .env("MATOU_FOREMAN_ROLES_FILE", &roles)
                 .env("CODEX_SERVICE_TIER", env)
                 .output()
                 .unwrap(),
             0,
         );
-        assert_speed(task, tier, label);
+        let state = fixture.state(task);
+        assert_eq!(state["options"]["modelRequest"], "sol");
+        assert_eq!(state["options"]["effort"], "high");
+        assert_eq!(state["options"]["serviceTier"], tier);
+        assert_eq!(state["options"]["rolesAuthoritative"], true);
+        assert_eq!(state["options"]["speedFromRoles"], true);
+        assert!(state["options"].get("speedOverride").is_none());
+        let args = read(fixture.cwd.join("actual-speed-argv.txt"));
+        assert!(args.contains("-m\ngpt-6.2-sol"));
+        assert!(args.contains("model_reasoning_effort=\"high\""));
+        assert_codex_speed(&fixture, task, tier, label);
+        let notices = watch
+            .lines()
+            .filter(|line| line.contains("已忽略"))
+            .collect::<Vec<_>>();
+        if task == "explicit" {
+            let launch: Value =
+                serde_json::from_str(&read(fixture.cwd.join("launch-state.json"))).unwrap();
+            assert_eq!(launch["options"]["model"], "sol");
+            assert_eq!(notices.len(), 1, "{watch}");
+            assert!(notices[0].contains(
+                "已忽略 --model/--effort/--speed：以码头派活设置为准（模型 sol · 推理 高 · 速度 标准）"
+            ));
+        } else {
+            assert!(notices.is_empty(), "{watch}");
+        }
     }
-    assert_eq!(
-        fixture.state("explicit")["options"]["speedOverride"],
-        "fast"
+}
+
+#[test]
+fn codex_send_and_resume_reload_role_speed_but_keep_intentional_model_and_effort() {
+    let fixture = codex_dispatch_roles_fixture();
+    let roles = fixture.base.join("dispatch-roles.json");
+    let task = "resume-role-speed";
+    // Seed an older task that stored a CLI speed and a resolved model alias.
+    check(
+        fixture
+            .start(task, &["--speed", "priority"])
+            .output()
+            .unwrap(),
+        0,
     );
+    assert_eq!(fixture.state(task)["options"]["speedOverride"], "fast");
+
+    let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+    config.agents[0].model = "terra".into();
+    config.agents[0].effort = "medium".into();
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+    let watch = check(
+        fixture
+            .command()
+            .args([
+                "send",
+                task,
+                "--speed",
+                "ultrafast",
+                "--model",
+                "best",
+                "--effort",
+                "low",
+                "--message",
+            ])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .env("CODEX_SERVICE_TIER", "ultrafast")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(
+        watch
+            .matches("已忽略 --speed：以码头派活设置为准（速度 标准）")
+            .count(),
+        1
+    );
+    let state = fixture.state(task);
+    assert!(state["options"].get("speedOverride").is_none());
+    assert_eq!(state["options"]["modelRequest"], "best");
+    assert_eq!(state["options"]["model"], "gpt-6.3-astra");
+    assert_eq!(state["options"]["effort"], "low");
+    assert_codex_speed(&fixture, task, "default", "标准");
+
+    config.agents[0].speed = Some("ultrafast".into());
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+    check(
+        fixture
+            .command()
+            .args(["resume", task, "--speed", "default", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let state = fixture.state(task);
+    assert_eq!(state["options"]["modelRequest"], "best");
+    assert_eq!(state["options"]["effort"], "low");
+    assert!(state["options"].get("speedOverride").is_none());
+    assert_codex_speed(&fixture, task, "ultrafast", "超快");
+
+    fs::remove_file(&roles).unwrap();
+    check(
+        fixture
+            .command()
+            .args(["send", task, "--speed", "fast", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let state = fixture.state(task);
+    assert!(state["options"].get("speedFromRoles").is_none());
+    assert!(state["options"].get("rolesAuthoritative").is_none());
+    assert_eq!(state["options"]["speedOverride"], "fast");
+    assert_codex_speed(&fixture, task, "fast", "快速");
+}
+
+#[test]
+fn codex_without_roles_keeps_cli_and_environment_precedence() {
+    let fixture = codex_dispatch_roles_fixture();
+    let missing_roles = fixture.base.join("dispatch-roles.json");
+    for (task, flags, tier, label) in [
+        (
+            "explicit",
+            &["--model", "best", "--effort", "low", "--speed", "priority"][..],
+            "fast",
+            "快速",
+        ),
+        (
+            "explicit-default",
+            &["--speed", "default"],
+            "default",
+            "标准",
+        ),
+        ("environment", &[], "ultrafast", "超快"),
+    ] {
+        let watch = check(
+            fixture
+                .start(task, flags)
+                .env("MATOU_FOREMAN_ROLES_FILE", &missing_roles)
+                .env("CODEX_SERVICE_TIER", "ultrafast")
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert!(!watch.contains("已忽略"));
+        assert_codex_speed(&fixture, task, tier, label);
+    }
+    let state = fixture.state("explicit");
+    assert_eq!(state["options"]["modelRequest"], "best");
+    assert_eq!(state["options"]["model"], "gpt-6.3-astra");
+    assert_eq!(state["options"]["effort"], "low");
+    assert_eq!(state["options"]["speedOverride"], "fast");
 
     let rejected = fixture
         .start("rejected", &["--speed", "flex"])
@@ -290,22 +427,39 @@ printf '%s\n' '{"type":"turn.completed"}'
     assert_eq!(rejected.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("无效的 --speed"));
     assert!(!fixture.runs.join("rejected/state.json").exists());
+}
 
-    let task = "legacy-flex";
-    let state_path = fixture.runs.join(task).join("state.json");
-    let mut state = fixture.state(task);
-    state["options"]["speedOverride"] = json!("priority");
-    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
-    check(
-        fixture
-            .command()
-            .args(["send", task, "--message"])
-            .arg(&fixture.brief)
-            .output()
-            .unwrap(),
-        0,
+fn codex_dispatch_roles_fixture() -> Fixture {
+    Fixture::new(
+        r#"
+if [ "$1" = debug ]; then
+  if [ -f "$FOREMAN_RUN_DIR/explicit/state.json" ]; then
+    /bin/cat "$FOREMAN_RUN_DIR/explicit/state.json" > launch-state.json
+  fi
+  printf '%s\n' '{"models":[{"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high"]},{"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high","low"]},{"slug":"gpt-6.1-terra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high","low"]}]}'
+  exit 0
+fi
+printf '%s\n' "$@" > actual-speed-argv.txt
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture-speed-thread"}'
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+    )
+}
+
+fn assert_codex_speed(fixture: &Fixture, task: &str, tier: &str, label: &str) {
+    assert!(
+        read(fixture.cwd.join("actual-speed-argv.txt"))
+            .lines()
+            .any(|arg| arg == format!("service_tier={}", json!(tier)))
     );
-    assert_speed(task, "fast", "快速");
+    let indicator: Value = serde_json::from_str(&read(
+        fixture
+            .base
+            .join("agent-status")
+            .join(format!("codex-{task}.json")),
+    ))
+    .unwrap();
+    assert!(indicator["label"].as_str().unwrap().contains(label));
 }
 
 #[test]

@@ -42,7 +42,7 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
                 && state["turns"].as_array().map_or(0, Vec::len) == previous_rounds,
             "任务状态已更新，请查看最新一轮后再续跑"
         );
-        super::process::prepare_resume(store, &mut state, args)?;
+        let settings = super::process::prepare_resume(store, &mut state, args)?;
         let owner = state["ownerSession"]["ref"].as_str().map(str::to_owned);
         state["pendingExternalSend"] = Value::Null;
         if let Some(caller) = &caller {
@@ -54,7 +54,13 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
                 _ => {}
             }
         }
-        super::process::launch_turn_locked(store, task, &mut state, &prompt)
+        super::process::launch_turn_locked(
+            store,
+            task,
+            &mut state,
+            &prompt,
+            &settings.ignored_role_flags,
+        )
     })?;
     if settings.follow {
         store.watch(task, Some(offset), settings.watch_minutes)

@@ -10,7 +10,7 @@ use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
 use matou_native_core::dispatch_roles::{
     CODEX_SPEEDS as CODEX_TIERS, DispatchRoleMode, DispatchRolesConfig, agy_effort_suffix,
-    normalize_codex_speed as normalize_codex_tier, speed_options,
+    effort_is_fixed, effort_label_zh, normalize_codex_speed as normalize_codex_tier, speed_options,
 };
 use matou_native_core::git_repo::git_command;
 use regex::Regex;
@@ -36,6 +36,7 @@ pub(super) struct LaunchSettings {
     pub(super) follow: bool,
     pub(super) watch_minutes: f64,
     pub(super) prompt_file: Option<PathBuf>,
+    pub(super) ignored_role_flags: Vec<&'static str>,
 }
 
 struct Arguments {
@@ -49,6 +50,7 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
         follow: true,
         watch_minutes: DEFAULT_WATCH_MINUTES,
         prompt_file: None,
+        ignored_role_flags: Vec::new(),
     };
     let mut values = Map::new();
     let mut agent = None;
@@ -271,6 +273,9 @@ pub(super) fn config(store: &Store) -> Result<i32> {
             report["matouRolesPath"] = json!(PathBuf::from(path));
         }
     }
+    let default_fields = defaults.as_object_mut().unwrap();
+    default_fields.remove("rolesAuthoritative");
+    default_fields.remove("speedFromRoles");
     report["defaults"] = defaults;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
@@ -282,6 +287,9 @@ fn role_options(
     options: &mut Map<String, Value>,
     resume: bool,
 ) {
+    // Resume may load these markers from an earlier turn. Recompute them from the current file.
+    options.remove("rolesAuthoritative");
+    options.remove("speedFromRoles");
     let Some(roles) = roles else {
         options.remove("subDispatchPeers");
         if !resume {
@@ -298,6 +306,7 @@ fn role_options(
         options.insert(key.into(), value);
     }
     if let Some(role) = roles.agents.iter().find(|role| role.id == agent) {
+        options.insert("rolesAuthoritative".into(), json!(true));
         if !resume {
             if !role.model.trim().is_empty() {
                 options.insert("model".into(), json!(role.model.trim()));
@@ -307,19 +316,21 @@ fn role_options(
             } else {
                 ["low", "medium", "high", "xhigh"]
             };
-            if efforts.contains(&role.effort.as_str()) {
+            if efforts.contains(&role.effort.as_str())
+                || agent == "codex" && role.effort == "minimal"
+            {
                 options.insert("effort".into(), json!(role.effort));
             }
         }
         if agent == "codex" {
-            options.remove("serviceTier");
-            if let Some(speed) = role
+            let speed = role
                 .speed
                 .as_deref()
-                .map(|speed| normalize_codex_tier(speed).unwrap_or("default"))
-            {
-                options.insert("serviceTier".into(), json!(speed));
-            }
+                .and_then(normalize_codex_tier)
+                .unwrap_or("default");
+            options.insert("serviceTier".into(), json!(speed));
+            options.insert("speedFromRoles".into(), json!(true));
+            options.remove("speedOverride");
         }
     }
     let peers: Vec<_> = roles.agents.iter()
@@ -391,7 +402,7 @@ fn depth() -> u32 {
 pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
     let dir = store.task_dir(task)?;
     let Arguments {
-        settings,
+        mut settings,
         agent,
         mut values,
     } = parse(args, false)?;
@@ -431,10 +442,21 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
         !dir.join("state.json").exists(),
         "Task {task} already exists; use resume or pick a new name."
     );
-    let explicit_model = values.contains_key("model");
-    let explicit_effort = values.contains_key("effort");
     let mut options = saved_options(store, &agent).values;
     role_options(&agent, roles.as_ref(), &mut options, false);
+    if options.get("rolesAuthoritative") == Some(&Value::Bool(true)) {
+        for (key, flag) in [
+            ("model", "--model"),
+            ("effort", "--effort"),
+            ("speedOverride", "--speed"),
+        ] {
+            if values.remove(key).is_some() {
+                settings.ignored_role_flags.push(flag);
+            }
+        }
+    }
+    let explicit_model = values.contains_key("model");
+    let explicit_effort = values.contains_key("effort");
     options.insert("fullAccess".into(), json!(true));
     options.append(&mut values);
     set_status_dir(&mut options);
@@ -453,7 +475,13 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
             !dir.join("state.json").exists(),
             "Task {task} already exists; use resume or pick a new name."
         );
-        launch_turn_locked(store, task, &mut state, &prompt)
+        launch_turn_locked(
+            store,
+            task,
+            &mut state,
+            &prompt,
+            &settings.ignored_role_flags,
+        )
     })?;
     follow(store, task, settings, offset)
 }
@@ -464,7 +492,7 @@ pub(super) fn prepare_resume(
     args: &[&str],
 ) -> Result<LaunchSettings> {
     let Arguments {
-        settings,
+        mut settings,
         agent: requested,
         mut values,
     } = parse(args, true)?;
@@ -479,6 +507,11 @@ pub(super) fn prepare_resume(
         .as_object_mut()
         .context("任务缺少运行设置")?;
     role_options(&agent, store.role_config().as_ref(), options, true);
+    if options.get("speedFromRoles") == Some(&Value::Bool(true))
+        && values.remove("speedOverride").is_some()
+    {
+        settings.ignored_role_flags.push("--speed");
+    }
     let explicit_model = values.contains_key("model");
     let explicit_effort = values.contains_key("effort");
     if explicit_model {
@@ -525,6 +558,7 @@ pub(super) fn launch_turn_locked(
     task: &str,
     state: &mut Value,
     prompt: &str,
+    ignored_role_flags: &[&str],
 ) -> Result<u64> {
     let dir = store.task_dir(task)?;
     if agent_id(state) == "codex" {
@@ -534,6 +568,42 @@ pub(super) fn launch_turn_locked(
     let offset = fs::metadata(dir.join("feed.log"))
         .map(|file| file.len())
         .unwrap_or(0);
+    if !ignored_role_flags.is_empty() {
+        let options = &state["options"];
+        let agent = agent_id(state);
+        let model = options["modelRequest"]
+            .as_str()
+            .or_else(|| options["model"].as_str())
+            .unwrap_or_default();
+        let mut specs = Vec::new();
+        if ignored_role_flags.contains(&"--model") {
+            specs.push(format!("模型 {model}"));
+        }
+        if ignored_role_flags.contains(&"--effort") && !effort_is_fixed(agent, model) {
+            let effort = agy_effort_suffix(model)
+                .filter(|_| agent == "agy")
+                .or_else(|| options["effort"].as_str())
+                .unwrap_or_default();
+            specs.push(format!("推理 {}", effort_label_zh(effort)));
+        }
+        if ignored_role_flags.contains(&"--speed") && agent == "codex" {
+            let tier = codex_tier(options);
+            if let Some((_, label)) = speed_options(agent)
+                .iter()
+                .find(|(value, _)| *value == tier)
+            {
+                specs.push(format!("速度 {label}"));
+            }
+        }
+        let mut message = format!(
+            "已忽略 {}：以码头派活设置为准",
+            ignored_role_flags.join("/")
+        );
+        if !specs.is_empty() {
+            message.push_str(&format!("（{}）", specs.join(" · ")));
+        }
+        feed(&dir, &message)?;
+    }
     let now = json!(timestamp());
     for field in ["runStartedAt", "lastActivityAt", "activityAt"] {
         state[field] = now.clone();
@@ -805,6 +875,12 @@ fn agent_executable_with_path(agent: &str, cwd: &Path) -> Result<(PathBuf, Optio
 }
 
 fn codex_tier(options: &Value) -> &'static str {
+    let configured_tier = options["serviceTier"]
+        .as_str()
+        .and_then(normalize_codex_tier);
+    if options["speedFromRoles"] == true {
+        return configured_tier.unwrap_or("default");
+    }
     options["speedOverride"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -815,11 +891,7 @@ fn codex_tier(options: &Value) -> &'static str {
                 .and_then(|value| normalize_codex_tier(value.trim()))
                 .filter(|value| *value != "default")
         })
-        .or_else(|| {
-            options["serviceTier"]
-                .as_str()
-                .and_then(normalize_codex_tier)
-        })
+        .or(configured_tier)
         .unwrap_or("default")
 }
 
