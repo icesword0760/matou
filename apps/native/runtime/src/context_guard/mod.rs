@@ -717,7 +717,8 @@ impl SessionContextGuard {
     fn compute_cache_status(&self, now_ms: f64) -> Option<CacheHudStatus> {
         let usage = self.usage?;
         let tokens = usage.tokens;
-        if !tokens.has_cache_activity()
+        let hit = tokens.cache_hit_ratio();
+        if hit.is_none() && !tokens.has_cache_activity()
             && !(tokens.cache_read_input.is_some()
                 && (self.last_cache_activity.is_some()
                     || self.drop_reason != CacheDropReason::None))
@@ -756,7 +757,6 @@ impl SessionContextGuard {
                 Some(((after - before).max(0.) / 1000.) as u64)
             })
             .flatten();
-        let hit = tokens.cache_hit_ratio();
         Some(CacheHudStatus {
             timing,
             ttl_sec,
@@ -1242,6 +1242,25 @@ mod tests {
             false,
         );
         assert!(guard.compute_cache_status(at).is_none());
+    }
+
+    #[test]
+    fn first_measured_cache_miss_is_visible_without_starting_a_timer() {
+        let at = 1_000.;
+        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let mut sample = cache_sample(at, None);
+        sample.tokens = ContextTokens {
+            input: Some(6_297.),
+            ..Default::default()
+        };
+        guard.observe_usage(Some(sample), Some(6_297), None, false);
+        assert!(guard.compute_cache_status(at).is_none());
+        sample.tokens.cache_read_input = Some(0.);
+        guard.observe_usage(Some(sample), Some(6_297), None, false);
+        let status = guard.compute_cache_status(at).unwrap();
+        assert_eq!(status.hit_ratio_percent, Some(0.));
+        assert_eq!(status.cache_read_tokens, Some(0));
+        assert_eq!(status.timing, CacheTiming::Unknown);
     }
 
     #[test]

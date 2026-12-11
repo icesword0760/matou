@@ -157,10 +157,18 @@ impl CacheHeat {
     }
 
     pub(super) fn compact_cache_label(self, locale: InterfaceLocale) -> String {
-        if self.cold_since.is_some() {
+        if self.cold_since.is_some() && self.hit != Some(0.) {
             return locale.text("已冷", "Cold").to_owned();
         }
-        let hit = self.hit.map(|percent| format!("{}%", percent.round()));
+        let hit = self.hit.map(|percent| {
+            if percent.round() == 100. && percent < 100. {
+                ">99%".to_owned()
+            } else if percent.round() == 0. && percent > 0. {
+                "<1%".to_owned()
+            } else {
+                format!("{}%", percent.round())
+            }
+        });
         let time = self.remaining.map(cache_time);
         let time = time.as_deref().map(|time| time.trim_start_matches('~'));
         match (hit, time) {
@@ -174,7 +182,8 @@ impl CacheHeat {
     pub(super) fn cache_tooltip_label(self, locale: InterfaceLocale) -> String {
         let cache = locale.text("缓存", "Cache");
         if self.cold_since.is_some() {
-            return locale.text("缓存已冷", "Cache cold").to_owned();
+            let cold = locale.text("缓存已冷", "Cache cold");
+            return if self.hit == Some(0.) { format!("{cold} · 0%") } else { cold.to_owned() };
         }
         let mut label = self.hit.map_or_else(
             || cache.to_owned(),
@@ -201,7 +210,11 @@ pub(super) fn cache_tokens(tokens: u64) -> String {
 
 pub(super) fn cache_percent(percent: f64) -> String {
     let value = format!("{percent:.1}");
-    format!("{}%", value.trim_end_matches(".0"))
+    match value.as_str() {
+        "100.0" if percent < 100. => ">99.9%".into(),
+        "0.0" if percent > 0. => "<0.1%".into(),
+        _ => format!("{}%", value.trim_end_matches(".0")),
+    }
 }
 
 pub(super) fn handoff_savings(used: u64) -> u64 {
@@ -1939,11 +1952,15 @@ mod tests {
         assert_eq!(cache.cache_tooltip_label(zh), "缓存 99.3% · ~11m");
         assert_eq!(cache.cache_tooltip_label(en), "Cache 99.3% · ~11m");
         let hit_only = CacheHeat {
-            hit: Some(99.5),
+            hit: Some(99.75062344139651),
             remaining: None,
             ..cache
         };
-        assert_eq!(hit_only.compact_cache_label(zh), "100%");
+        assert_eq!(hit_only.compact_cache_label(zh), ">99%");
+        for (percent, expected) in [(100., "100%"), (0., "0%"), (0.2, "<1%")] {
+            assert_eq!(CacheHeat { hit: Some(percent), ..hit_only }.compact_cache_label(zh), expected);
+        }
+        assert_eq!(cache_percent(99.99), ">99.9%");
         let expiring = CacheHeat {
             hit: None,
             remaining: Some(42),
