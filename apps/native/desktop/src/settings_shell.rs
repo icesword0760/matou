@@ -2035,8 +2035,6 @@ struct EditorFocus {
     endpoint: FocusHandle,
     model: FocusHandle,
     fetch: FocusHandle,
-    chooser: FocusHandle,
-    model_search: FocusHandle,
     name: FocusHandle,
     mappings: [FocusHandle; ROLES.len()],
     mapping_choices: [FocusHandle; ROLES.len()],
@@ -2076,7 +2074,9 @@ struct Editor {
     mappings: [Entity<RenameInput>; ROLES.len()],
     efforts: [String; ROLES.len()],
     manual_mappings: [bool; ROLES.len()],
-    model_query: Entity<RenameInput>,
+    model_before_search: String,
+    model_filter: bool,
+    model_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     model_chooser: bool,
     model_preselection: Option<ModelPreselection>,
     recommendations_open: bool,
@@ -2087,7 +2087,7 @@ struct Editor {
     select_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; ROLES.len() * 2]>>,
     select_scroll: ScrollHandle,
     model_scroll: ScrollHandle,
-    model_cursor: usize,
+    model_cursor: Option<usize>,
     error: Option<String>,
     confirm: Option<ConfirmKind>,
     confirm_return: Option<(Option<FocusHandle>, Point<Pixels>)>,
@@ -2364,36 +2364,6 @@ fn subscribe_provider_connection(
     );
 }
 
-fn subscribe_model_query(
-    input: &Entity<RenameInput>,
-    window: &mut Window,
-    cx: &mut Context<SettingsShell>,
-    subscriptions: &mut Vec<Subscription>,
-) {
-    subscriptions.push(
-        cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
-            RenameInputEvent::Changed => {
-                if let Some(editor) = &mut this.editor {
-                    editor.model_cursor = 0;
-                    editor.model_scroll.set_offset(Point::default());
-                }
-                cx.notify();
-            }
-            RenameInputEvent::Confirm => this.choose_first_visible_model(window, cx),
-            RenameInputEvent::Cancel => {
-                let focus = if let Some(editor) = &mut this.editor {
-                    editor.model_chooser = false;
-                    editor.focus.model.clone()
-                } else {
-                    return;
-                };
-                window.focus(&focus);
-                cx.notify();
-            }
-        }),
-    );
-}
-
 impl Editor {
     fn new(
         locale: InterfaceLocale,
@@ -2494,11 +2464,6 @@ impl Editor {
             },
             cx,
         );
-        let model_query = input_entity(
-            String::new(),
-            locale.text("搜索模型名称或 ID", "Search model name or ID"),
-            cx,
-        );
         let name = input_entity(draft.name.clone(), "", cx);
         let mappings = std::array::from_fn(|index| {
             input_entity(
@@ -2512,8 +2477,45 @@ impl Editor {
         let mut subscriptions = Vec::new();
         subscribe_rename(&query, window, cx, &mut subscriptions);
         subscribe_provider_connection(&endpoint, window, cx, &mut subscriptions);
-        subscribe_rename(&model, window, cx, &mut subscriptions);
-        subscribe_model_query(&model_query, window, cx, &mut subscriptions);
+        subscriptions.push(
+            cx.subscribe_in(
+                &model,
+                window,
+                |this, input, event, window, cx| match event {
+                    RenameInputEvent::Changed => {
+                        this.editor_input_changed(&input, cx);
+                        if let Some(editor) = &mut this.editor
+                            && editor.draft.fetched_metadata.is_some()
+                        {
+                            editor.model_chooser = true;
+                            editor.model_filter = true;
+                            editor.model_cursor = None;
+                            editor.model_scroll.set_offset(Point::default());
+                        }
+                    }
+                    RenameInputEvent::Confirm => {
+                        if let Some(editor) = &mut this.editor
+                            && editor.model_chooser
+                        {
+                            let value = editor.model.read(cx).text.trim().to_owned();
+                            if editor.model_cursor.is_none() {
+                                editor.choose_model(value, window, cx);
+                            } else {
+                                editor.choose_first_visible_model(window, cx);
+                            }
+                        }
+                    }
+                    RenameInputEvent::Cancel => this.escape(window, cx),
+                },
+            ),
+        );
+        subscriptions.push(
+            cx.on_blur(&model.read(cx).focus.clone(), window, |this, _, cx| {
+                if let Some(editor) = &mut this.editor {
+                    editor.dismiss_model_chooser(cx);
+                }
+            }),
+        );
         subscribe_rename(&name, window, cx, &mut subscriptions);
         for input in &mappings {
             subscribe_rename(input, window, cx, &mut subscriptions);
@@ -2535,8 +2537,6 @@ impl Editor {
             endpoint: endpoint.read(cx).focus.clone(),
             model: model.read(cx).focus.clone(),
             fetch: cx.focus_handle().tab_stop(true),
-            chooser: cx.focus_handle().tab_stop(true),
-            model_search: model_query.read(cx).focus.clone(),
             name: name.read(cx).focus.clone(),
             mappings: mappings
                 .each_ref()
@@ -2570,12 +2570,14 @@ impl Editor {
             connection_changed: false,
             key,
             endpoint,
+            model_before_search: model.read(cx).text.clone(),
             model,
             name,
             mappings,
             efforts,
             manual_mappings: [false; ROLES.len()],
-            model_query,
+            model_filter: false,
+            model_bounds: Rc::new(RefCell::new(None)),
             model_chooser: false,
             model_preselection: None,
             recommendations_open: false,
@@ -2586,7 +2588,7 @@ impl Editor {
             select_bounds: Rc::new(RefCell::new([None; ROLES.len() * 2])),
             select_scroll: ScrollHandle::new(),
             model_scroll: ScrollHandle::new(),
-            model_cursor: 0,
+            model_cursor: None,
             error: None,
             confirm: None,
             confirm_return: None,
@@ -2664,7 +2666,11 @@ impl Editor {
     }
 
     fn visible_fetched_models(&self, cx: &App) -> Vec<&Value> {
-        let query = self.model_query.read(cx).text.trim().to_lowercase();
+        let query = if self.model_filter {
+            self.model.read(cx).text.trim().to_lowercase()
+        } else {
+            String::new()
+        };
         let model = self.model.read(cx).text.trim();
         let selected = self.draft.model_metadata(model);
         let Some(rows) = self
@@ -2714,26 +2720,41 @@ impl Editor {
         }
     }
 
-    fn choose_model(&mut self, id: String, window: &mut Window, cx: &mut Context<SettingsShell>) {
-        let input = self.model.read(cx);
-        let model_focus = input.focus.clone();
-        let current = self.draft.model_metadata(input.text.trim());
-        if current.and_then(|row| row["id"].as_str()) != Some(id.as_str()) {
-            self.model_preselection = None;
-            self.model.update(cx, |input, cx| {
-                input.text.clone_from(&id);
-                cx.notify();
-            });
-        }
+    fn open_model_chooser(&mut self, window: &mut Window, cx: &mut Context<SettingsShell>) {
+        self.model_before_search = self.model.read(cx).text.clone();
+        self.model_chooser = true;
+        self.model_filter = false;
+        self.model_cursor = None;
+        self.model_scroll.set_offset(Point::default());
+        window.focus(&self.focus.model);
+        self.model.update(cx, |input, cx| input.select_all(cx));
+        cx.notify();
+    }
+
+    fn dismiss_model_chooser(&mut self, cx: &mut Context<SettingsShell>) {
+        self.model_before_search = self.model.read(cx).text.clone();
         self.model_chooser = false;
-        window.focus(&model_focus);
+        self.model_filter = false;
+        cx.notify();
+    }
+
+    fn choose_model(&mut self, id: String, window: &mut Window, cx: &mut Context<SettingsShell>) {
+        if self.model.read(cx).text != id {
+            self.model_preselection = None;
+            self.model
+                .update(cx, |input, cx| input.set_model_text(id, cx));
+        }
+        self.model_before_search = self.model.read(cx).text.clone();
+        self.model_chooser = false;
+        self.model_filter = false;
+        window.focus(&self.focus.model);
         cx.notify();
     }
 
     fn choose_first_visible_model(&mut self, window: &mut Window, cx: &mut Context<SettingsShell>) {
         let first = self
             .visible_fetched_models(cx)
-            .get(self.model_cursor)
+            .get(self.model_cursor.unwrap_or_default())
             .and_then(|row| row["id"].as_str().map(str::to_owned));
         if let Some(id) = first {
             self.choose_model(id, window, cx);
@@ -2795,6 +2816,19 @@ fn window_text(row: &Value, model: &str, locale: InterfaceLocale) -> String {
         .or_else(|| suffix_context_window(model))
         .map(|tokens| format!("{} tokens", format_tokens(tokens)))
         .unwrap_or_else(|| locale.text("窗口未知", "Window unknown").into())
+}
+
+fn model_window_label(row: &Value) -> Option<String> {
+    let tokens = row["contextWindow"]
+        .as_u64()
+        .or_else(|| row["maxContextWindow"].as_u64())?;
+    Some(if tokens.is_multiple_of(1_000_000) {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens.is_multiple_of(1_000) {
+        format!("{}K", tokens / 1_000)
+    } else {
+        format_tokens(tokens)
+    })
 }
 
 fn short_endpoint(value: &str) -> String {
@@ -5132,6 +5166,10 @@ impl SettingsShell {
                 self.editor_keep_editing(window, cx);
                 return;
             }
+            if editor.model_chooser {
+                editor.choose_model(editor.model_before_search.clone(), window, cx);
+                return;
+            }
             if let Some((select, _)) = editor.select_open.take() {
                 let focus = editor.select_focus(select).clone();
                 window.focus(&focus);
@@ -5503,24 +5541,15 @@ impl SettingsShell {
         }
         editor.draft.fetched_metadata = Some(Value::Array(rows));
         editor.fetch_error = None;
-        editor.model_chooser = true;
-        editor.model_cursor = 0;
-        editor.model_scroll.set_offset(Point::default());
-        editor.model_query.update(cx, |input, cx| {
-            input.text.clear();
-            cx.notify();
-        });
-        let preselection = (editor.draft.id.is_none() && editor.model.read(cx).text.trim().is_empty())
-            .then(|| ModelPreselection::from_candidates(&result["modelCandidates"]))
-            .flatten();
+        let preselection = (editor.draft.id.is_none()
+            && editor.model.read(cx).text.trim().is_empty())
+        .then(|| ModelPreselection::from_candidates(&result["modelCandidates"]))
+        .flatten();
         if let Some((id, reason)) = preselection {
             editor.choose_model(id.to_owned(), window, cx);
             editor.model_preselection = Some(reason);
-        } else {
-            let search = editor.focus.model_search.clone();
-            window.focus(&search);
-            cx.notify();
         }
+        editor.open_model_chooser(window, cx);
     }
 
     fn editor_input_changed(&mut self, input: &Entity<RenameInput>, cx: &mut Context<Self>) {
@@ -5546,12 +5575,6 @@ impl SettingsShell {
             editor.connection_changed = true;
         }
         cx.notify();
-    }
-
-    fn choose_first_visible_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = &mut self.editor {
-            editor.choose_first_visible_model(window, cx);
-        }
     }
 
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9187,14 +9210,6 @@ impl SettingsShell {
                         order.push(editor.focus.fetch.clone());
                     }
                     order.push(editor.focus.model.clone());
-                    if editor.model_chooser {
-                        order.push(editor.focus.model_search.clone());
-                    } else if editor.draft.fetched_metadata.is_some()
-                        && editor.fetch_error.is_none()
-                        && !self.providers.fetching()
-                    {
-                        order.push(editor.focus.chooser.clone());
-                    }
                     if work.is_codex() {
                         order.push(editor.focus.efforts[0].clone());
                     }
@@ -11046,18 +11061,7 @@ impl SettingsShell {
                         can_fetch,
                     )),
             )
-            .child(rename_field(
-                editor.model.clone(),
-                44.,
-                13.,
-                window,
-                colors,
-                cx,
-            ));
-        if let Some(row) = metadata {
-            let id = displayed_model_id(row["id"].as_str().unwrap_or_default(), model_id);
-            model_field = model_field.child(self.model_details(row, id, "model-detail", true, colors));
-        }
+            .child(self.model_input(editor, metadata, window, colors, cx));
         let confirmed = editor.fetch_error.is_none() && work.fetched_metadata.is_some();
         let source = if let Some(reason) = editor
             .model_preselection
@@ -11095,62 +11099,8 @@ impl SettingsShell {
             source.clone(),
             true,
         ));
-        if confirmed && let Some(row) = metadata {
-            let no_name = row["displayName"].as_str().is_none();
-            let no_window = row["contextWindow"].is_null() && row["maxContextWindow"].is_null();
-            let gap = match (no_name, no_window) {
-                (true, true) => self.locale.text(
-                    "本次响应未提供显示名称与窗口。",
-                    "This response did not provide a display name or window.",
-                ),
-                (true, false) => self.locale.text(
-                    "本次响应只返回模型 ID，未提供显示名称。",
-                    "This response returned only the model ID; no display name was provided.",
-                ),
-                (false, true) => self.locale.text(
-                    "本次响应未提供窗口。",
-                    "This response did not provide a window.",
-                ),
-                (false, false) => "",
-            };
-            if !gap.is_empty() {
-                model_field = model_field.child(help_text(gap, colors));
-            }
-        }
         if let Some(error) = &editor.fetch_error {
             model_field = model_field.child(help_text(self.model_fetch_message(error), colors));
-        } else if confirmed && !fetching {
-            let message = if self.locale == InterfaceLocale::Chinese {
-                format!("已获取 {} 个模型；尚未验证实际对话能力。", models.len())
-            } else {
-                format!(
-                    "{} models fetched; actual inference has not been tested.",
-                    models.len()
-                )
-            };
-            model_field = model_field.child(help_text(message, colors));
-        }
-        if editor.model_chooser {
-            model_field =
-                model_field.child(self.render_model_chooser(editor, work, window, colors, cx));
-        } else if confirmed && !fetching {
-            model_field = model_field.child(link_button(
-                "provider-model-choose",
-                self.locale
-                    .text("从已获取列表选择", "Choose from fetched models"),
-                &editor.focus.chooser,
-                self.keyboard_focus,
-                FocusRingStyle::Dialog,
-                colors,
-                cx,
-                |this, window, cx| {
-                    if let Some(editor) = &mut this.editor {
-                        editor.model_chooser = true;
-                        window.focus(&editor.focus.model_search);
-                    }
-                    cx.notify();
-                },
-            ));
         }
         if work.is_codex() {
             let title = self.locale.text("推理强度", "Reasoning effort");
@@ -11312,84 +11262,135 @@ impl SettingsShell {
         }
     }
 
-    fn model_details(
-        &self,
-        row: &Value,
-        id: &str,
-        marker: &str,
-        card: bool,
-        colors: &EditorColors,
-    ) -> Div {
-        let name = row["displayName"].as_str().unwrap_or(id);
-        let id_text = if row["displayName"].is_string() {
-            id
-        } else {
-            self.locale.text("仅返回模型 ID", "Model ID only")
-        };
-        let tokens = window_text(row, id, self.locale);
-        let mut view = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_w_0()
-            .flex_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight(650.))
-                            .child(name.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight(400.))
-                            .text_color(rgba(colors.muted))
-                            .child(id_text.to_owned()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(rgba(colors.link))
-                    .child(tokens.clone()),
-            );
-        if card {
-            view = view
-                .p(px(9.))
-                .px(px(11.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(rgba(colors.info_line))
-                .bg(rgba(colors.info_bg));
-        }
-        mark_provider(view, marker, format!("{name} {id_text} {tokens}"), true)
-    }
-
-    fn render_model_chooser(
+    fn model_input(
         &self,
         editor: &Editor,
-        work: &ProviderDraft,
-        window: &mut Window,
+        metadata: Option<&Value>,
+        window: &Window,
         colors: &EditorColors,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> impl IntoElement {
+        let bounds = editor.model_bounds.clone();
+        let input = rename_field(editor.model.clone(), 44., 13., window, colors, cx)
+            .id("provider-model-input")
+            .relative()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |rect, _, _, _| {
+                        *bounds.borrow_mut() = Some(rect);
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .children(metadata.and_then(model_window_label).map(|label| {
+                mark_provider(
+                    div()
+                        .flex_none()
+                        .ml(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.muted))
+                        .child(label.clone()),
+                    "model-window",
+                    label,
+                    true,
+                )
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let Some(editor) = &mut this.editor else {
+                    return;
+                };
+                if editor.draft.fetched_metadata.is_none() {
+                    return;
+                }
+                let step = match event.keystroke.key.as_str() {
+                    "down" | "arrowdown" => 1,
+                    "up" | "arrowup" => -1,
+                    _ => return,
+                };
+                if !editor.model_chooser {
+                    editor.open_model_chooser(window, cx);
+                } else {
+                    let count = editor.visible_fetched_models(cx).len();
+                    if count > 0 {
+                        let cursor = editor
+                            .model_cursor
+                            .map_or(if step > 0 { 0 } else { count - 1 }, |cursor| {
+                                (cursor as isize + step).rem_euclid(count as isize) as usize
+                            });
+                        editor.model_cursor = Some(cursor);
+                        editor.model_scroll.scroll_to_item(cursor);
+                    }
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        if editor.draft.fetched_metadata.is_none() {
+            return input;
+        }
+        input
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(editor) = &mut this.editor
+                    && !editor.model_chooser
+                {
+                    editor.open_model_chooser(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .id("provider-model-choose")
+                    .flex_none()
+                    .ml(px(6.))
+                    .p(px(4.))
+                    .cursor_pointer()
+                    .child(icon("chevron-down", 12., colors.muted >> 8))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(editor) = &mut this.editor {
+                            let is_open = editor.model_chooser;
+                            if is_open {
+                                editor.dismiss_model_chooser(cx);
+                                window.focus(&editor.focus.model);
+                                cx.notify();
+                            } else {
+                                editor.open_model_chooser(window, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                    })),
+            )
+    }
+
+    fn render_model_chooser(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editor = self.editor.as_ref()?;
+        if !editor.model_chooser || editor.confirm.is_some() {
+            return None;
+        }
+        let bounds = (*editor.model_bounds.borrow())?;
+        let body = editor.body_scroll.bounds();
+        if !body.intersects(&bounds) {
+            return None;
+        }
+        let below = body.bottom() - bounds.bottom();
+        let above = bounds.top() - body.top();
+        let opens_above = below < px(100.) && above > below;
+        let available = if opens_above { above } else { below };
+        let list_height = (available - px(32.)).clamp(px(45.), px(190.));
+        let (corner, y) = if opens_above {
+            (gpui::Corner::BottomLeft, bounds.top() - px(4.))
+        } else {
+            (gpui::Corner::TopLeft, bounds.bottom() + px(4.))
+        };
+        let colors = &EditorColors::new(&self.skin);
         let rows = editor.visible_fetched_models(cx);
         let selected_id = editor
             .draft
-            .model_metadata(work.model.trim())
+            .model_metadata(editor.model_before_search.trim())
             .and_then(|row| row["id"].as_str());
         let mut list = div()
             .id("provider-model-options")
-            .max_h(px(190.))
+            .max_h(list_height)
             .overflow_y_scroll()
             .track_scroll(&editor.model_scroll);
         if rows.is_empty() {
@@ -11402,7 +11403,7 @@ impl SettingsShell {
             let id = row["id"].as_str().unwrap_or_default().to_owned();
             let selected = selected_id == Some(id.as_str());
             let display_id = if selected {
-                displayed_model_id(&id, work.model.trim())
+                displayed_model_id(&id, editor.model_before_search.trim())
             } else {
                 &id
             };
@@ -11412,7 +11413,7 @@ impl SettingsShell {
                 "{} {} {} {check}",
                 row["displayName"].as_str().unwrap_or(display_id),
                 display_id,
-                window_text(row, display_id, self.locale)
+                model_window_label(row).unwrap_or_default()
             );
             let option = div()
                 .id(SharedString::from(format!("provider-model-option-{id}")))
@@ -11422,14 +11423,41 @@ impl SettingsShell {
                 .px(px(8.))
                 .py(px(5.))
                 .rounded(px(6.))
-                .bg(rgba(if index == editor.model_cursor || selected {
+                .bg(rgba(if Some(index) == editor.model_cursor || selected {
                     colors.menu_selected_bg
                 } else {
                     colors.panel
                 }))
                 .hover(move |s| s.bg(rgba(colors.menu_selected_bg)))
                 .cursor_pointer()
-                .child(self.model_details(row, display_id, "model-option-details", false, colors))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight(650.))
+                                .text_size(px(12.))
+                                .child(
+                                    row["displayName"].as_str().unwrap_or(display_id).to_owned(),
+                                ),
+                        )
+                        .children(row["displayName"].is_string().then(|| {
+                            div()
+                                .truncate()
+                                .text_size(px(10.))
+                                .text_color(rgba(colors.muted))
+                                .child(display_id.to_owned())
+                        })),
+                )
+                .children(model_window_label(row).map(|label| {
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.muted))
+                        .child(label)
+                }))
                 .child(
                     div()
                         .w(px(12.))
@@ -11445,43 +11473,54 @@ impl SettingsShell {
                 }));
             list = list.child(mark_provider(option, marker, label, true));
         }
-        div()
+        let menu = div()
             .id("provider-model-chooser")
+            .w(bounds.size.width)
             .flex()
             .flex_col()
             .gap(px(5.))
-            .p(px(6.))
+            .p(px(4.))
             .rounded(px(9.))
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel))
-.child(rename_field(
-                editor.model_query.clone(),
-                34.,
-                8.,
-                window,
-                colors,
-                cx,
-            ))
-            .child(list)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let Some(editor) = &mut this.editor else {
-                    return;
-                };
-                let count = editor.visible_fetched_models(cx).len();
-                if count == 0 {
-                    return;
+            .shadow(vec![settings_menu_shadow(&self.skin)])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if !bounds.contains(&event.position)
+                    && let Some(editor) = &mut this.editor
+                {
+                    editor.dismiss_model_chooser(cx);
                 }
-                match event.keystroke.key.as_str() {
-                    "arrowdown" => editor.model_cursor = (editor.model_cursor + 1) % count,
-                    "arrowup" => editor.model_cursor = (editor.model_cursor + count - 1) % count,
-                    _ => return,
-                }
-                editor.model_scroll.scroll_to_item(editor.model_cursor);
-                cx.stop_propagation();
-                cx.notify();
             }))
-            .into_any_element()
+            .child(list)
+            .child(help_text(
+                if editor.model_filter {
+                    self.locale
+                        .text(
+                            "按回车保留输入的模型 ID",
+                            "Press Enter to keep the typed model ID",
+                        )
+                        .into()
+                } else if self.locale == InterfaceLocale::Chinese {
+                    format!("已获取 {} 个模型", rows.len())
+                } else {
+                    format!("{} models fetched", rows.len())
+                },
+                colors,
+            ));
+        Some(
+            deferred(
+                anchored()
+                    .anchor(corner)
+                    .position(point(bounds.left(), y))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )
+            .with_priority(101)
+            .into_any_element(),
+        )
     }
 
     fn effort_fallback(&self) -> &'static str {
@@ -13225,7 +13264,7 @@ impl SettingsShell {
             "next" => &focus.next,
             "fetch" => &focus.fetch,
             "recommendations" => &focus.recommendations,
-            "search" => &focus.model_search,
+            "search" => &focus.model,
             "reveal" => &focus.reveal,
             "name" => &focus.name,
             "mapping-0" => &focus.mapping_choices[0],
@@ -13482,7 +13521,9 @@ impl Render for SettingsShell {
             self.appearance
                 .render_modal(&self.skin, self.locale, window.viewport_size(), cx);
         let compaction_menu = self.render_compaction_menu(window, cx);
-        let menu = self.render_provider_select(cx);
+        let menu = self
+            .render_provider_select(cx)
+            .or_else(|| self.render_model_chooser(cx));
         let root = div()
             .id("settings-shell")
             .relative()

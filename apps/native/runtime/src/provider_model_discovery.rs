@@ -151,6 +151,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reads_nested_catalog_limits_and_preserves_explicit_windows() {
+        let result = discovery_result(&json!({"data": [
+            {"id": "nested", "limit": {"context": 1_000_000, "output": 384_000}},
+            {"id": "explicit", "context_window": 128_000, "limit": {"context": 1_000_000}}
+        ]})).unwrap();
+        assert_eq!(result["modelMetadata"][0]["contextWindow"], 128_000);
+        assert_eq!(result["modelMetadata"][1]["contextWindow"], 1_000_000);
+        assert_eq!(result["modelMetadata"][1]["maxOutputTokens"], 384_000);
+    }
+
+    #[test]
     fn maps_only_the_known_anthropic_endpoints() {
         for (endpoint, path) in [
             (
@@ -412,12 +423,21 @@ fn discovery_result(body: &Value) -> Result<Value, &'static str> {
                     && name.encode_utf16().count() <= 240
                     && !name.chars().any(char::is_control)
             });
+            let context_window =
+                if row["context_window"].is_null() && row["max_context_window"].is_null() {
+                    &row["limit"]["context"]
+                } else {
+                    &row["context_window"]
+                };
+            let max_output_tokens = row["max_output_tokens"]
+                .as_u64()
+                .or_else(|| row["limit"]["output"].as_u64());
             json!({
                 "id": row["id"],
                 "displayName": name.map_or_else(|| row["display_name"].clone(), |name| json!(name)),
-                "contextWindow": row["context_window"],
+                "contextWindow": context_window,
                 "maxContextWindow": row["max_context_window"],
-                "maxOutputTokens": row["max_output_tokens"],
+                "maxOutputTokens": max_output_tokens,
                 "supportedEfforts": row["effort"]["supported_levels"],
             })
         })
