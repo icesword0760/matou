@@ -4,6 +4,21 @@
 分支：`feat/ui-session-01`
 范围：只对齐 Matou 原生桌面「会话卡片内部」的组件样式；不改审批、提问、工具详情、历史分页、滚动锚点、输入焦点、草稿与模式切换的行为。
 
+## 第 25 轮：过程组
+
+过程组已接入实时会话、主列表历史前缀和独立历史页。各组默认收起，手动开合记在本次视图内。组头可点击，也可按 Enter 或 Space。展开后仍可查看单条工具的详情，组体高度最多为 400pt 或消息区高度的一半，取两者较小值。
+
+| 使用场景 | 实测与证据 |
+| --- | --- |
+| 在实时会话中读长工具过程 | Claude Code、Codex、Antigravity/ACP 和 DSH 都按同一轮内连续的工具活动分组。可见回复、用户消息、请求卡和轮次边界会切段。运行中显示当前类别和可用的一行详情，结束后按类别摘要，最多列三类，摘要不显示次数。见 [DSH 真实会话运行中](../../apps/native/target/tool-group-evidence/screenshots/dsh-real-running-replay-light-480.png)、[DSH 完成](../../apps/native/target/tool-group-evidence/screenshots/dsh-real-final-replay-light-480.png)、[Codex 真实会话完成](../../apps/native/target/tool-group-evidence/screenshots/codex-real-final-replay-light-480.png) 和 [ACP 实时协议夹具](../../apps/native/target/tool-group-evidence/screenshots/acp-fixture-finished.png)。 |
+| 在主列表或独立历史页回看 | 两处共用分组和组头。每页独立分组，页缝不合并，孤立结果仍单独显示。主列表 [改前](../../apps/native/target/history-group-evidence/before-history-prefix.png) 和 [改后](../../apps/native/target/history-group-evidence/after-history-prefix.png) 使用同一份 DSH 35 次真实历史。独立页同样可 [收起](../../apps/native/target/history-panel-stage6-evidence/dsh-480-light-initial.png) 和 [展开](../../apps/native/target/history-panel-stage6-evidence/dsh-480-light-clicked.png)。 |
+| 查看历史工具状态 | 带原始输入的 DSH 合装行按一次调用计类别。相同调用 ID 的两种表示只算一次，无原始输入的孤立结果不计。明确失败显示「✕」，失败组默认收起。真实 DSH 样本缺少结果状态，组头和展开后的结果都显示「–」。[Claude 合成 transcript](../../apps/native/target/history-panel-stage6-evidence/claude-480-light-clicked.png) 经实际解析，明确成功的结果显示「✓」，失败结果和失败组显示「✕」。 |
+| 在历史中翻页和滚动 | DSH 可以向上加载更早记录，保留可见行与像素偏移，原本贴底时继续贴底。Claude 和 ACP 仍走现有「从头查看」和分页入口，有共同的可见行时保留位置。见 [ACP session/load 夹具](../../apps/native/target/history-panel-evidence/acp-480-light-initial.png)、[DSH 矮窗组内滚到底后外层接着滚动](../../apps/native/target/history-panel-evidence/dsh-480x400-light-scrolled-20.png)、[360pt](../../apps/native/target/history-panel-evidence/dsh-360-light-clicked.png) 和 [深色](../../apps/native/target/history-panel-evidence/dsh-480-dark-clicked.png)。 |
+
+**自检**。桌面全量 665 项通过、0 失败、4 项按既有标记忽略。10 份 runtime 合同共 122 项全部通过。标识门禁通过。实时分组 `73b0253e`，DSH 合同等待修复 `035c6520`，主列表历史前缀 `7971af0f`，独立历史页 `3a06edc0`，历史结果状态 `f5d496ad`。
+
+**未完成项**。Claude 真实账号截图仍缺，现有视觉证据为合成 transcript。Codex 历史未接线。Claude 和 ACP 连续向上加载留待后续。历史截图来自隔离原生面板，完整应用的前台键盘链路未实测。
+
 ## 第 24 轮 · 状态条细节与实机复核
 
 以下截图来自隔离开发版，目录为 `/tmp/matou-mac-review/evidence/`。审批、待答时的停止提示和与恢复失败并存的记录缺口由验收夹具送入同一桌面程序。测试没有发送消息或提交审批决定。
