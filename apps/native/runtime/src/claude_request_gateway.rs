@@ -991,20 +991,19 @@ impl State {
             }
             (response, body)
         };
+        let observable = observable_media(&response.headers).zip(observable_encoding(&response.headers));
         if response.status.is_success()
             && let Some(scope) = message_response.hud_scope
         {
-            // An unobservable response supersedes older request evidence. A
-            // completed observer fills in this same request if usage is present.
+            let streaming = message_response.track_usage && matches!(observable, Some((ObservableMedia::Sse, _)));
             self.token_usage
                 .lock()
                 .unwrap()
-                .publish_context_usage(scope, None);
+                .begin_context_usage(scope, streaming);
         }
         if (message_response.track_usage || message_response.gemini_stream)
             && response.status.is_success()
-            && let Some(media) = observable_media(&response.headers)
-            && let Some(encoding) = observable_encoding(&response.headers)
+            && let Some((media, encoding)) = observable
         {
             if message_response.track_usage {
                 body.usage = Some(
