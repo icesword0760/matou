@@ -1307,7 +1307,7 @@ impl ShellOwner {
             );
             self.publish_switch(
                 id,
-                ConversationUpdate::SwitchFailed(SwitchError::RolledBack { new_engine }),
+                ConversationUpdate::SwitchFailed(SwitchError::RolledBack { new_engine, stopped_tasks: switch.stopped_tasks }),
             );
             // RolledBack is a transport-level result. Publish a user-facing
             // error as well so a provider cannot silently return to the card.

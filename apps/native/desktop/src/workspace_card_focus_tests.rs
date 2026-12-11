@@ -4103,3 +4103,188 @@ fn install_test_card_radius(
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn terminal_strip_tracks_each_card_and_dispatches_the_selected_command() {
+    use super::{Command, HistoryGapCode, HistoryGapNotice, SwitchError, SwitchStatus};
+    use matou_native_desktop::card_status_strip::{
+        ConversationStateView as State, StatusAction as Action,
+    };
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, received) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let window = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    window
+        .update(&mut app, |v, w, c| {
+            let state =
+                |v: &Workspace, id: &str| v.host_status(id, v.graph_node(id).unwrap(), true);
+            v.history_gap_notices.insert(
+                "b".into(),
+                HistoryGapNotice {
+                    code: HistoryGapCode::MissingSegment,
+                    dismissed: false,
+                },
+            );
+            v.conversation
+                .switch_status
+                .insert("a".into(), SwitchStatus::InProgress);
+            assert_eq!(state(v, "a").unwrap().state, State::Switching);
+            v.conversation.switch_status.insert(
+                "a".into(),
+                SwitchStatus::Failed(SwitchError::StopUnconfirmed),
+            );
+            assert_eq!(
+                state(v, "a").unwrap().enabled,
+                vec![Action::RetryCleanup, Action::History]
+            );
+            v.conversation.switch_status.insert(
+                "a".into(),
+                SwitchStatus::Failed(SwitchError::RecoveryFailed {
+                    old_engine: "terminal".into(),
+                    new_engine: "conversation".into(),
+                }),
+            );
+            assert_eq!(state(v, "a").unwrap().enabled, vec![Action::FullHistory]);
+            v.conversation
+                .switch_status
+                .insert("a".into(), SwitchStatus::BackfillFailed);
+            assert_eq!(
+                state(v, "a").unwrap().enabled,
+                vec![Action::BackfillHistory]
+            );
+            v.recovery
+                .insert("a".into(), RecoveryState::Failed("test recovery".into()));
+            assert_eq!(state(v, "a").unwrap().state, State::TerminalRecoveryFailed);
+            v.dispatch_status_action("a", Action::RetrySurface, w, c);
+            assert!(
+                received()
+                    .into_iter()
+                    .any(|cmd| matches!(cmd,Command::RetryRecovery{session_id} if session_id=="a"))
+            );
+            v.read_only = Some(super::ReadOnlyState::default());
+            assert!(state(v, "a").unwrap().enabled.is_empty());
+            v.recovery.remove("a");
+            v.conversation.switch_status.remove("a");
+            assert!(state(v, "a").is_none());
+            assert_eq!(state(v, "b").unwrap().state, State::MissingHistory);
+            v.history_gap_notices.get_mut("b").unwrap().code = HistoryGapCode::CorruptSegment;
+            assert_eq!(state(v, "b").unwrap().enabled, vec![Action::CloseNotice]);
+            v.dispatch_status_action("b", Action::CloseNotice, w, c);
+            assert!(state(v, "b").is_none());
+        })
+        .unwrap();
+}
+
+#[test]
+fn terminal_status_header_menu_runs_primary_and_restores_cli_focus_after_details() {
+    use super::{HistoryGapCode, HistoryGapNotice};
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, _received) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let window = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    let mut visual = VisualTestContext::from_window(window.into(), &app);
+    visual.simulate_resize(size(px(1100.), px(780.)));
+    window
+        .update(&mut app, |v, w, c| {
+            w.focus(&v.terminals["a"].read(c).focus);
+            v.history_gap_notices.insert(
+                "a".into(),
+                HistoryGapNotice {
+                    code: HistoryGapCode::MissingSegment,
+                    dismissed: false,
+                },
+            );
+            c.notify();
+        })
+        .unwrap();
+    visual.update(|w, c| w.draw(c).clear());
+    let bounds = visual.debug_bounds("card-status-strip").unwrap();
+    assert_eq!(bounds.size.height, px(32.));
+    window
+        .update(&mut app, |v, w, c| {
+            assert!(v.terminals["a"].read(c).focus.is_focused(w))
+        })
+        .unwrap();
+    visual.simulate_keystrokes("shift-f10 tab enter");
+    visual.update(|w, c| w.draw(c).clear());
+    assert_eq!(
+        visual
+            .debug_bounds("card-status-strip")
+            .unwrap()
+            .size
+            .height,
+        px(44.)
+    );
+    let header = visual
+        .debug_bounds("status-recovery-header")
+        .unwrap()
+        .center();
+    visual.simulate_click(header, Modifiers::none());
+    visual.update(|w, c| w.draw(c).clear());
+    assert!(
+        visual.debug_bounds("card-status-menu").is_some(),
+        "header menu reopened"
+    );
+    visual.simulate_keystrokes("enter");
+    window
+        .update(&mut app, |v, _, _| {
+            assert!(
+                v.history_gap_notices["a"].dismissed,
+                "dismiss reached the selected card"
+            )
+        })
+        .unwrap();
+    visual.update(|w, c| w.draw(c).clear());
+    let painted = super::workspace_wiring::capture_wiring_bounds(|| {
+        visual.update(|w, c| {
+            w.refresh();
+            w.draw(c).clear();
+        })
+    });
+    assert!(!painted.contains_key("terminal-strip-a"));
+    assert!(painted.contains_key("terminal-body-a"));
+    window
+        .update(&mut app, |v, w, c| {
+            assert!(v.terminals["a"].read(c).focus.is_focused(w))
+        })
+        .unwrap();
+}
+
+#[test]
+fn provider_status_retries_only_its_card_and_path_help_remains_readable() {
+    use super::{Command, ReadOnlyState, WorkspacePathState};
+    use matou_native_desktop::card_status_strip::{
+        ConversationStateView as State, StatusAction as Action,
+    };
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, read) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let window = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    window.update(&mut app,|v,w,c|{
+        for node in &mut v.graph["nodes"].as_array_mut().unwrap()[..2] {
+            node["currentMode"]="codex".into();
+            node["providerSpawnRevision"]=8.into();
+            node["providerRestoreState"]="failed".into();
+        }
+        let status=|v:&Workspace,id:&str|v.host_status(id,v.graph_node(id).unwrap(),true).unwrap();
+        assert_eq!(status(v,"a").state,State::ProviderFailed);
+        v.dispatch_status_action("a",Action::RetryProvider,w,c);
+        assert!(read().iter().any(|cmd|matches!(cmd,Command::RetryProviderRestore{session_id} if session_id=="a")));
+        assert_eq!(status(v,"a").state,State::ProviderRestoring);
+        assert_eq!(status(v,"b").state,State::ProviderFailed);
+        v.dispatch_status_action("a",Action::FreshCli,w,c);
+        assert!(read().is_empty());
+        v.dispatch_status_action("b",Action::FreshCli,w,c);
+        assert!(read().iter().any(|cmd|matches!(cmd,Command::StartFreshProviderSession{session_id} if session_id=="b")));
+        v.hierarchy.as_mut().unwrap().workspace=Some(serde_json::from_value(json!({
+            "id":"w","name":"Workshop","rootDirectory":"/original","taskOrder":[],"isDefault":false,
+            "isPinned":false,"pinSortKey":"","lastOpenedAt":0,"createdAt":0,"updatedAt":0,"version":1
+        })).unwrap());
+        v.workspace_paths.push(WorkspacePathState{workspace_id:"w".into(),status:"invalid".into(),reason:"missing".into(),checked_at:1,validation_generation:1});
+        v.read_only=Some(ReadOnlyState::default());
+        let path=status(v,"a");
+        assert_eq!(path.state,State::PathUnavailable);
+        assert!(path.reason.contains("/original"));
+        assert_eq!(path.enabled,[Action::PathHelp]);
+    }).unwrap();
+}

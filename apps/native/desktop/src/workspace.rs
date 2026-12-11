@@ -1,5 +1,6 @@
 use matou_native_core::fork_source::{ForkDisabledReason, RestoreFailure};
-use matou_native_desktop::conversation_view::ConversationView;
+use matou_native_desktop::card_status_strip::TerminalStrip;
+use matou_native_desktop::conversation_view::{ConversationStateView as CardStatus, ConversationView};
 use matou_native_desktop::conversation_wiring::{ConversationMode, ConversationWiring, SwitchStatus};
 use matou_native_runtime::{
     conversation::{EngineState as ConversationEngine, provider::ProviderProfile, switching::{BackfillStatus, SwitchError}},
@@ -105,6 +106,8 @@ mod quit_confirmation_dialog;
 mod dag_window;
 use dag_window::DagWindow;
 
+#[path = "workspace_status.rs"]
+mod workspace_status;
 #[path = "workspace_wiring.rs"]
 mod workspace_wiring;
 use workspace_wiring::WorkspaceWiring;
@@ -1979,15 +1982,9 @@ struct StartFailureCard<'a> {
 const ANTIGRAVITY_RESTORE_IDENTITY_MISMATCH: &str = "The context returned by the AI session does not match the session being restored; try restoring again";
 
 enum ProviderRestoreBanner<'a> {
-    Restoring {
-        title: &'static str,
-    },
+    Restoring,
     Failed {
-        title: &'static str,
         reason: &'a str,
-        retry: &'static str,
-        fresh: &'static str,
-        stack_text: bool,
         pending: bool,
         retry_blocked: Option<&'static str>,
         fresh_blocked: Option<&'static str>,
@@ -2003,7 +2000,6 @@ enum LoadingBadge {
 
 struct HistoryGapNotice {
     code: HistoryGapCode,
-    expanded: bool,
     dismissed: bool,
 }
 
@@ -4445,7 +4441,6 @@ pub struct Workspace {
     deferred_previews: HashMap<String, DeferredPreview>,
     deferred_controls: HashMap<String, [FocusHandle; 2]>,
     start_failure_controls: HashMap<String, [FocusHandle; 2]>,
-    provider_restore_controls: HashMap<String, [FocusHandle; 2]>,
     pending_provider_restores: HashMap<String, PendingProviderRestore>,
     pending_loader_loads: HashMap<String, LoaderLoad>,
     loader_terminal_focus: Option<LoaderTerminalFocus>,
@@ -5712,7 +5707,6 @@ impl Workspace {
             deferred_previews: HashMap::new(),
             deferred_controls: HashMap::new(),
             start_failure_controls: HashMap::new(),
-            provider_restore_controls: HashMap::new(),
             pending_provider_restores: HashMap::new(),
             pending_loader_loads: HashMap::new(),
             loader_terminal_focus: None,
@@ -8474,7 +8468,6 @@ impl Workspace {
                     self.deferred_controls.remove(&id);
                     self.recovery_controls.remove(&id);
                     self.start_failure_controls.remove(&id);
-                    self.provider_restore_controls.remove(&id);
                     self.pending_provider_restores.remove(&id);
                     self.pending_loader_loads.remove(&id);
                     self.loader_remembered.remove(&id);
@@ -8795,7 +8788,11 @@ impl Workspace {
                             if engine.is_none() && !matches!(error, SwitchError::RolledBack { .. }) {
                                 self.show_error_toast(switch_error_message(&error, self.locale), cx);
                             }
-                            self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::Failed(error));
+                            if matches!(&error, SwitchError::RolledBack { stopped_tasks: true, .. }) {
+                                self.show_stopped_tasks_notice(&card_id, cx);
+                            } else {
+                                self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::Failed(error));
+                            }
                             self.sync_terminal_input(window, cx);
                         }
                         update @ ConversationUpdate::State(
@@ -8945,13 +8942,11 @@ impl Workspace {
                             .entry(session_id.clone())
                             .or_insert(HistoryGapNotice {
                                 code,
-                                expanded: false,
                                 dismissed: false,
                             });
                         if notice.code != code {
                             *notice = HistoryGapNotice {
                                 code,
-                                expanded: false,
                                 dismissed: false,
                             };
                         }
@@ -9201,22 +9196,8 @@ impl Workspace {
             let workspace = parent.clone();
             let card_id = id.to_owned();
             view.on_host_status_action(move |action, window, cx| {
-                use matou_native_desktop::conversation_view::StatusAction as Next;
                 let _ = workspace.update(cx, |this, cx| {
-                    if this.read_only.is_some() {
-                        return;
-                    }
-                    match action {
-                        Next::RetryProvider | Next::FreshCli => this.run_provider_restore(
-                            &card_id,
-                            action == Next::FreshCli,
-                            window,
-                            cx,
-                        ),
-                        Next::RetryLaunch => this.retry_session_start(&card_id, window, cx),
-                        Next::RemoveFailed => this.remove_failed_session(&card_id, cx),
-                        _ => {}
-                    }
+                    this.dispatch_status_action(&card_id, action, window, cx)
                 });
             });
             view.open_settings = Some(std::rc::Rc::new(move |window, cx| {
@@ -9349,53 +9330,6 @@ impl Workspace {
                 .child(tabs_ui::dialog_footer().child(cancel).child(confirm))))
     }
 
-    fn render_conversation_switch_status(&self, id: &str, action_bounds: &CardActionBounds, cx: &mut Context<Self>) -> Option<Div> {
-        let status = self.conversation.switch_status.get(id)?;
-        let locale = self.locale;
-        let mut history = false;
-        let mut retry = false;
-        let copy = match status {
-            SwitchStatus::InProgress => locale.text("正在停止当前会话并切换…", "Stopping the current session and switching…"),
-            SwitchStatus::Failed(error @ (SwitchError::StopUnconfirmed | SwitchError::RecoveryFailed { .. })) => {
-                history = true;
-                retry = *error == SwitchError::StopUnconfirmed;
-                if self.conversation.mode(id) == ConversationMode::Conversation {
-                    return None;
-                }
-                switch_error_message(error, locale)
-            }
-            SwitchStatus::BackfillFailed => {
-                history = true;
-                locale.text("部分历史没能写回终端。", "Some history could not be restored to the terminal.")
-            }
-            SwitchStatus::Failed(_) => return None,
-        };
-        let palette = self.theme_palette();
-        let card = id.to_owned();
-        let retry_card = card.clone();
-        let action_bounds = action_bounds.clone();
-        Some(div()
-            .flex().flex_wrap().items_center().gap(px(8.)).px(px(10.)).py(px(6.))
-            .bg(rgba(palette.workspace.panel_muted)).text_color(rgba(palette.workspace.text))
-            .text_size(px(11.))
-            .child(ui_text(copy.to_owned()))
-            .on_children_prepainted(move |bounds, _, _| action_bounds.borrow_mut().extend(bounds))
-            .children(history.then(|| {
-                div().id("conversation-switch-history").cursor_pointer()
-                    .text_color(rgba(palette.workspace.accent))
-                    .child(ui_text(locale.text("在会话界面查看完整历史", "View full conversation history")))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_conversation_history(&card, window, cx)))
-            }))
-            .children(retry.then(|| {
-                div().id("conversation-switch-cleanup").cursor_pointer()
-                    .text_color(rgba(palette.workspace.accent))
-                    .child(ui_text(locale.text("重试清理", "Retry cleanup")))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.conversation.send_switch_action(&this.commands, this.runtime_generation, &retry_card, ConversationAction::RetrySwitchCleanup);
-                    }))
-            })))
-    }
-
     fn open_conversation_history(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let skin = self.skin().clone();
         let provider = self.conversation_provider(id);
@@ -9439,11 +9373,14 @@ impl Workspace {
         }
         let nodes = session_levels::nodes(&self.graph);
         self.pending_provider_restores.retain(|id, pending| {
-            session_levels::node(nodes, id).is_some_and(|node| {
-                node["archivedAt"].is_null()
-                    && Self::provider_restore_state(node) == Some("failed")
-                    && node["providerSpawnRevision"].as_u64() == pending.revision
-            })
+            session_levels::node(nodes, id).map_or_else(
+                || self.wiring.is_detached(id),
+                |node| {
+                    node["archivedAt"].is_null()
+                        && Self::provider_restore_state(node) == Some("failed")
+                        && node["providerSpawnRevision"].as_u64() == pending.revision
+                },
+            )
         });
         for node in nodes {
             let Some(id) = node["sessionId"].as_str() else {
@@ -9460,21 +9397,6 @@ impl Workspace {
                 self.fork_controls
                     .entry(id.to_owned())
                     .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
-            }
-            if node["archivedAt"].is_null() && Self::provider_restore_state(node) == Some("failed")
-            {
-                self.provider_restore_controls
-                    .entry(id.to_owned())
-                    .or_insert_with(|| {
-                        [
-                            cx.focus_handle().tab_stop(true),
-                            cx.focus_handle().tab_stop(true),
-                        ]
-                    });
-            } else if let Some(controls) = self.provider_restore_controls.remove(id)
-                && controls.iter().any(|focus| focus.is_focused(window))
-            {
-                window.blur();
             }
             if !node["archivedAt"].is_null() {
                 let terminal = self.terminals.remove(id);
@@ -11302,149 +11224,6 @@ impl Workspace {
             restoring,
             self.first_frame_content.contains(id),
             self.storage_fault_sessions.contains(id) || self.environment_unavailable(id),
-        )
-    }
-
-    fn render_history_gap_notice(
-        &self,
-        id: &str,
-        action_bounds: &CardActionBounds,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let notice = self
-            .history_gap_notices
-            .get(id)
-            .filter(|notice| !notice.dismissed)?;
-        let focus = window.use_keyed_state(
-            SharedString::from(format!("history-gap-controls-{id}")),
-            cx,
-            |_, cx| {
-                [
-                    cx.focus_handle().tab_stop(true),
-                    cx.focus_handle().tab_stop(true),
-                ]
-            },
-        );
-        let [details_focus, close_focus] = focus.read(cx).clone();
-        let skin = self.skin().clone();
-        let palette = skin.palette;
-        let actions = action_bounds.clone();
-        let details = self.button(
-            div()
-                .id("history-gap-details")
-                .relative()
-                .cursor_pointer()
-                .text_color(rgba(palette.workspace.accent))
-                .children(workspace_wiring::wiring_probe_bounds(format!(
-                    "history-gap-details-{id}"
-                )))
-                .child(ui_text(self.locale.text("详情", "Details"))),
-            &details_focus,
-            {
-                let id = id.to_owned();
-                move |this, _, cx| {
-                    if let Some(notice) = this.history_gap_notices.get_mut(&id) {
-                        notice.expanded = !notice.expanded;
-                    }
-                    cx.notify();
-                }
-            },
-            cx,
-        );
-        let close = self.button(
-            div()
-                .id("history-gap-dismiss")
-                .relative()
-                .cursor_pointer()
-                .px(px(4.))
-                .children(workspace_wiring::wiring_probe_bounds(format!(
-                    "history-gap-dismiss-{id}"
-                )))
-                .tooltip({
-                    let label = self.locale.text("关闭提示", "Dismiss notice");
-                    move |_, cx| cx.new(|_| CardTooltip(label.into())).into()
-                })
-                .child(ui_text("×")),
-            &close_focus,
-            {
-                let id = id.to_owned();
-                move |this, window, cx| {
-                    if let Some(notice) = this.history_gap_notices.get_mut(&id) {
-                        notice.dismissed = true;
-                    }
-                    if this.focused.as_deref() == Some(id.as_str())
-                        && let Some(terminal) = this.terminals.get(&id)
-                    {
-                        window.focus(&terminal.read(cx).focus);
-                    } else {
-                        window.blur();
-                    }
-                    cx.notify();
-                }
-            },
-            cx,
-        );
-        let conversation_history = self
-            .graph_node(id)
-            .filter(|node| card_history_provider(node) == Some("claude-code"))
-            .map(|_| {
-                let id = id.to_owned();
-                let label = self
-                    .locale
-                    .text("查看会话记录", "View conversation history");
-                div()
-                    .id("conversation-history-from-terminal")
-                    .cursor_pointer()
-                    .text_color(rgba(palette.workspace.accent))
-                    .child(ui_text(label))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_conversation_history(&id, window, cx);
-                    }))
-            });
-        let reason = match notice.code {
-            HistoryGapCode::MissingSegment => self.locale.text(
-                "部分终端记录文件缺失。",
-                "Some terminal history files are missing.",
-            ),
-            HistoryGapCode::CorruptSegment => self.locale.text(
-                "部分终端记录无法读取。",
-                "Some terminal history could not be read.",
-            ),
-        };
-        Some(
-            div()
-                .id(SharedString::from(format!("history-gap-notice-{id}")))
-                .relative()
-                .children(workspace_wiring::wiring_probe_bounds(format!(
-                    "history-gap-notice-{id}"
-                )))
-                .flex_none()
-                .px(px(10.))
-                .py(px(5.))
-                .bg(rgba(palette.workspace.panel_muted))
-                .text_color(rgba(palette.workspace.text))
-                .text_size(px(11.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(7.))
-                        .on_children_prepainted(move |bounds, _, _| {
-                            actions.borrow_mut().extend(bounds)
-                        })
-                        .child(ui_text(
-                            self.locale
-                                .text("部分历史未能恢复", "Some history was not restored"),
-                        ))
-                        .child(details)
-                        .children(conversation_history)
-                        .child(close),
-                )
-                .when(notice.expanded, |banner| {
-                    banner.child(div().mt(px(4.)).child(ui_text(reason)))
-                }),
         )
     }
 
@@ -14760,9 +14539,10 @@ impl Workspace {
         }
         let nodes = session_levels::nodes(&self.graph);
         self.fork_retries.retain(|id, _| {
-            session_levels::node(nodes, id).is_some_and(|node| {
-                node["archivedAt"].is_null() && fork_failure_copy(node).is_some()
-            })
+            session_levels::node(nodes, id).map_or_else(
+                || self.wiring.is_detached(id),
+                |node| node["archivedAt"].is_null() && fork_failure_copy(node).is_some(),
+            )
         });
     }
 
@@ -16136,30 +15916,19 @@ impl Workspace {
         let codex = node["currentMode"] == "codex";
         let antigravity = node["currentMode"] == "antigravity";
         if Self::provider_restore_state(node)? == "restoring" {
-            return Some(ProviderRestoreBanner::Restoring {
-                title: if antigravity {
-                    self.locale.text(
-                        "正在恢复 Antigravity 会话…",
-                        "Restoring Antigravity session…",
-                    )
-                } else if codex {
-                    "正在恢复 Codex 会话…"
-                } else {
-                    "正在恢复 Claude Code 会话…"
-                },
-            });
+            return Some(ProviderRestoreBanner::Restoring);
         }
         let reason = match node["providerRestoreError"].as_str() {
             Some(ANTIGRAVITY_RESTORE_IDENTITY_MISMATCH) if antigravity => self
                 .locale
                 .text("返回的会话不匹配。", "The session doesn’t match."),
             Some("provider session running in background") if codex => {
-                "此会话仍在 Codex 后台运行。请先停止对应后台会话，再重试恢复；聊天记录会保留。"
+                self.locale.text("此会话仍在 Codex 后台运行。请先停止对应后台会话，再重试恢复；聊天记录会保留。","Stop the Codex session running in the background before retrying. Your conversation is saved.")
             }
             Some("provider session running in background") if !antigravity => {
-                "此会话仍在 Claude 后台运行。请先停止对应后台会话，再重试恢复；聊天记录会保留。"
+                self.locale.text("此会话仍在 Claude 后台运行。请先停止对应后台会话，再重试恢复；聊天记录会保留。","Stop the Claude session running in the background before retrying. Your conversation is saved.")
             }
-            None | Some("") => "终端进程未能启动",
+            None | Some("") => self.locale.text("终端进程未能启动","The terminal process could not start."),
             Some(error) => error,
         };
         let pending = self.pending_provider_restores.contains_key(id);
@@ -16172,34 +15941,7 @@ impl Workspace {
             .then_some("当前终端仍在恢复")
         });
         Some(ProviderRestoreBanner::Failed {
-            title: if antigravity {
-                self.locale
-                    .text("Antigravity 恢复失败", "Antigravity restore failed")
-            } else if codex {
-                "Codex 恢复失败"
-            } else {
-                "Claude Code 恢复失败"
-            },
             reason,
-            retry: if antigravity {
-                if pending {
-                    self.locale.text("正在恢复…", "Restoring…")
-                } else {
-                    self.locale.text("重试恢复", "Retry")
-                }
-            } else if pending {
-                "正在恢复…"
-            } else {
-                "重试恢复"
-            },
-            fresh: if antigravity {
-                self.locale.text("新开会话", "Start new")
-            } else if codex {
-                "新开 Codex"
-            } else {
-                "新开 Claude Code"
-            },
-            stack_text: antigravity,
             pending,
             retry_blocked,
             fresh_blocked,
@@ -16213,14 +15955,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.order.iter().any(|session| session == id)
+        if (!self.order.iter().any(|session| session == id) && !self.wiring.is_detached(id))
             || self.dialog.is_some()
             || self.pending_close.is_some()
             || self.pending_card_action.is_some()
         {
             return;
         }
-        let Some(node) = self.graph_node(id) else {
+        let Some(node) = self.hud_node(id) else {
             return;
         };
         let Some(ProviderRestoreBanner::Failed {
@@ -16299,7 +16041,7 @@ impl Workspace {
             && self.dialog.is_none()
             && self.pending_close.is_none()
             && self.pending_card_action.is_none()
-            && self.graph_node(id).is_some_and(|node| {
+            && self.hud_node(id).is_some_and(|node| {
                 self.start_failure_card(id, node)
                     .is_some_and(|card| card.blocked.is_none())
             })
@@ -16334,7 +16076,10 @@ impl Workspace {
         if !self.start_failure_action_available(id) {
             return;
         }
-        let Some(scene_id) = self.active_scene_id() else {
+        let Some(scene_id) = self
+            .detached_scene_id(id)
+            .or_else(|| self.active_scene_id())
+        else {
             return;
         };
         self.send_card_action(
@@ -17214,6 +16959,13 @@ impl Workspace {
                 QuitDialogKey::Ignore => {}
             }
             cx.stop_propagation();
+            return;
+        }
+        if window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("CardStatusMenu"))
+        {
             return;
         }
         if self.invalid_recovery_marker {
@@ -19130,169 +18882,6 @@ impl Workspace {
                 .opacity(0.38)
                 .cursor(CursorStyle::OperationNotAllowed)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        }
-    }
-
-    fn render_provider_restore_banner(
-        &self,
-        id: &str,
-        banner: ProviderRestoreBanner<'_>,
-        action_bounds: &CardActionBounds,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        // The card keeps its light surface and has no theme picker; follow the
-        // terminal theme only where the native recovery water already does.
-        let dark = self.skin().terminal_is_dark();
-        let solid = |color| Hsla::from(rgb(color));
-        let alpha = |color, value| Hsla::from(rgb(color)).alpha(value);
-        let restoring = matches!(banner, ProviderRestoreBanner::Restoring { .. });
-        let (text, background, border) = match (dark, restoring) {
-            (false, false) => (solid(0x8a4d10), solid(0xfff7eb), solid(0xefcfaa)),
-            (true, false) => (solid(0xe4aa78), solid(0x2a1e17), alpha(0xeea858, 0.28)),
-            (false, true) => (solid(0x315f9d), solid(0xedf5ff), solid(0xc5dcf8)),
-            (true, true) => (solid(0x8fb8ed), solid(0x172333), alpha(0x679fe2, 0.28)),
-        };
-        let row = div()
-            .id(SharedString::from(format!("provider-restore-banner-{id}")))
-            .w_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(10.))
-            .py(px(7.))
-            .border_t_1()
-            .border_b_1()
-            .border_color(border)
-            .bg(background)
-            .text_color(text)
-            .text_size(px(11.))
-            .line_height(relative(1.2))
-            .when(restoring, |row| row.justify_start())
-            .when(!restoring, |row| row.justify_between())
-            .children(workspace_wiring::wiring_probe_bounds(format!(
-                "provider-restore-banner-{id}"
-            )));
-        match banner {
-            ProviderRestoreBanner::Restoring { title } => {
-                row.child(div().font_weight(FontWeight::BOLD).child(title))
-            }
-            ProviderRestoreBanner::Failed {
-                title,
-                reason,
-                retry,
-                fresh,
-                stack_text,
-                pending,
-                retry_blocked,
-                fresh_blocked,
-            } => {
-                let (reason_color, button_text, button_border, button_background) = if dark {
-                    (
-                        solid(0xc99a73),
-                        solid(0xf1c08f),
-                        alpha(0xeea858, 0.55),
-                        alpha(0xeea858, 0.1),
-                    )
-                } else {
-                    (
-                        solid(0x966b43),
-                        solid(0x7c440d),
-                        solid(0xdaa86d),
-                        solid(0xffffff),
-                    )
-                };
-                let controls = &self.provider_restore_controls[id];
-                let reason_tooltip = SharedString::from(reason.to_owned());
-                let reason = if reason.contains(['\r', '\n']) {
-                    SharedString::from(reason.replace(['\r', '\n'], " "))
-                } else {
-                    reason_tooltip.clone()
-                };
-                let mut action = |name: &str, label, blocked: Option<&'static str>, fresh: bool| {
-                    let button = div()
-                        .id(SharedString::from(format!("{name}-{id}")))
-                        .flex_none()
-                        .px(px(8.))
-                        .py(px(3.))
-                        .border_1()
-                        .border_color(button_border)
-                        .rounded(px(5.))
-                        .text_color(button_text)
-                        .bg(button_background)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .children(workspace_wiring::wiring_probe_bounds(format!(
-                            "{name}-{id}"
-                        )))
-                        .child(label);
-                    let button = measure_card_action(button, action_bounds);
-                    if let Some(blocked) = blocked {
-                        return button
-                            .tooltip(move |_, cx| cx.new(|_| CardTooltip(blocked.into())).into());
-                    }
-                    if pending {
-                        return button;
-                    }
-                    let session_id = id.to_owned();
-                    self.button(
-                        button,
-                        &controls[usize::from(fresh)],
-                        move |this, window, cx| {
-                            this.run_provider_restore(&session_id, fresh, window, cx)
-                        },
-                        cx,
-                    )
-                };
-                let retry_button = action("retry-provider-restore", retry, retry_blocked, false);
-                let fresh_button = action("start-fresh-provider", fresh, fresh_blocked, true);
-                row.child(
-                    div()
-                        .flex()
-                        .flex_auto()
-                        .min_w_0()
-                        .when(stack_text, |text| text.flex_col().gap(px(2.)))
-                        .when(!stack_text, |text| text.items_baseline().gap(px(8.)))
-                        .child(
-                            div()
-                                .flex_initial()
-                                .min_w_0()
-                                .max_w_full()
-                                .font_weight(FontWeight::BOLD)
-                                .children(workspace_wiring::wiring_probe_bounds(format!(
-                                    "provider-restore-title-{id}"
-                                )))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("provider-restore-reason-{id}")))
-                                .when(stack_text, |reason| reason.w_full())
-                                .when(!stack_text, |reason| reason.flex_1().w(px(0.)))
-                                .min_w_0()
-                                .text_color(reason_color)
-                                .truncate()
-                                .children(workspace_wiring::wiring_probe_bounds(format!(
-                                    "provider-restore-reason-{id}"
-                                )))
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| CardTooltip(reason_tooltip.clone())).into()
-                                })
-                                .child(ui_text(reason)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .max_w_full()
-                        .when(!stack_text, |actions| actions.ml_auto())
-                        .justify_end()
-                        .gap(px(12.))
-                        .child(retry_button)
-                        .child(fresh_button),
-                )
-            }
         }
     }
 
@@ -24346,74 +23935,51 @@ impl Render for Workspace {
             let fork_progress = node
                 .filter(|_| self.read_only.is_none())
                 .and_then(fork_progress_copy);
-            let provider_banner = node
-                .filter(|_| {
-                    terminal.is_some()
-                        && self.read_only.is_none()
-                        && !compact
-                        && fork_failure.is_none()
-                        && fork_progress.is_none()
+            let status = node
+                .filter(|_| !compact)
+                .and_then(|node| self.host_status(id, node, !conversation_active));
+            let placeholder = !conversation_active
+                && !self.first_frame_content.contains(id)
+                && self.read_only.is_none()
+                && status.as_ref().is_some_and(|host| {
+                    matches!(
+                        host.state,
+                        CardStatus::LaunchFailed | CardStatus::TerminalRecoveryFailed
+                    )
+                });
+            let strip = (!compact && !conversation_active)
+                .then(|| {
+                    self.terminal_strip(
+                        id,
+                        status.clone().filter(|_| !placeholder),
+                        None,
+                        window,
+                        cx,
+                    )
                 })
-                .and_then(|node| self.provider_restore_banner(id, node));
+                .flatten();
+            let (header_loading, body_loading) = if strip.is_some() {
+                (None, None)
+            } else {
+                (header_loading, body_loading)
+            };
             if let Some(view) = &conversation {
-                use matou_native_desktop::conversation_view::{
-                    ConversationStateView as Status, HostStatus, StatusAction as Next,
-                };
-                let blocked = !path_valid
-                    || self.environment_unavailable(id)
+                let blocked = self.environment_unavailable(id)
                     || self.storage_fault_feedback.contains_key(id);
-                let readonly = self.read_only.is_some();
                 let backfill = matches!(
                     self.conversation.switch_status.get(id),
                     Some(SwitchStatus::BackfillFailed)
                 );
                 let covered = self.carousel_has_overlay(window);
-                let revision = node.and_then(|n| n["providerSpawnRevision"].as_u64());
-                let host = match &provider_banner {
-                    Some(
-                        ProviderRestoreBanner::Restoring { .. }
-                        | ProviderRestoreBanner::Failed { pending: true, .. },
-                    ) => Some(HostStatus {
-                        state: Status::ProviderRestoring,
-                        reason: String::new(),
-                        enabled: vec![],
-                        revision,
-                    }),
-                    Some(ProviderRestoreBanner::Failed {
-                        reason,
-                        retry_blocked,
-                        fresh_blocked,
-                        ..
-                    }) => {
-                        let mut enabled = Vec::new();
-                        if retry_blocked.is_none() {
-                            enabled.push(Next::RetryProvider);
-                        }
-                        if fresh_blocked.is_none() {
-                            enabled.push(Next::FreshCli);
-                        }
-                        Some(HostStatus {
-                            state: Status::ProviderFailed,
-                            reason: reason.to_string(),
-                            enabled,
-                            revision,
-                        })
-                    }
-                    None => node
-                        .and_then(|n| self.start_failure_card(id, n))
-                        .map(|failure| HostStatus {
-                            state: Status::LaunchFailed,
-                            reason: failure.reason.into_owned(),
-                            enabled: if failure.blocked.is_none() {
-                                vec![Next::RetryLaunch, Next::RemoveFailed]
-                            } else {
-                                vec![]
-                            },
-                            revision,
-                        }),
-                };
                 view.update(cx, |view, cx| {
-                    view.configure_status_strip(self.locale, readonly, blocked, backfill, host, cx);
+                    view.configure_status_strip(
+                        self.locale,
+                        self.read_only.is_some(),
+                        blocked,
+                        backfill,
+                        status,
+                        cx,
+                    );
                     if covered {
                         view.dismiss_status_menu(window, cx);
                     }
@@ -24425,7 +23991,7 @@ impl Render for Workspace {
                 && !self.environment_unavailable(id)
                 && fork_failure.is_none()
                 && fork_progress.is_none()
-                && provider_banner.is_none()
+                && placeholder
                 && let Some(RecoveryState::Failed(error)) = self.recovery.get(id)
             {
                 let retry_id = id.clone();
@@ -24563,7 +24129,14 @@ impl Render for Workspace {
                         let action_bounds = action_bounds.clone();
                         move |children, _, _| action_bounds.borrow_mut().extend(children)
                     })
-                    .children(badge);
+                    .children(badge)
+                    .children(self.status_header(
+                        id,
+                        strip.clone(),
+                        conversation.clone(),
+                        window,
+                        cx,
+                    ));
                 if let Some(node) = node {
                     actions = actions.children(
                         card_header_actions(node, self.scene_membership_count() > 1)
@@ -24614,30 +24187,13 @@ impl Render for Workspace {
                         }),
                     ),
                 )
-                .when(!path_valid, |card| {
-                    card.child(
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .bg(rgb(0x2a1e17))
-                            .text_color(rgb(0xe4aa78))
-                            .text_size(px(11.))
-                            .line_height(px(15.4))
-                            .child(self.workspace_path_unavailable()),
-                    )
-                })
                 .children(self.render_card_egress(id, cx))
                 .children(node.and_then(|node| {
                     self.render_handoff_source(id, node, &action_bounds, window, cx)
                 }))
                 .children(in_split.then(|| self.render_live_teammates(id)).flatten())
-                .children(provider_banner.filter(|_| !conversation_active).map(|banner| {
-                    self.render_provider_restore_banner(id, banner, &action_bounds, cx)
-                }))
                 .children(
-                    (!conversation_active
+                    (placeholder
                         && terminal.is_some()
                         && self.read_only.is_none()
                         && fork_failure.is_none()
@@ -24650,21 +24206,6 @@ impl Render for Workspace {
                     })
                     .flatten(),
                 )
-                .children(
-                    (!conversation_active
-                        && terminal.is_some()
-                        && !restore_hidden
-                        && fork_failure.is_none()
-                        && fork_progress.is_none()
-                        && !self.is_deferred(id)
-                        && self.read_only.is_none()
-                        && !has_water
-                        && body_loading.is_none()
-                        && !matches!(self.conversation.switch_status.get(id), Some(SwitchStatus::BackfillFailed)))
-                    .then(|| self.render_history_gap_notice(id, &action_bounds, window, cx))
-                    .flatten(),
-                )
-                .children((!conversation_active).then(|| self.render_conversation_switch_status(id, &action_bounds, cx)).flatten())
                 .child(if let Some(view) = conversation {
                     if !in_split {
                         self.carousel_mounted_conversations.insert(id.clone());
@@ -24756,7 +24297,18 @@ impl Render for Workspace {
                     body
                 })
             };
-            let card = card.children(water.filter(|_| !conversation_active));
+            let card = card
+                .when_some(strip.clone(), |card, t| {
+                    card.capture_key_down(move |e, w, c| {
+                        TerminalStrip::keyboard_entry(t.clone(), e, w, c)
+                    })
+                })
+                .children(strip.map(|t| {
+                    div().relative().flex_none().child(t).children(
+                        workspace_wiring::wiring_probe_bounds(format!("terminal-strip-{id}")),
+                    )
+                }))
+                .children(water.filter(|_| !conversation_active));
             #[cfg(all(test, debug_assertions))]
             let card = card.children(card_focus_tests::left_card_paint_probe(id));
             let card = card.when(!compact && !skin.is_custom, |card| {
@@ -29579,6 +29131,7 @@ mod conversation_workspace_tests {
                         card_id: card.into(),
                         update: ConversationUpdate::SwitchFailed(SwitchError::RolledBack {
                             new_engine: "终端未能启动".into(),
+                            stopped_tasks: false,
                         }),
                     },
                 },
@@ -29608,6 +29161,19 @@ mod conversation_workspace_tests {
                 Some("切换失败，已回到会话界面")
             );
             assert!(workspace.task_toast_error);
+            assert!(workspace.host_status(card, workspace.graph_node(card).unwrap(), false).is_none());
+            workspace.apply(BridgeEvent::Runtime {
+                generation: 0,
+                event: Event::Conversation {
+                    card_id: card.into(),
+                    update: ConversationUpdate::SwitchFailed(SwitchError::RolledBack {
+                        new_engine: "terminal".into(), stopped_tasks: true,
+                    }),
+                },
+            }, window, cx);
+            let hint=workspace.host_status(card, workspace.graph_node(card).unwrap(), false).unwrap();
+            assert_eq!(hint.state, CardStatus::TasksStopped);
+            assert!(!workspace.conversation.blocks_input(card));
         })
         .unwrap();
     }

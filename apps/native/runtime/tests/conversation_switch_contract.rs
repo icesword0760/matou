@@ -318,7 +318,7 @@ fn background_only_requires_confirmation_and_old_timeout_blocks_target() -> Resu
     fixture.action(ConversationAction::RetrySwitchCleanup);
     assert!(matches!(
         fixture_failure(&mut fixture)?,
-        SwitchError::RolledBack { .. }
+        SwitchError::RolledBack { stopped_tasks: true, .. }
     ));
     assert_eq!(fixture.terminal_starts(), 0);
     assert_eq!(fixture.active_writers(), (false, true));
@@ -1077,7 +1077,7 @@ fn dsh_switch_to_terminal_identity_timeout_stops_terminal_and_rolls_back_cleanly
     assert!(
         matches!(
             &error,
-            SwitchError::RolledBack { new_engine }
+            SwitchError::RolledBack { new_engine, stopped_tasks: false }
                 if new_engine.contains("confirm the saved session identity")
         ),
         "expected RolledBack with identity timeout reason, got {error:?}"

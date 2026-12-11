@@ -33,6 +33,8 @@ pub enum SwitchError {
     StopUnconfirmed,
     RolledBack {
         new_engine: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped_tasks: bool,
     },
     RecoveryFailed {
         old_engine: String,

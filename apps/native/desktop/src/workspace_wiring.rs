@@ -2049,6 +2049,22 @@ impl Workspace {
         }
     }
 
+    pub(super) fn detached_scene_id(&self, id: &str) -> Option<&str> {
+        Some(
+            self.wiring
+                .detached
+                .for_session(id)?
+                .mount
+                .scene_id
+                .as_str(),
+        )
+    }
+
+    pub(super) fn detached_workspace(&self, id: &str) -> Option<&HierarchyWorkspace> {
+        let card = self.wiring.children.get(id)?;
+        self.workspaces.iter().find(|ws| ws.id == card.workspace_id)
+    }
+
     pub(super) fn detached_path_invalid(&self, id: &str) -> Option<bool> {
         self.wiring
             .children
@@ -2131,7 +2147,12 @@ impl Workspace {
         }
     }
 
-    fn return_detached_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn return_detached_card(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_detached(id, true, window, cx);
     }
 
@@ -2546,12 +2567,45 @@ impl Workspace {
         None
     }
 
+    pub(super) fn card_egress_view(
+        &self,
+        id: &str,
+    ) -> Option<matou_native_desktop::egress_panel::EgressBannerView> {
+        self.wiring
+            .banners
+            .get(id)?
+            .view(self.locale, self.motion_clock.elapsed())
+    }
+    pub(super) fn apply_strip_egress(
+        &mut self,
+        id: &str,
+        request_override: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if let Some(button) = self
+            .card_egress_view(id)
+            .and_then(|v| {
+                if request_override {
+                    v.override_button
+                } else {
+                    v.recheck
+                }
+            })
+            .filter(|b| b.enabled)
+        {
+            self.egress_action(Some(id), button.action, w, c);
+        }
+    }
     pub(super) fn render_card_egress(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
         let view = self
             .wiring
             .banners
             .get(id)?
             .view(self.locale, self.motion_clock.elapsed())?;
+        if !view.resumed && view.confirm.is_none() {
+            return None;
+        }
         Some(
             div()
                 .relative()
@@ -4158,16 +4212,36 @@ impl Render for DetachedCardView {
                         let environment = owner.hud_node(&self.session_id).and_then(|node| {
                             owner.environment_card_overlay(&self.session_id, node, window, cx)
                         });
-                        (hud, permissions, instructions, wiring, environment)
+                        let id = &self.session_id;
+                        let status = owner
+                            .hud_node(id)
+                            .and_then(|n| owner.host_status(id, n, true));
+                        let strip = owner.terminal_strip(id, status, Some(self.main), window, cx);
+                        let header = owner.status_header(id, strip.clone(), None, window, cx);
+                        let egress = owner.render_card_egress(id, cx);
+                        (
+                            hud,
+                            permissions,
+                            instructions,
+                            wiring,
+                            environment,
+                            strip,
+                            header,
+                            egress,
+                        )
                     })
                     .ok()
             })
             .flatten();
-        let (hud, environment) = match hud {
-            Some((hud, permissions, instructions, wiring, environment)) => {
-                (Some((hud, permissions, instructions, wiring)), environment)
-            }
-            None => (None, None),
+        let (hud, environment, strip, header, egress) = match hud {
+            Some((hud, permissions, instructions, wiring, environment, strip, header, egress)) => (
+                Some((hud, permissions, instructions, wiring)),
+                environment,
+                strip,
+                header,
+                egress,
+            ),
+            None => (None, None, None, None, None),
         };
         let target = self.session_id.clone();
         let owner = self.owner.clone();
@@ -4211,6 +4285,7 @@ impl Render for DetachedCardView {
                                 &presentation.skin,
                             )
                         }),
+                        header.map(|h| h.into_any_element()),
                         move |action, _, cx| {
                             if action == DetachedWindowAction::ReturnToMain {
                                 let owner = owner.clone();
@@ -4226,6 +4301,7 @@ impl Render for DetachedCardView {
                         },
                     )),
             )
+            .children(egress)
             .child(
                 div()
                     .id("detached-terminal-body")
@@ -4246,7 +4322,18 @@ impl Render for DetachedCardView {
                     )
                     .child(self.terminal.clone())
                     .children(environment),
-            );
+            )
+            .when_some(strip.clone(), |root, t| {
+                root.capture_key_down(move |e, w, c| {
+                    matou_native_desktop::card_status_strip::TerminalStrip::keyboard_entry(
+                        t.clone(),
+                        e,
+                        w,
+                        c,
+                    )
+                })
+            })
+            .children(strip);
         if let Some((hud, permissions, instructions, wiring)) = hud {
             root = root
                 .child(hud)

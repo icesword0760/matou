@@ -1,223 +1,8 @@
-use crate::{
-    card_context_menu::{CardMenu, CardMenuEvent, CardMenuItem, card_context_menu_with_selection},
-    conversation_view::ConversationView,
-    skin_engine::SurfaceRolePalette,
-};
+pub(crate) use crate::card_status_strip::*;
+use crate::{conversation_view::ConversationView, skin_engine::SurfaceRolePalette};
 use gpui::{prelude::*, *};
-use gpui_component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
-};
+#[cfg(test)]
 use matou_native_core::sessions::InterfaceLocale;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConversationStateView {
-    LoadingHistory,
-    UnsupportedTarget,
-    NetworkInterrupted,
-    StopUnconfirmed,
-    SwitchStopUnconfirmed,
-    RecoveryFailed,
-    SwitchRecoveryFailed,
-    BackfillFailed,
-    ProviderRestoring,
-    ProviderFailed,
-    LaunchFailed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusAction {
-    LoadedHistory,
-    History,
-    BackfillHistory,
-    Settings,
-    Restore,
-    RetryRecovery,
-    RestoreConversation,
-    RetryCleanup,
-    RetryTerminal,
-    Details,
-    RetryProvider,
-    FreshCli,
-    RetryLaunch,
-    RemoveFailed,
-}
-
-impl Next {
-    fn label(self, locale: InterfaceLocale) -> &'static str {
-        use Next::*;
-        let (zh, en) = match self {
-            LoadedHistory => ("查看已加载历史", "View loaded history"),
-            History => ("查看历史", "View history"),
-            BackfillHistory => ("在会话界面查看完整历史", "View full conversation history"),
-            Settings => ("打开设置", "Open settings"),
-            Restore => ("手动恢复", "Restore"),
-            RetryRecovery => ("重试恢复", "Retry recovery"),
-            RestoreConversation => ("恢复会话", "Restore conversation"),
-            RetryCleanup => ("重试清理", "Retry cleanup"),
-            RetryTerminal => ("重试切回终端", "Retry terminal switch"),
-            Details => ("详情", "Details"),
-            RetryProvider => ("重试恢复", "Retry recovery"),
-            FreshCli => ("新开 CLI", "Start fresh CLI"),
-            RetryLaunch => ("重试启动", "Retry launch"),
-            RemoveFailed => ("移除失败会话", "Remove failed session"),
-        };
-        locale.text(zh, en)
-    }
-}
-
-pub(super) use StatusAction as Next;
-
-enum Severity {
-    Progress,
-    Warning,
-    Failure,
-}
-struct Copy {
-    title: &'static str,
-    reason: &'static str,
-    actions: &'static [Next],
-    severity: Severity,
-}
-
-impl ConversationStateView {
-    fn copy(self, l: InterfaceLocale) -> Copy {
-        use Next::*;
-        use Severity::*;
-        let (title, reason, actions, severity): (_, _, &'static [Next], _) = match self {
-            Self::LoadingHistory => (
-                l.text("正在准备会话", "Preparing session"),
-                l.text("正在加载，可以继续编辑草稿。", "Loading. You can keep editing your draft."),
-                &[LoadedHistory],
-                Progress,
-            ),
-            Self::UnsupportedTarget => (
-                l.text("当前目标不支持", "Unsupported target"),
-                l.text("可在会话卡片设置里切回终端。", "Switch to the terminal in card settings."),
-                &[Settings, History],
-                Warning,
-            ),
-            Self::NetworkInterrupted => (
-                l.text("连接断开", "Disconnected"),
-                l.text("草稿已保留。检查连接后可以手动恢复。", "Your draft was kept. Check the connection and restore the session."),
-                &[Restore, History],
-                Failure,
-            ),
-            Self::StopUnconfirmed => (
-                l.text("停止尚未确认", "Stop unconfirmed"),
-                l.text("等待停止确认，暂时无法发送。", "Sending is paused until the stop is confirmed."),
-                &[History],
-                Warning,
-            ),
-            Self::SwitchStopUnconfirmed => (
-                l.text("停止尚未确认", "Stop unconfirmed"),
-                l.text("切换未完成，可重试清理。", "The switch is incomplete. Retry cleanup to continue."),
-                &[RetryCleanup, History],
-                Warning,
-            ),
-            Self::RecoveryFailed => (
-                l.text("会话恢复失败", "Recovery failed"),
-                l.text("草稿和已收到的对话仍可查看。", "Your draft and received messages are still available."),
-                &[RetryRecovery, History],
-                Failure,
-            ),
-            Self::SwitchRecoveryFailed => (
-                l.text("会话恢复失败", "Recovery failed"),
-                l.text("终端未就绪或身份未确认。可以恢复会话或重试切回终端。", "The terminal or its identity was not ready. Restore the conversation or retry the switch."),
-                &[RestoreConversation, RetryTerminal, History],
-                Failure,
-            ),
-            Self::LaunchFailed => (
-                l.text("会话启动失败", "Launch failed"),
-                l.text("可以重试启动或移除失败会话。", "Retry the launch or remove the failed session."),
-                &[RetryLaunch, RemoveFailed],
-                Failure,
-            ),
-            Self::ProviderFailed => (
-                l.text("服务恢复失败", "Provider restore failed"),
-                l.text("可重试恢复或新开 CLI。", "Retry recovery or start a fresh CLI."),
-                &[RetryProvider, FreshCli],
-                Warning,
-            ),
-            Self::ProviderRestoring => (
-                l.text("正在恢复会话", "Restoring session"),
-                l.text("等待服务确认。", "Waiting for the provider."),
-                &[],
-                Progress,
-            ),
-            Self::BackfillFailed => (
-                l.text("部分历史未写回", "History partly restored"),
-                l.text("可在会话历史中查看已保存的内容。", "View saved messages in conversation history."),
-                &[BackfillHistory],
-                Warning,
-            ),
-        };
-        Copy {
-            title,
-            reason,
-            actions,
-            severity,
-        }
-    }
-}
-
-#[derive(PartialEq, Eq)]
-pub struct HostStatus {
-    pub state: ConversationStateView,
-    pub reason: String,
-    pub enabled: Vec<StatusAction>,
-    pub revision: Option<u64>,
-}
-pub(super) struct StripControls {
-    state: Option<ConversationStateView>,
-    attempt: Option<u64>,
-    expanded: bool,
-    menu: Option<(Point<Pixels>, usize)>,
-    focus: FocusHandle,
-    previous: Option<FocusHandle>,
-}
-impl StripControls {
-    pub(super) fn new(cx: &mut App) -> Self {
-        Self {
-            state: None,
-            attempt: None,
-            expanded: false,
-            menu: None,
-            focus: cx.focus_handle(),
-            previous: None,
-        }
-    }
-    pub(super) fn dismiss(&mut self, window: &mut Window) -> bool {
-        if self.menu.is_none() {
-            return false;
-        }
-        self.close(window);
-        true
-    }
-
-    fn close(&mut self, window: &mut Window) {
-        self.menu = None;
-        if let Some(focus) = self.previous.take() {
-            if self.focus.is_focused(window) {
-                window.focus(&focus);
-            }
-        }
-    }
-    pub(super) fn sync(
-        &mut self,
-        state: Option<ConversationStateView>,
-        attempt: Option<u64>,
-        window: &mut Window,
-    ) {
-        if self.state != state || self.attempt != attempt {
-            self.attempt = attempt;
-            self.close(window);
-            self.expanded = false;
-            self.state = state;
-        }
-    }
-}
-
 fn available(action: Next, view: &ConversationView) -> bool {
     use Next::*;
     match action {
@@ -225,15 +10,16 @@ fn available(action: Next, view: &ConversationView) -> bool {
         LoadedHistory => {
             !view.history_open && (view.send_action.is_some() || !view.timeline.items().is_empty())
         }
-        Details => true,
+        Details | PathHelp => true,
         _ if view.strip_read_only => false,
-        RetryLaunch | RemoveFailed | RetryProvider | FreshCli => {
+        Recheck | Continue | RetryLaunch | RemoveFailed | RetryProvider | FreshCli => {
             view.strip_commands.is_some()
                 && view
                     .host_status
                     .as_ref()
                     .is_some_and(|s| s.enabled.contains(&action))
         }
+        FullHistory | Records | CloseNotice | RetrySurface => false,
         Settings => view.open_settings.is_some(),
         RetryTerminal | RetryCleanup => view.send_action.is_some(),
         Restore | RetryRecovery | RestoreConversation => {
@@ -271,11 +57,13 @@ fn act(
                 view.state_surface = None;
             }
         }
-        RetryLaunch | RemoveFailed | RetryProvider | FreshCli => {
+        Recheck | Continue | RetryLaunch | RemoveFailed | RetryProvider | FreshCli => {
             if let Some(send) = &view.strip_commands {
                 send(next, window, cx);
             }
         }
+        PathHelp => view.strip.expanded = true,
+        FullHistory | Records | CloseNotice | RetrySurface => return,
         Details => view.strip.expanded = !view.strip.expanded,
     }
     cx.notify();
@@ -306,6 +94,7 @@ pub(super) fn render(
     let primary = actions.next();
     let more: Vec<_> = actions.chain([(Next::Details, true)]).collect();
     StatusStrip {
+        detached: false,
         state,
         locale,
         reason,
@@ -324,216 +113,6 @@ pub(super) fn render(
     )
 }
 
-/// The host resolves commands and their availability. The strip owns only
-/// appearance, its disclosure and the keyboard interaction of its menu.
-struct StatusStrip {
-    state: ConversationStateView,
-    locale: InterfaceLocale,
-    reason: String,
-    primary: Option<(Next, bool)>,
-    more: Vec<(Next, bool)>,
-    history_in_details: bool,
-}
-
-impl StatusStrip {
-    fn render<V: 'static>(
-        self,
-        skin: &crate::skin_engine::ResolvedSkin,
-        colors: SurfaceRolePalette,
-        controls: &StripControls,
-        strip: fn(&mut V) -> &mut StripControls,
-        act: fn(Next, &mut V, &mut Window, &mut Context<V>),
-        window: &Window,
-        cx: &mut Context<V>,
-    ) -> Div {
-        let Self {
-            state,
-            locale,
-            reason,
-            primary,
-            more,
-            history_in_details,
-        } = self;
-        let copy = state.copy(locale);
-        let dot = match copy.severity {
-            Severity::Progress => colors.muted,
-            Severity::Warning => colors.warning,
-            Severity::Failure => colors.danger,
-        };
-        let overlay = controls.menu.and_then(|(origin, idx)| {
-            let viewport = window.viewport_size();
-            let owner = cx.weak_entity();
-            let menu = CardMenu::actions(
-                more.iter()
-                    .map(|(a, enabled)| CardMenuItem {
-                        action: *a,
-                        label: a.label(locale).into(),
-                        disabled_reason: (!enabled).then(|| {
-                            locale
-                                .text("当前不可用", "Currently unavailable")
-                                .to_owned()
-                        }),
-                        show_readiness_hint: false,
-                        danger: *a == Next::RemoveFailed,
-                    })
-                    .collect(),
-            );
-            let panel = card_context_menu_with_selection(
-                &menu,
-                origin,
-                viewport,
-                &controls.focus,
-                !skin.card_header_is_dark(),
-                Some(idx),
-                Some(skin),
-                move |event, window, cx| {
-                    let _ = owner.update(cx, |view, cx| {
-                        strip(view).close(window);
-                        if strip(view).state == Some(state)
-                            && let CardMenuEvent::Activate(action) = event
-                        {
-                            act(action, view, window, cx);
-                        }
-                        cx.notify();
-                    });
-                },
-            )?;
-            let items = more.clone();
-            Some(deferred(
-                anchored().position(point(px(0.), px(0.))).child(
-                    div()
-                        .id("card-status-menu")
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, c| {
-                            let Some((_, index)) = strip(v).menu.as_mut() else {
-                                return;
-                            };
-                            match e.keystroke.key.as_str() {
-                                "down" | "tab" if !e.keystroke.modifiers.shift => {
-                                    *index = (*index + 1) % items.len()
-                                }
-                                "up" | "tab" => *index = (*index + items.len() - 1) % items.len(),
-                                "enter" => {
-                                    let (a, enabled) = items[(*index).min(items.len() - 1)];
-                                    if !enabled {
-                                        c.stop_propagation();
-                                        return;
-                                    }
-                                    strip(v).close(w);
-                                    act(a, v, w, c);
-                                }
-                                _ => return,
-                            }
-                            c.stop_propagation();
-                            c.notify();
-                        }))
-                        .child(panel),
-                ),
-            ))
-        });
-        let expanded = controls.expanded;
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(if expanded { 25. } else { 30. }))
-            .min_w_0()
-            .child(div().flex_none().size(px(7.)).rounded_full().bg(rgba(dot)))
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .child(copy.title),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "card-status-summary".into())
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgba(colors.muted))
-                    .when(!expanded, |d| d.child(reason.clone())),
-            )
-            .children(primary.map(|(a, enabled)| {
-                Button::new(("card-status-primary", cx.entity_id()))
-                    .debug_selector(|| "card-status-primary".into())
-                    .disabled(!enabled)
-                    .small()
-                    .ghost()
-                    .h(px(24.))
-                    .label(a.label(locale))
-                    .on_click(cx.listener(move |v, _, w, c| act(a, v, w, c)))
-            }))
-            .child(
-                Button::new(("card-status-more", cx.entity_id()))
-                    .debug_selector(|| "card-status-more".into())
-                    .small()
-                    .ghost()
-                    .h(px(24.))
-                    .label(locale.text("更多 ▾", "More ▾"))
-                    .on_click(cx.listener(move |v, e: &ClickEvent, w, c| {
-                        let controls = strip(v);
-                        controls.previous = w.focused(c);
-                        controls.menu = Some((e.position(), 0));
-                        w.focus(&controls.focus);
-                        c.notify();
-                    })),
-            );
-        div()
-            .debug_selector(|| "card-status-strip".into())
-            .flex_none()
-            .min_w_0()
-            .px(px(10.))
-            .h(px(if expanded { 44. } else { 32. }))
-            .border_t_1()
-            .border_color(rgba(colors.border))
-            .text_color(rgba(
-                crate::conversation_style::ConversationStyle::resolve(skin).secondary,
-            ))
-            .child(row)
-            .when(expanded, |d| {
-                let full_reason = reason.clone();
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .id("card-status-details")
-                                .debug_selector(|| "card-status-details".into())
-                                .tooltip(move |w, c| {
-                                    gpui_component::tooltip::Tooltip::new(full_reason.clone())
-                                        .build(w, c)
-                                })
-                                .truncate()
-                                .line_height(px(16.))
-                                .text_size(px(12.))
-                                .text_color(rgba(colors.muted))
-                                .child(reason.clone()),
-                        )
-                        .when(history_in_details, |row| {
-                            row.child(
-                                Button::new(("card-status-detail-history", cx.entity_id()))
-                                    .small()
-                                    .ghost()
-                                    .h(px(17.))
-                                    .label(Next::History.label(locale))
-                                    .on_click(
-                                        cx.listener(move |v, _, w, c| act(Next::History, v, w, c)),
-                                    ),
-                            )
-                        }),
-                )
-            })
-            .children(overlay)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

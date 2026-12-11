@@ -1033,7 +1033,7 @@ pub(super) async fn verify(cx: &mut AsyncApp, root: PathBuf) {
         })
         .await;
     let real_recheck = fixture.reply(cx, "egressRecheckResult").await;
-    assert!(draw(fixture.window.into(), cx).contains_key(&format!("egress-banner-{source}")));
+    assert!(draw(fixture.window.into(), cx).contains_key(&format!("terminal-strip-{source}")));
     assert_eq!(
         fixture
             .replies
@@ -1490,7 +1490,7 @@ async fn verify_antigravity(
             let node = view.graph_node(&target)?;
             matches!(
                 view.provider_restore_banner(&target, node),
-                Some(ProviderRestoreBanner::Restoring { .. })
+                Some(ProviderRestoreBanner::Restoring)
             )
             .then_some(())
         })

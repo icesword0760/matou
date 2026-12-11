@@ -9,6 +9,7 @@ mod conversation_cards;
 mod conversation_input;
 mod conversation_skin;
 mod conversation_style;
+pub mod card_status_strip;
 mod conversation_states;
 pub mod conversation_view;
 pub mod conversation_wiring;

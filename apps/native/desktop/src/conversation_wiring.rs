@@ -33,6 +33,7 @@ pub enum SwitchStatus {
     InProgress,
     Failed(SwitchError),
     BackfillFailed,
+    TasksStopped(std::time::Instant),
 }
 
 impl ConversationWiring {
@@ -236,6 +237,7 @@ mod tests {
             (
                 Some(SwitchStatus::Failed(SwitchError::RolledBack {
                     new_engine: "terminal".into(),
+                    stopped_tasks: false,
                 })),
                 false,
             ),

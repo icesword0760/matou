@@ -35,7 +35,7 @@ use crate::{
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
 
-pub use crate::conversation_states::{ConversationStateView, HostStatus, StatusAction};
+pub use crate::card_status_strip::{ConversationStateView, HostStatus, StatusAction};
 
 mod replay;
 use replay::{HistorySurface, ReplayTimeline, RowAnchor};
@@ -204,6 +204,14 @@ impl ConversationView {
         }
     }
 
+    pub fn has_strip(&self) -> bool {
+        self.displayed_state().is_some()
+    }
+    pub fn open_status_menu(&mut self, p: Point<Pixels>, w: &mut Window, c: &mut Context<Self>) {
+        self.strip.open(p, true, w, c);
+        c.notify();
+    }
+
     pub fn dismiss_status_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.strip.dismiss(window) {
             cx.notify();
@@ -351,13 +359,15 @@ impl ConversationView {
         if self.strip_blocked {
             return None;
         }
-        if self.host_status.as_ref().is_some_and(|s| s.state == ConversationStateView::ProviderRestoring) {
-            return Some(ConversationStateView::ProviderRestoring);
+        if let Some(host) = &self.host_status
+            && matches!(host.state, ConversationStateView::ProviderRestoring | ConversationStateView::PathUnavailable | ConversationStateView::EgressPaused)
+        {
+            return Some(host.state);
         }
         if self.retrying || self.switch_in_progress {
             return Some(ConversationStateView::LoadingHistory);
         }
-        if let Some(status) = &self.host_status {
+        if let Some(status) = self.host_status.as_ref().filter(|s| s.state != ConversationStateView::TasksStopped) {
             return Some(status.state);
         }
         if self.state_surface == Some(ConversationStateView::UnsupportedTarget) {
@@ -374,7 +384,7 @@ impl ConversationView {
             EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
             _ => self.state_surface.or(self
                 .backfill_failed
-                .then_some(ConversationStateView::BackfillFailed)),
+                .then_some(ConversationStateView::BackfillFailed)).or_else(|| self.host_status.as_ref().map(|s| s.state)),
         }
     }
 

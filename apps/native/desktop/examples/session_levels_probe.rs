@@ -1857,38 +1857,20 @@ mod workspace {
                 .expect("visible provider restore banner");
             assert!(self.start_failure_card(id, node).is_none());
             match (banner, reason) {
-                (ProviderRestoreBanner::Restoring { title }, None) => {
-                    assert_eq!(title, "正在恢复 Claude Code 会话…");
-                    println!("{title} | generic startup failure hidden");
-                }
+                (ProviderRestoreBanner::Restoring, None) => {}
                 (
                     ProviderRestoreBanner::Failed {
-                        title,
                         reason,
-                        retry,
-                        fresh,
-                        stack_text: false,
                         pending: busy,
                         retry_blocked,
                         fresh_blocked,
                     },
-                    Some(expected_reason),
+                    Some(expected),
                 ) => {
-                    assert_eq!(title, "Claude Code 恢复失败");
-                    assert_eq!(reason, expected_reason);
-                    assert_eq!(
-                        retry,
-                        if pending {
-                            "正在恢复…"
-                        } else {
-                            "重试恢复"
-                        }
-                    );
-                    assert_eq!(fresh, "新开 Claude Code");
+                    assert_eq!(reason, expected);
                     assert_eq!(busy, pending);
                     assert_eq!([retry_blocked, fresh_blocked], blocked);
                     assert!(!self.recovery_water_needed(id, node));
-                    println!("{title} | {reason} | {retry} | {fresh} | busy={busy} | {blocked:?}");
                 }
                 _ => panic!("unexpected provider restore banner"),
             }
@@ -2001,13 +1983,28 @@ mod workspace {
             self.assert_no_provider_restore(id);
         }
 
-        pub(super) fn focus_provider_restore_button(
-            &self,
+        pub(super) fn probe_status_has_records(&self, id: &str) -> bool {
+            self.graph_node(id).and_then(card_history_provider) == Some("claude-code")
+        }
+
+        pub(super) fn probe_stale_provider_action(
+            &mut self,
             id: &str,
-            button: usize,
-            window: &mut Window,
+            fresh: bool,
+            w: &mut Window,
+            c: &mut Context<Self>,
         ) {
-            window.focus(&self.provider_restore_controls[id][button]);
+            use matou_native_desktop::card_status_strip::StatusAction;
+            self.dispatch_status_action(
+                id,
+                if fresh {
+                    StatusAction::FreshCli
+                } else {
+                    StatusAction::RetryProvider
+                },
+                w,
+                c,
+            );
         }
 
         pub(super) fn provider_restore_probe_theme(
@@ -4358,14 +4355,24 @@ mod probe {
                 })
                 .unwrap();
         };
-        let activate = |cx: &mut AsyncApp, button| {
-            window
-                .update(cx, |view, window, _| {
-                    view.focus_provider_restore_button(PEER, button, window);
+        let activate = |cx: &mut AsyncApp, index: usize| {
+            let position = AnyWindowHandle::from(window)
+                .update(cx, |_, w, c| {
+                    Workspace::header_action_position(&format!("status-recovery-{PEER}"), w, c)
                 })
                 .unwrap();
-            draw(window, cx);
+            click(window, cx, position);
+            if index == 1 {
+                press(window, cx, "down");
+            }
             press(window, cx, "enter");
+        };
+        let stale = |cx: &mut AsyncApp, fresh: bool| {
+            window
+                .update(cx, |v, w, c| {
+                    v.probe_stale_provider_action(PEER, fresh, w, c)
+                })
+                .unwrap()
         };
 
         fixture.set_provider_restore("failed", Some(BACKGROUND), 0);
@@ -4393,57 +4400,6 @@ mod probe {
         deliver(window, cx, fixture.graph_event());
         inspect(cx, Some(&reason), false, NO_BLOCK);
 
-        let reason_style = gpui::TextStyle {
-            font_family: ".AppleSystemUIFont".into(),
-            ..Default::default()
-        };
-        let ellipsis = window
-            .update(cx, |_, window, _| {
-                window.text_system().layout_line(
-                    "…",
-                    px(11.),
-                    &[reason_style.to_run("…".len())],
-                    None,
-                )
-            })
-            .unwrap();
-        let capture_reason = |window, cx: &mut AsyncApp| {
-            crate::ui_text::capture_restore_reason(&reason, || {
-                AnyWindowHandle::from(window)
-                    .update(cx, |_, window, cx| {
-                        Workspace::capture_render_bounds(window, cx)
-                    })
-                    .unwrap()
-            })
-        };
-        let assert_truncated =
-            |geometry: Option<crate::ui_text::TextGeometry>, width, case: &str| {
-                if width < ellipsis.width {
-                    assert!(
-                        geometry.is_none(),
-                        "{case}: reason must fit within {width:?}"
-                    );
-                } else {
-                    let geometry = geometry.expect("reason must paint when the ellipsis fits");
-                    assert!(geometry.layout.width <= width && geometry.layout.len < reason.len());
-                    let last_run = geometry.layout.runs.last().unwrap();
-                    assert_eq!(last_run.font_id, ellipsis.runs[0].font_id, "{case}");
-                    assert_eq!(
-                        last_run.glyphs.last().unwrap().id,
-                        ellipsis.runs[0].glyphs[0].id,
-                        "{case}: reason must end with an ellipsis"
-                    );
-                }
-            };
-        let (bounds, rendered_reason) = capture_reason(window, cx);
-        let reason_width = bounds[&format!("provider-restore-reason-{PEER}")]
-            .size
-            .width;
-        assert!(reason_width >= ellipsis.width);
-        assert_truncated(rendered_reason, reason_width, "900 pt window");
-        println!("Restore reason paints an ellipsis when there is room | width={reason_width:?}");
-        let [retry_position, fresh_position] = ["retry-provider-restore", "start-fresh-provider"]
-            .map(|key| bounds[&format!("{key}-{PEER}")].center());
         deliver(
             window,
             cx,
@@ -4454,7 +4410,7 @@ mod probe {
             },
         );
         inspect(cx, Some(&reason), false, [Some("当前终端仍在恢复"), None]);
-        click(window, cx, retry_position);
+        stale(cx, false);
         assert!(fixture.process(window, cx, &sink).is_empty());
         deliver(
             window,
@@ -4473,8 +4429,8 @@ mod probe {
             false,
             [Some("当前运行环境需要先恢复或交接"); 2],
         );
-        click(window, cx, retry_position);
-        click(window, cx, fresh_position);
+        stale(cx, false);
+        stale(cx, true);
         assert!(fixture.process(window, cx, &sink).is_empty());
         sink.read_only();
         inspect(
@@ -4488,11 +4444,11 @@ mod probe {
         deliver(window, cx, fixture.graph_event());
         inspect(cx, Some(&reason), false, NO_BLOCK);
 
-        click(window, cx, retry_position);
+        activate(cx, 0);
         // Dispatch both follow-up clicks before drawing so stale callbacks
         // also exercise the action handler's in-flight guard.
-        click(window, cx, retry_position);
-        click(window, cx, fresh_position);
+        stale(cx, false);
+        stale(cx, true);
         assert!(matches!(
             fixture.process(window, cx, &sink).as_slice(),
             [Command::RetryProviderRestore { session_id }] if session_id == PEER
@@ -4501,7 +4457,7 @@ mod probe {
             "RetryProviderRestore | session_id={PEER} | duplicate and competing clicks suppressed"
         );
         inspect(cx, Some(&reason), true, NO_BLOCK);
-        click(window, cx, fresh_position);
+        stale(cx, true);
         assert!(fixture.process(window, cx, &sink).is_empty());
         deliver(window, cx, fixture.graph_event());
         inspect(cx, Some(&reason), true, NO_BLOCK);
@@ -4512,7 +4468,7 @@ mod probe {
         deliver(window, cx, fixture.graph_event());
         inspect(cx, Some(&reason), false, NO_BLOCK);
         activate(cx, 1);
-        click(window, cx, retry_position);
+        stale(cx, false);
         assert!(matches!(
             fixture.process(window, cx, &sink).as_slice(),
             [Command::StartFreshProviderSession { session_id }] if session_id == PEER
@@ -4694,49 +4650,13 @@ mod probe {
                         view.provider_restore_probe_theme(dark, focused, cx)
                     })
                     .unwrap();
-                let (bounds, rendered_reason) = capture_reason(narrow, cx);
-                let [banner, title, reason, retry, fresh] = [
-                    "provider-restore-banner",
-                    "provider-restore-title",
-                    "provider-restore-reason",
-                    "retry-provider-restore",
-                    "start-fresh-provider",
-                ]
-                .map(|key| bounds[&format!("{key}-{PEER}")]);
-                let case = format!("{card_width} pt | focused={focused} | dark={dark}");
-                assert_eq!(banner.size.width, px(card_width), "{case}");
-                assert!(title.size.height > px(14.), "{case}: title did not wrap");
-                assert!(
-                    retry.top().max(fresh.top()) < retry.bottom().min(fresh.bottom())
-                        && retry.right() <= fresh.left(),
-                    "{case}: actions are not side by side: {retry:?}, {fresh:?}"
-                );
-                for part in [title, reason, retry, fresh] {
-                    assert!(
-                        part.left() >= banner.left()
-                            && part.right() <= banner.right()
-                            && part.top() >= banner.top()
-                            && part.bottom() <= banner.bottom(),
-                        "{case}: {part:?} escaped {banner:?}"
-                    );
-                }
-                assert!(
-                    title.right() <= reason.left() && reason.right() <= retry.left(),
-                    "{case}: text must stay to the left of the actions: {title:?}, {reason:?}, {retry:?}"
-                );
-                assert!(
-                    title.top() < retry.bottom() && retry.top() < title.bottom(),
-                    "{case}: actions moved to a different row from the title: {title:?}, {retry:?}"
-                );
-                assert!(
-                    reason.size.height <= px(14.),
-                    "{case}: reason wrapped: {reason:?}"
-                );
-                assert_truncated(rendered_reason, reason.size.width, &case);
-                println!(
-                    "Narrow restore layout | {case} | title={:?} | reason={:?}",
-                    title.size, reason.size,
-                );
+                let bounds = AnyWindowHandle::from(narrow)
+                    .update(cx, |_, w, c| Workspace::capture_render_bounds(w, c))
+                    .unwrap();
+                let strip = bounds[&format!("terminal-strip-{PEER}")];
+                assert_eq!(strip.size.width, px(card_width));
+                assert_eq!(strip.size.height, px(44.));
+                assert!(bounds.contains_key(&format!("status-recovery-{PEER}")));
             }
             narrow
                 .update(cx, |_, window, _| window.remove_window())
@@ -6008,37 +5928,42 @@ mod probe {
                 cx,
                 recovery(RecoveryState::Ready, Some(HistoryGapCode::MissingSegment)),
             );
-            let (labels, bounds) = paint(cx);
-            assert_text(&labels, "部分历史未能恢复");
-            let banner = bounds[&format!("history-gap-notice-{PEER}")];
+            let (_, bounds) = paint(cx);
+            let strip = bounds[&format!("terminal-strip-{PEER}")];
             let body = bounds[&format!("terminal-body-{PEER}")];
-            assert!(banner.bottom() <= body.top() + px(1.) && body.size.height > px(0.));
-            click(
-                window,
-                cx,
-                bounds[&format!("history-gap-details-{PEER}")].center(),
+            assert!(strip.top() >= body.bottom() - px(1.) && body.size.height > px(0.));
+            let header = || format!("status-recovery-{PEER}");
+            let select = |cx: &mut AsyncApp, index: usize| {
+                let point = paint(cx).1[&header()].center();
+                click(window, cx, point);
+                for _ in 0..index {
+                    press(window, cx, "down");
+                }
+                press(window, cx, "enter");
+            };
+            // The fixture's provider supports the records action before dismiss/details.
+            let supported = window
+                .update(cx, |v, _, _| v.probe_status_has_records(PEER))
+                .unwrap();
+            select(cx, usize::from(supported) + 1);
+            assert_eq!(
+                paint(cx).1[&format!("terminal-strip-{PEER}")].size.height,
+                px(44.)
             );
-            assert_text(&paint(cx).0, "部分终端记录文件缺失。");
-            let dismissal = paint(cx).1[&format!("history-gap-dismiss-{PEER}")].center();
-            click(window, cx, dismissal);
-            assert!(
-                !paint(cx)
-                    .1
-                    .contains_key(&format!("history-gap-notice-{PEER}"))
-            );
+            select(cx, usize::from(supported));
+            assert!(!paint(cx).1.contains_key(&header()));
             deliver(window, cx, recovery(RecoveryState::Ready, None));
             deliver(
                 window,
                 cx,
                 recovery(RecoveryState::Ready, Some(HistoryGapCode::CorruptSegment)),
             );
-            assert_text(&paint(cx).0, "部分历史未能恢复");
-            deliver(window, cx, recovery(RecoveryState::Ready, None));
-            assert!(
-                !paint(cx)
-                    .1
-                    .contains_key(&format!("history-gap-notice-{PEER}"))
+            assert_eq!(
+                paint(cx).1[&format!("terminal-strip-{PEER}")].size.height,
+                px(32.)
             );
+            deliver(window, cx, recovery(RecoveryState::Ready, None));
+            assert!(!paint(cx).1.contains_key(&header()));
 
             let fault = |retained_bytes| Event::StorageFault {
                 session_id: PEER.into(),

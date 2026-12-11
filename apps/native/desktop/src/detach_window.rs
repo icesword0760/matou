@@ -266,7 +266,7 @@ mod view {
         on_action: impl Fn(DetachedWindowAction, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
         detached_window_header_with_notification(
-            title, locale, status, light, None, None, None, on_action,
+            title, locale, status, light, None, None, None, None, on_action,
         )
     }
 
@@ -288,6 +288,7 @@ mod view {
             Some(maximized),
             None,
             None,
+            None,
             on_action,
         )
     }
@@ -300,6 +301,7 @@ mod view {
         maximized: Option<bool>,
         skin: Option<&crate::skin_engine::ResolvedSkin>,
         notification_badge: Option<gpui::AnyElement>,
+        status_menu: Option<gpui::AnyElement>,
         on_action: impl Fn(DetachedWindowAction, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
         let title: SharedString = title.into();
@@ -439,6 +441,7 @@ mod view {
                             .child(ui_text(status)),
                     ),
             )
+            .children(status_menu)
             .child(
                 div()
                     .id("detached-window-return")
