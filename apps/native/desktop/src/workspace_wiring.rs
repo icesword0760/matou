@@ -4215,7 +4215,8 @@ impl Render for DetachedCardView {
                         let id = &self.session_id;
                         let status = owner
                             .hud_node(id)
-                            .and_then(|n| owner.host_status(id, n, true));
+                            .map(|n| owner.host_statuses(id, n, true))
+                            .unwrap_or_default();
                         let strip = owner.terminal_strip(id, status, Some(self.main), window, cx);
                         let header = owner.status_header(id, strip.clone(), None, window, cx);
                         let egress = owner.render_card_egress(id, cx);

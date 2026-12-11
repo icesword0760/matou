@@ -97,12 +97,22 @@ pub struct CardMenuItem<A = CardMenuAction> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CardMenu<A = CardMenuAction> {
     pub items: Vec<CardMenuItem<A>>,
+    section: Option<usize>,
     opens_on_header: bool,
 }
 
 impl<A> CardMenu<A> {
     pub(crate) fn actions(items: Vec<CardMenuItem<A>>) -> Self {
-        Self { items, opens_on_header: true }
+        Self {
+            items,
+            section: None,
+            opens_on_header: true,
+        }
+    }
+
+    pub(crate) fn with_section(mut self, index: usize) -> Self {
+        self.section = (index > 0 && index < self.items.len()).then_some(index);
+        self
     }
 
     pub fn can_open(&self) -> bool {
@@ -220,6 +230,7 @@ pub fn resolve_card_menu(context: CardMenuContext<'_>, locale: InterfaceLocale) 
     }
     CardMenu {
         items,
+        section: None,
         // Stopped cards expose removal on their own header button.
         opens_on_header: context.presentation != CardPresentation::Archived
             && (blocked.is_none()
@@ -295,7 +306,12 @@ mod view {
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
         let width = MENU_WIDTH.min(viewport_width).max(0.);
-        let menu_height = card_menu_height(&menu.items);
+        let menu_height = card_menu_height(&menu.items)
+            + if menu.section.is_some() {
+                DANGER_TOP_GAP + MENU_BORDER
+            } else {
+                0.
+            };
         let rendered_height = menu_height.min(viewport_height).max(0.);
         let scrollable = menu_height > rendered_height;
         let origin = clamp_menu_origin(
@@ -341,6 +357,12 @@ mod view {
         }
         let menu_panel = menu_panel.children(menu.items.iter().enumerate().map(|(index, item)| {
             menu_row(index, item, colors, dark, handler.clone())
+                .when(menu.section == Some(index), |row| {
+                    row.mt(px(DANGER_TOP_GAP))
+                        .h(px(MENU_ITEM_HEIGHT + MENU_BORDER))
+                        .border_t_1()
+                        .border_color(colors.card_menu_border)
+                })
                 .when(selected == Some(index), |row| {
                     row.bg(colors.card_menu_hover)
                 })

@@ -5,6 +5,15 @@ use gpui::{prelude::*, *};
 use matou_native_core::sessions::InterfaceLocale;
 fn available(action: Next, view: &ConversationView) -> bool {
     use Next::*;
+    if !action.is_view_action()
+        && view.strip.inspected.is_some()
+        && view
+            .host_statuses
+            .first()
+            .is_some_and(|s| s.state.blocks_other_repairs())
+    {
+        return false;
+    }
     match action {
         History | BackfillHistory => !view.history_open,
         LoadedHistory => {
@@ -15,9 +24,9 @@ fn available(action: Next, view: &ConversationView) -> bool {
         Recheck | Continue | RetryLaunch | RemoveFailed | RetryProvider | FreshCli => {
             view.strip_commands.is_some()
                 && view
-                    .host_status
-                    .as_ref()
-                    .is_some_and(|s| s.enabled.contains(&action))
+                    .host_statuses
+                    .iter()
+                    .any(|s| s.enabled.contains(&action))
         }
         FullHistory | Records | CloseNotice | RetrySurface => false,
         Settings => view.open_settings.is_some(),
@@ -62,15 +71,17 @@ fn act(
                 send(next, window, cx);
             }
         }
+        PathHelp if view.strip.wrapped => view.strip.toggle_details(window, cx),
         PathHelp => view.strip.expanded = true,
         FullHistory | Records | CloseNotice | RetrySurface => return,
-        Details => view.strip.expanded = !view.strip.expanded,
+        Details => view.strip.toggle_details(window, cx),
     }
     cx.notify();
 }
 
 pub(super) fn render(
     state: ConversationStateView,
+    statuses: Vec<ConversationStateView>,
     colors: SurfaceRolePalette,
     view: &ConversationView,
     window: &Window,
@@ -79,9 +90,9 @@ pub(super) fn render(
     let locale = view.strip_locale;
     let copy = state.copy(locale);
     let reason = view
-        .host_status
-        .as_ref()
-        .filter(|s| s.state == state && !s.reason.is_empty())
+        .host_statuses
+        .iter()
+        .find(|s| s.state == state && !s.reason.is_empty())
         .map(|s| s.reason.as_str())
         .unwrap_or(copy.reason)
         .replace(['\n', '\r'], " ");
@@ -94,6 +105,7 @@ pub(super) fn render(
     let primary = actions.next();
     let more: Vec<_> = actions.chain([(Next::Details, true)]).collect();
     StatusStrip {
+        statuses,
         detached: false,
         state,
         locale,
@@ -118,6 +130,73 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn localized_actions_stay_visible_when_the_status_row_wraps() {
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 1), cx);
+            v.strip_locale = InterfaceLocale::English;
+            v.host_statuses.push(HostStatus {
+                state: ConversationStateView::PathUnavailable,
+                reason: "/review/workspace".into(),
+                enabled: vec![Next::PathHelp],
+                revision: None,
+            });
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+            host.update(&mut app, |v, _, c| {
+                v.strip_locale = locale;
+                c.notify();
+            })
+            .unwrap();
+            for width in [300., 360., 442., 580.] {
+                visual.simulate_resize(size(px(width), px(400.)));
+                visual.update(|w, c| w.draw(c).clear());
+                let strip = visual.debug_bounds("card-status-strip").unwrap();
+                let primary = visual.debug_bounds("card-status-primary").unwrap();
+                let more = visual.debug_bounds("card-status-more").unwrap();
+                assert!(
+                    primary.right() <= more.left()
+                        && more.right() <= strip.right()
+                        && primary.top() >= strip.top()
+                        && more.bottom() <= strip.bottom(),
+                    "{width}: primary={primary:?} more={more:?} strip={strip:?}"
+                );
+                assert!([px(32.), px(44.)].contains(&strip.size.height));
+                if width == 580. || (width == 360. && locale == InterfaceLocale::Chinese) {
+                    assert_eq!(strip.size.height, px(32.));
+                }
+                if width == 300. && locale == InterfaceLocale::English {
+                    assert_eq!(strip.size.height, px(44.));
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn clicking_empty_message_space_focuses_the_draft() {
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 1), cx);
+            v.engine = matou_native_runtime::conversation::EngineState::Ready {
+                idle: true,
+                waiting: false,
+                root_running: false,
+                background_tasks: 0,
+            };
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.update(|w, c| w.draw(c).clear());
+        visual.simulate_click(point(px(40.), px(40.)), Modifiers::none());
+        host.update(&mut app, |v, w, _| assert!(v.input.focus.is_focused(w)))
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn strip_menu_keyboard_expands_details_and_returns_to_the_input() {
         use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
         let mut app = TestAppContext::single();
@@ -129,7 +208,7 @@ mod tests {
             v
         });
         let mut visual = VisualTestContext::from_window(host.into(), &app);
-        visual.simulate_resize(size(px(370.), px(350.)));
+        visual.simulate_resize(size(px(485.), px(350.)));
         host.update(&mut app, |v, w, _| w.focus(&v.input.focus))
             .unwrap();
         visual.update(|w, c| w.draw(c).clear());
@@ -141,7 +220,7 @@ mod tests {
                 .unwrap()
                 .size
                 .width
-                < px(185.)
+                < px(300.)
         );
         host.update(&mut app, |v, w, _| assert!(v.input.focus.is_focused(w)))
             .unwrap();
@@ -215,12 +294,12 @@ mod tests {
                     );
                 }
             }
-            v.host_status = Some(HostStatus {
+            v.host_statuses = vec![HostStatus {
                 state: LaunchFailed,
                 reason: String::new(),
                 enabled: vec![RetryLaunch, RemoveFailed],
                 revision: None,
-            });
+            }];
             act(RetryLaunch, v, w, c);
             act(RemoveFailed, v, w, c);
             assert_eq!(

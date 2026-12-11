@@ -10871,12 +10871,12 @@ impl Workspace {
                     .is_some_and(|t| t.read(cx).contains_position(event.position))
             });
         if !horizontal {
-            let over_messages = !self.carousel_mounted_conversations.is_empty()
+            let over_conversation_scroll = !self.carousel_mounted_conversations.is_empty()
                 && hit.unwrap_or_else(|| self.carousel_hit(event.position, false))
                     .filter(|id| self.carousel_mounted_conversations.contains(id))
                     .and_then(|id| self.conversation_view(&id))
-                    .is_some_and(|view| view.read(cx).contains_message_position(event.position));
-            if over_terminal || over_messages {
+                    .is_some_and(|view| view.read(cx).owns_vertical_scroll_at(event.position));
+            if over_terminal || over_conversation_scroll {
                 return;
             }
         }
@@ -23937,11 +23937,12 @@ impl Render for Workspace {
                 .and_then(fork_progress_copy);
             let status = node
                 .filter(|_| !compact)
-                .and_then(|node| self.host_status(id, node, !conversation_active));
+                .map(|node| self.host_statuses(id, node, !conversation_active))
+                .unwrap_or_default();
             let placeholder = !conversation_active
                 && !self.first_frame_content.contains(id)
                 && self.read_only.is_none()
-                && status.as_ref().is_some_and(|host| {
+                && status.first().is_some_and(|host| {
                     matches!(
                         host.state,
                         CardStatus::LaunchFailed | CardStatus::TerminalRecoveryFailed
@@ -23951,7 +23952,11 @@ impl Render for Workspace {
                 .then(|| {
                     self.terminal_strip(
                         id,
-                        status.clone().filter(|_| !placeholder),
+                        if placeholder {
+                            Vec::new()
+                        } else {
+                            status.clone()
+                        },
                         None,
                         window,
                         cx,

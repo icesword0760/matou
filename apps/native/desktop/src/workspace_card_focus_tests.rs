@@ -3096,6 +3096,77 @@ fn card_header_actions_work_with_and_without_a_terminal_surface() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn vertical_wheel_reads_the_pending_request_inside_the_carousel() {
+    use matou_native_runtime::conversation::{
+        ApprovalOption, ApprovalOptionKind, ConversationEvent, EventEnvelope, EventMeta, ProviderId,
+    };
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, _) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let host = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    let mut visual = VisualTestContext::from_window(host.into(), &app);
+    visual.simulate_resize(size(px(952.), px(480.)));
+    host.update(&mut app, |workspace, window, cx| {
+        workspace.present_conversation_mode("a", super::ConversationMode::Conversation, window, cx);
+        workspace
+            .conversation_view("a")
+            .unwrap()
+            .update(cx, |view, cx| {
+                view.apply(
+                    EventEnvelope {
+                        meta: EventMeta {
+                            provider: ProviderId::Dsh,
+                            card_id: "a".into(),
+                            session_id: "session".into(),
+                            generation: 1,
+                            sequence: 1,
+                        },
+                        event: ConversationEvent::ApprovalRequested {
+                            request_id: "review".into(),
+                            tool: "read_file".into(),
+                            input: serde_json::json!({"path": "example.txt"}),
+                            options: vec![ApprovalOption {
+                                id: "deny".into(),
+                                kind: ApprovalOptionKind::Deny,
+                                label: "拒绝".into(),
+                            }],
+                            supports_updated_input: false,
+                        },
+                    },
+                    cx,
+                );
+            });
+    })
+    .unwrap();
+    draw_wheel_browsing_frame(&mut app, host, 1000);
+    let body = visual.debug_bounds("conversation-request-body").unwrap();
+    let carousel = host
+        .update(&mut app, |v, _, c| {
+            let scroll = &v.conversation_view("a").unwrap().read(c).request_scroll;
+            assert!(scroll.max_offset().height > px(0.));
+            assert_eq!(scroll.offset().y, px(0.));
+            v.carousel_scroll.offset()
+        })
+        .unwrap();
+    visual.simulate_mouse_move(body.center(), None, Modifiers::none());
+    wheel_at(&mut visual, body.center(), 0., -80.);
+    host.update(&mut app, |v, _, c| {
+        assert!(
+            v.conversation_view("a")
+                .unwrap()
+                .read(c)
+                .request_scroll
+                .offset()
+                .y
+                < px(0.)
+        );
+        assert_eq!(v.carousel_scroll.offset(), carousel);
+    })
+    .unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn vertical_wheel_scrolls_the_conversation_inside_the_carousel() {
     use matou_native_runtime::conversation::{
         ConversationEvent, EventEnvelope, EventMeta, ProviderId,
@@ -4171,6 +4242,49 @@ fn terminal_strip_tracks_each_card_and_dispatches_the_selected_command() {
             assert_eq!(state(v, "b").unwrap().enabled, vec![Action::CloseNotice]);
             v.dispatch_status_action("b", Action::CloseNotice, w, c);
             assert!(state(v, "b").is_none());
+        })
+        .unwrap();
+}
+
+#[test]
+fn terminal_more_can_inspect_and_dismiss_a_secondary_history_gap() {
+    use super::{HistoryGapCode, HistoryGapNotice, SwitchStatus};
+    let (_events, incoming) = async_channel::unbounded();
+    let (commands, _) = RuntimeCommands::recording_for_test();
+    let mut app = TestAppContext::single();
+    let window = add_wheel_browsing_window(&mut app, commands, incoming, "a", &[]);
+    let mut visual = VisualTestContext::from_window(window.into(), &app);
+    window
+        .update(&mut app, |v, _, c| {
+            v.conversation
+                .switch_status
+                .insert("a".into(), SwitchStatus::InProgress);
+            v.history_gap_notices.insert(
+                "a".into(),
+                HistoryGapNotice {
+                    code: HistoryGapCode::MissingSegment,
+                    dismissed: false,
+                },
+            );
+            c.notify();
+        })
+        .unwrap();
+    visual.update(|w, c| w.draw(c).clear());
+    let more = visual.debug_bounds("card-status-more").unwrap().center();
+    visual.simulate_click(more, Modifiers::none());
+    visual.simulate_keystrokes("down enter");
+    visual.update(|w, c| w.draw(c).clear());
+    assert!(visual.debug_bounds("card-status-details").is_some());
+    let more = visual.debug_bounds("card-status-more").unwrap().center();
+    visual.simulate_click(more, Modifiers::none());
+    visual.simulate_keystrokes("enter");
+    window
+        .update(&mut app, |v, _, _| {
+            assert!(v.history_gap_notices["a"].dismissed);
+            assert!(matches!(
+                v.conversation.switch_status.get("a"),
+                Some(SwitchStatus::InProgress)
+            ));
         })
         .unwrap();
 }

@@ -20,23 +20,18 @@ impl Workspace {
             });
         }).detach();
     }
-    pub(super) fn host_status(&self, id: &str, node: &Value, terminal: bool) -> Option<HostStatus> {
+    pub(super) fn host_statuses(&self, id: &str, node: &Value, terminal: bool) -> Vec<HostStatus> {
         let revision = node["providerSpawnRevision"].as_u64();
-        let status = |state, reason: String, mut enabled: Vec<Action>| {
-            if self.read_only.is_some() {
-                enabled.retain(|a| {
-                    matches!(
-                        a,
-                        Action::PathHelp
-                            | Action::History
-                            | Action::FullHistory
-                            | Action::Records
-                            | Action::BackfillHistory
-                            | Action::CloseNotice
-                    )
-                });
+        let mut statuses: Vec<HostStatus> = Vec::new();
+        let mut add = |state, reason: String, mut enabled: Vec<Action>| {
+            if self.read_only.is_some()
+                || statuses
+                    .first()
+                    .is_some_and(|s| s.state.blocks_other_repairs())
+            {
+                enabled.retain(|a| a.is_view_action());
             }
-            Some(HostStatus {
+            statuses.push(HostStatus {
                 state,
                 reason,
                 enabled,
@@ -59,7 +54,7 @@ impl Workspace {
                 .or_else(|| self.hierarchy.as_ref().and_then(|h| h.workspace.as_ref()))
                 .map(|ws| ws.root_directory.as_str())
                 .unwrap_or("");
-            return status(
+            add(
                 State::PathUnavailable,
                 format!("{} · {}", original, self.workspace_path_unavailable()),
                 vec![Action::PathHelp],
@@ -72,7 +67,7 @@ impl Workspace {
             || fork_progress_copy(node).is_some()
             || node["forkState"] == "failed"
         {
-            return None;
+            return statuses;
         }
         if let Some(v) = self
             .card_egress_view(id)
@@ -85,7 +80,7 @@ impl Workspace {
             if v.override_button.is_some_and(|b| b.enabled) {
                 enabled.push(Action::Continue);
             }
-            return status(State::EgressPaused, v.message, enabled);
+            add(State::EgressPaused, v.message, enabled);
         }
         let provider = self.provider_restore_banner(id, node);
         if matches!(
@@ -95,12 +90,13 @@ impl Workspace {
                     | ProviderRestoreBanner::Failed { pending: true, .. }
             )
         ) {
-            return status(State::ProviderRestoring, String::new(), vec![]);
+            add(State::ProviderRestoring, String::new(), vec![]);
         }
         if let Some(ProviderRestoreBanner::Failed {
             reason,
             retry_blocked,
             fresh_blocked,
+            pending: false,
             ..
         }) = provider
         {
@@ -111,10 +107,10 @@ impl Workspace {
             if fresh_blocked.is_none() {
                 enabled.push(Action::FreshCli);
             }
-            return status(State::ProviderFailed, reason.into(), enabled);
+            add(State::ProviderFailed, reason.into(), enabled);
         }
         if let Some(f) = self.start_failure_card(id, node) {
-            return status(
+            add(
                 State::LaunchFailed,
                 f.reason.into_owned(),
                 if f.blocked.is_none() {
@@ -129,13 +125,13 @@ impl Workspace {
             Some(SwitchStatus::TasksStopped(_))
         ) && !matches!(self.recovery.get(id), Some(RecoveryState::Failed(_)))
         {
-            return status(State::TasksStopped, String::new(), vec![]);
+            add(State::TasksStopped, String::new(), vec![]);
         }
         if !terminal {
-            return None;
+            return statuses;
         }
         if let Some(RecoveryState::Failed(reason)) = self.recovery.get(id) {
-            return status(
+            add(
                 State::TerminalRecoveryFailed,
                 reason.clone(),
                 vec![Action::RetrySurface],
@@ -143,24 +139,24 @@ impl Workspace {
         }
         match self.conversation.switch_status.get(id) {
             Some(SwitchStatus::Failed(e @ SwitchError::StopUnconfirmed)) => {
-                return status(
+                add(
                     State::SwitchStopUnconfirmed,
                     switch_error_message(e, self.locale).into(),
                     vec![Action::RetryCleanup, Action::History],
                 );
             }
             Some(SwitchStatus::Failed(e @ SwitchError::RecoveryFailed { .. })) => {
-                return status(
+                add(
                     State::TerminalSwitchFailed,
                     switch_error_message(e, self.locale).into(),
                     vec![Action::FullHistory],
                 );
             }
             Some(SwitchStatus::InProgress) => {
-                return status(State::Switching, String::new(), vec![]);
+                add(State::Switching, String::new(), vec![]);
             }
             Some(SwitchStatus::BackfillFailed) => {
-                return status(
+                add(
                     State::BackfillFailed,
                     String::new(),
                     vec![Action::BackfillHistory],
@@ -168,19 +164,27 @@ impl Workspace {
             }
             _ => {}
         }
-        let gap = self.history_gap_notices.get(id).filter(|g| !g.dismissed)?;
+        let Some(gap) = self.history_gap_notices.get(id).filter(|g| !g.dismissed) else {
+            return statuses;
+        };
         let mut actions = vec![Action::CloseNotice];
         if card_history_provider(node) == Some("claude-code") {
             actions.push(Action::Records);
         }
-        status(
+        add(
             match gap.code {
                 HistoryGapCode::MissingSegment => State::MissingHistory,
                 HistoryGapCode::CorruptSegment => State::CorruptHistory,
             },
             String::new(),
             actions,
-        )
+        );
+        statuses
+    }
+
+    #[cfg(test)]
+    pub(super) fn host_status(&self, id: &str, node: &Value, terminal: bool) -> Option<HostStatus> {
+        self.host_statuses(id, node, terminal).into_iter().next()
     }
 
     pub(super) fn dispatch_status_action(
@@ -194,8 +198,9 @@ impl Workspace {
             return;
         };
         if !self
-            .host_status(id, node, true)
-            .is_some_and(|h| h.enabled.contains(&a))
+            .host_statuses(id, node, true)
+            .iter()
+            .any(|h| h.enabled.contains(&a))
         {
             return;
         }
@@ -239,12 +244,12 @@ impl Workspace {
     pub(super) fn terminal_strip(
         &self,
         id: &str,
-        status: Option<HostStatus>,
+        status: Vec<HostStatus>,
         main: Option<AnyWindowHandle>,
         w: &mut Window,
         c: &mut Context<Self>,
     ) -> Option<Entity<TerminalStrip>> {
-        let visible = status.is_some();
+        let visible = !status.is_empty();
         let key = SharedString::from(format!("terminal-status-{id}"));
         let owner = c.weak_entity();
         let target = id.to_owned();

@@ -42,6 +42,39 @@ use replay::{HistorySurface, ReplayTimeline, RowAnchor};
 
 const TAIL_THRESHOLD: Pixels = px(24.);
 
+// Height of the card content (not the whole window). The thresholds are the
+// combined minimums of the timeline, request, one-line strip and composer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestSpace {
+    Normal,
+    OneMessageLine,
+    CompactHeader,
+    ScrollCard,
+}
+
+impl RequestSpace {
+    fn for_height(height: Pixels) -> Self {
+        if height >= px(355.) {
+            Self::Normal
+        } else if height >= px(343.) {
+            Self::OneMessageLine
+        } else if height >= px(323.) {
+            Self::CompactHeader
+        } else {
+            Self::ScrollCard
+        }
+    }
+
+    pub(super) fn body_minimum(self) -> f32 {
+        // In a short card the viewport includes the body's 12pt top padding.
+        if self == Self::Normal { 24. } else { 36. }
+    }
+
+    pub(super) fn compact_header(self) -> bool {
+        matches!(self, Self::CompactHeader | Self::ScrollCard)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FlowKind {
     Assistant,
@@ -86,6 +119,7 @@ pub struct ConversationView {
     pub(super) request_controls: HashMap<TimelineItemId, RequestControls>,
     pub(super) request_in_flight: Option<TimelineItemId>,
     pinned_request: Option<TimelineItemId>,
+    request_space: Option<RequestSpace>,
     pub(super) request_scroll: ScrollHandle,
     pub(super) request_focus: Option<TimelineItemId>,
     pub(super) usage: Option<(u64, u64)>,
@@ -109,7 +143,7 @@ pub struct ConversationView {
     latest_worker_event: Option<(u64, u64)>,
     pub open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) strip: conversation_states::StripControls,
-    pub(super) host_status: Option<conversation_states::HostStatus>,
+    pub(super) host_statuses: Vec<conversation_states::HostStatus>,
     pub(super) strip_commands: Option<std::rc::Rc<dyn Fn(StatusAction, &mut Window, &mut App)>>,
     pub(super) strip_locale: matou_native_core::sessions::InterfaceLocale,
     pub(super) strip_read_only: bool,
@@ -150,7 +184,7 @@ impl ConversationView {
             latest_worker_event: None,
             open_settings: None,
             strip: conversation_states::StripControls::new(cx),
-            host_status: None,
+            host_statuses: Vec::new(),
             strip_commands: None,
             strip_locale: Default::default(),
             strip_read_only: false,
@@ -172,6 +206,7 @@ impl ConversationView {
             request_controls: HashMap::new(),
             request_in_flight: None,
             pinned_request: None,
+            request_space: None,
             request_scroll: ScrollHandle::new(),
             request_focus: None,
             usage: None,
@@ -184,7 +219,7 @@ impl ConversationView {
         read_only: bool,
         blocked: bool,
         backfill: bool,
-        host: Option<HostStatus>,
+        host: Vec<HostStatus>,
         cx: &mut Context<Self>,
     ) {
         if (
@@ -193,13 +228,13 @@ impl ConversationView {
             self.strip_blocked,
             self.backfill_failed,
         ) != (locale, read_only, blocked, backfill)
-            || self.host_status != host
+            || self.host_statuses != host
         {
             self.strip_locale = locale;
             self.strip_read_only = read_only;
             self.strip_blocked = blocked;
             self.backfill_failed = backfill;
-            self.host_status = host;
+            self.host_statuses = host;
             cx.notify();
         }
     }
@@ -359,7 +394,7 @@ impl ConversationView {
         if self.strip_blocked {
             return None;
         }
-        if let Some(host) = &self.host_status
+        if let Some(host) = self.host_statuses.first()
             && matches!(host.state, ConversationStateView::ProviderRestoring | ConversationStateView::PathUnavailable | ConversationStateView::EgressPaused)
         {
             return Some(host.state);
@@ -367,8 +402,23 @@ impl ConversationView {
         if self.retrying || self.switch_in_progress {
             return Some(ConversationStateView::LoadingHistory);
         }
-        if let Some(status) = self.host_status.as_ref().filter(|s| s.state != ConversationStateView::TasksStopped) {
+        if let Some(status) = self
+            .host_statuses
+            .first()
+            .filter(|s| s.state != ConversationStateView::TasksStopped)
+        {
             return Some(status.state);
+        }
+        self.engine_status()
+            .or(self
+                .backfill_failed
+                .then_some(ConversationStateView::BackfillFailed))
+            .or_else(|| self.host_statuses.first().map(|s| s.state))
+    }
+
+    fn engine_status(&self) -> Option<ConversationStateView> {
+        if self.retrying || self.switch_in_progress {
+            return Some(ConversationStateView::LoadingHistory);
         }
         if self.state_surface == Some(ConversationStateView::UnsupportedTarget) {
             return self.state_surface;
@@ -382,9 +432,7 @@ impl ConversationView {
                 .or(Some(ConversationStateView::LoadingHistory)),
             EngineState::StopUnconfirmed => Some(ConversationStateView::StopUnconfirmed),
             EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
-            _ => self.state_surface.or(self
-                .backfill_failed
-                .then_some(ConversationStateView::BackfillFailed)).or_else(|| self.host_status.as_ref().map(|s| s.state)),
+            _ => self.state_surface,
         }
     }
 
@@ -592,7 +640,9 @@ impl ConversationView {
                 .text_color(rgba(colors.text))
                 .child(conversation_skin::label(label, colors.text))
         };
-        let back = button("conversation-history-return", "返回")
+        let back = button("conversation-history-return", self.strip_locale.text("返回", "Back"))
+            .flex_none()
+            .h(px(24.))
             .debug_selector(|| "conversation-history-return".into())
             .on_click(cx.listener(|view, _, window, cx| view.close_history(window, cx)));
         let earlier = self
@@ -743,21 +793,10 @@ impl ConversationView {
                     div()
                         .flex()
                         .flex_wrap()
-                        .flex()
                         .items_center()
                         .gap(px(8.))
                         .child(conversation_text("完整历史暂不可回填"))
-                        .child(history_retry)
-                        .child(
-                            Button::new(("conversation-history-return-empty", cx.entity_id()))
-                                .small()
-                                .outline()
-                                .text_color(rgba(colors.text))
-                                .child(conversation_skin::label("返回会话界面", colors.text))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.close_history(window, cx)
-                                })),
-                        ),
+                        .child(history_retry),
                 )
             } else if self.history_pending {
                 Some(conversation_text("正在读取会话记录…"))
@@ -792,21 +831,6 @@ impl ConversationView {
                     .when(
                         page.items.is_empty() && (page.gaps.is_empty() || live_blank_session),
                         |panel| panel.child(conversation_text("暂无历史记录")),
-                    )
-                    .when(
-                        page.items.is_empty() && !page.gaps.is_empty() && !live_blank_session,
-                        |panel| {
-                            panel.child(
-                                Button::new(("conversation-history-return-gap", cx.entity_id()))
-                                    .small()
-                                    .outline()
-                                    .text_color(rgba(colors.text))
-                                    .child(conversation_skin::label("返回会话界面", colors.text))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.close_history(window, cx)
-                                    })),
-                            )
-                        },
                     )
                     .children(rows.into_iter().flatten())
             }));
@@ -854,9 +878,12 @@ impl ConversationView {
         cx.notify();
     }
 
-    pub fn contains_message_position(&self, position: Point<Pixels>) -> bool {
+    pub fn owns_vertical_scroll_at(&self, position: Point<Pixels>) -> bool {
         !(self.history_open && self.send_action.is_some())
-            && self.list.viewport_bounds().contains(&position)
+            && (self.list.viewport_bounds().contains(&position)
+                || (self.pinned_request.is_some()
+                    && self.request_scroll.max_offset().height > px(0.)
+                    && self.request_scroll.bounds().contains(&position)))
     }
 
     pub(super) fn distance_from_tail(&self) -> Pixels {
@@ -913,6 +940,11 @@ impl ConversationView {
             .map(|item| &item.id)
     }
 
+    pub(super) fn request_space(&self, window: &Window) -> RequestSpace {
+        self.request_space
+            .unwrap_or_else(|| RequestSpace::for_height(window.viewport_size().height))
+    }
+
     fn render_pinned_request(
         &mut self,
         window: &mut Window,
@@ -928,11 +960,27 @@ impl ConversationView {
                 .px(px(crate::conversation_style::SCROLL_GUTTER))
                 .pt(px(8.))
                 .pb(px(12.))
+                // Reserve the request header, one line of its scrollable body and
+                // one action row before the multiline composer takes more space.
                 .min_h_0()
+                .when(current_pending, |area| {
+                    let header = if self.request_space(window).compact_header() {
+                        18.
+                    } else {
+                        38.
+                    };
+                    area.min_h(px(8.
+                        + 12.
+                        + 2.
+                        + header
+                        + self.request_space(window).body_minimum()
+                        + 64.))
+                })
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(3.))
+                .on_scroll_wheel(stop_vertical_scroll)
                 .child(panel)
                 .when_some(self.other_pending_request().cloned(), |area, id| {
                     area.child(
@@ -1332,22 +1380,73 @@ impl Render for ConversationView {
         let colors = self.colors();
         conversation_skin::mount(&self.skin, cx);
         let current = self.displayed_state();
-        let attempt = if let Some(host) = self.host_status.as_ref().filter(|host| Some(host.state) == current) {
+        let attempt = if let Some(host) = self
+            .host_statuses
+            .first()
+            .filter(|host| Some(host.state) == current)
+        {
             host.revision
         } else {
             self.latest_worker_event.map(|(generation, _)| generation)
         };
         self.strip.sync(current, attempt, window);
-        let state = current.map(|state| conversation_states::render(state, colors, self, window, cx));
+        let mut statuses: Vec<_> = self.host_statuses.iter().map(|s| s.state).collect();
+        for state in self.engine_status().into_iter().chain(
+            self.backfill_failed
+                .then_some(ConversationStateView::BackfillFailed),
+        ) {
+            if !statuses.contains(&state) {
+                statuses.push(state);
+            }
+        }
+        self.strip.validate_inspection(&statuses);
+        let state = current.map(|winner| {
+            let state = self.strip.inspected.unwrap_or(winner);
+            conversation_states::render(state, statuses, colors, self, window, cx)
+        });
         if self.history_open && self.send_action.is_some() {
-            return self.render_history(colors, window, cx).children(state);
+            return self
+                .render_history(colors, window, cx)
+                .children(state)
+                .into_any_element();
         }
         let view = cx.weak_entity();
+        let pending = self
+            .pinned_request
+            .as_ref()
+            .is_some_and(|id| self.request_is_pending(id));
+        let space = self.request_space(window);
+        let measured = cx.weak_entity();
         let request = self.render_pinned_request(window, cx);
         let scrollbar_list = self.list.clone();
         let thumb_color = conversation_skin::ComponentTheme::global(cx).scrollbar_thumb;
         let style = ConversationStyle::resolve(&self.skin);
         conversation_surface(&self.skin, style.background)
+            .relative()
+            .id(("conversation-body", cx.entity_id()))
+            .when(pending && space == RequestSpace::ScrollCard, |card| {
+                card.overflow_y_scroll()
+            })
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let next = RequestSpace::for_height(bounds.size.height);
+                        if next != space {
+                            let measured = measured.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = measured.update(cx, |view, cx| {
+                                    view.request_space = Some(next);
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
             .text_color(rgba(style.text))
             .text_size(px(style.body_size))
             .line_height(px(style.body_line_height))
@@ -1374,23 +1473,30 @@ impl Render for ConversationView {
             .child(
                 div()
                     .relative()
+                    .when(
+                        self.row_count() == 0
+                            && current.is_none()
+                            && request.is_none()
+                            && !self.history_open,
+                        |well| {
+                            let input = self.input.focus.clone();
+                            well.on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                window.focus(&input)
+                            })
+                        },
+                    )
                     // Let the column stretch the viewport across the card. A percentage
                     // width can resolve to zero while measuring a wrapped composer.
                     .flex_1()
-                    .min_h(px(48.))
+                    .min_h(px(if pending && space != RequestSpace::Normal {
+                        24.
+                    } else {
+                        48.
+                    }))
                     .min_w_0()
                     // The list has already handled this wheel in the bubble phase.
                     // Keep the surrounding horizontal scroller from using it again.
-                    .on_scroll_wheel(|event, _, cx| {
-                        let delta = event.delta.pixel_delta(px(16.));
-                        if !event.modifiers.shift
-                            && !event.modifiers.control
-                            && !event.modifiers.platform
-                            && delta.y.abs() > delta.x.abs()
-                        {
-                            cx.stop_propagation();
-                        }
-                    })
+                    .on_scroll_wheel(stop_vertical_scroll)
                     .child(
                         list(self.list.clone(), move |index, window, cx| {
                             view.update(cx, |view, cx| {
@@ -1441,6 +1547,19 @@ impl Render for ConversationView {
             .children(request)
             .children(state)
             .child(conversation_input::render(self, cx))
+            .into_any_element()
+    }
+}
+
+// The inner scrollable has already handled the event in the bubble phase.
+fn stop_vertical_scroll(event: &ScrollWheelEvent, _: &mut Window, cx: &mut App) {
+    let delta = event.delta.pixel_delta(px(16.));
+    if !event.modifiers.shift
+        && !event.modifiers.control
+        && !event.modifiers.platform
+        && delta.y.abs() > delta.x.abs()
+    {
+        cx.stop_propagation();
     }
 }
 
@@ -2290,6 +2409,68 @@ mod tests {
             .debug_bounds("conversation-send")
             .expect("a ready draft keeps the send button visible");
         assert!(send.bottom() <= input.bottom());
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_gap_keeps_a_small_header_return_and_fixed_bottom_strip() {
+        use matou_native_runtime::conversation::history::{HistoryGap, HistoryGapKind};
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+            view.history_open = true;
+            view.send_action = Some(Arc::new(|_| true));
+            view.engine = EngineState::RecoveryFailed;
+            view.history_starts.push(None);
+            view.history_page = Some(HistoryPage {
+                items: vec![],
+                next_offset: HistoryOffset::default(),
+                gaps: vec![HistoryGap {
+                    start: HistoryOffset::default(),
+                    end: HistoryOffset::default(),
+                    kind: HistoryGapKind::MissingTranscript,
+                }],
+            });
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        visual.simulate_resize(size(px(360.), px(360.)));
+        for height in [32., 44.] {
+            visual.update(|w, c| w.draw(c).clear());
+            let back = visual.debug_bounds("conversation-history-return").unwrap();
+            let content = visual.debug_bounds("conversation-history-content").unwrap();
+            let strip = visual.debug_bounds("card-status-strip").unwrap();
+            assert_eq!(back.size.height, px(24.));
+            assert!(back.size.width < px(90.) && back.bottom() <= content.top());
+            assert_eq!(strip.size, size(px(360.), px(height)));
+            assert_eq!(strip.bottom(), px(360.));
+            assert!(content.bottom() <= strip.top());
+            host.update(&mut app, |v, _, c| {
+                v.strip.expanded = true;
+                c.notify();
+            })
+            .unwrap();
+        }
+        host.update(&mut app, |v, _, c| {
+            v.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    waiting: false,
+                    root_running: false,
+                    background_tasks: 0,
+                },
+                c,
+            );
+            assert!(v.displayed_state().is_none());
+        })
+        .unwrap();
+        visual.update(|w, c| w.draw(c).clear());
+        assert_eq!(
+            visual
+                .debug_bounds("conversation-history-content")
+                .unwrap()
+                .bottom(),
+            px(360.)
+        );
     }
 
     #[::core::prelude::v1::test]

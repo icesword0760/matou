@@ -710,7 +710,14 @@ pub(super) fn render(
                 .items_center()
                 .gap(px(8.))
                 .px(px(16.))
-                .py(px(10.))
+                .py(px(
+                    if state == RequestState::Pending && view.request_space(window).compact_header()
+                    {
+                        0.
+                    } else {
+                        10.
+                    },
+                ))
                 .bg(rgba(style.warning_surface))
                 .text_size(px(13.))
                 .line_height(px(18.))
@@ -724,7 +731,7 @@ pub(super) fn render(
             div()
                 .id(("conversation-request-scroll", cx.entity_id()))
                 .debug_selector(|| "conversation-request-body".into())
-                .min_h_0()
+                .min_h(px(view.request_space(window).body_minimum()))
                 .max_h(px(crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT))
                 .track_scroll(&view.request_scroll)
                 .overflow_y_scroll()
@@ -1171,9 +1178,16 @@ mod tests {
             (440., 540., false),
             (360., 360., false),
             (360., 360., true),
+            (622., 332., true),
         ] {
             if long_draft {
                 host.update(&mut cx, |view, window, cx| {
+                    if height == 332. {
+                        view.set_engine(
+                            matou_native_runtime::conversation::EngineState::StopUnconfirmed,
+                            cx,
+                        );
+                    }
                     view.input.draft.update(cx, |editor, cx| {
                         editor.replace_text_in_range(None, &"long draft\n".repeat(30), window, cx);
                     });
@@ -1189,8 +1203,18 @@ mod tests {
                 body.size.height > px(0.) && body.size.height <= px(336.),
                 "{height}: body {body:?} footer {footer:?} input {input:?}"
             );
+            if height == 332. {
+                assert!(
+                    body.size.height >= px(24.),
+                    "unreadable request {body:?} {footer:?} {input:?}"
+                );
+            }
             assert!(body.bottom() <= footer.top());
-            assert!(input.bottom() <= px(height));
+            assert!(
+                input.bottom() <= px(height),
+                "{height}: input={input:?}, draft={:?}, body={body:?}, footer={footer:?}",
+                visual.debug_bounds("conversation-draft-area")
+            );
             let draft = visual.debug_bounds("conversation-draft-area").unwrap();
             let send = visual.debug_bounds("conversation-send").unwrap();
             assert!(draft.size.height >= px(36.) && draft.top() >= input.top());
@@ -1209,7 +1233,10 @@ mod tests {
                 );
             }
             host.update(&mut cx, |view, _, _| {
-                assert!(view.timeline_viewport().size.height >= px(48.));
+                assert!(
+                    view.timeline_viewport().size.height
+                        >= px(if height < 355. { 24. } else { 48. })
+                );
                 assert!(view.request_scroll.max_offset().height > px(0.));
             })
             .unwrap();
