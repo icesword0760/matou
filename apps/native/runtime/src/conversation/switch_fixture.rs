@@ -253,7 +253,8 @@ impl SwitchFixture {
         let mut terminals = self.terminal_starts;
         let mut failures = self.terminal_failures;
         let mut change_tail_on_start = self.change_tail_on_start;
-        self.owner.advance_conversation_switches(root, |owner, id| {
+        let owner = &mut self.owner;
+        owner.advance_conversation_switches(root, |owner, id, _expected| {
             assert!(!owner.conversation_cards.contains_key(id));
             if failures > 0 {
                 failures -= 1;

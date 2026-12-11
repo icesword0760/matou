@@ -3326,25 +3326,27 @@ pub fn observe_provider_title(
     {
         return Ok(None);
     }
-    execute(db, command, now, |tx, events| {
-        let owns_run: bool = tx.query_row(
-            "SELECT EXISTS (
+    // Title observation is optional. A provider can deliver it after the
+    // handoff has replaced its run, even though the switch itself succeeded.
+    let owns_run: bool = db.query_row(
+        "SELECT EXISTS (
                SELECT 1 FROM session_runs
                WHERE session_id = ?1 AND id = ?2 AND runtime_generation = ?3
                  AND profile = ?4 AND status = 'running'
                  AND ordinal = (SELECT max(ordinal) FROM session_runs WHERE session_id = ?1)
              )",
-            params![session_id, run_id, generation, provider],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            before.archived_at.is_none()
-                && owns_run
-                && runtime_provider_binding(tx, session_id, provider)?.is_some_and(|binding| {
-                    binding.resumable && binding.provider_session_id == provider_session_id
-                }),
-            "{provider} title no longer belongs to the active SessionRun"
-        );
+        params![session_id, run_id, generation, provider],
+        |row| row.get(0),
+    )?;
+    if before.archived_at.is_some()
+        || !owns_run
+        || !runtime_provider_binding(db, session_id, provider)?.is_some_and(|binding| {
+            binding.resumable && binding.provider_session_id == provider_session_id
+        })
+    {
+        return Ok(None);
+    }
+    execute(db, command, now, |tx, events| {
         write_provider_title(tx, command, events, &before, title, manual, now)
     })
     .map(Some)
@@ -3717,6 +3719,45 @@ mod tests {
             .to_string()],
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn late_provider_title_after_handoff_is_ignored() -> Result<()> {
+        let mut db = claude_continuation_db()?;
+        start_claude_run(&mut db, "replacement", "generation", 12)?;
+        let stale = observe_provider_title(
+            &mut db,
+            &command("old-title"),
+            "session",
+            "run",
+            "generation",
+            "claude-code",
+            "old",
+            "Retired title",
+            13,
+        );
+        println!("retired run title: {stale:?}");
+        assert!(stale?.is_none());
+        assert!(require_session(&db, "session")?.provider_title.is_none());
+        assert!(
+            observe_provider_title(
+                &mut db,
+                &command("current-title"),
+                "session",
+                "replacement",
+                "generation",
+                "claude-code",
+                "old",
+                "Current title",
+                14,
+            )?
+            .is_some()
+        );
+        assert_eq!(
+            require_session(&db, "session")?.provider_title.as_deref(),
+            Some("Current title")
+        );
+        Ok(())
     }
 
     #[test]

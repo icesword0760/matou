@@ -3,6 +3,7 @@ use crate::conversation::history::ConversationHistory;
 use crate::conversation::switching::{
     BackfillStatus, SwitchActivity, SwitchError, SwitchOutcome, SwitchRequest,
 };
+use crate::transcript_backfill::TerminalBackfill;
 
 #[derive(Debug)]
 struct SwitchOwnershipUnconfirmed;
@@ -56,7 +57,7 @@ enum SwitchPhase {
     ReadyConversation,
     CleanupConversation,
     CleanupTerminal(mpsc::Receiver<Result<()>>),
-    AwaitTerminalIdentity,
+    ReadyTerminal,
     Unconfirmed,
 }
 
@@ -465,6 +466,94 @@ impl ShellOwner {
         TranscriptTail::read(&fake_conversation_history_path(root, id))
     }
 
+    fn claude_switch_transcript(&self, cwd: &str, identity: &str) -> Option<PathBuf> {
+        let cwd = Path::new(cwd);
+        let projects = claude_projects_for(cwd, &self.launch_environment())?;
+        provider_catalog::resume_transcript(&projects, cwd, identity)
+    }
+
+    fn claude_switch_binding_is_empty(
+        &self,
+        cwd: &str,
+        binding: Option<&ProviderBinding>,
+        record: &ConversationModeRecord,
+    ) -> bool {
+        // Claude can reserve an ID and report Ready before it saves a transcript.
+        let Some(identity) = binding
+            .map(|binding| binding.provider_session_id.as_str())
+            .or(record.identity.as_deref())
+        else {
+            return true;
+        };
+        if binding.is_some_and(|binding| {
+            binding.metadata["observedUserPrompt"] == true
+                || binding.metadata["loadedFromCatalog"] == true
+        }) {
+            return false;
+        }
+        let Some(path) = self.claude_switch_transcript(cwd, identity) else {
+            return !record.backfill.as_ref().is_some_and(|window| {
+                window.provider_session_id == identity
+                    && [window.start, window.end]
+                        .into_iter()
+                        .flatten()
+                        .any(|offset| offset.byte > 0)
+            });
+        };
+        let history = ClaudeHistory::new(path);
+        let Ok(tail) = history.tail_offset() else {
+            return false;
+        };
+        let page = history.read_range(HistoryOffset::default(), tail, 1);
+        page.items.is_empty() && page.gaps.is_empty() && page.next_offset >= tail
+    }
+
+    fn prepare_switch_backfill(
+        &self,
+        root: &Path,
+        id: &str,
+        stored: &StoredSession,
+        switch: &mut ModeSwitch,
+    ) -> Option<TerminalBackfill> {
+        let identity = switch.record.identity.as_deref()?;
+        if self.conversation_fixtures {
+            let window = switch.record.backfill.as_mut()?;
+            window.end = switch.checkpoint.as_ref().map(|tail| tail.offset);
+            return if window.provider_session_id == identity {
+                Some(switch_backfill(window, &fake_conversation_history_path(root, id)))
+            } else {
+                None
+            };
+        }
+        if stored.kind != "claude-code"
+            || switch.record.conversation_mode == ConversationMode::Terminal
+        {
+            return None;
+        }
+        let window = switch
+            .record
+            .backfill
+            .get_or_insert_with(|| ConversationHistoryWindow {
+                id: Uuid::new_v4().to_string(),
+                provider_session_id: identity.to_owned(),
+                start: Some(HistoryOffset::default()),
+                end: None,
+                applied: false,
+            });
+        if window.provider_session_id != identity {
+            return Some(TerminalBackfill::without_output(Some(
+                HistoryGapKind::InvalidCursor,
+            )));
+        }
+        let Some(path) = self.claude_switch_transcript(&stored.cwd, identity) else {
+            return Some(TerminalBackfill::without_output(Some(
+                HistoryGapKind::MissingTranscript,
+            )));
+        };
+        window.end = ClaudeHistory::new(&path).tail_offset().ok();
+        Some(switch_backfill(window, &path))
+    }
+
     fn mark_switch_unconfirmed(&mut self, root: &Path, id: &str, switch: &mut ModeSwitch) {
         switch.phase = SwitchPhase::Unconfirmed;
         switch.record.switching = true;
@@ -594,7 +683,7 @@ impl ShellOwner {
     pub(crate) fn advance_conversation_switches(
         &mut self,
         root: &Path,
-        mut launch_terminal: impl FnMut(&mut Self, &str) -> Result<()>,
+        mut launch_terminal: impl FnMut(&mut Self, &str, Option<&str>) -> Result<()>,
     ) -> Vec<String> {
         let mut launched = Vec::new();
         let ids: Vec<_> = self.mode_switches.keys().cloned().collect();
@@ -640,7 +729,7 @@ impl ShellOwner {
         root: &Path,
         id: &str,
         switch: &mut ModeSwitch,
-        launch_terminal: &mut impl FnMut(&mut Self, &str) -> Result<()>,
+        launch_terminal: &mut impl FnMut(&mut Self, &str, Option<&str>) -> Result<()>,
     ) -> Result<bool> {
         let expired = Instant::now() >= switch.deadline;
         match &switch.phase {
@@ -824,31 +913,35 @@ impl ShellOwner {
                                 format!("{error:#}"),
                             );
                         }
-                        if let Some(stored) = self.session(id)?
-                            && let Some(binding) =
-                                self.environment_provider_binding(id, &stored.kind)?
-                            && binding.resumable
-                            && !binding.provider_session_id.trim().is_empty()
-                        {
-                            switch.record.identity = Some(binding.provider_session_id);
-                        }
-                        if let Some(window) = switch.record.backfill.as_mut() {
-                            window.end = switch.checkpoint.as_ref().map(|tail| tail.offset);
-                        }
-                        self.switch_terminal_backfill = if self.conversation_fixtures {
-                            let path = fake_conversation_history_path(root, id);
-                            switch.record.identity.as_ref().and_then(|identity| {
-                                switch.record.backfill.as_ref().and_then(|window| {
-                                    (window.provider_session_id == *identity)
-                                        .then(|| switch_backfill(window, &path))
-                                })
-                            })
+                        let stored = self.session(id)?.context("Conversation card was removed")?;
+                        let binding = self
+                            .environment_provider_binding(id, &stored.kind)?
+                            .filter(|binding| !binding.provider_session_id.trim().is_empty());
+                        switch.record.identity = if self.conversation_fixtures {
+                            binding
+                                .filter(|binding| binding.resumable)
+                                .map(|binding| binding.provider_session_id)
+                                .or(switch.record.identity.take())
+                        } else if stored.kind == "claude-code" {
+                            if self.claude_switch_binding_is_empty(
+                                &stored.cwd,
+                                binding.as_ref(),
+                                &switch.record,
+                            ) {
+                                None
+                            } else {
+                                binding
+                                    .map(|binding| binding.provider_session_id)
+                                    .or(switch.record.identity.take())
+                            }
                         } else {
-                            None
+                            binding.map(|binding| binding.provider_session_id)
                         };
+                        self.switch_terminal_backfill =
+                            self.prepare_switch_backfill(root, id, &stored, switch);
                         self.switch_terminal_authority =
                             Some((id.into(), switch.record.identity.clone()));
-                        let result = launch_terminal(self, id);
+                        let result = launch_terminal(self, id, switch.record.identity.as_deref());
                         self.switch_terminal_authority = None;
                         self.switch_terminal_backfill = None;
                         if let Err(error) = result {
@@ -865,32 +958,40 @@ impl ShellOwner {
                                 format!("{error:#}"),
                             );
                         }
-                        switch.phase = SwitchPhase::AwaitTerminalIdentity;
+                        switch.phase = SwitchPhase::ReadyTerminal;
                         switch.deadline = Instant::now() + SWITCH_TIMEOUT;
                         return Ok(false);
                     }
                 }
             }
-            SwitchPhase::AwaitTerminalIdentity => {
-                if !self.terminal_relaunch_identity_confirmed(id, switch.record.identity.as_deref())
-                {
-                    if expired {
+            SwitchPhase::ReadyTerminal => {
+                let expected = switch.record.identity.as_deref();
+                let ready = match expected {
+                    Some(expected) => self.terminal_relaunch_identity_confirmed(id, expected),
+                    None => self.environment_worker_active(id),
+                };
+                if !ready {
+                    if expired || expected.is_none() {
                         let shell = self.shells.get(id);
                         let secrets = shell
                             .and_then(|shell| shell.hook.as_ref())
                             .map_or(&[][..], |hook| hook.secrets.as_slice());
-                        let expected = switch.record.identity.as_deref().map(|identity| {
+                        let safe_expected = expected.map(|identity| {
                             safe_hook_text(identity, secrets)
                                 .filter(|identity| dsh_catalog::is_session_id(identity))
                                 .unwrap_or("[redacted]")
                         });
+                        let reason = if expected.is_some() {
+                            "The provider did not confirm the saved session identity"
+                        } else {
+                            "The new terminal stopped before the handoff completed"
+                        };
                         eprintln!(
-                            "[switch] card={id} terminal identity timed out: expected_identity={expected:?} shell_worker_present={} shell_worker_active={}",
+                            "[switch] card={id} {reason}: expected_identity={safe_expected:?} shell_worker_present={} shell_worker_active={}",
                             shell.is_some(),
                             self.environment_worker_active(id),
                         );
-                        let reason =
-                            "The provider did not confirm the saved session identity".to_owned();
+                        let reason = reason.to_owned();
                         if self.shells.get(id).is_some_and(|shell| {
                             shell.ended && shell.worker.is_finished() && !shell.retiring
                         }) {
@@ -913,15 +1014,7 @@ impl ShellOwner {
                     return Ok(false);
                 }
                 switch.terminal_ready = true;
-                let backfill = if switch.record.backfill.is_none() {
-                    BackfillStatus::NotNeeded
-                } else if !self.conversation_fixtures {
-                    BackfillStatus::HistoryAvailable
-                } else if self.recovery_history_gap(id).is_some() {
-                    BackfillStatus::HistoryAvailable
-                } else {
-                    BackfillStatus::Applied
-                };
+                let backfill = self.shells[id].worker.conversation_backfill_status;
                 if let Err(error) = self
                     .verify_switch_tail(root, id, switch)
                     .and_then(|()| self.commit_switch(root, id, switch, backfill))
@@ -980,15 +1073,12 @@ impl ShellOwner {
         Ok(!switch.record.switching && !matches!(switch.phase, SwitchPhase::Check(..)))
     }
 
-    fn terminal_relaunch_identity_confirmed(&self, id: &str, expected: Option<&str>) -> bool {
+    fn terminal_relaunch_identity_confirmed(&self, id: &str, expected: &str) -> bool {
         let Some(shell) = self
             .shells
             .get(id)
             .filter(|shell| !shell.ended && !shell.retiring && !shell.worker.is_finished())
         else {
-            return false;
-        };
-        let Some(expected) = expected else {
             return false;
         };
         let Some(hook) = shell.hook.as_ref() else {
@@ -1133,28 +1223,47 @@ impl ShellOwner {
     ) -> Result<()> {
         let mode = switch.launch_mode();
         let previous = switch.record.conversation_mode;
+        let previous_backfill = switch.record.backfill.clone();
         if switch.failure.is_none() && mode == ConversationMode::Conversation {
             if let Some(identity) = self.conversation_cards[id].identity.as_ref() {
                 switch.record.identity = Some(identity.clone());
-                switch.record.backfill = Some(ConversationHistoryWindow {
-                    id: Uuid::new_v4().to_string(),
-                    provider_session_id: identity.clone(),
-                    start: switch.checkpoint.as_ref().map(|tail| tail.offset),
-                    end: None,
-                    applied: false,
-                });
+                let start = if self.conversation_fixtures {
+                    switch.checkpoint.as_ref().map(|tail| tail.offset)
+                } else if self.conversation_cards[id].spec.provider == ProviderId::Claude {
+                    let cwd = self.conversation_cards[id].spec.cwd.to_string_lossy();
+                    match self.claude_switch_transcript(&cwd, identity) {
+                        Some(path) => ClaudeHistory::new(path).tail_offset().ok(),
+                        None => Some(HistoryOffset::default()),
+                    }
+                } else {
+                    None
+                };
+                switch.record.backfill = (self.conversation_fixtures
+                    || self.conversation_cards[id].spec.provider == ProviderId::Claude)
+                    .then(|| ConversationHistoryWindow {
+                        id: Uuid::new_v4().to_string(),
+                        provider_session_id: identity.clone(),
+                        start,
+                        end: None,
+                        applied: false,
+                    });
             }
         } else if mode == ConversationMode::Conversation && switch.record.identity.is_none() {
             if let Some(identity) = self.conversation_cards[id].identity.as_ref() {
                 switch.record.identity = Some(identity.clone());
             }
-        } else if let Some(window) = switch.record.backfill.as_mut() {
-            window.applied = backfill == BackfillStatus::Applied;
+        } else if previous == ConversationMode::Conversation && mode == ConversationMode::Terminal {
+            if backfill == BackfillStatus::NotNeeded {
+                switch.record.backfill = None;
+            } else if let Some(window) = switch.record.backfill.as_mut() {
+                window.applied = backfill == BackfillStatus::Applied;
+            }
         }
         switch.record.conversation_mode = mode;
         switch.record.switching = false;
         if let Err(error) = switch.record.save(root, id) {
             switch.record.conversation_mode = previous;
+            switch.record.backfill = previous_backfill;
             switch.record.switching = true;
             eprintln!(
                 "[switch] card={id} commit failed: target={mode:?} kind={}",
@@ -1288,16 +1397,19 @@ impl ModeSwitch {
     }
 }
 
-fn switch_backfill(
-    window: &ConversationHistoryWindow,
-    path: &Path,
-) -> crate::transcript_backfill::TerminalBackfill {
-    use crate::{conversation::history::HistoryGapKind, transcript_backfill::TerminalBackfill};
+fn switch_backfill(window: &ConversationHistoryWindow, path: &Path) -> TerminalBackfill {
     if let (Some(start), Some(end)) = (window.start, window.end) {
         if start == end {
+            // An empty window also prevents cold-start scrollback recovery
+            // from copying the entire transcript again during this handoff.
             return TerminalBackfill::without_output(None);
         }
-        return TerminalBackfill::conversation(&ClaudeHistory::new(path), &window.id, start, end);
+        return TerminalBackfill::conversation(
+            &ClaudeHistory::new(path),
+            &window.id,
+            start,
+            end,
+        );
     }
     TerminalBackfill::without_output(Some(HistoryGapKind::InvalidCursor))
 }

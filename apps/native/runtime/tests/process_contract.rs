@@ -17,6 +17,8 @@ mod claude_model_catalog;
 #[cfg(unix)]
 #[path = "process_contract/claude_plugin_entries.rs"]
 mod claude_plugin_entries;
+#[path = "process_contract/conversation_switch.rs"]
+mod conversation_switch;
 #[path = "process_contract/codex_events.rs"]
 mod codex_events;
 #[path = "process_contract/codex_launch.rs"]

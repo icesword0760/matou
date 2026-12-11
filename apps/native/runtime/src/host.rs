@@ -8617,8 +8617,15 @@ fn run_writable_domain(
                 }
             }
         }
-        for session_id in owner.advance_conversation_switches(&data_root, |owner, id| {
-            launch_terminal_relaunch(owner, &options, id, &terminal_layouts, &role_requests)
+        for session_id in owner.advance_conversation_switches(&data_root, |owner, id, expected| {
+            launch_terminal_relaunch(
+                owner,
+                &options,
+                id,
+                expected,
+                &terminal_layouts,
+                &role_requests,
+            )
         }) {
             pending_launch.remove(&session_id);
             startup_order.remove(&session_id);
@@ -11216,9 +11223,10 @@ enum LaunchIntent<'a> {
         revision: i64,
     },
     Environment,
-    /// Resume the binding owned by a conversation card when returning to the
-    /// terminal. This skips continuation and fresh-start behavior.
-    TerminalRelaunch,
+    /// Return from conversation mode using the handoff's launch decision.
+    TerminalRelaunch {
+        fresh: bool,
+    },
     FreshCodex,
     ShellPromotion(InteractiveLaunch),
     PermissionRestart {
@@ -11478,6 +11486,7 @@ fn prepare_launch(
         .session(session_id)?
         .context("read the authoritative session")?;
     let (send, receive) = mpsc::channel();
+    let fresh_handoff = matches!(intent, LaunchIntent::TerminalRelaunch { fresh: true });
     match session.kind.as_str() {
         "shell" => {
             let candidates = if matches!(intent, LaunchIntent::Environment) {
@@ -11526,7 +11535,10 @@ fn prepare_launch(
             {
                 metadata = json!({"permissionMode": mode});
             }
-            let resume_id = if let LaunchIntent::PermissionRestart {
+            let resume_id = if fresh_handoff {
+                ensure!(fork.is_none(), "Card has an unconfirmed fork");
+                None
+            } else if let LaunchIntent::PermissionRestart {
                 fresh_mode: Some(mode),
                 previous_target,
             } = intent
@@ -11560,12 +11572,13 @@ fn prepare_launch(
             };
             let fresh_launch = fork.is_none()
                 && resume_id.is_none()
-                && matches!(
-                    intent,
-                    LaunchIntent::Start { .. }
-                        | LaunchIntent::Environment
-                        | LaunchIntent::ShellPromotion(_)
-                );
+                && (fresh_handoff
+                    || matches!(
+                        intent,
+                        LaunchIntent::Start { .. }
+                            | LaunchIntent::Environment
+                            | LaunchIntent::ShellPromotion(_)
+                    ));
             let continuation_source = if matches!(
                 intent,
                 LaunchIntent::Start {
@@ -11818,6 +11831,12 @@ fn prepare_launch(
                     AntigravityMode::Fresh,
                     json!({"permissionMode": mode, "model": model}),
                 )
+            } else if fresh_handoff {
+                ensure!(fork.is_none(), "Card has an unconfirmed fork");
+                let metadata = owner
+                    .antigravity_binding(session_id)?
+                    .map_or(Value::Null, |binding| binding.metadata);
+                (AntigravityMode::Fresh, metadata)
             } else if let Some(fork) = fork {
                 (AntigravityMode::Fork(fork.source_id), fork.metadata)
             } else {
@@ -11877,7 +11896,7 @@ fn prepare_launch(
                 environment.insert("DSH_TUI_SESSION_ROOT".into(), root.as_os_str().to_owned());
             }
             let data_root = options.data_root.clone();
-            let binding = if matches!(intent, LaunchIntent::ShellPromotion(_)) {
+            let binding = if fresh_handoff || matches!(intent, LaunchIntent::ShellPromotion(_)) {
                 None
             } else {
                 owner
@@ -11927,7 +11946,7 @@ fn prepare_launch(
                 } => Some(mode),
                 LaunchIntent::Start { .. }
                 | LaunchIntent::Environment
-                | LaunchIntent::TerminalRelaunch
+                | LaunchIntent::TerminalRelaunch { .. }
                 | LaunchIntent::FreshCodex
                 | LaunchIntent::PermissionRestart {
                     fresh_mode: None, ..
@@ -11940,9 +11959,11 @@ fn prepare_launch(
             } else {
                 None
             };
-            let fresh = matches!(intent, LaunchIntent::FreshCodex)
+            let fresh = fresh_handoff
+                || matches!(intent, LaunchIntent::FreshCodex)
                 || (matches!(intent, LaunchIntent::Environment) && binding.is_none())
-                || owner.fresh_control_session(session_id)?;
+                || (!matches!(intent, LaunchIntent::TerminalRelaunch { .. })
+                    && owner.fresh_control_session(session_id)?);
             thread::Builder::new()
                 .name("codex-launch".into())
                 .spawn(move || {
@@ -12096,6 +12117,7 @@ fn launch_terminal_relaunch(
     owner: &mut ShellOwner,
     options: &LaunchOptions,
     session_id: &str,
+    expected: Option<&str>,
     terminal_layouts: &HashMap<String, TerminalOptions>,
     role_requests: &Sender<RoleAssignmentsRequest>,
 ) -> Result<()> {
@@ -12120,31 +12142,27 @@ fn launch_terminal_relaunch(
         ),
         "The saved provider cannot be relaunched from the conversation view"
     );
-    let mut binding = owner
-        .environment_provider_binding(session_id, &session.kind)?
-        .context("The conversation has no saved provider binding")?;
-    ensure!(
-        binding.resumable && !binding.provider_session_id.is_empty(),
-        "The saved provider binding cannot be resumed"
-    );
-    if binding.metadata["cwd"].as_str().is_none() {
-        binding.metadata["cwd"] = session.cwd.clone().into();
-    }
-    let provider = match session.kind.as_str() {
-        "claude-code" => crate::conversation::ProviderId::Claude,
-        "codex" => crate::conversation::ProviderId::Codex,
-        "antigravity" => crate::conversation::ProviderId::Antigravity,
-        "dsh" => crate::conversation::ProviderId::Dsh,
-        _ => unreachable!("provider kind was checked above"),
+    let binding = if let Some(expected) = expected {
+        let mut binding = owner
+            .environment_provider_binding(session_id, &session.kind)?
+            .context("The conversation has no saved provider binding")?;
+        if binding.metadata["cwd"].as_str().is_none() {
+            binding.metadata["cwd"] = session.cwd.clone().into();
+        }
+        let provider =
+            crate::conversation::provider::ProviderProfile::for_card_kind(&session.kind)?.id();
+        crate::conversation::terminal_relaunch::validate_terminal_relaunch(
+            provider,
+            &options.data_root,
+            session_id,
+            expected,
+            &binding,
+        )
+        .map_err(|error| anyhow!(error))?;
+        Some(binding)
+    } else {
+        None
     };
-    crate::conversation::terminal_relaunch::validate_terminal_relaunch(
-        provider,
-        &options.data_root,
-        session_id,
-        &binding.provider_session_id,
-        &binding,
-    )
-    .map_err(|error| anyhow!(error))?;
     let terminal = terminal_layouts
         .get(session_id)
         .copied()
@@ -12153,7 +12171,9 @@ fn launch_terminal_relaunch(
         owner,
         options,
         session_id,
-        LaunchIntent::TerminalRelaunch,
+        LaunchIntent::TerminalRelaunch {
+            fresh: expected.is_none(),
+        },
         role_requests,
     )?
     .recv()
@@ -12167,38 +12187,45 @@ fn launch_terminal_relaunch(
             catalog_revision: None,
         } => {
             ensure!(
-                launch.launch.launch.argv.windows(2).any(|argv| {
-                    argv[0] == "--resume" && argv[1] == binding.provider_session_id
-                }),
-                "Claude relaunch plan does not resume the saved session"
+                launch
+                    .launch
+                    .launch
+                    .argv
+                    .windows(2)
+                    .find(|argv| argv[0] == "--resume")
+                    .map(|argv| argv[1].as_str())
+                    == expected,
+                "Claude terminal launch does not match the handoff session"
             );
             owner.launch_claude(
                 session_id.to_owned(),
                 terminal,
                 launch,
-                Some(&binding),
+                binding.as_ref(),
                 LaunchActivity::Preserve,
             )?;
         }
         PreparedLaunch::Codex(launch, resume) => {
-            let resume = resume.context("Codex relaunch plan is missing its resume identity")?;
             ensure!(
-                resume.provider_session_id == binding.provider_session_id,
-                "Codex relaunch plan does not resume the saved session"
+                resume
+                    .as_ref()
+                    .map(|resume| resume.provider_session_id.as_str())
+                    == expected,
+                "Codex terminal launch does not match the handoff session"
             );
             owner.launch_codex(
                 session_id,
                 terminal,
                 launch,
-                Some(resume),
+                resume,
                 false,
                 LaunchActivity::Preserve,
             )?;
         }
         PreparedLaunch::Antigravity(plan, permission) => {
             ensure!(
-                plan.mode.conversation_id() == Some(binding.provider_session_id.as_str()),
-                "Antigravity relaunch plan does not resume the saved session"
+                plan.mode.conversation_id() == expected,
+                "Antigravity terminal launch does not match the handoff session"
             );
             owner.launch_antigravity(
                 session_id,
@@ -12211,12 +12238,9 @@ fn launch_terminal_relaunch(
             )?;
         }
         PreparedLaunch::Dsh(launch) => {
-            let prepared = owner
-                .dsh_binding(session_id)?
-                .map(|binding| binding.provider_session_id);
             ensure!(
-                prepared.as_deref() == Some(binding.provider_session_id.as_str()),
-                "DSH relaunch plan does not resume the saved session"
+                launch.plan.mode.expected_session_id() == expected,
+                "DSH terminal launch does not match the handoff session"
             );
             owner.launch_dsh(
                 session_id,
