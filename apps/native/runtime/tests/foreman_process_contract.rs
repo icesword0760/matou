@@ -162,6 +162,8 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(watch.contains("界面操作子代理 → gpt-6.1-terra"));
     assert!(watch.contains("已交付，待验收"));
     assert!(watch.contains("我自己做的决定：无"));
+    assert!(watch.contains("交代书可能漏填或留空：目标、实际场景"));
+    assert!(watch.contains("交活报告可能漏填或留空：完成情况、实际成果"));
     let state = fixture.state(task);
     assert_eq!(state["status"], "completed");
     assert_eq!(state["agent"], "codex");
@@ -268,6 +270,8 @@ printf '%s\n' 'fixture diagnostic' >&2
     );
     let prompt = read(fixture.cwd.join("actual-prompt.txt"));
     assert!(watch.contains(custom));
+    assert!(watch.contains("交活报告可能漏填或留空：本次交活"));
+    assert!(!watch.contains("交代书可能漏填"));
     assert!(prompt.contains(custom));
     assert!(prompt.contains("补一张窄窗口截图"));
     record("1", "accept", 1);
