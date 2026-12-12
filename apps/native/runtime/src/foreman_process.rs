@@ -1676,6 +1676,44 @@ fn protocol_footer(
     review: &str,
 ) -> String {
     let task = state["task"].as_str().unwrap_or_default();
+    let options = &state["options"];
+    let cwd = options["cd"].as_str().unwrap_or_default();
+    let prefix = store.command_prefix();
+    let mut text = common_instructions(&prefix, dir, state, handbook, round, review);
+    text.push_str(&agent_instructions(dir, state));
+    let mut peers = options["subDispatchPeers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !options["subDispatchPeers"].is_array()
+        && agent_id(state) == "codex"
+        && options["allowDshSubDispatch"] != false
+    {
+        peers.push(json!({"id":"dsh", "name":"DSH", "role":"负责前端 UI 设计与实现"}));
+    }
+    if depth() == 0 {
+        for peer in peers {
+            let Some(id) = peer["id"]
+                .as_str()
+                .filter(|id| agent_executable(id, Path::new(cwd)).is_ok())
+            else {
+                continue;
+            };
+            text.push_str(&peer_instructions(&prefix, dir, task, id, &peer));
+        }
+    }
+    text
+}
+
+fn common_instructions(
+    prefix: &str,
+    dir: &Path,
+    state: &Value,
+    handbook: &str,
+    round: u64,
+    review: &str,
+) -> String {
+    let task = state["task"].as_str().unwrap_or_default();
     let argument = task_argument(task);
     let cwd = state["options"]["cd"].as_str().unwrap_or_default();
     let options = &state["options"];
@@ -1689,7 +1727,6 @@ fn protocol_footer(
         format!("（另允许 {}）", extra.join("、"))
     };
     let ask = options["askWaitMin"].as_f64().unwrap_or(10.0);
-    let prefix = store.command_prefix();
     let question = format!("{prefix}mt-foreman ask {argument} --message \"问题.md\"");
     let transcript = state["ownerSession"]["transcriptPath"]
         .as_str()
@@ -1702,7 +1739,7 @@ fn protocol_footer(
     } else {
         "新会话首次开工"
     };
-    let mut text = format!(
+    format!(
         r#"
 
 ---
@@ -1726,17 +1763,12 @@ fn protocol_footer(
         dir.join("progress.log").display(),
         dir.join("logs").display(),
         dir.join("decisions.md").display()
-    );
-    let mut peers = options["subDispatchPeers"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if !options["subDispatchPeers"].is_array()
-        && agent_id(state) == "codex"
-        && options["allowDshSubDispatch"] != false
-    {
-        peers.push(json!({"id":"dsh", "name":"DSH", "role":"负责前端 UI 设计与实现"}));
-    }
+    )
+}
+
+fn agent_instructions(dir: &Path, state: &Value) -> String {
+    let mut text = String::new();
+    let options = &state["options"];
     let agy_orchestrator = agent_id(state) == "agy"
         && options["model"]
             .as_str()
@@ -1758,33 +1790,93 @@ fn protocol_footer(
             "- 通过上面的 ask 命令向对方提问。不要使用 ask_question，对方无法在该界面回答。\n",
         );
     }
-    if depth() == 0 {
-        for peer in peers {
-            let Some(id) = peer["id"]
-                .as_str()
-                .filter(|id| agent_executable(id, Path::new(cwd)).is_ok())
-            else {
-                continue;
-            };
-            let name = peer["name"].as_str().unwrap_or(id);
-            let role = peer["role"]
-                .as_str()
-                .filter(|role| !role.trim().is_empty())
-                .unwrap_or("按默认职责");
-            let suffix = format!("-{id}-01");
-            let mut peer_task = task
-                .chars()
-                .take(40 - suffix.chars().count())
-                .collect::<String>();
-            peer_task.push_str(&suffix);
-            let peer_task = task_argument(&peer_task);
-            let command = format!(
-                "{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\" --brief \"交代书.md\""
-            );
-            text.push_str(&format!("- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。对照原始交代复核后再整合，逐条注明子任务的决定和来源。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
-        }
+    text
+}
+
+fn peer_instructions(prefix: &str, dir: &Path, task: &str, id: &str, peer: &Value) -> String {
+    let name = peer["name"].as_str().unwrap_or(id);
+    let role = peer["role"]
+        .as_str()
+        .filter(|role| !role.trim().is_empty())
+        .unwrap_or("按默认职责");
+    let suffix = format!("-{id}-01");
+    let mut peer_task = task
+        .chars()
+        .take(40 - suffix.chars().count())
+        .collect::<String>();
+    peer_task.push_str(&suffix);
+    let peer_task = task_argument(&peer_task);
+    let command = format!(
+        "{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\" --brief \"交代书.md\""
+    );
+    format!(
+        "- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。对照原始交代复核后再整合，逐条注明子任务的决定和来源。只允许跨执行者转派一层。\n  {command}\n",
+        dir.display()
+    )
+}
+
+fn review_instructions(entry: &Value) -> String {
+    format!("上轮验收反馈 · {}\n", super::mail::review_text(entry))
+}
+
+// Settings must not resolve executables, probe model catalogs or open a user's runs.
+// Render the same instructions using explicit example values for per-task data.
+pub fn common_example(handbook: &str, ask_wait_min: f64, follow_up: bool) -> String {
+    let mut state = json!({
+        "task": "示例任务",
+        "options": {"cd": "〈工作目录〉", "askWaitMin": ask_wait_min},
+    });
+    let mut review = String::new();
+    if follow_up {
+        state["threadId"] = json!("example");
+        state["transcriptPath"] = json!("〈主会话记录路径〉");
+        state["options"]["addDirs"] = json!(["〈额外授权目录〉"]);
+        review = review_instructions(&json!({"verdict":"rework","text":"〈上轮反馈内容〉"}));
+    }
+    common_instructions(
+        "",
+        Path::new("〈任务目录〉"),
+        &state,
+        handbook,
+        if follow_up { 2 } else { 1 },
+        &review,
+    )
+}
+
+pub fn agent_examples() -> String {
+    let mut text = String::new();
+    for (title, agent, options) in [
+        (
+            "Codex · 可用界面操作模型",
+            "codex",
+            json!({"terraModel":"〈界面操作模型〉","effort":"〈推理档位〉"}),
+        ),
+        ("Codex · 无界面操作模型", "codex", json!({})),
+        ("DSH", "dsh", json!({})),
+        (
+            "Antigravity · Orchestrator",
+            "agy",
+            json!({"model":"orchestrator"}),
+        ),
+        ("Antigravity · 其他模型", "agy", json!({})),
+    ] {
+        let state = json!({"agent":agent,"options":options});
+        text.push_str(title);
+        text.push('\n');
+        text.push_str(&agent_instructions(Path::new("〈任务目录〉"), &state));
+        text.push('\n');
     }
     text
+}
+
+pub fn delegation_example() -> String {
+    peer_instructions(
+        "",
+        Path::new("〈任务目录〉"),
+        "示例任务",
+        "dsh",
+        &json!({"name":"DSH","role":"〈设置中的职责〉"}),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1866,7 +1958,8 @@ fn run_supervisor(
     let retries = state["options"]["retries"].as_u64().unwrap_or(3);
     // A retry belongs to the same assignment, so keep its original review.
     let review = super::mail::last_review(dir, state)
-        .map(|entry| format!("上轮验收反馈 · {}\n", super::mail::review_text(&entry)))
+        .as_ref()
+        .map(review_instructions)
         .unwrap_or_default();
     for attempt in 0..=retries {
         if stop.exists() {
@@ -1882,7 +1975,10 @@ fn run_supervisor(
             ("report", DispatchDocument::Report),
             ("review", DispatchDocument::Review),
         ] {
-            fs::write(dir.join(format!("turn-{round}.{topic}.md")), store.document(kind)?)?;
+            fs::write(
+                dir.join(format!("turn-{round}.{topic}.md")),
+                store.document(kind)?,
+            )?;
         }
         let revision = format!("{:x}", Sha256::digest(handbook.as_bytes()));
         if state["handbookRevision"].as_str() != Some(revision.as_str()) {

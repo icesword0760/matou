@@ -25,7 +25,7 @@ pub mod dsh_resume;
 pub mod egress_probe;
 pub mod environment_runtime;
 pub mod flow;
-mod foreman;
+pub mod foreman;
 pub mod fork_worktree;
 pub mod history;
 pub mod history_worker;

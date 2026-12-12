@@ -19,11 +19,13 @@ mod mail;
 #[path = "foreman_process.rs"]
 mod process;
 
+pub use process::{agent_examples, common_example, delegation_example};
+
 const SKILL: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md");
-const PARALLEL: &str =
+pub const PARALLEL: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/parallel.md");
-const REFERENCE: &str =
+pub const REFERENCE: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/reference.md");
 const USAGE: &str = "Usage:
   mt-foreman guide [kickoff|brief|report|review|parallel|reference]

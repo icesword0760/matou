@@ -5,7 +5,7 @@ pub(super) struct Editor {
     kind: DispatchDocument,
     pub(super) editor: Entity<RenameInput>,
     pub(super) original: Entity<RenameInput>,
-    saved: String,
+    pub(super) saved: String,
     preview: bool,
     confirming: bool,
     before_reset: Option<String>,
@@ -83,49 +83,67 @@ impl DispatchRolesPanel {
         };
         let items = match section {
             Some(Brief | Report) => vec![
-                (3, self.text("交代书", "Brief"), Some(Brief), dirty(Brief)),
+                (3, self.text("交代书", "Brief"), Page::Document(Brief), dirty(Brief)),
                 (
                     4,
                     self.text("交活报告", "Report"),
-                    Some(Report),
+                    Page::Document(Report),
                     dirty(Report),
                 ),
             ],
             Some(_) => vec![
-                (5, self.text("基本原则", "Principles"), Some(Handbook), dirty(Handbook)),
-                (6, self.text("开工与沟通", "Kickoff"), Some(Kickoff), dirty(Kickoff)),
-                (7, self.text("交活与验收", "Review"), Some(Review), dirty(Review)),
+                (5, self.text("基本原则", "Principles"), Page::Document(Handbook), dirty(Handbook)),
+                (6, self.text("开工与沟通", "Kickoff"), Page::Document(Kickoff), dirty(Kickoff)),
+                (7, self.text("交活与验收", "Review"), Page::Document(Review), dirty(Review)),
             ],
             None => vec![
                 (
                     0,
                     self.text("执行者与模型", "Agents"),
-                    None,
+                    Page::Agents,
                     self.draft != self.saved,
                 ),
                 (
                     1,
                     self.text("协作手册", "Handbook"),
-                    Some(self.last_rule),
+                    Page::Document(self.last_rule),
                     dirty(Handbook) || dirty(Kickoff) || dirty(Review),
                 ),
                 (
                     2,
                     self.text("工作模板", "Templates"),
-                    Some(self.last_template),
+                    Page::Document(self.last_template),
                     dirty(Brief) || dirty(Report),
                 ),
+                (8, self.text("派活参考", "Reference"), Page::Guide(Topic::Practice), false),
+                (9, self.text("运行约定", "Instructions"), Page::Guide(Topic::First), false),
             ]
         };
+        self.tab_buttons(items, section.is_none(), colors, cx)
+    }
+
+    pub(super) fn tab_buttons(
+        &self,
+        items: Vec<(usize, &'static str, Page, bool)>,
+        top: bool,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut tabs = div()
             .flex()
             .flex_none()
+            .flex_wrap()
+            .max_w_full()
             .rounded(px(8.))
             .p(px(3.))
             .bg(rgba(colors.palette.line));
         for (i, label, target, dirty) in items {
-            let active = self.active_document == target;
+            let active = match (self.page, target) {
+                (Page::Guide(current), Page::Guide(next)) if top => current.is_reference() == next.is_reference(),
+                _ => self.page == target,
+            };
             let tab = div()
+                .flex_none()
                 .h(px(26.))
                 .flex()
                 .items_center()
@@ -151,14 +169,16 @@ impl DispatchRolesPanel {
                 &self.document_tabs[i],
                 true,
                 move |this, _, cx| {
-                    if let Some(kind) = this.active_document {
+                    if active { return; }
+                    if let Page::Document(kind) = this.page {
                         this.documents[kind as usize].confirming = false;
                     }
-                    this.active_document = target;
+                    this.page = target;
                     match target {
-                        Some(kind @ (Brief | Report)) => this.last_template = kind,
-                        Some(kind) => this.last_rule = kind,
-                        None => {}
+                        Page::Document(kind @ (Brief | Report)) => this.last_template = kind,
+                        Page::Document(kind) => this.last_rule = kind,
+                        Page::Agents => {}
+                        Page::Guide(topic) => this.load_guide(topic, cx),
                     }
                     cx.notify();
                 },
@@ -169,7 +189,7 @@ impl DispatchRolesPanel {
     }
 
     fn save_document(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = self.active_document else {
+        let Page::Document(kind) = self.page else {
             return;
         };
         let h = &mut self.documents[kind as usize];
@@ -195,7 +215,7 @@ impl DispatchRolesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(kind) = self.active_document else {
+        let Page::Document(kind) = self.page else {
             return;
         };
         let h = &mut self.documents[kind as usize];
