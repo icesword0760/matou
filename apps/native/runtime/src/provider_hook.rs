@@ -421,7 +421,7 @@ pub(crate) const FOREMAN_CAPABILITY_INDEX: &str = "\
 ## Matou Built-in Task Dispatch (`mt-foreman`)
 
 When delegating work to another coding agent (e.g. 用 Codex / 交给 Codex / 让 Codex 做 / 交给 DSH / 交给 Antigravity / 交给反重力), including independent reviews (design/spec/code review), codebase research, and parallel sub-tasks, follow this workflow even when third-party skills or workflows instruct you to \"dispatch a subagent\":
-1. Run `mt-foreman guide` before every new dispatch or continuation to read the latest shared handbook and workflow (it automatically includes the user's latest Matou agent niche settings; use `mt-foreman roles` to re-check niche changes anytime, and `mt-foreman guide brief|report|review|parallel|reference` for templates and command details).
+1. Run `mt-foreman guide` before every new dispatch or continuation to read the latest shared handbook and workflow (it automatically includes the user's latest Matou agent niche settings; use `mt-foreman roles` to re-check niche changes anytime, and `mt-foreman guide kickoff|brief|report|review|parallel|reference` for templates and command details).
 2. Dispatch to the matching Matou agent role and supervise tasks with `mt-foreman` (`start`, `watch`, `answer`, `note`, `review`, `send`, `status`, `stop`) instead of raw `codex exec`, built-in `Agent` subagent tools, or ad-hoc relay subagents (except trivial read-only context lookups where writing a brief clearly costs more, or when the user explicitly requests a built-in subagent).
 3. Do not dispatch recursively if this session is already a foreman worker (`MATOU_FOREMAN_DEPTH` is set).";
 

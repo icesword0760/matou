@@ -10,6 +10,7 @@ const files = [
   'skills/agent-foreman/SKILL.md',
   'skills/agent-foreman/brief-template.md',
   'skills/agent-foreman/report-template.md',
+  'skills/agent-foreman/kickoff.md',
   'skills/agent-foreman/review.md',
   'skills/agent-foreman/parallel.md',
   'skills/agent-foreman/reference.md',
