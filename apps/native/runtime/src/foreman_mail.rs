@@ -433,7 +433,7 @@ fn wait_for_answer(directory: &Path, n: u64, minutes: f64) -> Result<i32> {
             if started.elapsed() >= until {
                 write_json(&outcome, &json!({"status": "timedout"}))?;
                 println!(
-                    "等了 {minutes} 分钟没有收到回答。\n需要授权的操作请停下等待，其他问题按本轮协作手册处理。用 inbox 查看迟到的回答。"
+                    "等了 {minutes} 分钟没有收到回答。\n需要授权的操作请停下等待。其他问题按本轮「开工与沟通」处理，未明确时暂停相关工作并说明在等什么。用 inbox 查看迟到的回答。"
                 );
                 return Ok(true);
             }

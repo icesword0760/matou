@@ -6,7 +6,7 @@
 
 | 命令 | 谁用 | 作用 |
 |---|---|---|
-| `guide [brief\|report\|review\|parallel\|reference]` | 发起方 | 查看当前手册和角色，或按需查看交代书、交活报告、验收流程和并行说明 |
+| `guide [kickoff\|brief\|report\|review\|parallel\|reference]` | 发起方 | 查看当前手册和角色，或按需查看交代书、交活报告、验收流程和并行说明 |
 | `roles` | 发起方 | 打印用户在 Matou 派活设置中自定义的最新 Agent 生态位与转包策略 |
 | `config` | 发起方 | 打印生效的运行默认值及 Matou 配置路径（如存在） |
 | `start <task> --cd <dir> [--brief f]` | 发起方 | 新任务；不带 `--brief` 时从 stdin 读交代书 |
@@ -80,7 +80,7 @@
 
 ## 交付与验收
 
-`guide brief` 读取最新交代书模板，已发出的交代书不改写。`guide report` 读取当前交活报告模板；`guide report 任务名 轮次` 读取该轮开始时保存的版本，协作者交活与主会话验收均以它为准。两份模板每栏必填，没有就写「无」，未验证的事项须明确说明。验收时读 `guide review`。
+`guide brief` 读取最新交代书模板，已发出的交代书不改写。`guide report` 读取当前交活报告模板；`guide report 任务名 轮次` 读取该轮开始时保存的版本，协作者交活与主会话验收均以它为准。两份模板每栏必填，没有就写「无」，未验证的事项须明确说明。开工与沟通用 `guide kickoff`，交活与验收用 `guide review`。两个命令都可追加「任务名 轮次」取回该轮约定。旧任务未留存时，按当时交代处理。
 
 `completed` 只说明本轮运行结束。查看 `status <task>` 中的 `review`，或用 `watch <task>` 看本轮反馈。未验收时为 `pending`。先看实物并按需要补验，有关键证据缺口时不提前通过。验收依据应包括实际效果、验证边界、重要取舍和对保留意见的回应。
 

@@ -21,15 +21,13 @@ mod process;
 
 const SKILL: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md");
-const REVIEW: &str =
-    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/review.md");
 const PARALLEL: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/parallel.md");
 const REFERENCE: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/reference.md");
 const USAGE: &str = "Usage:
-  mt-foreman guide [brief|report|review|parallel|reference]
-  mt-foreman guide report <任务名> <轮次>
+  mt-foreman guide [kickoff|brief|report|review|parallel|reference]
+  mt-foreman guide <kickoff|report|review> <任务名> <轮次>
   mt-foreman roles
   mt-foreman config
   mt-foreman models [--model M] [--effort E] [--refresh-models]
@@ -65,15 +63,20 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["guide", "report"] => {
                     emit(&Store::from_environment()?.document(DispatchDocument::Report)?)
                 }
-                ["guide", "report", task, round] => {
+                ["guide", topic @ ("kickoff" | "report" | "review"), task, round] => {
                     let dir = Store::from_environment()?.task_dir(task)?;
                     let round: u64 = round.parse().context("无效的交付轮次")?;
                     ensure!(round > 0, "无效的交付轮次");
-                    let text = fs::read_to_string(dir.join(format!("turn-{round}.report.md")))
-                        .context("此轮没有留存交活报告模板")?;
+                    let text = fs::read_to_string(dir.join(format!("turn-{round}.{topic}.md")))
+                        .with_context(|| format!("此轮没有留存 {topic}，请核对当时的交代"))?;
                     emit(&text)
                 }
-                ["guide", "review"] => emit(REVIEW),
+                ["guide", "kickoff"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Kickoff)?)
+                }
+                ["guide", "review"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Review)?)
+                }
                 ["guide", "parallel"] => emit(PARALLEL),
                 ["guide", "reference"] => emit(REFERENCE),
                 ["guide"] => {

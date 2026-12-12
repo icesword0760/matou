@@ -1691,7 +1691,7 @@ fn protocol_footer(
     let stage = if state["threadId"].as_str().is_some_and(|id| !id.is_empty()) {
         "续做，沿用已确认的任务决定"
     } else {
-        "新会话首次开工。开工前先对齐，说明目标、疑问、风险和做法，按下方 ask 提问，收到答复再动手。交代书明确跳过的纯机械操作除外"
+        "新会话首次开工"
     };
     let mut text = format!(
         r#"
@@ -1702,6 +1702,7 @@ fn protocol_footer(
 
 ## 码头运行说明
 - 你是协作者。本轮为{stage}。手册不改变用户授权、项目限制和任务目标。
+- 本轮动手前运行 {prefix}mt-foreman guide kickoff {argument} {round}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问用下方 ask。
 {review}{transcript}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - 工具刚启动时未出现，等 30 秒再检查。
 - 写入仅限 {cwd}{extra}。不执行 git push。仅在交代明确要求时提交到指定分支。
@@ -1710,7 +1711,6 @@ fn protocol_footer(
   不影响后续工作的小问题可以加 --no-wait，边做边等。
 - 每完成一步运行 {prefix}mt-foreman inbox {argument} 查看回答和留言，并向 {} 追加进度。
 - 长命令输出记入 {}。自行做的取舍和原因记入 {}。
-- 有分歧先核对用户原话并带证据提问。答复后仍有分歧，暂停争议部分，再问并注明「请升级给用户」。等不到答复不要擅自决定。
 - 到交代规定的关卡就停下。交活前运行 {prefix}mt-foreman guide report {argument} {round} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。
 "#,
         ask + 5.0,
@@ -1769,7 +1769,7 @@ fn protocol_footer(
             let command = format!(
                 "{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\" --brief \"交代书.md\""
             );
-            text.push_str(&format!("- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
+            text.push_str(&format!("- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
         }
     }
     text
@@ -1864,11 +1864,14 @@ fn run_supervisor(
         let files = TurnFiles::new(dir, round);
         // A retry is a new round too. Never replace instructions mid-generation.
         let handbook = store.document(DispatchDocument::Handbook)?;
-        // Keep delivery and review on the same template even if the user edits it mid-turn.
-        fs::write(
-            dir.join(format!("turn-{round}.report.md")),
-            store.document(DispatchDocument::Report)?,
-        )?;
+        // Both parties consult the same rules, even after an edit during this round.
+        for (topic, kind) in [
+            ("kickoff", DispatchDocument::Kickoff),
+            ("report", DispatchDocument::Report),
+            ("review", DispatchDocument::Review),
+        ] {
+            fs::write(dir.join(format!("turn-{round}.{topic}.md")), store.document(kind)?)?;
+        }
         let revision = format!("{:x}", Sha256::digest(handbook.as_bytes()));
         if state["handbookRevision"].as_str() != Some(revision.as_str()) {
             if round > 1 {

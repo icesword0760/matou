@@ -187,8 +187,8 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(prompt.contains("mt-foreman ask 示例-codex --message \"问题.md\""));
     assert!(prompt.contains("验证旧工作区"));
     // A fresh session aligns before starting; without a Matou owner there is no transcript to cite.
-    assert!(prompt.contains("开工前先对齐"));
-    assert!(prompt.contains("请升级给用户"));
+    assert!(prompt.contains("guide kickoff 示例-codex 1"));
+    assert!(!prompt.contains("请升级给用户"));
     assert!(!prompt.contains("原始记录："));
     assert_eq!(read(fixture.cwd.join("child-env.txt")), "1/codex\n");
     assert!(
@@ -226,7 +226,7 @@ printf '%s\n' 'fixture diagnostic' >&2
     let roles = fixture.base.join("dispatch-roles.json");
     let store = matou_native_core::dispatch_roles::DispatchRolesStore::for_data_root(&fixture.base);
     let custom = "交付时先列风险。\n本轮请附上验证步骤。";
-    use matou_native_core::dispatch_roles::DispatchDocument::{Brief, Handbook, Report};
+    use matou_native_core::dispatch_roles::DispatchDocument::{Brief, Handbook, Kickoff, Report, Review};
     store.save_document(Handbook, custom).unwrap();
     store.save_document(Brief, "## 本次交代").unwrap();
     store.save_document(Report, "## 本次交活").unwrap();
@@ -246,7 +246,12 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(!guide(&[]).contains("共同目标"));
     assert!(guide(&["brief"]).contains("本次交代"));
     assert!(guide(&["report"]).contains("本次交活"));
-    assert!(guide(&["review"]).contains("独立判断"));
+    assert!(guide(&["kickoff", task, "1"]).contains("请升级给用户"));
+    assert!(guide(&["review", task, "1"]).contains("独立判断"));
+    store.save_document(Kickoff, "开工先核对样本").unwrap();
+    store.save_document(Review, "按样本验收").unwrap();
+    assert!(guide(&["kickoff"]).contains("先核对样本"));
+    assert!(guide(&["review"]).contains("按样本验收"));
     assert!(prompt.contains("guide report 示例-codex 1"));
     assert!(!prompt.contains("四、验证缺口"));
     assert!(guide(&["report", task, "1"]).contains("四、验证缺口"));
@@ -271,6 +276,11 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(fixture.run(&["watch", task], 0).contains("验收通过"));
     assert!(prompt.contains("续做"));
     assert!(!prompt.contains("开工前先对齐"));
+    assert!(prompt.contains("guide kickoff 示例-codex 2"));
+    assert!(guide(&["kickoff", task, "2"]).contains("先核对样本"));
+    store.save_document(Review, Review.default_text()).unwrap();
+    assert!(guide(&["review", task, "2"]).contains("按样本验收"));
+    assert!(guide(&["review"]).contains("独立判断"));
     assert!(prompt.contains("guide report 示例-codex 2"));
     store.save_document(Report, Report.default_text()).unwrap();
     assert!(guide(&["report", task, "2"]).contains("本次交活"));

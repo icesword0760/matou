@@ -18,6 +18,8 @@ pub enum DispatchDocument {
     Handbook,
     Brief,
     Report,
+    Kickoff,
+    Review,
 }
 
 impl DispatchDocument {
@@ -26,6 +28,8 @@ impl DispatchDocument {
         match self {
             Self::Handbook => include_str!("dispatch-handbook.md"),
             Self::Brief => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/brief-template.md"),
+            Self::Kickoff => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/kickoff.md"),
+            Self::Review => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/review.md"),
             Self::Report => include_str!("../../runtime/control-assets/providers/claude-plugin/skills/agent-foreman/report-template.md"),
         }
     }
@@ -34,6 +38,8 @@ impl DispatchDocument {
         match self {
             Self::Handbook => "dispatch-handbook.md",
             Self::Brief => "dispatch-brief-template.md",
+            Self::Kickoff => "dispatch-kickoff.md",
+            Self::Review => "dispatch-review.md",
             Self::Report => "dispatch-report-template.md",
         }
     }

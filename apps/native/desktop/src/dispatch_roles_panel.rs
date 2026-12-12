@@ -232,10 +232,13 @@ impl Colors {
 }
 
 pub struct DispatchRolesPanel {
-    documents: [handbook::Editor; 3],
+    documents: [handbook::Editor; 5],
     active_document: Option<DispatchDocument>,
     last_template: DispatchDocument,
-    document_tabs: [FocusHandle; 5],
+    last_rule: DispatchDocument,
+    document_tabs: [FocusHandle; 8],
+    attachments_focus: FocusHandle,
+    show_attachments: bool,
     store: Rc<DispatchRolesStore>,
     data_root: PathBuf,
     saved: DispatchRolesConfig,
@@ -271,7 +274,7 @@ impl DispatchRolesPanel {
     pub fn new(
         store: Rc<DispatchRolesStore>,
         snapshot: DispatchRolesSnapshot,
-        documents: [(DispatchDocument, String); 3],
+        documents: [(DispatchDocument, String); 5],
         locale: InterfaceLocale,
         skin: Arc<ResolvedSkin>,
         cx: &mut Context<Self>,
@@ -338,6 +341,9 @@ impl DispatchRolesPanel {
             documents,
             active_document: None,
             last_template: DispatchDocument::Brief,
+            last_rule: DispatchDocument::Handbook,
+            attachments_focus: cx.focus_handle().tab_stop(true),
+            show_attachments: false,
             document_tabs: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             store,
             data_root,
@@ -1318,8 +1324,12 @@ impl DispatchRolesPanel {
             cx,
         );
         let intro = match self.active_document {
-            Some(DispatchDocument::Handbook) => self.text("双方共享的协作原则。具体栏目请在「工作模板」中修改。",
-                "Shared principles. Edit individual fields in Templates."),
+            Some(DispatchDocument::Handbook) => self.text("主会话和协作者每轮共同遵循的原则。",
+                "Shared each round. Edit briefs and reports in Templates."),
+            Some(DispatchDocument::Kickoff) => self.text("双方按这份约定对齐目标、处理分歧和等待答复。",
+                "How both parties align, handle disagreements and wait for answers."),
+            Some(DispatchDocument::Review) => self.text("主会话按这份约定检查成果、补验和安排返工。",
+                "How the lead verifies the work and requests changes."),
             Some(DispatchDocument::Brief) => self.text("派活前，主会话按这份模板写交代书。每栏必填，没有就写「无」。",
                 "The lead fills every brief field before dispatch. Write “None” if not applicable."),
             Some(DispatchDocument::Report) => self.text("交活时，协作者按这份模板向主会话汇报。每栏必填，没有就写「无」。",
