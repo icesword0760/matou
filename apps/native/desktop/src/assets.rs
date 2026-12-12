@@ -39,6 +39,9 @@ impl AssetSource for NativeAssets {
             }
             "icons/upload.svg" => include_bytes!("../assets/icons/upload.svg"),
             "icons/search.svg" => include_bytes!("../assets/icons/search.svg"),
+            "icons/book-open.svg" => include_bytes!("../assets/icons/book-open.svg"),
+            "icons/eye.svg" => include_bytes!("../assets/icons/eye.svg"),
+            "icons/lock.svg" => include_bytes!("../assets/icons/lock.svg"),
             "icons/chevron-down.svg" => include_bytes!("../assets/icons/chevron-down.svg"),
             "icons/chevron-right.svg" => include_bytes!("../assets/icons/chevron-right.svg"),
             "icons/trash-2.svg" => include_bytes!("../assets/icons/trash-2.svg"),

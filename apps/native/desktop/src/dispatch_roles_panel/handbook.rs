@@ -6,8 +6,8 @@ pub(super) struct Editor {
     pub(super) editor: Entity<RenameInput>,
     pub(super) original: Entity<RenameInput>,
     pub(super) saved: String,
-    preview: bool,
-    confirming: bool,
+    pub(super) preview: bool,
+    pub(super) confirming: bool,
     before_reset: Option<String>,
     notice: Option<Result<(), String>>,
     compare: FocusHandle,
@@ -115,17 +115,14 @@ impl DispatchRolesPanel {
                     Page::Document(self.last_template),
                     dirty(Brief) || dirty(Report),
                 ),
-                (8, self.text("派活参考", "Reference"), Page::Guide(Topic::Practice), false),
-                (9, self.text("运行约定", "Instructions"), Page::Guide(Topic::First), false),
             ]
         };
-        self.tab_buttons(items, section.is_none(), colors, cx)
+        self.tab_buttons(items, colors, cx)
     }
 
     pub(super) fn tab_buttons(
         &self,
         items: Vec<(usize, &'static str, Page, bool)>,
-        top: bool,
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -138,10 +135,7 @@ impl DispatchRolesPanel {
             .p(px(3.))
             .bg(rgba(colors.palette.line));
         for (i, label, target, dirty) in items {
-            let active = match (self.page, target) {
-                (Page::Guide(current), Page::Guide(next)) if top => current.is_reference() == next.is_reference(),
-                _ => self.page == target,
-            };
+            let active = self.page == target;
             let tab = div()
                 .flex_none()
                 .h(px(26.))
@@ -178,7 +172,7 @@ impl DispatchRolesPanel {
                         Page::Document(kind @ (Brief | Report)) => this.last_template = kind,
                         Page::Document(kind) => this.last_rule = kind,
                         Page::Agents => {}
-                        Page::Guide(topic) => this.load_guide(topic, cx),
+                        Page::Guide(topic) => this.load_guide(topic, false, cx),
                     }
                     cx.notify();
                 },

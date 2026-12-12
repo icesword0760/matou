@@ -245,9 +245,10 @@ pub struct DispatchRolesPanel {
     documents: [handbook::Editor; 5],
     page: Page,
     reader: Option<Entity<RenameInput>>,
+    guides: guides::Controls,
     last_template: DispatchDocument,
     last_rule: DispatchDocument,
-    document_tabs: [FocusHandle; 14],
+    document_tabs: [FocusHandle; 12],
     attachments_focus: FocusHandle,
     show_attachments: bool,
     store: Rc<DispatchRolesStore>,
@@ -352,6 +353,7 @@ impl DispatchRolesPanel {
             documents,
             page: Page::Agents,
             reader: None,
+            guides: guides::Controls::new(cx),
             last_template: DispatchDocument::Brief,
             last_rule: DispatchDocument::Handbook,
             attachments_focus: cx.focus_handle().tab_stop(true),
@@ -830,6 +832,11 @@ impl DispatchRolesPanel {
     }
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if std::mem::take(&mut self.guides.menu_open) {
+            window.focus(&self.guides.trigger);
+            cx.notify();
+            return true;
+        }
         let Some(menu) = self.menu.take() else {
             return false;
         };
@@ -891,6 +898,10 @@ impl DispatchRolesPanel {
     }
 
     fn menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guides.menu_open {
+            self.guide_menu_key(event, window, cx);
+            return;
+        }
         let Some(menu) = self.menu.as_ref() else {
             return;
         };
@@ -1281,6 +1292,11 @@ impl DispatchRolesPanel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            if this.guides.menu_open {
+                                this.close_menu(window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             let target = CHOICE_ORDER.into_iter().find(|choice| {
                                 this.anchor_bounds.borrow()[choice.slot()]
                                     .is_some_and(|bounds| bounds.contains(&event.position))
@@ -1351,13 +1367,17 @@ impl DispatchRolesPanel {
                 "Changes apply to new tasks. Existing tasks keep their agent."),
         };
         let stack_tabs = compact || self.pane_width.get() < px(520.);
+        let lookup = self.lookup_button(colors, cx);
         div().flex().flex_col().gap(px(5.)).flex_none()
             .child(div().flex().items_center().justify_between().gap(px(8.))
-                .when(stack_tabs, |el| el.flex_col().items_start())
-                .when(!stack_tabs, |el| el.pr(px(36.)))
+                .pr(px(36.))
                 .child(div().text_size(px(19.)).line_height(px(23.)).font_weight(FontWeight(680.))
                     .child(self.text("派活", "Dispatch")))
-                .child(self.tabs(colors, cx)))
+                .child(div().flex().items_center().gap(px(12.))
+                    .when(!stack_tabs, |el| el.child(self.tabs(colors, cx))
+                        .child(div().w(px(1.)).h(px(18.)).bg(rgba(colors.palette.line_strong))))
+                    .child(lookup)))
+            .when(stack_tabs, |el| el.child(self.tabs(colors, cx)))
             .child(div().flex().gap(px(6.)).items_center().justify_between()
                 .child(Self::label(colors, intro).flex_1().min_w_0().whitespace_normal())
                 .when(self.page == Page::Agents, |el| el.child(refresh)))
@@ -2002,7 +2022,7 @@ impl Render for DispatchRolesPanel {
         // Previous-frame anchors are read by the menu. Each enabled trigger
         // publishes its new bounds in the current frame.
         let menu = self.render_menu(viewport, colors, cx);
-        let backdrop = menu.as_ref().map(|_| self.backdrop(viewport, cx));
+        let backdrop = (menu.is_some() || self.guides.menu_open).then(|| self.backdrop(viewport, cx));
         let root = div();
         #[cfg(debug_assertions)]
         let root = observe_layout(root, |probe, children| {
@@ -2034,14 +2054,14 @@ impl Render for DispatchRolesPanel {
                 .absolute()
                 .inset_0()
                 .size_full(),
-            )
-            .child(self.header(colors, compact, cx));
+            );
         if let Page::Guide(topic) = self.page {
             return root.child(self.guide_view(topic, colors, cx));
         }
+        let root = root.child(self.header(colors, compact, cx));
         if let Page::Document(kind) = self.page {
             return root.capture_key_down(cx.listener(Self::document_key))
-                .child(self.document_view(kind, colors, compact, cx));
+                .child(self.document_view(kind, colors, compact, cx)).children(backdrop);
         }
         root.child(self.policy(narrow, compact, viewport, colors, cx))
             .child(
