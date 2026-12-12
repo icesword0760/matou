@@ -226,20 +226,31 @@ printf '%s\n' 'fixture diagnostic' >&2
     let roles = fixture.base.join("dispatch-roles.json");
     let store = matou_native_core::dispatch_roles::DispatchRolesStore::for_data_root(&fixture.base);
     let custom = "交付时先列风险。\n本轮请附上验证步骤。";
-    store.save_handbook(custom).unwrap();
-    let guide = || {
+    use matou_native_core::dispatch_roles::DispatchDocument::{Brief, Handbook, Report};
+    store.save_document(Handbook, custom).unwrap();
+    store.save_document(Brief, "## 本次交代").unwrap();
+    store.save_document(Report, "## 本次交活").unwrap();
+    let guide = |args: &[&str]| {
         check(
             fixture
                 .command()
                 .env("MATOU_FOREMAN_ROLES_FILE", &roles)
                 .arg("guide")
+                .args(args)
                 .output()
                 .unwrap(),
             0,
         )
     };
-    assert!(guide().contains(custom));
-    assert!(!guide().contains("开工前先对齐"));
+    assert!(guide(&[]).contains(custom));
+    assert!(!guide(&[]).contains("共同目标"));
+    assert!(guide(&["brief"]).contains("本次交代"));
+    assert!(guide(&["report"]).contains("本次交活"));
+    assert!(guide(&["review"]).contains("独立判断"));
+    assert!(prompt.contains("guide report 示例-codex 1"));
+    assert!(!prompt.contains("四、验证缺口"));
+    assert!(guide(&["report", task, "1"]).contains("四、验证缺口"));
+    assert!(!guide(&[]).contains("本次交活"));
     let watch = check(
         fixture
             .command()
@@ -260,10 +271,18 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(fixture.run(&["watch", task], 0).contains("验收通过"));
     assert!(prompt.contains("续做"));
     assert!(!prompt.contains("开工前先对齐"));
+    assert!(prompt.contains("guide report 示例-codex 2"));
+    store.save_document(Report, Report.default_text()).unwrap();
+    assert!(guide(&["report", task, "2"]).contains("本次交活"));
+    assert!(guide(&["report"]).contains("每栏必填"));
+    assert!(guide(&["brief"]).contains("本次交代"));
+    store.save_document(Brief, Brief.default_text()).unwrap();
+    assert!(guide(&["brief"]).contains("每栏必填"));
+    assert!(guide(&[]).contains(custom));
     store
-        .save_handbook(matou_native_core::dispatch_roles::DEFAULT_HANDBOOK)
+        .save_document(Handbook, Handbook.default_text())
         .unwrap();
-    assert!(guide().contains("开工前先对齐"));
+    assert!(guide(&[]).contains("共同目标"));
     assert!(!roles.exists());
 }
 

@@ -168,7 +168,7 @@ fn commands_work_with_empty_path_and_the_legacy_home_layout() {
         );
     }
 
-    assert!(fixture.invoke(&["guide"], 0).contains("什么时候派活"));
+    assert!(fixture.invoke(&["guide"], 0).contains("共同目标"));
     assert!(
         fixture
             .invoke(&["guide", "brief"], 0)

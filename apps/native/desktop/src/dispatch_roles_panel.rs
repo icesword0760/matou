@@ -15,7 +15,7 @@ use matou_native_core::{
     dispatch_model_catalog::{DispatchModelCatalog, probe_local_cli_models},
     dispatch_roles::{
         AGY_EFFORTS, AgentRoleConfig, BUILTIN_AGENTS, CODEX_EFFORTS, DSH_EFFORTS, DispatchRoleMode,
-        DispatchRolesConfig, DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS,
+        DispatchDocument, DispatchRolesConfig, DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS,
         agent_display_name, agy_effort_suffix, default_role_text, effort_is_fixed, effort_label_zh,
         format_roles_markdown, speed_options,
     },
@@ -232,7 +232,10 @@ impl Colors {
 }
 
 pub struct DispatchRolesPanel {
-    handbook: handbook::Handbook,
+    documents: [handbook::Editor; 3],
+    active_document: Option<DispatchDocument>,
+    last_template: DispatchDocument,
+    document_tabs: [FocusHandle; 5],
     store: Rc<DispatchRolesStore>,
     data_root: PathBuf,
     saved: DispatchRolesConfig,
@@ -268,7 +271,7 @@ impl DispatchRolesPanel {
     pub fn new(
         store: Rc<DispatchRolesStore>,
         snapshot: DispatchRolesSnapshot,
-        handbook_text: String,
+        documents: [(DispatchDocument, String); 3],
         locale: InterfaceLocale,
         skin: Arc<ResolvedSkin>,
         cx: &mut Context<Self>,
@@ -321,15 +324,21 @@ impl DispatchRolesPanel {
                 cx.notify();
             }
         }));
-        let handbook = handbook::Handbook::new(handbook_text, cx);
-        subscriptions.push(cx.subscribe(&handbook.editor, |this, _, event, cx| {
-            if matches!(event, RenameInputEvent::Changed) {
-                this.handbook.changed(cx);
-                cx.notify();
-            }
-        }));
+        let documents = documents.map(|(kind, text)| {
+            let editor = handbook::Editor::new(kind, text, cx);
+            subscriptions.push(cx.subscribe(&editor.editor, move |this, _, event, cx| {
+                if matches!(event, RenameInputEvent::Changed) {
+                    this.documents[kind as usize].changed(cx);
+                    cx.notify();
+                }
+            }));
+            editor
+        });
         let mut panel = Self {
-            handbook,
+            documents,
+            active_document: None,
+            last_template: DispatchDocument::Brief,
+            document_tabs: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             store,
             data_root,
             draft: saved.clone(),
@@ -389,7 +398,8 @@ impl DispatchRolesPanel {
         let colors = Colors::new(&self.skin);
         let input_text = rgba(colors.input_text);
         let muted = rgba(colors.palette.muted);
-        for input in self.numbers.iter().chain(&self.roles).chain([&self.search, &self.handbook.editor, &self.handbook.original]) {
+        for input in self.numbers.iter().chain(&self.roles).chain([&self.search])
+            .chain(self.documents.iter().flat_map(|doc| [&doc.editor, &doc.original])) {
             let placeholder = if *input == self.search {
                 self.text("搜索模型…", "Search models…")
             } else {
@@ -1273,7 +1283,7 @@ impl DispatchRolesPanel {
         .into_any_element()
     }
 
-    fn header(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+    fn header(&self, colors: Colors, compact: bool, cx: &mut Context<Self>) -> Div {
         let label = if self.refreshing {
             self.text("正在刷新…", "Refreshing…")
         } else {
@@ -1307,22 +1317,27 @@ impl DispatchRolesPanel {
             |this, _, cx| this.refresh(true, cx),
             cx,
         );
-        let intro = if self.handbook.open {
-            self.text("派活方和协作者共用这份手册。你可以自由改写全文，约定如何分工、处理分歧和验收。",
-                "Edit the shared instructions for delegation, disagreements and acceptance.")
-        } else {
-            self.text("设置模型和职责。保存后新派活生效，旧任务保留原执行者。协作方式可在「协作手册」中修改。",
-                "Changes apply to new tasks. Existing tasks keep their agent. Edit collaboration rules in Handbook.")
+        let intro = match self.active_document {
+            Some(DispatchDocument::Handbook) => self.text("双方共享的协作原则。具体栏目请在「工作模板」中修改。",
+                "Shared principles. Edit individual fields in Templates."),
+            Some(DispatchDocument::Brief) => self.text("派活前，主会话按这份模板写交代书。每栏必填，没有就写「无」。",
+                "The lead fills every brief field before dispatch. Write “None” if not applicable."),
+            Some(DispatchDocument::Report) => self.text("交活时，协作者按这份模板向主会话汇报。每栏必填，没有就写「无」。",
+                "The collaborator reports to the lead. Fill every field or write “None”."),
+            None => self.text("设置模型和职责。保存后新派活生效，旧任务保留原执行者。",
+                "Changes apply to new tasks. Existing tasks keep their agent."),
         };
         div().flex().flex_col().gap(px(5.)).flex_none()
-            .child(div().flex().items_center().justify_between().gap(px(8.)).pr(px(36.))
+            .child(div().flex().items_center().justify_between().gap(px(8.))
+                .when(compact, |el| el.flex_col().items_start())
+                .when(!compact, |el| el.pr(px(36.)))
                 .child(div().text_size(px(19.)).line_height(px(23.)).font_weight(FontWeight(680.))
                     .child(self.text("派活", "Dispatch")))
                 .child(self.tabs(colors, cx)))
             .child(div().flex().gap(px(6.)).items_center().justify_between()
                 .child(Self::label(colors, intro).flex_1().min_w_0().whitespace_normal())
-                .when(!self.handbook.open, |el| el.child(refresh)))
-            .when(!self.handbook.open && !feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
+                .when(self.active_document.is_none(), |el| el.child(refresh)))
+            .when(self.active_document.is_none() && !feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
     }
 
     fn number_field(&self, index: usize, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -1996,10 +2011,10 @@ impl Render for DispatchRolesPanel {
                 .inset_0()
                 .size_full(),
             )
-            .child(self.header(colors, cx));
-        if self.handbook.open {
-            return root.capture_key_down(cx.listener(Self::handbook_key))
-                .child(self.handbook_view(colors, compact, cx));
+            .child(self.header(colors, compact, cx));
+        if let Some(kind) = self.active_document {
+            return root.capture_key_down(cx.listener(Self::document_key))
+                .child(self.document_view(kind, colors, compact, cx));
         }
         root.child(self.policy(narrow, compact, viewport, colors, cx))
             .child(
