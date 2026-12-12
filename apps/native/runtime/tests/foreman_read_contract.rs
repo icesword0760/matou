@@ -172,7 +172,7 @@ fn commands_work_with_empty_path_and_the_legacy_home_layout() {
     assert!(
         fixture
             .invoke(&["guide", "brief"], 0)
-            .contains("一句话说清要交付什么")
+            .contains("一句话说明交付结果。保留五个栏名")
     );
     assert!(
         fixture

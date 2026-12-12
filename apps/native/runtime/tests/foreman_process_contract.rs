@@ -162,8 +162,15 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(watch.contains("界面操作子代理 → gpt-6.1-terra"));
     assert!(watch.contains("已交付，待验收"));
     assert!(watch.contains("我自己做的决定：无"));
-    assert!(watch.contains("交代书可能漏填或留空：目标、实际场景"));
-    assert!(watch.contains("交活报告可能漏填或留空：完成情况、实际成果"));
+    assert!(
+        watch
+            .contains("交代书可能漏填或留空：用户目标、实现基准、原因与方案、工作边界、验收契约。")
+    );
+    assert!(
+        watch.contains(
+            "交活报告可能漏填或留空：未完成、未验证和偏离项、验收证据、交付物与额外发现。"
+        )
+    );
     let state = fixture.state(task);
     assert_eq!(state["status"], "completed");
     assert_eq!(state["agent"], "codex");
@@ -251,14 +258,14 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(guide(&["brief"]).contains("本次交代"));
     assert!(guide(&["report"]).contains("本次交活"));
     assert!(guide(&["kickoff", task, "1"]).contains("请升级给用户"));
-    assert!(guide(&["review", task, "1"]).contains("独立判断"));
+    assert!(guide(&["review", task, "1"]).contains("发起方独立验收"));
     store.save_document(Kickoff, "开工先核对样本").unwrap();
     store.save_document(Review, "按样本验收").unwrap();
     assert!(guide(&["kickoff"]).contains("先核对样本"));
     assert!(guide(&["review"]).contains("按样本验收"));
     assert!(prompt.contains("guide report 示例-codex 1"));
-    assert!(!prompt.contains("四、验证缺口"));
-    assert!(guide(&["report", task, "1"]).contains("四、验证缺口"));
+    assert!(!prompt.contains("一、未完成、未验证和偏离项"));
+    assert!(guide(&["report", task, "1"]).contains("一、未完成、未验证和偏离项"));
     assert!(!guide(&[]).contains("本次交活"));
     let watch = check(
         fixture
@@ -281,19 +288,19 @@ printf '%s\n' 'fixture diagnostic' >&2
     record("2", "accept", 0);
     assert!(fixture.run(&["watch", task], 0).contains("验收通过"));
     assert!(prompt.contains("续做"));
-    assert!(!prompt.contains("开工前先对齐"));
+    assert!(!prompt.contains("开工前对齐"));
     assert!(prompt.contains("guide kickoff 示例-codex 2"));
     assert!(guide(&["kickoff", task, "2"]).contains("先核对样本"));
     store.save_document(Review, Review.default_text()).unwrap();
     assert!(guide(&["review", task, "2"]).contains("按样本验收"));
-    assert!(guide(&["review"]).contains("独立判断"));
+    assert!(guide(&["review"]).contains("发起方独立验收"));
     assert!(prompt.contains("guide report 示例-codex 2"));
     store.save_document(Report, Report.default_text()).unwrap();
     assert!(guide(&["report", task, "2"]).contains("本次交活"));
-    assert!(guide(&["report"]).contains("每栏必填"));
+    assert!(guide(&["report"]).contains("保留三栏，先说缺口"));
     assert!(guide(&["brief"]).contains("本次交代"));
     store.save_document(Brief, Brief.default_text()).unwrap();
-    assert!(guide(&["brief"]).contains("每栏必填"));
+    assert!(guide(&["brief"]).contains("保留五个栏名"));
     assert!(guide(&[]).contains(custom));
     store
         .save_document(Handbook, Handbook.default_text())
