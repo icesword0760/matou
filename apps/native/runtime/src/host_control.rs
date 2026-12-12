@@ -108,6 +108,19 @@ pub(crate) struct RunControl {
 }
 
 impl RunControl {
+    pub(crate) fn bind_memory(&self, run: &str, grant: crate::project_memory::Grant) {
+        if let Some(cap) = self
+            .tokens
+            .records
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.run_id == run)
+        {
+            cap.memory = Some(grant);
+        }
+    }
+
     pub(crate) fn inject(
         &self,
         launch: &mut ShellLaunch,
@@ -204,6 +217,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MANAGED_SCOPES: &[&str] = &[
     "host.identify",
+    "memory.read",
     "host.list",
     "terminal.read-current",
     "terminal.read-history",
@@ -234,6 +248,7 @@ const OTHER_METHODS: &[&str] = &[
 ];
 
 struct Capability {
+    memory: Option<crate::project_memory::Grant>,
     digest: [u8; 32],
     run_id: String,
     session_id: String,
@@ -279,6 +294,7 @@ impl Tokens {
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("generate control capability"))?;
         let token = URL_SAFE_NO_PAD.encode(bytes);
         let mut capability = Capability {
+            memory: None,
             digest: Sha256::digest(token.as_bytes()).into(),
             run_id: run_id.into(),
             session_id: session_id.into(),
@@ -1852,7 +1868,34 @@ fn enqueue(
     sender: &SyncSender<Pending>,
     response_written: Arc<AtomicBool>,
 ) -> WireResult<Vec<u8>> {
-    state.authorize(&request.digest, request.method, request.deadline)?;
+    let caller = state.authorize(&request.digest, request.method, request.deadline)?;
+    if request.method == "memory.read" {
+        let fields = object(request.params)?;
+        let id = fields
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                fields.len() == 1 && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .ok_or(Fault::new(INVALID, "expected a memory ID"))?;
+        let grant = state
+            .tokens
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r.run_id == caller.run_id
+                    && r.session_id == caller.session_id
+                    && bool::from(r.digest.ct_eq(&request.digest))
+            })
+            .and_then(|r| r.memory.clone());
+        let text = grant
+            .and_then(|g| g.read(id))
+            .ok_or(Fault::new("CAPABILITY_DENIED", "memory unavailable"))?;
+        state.authorize(&request.digest, request.method, request.deadline)?;
+        return serialize_ok(request.id, json!({"text":text}));
+    }
     let action = Action::parse(request.method, request.params)?;
     let (reply, response) = mpsc::sync_channel(1);
     let pending = Pending {
@@ -4538,6 +4581,56 @@ fn set_prompt_receipt(
             "INTERNAL_ERROR",
             "first prompt reservation disappeared",
         ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn project_memory_control_round_trip() -> Result<()> {
+    use crate::project_memory::{Change, Grant, Snapshot};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = ControlServer::listen(
+        root,
+        "memory",
+        Connection::open_in_memory()?,
+        now_ms,
+        IDLE_TIMEOUT,
+    )?;
+    let runs = server.runs();
+    let mut s = Snapshot::load(root, root, root)?;
+    s.change(Change::Add("title".into(), "fixture text".into(), false))?;
+    s.change(Change::Enable(true))?;
+    let id = s.items[0].id.clone();
+    let invoke = |token: &str, id: &str| {
+        let mut out = Vec::new();
+        let code = crate::mt_cli::run_with(
+            &["memory".into(), "read".into(), id.into()],
+            || {
+                (
+                    Some(runs.endpoint.clone().into_os_string()),
+                    Some(token.into()),
+                )
+            },
+            &mut out,
+            &mut Vec::new(),
+        );
+        (code, String::from_utf8(out).unwrap())
+    };
+    for target in ["codex", "claude-code", "antigravity", "dsh"] {
+        let token = runs
+            .tokens
+            .issue(target, "session", MANAGED_SCOPES, i64::MAX)?;
+        assert_ne!(invoke(&token, &id).0, 0);
+        runs.bind_memory(target, Grant::new(root, root, root, root, target).unwrap());
+        let (code, text) = invoke(&token, &id);
+        assert_eq!(code, 0);
+        assert_eq!(text.trim(), "fixture text");
+        assert_ne!(invoke(&token, "../private").0, 0);
+        assert_ne!(invoke(&token, &"0".repeat(32)).0, 0);
+        runs.revoke(target);
+        assert_ne!(invoke(&token, &id).0, 0);
     }
     Ok(())
 }

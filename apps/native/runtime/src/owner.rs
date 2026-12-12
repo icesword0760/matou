@@ -707,6 +707,8 @@ pub struct ShellOwner {
     codex_titles: codex_title::Reader,
     codex_hud: codex_events::HudReader,
     footer_usage: crate::subscription_footer::Cache,
+    pub(crate) prepared_memory: Option<crate::project_memory::Grant>,
+    pub(crate) memory_hint: Option<(usize, usize)>,
     run_control: Option<RunControl>,
     control_bin: Option<PathBuf>,
     closing: bool,
@@ -1166,6 +1168,8 @@ impl ShellOwner {
             codex_titles: codex_title::Reader::default(),
             codex_hud: codex_events::HudReader::default(),
             footer_usage: Default::default(),
+            prepared_memory: None,
+            memory_hint: None,
             run_control: None,
             control_bin: None,
             closing: false,
@@ -3195,6 +3199,14 @@ impl ShellOwner {
             .is_some_and(|shell| shell.retiring)
     }
 
+    pub(crate) fn has_agent_run(&self, session_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_runs WHERE session_id=? AND profile <> 'shell')",
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn has_shell_run(&self, session_id: &str) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM session_runs WHERE session_id=?)",
@@ -5023,6 +5035,7 @@ impl ShellOwner {
             Some(SpecialLaunch::CodexFork { authority, .. }) => authority.run_id.to_string(),
             _ => (self.next_id)(),
         };
+        let mut memory = None;
         let mut permission_starting = false;
         let mut gateway = None;
         let mut agent_status_directory = None;
@@ -5175,6 +5188,28 @@ impl ShellOwner {
                     .unwrap_or_default();
                 format_roles_markdown(&config)
             });
+            self.memory_hint = None;
+            if let Some(grant) = self.prepared_memory.take()
+                && foreman_available
+                && expected_id.is_none()
+                && fork_source_id.is_none()
+                && !permission_starting
+                && !self.has_agent_run(&session_id).unwrap_or(true)
+                && !matches!(
+                    &special,
+                    Some(
+                        SpecialLaunch::Dsh {
+                            binding: Some(_),
+                            ..
+                        } | SpecialLaunch::CodexFork { .. }
+                    )
+                )
+                && let Ok(Some(workspace)) = self.session_workspace(&session_id)
+                && let Ok(root) = self.workspace_path_target(&workspace)
+                && grant.current(profile.kind(), Path::new(&root), &options.launch.cwd)
+            {
+                memory = Some(grant);
+            }
             let mut registration = self
                 .register_hook(
                     &mut options,
@@ -5185,6 +5220,16 @@ impl ShellOwner {
                     roles_markdown.as_deref(),
                 )
                 .context(HookSetup)?;
+            if let Some(grant) = &memory {
+                registration.memory(grant.clone());
+            }
+            if profile == LaunchProfile::ClaudeCode {
+                set_var(
+                    &mut options.launch.env,
+                    "MATOU_MEMORY_STARTUP".into(),
+                    if memory.is_some() { "1" } else { "0" }.into(),
+                );
+            }
             let mut dsh = None;
             let mut antigravity = None;
             let mut antigravity_config = Vec::new();
@@ -5498,6 +5543,11 @@ impl ShellOwner {
         if let Some(control) = &self.run_control {
             match control.inject(&mut options.launch, &session_id, &run_id) {
                 Ok(()) => {
+                    if let Some(mut grant) = memory {
+                        self.memory_hint = Some(grant.counts);
+                        grant.payload = String::new();
+                        control.bind_memory(&run_id, grant);
+                    }
                     if let Some(bin) = &self.control_bin {
                         let launch = &mut options.launch;
                         let path = get_var(&launch.env, "PATH")

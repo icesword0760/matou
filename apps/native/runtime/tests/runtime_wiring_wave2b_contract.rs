@@ -738,10 +738,23 @@ exec /bin/cat
         "dshSessionSearchResult",
     )?;
     assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+    use matou_native_runtime::project_memory::{Change, Snapshot};
+    let mut memory = Snapshot::load(&options.data_root, &options.shell_home, &options.workspace)?;
+    memory.change(Change::Add("Intro".into(), "DSH_FIXTURE_NOTE".into(), true))?;
+    memory.change(Change::Enable(true))?;
     input(&host, &id, b"dsh --profile dsh-tui\r")?;
+    let system_message = || -> Result<String> {
+        let argv = fs::read_to_string(options.shell_home.join("dsh-argv"))?;
+        assert!(!argv.contains("DSH_FIXTURE_NOTE"));
+        let patch = argv.lines().nth(2).context("missing patch")?;
+        Ok(fs::read_to_string(
+            Path::new(patch).with_file_name("dsh-system-message.md"),
+        )?)
+    };
     let patch_path = options.shell_home.join("dsh-patch");
     let patch = marker(&patch_path, |value| value.contains("runId:"))?;
     let (url, run) = dsh_registration(&patch)?;
+    assert!(system_message()?.contains("DSH_FIXTURE_NOTE"));
     post(&url, &dsh_ready(&run, &options.workspace, "dsh-fresh"))?;
     let fresh = identity(&host, &id, "dsh-fresh")?;
     assert_eq!(
@@ -767,6 +780,7 @@ exec /bin/cat
         value.contains("runId:") && !value.contains(&run)
     })?;
     let (url, run) = dsh_registration(&patch)?;
+    assert!(!system_message()?.contains("DSH_FIXTURE_NOTE"));
     post(&url, &dsh_ready(&run, &options.workspace, "dsh-saved"))?;
     let resumed = identity(&host, &id, "dsh-saved")?;
     assert_eq!(

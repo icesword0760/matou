@@ -5049,7 +5049,7 @@ fn run_writable_domain(
     let mut foreground_sessions: HashSet<_> = launchable_ids(&graph).map(str::to_owned).collect();
     let mut deferred_recovery = HashSet::new();
     let mut environment_changes = HashMap::<String, EnvironmentChange>::new();
-    let mut launch_preparations = HashMap::<String, Receiver<Result<PreparedLaunch>>>::new();
+    let mut launch_preparations = HashMap::<String, PendingAgentLaunch>::new();
     let mut pending_background_stops = HashMap::<String, PendingClaudeBackgroundStop>::new();
     let mut skip_claude_continuation = HashSet::new();
     let mut antigravity_stagger =
@@ -5616,6 +5616,7 @@ fn run_writable_domain(
         let mut available_slots = 4usize.saturating_sub(restoring);
         let mut eligible = HashSet::new();
         let mut completed_launches = Vec::new();
+        let mut prepared_memories = HashMap::new();
         for session_id in launch_candidates {
             let needs_preparation = !launch_preparations.contains_key(&session_id)
                 && !pending_background_stops.contains_key(&session_id);
@@ -5691,7 +5692,23 @@ fn run_writable_domain(
                     &role_requests,
                 ) {
                     Ok(result) => {
-                        launch_preparations.insert(session_id, result);
+                        let memory = if fresh_codex
+                            || environment_changes.contains_key(&session_id)
+                            || catalog_loads.contains_key(&session_id)
+                            || recovering.contains_key(&session_id)
+                        {
+                            None
+                        } else {
+                            crate::project_memory::Preparation::start(owner, &options, &session_id)
+                        };
+                        launch_preparations.insert(
+                            session_id,
+                            PendingAgentLaunch {
+                                result,
+                                memory,
+                                ready: None,
+                            },
+                        );
                         preparing_antigravity |= prepares_antigravity;
                     }
                     Err(error) => completed_launches.push((session_id, Err(error), None)),
@@ -5699,20 +5716,15 @@ fn run_writable_domain(
             }
         }
         launch_preparations.retain(|id, _| eligible.contains(id));
-        launch_preparations.retain(|id, result| match result.try_recv() {
-            Ok(launch) => {
-                completed_launches.push((id.clone(), launch, None));
-                false
+        launch_preparations.retain(|id, pending| {
+            let Some(launch) = pending.poll() else {
+                return true;
+            };
+            if let Some(grant) = pending.ready.take() {
+                prepared_memories.insert(id.clone(), grant);
             }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                completed_launches.push((
-                    id.clone(),
-                    Err(anyhow!("session launch preparation disconnected")),
-                    None,
-                ));
-                false
-            }
+            completed_launches.push((id.clone(), launch, None));
+            false
         });
         for id in &eligible {
             if pending_background_stops
@@ -5871,6 +5883,10 @@ fn run_writable_domain(
             let resume = binding.as_ref().filter(|binding| binding.resumable);
             let mut waits_for_identity = resume.is_some();
             let mut uses_recovery_slot = resume.is_some();
+            owner.memory_hint = None;
+            owner.prepared_memory = prepared_memories
+                .remove(&session_id)
+                .filter(|_| !rebuilding && !automatic_startup);
             let result = launch.and_then(|launch| match launch {
                 PreparedLaunch::Shell(directory) => launch_shell(
                     owner,
@@ -5995,8 +6011,14 @@ fn run_writable_domain(
                         .map(|_| ())
                 }
             });
+            owner.prepared_memory = None;
             match result {
                 Ok(()) => {
+                    if let Some((opening, catalog)) = owner.memory_hint.take()
+                        && let Ok(Some(workspace)) = owner.session_workspace(&session_id)
+                    {
+                        send.send_blocking(Event::Graph(serde_json::json!({"type":"projectMemoryReady","workspace":workspace,"opening":opening,"catalog":catalog})))?;
+                    }
                     if let Some(change) = environment_changes.get_mut(&session_id) {
                         let EnvironmentPhase::Launching { failure } = &mut change.phase else {
                             unreachable!("queued environment launch")
@@ -6088,6 +6110,7 @@ fn run_writable_domain(
                         shell_promotions.insert(
                             session_id.clone(),
                             ShellPromotion {
+                                memory_hint: None,
                                 launch,
                                 phase: ShellPromotionPhase::Clearing {
                                     result: cleared,
@@ -9141,14 +9164,16 @@ fn run_writable_domain(
             .retain(|id, load| !load.failed_target_retiring || !owner.can_launch_provider(id));
         let mut finished_promotions = Vec::new();
         for (id, promotion) in &mut shell_promotions {
-            match promotion.advance(
+            let progress = promotion.advance(
                 owner,
                 &options,
                 id,
                 &terminal_layouts,
                 &role_requests,
                 &mut claude_launch_targets,
-            ) {
+            );
+            owner.prepared_memory = None;
+            match progress {
                 Ok(ShellPromotionProgress::Pending) => continue,
                 Ok(ShellPromotionProgress::Attached) => {
                     if promotion.launch.profile == LaunchProfile::Antigravity {
@@ -9160,6 +9185,12 @@ fn run_writable_domain(
                     continue;
                 }
                 Ok(ShellPromotionProgress::Ready) => {
+                    if matches!(promotion.phase, ShellPromotionPhase::Verifying { .. })
+                        && let Some((opening, catalog)) = promotion.memory_hint.take()
+                        && let Ok(Some(workspace)) = owner.session_workspace(id)
+                    {
+                        send.send_blocking(Event::Graph(serde_json::json!({"type":"projectMemoryReady","workspace":workspace,"opening":opening,"catalog":catalog})))?;
+                    }
                     sessions.insert(id.clone());
                     dirty.insert(id.clone());
                     pending_input.append(&mut promotion.inputs);
@@ -10004,7 +10035,30 @@ static PERMISSION_STARTUP_WINDOW: LazyLock<Duration> = LazyLock::new(|| {
 // Preserve the Claude handoff even if its process stays quiet at launch.
 const SHELL_PROMOTION_SILENT_STARTUP_WINDOW: Duration = Duration::from_secs(2);
 
+struct PendingAgentLaunch {
+    result: Receiver<Result<PreparedLaunch>>,
+    memory: Option<crate::project_memory::Preparation>,
+    ready: Option<crate::project_memory::Grant>,
+}
+
+impl PendingAgentLaunch {
+    fn poll(&mut self) -> Option<Result<PreparedLaunch>> {
+        if let Some(job) = &self.memory {
+            self.ready = job.poll()?;
+            self.memory = None;
+        }
+        match self.result.try_recv() {
+            Ok(launch) => Some(launch),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(anyhow!("session launch preparation disconnected")))
+            }
+        }
+    }
+}
+
 struct ShellPromotion {
+    memory_hint: Option<(usize, usize)>,
     launch: InteractiveLaunch,
     phase: ShellPromotionPhase,
     promoted: bool,
@@ -10017,7 +10071,7 @@ enum ShellPromotionPhase {
         before: ShellInput,
     },
     Stopping(Receiver<Result<()>>),
-    Preparing(Receiver<Result<PreparedLaunch>>),
+    Preparing(PendingAgentLaunch),
     Starting {
         run_id: String,
         started_at: Instant,
@@ -10068,19 +10122,26 @@ impl ShellPromotion {
                 };
                 owner.promote_shell_to_agent(session_id, self.launch.profile)?;
                 self.promoted = true;
-                self.phase = ShellPromotionPhase::Preparing(prepare_launch(
+                let result = prepare_launch(
                     owner,
                     options,
                     session_id,
                     LaunchIntent::ShellPromotion(self.launch),
                     role_requests,
-                )?);
+                )?;
+                self.phase = ShellPromotionPhase::Preparing(PendingAgentLaunch {
+                    result,
+                    memory: crate::project_memory::Preparation::start(owner, options, session_id),
+                    ready: None,
+                });
                 Ok(ShellPromotionProgress::Pending)
             }
-            ShellPromotionPhase::Preparing(result) => {
-                let Some(launch) = poll_promotion_result(result)? else {
+            ShellPromotionPhase::Preparing(pending) => {
+                let Some(launch) = pending.poll() else {
                     return Ok(ShellPromotionProgress::Pending);
                 };
+                let launch = launch?;
+                owner.prepared_memory = pending.ready.take();
                 let terminal = terminal_layouts
                     .get(session_id)
                     .copied()
@@ -10126,6 +10187,7 @@ impl ShellPromotion {
                     )?,
                     _ => bail!("promotion requires a fresh provider launch"),
                 };
+                self.memory_hint = owner.memory_hint.take();
                 self.phase = ShellPromotionPhase::Starting {
                     run_id,
                     started_at: Instant::now(),

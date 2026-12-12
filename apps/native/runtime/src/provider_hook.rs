@@ -396,6 +396,7 @@ pub(crate) enum HookMessage {
 type Registry = Arc<Mutex<HashMap<String, Record>>>;
 
 struct Record {
+    memory: Option<crate::project_memory::Grant>,
     scope: Scope,
     data_root: PathBuf,
     _files: HookFiles,
@@ -462,6 +463,24 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    pub(crate) fn memory(&mut self, text: crate::project_memory::Grant) {
+        if let Some(record) = self.registry.lock().unwrap().get_mut(&self.token) {
+            record.memory = Some(text);
+        }
+    }
+
+    fn append_memory(&self, message: &mut String) {
+        if let Some(text) = self
+            .registry
+            .lock()
+            .unwrap()
+            .get_mut(&self.token)
+            .and_then(|record| record.memory.take())
+        {
+            append_instruction_section(message, &text.payload);
+        }
+    }
+
     pub fn configure_antigravity_args(&self, argv: &mut Vec<String>) -> Result<()> {
         let path = self
             .settings_path
@@ -517,12 +536,13 @@ impl Registration {
         ] {
             write_private(&directory.join(name), source.as_bytes(), 0o600)?;
         }
-        let system_message = compose_managed_instructions(
+        let mut system_message = compose_managed_instructions(
             include_str!("../control-assets/providers/dsh-system-message.md"),
             foreman_available,
             roles_markdown,
             managed_cli_instructions(&self.data_root, "dsh"),
         );
+        self.append_memory(&mut system_message);
         write_private(
             &assets.path().join("dsh-system-message.md"),
             system_message.as_bytes(),
@@ -552,12 +572,13 @@ impl Registration {
                 .context("Antigravity hook directory")?,
         )?;
         let path = assets.path().join("antigravity-system-message.json");
-        let system_message = compose_managed_instructions(
+        let mut system_message = compose_managed_instructions(
             include_str!("../control-assets/providers/antigravity-system-message.md"),
             foreman_available,
             roles_markdown,
             managed_cli_instructions(&self.data_root, "antigravity"),
         );
+        self.append_memory(&mut system_message);
         let payload =
             json!({"injectSteps": [{"systemMessage": {"systemMessage": system_message}}]});
         write_private(&path, &serde_json::to_vec(&payload)?, 0o600)?;
@@ -783,6 +804,7 @@ impl ProviderHookServer {
         self.registry.lock().unwrap().insert(
             token.clone(),
             Record {
+                memory: None,
                 scope,
                 data_root: data_root.to_path_buf(),
                 _files: files,
@@ -1452,6 +1474,18 @@ fn read_request(
     };
     // Keep admission timestamps and queue order aligned for concurrent hooks.
     let queued = send.try_send(message);
+    let memory = if queued.is_ok()
+        && matches!(profile, LaunchProfile::Codex | LaunchProfile::ClaudeCode)
+        && eval_scope.as_ref().is_some_and(|(_, _, _, p)| {
+            p["hook_event_name"] == "SessionStart" && p["source"] == "startup"
+        })
+        && record.scope.expected_id.is_none()
+        && record.scope.fork_source_id.is_none()
+    {
+        record.memory.take()
+    } else {
+        None
+    };
     drop(registry);
     match queued {
         Ok(()) => {
@@ -1460,7 +1494,7 @@ fn read_request(
                 response.response_json.clear();
                 return Ok((response, None));
             };
-            let decision = evaluate_hook_fail_open(
+            let mut decision = evaluate_hook_fail_open(
                 interceptor,
                 &data_root,
                 profile,
@@ -1468,6 +1502,21 @@ fn read_request(
                 &payload_val,
                 HOOK_DECISION_BUDGET,
             );
+            if let Some(grant) = memory
+                && grant.authorized()
+            {
+                let mut output = serde_json::from_str::<Value>(&decision.response_json)
+                    .unwrap_or_else(|_| json!({}));
+                let context = &mut output["hookSpecificOutput"];
+                context["hookEventName"] = json!("SessionStart");
+                let mut extra = context["additionalContext"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                append_instruction_section(&mut extra, &grant.payload);
+                context["additionalContext"] = json!(extra);
+                decision.response_json = output.to_string();
+            }
             Ok((
                 provider_response(decision, agy_sandbox_bypass),
                 matches!(
@@ -2647,6 +2696,65 @@ mod tests {
         assert!(composed.contains("except trivial read-only context lookups"));
         assert!(composed.contains("the user explicitly requests a built-in subagent"));
         assert!(composed.ends_with("\n\nroles"));
+        Ok(())
+    }
+
+    #[test]
+    fn project_memory_launch() -> Result<()> {
+        use crate::project_memory::{Change, Grant, Snapshot};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let mut s = Snapshot::load(path, path, path)?;
+        s.change(Change::Enable(true))?;
+        s.change(Change::Add("note".into(), "private-开场".into(), true))?;
+        s.change(Change::Add("more".into(), "only-on-read".into(), false))?;
+        let server = ProviderHookServer::start()?;
+        for profile in [
+            LaunchProfile::ClaudeCode,
+            LaunchProfile::Codex,
+            LaunchProfile::Antigravity,
+            LaunchProfile::Dsh,
+        ] {
+            let mut spec = scope(profile.kind());
+            spec.profile = profile;
+            let mut run = server.register(path, spec)?;
+            let grant = Grant::new(path, path, path, path, profile.kind()).unwrap();
+            let id = s.plan(profile.kind()).catalog[0].id.clone();
+            assert_eq!(grant.read(&id).as_deref(), Some("only-on-read"));
+            assert!(grant.read("../outside").is_none());
+            run.memory(grant.clone());
+            let message = match profile {
+                LaunchProfile::Dsh => {
+                    let patch = run.attach_dsh(
+                        "- id: dsh-tui\n  config:\n    model: offline\n",
+                        "dsh",
+                        false,
+                        None,
+                    )?;
+                    fs::read_to_string(patch.parent().unwrap().join("dsh-system-message.md"))?
+                }
+                LaunchProfile::Antigravity => read_antigravity_instructions(
+                    &run.attach_antigravity_instructions(false, None)?,
+                )?,
+                _ => {
+                    let send = |source: &str| {
+                        claude_hook_reply(&server,&run,&json!({"hook_event_name":"SessionStart","source":source,"session_id":"test"}).to_string())
+                    };
+                    assert!(!send("resume")?.contains("private-"));
+                    let first = send("startup")?;
+                    assert!(!send("startup")?.contains("private-"));
+                    first
+                }
+            };
+            assert!(
+                message.contains("private-开场")
+                    && message.contains(&id)
+                    && !message.contains("only-on-read")
+            );
+            s.change(Change::Enable(false))?;
+            assert!(grant.read(&id).is_none());
+            s.change(Change::Enable(true))?;
+        }
         Ok(())
     }
 

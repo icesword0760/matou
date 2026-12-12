@@ -53,6 +53,8 @@ alias cc='claude --dangerously-skip-permissions'
         None,
         |command| {
             command
+                // Never let the parent CLI override the isolated fixture on PATH.
+                .env_remove("CODEX_BIN")
                 .env("CODEX_HOME", &codex_home)
                 .env("MATOU_CONTROL_ASSET_ROOT", &assets)
                 .env("MATOU_FOREMAN_ROLES_FILE", "/stale/dispatch-roles.json")
@@ -590,5 +592,51 @@ fn codex_launch_rolls_back_missing_and_immediately_exiting_commands() -> Result<
         let (status, stderr) = child.wait()?;
         ensure!(status.success(), "{stderr}");
     }
+    Ok(())
+}
+
+#[test]
+fn project_memory_new_agent_from_shell() -> Result<()> {
+    use matou_native_runtime::project_memory::{Change, Snapshot};
+    let tmp = tempfile::tempdir()?;
+    let (mut child, home) = fixture_with_events(tmp.path(), "codex", None, true)?;
+    let mut s = Snapshot::load(
+        &child.data,
+        &tmp.path().join("Shell 家目录"),
+        &child.workspace,
+    )?;
+    s.change(Change::Add("Intro".into(), "OPENING_FIXTURE".into(), true))?;
+    s.change(Change::Add("More".into(), "READ_FIXTURE".into(), false))?;
+    s.change(Change::Enable(true))?;
+    let id = &s.plan("codex").catalog[0].id;
+    let stub = tmp.path().join("fixture bin/codex");
+    let command = r#"/bin/sh -c "$hook_command" < "$CODEX_HOME/startup-hook.json""#;
+    let replacement = format!(
+        r#"{command} > "$CODEX_HOME/response"
+        mt memory read {id} > "$CODEX_HOME/read" || true"#
+    );
+    fs::write(
+        &stub,
+        fs::read_to_string(&stub)?.replace(command, &replacement),
+    )?;
+    fs::write(
+        home.join("startup-hook.json"),
+        serde_json::to_vec(&json!({
+            "hook_event_name":"SessionStart","source":"startup","session_id":uuid::Uuid::new_v4().to_string()
+        }))?,
+    )?;
+    child.input("codex")?;
+    child.frame(|rows, _, _| rows.iter().any(|row| row.contains("FIXTURE CODEX TUI")))?;
+    let response = fs::read_to_string(home.join("response"))?;
+    assert!(response.contains("OPENING_FIXTURE"));
+    assert!(response.contains(id) && !response.contains("READ_FIXTURE"));
+    assert_eq!(
+        fs::read_to_string(home.join("read"))?.trim(),
+        "READ_FIXTURE"
+    );
+    assert!(!fs::read_to_string(home.join("argv"))?.contains("OPENING_FIXTURE"));
+    child.send(Command::Shutdown)?;
+    child.closed()?;
+    assert!(child.wait()?.0.success());
     Ok(())
 }

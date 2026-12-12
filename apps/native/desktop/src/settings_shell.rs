@@ -1345,6 +1345,7 @@ pub(crate) enum SettingsPage {
     Dispatch,
     Diagnostics,
     ContextOptimizer,
+    Memory,
     SessionCards,
     Notifications,
     Feedback,
@@ -1360,6 +1361,7 @@ impl SettingsPage {
             Self::SessionCards => locale.text("会话卡片", "Session cards"),
             Self::Notifications => locale.text("通知", "Notifications"),
             Self::Diagnostics => locale.text("诊断", "Diagnostics"),
+            Self::Memory => locale.text("记忆", "Memory"),
             Self::ContextOptimizer => locale.text("上下文优化", "Context optimizer"),
             Self::Feedback => locale.text("反馈", "Feedback"),
         }
@@ -1391,6 +1393,7 @@ impl SettingsPage {
                 "查看本机 Agent、运行环境和账号状态。",
                 "Check local agents, the runtime environment, and account status.",
             ),
+            Self::Memory => locale.text("长期项目知识的跨 Agent 共享范围与开场摘要","Cross-agent sharing and opening summaries for this project"),
             Self::ContextOptimizer => locale.text(
                 "让 AI 少读废话、少花额度。默认已经按推荐配置好。",
                 "Help AI read less and use less quota. The recommended settings are already in place.",
@@ -1413,6 +1416,7 @@ impl SettingsPage {
             Self::Notifications => 6,
             Self::Appearance => 7,
             Self::Feedback => 8,
+            Self::Memory => 9,
         }
     }
 }
@@ -1422,6 +1426,7 @@ fn visible_settings_pages() -> &'static [SettingsPage] {
         SettingsPage::ClaudeCode,
         SettingsPage::Dispatch,
         SettingsPage::ContextOptimizer,
+        SettingsPage::Memory,
         SettingsPage::Appearance,
         SettingsPage::Language,
         SettingsPage::SessionCards,
@@ -1951,6 +1956,7 @@ mod navigation_tests {
                 SettingsPage::ClaudeCode,
                 SettingsPage::Dispatch,
                 SettingsPage::ContextOptimizer,
+                SettingsPage::Memory,
                 SettingsPage::Appearance,
                 SettingsPage::Language,
                 SettingsPage::SessionCards,
@@ -2994,6 +3000,9 @@ struct RuntimeDiagnostic {
     result: Option<Result<serde_json::Value, String>>,
 }
 
+#[path = "project_memory_ui.rs"]
+mod project_memory_ui;
+
 pub struct SettingsShell {
     commands: RuntimeCommands,
     pub(crate) locale: InterfaceLocale,
@@ -3014,6 +3023,8 @@ pub struct SettingsShell {
     _assignment_subscriptions: [Subscription; 2],
     page: SettingsPage,
     editor: Option<Editor>,
+    pub(crate) memory_projects: Vec<(String, std::path::PathBuf)>,
+    memory: Option<Entity<project_memory_ui::Panel>>,
     dispatch_panel: Option<Result<Entity<DispatchRolesPanel>, String>>,
     dispatch_roles_store: Option<Rc<DispatchRolesStore>>,
     context_optimizer_config: Option<Rc<ContextOptimizerConfig>>,
@@ -3022,7 +3033,7 @@ pub struct SettingsShell {
     pub(crate) appearance: SkinSettings,
     keyboard_focus: bool,
     scroll: ScrollHandle,
-    nav_focus: [FocusHandle; 9],
+    nav_focus: [FocusHandle; 10],
     card_sort_mode: CardSortMode,
     card_sort_focus: [FocusHandle; 3],
     feedback_copied: bool,
@@ -3092,6 +3103,8 @@ impl SettingsShell {
             _assignment_subscriptions: [assignment_actions, assignment_updates],
             page: SettingsPage::ClaudeCode,
             editor: None,
+            memory: None,
+            memory_projects: Vec::new(),
             dispatch_panel: None,
             dispatch_roles_store: None,
             context_optimizer_config: std::env::var_os("MATOU_DATA_ROOT")
@@ -5130,7 +5143,27 @@ impl SettingsShell {
         self.editor.is_some() || self.appearance.modal_open()
     }
 
+    pub(crate) fn memory_tab(&self, backward: bool, window: &mut Window, cx: &App) -> bool {
+        if self.page == SettingsPage::Memory
+            && let Some(panel) = &self.memory
+            && panel.read(cx).modal()
+        {
+            panel.read(cx).tab(backward, window, cx);
+            return true;
+        }
+        false
+    }
+
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == SettingsPage::Memory
+            && self
+                .memory
+                .as_ref()
+                .is_some_and(|p| p.update(cx, |p, cx| p.dismiss(cx)))
+        {
+            window.focus(&self.nav_focus[self.page.index()]);
+            return;
+        }
         if self.appearance.cancel_name_edit(window, cx) {
             self.keyboard_focus = true;
             return;
@@ -5207,6 +5240,9 @@ impl SettingsShell {
     }
 
     pub(crate) fn dispatch_ime_composing(&self, cx: &App) -> bool {
+        if self.page == SettingsPage::Memory {
+            return self.memory.as_ref().is_some_and(|p| p.read(cx).composing(cx));
+        }
         self.dispatch_panel
             .as_ref()
             .and_then(|panel| panel.as_ref().ok())
@@ -5903,7 +5939,10 @@ impl SettingsShell {
                     self.load_dispatch(cx);
                 }
             }
-            SettingsPage::Appearance | SettingsPage::SessionCards | SettingsPage::Feedback => {}
+            SettingsPage::Memory
+            | SettingsPage::Appearance
+            | SettingsPage::SessionCards
+            | SettingsPage::Feedback => {}
             SettingsPage::Notifications => system_notifications::refresh_authorization(),
             SettingsPage::Diagnostics => {
                 // Entering the page asks the host for fresh read-only
@@ -6605,6 +6644,9 @@ impl SettingsShell {
                 SettingsPage::Dispatch => row
                     .child(icon("task", 15., icon_color))
                     .child(page.title(self.locale)),
+                SettingsPage::Memory => row
+                    .child(icon("layers", 15., icon_color))
+                    .child(page.title(self.locale)),
                 SettingsPage::ContextOptimizer => row
                     .child(icon("layers", 15., icon_color))
                     .child(page.title(self.locale)),
@@ -6694,6 +6736,13 @@ impl SettingsShell {
                 },
                 cx,
             );
+        }
+        if page == SettingsPage::Memory
+            && self.appearance.root.is_some()
+            && !self.memory_projects.is_empty()
+        {
+            // The memory page puts the project selector alongside its own title.
+            return div().absolute().top_0().right_0().child(close);
         }
         let heading_reserve = match page {
             SettingsPage::Appearance => 210.,
@@ -6804,6 +6853,34 @@ impl SettingsShell {
             SettingsPage::ContextOptimizer => {
                 let content = self.context_optimizer_content(cx);
                 body = body.child(content);
+            }
+            SettingsPage::Memory => {
+                if let Some(data) = self
+                    .appearance
+                    .root
+                    .clone()
+                    .filter(|_| !self.memory_projects.is_empty())
+                {
+                    let panel = self.memory.get_or_insert_with(|| {
+                        cx.new(|cx| {
+                            project_memory_ui::Panel::new(
+                                data,
+                                self.memory_projects.clone(),
+                                self.locale,
+                                self.skin.clone(),
+                                cx,
+                            )
+                        })
+                    });
+                    panel.update(cx, |p, cx| {
+                        p.page_scroll = self.scroll.clone();
+                        p.locale = self.locale;
+                        p.set_skin(self.skin.clone(), cx)
+                    });
+                    return div().relative().w_full().child(panel.clone()).child(header);
+                } else {
+                    body = body.child(self.locale.text("请先打开项目", "Open a project first"));
+                }
             }
             SettingsPage::Feedback => body = body.child(self.feedback_content(cx)),
         }
@@ -6986,34 +7063,7 @@ impl SettingsShell {
     }
 
     fn settings_switch(&self, id: &'static str, checked: bool) -> Stateful<Div> {
-        let palette = &self.skin.palette;
-        let (track_color, thumb_color) = if checked && self.skin.has_authored_accent() {
-            (palette.settings.language_primary, self.skin.settings_ext.primary_text)
-        } else {
-            let track = if checked {
-                palette.workspace.accent
-            } else {
-                palette.settings.switch_off
-            };
-            (track, palette.settings.switch_thumb)
-        };
-        div()
-            .id(id)
-            .w(px(44.))
-            .h(px(26.))
-            .flex_none()
-            .rounded_full()
-            .p(px(3.))
-            .flex()
-            .items_center()
-            .bg(rgba(track_color))
-            .child(
-                div()
-                    .size(px(20.))
-                    .rounded_full()
-                    .ml(px(if checked { 18. } else { 0. }))
-                    .bg(rgba(thumb_color)),
-            )
+        settings_switch_control(&self.skin, id, checked)
     }
 
     fn notifications_content(&self, cx: &mut Context<Self>) -> Div {
@@ -15053,4 +15103,62 @@ fn format_time_zone_preview(zone: &str, english: bool) -> Option<String> {
 #[cfg(not(target_os = "macos"))]
 fn format_time_zone_preview(_zone: &str, _english: bool) -> Option<String> {
     None
+}
+
+pub(crate) fn settings_switch_control(
+    skin: &ResolvedSkin,
+    id: &'static str,
+    checked: bool,
+) -> Stateful<Div> {
+    settings_switch_position(skin, id, checked, if checked { 1. } else { 0. })
+}
+
+fn settings_switch_position(
+    skin: &ResolvedSkin,
+    id: &'static str,
+    checked: bool,
+    position: f32,
+) -> Stateful<Div> {
+    let palette = &skin.palette;
+    let (track_color, thumb_color) = if checked && skin.has_authored_accent() {
+        (
+            palette.settings.language_primary,
+            skin.settings_ext.primary_text,
+        )
+    } else {
+        let track = if checked {
+            palette.workspace.accent
+        } else {
+            palette.settings.switch_off
+        };
+        (track, palette.settings.switch_thumb)
+    };
+    let track = if position > 0. && position < 1. {
+        let mut on = rgba(if skin.has_authored_accent() {
+            palette.settings.language_primary
+        } else {
+            palette.workspace.accent
+        });
+        on.a = position;
+        rgba(palette.settings.switch_off).blend(on)
+    } else {
+        rgba(track_color)
+    };
+    div()
+        .id(id)
+        .w(px(44.))
+        .h(px(26.))
+        .flex_none()
+        .rounded_full()
+        .p(px(3.))
+        .flex()
+        .items_center()
+        .bg(track)
+        .child(
+            div()
+                .size(px(20.))
+                .rounded_full()
+                .ml(px(position * 18.))
+                .bg(rgba(thumb_color)),
+        )
 }

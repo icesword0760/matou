@@ -836,6 +836,17 @@ fn navigation_request<'a>(
 }
 
 fn discovery_request(command: &str, args: &[String]) -> Result<(&'static str, Value), CliError> {
+    if command == "memory" {
+        let args = args.strip_suffix(&["--json".to_owned()]).unwrap_or(args);
+        if let [op, id] = args
+            && op == "read"
+            && id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(("memory.read", json!({"id":id})));
+        }
+        return Err(CliError::new("INVALID_ARGUMENT", "mt memory read <id>"));
+    }
     if !matches!(command, "identify" | "list") {
         return Err(CliError::new(
             "INVALID_REQUEST",
@@ -1722,6 +1733,7 @@ const HELP: &str = r#"Matou Host Control
 Usage:
   mt skin check <path.matouskin> [--id <slug>] [--json]  (local, no host connection)
   mt identify [--json]
+  mt memory read <id> [--json]
   mt list [--all] [--json]
   mt read TARGET [--lines N] [--bytes N] [--json]
   mt history TARGET [--lines N] [--bytes N] [--json]

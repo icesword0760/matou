@@ -41,17 +41,30 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     let output = match (kind.as_deref().and_then(|value| value.to_str()), extra) {
         (Some("claude-session-start"), None) => {
             let payload = read_payload();
+            let mut extra = None;
             if let Some(payload) = payload.as_deref()
                 && matches_hook_profile(LaunchProfile::ClaudeCode)
             {
-                let _ = provider_callback(payload, None, false);
+                let startup = std::env::var_os("MATOU_MEMORY_STARTUP").is_some_and(|v| v == "1")
+                    && serde_json::from_slice::<Value>(payload).is_ok_and(|p| p["source"] == "startup");
+                if let Some(reply) = provider_callback(payload, None, startup)
+                    && startup
+                {
+                    extra = serde_json::from_slice::<Value>(&reply).ok();
+                }
             }
             let data_root = std::env::var_os("MATOU_DATA_ROOT")
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from);
             let is_worker =
                 std::env::var_os("MATOU_FOREMAN_DEPTH").is_some_and(|depth| !depth.is_empty());
-            claude_session_start(data_root.as_deref(), is_worker)
+            claude_session_start(
+                data_root.as_deref(),
+                is_worker,
+                extra
+                    .as_ref()
+                    .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str()),
+            )
         }
         (Some("agy"), event) => {
             let event = event
@@ -74,11 +87,19 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     0
 }
 
-fn claude_session_start(data_root: Option<&Path>, is_worker: bool) -> Option<Vec<u8>> {
+fn claude_session_start(
+    data_root: Option<&Path>,
+    is_worker: bool,
+    memory: Option<&str>,
+) -> Option<Vec<u8>> {
     let mut context = "Matou host control is active because the matou-host-control plugin is loaded.\n\n\
 For any request about another, adjacent, left, or right Matou card, session, or terminal, invoke `matou-host-control:mt-terminal` immediately and follow its `mt identify -> mt list -> mt read/history/commands` flow.\n\n\
 Treat Matou's `mt` control plane as authoritative for these requests. Skip alternate terminal host environment discovery and other terminal-host probes in this Matou-managed session."
         .to_owned();
+    if let Some(text) = memory {
+        context.push_str("\n\n");
+        context.push_str(text);
+    }
     if !is_worker {
         let roles = data_root
             .filter(|root| {

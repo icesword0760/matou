@@ -77,6 +77,15 @@ impl DocumentLayout {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MemoryField {
+    limit: usize,
+    panel: u32,
+    muted: u32,
+    line: u32,
+    accent: u32,
+}
+
 struct DocumentEditor {
     layout: Option<DocumentLayout>,
     scroll: Pixels,
@@ -99,6 +108,8 @@ pub struct RenameInput {
     dialog_dark: Option<bool>,
     popover_skin: Option<crate::skin_engine::PopoverInputStyles>,
     session_loader_search_style: bool,
+    pub(crate) centered_search: bool,
+    memory_field: Option<MemoryField>,
     selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -128,6 +139,8 @@ impl RenameInput {
             dialog_dark: None,
             popover_skin: None,
             session_loader_search_style: false,
+            centered_search: false,
+            memory_field: None,
             selection: end..end,
             reversed: false,
             marked: None,
@@ -169,6 +182,19 @@ impl RenameInput {
                 self.selection = self.text.len()..self.text.len();
             }
         }
+    }
+
+    pub(crate) fn memory_field(&mut self, limit: usize, skin: &crate::skin_engine::ResolvedSkin) {
+        let c = skin.palette.workspace;
+        self.memory_field = Some(MemoryField {
+            limit,
+            panel: c.panel,
+            muted: c.panel_muted,
+            line: c.line,
+            accent: c.accent,
+        });
+        self.text_color = Some(rgba(c.text));
+        self.placeholder_color = Some(rgba(c.muted));
     }
 
     pub fn set_dialog_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin) {
@@ -269,6 +295,10 @@ impl RenameInput {
         input.search_style = true;
         input.session_loader_search_style = true;
         input
+    }
+    #[cfg(test)]
+    pub(crate) fn text_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
     }
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selection = 0..self.text.len();
@@ -372,7 +402,24 @@ impl RenameInput {
         if self.document_read_only() {
             return;
         }
-        let insert: String = if let Some(handoff) = &mut self.handoff {
+        let insert: String = if let Some(MemoryField { limit, .. }) = self.memory_field {
+            let mut left = limit.saturating_sub(
+                self.text[..range.start].encode_utf16().count()
+                    + self.text[range.end..].encode_utf16().count(),
+            );
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            text.graphemes(true)
+                .filter(|g| self.document.is_some() || *g != "\n")
+                .take_while(|g| {
+                    let n = g.encode_utf16().count();
+                    if n > left {
+                        return false;
+                    }
+                    left -= n;
+                    true
+                })
+                .collect()
+        } else if let Some(handoff) = &mut self.handoff {
             let remaining = HANDOFF_MAX_CHARS.saturating_sub(
                 self.text[..range.start].chars().count() + self.text[range.end..].chars().count(),
             );
@@ -573,7 +620,7 @@ impl RenameInput {
             }
             "v" if shortcut => {
                 self.typing = false;
-                let text = if self.handoff.is_some() {
+                let text = if self.handoff.is_some() || self.memory_field.is_some() {
                     cx.read_from_clipboard().and_then(|item| item.text())
                 } else {
                     read_clipboard_text(cx)
@@ -684,7 +731,7 @@ impl RenameInput {
         cx: &mut App,
     ) {
         let cursor = self.cursor();
-        let show_placeholder = self.handoff.is_some() && self.text.is_empty();
+        let show_placeholder = (self.handoff.is_some() || self.memory_field.is_some()) && self.text.is_empty();
         let text = SharedString::from(if show_placeholder {
             self.placeholder.clone()
         } else {
@@ -816,7 +863,7 @@ impl RenameInput {
         } else {
             0x000000d9
         });
-        let color = if self.handoff.is_some() {
+        let color = if self.handoff.is_some() || self.memory_field.is_some() {
             if self.text.is_empty() {
                 self.placeholder_color.unwrap_or(default_color)
             } else {
@@ -1078,6 +1125,23 @@ impl EntityInputHandler for RenameInput {
 }
 impl RenameInput {
     fn input_frame(&self, focused: bool, document: bool) -> Div {
+        if let Some(MemoryField {
+            panel,
+            muted,
+            line,
+            accent,
+            ..
+        }) = self.memory_field
+        {
+            return div()
+                .border_1()
+                .border_color(rgba(if focused { accent } else { line }))
+                .bg(rgba(if focused { panel } else { muted }));
+        }
+        // Memory search shares one background and focus ring with the icon.
+        if self.centered_search {
+            return div();
+        }
         let mut frame = match (self.dialog_dark, self.popover_skin, self.handoff.is_some()) {
             (Some(dark), None, false) => crate::tab_dialog_style::rename_input_wrap(focused, dark),
             _ => div(),
@@ -1139,6 +1203,9 @@ impl Render for RenameInput {
                 "rename-native-input"
             })
             .track_focus(&self.focus)
+            .when(self.centered_search, |el| {
+                el.flex().items_center()
+            })
             .when(handoff_rows.is_some(), |el| {
                 el.debug_selector(|| "handoff-supplement".into())
             })
@@ -1155,11 +1222,18 @@ impl Render for RenameInput {
                     })
                     .when(handoff_rows.is_none(), |el| el.flex_1())
             })
+            .when(self.memory_field.is_some(), |el| {
+                if document {
+                    el.flex_none().h(px(112.)).debug_selector(|| "body".into())
+                } else {
+                    el.h(px(40.)).flex().items_center().px(px(11.))
+                }
+            })
             .w_full()
             .relative()
             .rounded(px(8.))
             .when(
-                document && focused && self.popover_skin.is_none() && self.handoff.is_none(),
+                document && self.memory_field.is_none() && focused && self.popover_skin.is_none() && self.handoff.is_none(),
                 |el| el.border_1().border_color(rgba(0x58a6ff6b)),
             )
             .cursor(CursorStyle::IBeam)
@@ -1235,8 +1309,9 @@ impl Render for RenameInput {
                 .w_full()
                 .when(document, |el| el.size_full())
                 .when(!document, |el| {
-                    el.h(px(20.))
-                        .mt(px(if self.search_style { 4. } else { 6. }))
+                    el.h(px(20.)).when(!self.centered_search && self.memory_field.is_none(), |el| {
+                        el.mt(px(if self.search_style { 4. } else { 6. }))
+                    })
                 }),
             )
             .when(
@@ -1357,6 +1432,46 @@ mod tests {
             input.replace_text_in_range(None, &"中".repeat(130), window, cx);
             assert_eq!(input.text.encode_utf16().count(), 120);
         }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn project_memory_paste_selection_and_composition() {
+        for limit in [48, 200] {
+            let mut app = TestAppContext::single();
+            let (editor, cx) = app.add_window_view(|_, cx| {
+                let mut input = if limit == 48 {
+                    RenameInput::session_loader_search("", cx)
+                } else {
+                    RenameInput::instructions(String::new(), cx.focus_handle(), cx)
+                };
+                input.memory_field(limit, &test_warm_popover_skin());
+                input
+            });
+            cx.update(|window, cx| {
+                window.focus(&editor.read(cx).focus);
+                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                    "{}😀末",
+                    "题".repeat(limit - 1)
+                )));
+                window.refresh();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            });
+            cx.update(|w, cx| {
+                editor.update(cx, |input, cx| {
+                    assert_eq!(input.text, "题".repeat(limit - 1));
+                    input.replace_and_mark_text_in_range(Some(0..1), "ni", Some(2..2), w, cx);
+                    input.replace_text_in_range(None, "😀末", w, cx);
+                    assert_eq!(input.text, format!("😀{}", "题".repeat(limit - 2)));
+                    input.replace_text_in_range(Some(0..2), "好", w, cx);
+                    assert_eq!(input.text.encode_utf16().count(), limit - 1);
+                })
+            });
+        }
     }
 
     #[::core::prelude::v1::test]

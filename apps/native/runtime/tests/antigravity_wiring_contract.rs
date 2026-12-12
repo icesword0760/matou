@@ -1192,3 +1192,31 @@ fn antigravity_forks_failed_history_using_the_cli_default_model() -> Result<()> 
     );
     host.shutdown()
 }
+
+#[test]
+fn project_memory_antigravity_native_hook() -> Result<()> {
+    use matou_native_runtime::project_memory::{Change, Snapshot};
+    let mut fixture = Fixture::new()?;
+    // The host control socket must fit the platform Unix-domain path limit.
+    let local = tempfile::tempdir_in("/tmp")?;
+    fixture.data = local.path().join("data");
+    let mut host = fixture.start()?;
+    let (_, session) = ready(&host)?;
+    let mut s = Snapshot::load(&fixture.data, &fixture.shell_home, &fixture.cwd)?;
+    s.change(Change::Add("Intro".into(), "AGY_FIXTURE_NOTE".into(), true))?;
+    s.change(Change::Enable(true))?;
+    fixture.promote(&host, &session)?;
+    let run = fixture.run(1)?;
+    let hooks: Value = serde_json::from_slice(&fs::read(fixture.plugin().join("hooks.json"))?)?;
+    let command = hooks["matou"]["SessionStart"][0]["command"]
+        .as_str()
+        .unwrap();
+    let injected = run.run_native_hook(
+        command,
+        "session-start",
+        json!({"data":{"conversationId":SOURCE,"cwd":fixture.cwd},"event":"SessionStart"}),
+    )?;
+    assert!(String::from_utf8(injected)?.contains("AGY_FIXTURE_NOTE"));
+    assert!(!run.args.join(" ").contains("AGY_FIXTURE_NOTE"));
+    host.shutdown()
+}

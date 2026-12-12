@@ -4305,6 +4305,8 @@ pub struct Workspace {
     system_notification_targets: std::collections::VecDeque<NotificationEntry>,
     notification_open: bool,
     notification_scene_sessions: HashMap<String, (String, HashSet<String>)>,
+    memory_hint: Option<(String, String)>,
+    memory_hint_details: bool,
     task_toast: Option<String>,
     task_toast_error: bool,
     toast_generation: u64,
@@ -5567,6 +5569,8 @@ impl Workspace {
             system_notification_targets: std::collections::VecDeque::new(),
             notification_open: false,
             notification_scene_sessions: HashMap::new(),
+            memory_hint: None,
+            memory_hint_details: true,
             task_toast: None,
             task_toast_error: false,
             toast_generation: 0,
@@ -5821,6 +5825,13 @@ impl Workspace {
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
+            if let Some(active) = self.hierarchy.as_ref().and_then(|h| h.workspace.as_ref()) {
+                settings.memory_projects = std::iter::once(active)
+                    .chain(self.workspaces.iter().filter(|w| w.id != active.id))
+                    .filter(|w| !w.root_directory.is_empty())
+                    .map(|w| (w.name.clone(), w.root_directory.clone().into()))
+                    .collect();
+            }
             settings
         });
         let subscription = cx.subscribe_in(
@@ -8590,6 +8601,38 @@ impl Workspace {
                     )
                 };
                 self.show_error_toast(text, cx);
+            }
+            Event::Graph(graph) if graph["type"] == "projectMemoryReady" => {
+                if let Some(project) = self.hierarchy.as_ref().and_then(|h| h.workspace.as_ref())
+                    && graph["workspace"] == project.id
+                    && let Some(data) = self.data_root.clone()
+                {
+                    let id = project.id.clone();
+                    let path = PathBuf::from(&project.root_directory);
+                    let opening = graph["opening"].as_u64().unwrap_or_default();
+                    let catalog = graph["catalog"].as_u64().unwrap_or_default();
+                    let check = cx.background_executor().spawn(async move {
+                        matou_native_runtime::project_memory::first_hint(&data, &path)
+                    });
+                    cx.spawn(async move|this,cx|{
+                        if !check.await{return}
+                        let _=this.update(cx,|w,cx|{
+                            if w.hierarchy.as_ref().and_then(|h|h.workspace.as_ref()).is_some_and(|p|p.id==id){
+                                let text=match w.locale{
+                                    InterfaceLocale::Chinese=>format!("跨 Agent 记忆已开启 · 开场带入 {opening} 条 · 另有 {catalog} 条项目目录可查"),
+                                    InterfaceLocale::English=>format!("Project memory enabled · {opening} at start · {catalog} on demand"),
+                                };
+                                w.memory_hint_details = true;
+                                w.memory_hint = Some((id.clone(), text));
+                                cx.notify();
+                            }
+                        });
+                        cx.background_executor().timer(Duration::from_secs(9)).await;
+                        let _=this.update(cx,|w,cx|{
+                            if w.memory_hint.as_ref().is_some_and(|(key,_)|key==&id){w.memory_hint=None;cx.notify();}
+                        });
+                    }).detach();
+                }
             }
             Event::Graph(mut graph) => {
                 if let (Some(kind), Some(request_id)) =
@@ -16797,6 +16840,11 @@ impl Workspace {
                     && !mods.platform
                     && !settings.read(cx).modal_open()
                 {
+                    if settings.read(cx).memory_tab(mods.shift, window, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     self.keyboard_focus = true;
                     settings.update(cx, |settings, cx| {
                         settings.prepare_tab_focus(window, cx);
@@ -18043,7 +18091,7 @@ impl Workspace {
         )
     }
 
-    fn session_artwork(mode: &str, size: f32, dark: bool) -> AnyElement {
+    pub(crate) fn session_artwork(mode: &str, size: f32, dark: bool) -> AnyElement {
         match mode {
             "claude-code" => ProviderBrand::Claude.mark(size, dark),
             "codex" => icon(
@@ -24482,6 +24530,74 @@ impl Render for Workspace {
             })
             .children(board)
             .children(carousel_overlay);
+        let memory_hint = self
+            .memory_hint
+            .as_ref()
+            .filter(|(id, _)| {
+                self.hierarchy
+                    .as_ref()
+                    .and_then(|h| h.workspace.as_ref())
+                    .is_some_and(|p| p.id == *id)
+            })
+            .map(|(_, text)| {
+                let colors = skin.palette.workspace;
+                div()
+                    .absolute()
+                    .left(px(16.))
+                    .bottom(px(52.))
+                    .max_w(window.viewport_size().width - px(32.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(colors.line))
+                    .bg(rgba(colors.panel))
+                    .shadow_lg()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(rgba(colors.text))
+                    .occlude()
+                    .child(div().flex().flex_wrap().items_center().gap(px(10.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgba(skin.tokens().success)))
+                    .child(text.clone())
+                    .child(div().id("hint-details").debug_selector(||"hint-details".into())
+                        .cursor_pointer().text_color(rgba(colors.muted))
+                        .child(if self.memory_hint_details {self.locale.text("收起说明","Hide details")}else{self.locale.text("展开说明","Show details")})
+                        .on_click(cx.listener(|w,_,_,cx|{w.memory_hint_details=!w.memory_hint_details;cx.notify()})))
+                    .child(
+                        div()
+                            .id("manage-memory")
+                            .cursor_pointer()
+                            .text_color(rgba(colors.accent))
+                            .child(self.locale.text("去设置管理 →", "Manage →"))
+                            .on_click(cx.listener(|w, _, window, cx| {
+                                w.memory_hint = None;
+                                if w.settings.is_none() {
+                                    w.toggle_settings(window, cx);
+                                }
+                                if let Some((settings, _)) = &w.settings {
+                                    settings.update(cx, |s, cx| {
+                                        s.select_page(SettingsPage::Memory, window, cx)
+                                    });
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-memory")
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(|w, _, _, cx| {
+                                w.memory_hint = None;
+                                cx.notify()
+                            })),
+                    )
+                    )
+                    .when(self.memory_hint_details, |v| v.child(div().text_color(rgba(colors.muted))
+                        .child(self.locale.text("首次跨 Agent 开新卡时静默显示一行，不打断工作流。底栏「交接 ↗」负责这一次工作现场，「设置 → 记忆」负责长期项目知识。","Handoff carries the current task. Settings → Memory manages long-term project knowledge."))))
+            });
         let toast = self.task_toast.as_ref().map(|text| {
             let (border, background, color) = if self.task_toast_error {
                 (0xf8514959, 0x2b1718, 0xffa198)
@@ -24679,6 +24795,7 @@ impl Render for Workspace {
             )
             .children(self.notification_panel(window, cx))
             .children(badge_tooltip.filter(|_| !canvas_dialog))
+            .children(memory_hint)
             .children(toast)
             .children(
                 self.fork_readiness
