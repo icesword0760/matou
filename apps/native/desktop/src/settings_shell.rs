@@ -4672,8 +4672,10 @@ impl SettingsShell {
                 })
                 .and_then(|store| {
                     let snapshot = store.snapshot().map_err(|error| error.to_string())?;
-                    let handbook = store.handbook().map_err(|error| error.to_string())?;
-                    Ok(cx.new(|cx| DispatchRolesPanel::new(store, snapshot, handbook, locale, skin, cx)))
+                    use matou_native_core::dispatch_roles::DispatchDocument::{Handbook, Brief, Report};
+                    let load = |kind| store.document(kind).map(|text| (kind, text)).map_err(|e| e.to_string());
+                    let documents = [load(Handbook)?, load(Brief)?, load(Report)?];
+                    Ok(cx.new(|cx| DispatchRolesPanel::new(store, snapshot, documents, locale, skin, cx)))
                 }),
         );
         cx.notify();

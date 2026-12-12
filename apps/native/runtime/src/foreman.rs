@@ -3,7 +3,7 @@
 use crate::agent_hud_projection::timestamp_ms;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use matou_native_core::dispatch_roles::{
-    DEFAULT_HANDBOOK, DispatchRolesConfig, DispatchRolesStore, ROLES_FILENAME,
+    DispatchDocument, DispatchRolesConfig, DispatchRolesStore, ROLES_FILENAME,
     format_roles_markdown,
 };
 use serde_json::{Map, Value, json};
@@ -21,15 +21,15 @@ mod process;
 
 const SKILL: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md");
-const BRIEF: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/brief-template.md"
-);
+const REVIEW: &str =
+    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/review.md");
 const PARALLEL: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/parallel.md");
 const REFERENCE: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/reference.md");
 const USAGE: &str = "Usage:
-  mt-foreman guide [brief|parallel|reference]
+  mt-foreman guide [brief|report|review|parallel|reference]
+  mt-foreman guide report <任务名> <轮次>
   mt-foreman roles
   mt-foreman config
   mt-foreman models [--model M] [--effort E] [--refresh-models]
@@ -59,12 +59,26 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                     println!("{USAGE}");
                     Ok(0)
                 }
-                ["guide", "brief"] => emit(BRIEF),
+                ["guide", "brief"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Brief)?)
+                }
+                ["guide", "report"] => {
+                    emit(&Store::from_environment()?.document(DispatchDocument::Report)?)
+                }
+                ["guide", "report", task, round] => {
+                    let dir = Store::from_environment()?.task_dir(task)?;
+                    let round: u64 = round.parse().context("无效的交付轮次")?;
+                    ensure!(round > 0, "无效的交付轮次");
+                    let text = fs::read_to_string(dir.join(format!("turn-{round}.report.md")))
+                        .context("此轮没有留存交活报告模板")?;
+                    emit(&text)
+                }
+                ["guide", "review"] => emit(REVIEW),
                 ["guide", "parallel"] => emit(PARALLEL),
                 ["guide", "reference"] => emit(REFERENCE),
                 ["guide"] => {
                     let store = Store::from_environment()?;
-                    let handbook = store.handbook()?;
+                    let handbook = store.document(DispatchDocument::Handbook)?;
                     let mut guide =
                         format!("{}\n## 当前协作手册\n\n{handbook}\n", SKILL.trim_end());
                     if let Some(roles) = store.roles() {
@@ -165,16 +179,16 @@ impl Store {
         read_json(&self.task_dir(task)?.join("state.json"))
     }
 
-    fn handbook(&self) -> Result<String> {
+    fn document(&self, kind: DispatchDocument) -> Result<String> {
         let Some(path) = std::env::var_os("MATOU_FOREMAN_ROLES_FILE").map(PathBuf::from) else {
-            return Ok(DEFAULT_HANDBOOK.into());
+            return Ok(kind.default_text().into());
         };
         if path.file_name().is_none_or(|name| name != ROLES_FILENAME) {
-            return Ok(DEFAULT_HANDBOOK.into());
+            return Ok(kind.default_text().into());
         }
         DispatchRolesStore::for_data_root(path.parent().context("缺少派活配置目录")?)
-            .handbook()
-            .context("无法读取派活协作手册")
+            .document(kind)
+            .with_context(|| format!("无法读取派活文档 {kind:?}"))
     }
 
     fn roles(&self) -> Option<String> {

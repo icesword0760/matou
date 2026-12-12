@@ -9,8 +9,9 @@ use super::{
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
 use matou_native_core::dispatch_roles::{
-    CODEX_SPEEDS as CODEX_TIERS, DispatchRoleMode, DispatchRolesConfig, agy_effort_suffix,
-    effort_is_fixed, effort_label_zh, normalize_codex_speed as normalize_codex_tier, speed_options,
+    CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRoleMode, DispatchRolesConfig,
+    agy_effort_suffix, effort_is_fixed, effort_label_zh,
+    normalize_codex_speed as normalize_codex_tier, speed_options,
 };
 use matou_native_core::git_repo::git_command;
 use regex::Regex;
@@ -1662,6 +1663,7 @@ fn protocol_footer(
     dir: &Path,
     state: &Value,
     handbook: &str,
+    round: u64,
     review: &str,
 ) -> String {
     let task = state["task"].as_str().unwrap_or_default();
@@ -1689,7 +1691,7 @@ fn protocol_footer(
     let stage = if state["threadId"].as_str().is_some_and(|id| !id.is_empty()) {
         "续做，沿用已确认的任务决定"
     } else {
-        "新会话首次开工"
+        "新会话首次开工。开工前先对齐，说明目标、疑问、风险和做法，按下方 ask 提问，收到答复再动手。交代书明确跳过的纯机械操作除外"
     };
     let mut text = format!(
         r#"
@@ -1708,7 +1710,8 @@ fn protocol_footer(
   不影响后续工作的小问题可以加 --no-wait，边做边等。
 - 每完成一步运行 {prefix}mt-foreman inbox {argument} 查看回答和留言，并向 {} 追加进度。
 - 长命令输出记入 {}。自行做的取舍和原因记入 {}。
-- 到交代规定的关卡就停下，按本轮手册交付。
+- 有分歧先核对用户原话并带证据提问。答复后仍有分歧，暂停争议部分，再问并注明「请升级给用户」。等不到答复不要擅自决定。
+- 到交代规定的关卡就停下。交活前运行 {prefix}mt-foreman guide report {argument} {round} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。
 "#,
         ask + 5.0,
         dir.join("progress.log").display(),
@@ -1766,7 +1769,7 @@ fn protocol_footer(
             let command = format!(
                 "{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\" --brief \"交代书.md\""
             );
-            text.push_str(&format!("- {name} 的职责范围（{role}）用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
+            text.push_str(&format!("- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
         }
     }
     text
@@ -1860,7 +1863,12 @@ fn run_supervisor(
         let round = turns(state).len() as u64 + 1;
         let files = TurnFiles::new(dir, round);
         // A retry is a new round too. Never replace instructions mid-generation.
-        let handbook = store.handbook()?;
+        let handbook = store.document(DispatchDocument::Handbook)?;
+        // Keep delivery and review on the same template even if the user edits it mid-turn.
+        fs::write(
+            dir.join(format!("turn-{round}.report.md")),
+            store.document(DispatchDocument::Report)?,
+        )?;
         let revision = format!("{:x}", Sha256::digest(handbook.as_bytes()));
         if state["handbookRevision"].as_str() != Some(revision.as_str()) {
             if round > 1 {
@@ -1874,12 +1882,12 @@ fn run_supervisor(
         let turn_prompt = if attempt == 0 {
             format!(
                 "{prompt}{}",
-                protocol_footer(store, dir, state, &handbook, &review)
+                protocol_footer(store, dir, state, &handbook, round, &review)
             )
         } else {
             format!(
                 "上一轮因连接中断或超时没有完成。请先检查工作目录和 progress.log 的现状，不要重做已经完成的部分，然后继续完成下面这条要求：\n\n{prompt}{}",
-                protocol_footer(store, dir, state, &handbook, &review)
+                protocol_footer(store, dir, state, &handbook, round, &review)
             )
         };
         fs::write(&files.prompt, &turn_prompt)?;
