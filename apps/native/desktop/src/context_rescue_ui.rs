@@ -3,6 +3,8 @@ use super::footer_controls::{
 };
 use super::*;
 
+pub(super) const HANDOFF_AGENTS: [&str; 4] = ["codex", "antigravity", "dsh", "claude-code"];
+
 fn handoff_paragraph(message: &str) -> Div {
     div()
         .w_full()
@@ -21,11 +23,11 @@ fn handoff_scroll_body(height: Pixels) -> Stateful<Div> {
         .debug_selector(|| "handoff-scroll".into())
         .min_h_0()
         .flex_1()
-        .max_h((height - px(110.)).max(px(120.)))
+        .max_h((height - px(110.)).max(px(80.)))
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(14.))
 }
 
 fn full_transcript_reason(
@@ -229,11 +231,11 @@ impl Workspace {
             .read(cx)
             .clone();
         let button = button.cursor_pointer().hover(move |style| {
-            style.bg(rgba(if primary {
-                palette.accent_soft
+            if primary {
+                style.opacity(0.88)
             } else {
-                palette.panel_muted
-            }))
+                style.bg(rgba(palette.panel_muted))
+            }
         });
         if let Some(editor_focus) = keep_focus {
             // A mouse click on a mode or target should leave native IME preedit in place.
@@ -492,13 +494,37 @@ impl Workspace {
         div().child(panel)
     }
 
-    fn handoff_agent(kind: &str, locale: InterfaceLocale) -> (&'static str, &'static str, u32) {
+    fn handoff_agent(kind: &str) -> &'static str {
         match kind {
-            "codex" => (locale.text("Codex", "Codex"), "codex", 0x10a37fff),
-            "antigravity" => (locale.text("Antigravity", "Antigravity"), "antigravity", 0x3a63e8ff),
-            "dsh" => (locale.text("DSH", "DSH"), "dsh", 0x7c5cffff),
-            _ => (locale.text("Claude Code", "Claude Code"), "claude-code", 0xd97757ff),
+            "codex" => "Codex",
+            "antigravity" => "Antigravity",
+            "dsh" => "DSH",
+            _ => "Claude Code",
         }
+    }
+
+    pub(super) fn select_handoff_target(
+        &mut self,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handoff) = self.handoff_menu_mut(window) else {
+            return;
+        };
+        handoff.target_menu = None;
+        if handoff.editing_locked() || handoff.target_kind == kind {
+            cx.notify();
+            return;
+        }
+        handoff.target_kind = kind.to_owned();
+        if handoff.source_kind == kind && matches!(kind, "claude-code" | "codex") {
+            if !handoff.native_resume() {
+                handoff.content_mode = Mode::Brief;
+            }
+            self.request_handoff_capabilities(window, cx);
+        }
+        self.schedule_footer_handoff_brief(window, cx);
     }
 
     fn handoff_chars(value: u64) -> String {
@@ -557,32 +583,28 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = self.locale;
-        let muted = rgba(self.popover_workspace_palette().muted);
+        let colors = self.popover_workspace_palette();
+        let muted = rgba(colors.muted);
         let full_available = handoff.capabilities["fullTranscript"] == true;
+        let compact = window.viewport_size().width < px(440.);
         let hint = match handoff.content_mode {
-            Mode::Brief => locale.text("下一任先看目标、最新要求、上一任停点和你的补充；细节它自己回查。最快。",
-                "The next agent sees the goal, latest request, stopping point, and your notes. It looks up details as needed. Fastest."),
-            Mode::Recent => locale.text("把最近几轮也写进交接单，下一任不用先翻记录。适合复杂任务。",
-                "Include recent turns so the next agent can start without looking up the transcript. For complex tasks."),
-            Mode::Full => locale.text("让下一任先读本机原会话再动手。最全，但更慢；仅这台机器可回查。",
-                "The next agent reads the original transcript before starting. Most complete, slower, and available on this machine only."),
+            Mode::Brief => locale.text(
+                "先发目标、最新要求和进度，细节可回查。",
+                "Send the goal, latest request and progress. Details can be looked up.",
+            ),
+            Mode::Recent => locale.text(
+                "交接单也会附上最近几轮对话。",
+                "Include recent turns in the brief.",
+            ),
+            Mode::Full => locale.text(
+                "先在本机读取完整对话，耗时更长。",
+                "Read the full conversation on this device first. This takes longer.",
+            ),
         };
         let buttons = [
-            (
-                Mode::Brief,
-                "brief",
-                locale.text("只带要点（推荐）", "Key points (recommended)"),
-            ),
-            (
-                Mode::Recent,
-                "recent",
-                locale.text("多带最近几轮", "Include recent turns"),
-            ),
-            (
-                Mode::Full,
-                "full",
-                locale.text("带上完整对话", "Include full conversation"),
-            ),
+            (Mode::Brief, "brief", locale.text("只带要点", "Key points")),
+            (Mode::Recent, "recent", locale.text("最近几轮", "Recent")),
+            (Mode::Full, "full", locale.text("完整对话", "Full chat")),
         ]
         .into_iter()
         .map(|(mode, id, label)| {
@@ -609,6 +631,23 @@ impl Workspace {
                     this.schedule_footer_handoff_brief(window, cx);
                 },
             )
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .justify_center()
+            .border_0()
+            .px(px(0.))
+            .py(px(5.))
+            .text_size(px(if compact { 11. } else { 13. }))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(if mode == handoff.content_mode {
+                rgba(colors.panel)
+            } else {
+                rgba(0)
+            })
+            .when(mode == handoff.content_mode, |el| {
+                el.shadow(vec![shadow(0x000000, 0.12, 1., 3.)])
+            })
         })
         .collect::<Vec<_>>();
         div()
@@ -616,12 +655,24 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(handoff_paragraph(locale.text(
-                "下一任需要多少上下文？",
-                "How much context does the next agent need?",
-            )))
-            .child(div().flex().flex_wrap().gap(px(4.)).children(buttons))
-            .child(handoff_paragraph(hint).text_color(muted))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .when(compact, |row| row.flex_col())
+                    .when(!compact, |row| row.items_center())
+                    .child(ui_text(locale.text("交接上下文", "Context")))
+                    .child(
+                        div()
+                            .flex()
+                            .when(!compact, |bar| bar.flex_1())
+                            .rounded(px(8.))
+                            .p(px(3.))
+                            .bg(rgba((colors.muted & 0xffffff00) | 0x1a))
+                            .children(buttons),
+                    ),
+            )
+            .child(handoff_paragraph(hint).text_size(px(12.)).text_color(muted))
             .children((!full_available).then(|| {
                 let reason = full_transcript_reason(
                     locale,
@@ -688,17 +739,17 @@ impl Workspace {
         let block_reason = self.handoff_block_reason(source_session, handoff, window);
         let operation = handoff.operation.as_ref();
         let locked = handoff.editing_locked();
-        let source_kind = brief["sourceKind"]
-            .as_str()
-            .or_else(|| self.hud_node(source_session).and_then(|node| node["currentMode"].as_str()))
-            .unwrap_or("claude-code");
+        let source_kind = handoff.source_kind.as_str();
         let target_kind = handoff.target_kind.as_str();
         let native_resume = handoff.native_resume();
-        let (source_label, _, source_color) = Self::handoff_agent(source_kind, locale);
+        let source_label = Self::handoff_agent(source_kind);
+        let target_label = Self::handoff_agent(target_kind);
+        let dark = self.wiring_dark();
+        let compact = window.viewport_size().width < px(440.);
         let redaction_count = if native_resume { 0 } else { brief["redactionCount"].as_u64().unwrap_or_default() };
         let source_busy = brief["sourceBusy"] == true;
         let messages = |key: &str| brief[key].as_array().into_iter().flatten().filter_map(Value::as_str);
-        let width = (window.viewport_size().width - px(16.)).clamp(px(220.), px(430.));
+        let width = (window.viewport_size().width - px(16.)).clamp(px(220.), px(510.));
         let height = (window.viewport_size().height - px(42.)).clamp(px(170.), px(610.));
         let source_turns = brief["turnCount"]
             .as_u64()
@@ -708,71 +759,114 @@ impl Workspace {
             .as_f64()
             .map(|percent| format!("{percent:.0}%"));
 
-        let mut body = handoff_scroll_body(height)
+        let metadata = [source_turns, context]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let editor = handoff.supplement.read(cx).focus.clone();
+        let trigger_id = "footer-handoff-target";
+        let focus = window
+            .use_keyed_state(trigger_id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let trigger = div()
+            .id(trigger_id)
+            .group(trigger_id)
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .py(px(9.))
+            .debug_selector(|| trigger_id.into())
+            .children(workspace_wiring::wiring_probe_bounds(trigger_id.into()))
+            .child(Self::session_artwork(
+                target_kind,
+                if compact { 17. } else { 26. },
+                dark,
+            ))
+            .child(ui_text(target_label))
+            .child(
+                icon(
+                    "chevron-down",
+                    16.,
+                    rgba(if handoff.target_menu.is_some() {
+                        colors.accent
+                    } else {
+                        colors.text
+                    }),
+                )
+                .when(!locked, |icon| {
+                    icon.group_hover(trigger_id, move |style| {
+                        style.text_color(rgba(colors.accent))
+                    })
+                }),
+            )
+            .when(handoff.target_menu.is_some(), |el| {
+                el.text_color(rgba(colors.accent))
+            });
+        let trigger = if locked {
+            trigger.opacity(0.55)
+        } else {
+            self.focus_control(trigger, &focus)
+                .cursor_pointer()
+                .hover(move |style| style.text_color(rgba(colors.accent)))
+                .capture_any_mouse_down(move |_, window, _| {
+                    if editor.is_focused(window) {
+                        window.prevent_default();
+                    }
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(handoff) = this.handoff_menu_mut(window) {
+                        handoff.target_menu = HANDOFF_AGENTS
+                            .iter()
+                            .position(|&kind| kind == handoff.target_kind);
+                        cx.notify();
+                    }
+                }))
+        };
+        let route = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .text_size(px(if compact { 12. } else { 16. }))
+            .font_weight(FontWeight::SEMIBOLD)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(div().size(px(7.)).rounded_full().bg(rgb(source_color)))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(ui_text(source_label)))
-                    .children(source_turns.map(|turns| {
-                        div().text_color(rgba(colors.muted)).child(ui_text(turns))
-                    }))
-                    .children(context.map(|context| {
-                        div().text_color(rgba(colors.muted)).child(ui_text(context))
-                    })),
+                    .gap(px(7.))
+                    .child(Self::session_artwork(
+                        source_kind,
+                        if compact { 17. } else { 26. },
+                        dark,
+                    ))
+                    .child(
+                        div().flex().flex_col().child(ui_text(source_label)).child(
+                            div()
+                                .text_color(rgba(colors.muted))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_size(px(12.))
+                                .h(px(17.))
+                                .child(ui_text(metadata)),
+                        ),
+                    ),
             )
             .child(
                 div()
-                    .text_size(px(10.))
-                    .text_color(rgba(colors.muted))
-                    .child(ui_text(locale.text("交给哪家 Agent？", "Choose the next agent"))),
-            );
-
-        let source_kind_owned = source_kind.to_owned();
-        let target_row = ["codex", "antigravity", "dsh", "claude-code"]
-            .into_iter()
-            .map(|kind| {
-                let (label, _, color) = Self::handoff_agent(kind, locale);
-                let selected = target_kind == kind;
-                let same = source_kind_owned == kind;
-                self.popover_action(
-                    format!("footer-handoff-target-{kind}"),
-                    label,
-                    selected,
-                    !locked,
-                    Some(handoff.supplement.read(cx).focus.clone()),
-                    window,
-                    cx,
-                    move |this, window, cx| {
-                        if let Some(handoff) = this.handoff_menu_mut(window).filter(|handoff| {
-                            !handoff.editing_locked() && handoff.target_kind != kind
-                        }) {
-                            handoff.target_kind = kind.to_owned();
-                            let same_native = same && matches!(kind, "claude-code" | "codex");
-                            if same_native && !handoff.native_resume() {
-                                handoff.content_mode = footer_controls::HandoffContentMode::Brief;
-                            }
-                            if same_native {
-                                this.request_handoff_capabilities(window, cx);
-                            }
-                            this.schedule_footer_handoff_brief(window, cx);
-                        }
-                    },
-                )
-                .text_color(rgba(if selected { color } else { colors.text }))
-                .children((same && !(selected && native_resume)).then(|| {
-                    div()
-                        .text_size(px(9.))
-                        .text_color(rgba(colors.muted))
-                        .child(ui_text(locale.text("同家新卡", "Same agent, new card")))
-                }))
-            })
-            .collect::<Vec<_>>();
-        body = body.child(div().flex().flex_wrap().gap(px(5.)).children(target_row));
-
-        body = body.child(div().flex_none().child(handoff.supplement.clone()));
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .max_w(px(78.))
+                    .mx(px(5.))
+                    .child(div().flex_1().h(px(1.)).bg(rgba(colors.faint)))
+                    .child(icon("chevron-right", 14., rgba(colors.faint)).ml(px(-10.))),
+            )
+            .child(trigger);
+        let mut body = handoff_scroll_body(height)
+            .child(route)
+            .child(div().flex_none().child(handoff.supplement.clone()));
         if native_resume {
             body = body.child(
                 div().id("footer-handoff-native-preview")
@@ -848,30 +942,7 @@ impl Workspace {
             );
         }
 
-        let pack_open = !native_resume && handoff.pack_open;
         let preview_open = !native_resume && handoff.preview_open;
-        let session = source_session.to_owned();
-        let toggle_pack = self.cache_action(
-            "footer-handoff-pack".to_owned(),
-            locale.text(
-                if pack_open { "会带走什么？ ▾" } else { "会带走什么？ ›" },
-                if pack_open { "What comes along? ▾" } else { "What comes along? ›" },
-            ),
-            false,
-            window,
-            cx,
-            move |this, window, cx| {
-                if let Some(popup) = this
-                    .footer_popovers
-                    .get_mut(&window.window_handle())
-                    .filter(|popup| popup.menu == FooterMenu::Handoff && popup.session == session)
-                    && let Some(handoff) = popup.handoff.as_mut()
-                {
-                    handoff.pack_open = !handoff.pack_open;
-                }
-                cx.notify();
-            },
-        );
         let confirm = handoff.needs_confirmation;
         let needs_preview = matching.is_none() || confirm;
         let preview_label = if confirm || (needs_preview && brief.is_object()) {
@@ -910,57 +981,39 @@ impl Workspace {
             },
         );
         if !native_resume {
-            body = body.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(5.))
-                .child(toggle_pack)
-                .child(toggle_preview),
-            );
-        }
-
-        if pack_open {
             let files = brief["modifiedFileCount"].as_u64().unwrap_or_default();
             let tools = brief["recentToolCount"].as_u64().unwrap_or_default();
             let turns = brief["includedTurns"].as_u64().unwrap_or_default();
-            let chars = brief["estimatedChars"].as_u64().unwrap_or_default();
-            let turn_label = match locale {
-                InterfaceLocale::Chinese => format!("{turns} 轮"),
-                InterfaceLocale::English => format!("{turns} turns"),
+            let chars = Self::handoff_chars(brief["estimatedChars"].as_u64().unwrap_or_default());
+            let summary = if !brief.is_object() {
+                locale.text("交接单", "Brief").to_owned()
+            } else {
+                match locale {
+                    InterfaceLocale::Chinese => format!("{turns} 轮 · {files} 个文件 · {tools} 次工具调用 · {chars}"),
+                    InterfaceLocale::English => format!("{turns} turns · {files} files · {tools} tool calls · {chars}"),
+                }
             };
-            body = body.child(
-                div()
-                    .flex_none()
-                    .p(px(7.))
-                    .rounded(px(6.))
-                    .bg(rgba(colors.panel_muted))
-                    .text_color(rgba(colors.muted))
-                    .child(ui_text(format!(
-                        "{} {} · {} {} · {} {} · {} {}",
-                        locale.text("会带走", "Take along"),
-                        turn_label,
-                        locale.text("改动文件", "changed files"),
-                        files,
-                        locale.text("近期工具", "recent tools"),
-                        tools,
-                        locale.text("交接单", "brief"),
-                        Self::handoff_chars(chars),
-                    )))
-                    .children(messages("coverageNotes").enumerate().map(|(index, message)|
-                        handoff_paragraph(message).debug_selector(|| format!("handoff-coverage-{index}"))
-                    ))
-                    .child(div().text_color(rgba(colors.accent)).child(ui_text(locale.text(
-                        "原卡完整留在左侧，随时可切回查阅。",
-                        "The original card stays available on the left.",
-                    )))),
-            );
-        }
-        if source_busy && !native_resume {
-            body = body.child(handoff_paragraph(locale.text(
-                "原卡还在运行，本次交接只带走已读到的内容。",
-                "The source card is still running. This handoff carries what has been read so far.",
-            )).text_color(rgba(colors.muted)));
+            body = body.child(div().flex_none().flex().items_center().justify_between().flex_wrap()
+                .rounded(px(9.)).px(px(11.)).py(px(7.)).text_size(px(12.))
+                .bg(rgba((colors.muted & 0xffffff00) | 0x10))
+                .child(div().text_color(rgba(colors.muted)).child(ui_text(summary)))
+                .child(toggle_preview.border_0().bg(rgba(0)).text_color(rgba(colors.accent))
+                    .text_size(px(13.)).px(px(0.))));
+            if source_busy || messages("coverageNotes").next().is_some() {
+                body = body.child(div().flex_none().flex().items_start().gap(px(8.))
+                    .rounded(px(9.)).p(px(11.)).text_size(px(12.))
+                    .bg(rgba(if dark { 0xffb34a1c } else { 0xfff7ebff }))
+                    .text_color(rgb(if dark { 0xffcd83 } else { 0x80511d }))
+                    .child(ui_text("ⓘ"))
+                    .child(div().min_w_0().flex_1().flex().flex_col().gap(px(3.))
+                        .children(source_busy.then(|| handoff_paragraph(locale.text(
+                            "原卡仍在运行，这次只交接已读取的内容。",
+                            "The source is still running. Only content read so far is included.",
+                        ))))
+                        .children(messages("coverageNotes").enumerate().map(|(index, message)|
+                            handoff_paragraph(message).debug_selector(|| format!("handoff-coverage-{index}"))
+                        ))));
+            }
         }
         if preview_open {
             let markdown = brief["markdown"].as_str().unwrap_or_else(|| {
@@ -1017,7 +1070,7 @@ impl Workspace {
             body = body.child(preview);
         }
 
-        let target_label = Self::handoff_agent(target_kind, locale).0;
+
         let same_agent = source_kind == target_kind;
         let phase = operation.map(|operation| operation.phase);
         let retry = matches!(
@@ -1043,7 +1096,7 @@ impl Workspace {
                 InterfaceLocale::English => format!("Start a new {target_label} card"),
             },
             _ => match locale {
-                InterfaceLocale::Chinese => format!("交给 {target_label} 接着干"),
+                InterfaceLocale::Chinese => format!("交给 {target_label} →"),
                 InterfaceLocale::English => format!("Hand off to {target_label}"),
             },
         };
@@ -1062,6 +1115,10 @@ impl Workspace {
             .flex_shrink()
             .whitespace_normal()
             .line_clamp(usize::MAX)
+            .border_0().rounded(px(9.)).py(px(if compact { 5. } else { 9. }))
+            .px(px(if compact { 7. } else { 16. })).text_size(px(if compact { 11. } else { 14. }))
+            .bg(rgba(if skin.is_custom { skin.popover_primary_bg() } else { 0x1666ecff }))
+            .text_color(rgba(if skin.is_custom { skin.popover_primary_text() } else { 0xffffffff }))
             .debug_selector(|| "handoff-submit".into());
 
         let copy_id = matching
@@ -1105,6 +1162,9 @@ impl Workspace {
                     }
                 },
             )
+            .rounded(px(9.)).py(px(if compact { 4. } else { 8. }))
+            .px(px(if compact { 6. } else { 15. })).text_size(px(if compact { 11. } else { 14. }))
+            .font_weight(FontWeight::NORMAL)
             .debug_selector(|| "handoff-copy".into());
 
         let status = match phase {
@@ -1168,18 +1228,18 @@ impl Workspace {
             .children(handoff.error.as_deref().map(handoff_paragraph));
 
         div()
-            .w(width)
+            .relative().w(width)
             .max_h(height)
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .p(px(10.))
-            .rounded(px(9.))
+            .gap(px(if compact { 8. } else { 17. }))
+            .p(px(if compact { 10. } else { 23. }))
+            .rounded(px(17.))
             .border_1()
             .border_color(rgba(colors.line))
             .bg(rgba(colors.panel))
             .text_color(rgba(colors.text))
-            .text_size(px(11.))
+            .text_size(px(if compact { 11. } else { 14. })).font_weight(FontWeight::NORMAL)
             .shadow(vec![skin_popover_colors(skin).menu_shadow()])
             .child(
                 div()
@@ -1192,8 +1252,8 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(ui_text(locale.text("交接当前现场", "Handoff session"))))
-                            .child(div().text_size(px(10.)).text_color(rgba(colors.muted)).child(ui_text(locale.text("保留原卡 · 同目录", "Keep original · Same folder"))))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(if compact { 15. } else { 21. })).child(ui_text(locale.text("交接当前现场", "Handoff session"))))
+                            .child(div().text_size(px(13.)).text_color(rgba(colors.muted)).child(ui_text(locale.text("保留原卡 · 同目录", "Keep original · Same folder"))))
                     )
                     .children((redaction_count > 0).then(|| {
                         div()
@@ -1207,21 +1267,109 @@ impl Workspace {
                     .child(
                         self.cache_action("footer-handoff-close".to_owned(), "×", false, window, cx, |this, window, cx| {
                             this.dismiss_footer_popover(window, cx);
-                        }),
+                        }).border_0().bg(rgba(0)).text_color(rgba(colors.muted)).text_size(px(20.)),
                     ),
             )
-            .child(status_row)
+            .when(status.is_some() || block_reason.is_some() || handoff.error.is_some(), |panel| panel.child(status_row))
             .child(body)
             .children(open_target)
             .child(
                 div()
                     .flex_none()
                     .flex()
-                    .justify_between()
-                    .gap(px(6.))
-                    .child(main)
-                    .child(copy),
+                    .justify_end()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(copy)
+                    .child(main),
             )
+            .children(handoff.target_menu.map(|highlight| {
+                self.handoff_target_menu(handoff, highlight, compact, height, cx)
+            }))
+    }
+
+    // The footer already draws in a deferred layer. Keep this menu outside the
+    // scrolling body so it can extend over the preview and fixed actions.
+    fn handoff_target_menu(
+        &self,
+        handoff: &HandoffMenu,
+        highlight: usize,
+        compact: bool,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = self.popover_workspace_palette();
+        let skin = self.skin();
+        let dark = self.wiring_dark();
+        let locale = self.locale;
+        let target_kind = handoff.target_kind.as_str();
+        let source_kind = handoff.source_kind.as_str();
+        let menu = div()
+            .absolute()
+            .right(px(if compact { 10. } else { 23. }))
+            .top(
+                (height - px(165.))
+                    .min(px(if compact { 97. } else { 140. }))
+                    .max(px(0.)),
+            )
+            .w(px(210.))
+            .p(px(5.))
+            .rounded(px(12.))
+            .occlude()
+            .bg(rgba(colors.panel | 0xff))
+            .border_1()
+            .border_color(rgba(colors.line))
+            .shadow(vec![skin_popover_colors(skin).menu_shadow()])
+            .on_any_mouse_down(|_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .children(HANDOFF_AGENTS.into_iter().enumerate().map(|(idx, kind)| {
+                let selected = kind == target_kind;
+                let id = format!("footer-handoff-target-{kind}");
+                div()
+                    .id(SharedString::from(id.clone()))
+                    .relative()
+                    .debug_selector(|| id.clone())
+                    .children(workspace_wiring::wiring_probe_bounds(id))
+                    .flex()
+                    .items_center()
+                    .h(px(37.))
+                    .px(px(10.))
+                    .gap(px(9.))
+                    .text_size(px(14.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(highlight == idx, |el| el.bg(rgba(colors.accent_soft)))
+                    .when(selected, |el| el.text_color(rgba(colors.accent)))
+                    .hover(move |style| style.bg(rgba((colors.accent & 0xffffff00) | 0x22)))
+                    .child(Self::session_artwork(kind, 19., dark))
+                    .child(ui_text(Self::handoff_agent(kind)))
+                    .children((kind == source_kind).then(|| {
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(colors.muted))
+                            .child(ui_text(locale.text("新卡", "New")))
+                    }))
+                    .children(selected.then(|| div().absolute().right(px(10.)).child(ui_text("✓"))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_handoff_target(kind, window, cx);
+                        cx.stop_propagation();
+                    }))
+            }));
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                window.prevent_default();
+                if let Some(handoff) = this.handoff_menu_mut(window) {
+                    handoff.target_menu = None;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(menu)
     }
 
     fn manual_warm_panel(
@@ -1428,7 +1576,7 @@ mod tests {
             let submit = cx.debug_bounds("handoff-submit").unwrap();
             assert!(body.size.width < px(310.) && body.bottom() <= copy.top());
             assert!(copy.bottom() <= px(250.) && copy.right() <= px(310.), "{locale:?}: body={body:?}, submit={submit:?}, copy={copy:?}");
-            assert!(submit.left() >= px(0.) && submit.right() <= copy.left());
+            assert!(copy.left() >= px(0.) && copy.right() <= submit.left() && submit.right() <= px(310.));
             for control in [
                 "handoff-supplement-count",
                 "footer-handoff-mode-brief",
@@ -1921,6 +2069,13 @@ mod tests {
         });
         cx.run_until_parked();
         drain();
+        let trigger = cx.debug_bounds("footer-handoff-target").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("footer-handoff-target-dsh").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("footer-handoff-target-dsh").is_none());
         let full = cx.debug_bounds("footer-handoff-mode-full").unwrap();
         cx.simulate_click(full.center(), Modifiers::none());
         executor.advance_clock(Duration::from_millis(250));

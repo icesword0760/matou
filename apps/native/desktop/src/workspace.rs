@@ -18023,47 +18023,43 @@ impl Workspace {
         dark: bool,
     ) -> Option<Stateful<Div>> {
         let mode = mode?;
-        let mark = div()
-            .id(SharedString::from(format!("provider-mark-{id}")))
-            .size(px(16.))
-            .flex_none()
-            .mr(px(8.));
-        let (mark, tooltip) = match mode {
-            "claude-code" => (
-                mark.child(icon(
-                    "provider-claude",
-                    16.,
-                    rgb(if dark { 0xe08a6c } else { 0xd97757 }),
-                )),
-                locale.text("Claude Code 会话", "Claude Code session"),
-            ),
-            "codex" => (
-                mark.child(icon(
-                    "provider-codex",
-                    16.,
-                    rgb(if dark { 0xededed } else { 0x20242a }),
-                )),
-                locale.text("Codex 会话", "Codex session"),
-            ),
-            "antigravity" => (
-                mark.child(ProviderBrand::Antigravity.mark(16., dark)),
-                locale.text("Antigravity 会话", "Antigravity session"),
-            ),
-            "dsh" => (
-                mark.child(ProviderBrand::DeepSeek.mark(16., dark)),
-                locale.text("DSH 会话", "DSH session"),
-            ),
-            "shell" => (
-                mark.child(icon(
-                    "provider-shell",
-                    16.,
-                    rgb(if dark { 0x98a1ae } else { 0x8a919b }),
-                )),
-                locale.text("Shell", "Shell"),
-            ),
+        let tooltip = match mode {
+            "claude-code" => locale.text("Claude Code 会话", "Claude Code session"),
+            "codex" => locale.text("Codex 会话", "Codex session"),
+            "antigravity" => locale.text("Antigravity 会话", "Antigravity session"),
+            "dsh" => locale.text("DSH 会话", "DSH session"),
+            "shell" => locale.text("Shell", "Shell"),
             _ => return None,
         };
-        Some(mark.tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.into())).into()))
+        Some(
+            div()
+                .id(SharedString::from(format!("provider-mark-{id}")))
+                .size(px(16.))
+                .flex_none()
+                .mr(px(8.))
+                .child(Self::session_artwork(mode, 16., dark))
+                .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.into())).into()),
+        )
+    }
+
+    fn session_artwork(mode: &str, size: f32, dark: bool) -> AnyElement {
+        match mode {
+            "claude-code" => ProviderBrand::Claude.mark(size, dark),
+            "codex" => icon(
+                "provider-codex",
+                size,
+                rgb(if dark { 0xededed } else { 0x20242a }),
+            )
+            .into_any_element(),
+            "antigravity" => ProviderBrand::Antigravity.mark(size, dark),
+            "dsh" => ProviderBrand::DeepSeek.mark(size, dark),
+            _ => icon(
+                "provider-shell",
+                size,
+                rgb(if dark { 0x98a1ae } else { 0x8a919b }),
+            )
+            .into_any_element(),
+        }
     }
 
     fn loading_badge_element(label: &'static str, color: Rgba) -> Div {

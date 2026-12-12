@@ -448,10 +448,23 @@ mod workspace {
         wait_for(handle, cx, "footer-cache-menu", false).await;
         click(handle, cx, "handoff");
         wait_for(handle, cx, "footer-handoff-menu", true).await;
-        wait_for(handle, cx, "footer-handoff-target-codex", true).await;
+        wait_for(handle, cx, "footer-handoff-target", true).await;
         wait_for(handle, cx, "footer-handoff-submit", true).await;
         capture(handle, cx, output, "cache-cold-handoff").await;
+        click(handle, cx, "footer-handoff-target");
+        wait_for(handle, cx, "footer-handoff-target-antigravity", true).await;
+        capture(handle, cx, output, "handoff-agents").await;
         click(handle, cx, "footer-handoff-target-antigravity");
+        wait_for(handle, cx, "footer-handoff-target-antigravity", false).await;
+        for _ in 0..100 {
+            let ready = handle.update(cx, |view, window, _| {
+                view.handoff_menu(window).is_some_and(|handoff| {
+                    handoff.target_kind == "antigravity" && handoff.brief_snapshot.is_some()
+                })
+            }).unwrap();
+            if ready { break; }
+            cx.background_executor().timer(Duration::from_millis(30)).await;
+        }
         wait_for(handle, cx, "footer-handoff-submit", true).await;
         click(handle, cx, "footer-handoff-submit");
         wait_for(handle, cx, &format!("card-handoff-source-{RELAY}"), true).await;
@@ -518,6 +531,8 @@ mod workspace {
     ) {
         wait_for(handle, cx, "handoff", true).await;
         click(handle, cx, "handoff");
+        wait_for(handle, cx, "footer-handoff-target", true).await;
+        click(handle, cx, "footer-handoff-target");
         wait_for(handle, cx, "footer-handoff-target-codex", true).await;
         click(handle, cx, "footer-handoff-target-codex");
         wait_for(handle, cx, "footer-handoff-mode-brief", false).await;
@@ -575,12 +590,14 @@ mod workspace {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| Workspace::new(commands, events, window, cx)),
+                |window, cx| cx.new(|cx| Workspace::with_launch_options(commands, events, window, cx, None)),
             ).unwrap();
             handle.update(cx, |view, window, cx| {
                 view.locale = InterfaceLocale::Chinese;
                 view.data_root = Some(data_root);
                 view.theme = ThemeState::new(theme, window.appearance());
+                view.theme_config.preference = theme.into();
+                view.skins = SkinManager::new(view.theme.effective());
                 view.apply_theme_palette(cx);
                 view.runtime_generation = 1;
                 view.transport_connected = true;
@@ -640,7 +657,7 @@ mod workspace {
                                 "type":"handoffCapabilitiesResult", "requestId":request_id,
                                 "result":{"nativeResume":fixture.codex_handoff,"fullTranscript":true}
                             })),
-                            Command::GetSessionHandoffBrief { request_id, session_id, target_kind, supplement, .. } => {
+                            Command::GetSessionHandoffPreview { request_id, session_id, target_kind, supplement, .. } => {
                                 assert_eq!(session_id, B);
                                 let target = target_kind.unwrap_or_else(|| "codex".to_owned());
                                 let supplement = supplement.unwrap_or_default();
@@ -648,11 +665,12 @@ mod workspace {
                                     "type":"sessionHandoffBriefResult", "requestId":request_id,
                                     "result":{
                                         "sessionId":B, "sourceKind":if fixture.codex_handoff { "codex" } else { "claude-code" }, "targetKind":target,
-                                        "sourceSessionId":B, "turnCount":8, "includedTurns":6,
-                                        "modifiedFileCount":3, "recentToolCount":5, "estimatedChars":6200,
-                                        "contextPercent":67, "sourceBusy":false,
+                                        "sourceSessionId":B, "turnCount":8, "includedTurns":3,
+                                        "modifiedFileCount":2, "recentToolCount":10, "estimatedChars":2300,
+                                        "contextPercent":43, "sourceBusy":true,
+                                        "coverageNotes":["长对话仅读取了首尾，完整记录保留在原卡。"],
                                         "gitSnapshotTimedOut":false, "transcriptUnavailable":false,
-                                        "redactionCount":1, "warnings":[], "contentMode":"brief", "briefId":"probe-brief",
+                                        "redactionCount":0, "warnings":[], "contentMode":"brief", "briefId":"probe-brief",
                                         "markdown":format!("# 交接当前现场\n\n目标 Agent：{target}\n\n{}", supplement)
                                     }
                                 }))
@@ -675,7 +693,8 @@ mod workspace {
                                         "operationId":operation_id, "nativeResume":true}
                                 }))
                             }
-                            Command::RescueSessionWithHandoff { request_id, session_id, .. } => {
+                            Command::SubmitHandoffPreview { request_id, session_id, operation_id, target_kind, .. } => {
+                                assert_eq!(target_kind.as_deref(), Some("antigravity"));
                                 assert_eq!(session_id, B);
                                 fixture.relay = true;
                                 fixture.relay_source = true;
@@ -684,7 +703,7 @@ mod workspace {
                                 }).await;
                                 Event::Graph(json!({
                                     "type":"rescueSessionWithHandoffResult", "requestId":request_id,
-                                    "result":{"sceneId":"main","sessionId":RELAY,"delivery":"delivered","handoffSource":fixture.source()}
+                                    "result":{"sceneId":"main","sessionId":RELAY,"phase":"delivered","operationId":operation_id,"handoffSource":fixture.source()}
                                 }))
                             }
                             Command::FocusSession { session_id, .. } => {

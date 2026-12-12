@@ -56,7 +56,7 @@ pub(super) struct HandoffMenu {
     pub(super) operation: Option<HandoffOperation>,
     pub(super) needs_confirmation: bool,
     pub(super) error: Option<String>,
-    pub(super) pack_open: bool,
+    pub(super) target_menu: Option<usize>,
     pub(super) preview_open: bool,
     _subscription: Subscription,
 }
@@ -963,7 +963,7 @@ impl Workspace {
             operation: None,
             needs_confirmation: false,
             error: None,
-            pack_open: false,
+            target_menu: None,
             preview_open: false,
             _subscription: subscription,
         }
@@ -2074,6 +2074,7 @@ impl Workspace {
         let handle = window.window_handle();
         if let Some(mut popup) = self.footer_popovers.remove(&handle) {
             if let Some(mut handoff) = popup.handoff.take() {
+                handoff.target_menu = None;
                 handoff.clear_brief_request();
                 handoff.capability_request = None;
                 if !handoff.supplement.read(cx).text.is_empty() || handoff.operation.is_some() {
@@ -2101,6 +2102,24 @@ impl Workspace {
         if !self.footer_popover_current(popup, window) {
             self.dismiss_footer_popover(window, cx);
             return false;
+        }
+        if let Some(index) = popup.handoff.as_ref().and_then(|handoff| handoff.target_menu) {
+            let agents = context_rescue_ui::HANDOFF_AGENTS;
+            let next = match stroke.key.as_str() {
+                "up" => Some((index + agents.len() - 1) % agents.len()),
+                "down" => Some((index + 1) % agents.len()),
+                "enter" | "space" => {
+                    self.select_handoff_target(agents[index], window, cx);
+                    return true;
+                }
+                _ => None,
+            };
+            self.handoff_menu_mut(window).unwrap().target_menu = next;
+            cx.notify();
+            if next.is_none() && stroke.key == "tab" {
+                if stroke.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
+            }
+            return true;
         }
         if stroke.key == "escape" {
             if let Some(git) = &popup.git {

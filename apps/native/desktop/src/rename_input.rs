@@ -207,12 +207,12 @@ impl RenameInput {
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let mut input = Self::instructions(String::new(), focus, cx);
-        input.set_inline_document_layout(px(6.));
+        input.set_inline_document_layout(px(9.));
         input.set_dialog_skin(skin);
         input.placeholder = locale
             .text(
-                "选填：交代下一任先做什么",
-                "Optional: tell the next agent what to do first",
+                "接下来先做什么？（选填）",
+                "What should the next agent do first? (optional)",
             )
             .into();
         input.handoff = Some(HandoffEditor {
@@ -1129,8 +1129,8 @@ impl Render for RenameInput {
             .handoff
             .as_ref()
             .map(|handoff| if handoff.expanded { handoff.rows } else { 2 });
-        let input = self
-            .input_frame(focused, document)
+        // Handoff wraps both the editable area and the counter in one frame.
+        let input = if handoff_rows.is_some() { div() } else { self.input_frame(focused, document) }
             .id(if handoff_rows.is_some() {
                 "handoff-supplement"
             } else if document {
@@ -1266,17 +1266,19 @@ impl Render for RenameInput {
             .count();
         let locale = handoff.locale;
         let muted = self.placeholder_color.unwrap_or(rgba(0x888888ff));
-        div()
+        self.input_frame(focused, document)
+            .rounded(px(8.))
             .flex()
             .flex_col()
-            .gap(px(3.))
             .child(input)
             .child(
                 div()
                     .flex()
-                    .justify_between()
-                    .gap(px(6.))
-                    .text_size(px(10.))
+                    .justify_end()
+                    .px(px(9.))
+                    .pb(px(6.))
+                    .gap(px(8.))
+                    .text_size(px(11.))
                     .text_color(muted)
                     .child(
                         div()
