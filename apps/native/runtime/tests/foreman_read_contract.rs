@@ -315,7 +315,7 @@ fn watch_uses_mailbox_before_stale_waiting_state_and_preserves_timeouts() {
     assert!(asking.contains("正在等你回答 #1：选择测试模式？"));
     assert!(asking.contains("Foreman 中文目录 with spaces"));
     assert!(asking.contains("q-1.json"));
-    assert!(asking.contains("mt-foreman answer B-等待回答 1 --message \"回答.md\""));
+    assert!(asking.contains("mt-foreman answer B-等待回答 1"));
     assert!(!asking.contains("这是已脱敏的第二行"));
 
     let answers = fixture.runs.join(WAITING).join("answers");

@@ -3,8 +3,8 @@
 use super::mail::{identify, notify_started, read_prompt, timestamp, with_lock, write_json};
 use super::{
     AGENTS, DEFAULT_WATCH_MINUTES, Store, USAGE, agent_id, agent_name, clock, final_text,
-    mailbox_path, now_ms, numbered_mail, pid_alive, read_json, short, task_argument, terminal_code,
-    timestamp_ms, turns,
+    mailbox_path, materials, now_ms, numbered_mail, pid_alive, read_json, short, task_argument,
+    terminal_code, timestamp_ms, turns,
 };
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
@@ -179,11 +179,7 @@ struct SavedOptions {
 }
 
 fn saved_options(store: &Store, agent: &str) -> SavedOptions {
-    let path = store
-        .root
-        .parent()
-        .unwrap_or(&store.root)
-        .join("config.json");
+    let path = store.config_path();
     let mut report = SavedOptions {
         exists: path.exists(),
         path,
@@ -471,6 +467,18 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
         "task": task, "agent": agent, "createdAt": timestamp(), "status": "new", "threadId": null,
         "pid": null, "turns": [], "options": options, "ownerSession": identify()
     });
+    if !store.has_override {
+        ensure!(
+            state["options"]["gitRoot"].is_string()
+                || !cwd.ancestors().any(|p| p.join(".git").exists()),
+            "检测到 Git 仓库但无法确定根目录，未写入协作材料"
+        );
+        let root = state["options"]["gitRoot"]
+            .as_str()
+            .map(Path::new)
+            .unwrap_or(&cwd);
+        state["artifactsDir"] = json!(root.join(".agent-foreman").join(task));
+    }
     fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
     let offset = with_lock(&dir, || {
         ensure!(
@@ -566,7 +574,7 @@ pub(super) fn launch_turn_locked(
     if agent_id(state) == "codex" {
         check_codex_config(&dir)?;
     }
-    fs::create_dir_all(dir.join("logs"))?;
+    prepare_materials(&dir, state)?;
     let offset = fs::metadata(dir.join("feed.log"))
         .map(|file| file.len())
         .unwrap_or(0);
@@ -635,11 +643,13 @@ pub(super) fn launch_turn_locked(
     state["activity"] = json!("启动中");
     state["waitingQuestions"] = json!([]);
     state["waitingQuestionText"] = Value::Null;
-    let prompt_file = dir.join(format!("run-{}.prompt.md", turns(state).len() + 1));
+    let prompt_file = artifact_folder(&dir, state, "briefs")
+        .join(format!("run-{}.prompt.md", turns(state).len() + 1));
     fs::write(&prompt_file, prompt)?;
     state["pendingPrompt"] = json!(prompt_file);
     let state_path = dir.join("state.json");
-    write_json(&state_path, state)?;
+    // The standalone runner can start the same name concurrently from another project.
+    super::mail::persist_json(&state_path, state, state["threadId"].is_null())?;
 
     let result = (|| -> Result<()> {
         let log = OpenOptions::new()
@@ -649,10 +659,12 @@ pub(super) fn launch_turn_locked(
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["--mt-foreman", "__supervise", task])
-            .env("FOREMAN_RUN_DIR", &store.root)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        if store.has_override {
+            command.env("FOREMAN_RUN_DIR", &store.root);
+        }
         detach(&mut command);
         let mut child = command.spawn().context("无法启动 Foreman 监督进程")?;
         state["supervisorPid"] = json!(child.id());
@@ -833,6 +845,87 @@ fn append_raw_feed(dir: &Path, text: &str) -> Result<()> {
 
 fn feed(dir: &Path, message: &str) -> Result<()> {
     append_raw_feed(dir, &format!("{} {message}\n", clock(now_ms())))
+}
+
+// Use Git's own path resolution for linked worktrees and separate git directories.
+fn ignore_materials(root: &Path) -> Result<()> {
+    let tracked = git_command(root)?
+        .args(["ls-files", "--", ".agent-foreman"])
+        .output()?;
+    ensure!(
+        tracked.status.success() && tracked.stdout.is_empty(),
+        "无法确认 .agent-foreman 未被 Git 跟踪"
+    );
+    let ignored = || -> Result<bool> {
+        let result = git_command(root)?
+            .args(["check-ignore", "-q", "--", ".agent-foreman/"])
+            .status()?;
+        ensure!(
+            matches!(result.code(), Some(0 | 1)),
+            "无法核对 Git 忽略规则"
+        );
+        Ok(result.success())
+    };
+    if ignored()? {
+        return Ok(());
+    }
+    let output = git_command(root)?
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .output()?;
+    ensure!(output.status.success(), "无法定位 Git 本地忽略文件");
+    let exclude = root.join(std::str::from_utf8(&output.stdout)?.trim_end());
+    ensure!(!exclude.is_symlink(), "Git 本地忽略文件是符号链接");
+    fs::create_dir_all(exclude.parent().context("缺少 Git 信息目录")?)?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)?
+        .write_all(b"\n/.agent-foreman/\n")?;
+    ensure!(
+        ignored()?,
+        "项目规则阻止了 Git 忽略 .agent-foreman，未写入协作材料"
+    );
+    Ok(())
+}
+
+fn artifact_folder(dir: &Path, state: &Value, kind: &str) -> PathBuf {
+    match state["artifactsDir"].as_str() {
+        Some(root) => Path::new(root).join(kind),
+        None => dir.to_owned(),
+    }
+}
+
+fn prepare_materials(dir: &Path, state: &Value) -> Result<()> {
+    let Some(path) = state["artifactsDir"].as_str() else {
+        return Ok(fs::create_dir_all(dir.join("logs"))?);
+    };
+    let task = Path::new(path);
+    let parent = task.parent().context("缺少协作目录")?;
+    ensure!(
+        !parent.is_symlink() && !task.is_symlink(),
+        "协作目录不能是符号链接：{path}"
+    );
+    if !state["threadId"].is_null() {
+        ensure!(task.is_dir(), "找不到原任务材料，请先恢复目录：{path}");
+    }
+    if let Some(root) = state["options"]["gitRoot"].as_str() {
+        ignore_materials(Path::new(root))?;
+    }
+    if state["threadId"].is_null() {
+        fs::create_dir_all(parent)?;
+        fs::create_dir(task)
+            .with_context(|| format!("无法新建任务目录，已有材料不会覆盖：{path}"))?;
+    }
+    for kind in ["briefs", "logs", "reports"] {
+        let folder = task.join(kind);
+        ensure!(
+            !folder.is_symlink(),
+            "协作目录不能是符号链接：{}",
+            folder.display()
+        );
+        fs::create_dir_all(folder)?;
+    }
+    Ok(())
 }
 
 fn git_root(cwd: &Path) -> Option<PathBuf> {
@@ -1532,12 +1625,12 @@ struct TurnFiles {
 }
 
 impl TurnFiles {
-    fn new(dir: &Path, round: u64) -> Self {
+    fn new(dir: &Path, state: &Value, round: u64) -> Self {
         Self {
-            prompt: dir.join(format!("turn-{round}.prompt.md")),
-            events: dir.join(format!("turn-{round}.events.jsonl")),
-            stderr: dir.join(format!("turn-{round}.stderr.log")),
-            last: dir.join(format!("turn-{round}.last.txt")),
+            prompt: artifact_folder(dir, state, "briefs").join(format!("turn-{round}.prompt.md")),
+            events: artifact_folder(dir, state, "logs").join(format!("turn-{round}.events.jsonl")),
+            stderr: artifact_folder(dir, state, "logs").join(format!("turn-{round}.stderr.log")),
+            last: artifact_folder(dir, state, "reports").join(format!("turn-{round}.last.txt")),
         }
     }
 }
@@ -1620,7 +1713,7 @@ fn worker_command(
             if options["noProjectDoc"] == true {
                 command.args(["-c", "project_doc_max_bytes=0"]);
             }
-            append_add_dirs(&mut command, options);
+            append_add_dirs(&mut command, state);
             if let Some(thread) = resume {
                 command.args(["resume", thread]);
             }
@@ -1640,7 +1733,7 @@ fn worker_command(
                     "--add-dir",
                 ])
                 .arg(dir);
-            append_add_dirs(&mut command, options);
+            append_add_dirs(&mut command, state);
             if let Some(thread) = resume {
                 command.args(["--session-id", thread]);
             }
@@ -1665,7 +1758,7 @@ fn worker_command(
                     "--add-dir",
                 ])
                 .arg(dir);
-            append_add_dirs(&mut command, options);
+            append_add_dirs(&mut command, state);
             if !full {
                 command.arg("--sandbox");
             }
@@ -1695,7 +1788,11 @@ fn agy_prompt(command: &mut Command, prompt: &str, use_stdin: bool) -> Result<Op
     Ok(Some(line))
 }
 
-fn append_add_dirs(command: &mut Command, options: &Value) {
+fn append_add_dirs(command: &mut Command, state: &Value) {
+    if let Some(path) = state["artifactsDir"].as_str() {
+        command.arg("--add-dir").arg(physical_path(Path::new(path)));
+    }
+    let options = &state["options"];
     if let Some(dirs) = options["addDirs"].as_array() {
         for dir in dirs.iter().filter_map(Value::as_str) {
             command.arg("--add-dir").arg(dir);
@@ -1714,6 +1811,7 @@ fn protocol_footer(
     let task = state["task"].as_str().unwrap_or_default();
     let options = &state["options"];
     let cwd = options["cd"].as_str().unwrap_or_default();
+    let dir = materials(dir, state);
     let prefix = store.command_prefix();
     let mut text = common_instructions(&prefix, dir, state, handbook, round, review);
     text.push_str(&agent_instructions(dir, state));
@@ -1735,7 +1833,13 @@ fn protocol_footer(
             else {
                 continue;
             };
-            text.push_str(&peer_instructions(&prefix, dir, task, id, &peer));
+            text.push_str(&peer_instructions(
+                &prefix,
+                &artifact_folder(dir, state, "briefs"),
+                task,
+                id,
+                &peer,
+            ));
         }
     }
     text
@@ -1763,7 +1867,7 @@ fn common_instructions(
         format!("（另允许 {}）", extra.join("、"))
     };
     let ask = options["askWaitMin"].as_f64().unwrap_or(10.0);
-    let question = format!("{prefix}mt-foreman ask {argument} --message \"问题.md\"");
+    let question = format!("{prefix}mt-foreman ask {argument}");
     let transcript = state["ownerSession"]["transcriptPath"]
         .as_str()
         .or_else(|| state["transcriptPath"].as_str())
@@ -1787,14 +1891,16 @@ fn common_instructions(
 - 本轮动手前运行 {prefix}mt-foreman guide kickoff {argument} {round}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问用下方 ask。
 {review}{transcript}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - 工具刚启动时未出现，等 30 秒再检查。
-- 写入仅限 {cwd}{extra}。不执行 git push。仅在交代明确要求时提交到指定分支。
-- 联系发起方（ask）：将背景、可选做法、你的倾向和理由写入 UTF-8 文件「问题.md」，再运行以下命令。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
+- 写入仅限 {cwd}{extra} 和本任务材料目录。不执行 git push。仅在交代明确要求时提交到指定分支。
+- 协作材料放在 {} 下，按需建目录。要点放 notes/，草稿放 drafts/，原型放 mockups/，验证证据放 evidence/，临时文件放 temp/。除非用户另有指定，只有正式交付物才进入项目版本库。
+- 联系发起方（ask）：运行以下命令，从标准输入传入背景、可选做法、你的倾向和理由。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
   {question}
   不影响后续工作的小问题可以加 --no-wait，边做边等。
 - 每完成一步运行 {prefix}mt-foreman inbox {argument} 查看回答和留言，并向 {} 追加进度。
 - 长命令输出记入 {}。自行做的取舍和原因记入 {}。
 - 到交代规定的关卡就停下。交活前运行 {prefix}mt-foreman guide report {argument} {round} 读取本轮交活报告模板，只用于发给主会话的报告。每栏必填，没有就写「无」，不得删栏或留空。未验证的事项须说明原因及影响。
 "#,
+        dir.display(),
         ask + 5.0,
         dir.join("progress.log").display(),
         dir.join("logs").display(),
@@ -1819,7 +1925,7 @@ fn agent_instructions(dir: &Path, state: &Value) -> String {
         text.push_str("- 不要使用 agent-foreman 技能，不派内部子代理。\n");
     }
     if terra.is_some() || agy_orchestrator {
-        text.push_str(&format!("- 派内部子代理时，交代它先按序读完 {}，遵守原始意图、决定和范围。每完成一步向 {} 记进度，问题交回给你，交回自己做的决定。你先按原始交代复核再整合，逐条注明决定和来源。\n", dir.join("run-*.prompt.md").display(), dir.join("progress.log").display()));
+        text.push_str(&format!("- 派内部子代理时，交代它先按序读完 {}，遵守原始意图、决定和范围。每完成一步向 {} 记进度，问题交回给你，交回自己做的决定。你先按原始交代复核再整合，逐条注明决定和来源。\n", artifact_folder(dir, state, "briefs").join("run-*.prompt.md").display(), dir.join("progress.log").display()));
     }
     if agent_id(state) == "agy" {
         text.push_str(
@@ -1842,11 +1948,9 @@ fn peer_instructions(prefix: &str, dir: &Path, task: &str, id: &str, peer: &Valu
         .collect::<String>();
     peer_task.push_str(&suffix);
     let peer_task = task_argument(&peer_task);
-    let command = format!(
-        "{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\" --brief \"交代书.md\""
-    );
+    let command = format!("{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\"");
     format!(
-        "- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。对照原始交代复核后再整合，逐条注明子任务的决定和来源。只允许跨执行者转派一层。\n  {command}\n",
+        "- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活，从标准输入传入完整交代书。交代它先读 {} 下按序号保存的全部原始交代，再执行。对照原始交代复核后再整合，逐条注明子任务的决定和来源。只允许跨执行者转派一层。\n  {command}\n",
         dir.display()
     )
 }
@@ -1871,7 +1975,7 @@ pub fn common_example(handbook: &str, ask_wait_min: f64, follow_up: bool) -> Str
     }
     common_instructions(
         "",
-        Path::new("〈任务目录〉"),
+        Path::new("〈项目根目录〉/.agent-foreman/示例任务"),
         &state,
         handbook,
         if follow_up { 2 } else { 1 },
@@ -1896,10 +2000,13 @@ pub fn agent_examples() -> String {
         ),
         ("Antigravity · 其他模型", "agy", json!({})),
     ] {
-        let state = json!({"agent":agent,"options":options});
+        let state = json!({"agent":agent,"options":options,"artifactsDir":"〈项目根目录〉/.agent-foreman/示例任务"});
         text.push_str(title);
         text.push('\n');
-        text.push_str(&agent_instructions(Path::new("〈任务目录〉"), &state));
+        text.push_str(&agent_instructions(
+            Path::new("〈项目根目录〉/.agent-foreman/示例任务"),
+            &state,
+        ));
         text.push('\n');
     }
     text
@@ -1908,7 +2015,7 @@ pub fn agent_examples() -> String {
 pub fn delegation_example() -> String {
     peer_instructions(
         "",
-        Path::new("〈任务目录〉"),
+        Path::new("〈项目根目录〉/.agent-foreman/示例任务/briefs"),
         "示例任务",
         "dsh",
         &json!({"name":"DSH","role":"〈设置中的职责〉"}),
@@ -2002,7 +2109,7 @@ fn run_supervisor(
             return finish(dir, task, state, "stopped", 5, None);
         }
         let round = turns(state).len() as u64 + 1;
-        let files = TurnFiles::new(dir, round);
+        let files = TurnFiles::new(dir, state, round);
         // A retry is a new round too. Never replace instructions mid-generation.
         let handbook = store.document(DispatchDocument::Handbook)?;
         // Both parties consult the same rules, even after an edit during this round.
@@ -2685,7 +2792,7 @@ fn run_worker(
             if let Some(heartbeat) = heartbeat {
                 activity.observe(heartbeat);
             }
-            if let Some(mtime) = newest_progress(dir) {
+            if let Some(mtime) = newest_progress(materials(dir, state)) {
                 activity.observe(mtime);
             }
             last_mail_scan = Some(Instant::now());
@@ -2848,6 +2955,13 @@ fn newest_progress(dir: &Path) -> Option<SystemTime> {
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
+        // Runner diagnostics must not reset the worker inactivity timeout.
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            !(name.starts_with("turn-")
+                && (name.ends_with(".events.jsonl") || name.ends_with(".stderr.log")))
+        })
         .filter_map(|entry| latest(&entry.path()));
     [latest(&dir.join("progress.log")), latest(&logs)]
         .into_iter()
@@ -2871,7 +2985,8 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
     let mut waiting = Vec::new();
     let mut waiting_text = Value::Null;
     let mut newest = None;
-    for question in numbered_mail(dir, "questions", "q-") {
+    let files = materials(dir, state).to_owned();
+    for question in numbered_mail(&files, "questions", "q-") {
         let Some(number) = question["n"].as_u64() else {
             continue;
         };
@@ -2883,7 +2998,7 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
                 format!(
                     "{}…（完整内容见 {}）",
                     &text[..at],
-                    mailbox_path(dir, "questions", &qid).display()
+                    mailbox_path(&files, "questions", &qid).display()
                 )
             } else {
                 text.to_owned()
@@ -2912,7 +3027,7 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
             )?;
             changed = true;
         }
-        let answered = mailbox_path(dir, "answers", &aid).exists();
+        let answered = mailbox_path(&files, "answers", &aid).exists();
         if answered && mark_mail(state, &aid) {
             feed(dir, &format!("💬 {task} #{number} 已收到回答"))?;
             changed = true;
@@ -2942,7 +3057,7 @@ fn scan_mailbox(dir: &Path, state: &mut Value) -> Result<(bool, Option<SystemTim
         }
         waiting.push(number);
     }
-    if let Ok(notes) = fs::read_dir(dir.join("notes")) {
+    if let Ok(notes) = fs::read_dir(files.join("notes")) {
         for note in notes.filter_map(Result::ok) {
             let name = note.file_name();
             let Some(name) = name

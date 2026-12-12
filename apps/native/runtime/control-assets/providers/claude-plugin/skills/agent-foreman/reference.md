@@ -1,6 +1,15 @@
 # 派活协作参考
 
-在 Matou 托管终端中直接运行 `mt-foreman`，下表简写为 `foreman`。运行记录默认保存在用户主目录的 `.claude/agent-foreman/runs/<task>/`，可通过 `FOREMAN_RUN_DIR` 改目录。
+在 Matou 托管终端中直接运行 `mt-foreman`，下表简写为 `foreman`。
+
+## 任务名和协作材料
+
+同一台机器上的默认任务名全局唯一，建议用「项目-事项-序号」。新建遇到同名会停止，核对工作目录后再决定续做或换名。跟踪用 `watch`，续做用 `send` 或 `resume`，工具按任务名读取原工作目录和执行者会话 ID。
+
+- 新任务材料默认放在 Git 工作树根目录的 `.agent-foreman/<任务名>/`。非 Git 项目以 `--cd` 为根。工具通过 Git 本地 `info/exclude` 忽略协作目录，不改项目的 `.gitignore`。不要强制提交或清理这些材料。
+- 自动归档的内容包括原始交代和每轮指令 `briefs/`、提问 `questions/`、回答 `answers/`、留言 `notes/`、运行日志 `logs/`、交活报告 `reports/` 和验收反馈 `reviews/`。
+- 双方按需保存讨论要点 `notes/`、草稿 `drafts/`、原型 `mockups/`、证据 `evidence/` 和临时文件 `temp/`，进度写 `progress.log`，决定和理由写 `decisions.md`。除非用户另有指定，只有正式交付物才进入项目版本库。传文字优先用标准输入，文件参数请用实际路径。
+- 程序状态和任务索引在 `~/.agent-foreman/runs/<任务名>/`。旧任务仍在 `~/.claude/agent-foreman/runs/<任务名>/` 原地续做。显式指定其他 `FOREMAN_RUN_DIR` 时，沿用独立目录内保存全部内容的方式。
 
 ## 命令
 
@@ -13,7 +22,8 @@
 | `send <task> [--message f]` | 发起方 | 在同一会话里继续（返工、下一关、转达用户决定）；`resume` 是别名 |
 | `review <task> <轮次> accept/rework/decision [--message 文件]` | 发起方 | 记录已交付轮次的验收依据或待决问题。不指定文件时从标准输入读取 |
 | `watch <task>` | 发起方 | 重新接上事件流（跟踪到期或回答提问后用） |
-| `status <task>` | 发起方 | 打印状态 JSON 和最后一条回复 |
+| `status` | 发起方 | 列出任务名、状态和执行者 |
+| `status <task>` | 发起方 | 查看状态、工作目录 `workDir`、材料目录 `artifactsDir` 和最后一条回复 |
 | `stop <task>` | 发起方 | 停止任务并清理整棵进程树 |
 | `answer <task> [n]` | 发起方 | 回答第 n 个提问（省略为最早未答的），内容从 stdin 读 |
 | `note <task>` | 发起方 | 给工作中的协作者留言，不打断它 |
@@ -74,7 +84,7 @@
 - 并行：多个任务可以同时运行，单个协作者和全局总并发数均不设上限，各有独立的监工进程和运行记录；码头底栏和状态条会逐条列出。同一仓库里两个任务写到同一批文件会互相覆盖，用不重叠的 `--cd`、`git worktree` 或改为串行避免。
 - 协作者看不到你看到的图片和界面。审美判断要转成具体数值，并要求它交出截图或样片给你看。
 - 要跑测试的交代书写明解释器的绝对路径（例如 Python），协作者的 PATH 可能和你 shell 里的不一样。
-- 没有 git 的目录也能派活，但审查包没法用 `git diff` 生成：改动前让协作者把要改的文件备份到工作区，验收时用备份做 diff。
+- 没有 git 的目录也能派活，但审查包没法用 `git diff` 生成：改动前让协作者把要改的文件备份到任务的 `temp/`，验收时用备份做 diff。
 - Antigravity（`--agent agy`）：以 agy 的 result 事件为准，它给出结果后偶尔挂着不退出，10 秒后会被结束。它容易把「当前目录」理解成 `--add-dir` 的目录，协作约定已写明工作目录的绝对路径，交代书里也尽量写绝对路径。额度用完时报「Antigravity 额度用完（型号）」并失败，不会重试；agy 的 `ask_question` 工具在这里没人回答，协作约定已要求它改用 `ask` 命令。它写完回复后偶尔多吐出一个空的工具调用，agy 会把这一轮标成 ERROR（`Malformed function call`）：有回复时脚本收下回复按完成处理，并发一行 ⚠ 提醒「没做完就用 send 接着做」；回复为空时按繁忙重试。其他出错的轮次如果写了回复，❌ 那条也会附上它。
 - DSH 无头模式报 `MISSING_CREDENTIAL`：它的 headless 配置默认关掉了凭据插件，在 `~/.dsh/profiles/headless/` 的用户补丁里把 `credentials` 插件打开。
 
@@ -88,9 +98,9 @@
 
 `completed` 只说明本轮运行结束。查看 `status <task>` 中的 `review`，或用 `watch <task>` 看本轮反馈。未验收时为 `pending`。先看实物并按需要补验，有关键证据缺口时不提前通过。验收依据应包括实际效果、验证边界、重要取舍和对保留意见的回应。
 
-- `review 登录检查 1 accept --message 反馈.md` 记录通过和理由。
-- `review 登录检查 1 rework --message 反馈.md` 记录未达到的目标、依据和预期。再用 `send` 继续原会话，带上本轮反馈。
-- `review 登录检查 1 decision --message 反馈.md` 记录需用户决定的分歧。用户答复后再对该轮记录 `accept` 或 `rework`。
+- `review 登录检查 1 accept` 记录通过和理由。
+- `review 登录检查 1 rework` 记录未达到的目标、依据和预期。再用 `send` 继续原会话，带上本轮反馈。
+- `review 登录检查 1 decision` 记录需用户决定的分歧。用户答复后再对该轮记录 `accept` 或 `rework`。
 
 只有最新已交付轮次可以记录验收。通过或返工后结论锁定。反馈保存在任务目录的 `reviews/turn-轮次.json`，单独记录不启动模型，不自动发消息给用户。
 

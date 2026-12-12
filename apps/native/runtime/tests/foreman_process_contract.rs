@@ -186,7 +186,7 @@ printf '%s\n' 'fixture diagnostic' >&2
     }
     let prompt = read(fixture.cwd.join("actual-prompt.txt"));
     assert!(prompt.contains("mt-foreman inbox 示例-codex"));
-    assert!(prompt.contains("mt-foreman ask 示例-codex --message \"问题.md\""));
+    assert!(prompt.contains("mt-foreman ask 示例-codex"));
     assert!(prompt.contains("验证旧工作区"));
     // A fresh session aligns before starting; without a Matou owner there is no transcript to cite.
     assert!(prompt.contains("guide kickoff 示例-codex 1"));
@@ -228,7 +228,9 @@ printf '%s\n' 'fixture diagnostic' >&2
     let roles = fixture.base.join("dispatch-roles.json");
     let store = matou_native_core::dispatch_roles::DispatchRolesStore::for_data_root(&fixture.base);
     let custom = "交付时先列风险。\n本轮请附上验证步骤。";
-    use matou_native_core::dispatch_roles::DispatchDocument::{Brief, Handbook, Kickoff, Report, Review};
+    use matou_native_core::dispatch_roles::DispatchDocument::{
+        Brief, Handbook, Kickoff, Report, Review,
+    };
     store.save_document(Handbook, custom).unwrap();
     store.save_document(Brief, "## 本次交代").unwrap();
     store.save_document(Report, "## 本次交活").unwrap();
@@ -983,4 +985,74 @@ printf '%s\n' '{"type":"turn.completed"}'
     fs::remove_file(&snapshot).unwrap();
     fs::create_dir(&snapshot).unwrap();
     start("unwritable", true, true);
+}
+
+#[test]
+fn project_materials_follow_the_task_across_directories_and_rounds() {
+    let fixture = Fixture::new(
+        r#"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; reply=$1; fi
+  shift
+done
+/bin/cat >/dev/null
+printf '报告' > "$reply"
+printf '%s\n' '{"type":"thread.started","thread_id":"history"}' '{"type":"turn.completed"}'
+"#,
+    );
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&fixture.cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    check(git(&["init", "-q"]), 0);
+    let sub = fixture.cwd.join("子目录");
+    fs::create_dir(&sub).unwrap();
+    let run = |args: &[&str], code| {
+        check(
+            fixture
+                .command()
+                .env_remove("FOREMAN_RUN_DIR")
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .args(args)
+                .output()
+                .unwrap(),
+            code,
+        )
+    };
+    let brief = fixture.brief.to_str().unwrap();
+    let start = [
+        "start",
+        "检查",
+        "--cd",
+        sub.to_str().unwrap(),
+        "--brief",
+        brief,
+        "--model",
+        "explicit-model",
+    ];
+    run(&start, 0);
+    let task = fixture.cwd.join(".agent-foreman/检查");
+    let private = fixture.base.join(".agent-foreman/runs/检查");
+    assert!(private.join("state.json").is_file());
+    assert!(task.join("briefs/run-1.prompt.md").is_file());
+    assert!(task.join("logs/turn-1.events.jsonl").is_file());
+    assert_eq!(read(task.join("reports/turn-1.last.txt")), "报告");
+    assert!(!task.join("state.json").exists());
+    assert!(!fixture.cwd.join(".gitignore").exists());
+    assert!(check(git(&["status", "--porcelain"]), 0).is_empty());
+    run(&start, 1);
+    run(&["review", "检查", "1", "rework", "--message", brief], 0);
+    assert!(task.join("reviews/turn-1.json").is_file());
+    run(&["send", "检查", "--message", brief], 0);
+    assert!(read(task.join("briefs/turn-2.prompt.md")).contains("上轮验收反馈"));
+    assert!(run(&["status", "检查"], 0).contains("artifactsDir"));
+    assert_eq!(
+        read(fixture.cwd.join(".git/info/exclude"))
+            .matches("/.agent-foreman/")
+            .count(),
+        1
+    );
 }

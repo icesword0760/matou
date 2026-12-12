@@ -65,7 +65,12 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["guide", "report"] => {
                     emit(&Store::from_environment()?.document(DispatchDocument::Report)?)
                 }
-                ["guide", topic @ ("kickoff" | "report" | "review"), task, round] => {
+                [
+                    "guide",
+                    topic @ ("kickoff" | "report" | "review"),
+                    task,
+                    round,
+                ] => {
                     let dir = Store::from_environment()?.task_dir(task)?;
                     let round: u64 = round.parse().context("无效的交付轮次")?;
                     ensure!(round > 0, "无效的交付轮次");
@@ -147,11 +152,12 @@ fn emit(text: &str) -> Result<i32> {
 pub(crate) struct Store {
     root: PathBuf,
     has_override: bool,
+    legacy: Option<PathBuf>,
 }
 
 impl Store {
     pub(crate) fn from_environment() -> Result<Self> {
-        let default = std::env::home_dir().map(|home| home.join(".claude/agent-foreman/runs"));
+        let default = std::env::home_dir().map(|home| home.join(".agent-foreman/runs"));
         let override_dir = std::env::var_os("FOREMAN_RUN_DIR")
             .filter(|value| !value.is_empty())
             .map(std::path::absolute)
@@ -160,7 +166,16 @@ impl Store {
         let root = override_dir
             .or(default)
             .context("无法确定 Foreman 任务目录")?;
-        Ok(Self { root, has_override })
+        let legacy = if has_override {
+            None
+        } else {
+            std::env::home_dir().map(|home| home.join(".claude/agent-foreman/runs"))
+        };
+        Ok(Self {
+            root,
+            has_override,
+            legacy,
+        })
     }
 
     pub(crate) fn task_dir(&self, task: &str) -> Result<PathBuf> {
@@ -177,7 +192,24 @@ impl Store {
                         || matches!(ch, '\'' | '"' | '`' | '/' | '\\' | '\0')),
             "任务名不能包含空格、引号或斜杠，最长 40 个字"
         );
-        Ok(self.root.join(path))
+        let current = self.root.join(path);
+        if let Some(legacy) = &self.legacy {
+            let old = legacy.join(path);
+            if old.join("state.json").try_exists()? {
+                ensure!(
+                    !current.join("state.json").try_exists()?,
+                    "新旧目录中都有任务 {task}，请用 FOREMAN_RUN_DIR 指定目录"
+                );
+                return Ok(old);
+            }
+        }
+        Ok(current)
+    }
+
+    // Dispatch settings are owned by the existing configuration store.
+    fn config_path(&self) -> PathBuf {
+        let root = self.legacy.as_ref().unwrap_or(&self.root);
+        root.parent().unwrap_or(root).join("config.json")
     }
 
     pub(crate) fn load(&self, task: &str) -> Result<Value> {
@@ -228,18 +260,20 @@ impl Store {
     }
 
     fn legacy_default_agent(&self) -> Option<String> {
-        let config = read_json(&self.root.parent()?.join("config.json")).ok()?;
+        let config = read_json(&self.config_path()).ok()?;
         let agent = config["defaults"]["agent"].as_str()?;
         (config["version"].as_u64() == Some(1) && AGENTS.contains(&agent)).then(|| agent.into())
     }
 
     fn list(&self) -> Result<()> {
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries.collect::<io::Result<Vec<_>>>()?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error).with_context(|| self.root.display().to_string()),
-        };
-        let mut entries = entries;
+        let mut entries = Vec::new();
+        for root in std::iter::once(&self.root).chain(&self.legacy) {
+            match fs::read_dir(root) {
+                Ok(files) => entries.extend(files.collect::<io::Result<Vec<_>>>()?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).with_context(|| root.display().to_string()),
+            }
+        }
         entries.sort_by_cached_key(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             (name.to_lowercase(), name)
@@ -305,7 +339,15 @@ impl Store {
         .as_object()
         .expect("status view is a JSON object")
         .clone();
-        copy_fields(&state, &mut view, &["status", "threadId", "error", "modelNotice"]);
+        copy_fields(
+            &state,
+            &mut view,
+            &["status", "threadId", "error", "modelNotice"],
+        );
+        if let Some(cwd) = state["options"]["cd"].as_str() {
+            view.insert("workDir".into(), json!(cwd));
+            view.insert("artifactsDir".into(), json!(materials(&directory, &state)));
+        }
         if state["status"] == "completed" {
             view.insert(
                 "review".into(),
@@ -383,7 +425,7 @@ impl Store {
                     return Ok(code);
                 }
                 if let Some(question) = blocking_question(&directory, &state) {
-                    self.question_notice(&mut out, task, &directory, &question)?;
+                    self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
                 let offset = fs::metadata(&feed).map(|file| file.len()).unwrap_or(0);
@@ -409,7 +451,7 @@ impl Store {
                         .unwrap_or(false)
                 });
                 if seen || start.elapsed() >= max {
-                    self.question_notice(&mut out, task, &directory, &question)?;
+                    self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
             }
@@ -447,10 +489,10 @@ impl Store {
         let prefix = self.command_prefix();
         let argument = task_argument(task);
         let path = mailbox_path(directory, "questions", &format!("q-{number}"));
-        let answer = format!("{prefix}mt-foreman answer {argument} {number} --message \"回答.md\"");
+        let answer = format!("{prefix}mt-foreman answer {argument} {number}");
         writeln!(
             out,
-            "❓ {task} 正在等你回答 #{number}：{}\n完整问题：{}\n将回答保存为 UTF-8 文件后运行：{answer}\n回答后用 Monitor 运行 {prefix}mt-foreman watch {argument} 继续跟踪",
+            "❓ {task} 正在等你回答 #{number}：{}\n完整问题：{}\n从标准输入传入回答和理由，运行：{answer}\n回答后用 Monitor 运行 {prefix}mt-foreman watch {argument} 继续跟踪",
             short(question["text"].as_str().unwrap_or_default(), 300),
             path.display()
         )?;
@@ -677,6 +719,11 @@ fn final_text(directory: &Path, task: &str, state: &Value) -> String {
     result
 }
 
+// Tasks created before project storage keep their original, single directory.
+fn materials<'a>(dir: &'a Path, state: &'a Value) -> &'a Path {
+    state["artifactsDir"].as_str().map(Path::new).unwrap_or(dir)
+}
+
 fn mailbox_path(directory: &Path, kind: &str, file: &str) -> PathBuf {
     directory.join(kind).join(format!("{file}.json"))
 }
@@ -714,7 +761,7 @@ fn owner_notifications(directory: &Path) -> Vec<Value> {
 
 fn blocking_question(directory: &Path, state: &Value) -> Option<Value> {
     let turn = turns(state).len() as u64;
-    numbered_mail(directory, "questions", "q-")
+    numbered_mail(materials(directory, state), "questions", "q-")
         .into_iter()
         .find(|question| {
             let Some(number) = question["n"].as_u64() else {
@@ -722,7 +769,12 @@ fn blocking_question(directory: &Path, state: &Value) -> Option<Value> {
             };
             !question["noWait"].as_bool().unwrap_or(false)
                 && question["turn"].as_u64() == Some(turn)
-                && !mailbox_path(directory, "answers", &format!("a-{number}")).exists()
+                && !mailbox_path(
+                    materials(directory, state),
+                    "answers",
+                    &format!("a-{number}"),
+                )
+                .exists()
                 && !mailbox_path(directory, "outcomes", &format!("q-{number}")).exists()
                 && timestamp_ms(&question["createdAt"])
                     .zip(question["waitMin"].as_f64())
@@ -746,7 +798,13 @@ fn activity(out: &mut impl Write, task: &str, directory: &Path, state: &Value) -
     let waiting = state["waitingQuestions"].get(0).and_then(Value::as_u64);
     let mut detail = None;
     if let Some(number) = waiting {
-        if !mailbox_path(directory, "answers", &format!("a-{number}")).exists() {
+        if !mailbox_path(
+            materials(directory, state),
+            "answers",
+            &format!("a-{number}"),
+        )
+        .exists()
+        {
             writeln!(
                 out,
                 "{when} … {task} 等待回答 #{number}：{}",
