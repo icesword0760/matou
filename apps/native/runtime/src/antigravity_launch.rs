@@ -18,7 +18,6 @@ use serde_json::{Map, Value, json};
 
 use crate::dsh_events::{js_whitespace, valid_session_id};
 
-const COMMAND_OVERRIDE: &str = "MATOU_ANTIGRAVITY_COMMAND";
 const PLUGIN_OVERRIDE: &str = "MATOU_ANTIGRAVITY_PLUGIN_DIR";
 const STAGGER_OVERRIDE: &str = "MATOU_ANTIGRAVITY_STAGGER_MS";
 const PHASE_PERIOD: Duration = Duration::from_secs(60);
@@ -358,9 +357,7 @@ pub fn prepare(input: LaunchInput<'_>) -> Result<LaunchPlan> {
         "Antigravity working directory is unavailable: {}",
         cwd.display()
     );
-    let command = env_value(&input.inherited_environment, COMMAND_OVERRIDE)
-        .unwrap_or(OsStr::new("agy"))
-        .to_owned();
+    let command = matou_native_core::agent_cli::AgentCli::Agy.command(&input.inherited_environment);
 
     let mut environment = input.inherited_environment;
     environment.retain(|key, _| !RUN_VARIABLES.iter().any(|name| env_key_eq(key, name)));

@@ -1,7 +1,7 @@
 //! Read-only checks for the Agent statuses in Settings diagnostics.
 use std::{
     collections::BTreeMap,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     io::{self, PipeReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -50,8 +50,7 @@ impl AgentStatus {
 #[derive(Clone, Copy)]
 struct Agent {
     id: &'static str,
-    command: &'static str,
-    override_key: &'static str,
+    cli: matou_native_core::agent_cli::AgentCli,
     args: &'static [&'static str],
     check: Check,
 }
@@ -66,29 +65,25 @@ enum Check {
 const AGENTS: [Agent; 4] = [
     Agent {
         id: "codex",
-        command: "codex",
-        override_key: "MATOU_CODEX_COMMAND",
+        cli: matou_native_core::agent_cli::AgentCli::Codex,
         args: &["login", "status"],
         check: Check::CodexAuth,
     },
     Agent {
         id: "claude-code",
-        command: "claude",
-        override_key: "MATOU_CLAUDE_COMMAND",
+        cli: matou_native_core::agent_cli::AgentCli::Claude,
         args: &["auth", "status", "--json"],
         check: Check::ClaudeAuth,
     },
     Agent {
         id: "dsh",
-        command: "dsh",
-        override_key: "MATOU_DSH_COMMAND",
+        cli: matou_native_core::agent_cli::AgentCli::Dsh,
         args: &["--version"],
         check: Check::Installed,
     },
     Agent {
         id: "antigravity",
-        command: "agy",
-        override_key: "MATOU_ANTIGRAVITY_COMMAND",
+        cli: matou_native_core::agent_cli::AgentCli::Agy,
         args: &["--help"],
         check: Check::Installed,
     },
@@ -126,10 +121,8 @@ fn probe_agent(
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
 ) -> AgentReadiness {
-    let command = get_var(environment, agent.override_key)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new(agent.command));
-    let command = Path::new(command);
+    let selected = agent.cli.command(environment);
+    let command = selected.as_path();
     let executable = resolve_executable(command, cwd, environment);
     #[cfg(unix)]
     let (executable, login_environment) = if executable.is_none() {
@@ -503,8 +496,10 @@ mod tests {
             r#"[ "$*" = "login status" ] || exit 9; printf 'Logged in using ChatGPT\n' >&2"#,
             "if not \"%*\"==\"login status\" exit /b 9\necho Logged in using ChatGPT 1>&2\nexit /b 0",
         );
-        cli(&home.join(".local/bin"), "agy", "exit 9", "exit /b 9");
-        let result = states(home, environment(home, &visible));
+        cli(&home.join("pnpm"), "agy", "exit 9", "exit /b 9");
+        let mut env = environment(home, &visible);
+        env.insert("PNPM_HOME".into(), home.join("pnpm").into_os_string());
+        let result = states(home, env);
         assert_eq!(
             result,
             BTreeMap::from([

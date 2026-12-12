@@ -1,4 +1,5 @@
 pub mod account_store;
+pub mod agent_cli;
 pub mod backup;
 pub mod claude_role_budget;
 pub mod context_optimizer_config;

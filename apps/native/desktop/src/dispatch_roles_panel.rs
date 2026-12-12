@@ -349,9 +349,19 @@ impl DispatchRolesPanel {
             _subscriptions: subscriptions,
         };
         panel.configure(locale, skin, cx);
-        if panel.catalog.is_stale() {
-            panel.refresh(false, cx);
-        }
+        // Filesystem and login-shell discovery must not delay the first frame.
+        let snapshot = panel.catalog.clone();
+        let stale = cx.background_executor().spawn(async move { snapshot.is_stale() });
+        cx.spawn(async move |this, cx| {
+            if stale.await {
+                let _ = this.update(cx, |panel, cx| {
+                    if panel.refresh_generation == 0 {
+                        panel.refresh(false, cx);
+                    }
+                });
+            }
+        })
+        .detach();
         panel
     }
 

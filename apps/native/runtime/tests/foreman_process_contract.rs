@@ -746,3 +746,41 @@ done
     assert!(watch.contains("恢复活动：生成中"));
     assert!(watch.contains("本轮完成"));
 }
+
+#[test]
+fn active_cli_switch_invalidates_fresh_aliases_even_on_rollback() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new("exit 99");
+    let package = fixture.base.join(".codex/packages/app-server-daemon");
+    let current = package.join("current");
+    for version in ["6.2", "6.3"] {
+        let bin = package.join(version).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("codex");
+        let models = json!({"models":[{"slug":format!("gpt-{version}-astra"),"visibility":"list","supported_in_api":true,"supported_reasoning_levels":["high"]}]});
+        fs::write(&exe, format!("#!/bin/sh\necho '{models}'\n")).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for version in ["6.2", "6.3", "6.2"] {
+        symlink(version, &current).unwrap();
+        let models = || {
+            check(
+                fixture
+                    .command()
+                    .env_remove("CODEX_BIN")
+                    .args(["models", "--model", "best"])
+                    .output()
+                    .unwrap(),
+                0,
+            )
+        };
+        let first = models();
+        assert!(
+            first.contains(&format!("best → gpt-{version}-astra")),
+            "{first}"
+        );
+        assert!(first.contains("刚刚解析"));
+        assert!(models().contains("来自缓存"));
+        fs::remove_file(&current).unwrap();
+    }
+}

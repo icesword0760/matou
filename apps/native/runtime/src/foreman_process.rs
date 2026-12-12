@@ -841,17 +841,16 @@ fn agent_executable(agent: &str, cwd: &Path) -> Result<PathBuf> {
 }
 
 fn agent_executable_with_path(agent: &str, cwd: &Path) -> Result<(PathBuf, Option<OsString>)> {
-    let (key, override_key, fallback) = match agent {
-        "codex" => ("CODEX_BIN", "MATOU_CODEX_COMMAND", "codex"),
-        "dsh" => ("DSH_BIN", "MATOU_DSH_COMMAND", "dsh"),
-        "agy" => ("AGY_BIN", "MATOU_ANTIGRAVITY_COMMAND", "agy"),
+    use matou_native_core::agent_cli::AgentCli;
+    let cli = match agent {
+        "codex" => AgentCli::Codex,
+        "dsh" => AgentCli::Dsh,
+        "agy" => AgentCli::Agy,
         _ => bail!("未知 Agent：{agent}"),
     };
-    let name = std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os(override_key).filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| fallback.into());
+    let (fallback, key, _) = cli.names();
     let environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+    let name = cli.command(&environment);
     let executable = resolve_executable(Path::new(&name), cwd, &environment);
     let resolved = executable.map(|path| (path, None));
     #[cfg(unix)]
@@ -1230,7 +1229,10 @@ impl<'a> CodexModels<'a> {
         let file = self.root.join(".model-resolution.json");
         let cache = read_json(&file).unwrap_or(Value::Null);
         let key = format!("{request}:{effort}");
-        let cached = cached_codex(&cache, &key, request, effort);
+        let source = self.bin.and_then(matou_native_core::agent_cli::executable_id);
+        let same_source = source.as_deref() == cache["entries"][&key]["cli"].as_str();
+        let cached = cached_codex(&cache, &key, request, effort)
+            .filter(|_| self.bin.is_none() || same_source);
         if let Some((resolved, at)) = &cached
             && !refresh
             && (0.0..86_400_000.0).contains(&(now_ms() - at))
@@ -1274,8 +1276,9 @@ impl<'a> CodexModels<'a> {
             .cloned()
             .collect::<Vec<_>>();
         let newer = select_codex(&recent, selected_series, effort).filter(|recent| {
-            codex_series(recent).map(|(_, version)| version)
-                > codex_series(selected).map(|(_, version)| version)
+            source.as_deref() == cache["cli"].as_str()
+                && codex_series(recent).map(|(_, version)| version)
+                    > codex_series(selected).map(|(_, version)| version)
         });
         let model = if let Some(newer) = newer {
             report(&format!(
@@ -1286,7 +1289,7 @@ impl<'a> CodexModels<'a> {
             selected
         };
         let stored_entry =
-            json!({"model": model, "effort": effort, "at": timestamp(), "catalog": models});
+            json!({"model": model, "effort": effort, "at": timestamp(), "catalog": models, "cli": source});
         let result = fs::create_dir_all(root).map_err(anyhow::Error::from).and_then(|_| with_lock(root, || {
             let previous = read_json(&file).unwrap_or(Value::Null);
             let mut previous_entries = previous["entries"].as_object().cloned().unwrap_or_default();
@@ -1300,6 +1303,7 @@ impl<'a> CodexModels<'a> {
             let now = timestamp();
             let mut seen = previous["recentModels"]
                 .as_array()
+                .filter(|_| source.as_deref() == previous["cli"].as_str())
                 .into_iter()
                 .flatten()
                 .filter_map(|entry| {
@@ -1320,7 +1324,7 @@ impl<'a> CodexModels<'a> {
             previous_entries.insert(key, stored_entry);
             write_json(
                 &file,
-                &json!({"version": 2, "entries": previous_entries, "recentModels": seen.into_values().collect::<Vec<_>>()}),
+                &json!({"version": 2, "cli": source, "entries": previous_entries, "recentModels": seen.into_values().collect::<Vec<_>>()}),
             )
         }));
         if let Err(error) = result {
@@ -1408,7 +1412,8 @@ pub(super) fn models(store: &Store, args: &[&str]) -> Result<i32> {
         _ => bail!("--agent must be codex, dsh or agy"),
     }
     let cwd = std::env::current_dir()?;
-    let mut lookup = CodexModels::new(store, &cwd, None, None);
+    let binary = agent_executable("codex", &cwd).ok();
+    let mut lookup = CodexModels::new(store, &cwd, binary.as_deref(), None);
     let requests = model.map_or_else(|| vec!["best", "sol"], |model| vec![model]);
     let mut report = |message: &str| {
         println!("{message}");

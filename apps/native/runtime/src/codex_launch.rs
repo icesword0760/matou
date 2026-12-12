@@ -97,10 +97,7 @@ pub(crate) fn prepare(
     rows: u16,
 ) -> Result<CodexLaunch> {
     validate_cwd(cwd)?;
-    let command = get_var(&environment, "MATOU_CODEX_COMMAND")
-        .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new("codex"))
-        .to_owned();
+    let command = matou_native_core::agent_cli::AgentCli::Codex.command(&environment);
     let path = Path::new(&command);
     let cwd = std::path::absolute(cwd)?;
     #[cfg(unix)]

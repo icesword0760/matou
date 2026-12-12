@@ -315,10 +315,9 @@ pub(super) fn compare_semver(left: &str, right: &str) -> Ordering {
 }
 
 fn detect_codex_version(environment: &BTreeMap<OsString, OsString>) -> Option<String> {
-    let command = get_var(environment, "MATOU_CODEX_COMMAND")
-        .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new("codex"));
-    let path = Path::new(command);
+    let selected = matou_native_core::agent_cli::AgentCli::Codex.command(environment);
+    let command = selected.as_os_str();
+    let path = selected.as_path();
     let cwd = std::env::current_dir().ok()?;
     let deadline = Instant::now() + CODEX_VERSION_TIMEOUT;
     let (executable, login_path): (_, Option<OsString>) =

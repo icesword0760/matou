@@ -13,7 +13,6 @@ use serde_json::json;
 
 use crate::dsh_events::{js_whitespace, valid_session_id};
 
-const COMMAND_OVERRIDE: &str = "MATOU_DSH_COMMAND";
 const TUI: &str = "dsh-tui";
 const CONTROL_REQUIRED: [&str; 3] = [
     "MATOU_CONTROL_ENDPOINT",
@@ -220,10 +219,7 @@ fn discover_executable(
     cwd: &Path,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<PathBuf> {
-    let command = env_value(environment, COMMAND_OVERRIDE)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new("dsh"))
-        .to_owned();
+    let command = matou_native_core::agent_cli::AgentCli::Dsh.command(environment);
     let path = Path::new(&command);
     #[cfg(unix)]
     let executable = resolve_command_with_login_path(path, cwd, environment).ok();

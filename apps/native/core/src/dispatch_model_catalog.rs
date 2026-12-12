@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     io::{self, Read},
     path::Path,
@@ -17,12 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    agent_cli::{AgentCli, executable_id},
     dispatch_roles::{
         AGY_EFFORTS, CODEX_EFFORTS, CODEX_MODELS, DSH_EFFORTS, agy_effort_suffix, effort_is_fixed,
         write_dispatch_json,
     },
-    provider_launch::search_command,
-    pty::{get_var, set_var},
 };
 
 pub const CATALOG_FILENAME: &str = "dispatch-model-catalog.json";
@@ -88,6 +87,8 @@ fn codex_alias(index: usize) -> DispatchModel {
 #[serde(rename_all = "camelCase")]
 pub struct DispatchModelCatalog {
     pub refreshed_at: u64,
+    #[serde(default)]
+    cli_sources: BTreeMap<String, String>,
     codex: Vec<DispatchModel>,
     agy: Vec<DispatchModel>,
     #[serde(skip, default = "dsh_models")]
@@ -173,6 +174,7 @@ impl Default for DispatchModelCatalog {
 
         Self {
             refreshed_at: 0,
+            cli_sources: BTreeMap::new(),
             codex,
             agy,
             dsh: dsh_models(),
@@ -197,8 +199,19 @@ impl DispatchModelCatalog {
         }
     }
 
+    /// Run in the background, as CLI discovery may consult the login shell.
     pub fn is_stale(&self) -> bool {
-        epoch_seconds().saturating_sub(self.refreshed_at) >= 24 * 60 * 60
+        if epoch_seconds().saturating_sub(self.refreshed_at) >= 24 * 60 * 60 {
+            return true;
+        }
+        let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        [AgentCli::Codex, AgentCli::Agy].into_iter().any(|cli| {
+            resolve_cli(cli, &cwd, &mut env.clone())
+                .ok()
+                .and_then(|path| executable_id(&path))
+                .is_some_and(|id| self.cli_sources.get(cli.names().0) != Some(&id))
+        })
     }
 }
 
@@ -214,24 +227,18 @@ pub struct DispatchModelRefresh {
 pub fn probe_local_cli_models(data_root: &Path) -> DispatchModelRefresh {
     // Prevent overlapping windows from overwriting each other's partial results.
     let _probe = PROBE.lock().unwrap_or_else(|error| error.into_inner());
-    let environment = probe_environment();
+    let environment = std::env::vars_os().collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| data_root.to_path_buf());
     let (codex, agy) = thread::scope(|scope| {
         let codex = scope.spawn(|| {
-            run_cli(
-                "CODEX_BIN",
-                "codex",
-                &["debug", "models"],
-                &cwd,
-                &environment,
-            )
-            .ok()
-            .and_then(|out| parse_codex(&out))
+            run_cli(AgentCli::Codex, &["debug", "models"], &cwd, &environment)
+                .ok()
+                .and_then(|(out, id)| Some((parse_codex(&out)?, id)))
         });
         let agy = scope.spawn(|| {
-            run_cli("AGY_BIN", "agy", &["models"], &cwd, &environment)
+            run_cli(AgentCli::Agy, &["models"], &cwd, &environment)
                 .ok()
-                .and_then(|out| parse_agy(&out))
+                .and_then(|(out, id)| Some((parse_agy(&out)?, id)))
         });
         (codex.join().ok().flatten(), agy.join().ok().flatten())
     });
@@ -245,19 +252,27 @@ fn epoch_seconds() -> u64 {
         .as_secs()
 }
 
+type ProbedModels = (Vec<DispatchModel>, Option<String>);
+
 fn merge_probe(
     data_root: &Path,
-    codex: Option<Vec<DispatchModel>>,
-    agy: Option<Vec<DispatchModel>>,
+    codex: Option<ProbedModels>,
+    agy: Option<ProbedModels>,
 ) -> DispatchModelRefresh {
     let mut catalog = DispatchModelCatalog::load(data_root);
     let codex_updated = codex.is_some();
     let agy_updated = agy.is_some();
-    if let Some(codex) = codex {
-        catalog.codex = codex;
-    }
-    if let Some(agy) = agy {
-        catalog.agy = agy;
+    for (name, result, target) in [
+        ("codex", codex, &mut catalog.codex),
+        ("agy", agy, &mut catalog.agy),
+    ] {
+        if let Some((models, id)) = result {
+            *target = models;
+            catalog.cli_sources.remove(name);
+            if let Some(id) = id {
+                catalog.cli_sources.insert(name.into(), id);
+            }
+        }
     }
     let cache_error = if codex_updated || agy_updated {
         catalog.refreshed_at = epoch_seconds();
@@ -273,64 +288,32 @@ fn merge_probe(
     }
 }
 
-fn probe_environment() -> BTreeMap<OsString, OsString> {
-    let environment = std::env::vars_os().collect();
+fn resolve_cli(
+    cli: AgentCli,
+    cwd: &Path,
+    environment: &mut BTreeMap<OsString, OsString>,
+) -> io::Result<std::path::PathBuf> {
+    let command = cli.command(environment);
     #[cfg(unix)]
     {
-        let mut environment = environment;
-        let entries = get_var(&environment, "PATH")
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .collect::<Vec<_>>();
-        let has_local = entries.iter().any(|path| path.ends_with(".local/bin"));
-        let has_nvm = entries
-            .iter()
-            .any(|path| path.components().any(|part| part.as_os_str() == ".nvm"));
-        if !has_local || !has_nvm {
-            add_login_path(&mut environment);
-        }
-        environment
+        crate::provider_launch::resolve_command_with_login_path(&command, cwd, environment)
     }
     #[cfg(not(unix))]
-    environment
-}
-
-#[cfg(unix)]
-fn add_login_path(environment: &mut BTreeMap<OsString, OsString>) {
-    use crate::provider_launch::login_shell_path;
-    if get_var(environment, "MATOU_DISABLE_LOGIN_PATH_PROBE") == Some(OsStr::new("1")) {
-        return;
-    }
-    if let Some(login) = login_shell_path(
-        environment,
-        OsStr::new("/bin/zsh"),
-        Duration::from_millis(1500),
-    ) {
-        let mut seen = BTreeSet::new();
-        let paths = std::env::split_paths(&login)
-            .chain(
-                get_var(environment, "PATH")
-                    .into_iter()
-                    .flat_map(std::env::split_paths),
-            )
-            .filter(|path| !path.as_os_str().is_empty() && seen.insert(path.clone()));
-        if let Ok(path) = std::env::join_paths(paths) {
-            set_var(environment, "PATH".into(), path);
-        }
+    {
+        crate::provider_launch::search_command(&command, cwd, environment)
     }
 }
 
 fn run_cli(
-    env_key: &str,
-    fallback: &str,
+    cli: AgentCli,
     args: &[&str],
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
-) -> io::Result<String> {
-    let command = get_var(environment, env_key)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new(fallback));
-    let executable = search_command(Path::new(command), cwd, environment)?;
+) -> io::Result<(String, Option<String>)> {
+    let fallback = cli.names().0;
+    let mut environment = environment.clone();
+    let executable = resolve_cli(cli, cwd, &mut environment)?;
+    let id = executable_id(&executable);
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -370,7 +353,7 @@ fn run_cli(
     let result = match output {
         Ok(Ok(output)) => loop {
             match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(output),
+                Ok(Some(status)) if status.success() => return Ok((output, id)),
                 Ok(Some(status)) => {
                     return Err(io::Error::other(format!("{fallback} exited with {status}")));
                 }
@@ -486,14 +469,7 @@ pub fn antigravity_model_available(
     environment: &BTreeMap<OsString, OsString>,
     model: &str,
 ) -> Option<bool> {
-    let output = run_cli(
-        "MATOU_ANTIGRAVITY_COMMAND",
-        "agy",
-        &["models"],
-        cwd,
-        environment,
-    )
-    .ok()?;
+    let (output, _) = run_cli(AgentCli::Agy, &["models"], cwd, environment).ok()?;
     let mut models = output.lines().filter_map(agy_model_line).peekable();
     models.peek()?;
     Some(models.any(|(slug, _)| slug == model))
@@ -651,11 +627,34 @@ mod tests {
         assert!(parse_agy("Fetching available models...\nPlease sign in first").is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn catalog_uses_the_same_explicit_command_as_launch_and_detects_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        for cli in [AgentCli::Agy, AgentCli::Codex] {
+            let path = root.path().join(cli.names().0);
+            let env = BTreeMap::from([(cli.names().2.into(), path.clone().into_os_string())]);
+            fs::write(&path, "#!/bin/sh\necho first\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let (out, first) = run_cli(cli, &["models"], root.path(), &env).unwrap();
+            assert_eq!(out.trim(), "first");
+            fs::write(&path, "#!/bin/sh\necho second\n").unwrap();
+            let (out, second) = run_cli(cli, &["models"], root.path(), &env).unwrap();
+            assert_eq!(out.trim(), "second");
+            assert_ne!(first, second);
+        }
+    }
+
     #[test]
     fn partial_probe_replaces_only_the_successful_provider() {
         let root = tempfile::tempdir().unwrap();
         let agy = parse_agy("gemini-4-neon-high\n").unwrap();
-        let first = merge_probe(root.path(), None, Some(agy.clone()));
+        let first = merge_probe(
+            root.path(),
+            None,
+            Some((agy.clone(), Some("agy-id".into()))),
+        );
         assert_eq!(first.catalog.models("codex").len(), 15);
         let codex = vec![model(
             CODEX_INSTALLED,
@@ -663,13 +662,18 @@ mod tests {
             "Fixture",
             &["high"],
         )];
-        let second = merge_probe(root.path(), Some(codex.clone()), None);
+        let second = merge_probe(
+            root.path(),
+            Some((codex.clone(), Some("codex-id".into()))),
+            None,
+        );
         assert!(second.codex_updated && !second.agy_updated);
         assert!(second.cache_error.is_none());
         let cached = DispatchModelCatalog::load(root.path());
         assert_eq!(cached.models("agy"), agy);
         assert_eq!(cached.models("codex"), codex);
-        assert!(!cached.is_stale());
+        assert_eq!(cached.cli_sources["agy"], "agy-id");
+        assert_eq!(cached.cli_sources["codex"], "codex-id");
         assert_eq!(cached.models("dsh").len(), 2);
     }
 }

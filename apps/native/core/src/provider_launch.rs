@@ -4054,10 +4054,7 @@ pub fn resolve_claude_executable(
     cwd: &Path,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<PathBuf> {
-    let command = get_var(environment, "MATOU_CLAUDE_COMMAND")
-        .filter(|command| !command.is_empty())
-        .unwrap_or(OsStr::new("claude"))
-        .to_owned();
+    let command = crate::agent_cli::AgentCli::Claude.command(environment);
     let command = Path::new(&command);
     let cwd = std::path::absolute(cwd).context("resolve Claude Code working directory")?;
     let resolved = search_command(command, &cwd, environment);
