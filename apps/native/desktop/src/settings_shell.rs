@@ -5138,7 +5138,10 @@ impl SettingsShell {
         if self.appearance.close_modal(window, cx) {
             return;
         }
-        if self.dismiss_dispatch_menu(window, cx) {
+        if self.dismiss_dispatch_menu(window, cx)
+            || self.dispatch_panel.as_ref().and_then(|panel| panel.as_ref().ok())
+                .is_some_and(|panel| panel.update(cx, |panel, cx| panel.leave_guide(window, cx)))
+        {
             return;
         }
         if self.dismiss_time_zone_menu(cx) {
