@@ -1096,6 +1096,39 @@ fn parse_handoff_profile(kind: &str) -> Result<LaunchProfile> {
     }
 }
 
+// Only the permission setting crosses providers. Model, credentials and
+// conversation identity belong to the target's own launch configuration.
+fn handoff_permission(
+    source: LaunchProfile,
+    target: LaunchProfile,
+    mode: &str,
+) -> Option<&'static str> {
+    use LaunchProfile::{Antigravity, ClaudeCode, Codex, Dsh, Shell};
+    if matches!(source, Dsh | Shell) || matches!(target, Dsh | Shell) {
+        return None;
+    }
+    let mode = crate::host::normalize_provider_permission(source, mode)?;
+    if source == target {
+        return Some(mode);
+    }
+    // Columns: Claude Code, Codex, Antigravity. The highest modes differ in
+    // sandbox scope, but intentionally map to the highest target mode.
+    let (claude, codex, agy) = match mode {
+        "bypassPermissions" | "fullAccess" | "turbo" => ("bypassPermissions", "fullAccess", "turbo"),
+        "plan" | "readOnly" | "dontAsk" => ("plan", "readOnly", "plan"),
+        "auto" | "approveForMe" => ("acceptEdits", "approveForMe", "auto"),
+        "acceptEdits" | "askForApproval" => ("acceptEdits", "askForApproval", "acceptEdits"),
+        "manual" | "ask" | "default" => ("manual", "readOnly", "ask"),
+        _ => return None,
+    };
+    match target {
+        ClaudeCode => Some(claude),
+        Codex => Some(codex),
+        Antigravity => Some(agy),
+        Dsh | Shell => None,
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum EgressUpdate {
     Sample,
@@ -1485,13 +1518,14 @@ impl ShellOwner {
         result
     }
 
-    pub(crate) fn fresh_control_session(&self, session_id: &str) -> Result<bool> {
+    pub(crate) fn fresh_sibling_session(&self, session_id: &str) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM domain_events AS event
              JOIN command_deduplication AS command ON command.command_id = event.command_id
              JOIN sessions AS session ON session.id = event.session_id
              WHERE session.id = ? AND session.status = 'created' AND session.archived_at IS NULL
-               AND event.event_type = 'session.created' AND command.command_type = 'structure.create.session'
+               AND event.event_type = 'session.created'
+               AND command.command_type IN ('structure.create.session', 'hierarchy.rescue-session')
                AND NOT EXISTS (SELECT 1 FROM session_runs WHERE session_id = session.id))",
             [session_id], |row| row.get(0),
         )?)
@@ -2290,10 +2324,29 @@ impl ShellOwner {
             _ => anyhow::bail!("No handoff for a Shell session"),
         };
         let kind = target_kind.map_or(Ok(source_kind), parse_handoff_profile)?;
+        // Resolve at creation, not preview time. Retries reuse the created card.
+        let source = &input.source_session_id;
+        self.flush_handoff_source_hooks(source, source_kind.kind());
+        let binding = self.environment_provider_binding(source, source_kind.kind())?;
+        let mode = binding
+            .as_ref()
+            .filter(|binding| binding.resumable)
+            .and_then(|binding| binding.metadata["permissionMode"].as_str())
+            .or_else(|| self.fresh_provider_permission(source))
+            .or_else(|| {
+                // A new Claude card can be handed off before its first identity hook.
+                let hook = self.shells.get(source)?.hook.as_ref()?;
+                if source_kind != LaunchProfile::ClaudeCode || hook.profile != source_kind
+                    || hook.last_observation.is_some()
+                {
+                    return None;
+                }
+                hook.launch_metadata["permissionMode"].as_str()
+            });
         let profile = canvas::SessionSiblingProfile {
             kind,
             cwd: Some(&session.cwd),
-            permission_mode: None,
+            permission_mode: mode.and_then(|mode| handoff_permission(source_kind, kind, mode)),
         };
         canvas::create_session_sibling(
             &mut self.connection,

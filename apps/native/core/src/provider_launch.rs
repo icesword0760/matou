@@ -214,10 +214,9 @@ pub fn official_time_zone_endpoint(endpoint: Option<&OsStr>, official_host: &str
 }
 
 pub const EFFORTS: [&str; 6] = ["follow", "low", "medium", "high", "xhigh", "max"];
-pub const CLAUDE_PERMISSION_MODES: [&str; 7] = [
+pub const CLAUDE_PERMISSION_MODES: [&str; 6] = [
     "default",
     "manual",
-    "auto",
     "acceptEdits",
     "plan",
     "dontAsk",
@@ -3873,7 +3872,7 @@ fn claude_argv(
         Some("bypassPermissions") => argv.push("--dangerously-skip-permissions".into()),
         // The internal `default` name also works on versions that predate the Manual label.
         Some("manual") => argv.extend(["--permission-mode".into(), "default".into()]),
-        Some(mode @ ("auto" | "acceptEdits" | "plan" | "dontAsk")) => {
+        Some(mode @ ("acceptEdits" | "plan" | "dontAsk")) => {
             argv.extend(["--permission-mode".into(), mode.into()]);
         }
         _ => {}

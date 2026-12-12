@@ -11484,7 +11484,7 @@ fn unstarted_sessions(
             pending.insert(id.to_owned());
             continue;
         }
-        if owner.fresh_control_session(id)? {
+        if owner.fresh_sibling_session(id)? {
             pending.insert(id.to_owned());
             continue;
         }
@@ -12428,7 +12428,7 @@ fn prepare_launch(
                         AntigravityMode::Resume(binding.provider_session_id),
                         binding.metadata,
                     ),
-                    Some(binding) if owner.fresh_control_session(session_id)? => {
+                    Some(binding) if owner.fresh_sibling_session(session_id)? => {
                         (AntigravityMode::Fresh, binding.metadata)
                     }
                     _ => (AntigravityMode::Fresh, Value::Null),
@@ -12543,7 +12543,7 @@ fn prepare_launch(
             };
             let fresh = matches!(intent, LaunchIntent::FreshCodex)
                 || (matches!(intent, LaunchIntent::Environment) && binding.is_none())
-                || owner.fresh_control_session(session_id)?;
+                || owner.fresh_sibling_session(session_id)?;
             thread::Builder::new()
                 .name("codex-launch".into())
                 .spawn(move || {

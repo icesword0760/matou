@@ -295,6 +295,30 @@ mod workspace {
             .unwrap();
     }
 
+    async fn verify_claude_permissions(handle: WindowHandle<Workspace>, cx: &mut AsyncApp, output: Option<&std::path::Path>) {
+        wait_for(handle, cx, "permission", true).await;
+        for _ in 0..100 {
+            if handle.update(cx, |view, _, _| !view.recovery_blocked(B)).unwrap() {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_millis(30)).await;
+        }
+        handle.update(cx, |view, _, _| {
+            let chip = view.permission_chip_for(B).unwrap();
+            assert!(!chip.disabled, "{}", chip.title);
+        }).unwrap();
+        click(handle, cx, "permission");
+        wait_for(handle, cx, "permission-menu", true).await;
+        let modes = draw(handle, cx);
+        for mode in ["manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"] {
+            assert!(modes.contains_key(mode), "missing {mode}");
+        }
+        assert!(!modes.contains_key("auto"));
+        capture(handle, cx, output, "claude-permissions").await;
+        click(handle, cx, "manual");
+        wait_for(handle, cx, "permission-menu", false).await;
+    }
+
     async fn verify(handle: WindowHandle<Workspace>, cx: &mut AsyncApp, output: Option<&std::path::Path>) {
         wait_for(handle, cx, "cache", true).await;
         let bounds = draw(handle, cx);
@@ -562,8 +586,9 @@ mod workspace {
     pub(super) fn run() {
         let output = std::env::var_os("MATOU_CONTEXT_CACHE_OUTPUT").map(PathBuf::from);
         let codex_handoff = std::env::var_os("MATOU_CODEX_HANDOFF_VERIFY").is_some();
+        let permissions = std::env::var_os("MATOU_CLAUDE_PERMISSIONS_VERIFY").is_some();
         let verify_mode =
-            codex_handoff || output.is_some() || std::env::var_os("MATOU_CONTEXT_CACHE_VERIFY").is_some();
+            permissions || codex_handoff || output.is_some() || std::env::var_os("MATOU_CONTEXT_CACHE_VERIFY").is_some();
         let theme = match std::env::var("MATOU_CONTEXT_CACHE_THEME").as_deref() {
             Ok("dark") => ThemePreference::Dark,
             _ => ThemePreference::Light,
@@ -579,7 +604,7 @@ mod workspace {
             let (commands, sink) = crate::runtime_bridge::probe_channel();
             let (send, events) = async_channel::unbounded();
             let mut fixture = Fixture { codex_handoff, ..Fixture::default() };
-            let initial = if codex_handoff { B } else { A };
+            let initial = if codex_handoff || permissions { B } else { A };
             let bounds = Bounds::centered(None, size(px(1420.), px(820.)), cx);
             let handle = cx.open_window(
                 WindowOptions {
@@ -729,6 +754,16 @@ mod workspace {
                                     _ => b"> Ready.\r\n",
                                 });
                                 sequence += 1;
+                                if permissions && session_id == B {
+                                    let _ = send.send(BridgeEvent::Runtime {
+                                        generation: 1,
+                                        event: Event::Recovery {
+                                            session_id: session_id.clone(),
+                                            state: RecoveryState::Ready,
+                                            history_gap: None,
+                                        },
+                                    }).await;
+                                }
                                 Event::Frame {
                                     session_id, screen: terminal.screen().unwrap(),
                                     selection: None, modes: terminal.input_modes().unwrap(),
@@ -744,7 +779,9 @@ mod workspace {
             }).detach();
             if verify_mode {
                 cx.spawn(async move |cx| {
-                    if codex_handoff {
+                    if permissions {
+                        verify_claude_permissions(handle, cx, output.as_deref()).await;
+                    } else if codex_handoff {
                         verify_codex_handoff(handle, cx, output.as_deref()).await;
                     } else {
                         verify(handle, cx, output.as_deref()).await;

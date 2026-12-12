@@ -1104,7 +1104,10 @@ fn settings(url: &str, script: &Path) -> Result<Value> {
                        "args": [crate::native_hooks::MODE, "claude-session-start"], "timeout": 5}]
         }]),
     );
+    // Keep the CLI mode cycle and Plan approvals aligned with the desktop menu.
     Ok(json!({
+        "disableAutoMode": "disable",
+        "useAutoModeDuringPlan": false,
         "hooks": hooks,
         "statusLine": { "type": "command", "command": command, "padding": 0 },
     }))
@@ -2798,6 +2801,8 @@ mod tests {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
         );
         assert!(b"AEIMQUYcgkosw048".contains(&run.token.as_bytes()[42]));
+        assert_eq!(config["disableAutoMode"], "disable");
+        assert_eq!(config["useAutoModeDuringPlan"], false);
         assert_eq!(config["hooks"].as_object().unwrap().len(), EVENTS.len());
         for (event, timeout) in [
             ("SessionEnd", 3),

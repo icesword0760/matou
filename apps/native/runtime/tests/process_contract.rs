@@ -4766,9 +4766,9 @@ exec /bin/sleep 60
         };
         child.send(set("plan"))?;
         child.send(set("plan"))?;
-        child.send(set("auto"))?;
+        child.send(set("dontAsk"))?;
         assert!(
-            permission_mode_result(&mut child, "auto")?["error"]
+            permission_mode_result(&mut child, "dontAsk")?["error"]
                 .as_str()
                 .unwrap()
                 .contains("stopping")
@@ -5162,7 +5162,7 @@ fn fresh_permission_respawn_failure_does_not_record_an_identity() -> Result<()> 
             &stub,
             r#"#!/bin/sh
 case "$*" in
-  *'--permission-mode auto'*)
+  *'--permission-mode dontAsk'*)
     url=$(/usr/bin/plutil -extract hooks.UserPromptSubmit.0.hooks.0.url raw -o - "$2") || exit 91
     /usr/bin/curl --silent --fail --noproxy '*' --max-time 3 -H 'content-type: application/json' \
       --data-binary '{"hook_event_name":"SessionStart","session_id":"early-id"}' "$url" || exit 92
@@ -5187,7 +5187,7 @@ exec /bin/sleep 60
             ("plan", "returned a previous conversation ID")
         } else {
             child.frame(|_, screen, _| screen_has_line(screen, "initial ready"))?;
-            ("auto", "process exited with code 23")
+            ("dontAsk", "process exited with code 23")
         };
         child.send(Command::SetProviderPermissionMode {
             session_id: session.clone(),
@@ -5243,7 +5243,7 @@ fn permission_respawn_validates_coalesces_blocks_input_and_rolls_back_an_early_e
     fs::write(
         &stub,
         r#"#!/bin/sh
-case "$*" in *'--permission-mode auto'*) exit 23;; esac
+case "$*" in *'--permission-mode dontAsk'*) exit 23;; esac
 printf '%s' "$2" > "$0.settings"
 printf 'stub ready\n'
 while IFS= read -r line; do
@@ -5306,6 +5306,11 @@ done
          WHERE id = ?",
         [&source.id],
     )?;
+    child.send(set("auto"))?;
+    assert_eq!(
+        permission_mode_result(&mut child, "auto")?["error"],
+        "invalid permission mode"
+    );
     child.send(set("default"))?;
     assert!(
         permission_mode_result(&mut child, "default")?
@@ -5361,8 +5366,8 @@ done
     assert_eq!(previous.id, source.id);
     assert_eq!(previous.metadata["permissionMode"], "plan");
     assert_eq!(previous.metadata["custom"], serde_json::json!([1, 2]));
-    child.send(set("auto"))?;
-    let failure = permission_mode_result(&mut child, "auto")?;
+    child.send(set("dontAsk"))?;
+    let failure = permission_mode_result(&mut child, "dontAsk")?;
     let error = failure["error"].as_str().unwrap();
     // The same exit can reach either the startup check or the resume monitor.
     assert!(

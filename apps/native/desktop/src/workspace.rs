@@ -892,9 +892,8 @@ enum PermissionMode {
 }
 
 impl PermissionMode {
-    const CLAUDE: [Self; 6] = [
+    const CLAUDE: [Self; 5] = [
         Self::Manual,
-        Self::Auto,
         Self::AcceptEdits,
         Self::Plan,
         Self::DontAsk,
@@ -936,6 +935,8 @@ impl PermissionMode {
             (Some("codex"), Some("plan")) => Some("readOnly"),
             (Some("codex"), Some("bypassPermissions")) => Some("fullAccess"),
             (Some("codex"), None) => Some("default"),
+            // A running CLI may still report its old mode until the next launch.
+            (Some("claude-code"), Some("auto")) => return Self::Auto,
             (Some("claude-code"), Some("default")) => Some("manual"),
             (Some("antigravity"), Some("bypassPermissions")) => return Self::AlwaysProceed,
             _ => value,

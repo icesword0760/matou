@@ -1952,7 +1952,9 @@ fn projects_model_effort_and_permissions_in_order() -> Result<()> {
         (None, &[][..]),
         (Some("default"), &[][..]),
         (Some("ask"), &[][..]),
-        (Some("auto"), &["--permission-mode", "auto"][..]),
+        (Some("auto"), &[][..]),
+        (Some("manual"), &["--permission-mode", "default"][..]),
+        (Some("dontAsk"), &["--permission-mode", "dontAsk"][..]),
         (
             Some("acceptEdits"),
             &["--permission-mode", "acceptEdits"][..],

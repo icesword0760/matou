@@ -526,6 +526,80 @@ fn rescue_creates_and_submits_one_first_prompt_in_each_managed_profile() -> Resu
 }
 
 #[test]
+fn handoff_maps_only_supported_source_permissions() {
+    use LaunchProfile::{Antigravity, ClaudeCode, Codex, Dsh};
+    for (from, mode, to, expected) in [
+        (Codex, "fullAccess", Antigravity, "turbo"),
+        (ClaudeCode, "bypassPermissions", Codex, "fullAccess"),
+        (Antigravity, "acceptEdits", ClaudeCode, "acceptEdits"),
+        (Codex, "approveForMe", ClaudeCode, "acceptEdits"),
+        (Antigravity, "auto", ClaudeCode, "acceptEdits"),
+        (Antigravity, "auto", Codex, "approveForMe"),
+        (ClaudeCode, "plan", Codex, "readOnly"),
+        (ClaudeCode, "dontAsk", Antigravity, "plan"),
+        (Antigravity, "ask", Codex, "readOnly"),
+        (ClaudeCode, "manual", Antigravity, "ask"),
+        (Codex, "askForApproval", ClaudeCode, "acceptEdits"),
+        (ClaudeCode, "dontAsk", ClaudeCode, "dontAsk"),
+        (Codex, "bypassPermissions", Codex, "fullAccess"),
+    ] {
+        assert_eq!(handoff_permission(from, to, mode), Some(expected));
+        assert_eq!(crate::host::normalize_provider_permission(to, expected), Some(expected));
+    }
+    assert_eq!(handoff_permission(Dsh, ClaudeCode, "bypassPermissions"), None);
+    assert_eq!(handoff_permission(ClaudeCode, Dsh, "manual"), None);
+    assert_eq!(handoff_permission(ClaudeCode, ClaudeCode, "auto"), None);
+    assert_eq!(handoff_permission(ClaudeCode, Codex, "turbo"), None);
+}
+
+#[test]
+fn rescue_inherits_turbo_on_first_launch_without_copying_source_identity() -> Result<()> {
+    let mut fixture = Fixture::new(LaunchProfile::Antigravity)?;
+    fixture.launch(SOURCE, LaunchProfile::Antigravity)?;
+    fixture.owner.connection.execute(
+        "INSERT INTO provider_bindings
+         (id, session_id, provider, provider_session_id, resume_state, metadata_json,
+          validated_at, created_at, updated_at)
+         VALUES ('source-binding', ?, 'antigravity', 'original', 'available', ?, 1, 1, 1)",
+        params![SOURCE, json!({"permissionMode":"turbo","model":"source-only"}).to_string()],
+    )?;
+    for (request, target, expected) in [
+        (41, "claude-code", "bypassPermissions"),
+        (42, "codex", "fullAccess"),
+        (43, "antigravity", "turbo"),
+    ] {
+        let (_, prompt, _) = start_context_rescue(
+            &mut fixture.owner, &fixture.data, GENERATION, WINDOW,
+            request, SOURCE, Some(target), None,
+        )?.unwrap();
+        assert!(fixture.owner.fresh_sibling_session(&prompt.session)?);
+        let binding = fixture.owner.environment_provider_binding(&prompt.session, target)?.unwrap();
+        assert!(!binding.resumable);
+        assert_eq!(binding.metadata, json!({"permissionMode":expected}));
+        if target == "claude-code" {
+            use matou_native_core::provider_launch::{ClaudeTarget, prepare_managed_claude_launch};
+            fs::write(fixture.data.join("provider-config.json"), json!({
+                "version": 1, "activeProviderIds": {"claude-code":"fixture"},
+                "providers": {"claude-code":[{
+                    "id":"fixture", "endpoint":"https://example.invalid",
+                    "apiKey":"fixture-key", "model":"opus"
+                }]}
+            }).to_string())?;
+            let plan = prepare_managed_claude_launch(
+                &fixture.data, &fixture.cwd, &binding.metadata,
+                Some(ClaudeTarget::New {
+                    assignments: None, budget_preferences: None, infer_unmatched_role: true,
+                }),
+                [("MATOU_CLAUDE_COMMAND".into(), fixture.executable.clone().into_os_string())].into(),
+                80, 24,
+            )?;
+            assert!(plan.launch.argv.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rescue_can_create_a_cross_agent_sibling_without_touching_source() -> Result<()> {
     let mut fixture = Fixture::new(LaunchProfile::ClaudeCode)?;
     fixture.launch(SOURCE, LaunchProfile::ClaudeCode)?;
