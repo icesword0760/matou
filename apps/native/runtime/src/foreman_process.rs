@@ -8,6 +8,7 @@ use super::{
 };
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
+use matou_native_core::dispatch_model_catalog::DispatchModelCatalog;
 use matou_native_core::dispatch_roles::{
     CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRoleMode, DispatchRolesConfig,
     agy_effort_suffix, effort_is_fixed, effort_label_zh,
@@ -1117,8 +1118,10 @@ fn configure_codex(
     bin: &Path,
     cwd: &Path,
     stop: &Path,
-    options: &mut Value,
+    state: &mut Value,
 ) -> Result<()> {
+    state.as_object_mut().unwrap().remove("modelNotice");
+    let options = &mut state["options"];
     let effort = required_str(options, "effort")?.to_owned();
     ensure!(
         ["minimal", "low", "medium", "high", "xhigh"].contains(&effort.as_str()),
@@ -1137,12 +1140,14 @@ fn configure_codex(
         .unwrap_or(false);
     let mut lookup = CodexModels::new(store, cwd, Some(bin), Some(stop));
     let mut report = |message: &str| feed(dir, message);
+    let mut models = Vec::new();
     if let Some(request) = request {
         let resolved = lookup.resolve(&request, &effort, refresh, &mut report)?;
         report(&format!(
             "{request} → {}（推理档位 {effort}）",
             resolved.model
         ))?;
+        models = resolved.catalog;
         options["model"] = json!(resolved.model);
         options["modelRequest"] = json!(request);
     }
@@ -1159,7 +1164,38 @@ fn configure_codex(
             Err(_) => report("⚠ 没有可用的 terra 系列模型，本任务不派 terra 子代理")?,
         }
     }
+    if let Some(message) = codex_model_notice(bin, options, &models) {
+        if let Err(error) = feed(dir, &message) {
+            eprintln!("无法写入派活模型提示：{error}");
+        }
+        state["modelNotice"] = json!(message);
+    }
     Ok(())
+}
+
+fn codex_model_notice(bin: &Path, options: &Value, models: &[Value]) -> Option<String> {
+    let roles = std::env::var_os("MATOU_FOREMAN_ROLES_FILE").map(PathBuf::from);
+    let root = roles
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_owned)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".matou")))?;
+    let catalog = DispatchModelCatalog::load(&root);
+    let model = options["model"].as_str()?;
+    let snapshot = catalog.compare_foreman(
+        options["modelRequest"].as_str().unwrap_or(model),
+        options["effort"].as_str()?,
+        model,
+        options["terraModel"].as_str(),
+        bin,
+        models,
+    );
+    if roles.is_some()
+        && let Err(error) = snapshot.save(&root)
+    {
+        eprintln!("无法保存派活模型快照：{error}");
+    }
+    snapshot.feed_notice()
 }
 
 #[derive(Clone)]
@@ -1943,7 +1979,7 @@ fn run_supervisor(
     let executable = agent_executable_with_path(&agent, &cwd);
     if let Ok((bin, _)) = &executable {
         let result = match agent.as_str() {
-            "codex" => configure_codex(store, dir, bin, &cwd, stop, &mut state["options"]),
+            "codex" => configure_codex(store, dir, bin, &cwd, stop, state),
             "dsh" => configure_dsh(dir, &mut state["options"]),
             "agy" => configure_agy(dir, bin, &cwd, stop, &mut state["options"]),
             _ => unreachable!(),

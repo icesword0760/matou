@@ -22,7 +22,9 @@ use std::{
 
 use gpui::{prelude::*, *};
 use matou_native_core::{
-    dispatch_model_catalog::{DispatchModelCatalog, probe_local_cli_models},
+    dispatch_model_catalog::{
+        DispatchModelCatalog, foreman::ForemanModelResolution, probe_local_cli_models,
+    },
     dispatch_roles::{
         AGY_EFFORTS, AgentRoleConfig, BUILTIN_AGENTS, CODEX_EFFORTS, DSH_EFFORTS, DispatchRoleMode,
         DispatchDocument, DispatchRolesConfig, DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS,
@@ -256,6 +258,7 @@ pub struct DispatchRolesPanel {
     saved: DispatchRolesConfig,
     draft: DispatchRolesConfig,
     catalog: DispatchModelCatalog,
+    last_resolution: Option<ForemanModelResolution>,
     numbers: [Entity<RenameInput>; 4],
     roles: [Entity<RenameInput>; 3],
     search: Entity<RenameInput>,
@@ -360,6 +363,7 @@ impl DispatchRolesPanel {
             show_attachments: false,
             document_tabs: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             store,
+            last_resolution: ForemanModelResolution::load(&data_root),
             data_root,
             draft: saved.clone(),
             saved,
@@ -586,6 +590,7 @@ impl DispatchRolesPanel {
             if this
                 .update(cx, |this, cx| {
                     this.catalog = result.catalog;
+                    this.last_resolution = ForemanModelResolution::load(&this.data_root);
                     this.refreshing = false;
                     this.refresh_status = show_feedback.then_some(
                         match (
@@ -1686,6 +1691,19 @@ impl DispatchRolesPanel {
                             .child(self.trigger(choice, &options, colors, cx)),
                     ),
             );
+            if agent.id == "codex"
+                && matches!(choice, Choice::Model(_))
+                && let Some(message) = self
+                    .last_resolution
+                    .as_ref()
+                    .and_then(|last| last.notice(&self.catalog, self.locale))
+            {
+                form = form.child(
+                    Self::label(colors, message)
+                        .pl(px(72.))
+                        .text_color(rgba(colors.error)),
+                );
+            }
         }
         if fixed {
             form = form.child(
@@ -2086,8 +2104,48 @@ impl Render for DispatchRolesPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::Colors;
+    use super::{Colors, DispatchModelCatalog, InterfaceLocale};
     use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+
+    #[test]
+    fn last_dispatch_hint_follows_the_displayed_catalog() {
+        let catalog: DispatchModelCatalog = serde_json::from_value(serde_json::json!({
+            "refreshedAt": 1, "agy": [], "codex": [{
+                "value": "best", "label": "best", "group": "", "efforts": ["medium"],
+                "resolved_models": {"medium": "gpt-6.3-astra"}
+            }]
+        }))
+        .unwrap();
+        for actual in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+            let last = catalog.compare_foreman(
+                "best",
+                "medium",
+                actual,
+                None,
+                std::path::Path::new("codex"),
+                &[serde_json::json!({"slug": actual})],
+            );
+            let mut snapshot = serde_json::to_value(last).unwrap();
+            snapshot["cliVersion"] = serde_json::json!("0.169.1");
+            let last: super::ForemanModelResolution = serde_json::from_value(snapshot).unwrap();
+            for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+                let hint = last.notice(&catalog, locale);
+                println!("{actual} {locale:?} {hint:?}");
+                if actual == "gpt-6.2-astra" {
+                    let text = hint.unwrap();
+                    for part in ["gpt-6.3-astra", actual, "best", "medium", "0.169.1", "CODEX_BIN"] {
+                        assert!(text.contains(part));
+                    }
+                } else {
+                    assert!(hint.is_none());
+                }
+                assert!(
+                    last.notice(&DispatchModelCatalog::default(), locale)
+                        .is_none()
+                );
+            }
+        }
+    }
 
     #[test]
     fn dark_dispatch_surfaces_are_opaque_and_themed() {

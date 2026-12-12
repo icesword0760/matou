@@ -878,3 +878,109 @@ fn active_cli_switch_invalidates_fresh_aliases_even_on_rollback() {
         fs::remove_file(&current).unwrap();
     }
 }
+
+#[test]
+fn codex_model_notice_tracks_the_latest_resolution_without_interfering_with_dispatch() {
+    let mut fixture = Fixture::new(
+        r#"
+if [ "$1" = debug ]; then
+  printf '%s\n' '{"models":[{"slug":"gpt-6.2-astra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["medium"]},{"slug":"gpt-6.1-terra","visibility":"list","supported_in_api":true,"supported_reasoning_levels":["medium"]}]}'
+  exit 0
+fi
+printf '%s\n' '{"type":"thread.started","thread_id":"notice-thread"}'
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+    );
+    let bin = fixture.base.join("bin/codex.js");
+    fs::create_dir(bin.parent().unwrap()).unwrap();
+    fs::rename(&fixture.bin, &bin).unwrap();
+    fixture.bin = bin;
+    fs::write(
+        fixture.base.join("package.json"),
+        r#"{"name":"@openai/codex","version":"0.169.1"}"#,
+    )
+    .unwrap();
+    let root = fixture.base.join(".matou");
+    fs::create_dir(&root).unwrap();
+    let roles = root.join("dispatch-roles.json");
+    let catalog = root.join("dispatch-model-catalog.json");
+    let snapshot = root.join("foreman-model-resolution.json");
+    let write_catalog = |model: &str| {
+        let row = |value, slug| {
+            json!({
+                "value":value, "group":"", "label":value, "efforts":["medium"],
+                "resolved_models":{"medium":slug}
+            })
+        };
+        fs::write(
+            &catalog,
+            json!({"refreshedAt":1,"agy":[],"codex":[
+                row("best",model),row("terra","gpt-6.2-terra")
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let start = |task: &str, managed: bool, warn: bool| {
+        let mut command = fixture.start(task, &["--model", "best", "--effort", "medium"]);
+        if managed {
+            command.env("MATOU_FOREMAN_ROLES_FILE", &roles);
+        }
+        check(command.output().unwrap(), 0);
+        let state = fixture.state(task);
+        let feed = read(fixture.runs.join(task).join("feed.log"));
+        assert_eq!(state["status"], "completed");
+        assert_eq!(state["options"]["model"], "gpt-6.2-astra");
+        let notice = state["modelNotice"].as_str();
+        println!("{task} status={} modelNotice={notice:?}", state["status"]);
+        assert_eq!(notice.is_some(), warn);
+        assert_eq!(feed.matches("⚠ 设置页显示").count(), usize::from(warn));
+        if let Some(message) = notice {
+            assert!(feed.contains(message));
+            assert!(fixture.run(&["status", task], 0).contains(message));
+            for part in [
+                "本次派活",
+                "gpt-6.2-astra",
+                "不认识 gpt-6.3-astra",
+                "0.169.1",
+                "CODEX_BIN",
+            ] {
+                assert!(message.contains(part));
+            }
+        }
+    };
+    start("missing", true, false);
+    fs::write(&catalog, "{").unwrap();
+    start("broken", true, false);
+    write_catalog("gpt-6.3-astra");
+    start("different", true, true);
+    let last = || {
+        let value: Value = serde_json::from_str(&read(&snapshot)).unwrap();
+        println!("snapshot={value}");
+        value
+    };
+    let mismatch = last();
+    assert_eq!(mismatch["mismatch"], true);
+    assert_eq!(mismatch["terraModel"], "gpt-6.1-terra");
+    assert_eq!(mismatch["terraMismatch"], true);
+    write_catalog("gpt-6.2-astra");
+    check(
+        fixture
+            .command()
+            .args(["resume", "different", "--message"])
+            .arg(&fixture.brief)
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(fixture.state("different").get("modelNotice").is_none());
+    assert_eq!(last()["mismatch"], false);
+    start("same", true, false);
+    write_catalog("gpt-6.3-astra");
+    start("standalone", false, true);
+    assert_eq!(last()["mismatch"], false);
+    fs::remove_file(&snapshot).unwrap();
+    fs::create_dir(&snapshot).unwrap();
+    start("unwritable", true, true);
+}

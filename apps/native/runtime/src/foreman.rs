@@ -305,7 +305,7 @@ impl Store {
         .as_object()
         .expect("status view is a JSON object")
         .clone();
-        copy_fields(&state, &mut view, &["status", "threadId", "error"]);
+        copy_fields(&state, &mut view, &["status", "threadId", "error", "modelNotice"]);
         if state["status"] == "completed" {
             view.insert(
                 "review".into(),

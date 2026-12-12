@@ -1,5 +1,6 @@
 //! Local dispatch model discovery, with independent last-known catalogs per provider.
 
+pub mod foreman;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
