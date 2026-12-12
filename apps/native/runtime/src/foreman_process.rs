@@ -569,6 +569,15 @@ pub(super) fn launch_turn_locked(
     let offset = fs::metadata(dir.join("feed.log"))
         .map(|file| file.len())
         .unwrap_or(0);
+    if turns(state).is_empty() {
+        let notice = match store.document(DispatchDocument::Brief) {
+            Ok(template) => super::field_notice("交代书", &template, prompt),
+            Err(_) => Some("无法读取交代书模板，请核对原始交代。".to_owned()),
+        };
+        if let Some(notice) = notice {
+            feed(&dir, &format!("⚠ {notice}"))?;
+        }
+    }
     if !ignored_role_flags.is_empty() {
         let options = &state["options"];
         let agent = agent_id(state);
@@ -1706,7 +1715,7 @@ fn protocol_footer(
 {review}{transcript}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - 工具刚启动时未出现，等 30 秒再检查。
 - 写入仅限 {cwd}{extra}。不执行 git push。仅在交代明确要求时提交到指定分支。
-- 联系发起方（ask）：把问题写入 UTF-8 文件「问题.md」，再运行以下命令。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
+- 联系发起方（ask）：将背景、可选做法、你的倾向和理由写入 UTF-8 文件「问题.md」，再运行以下命令。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
   {question}
   不影响后续工作的小问题可以加 --no-wait，边做边等。
 - 每完成一步运行 {prefix}mt-foreman inbox {argument} 查看回答和留言，并向 {} 追加进度。
@@ -1741,6 +1750,9 @@ fn protocol_footer(
     } else if !agy_orchestrator {
         text.push_str("- 不要使用 agent-foreman 技能，不派内部子代理。\n");
     }
+    if terra.is_some() || agy_orchestrator {
+        text.push_str(&format!("- 派内部子代理时，交代它先按序读完 {}，遵守原始意图、决定和范围。每完成一步向 {} 记进度，问题交回给你，交回自己做的决定。你先按原始交代复核再整合，逐条注明决定和来源。\n", dir.join("run-*.prompt.md").display(), dir.join("progress.log").display()));
+    }
     if agent_id(state) == "agy" {
         text.push_str(
             "- 通过上面的 ask 命令向对方提问。不要使用 ask_question，对方无法在该界面回答。\n",
@@ -1769,7 +1781,7 @@ fn protocol_footer(
             let command = format!(
                 "{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\" --brief \"交代书.md\""
             );
-            text.push_str(&format!("- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
+            text.push_str(&format!("- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活。交代它先读 {} 下按序号保存的全部原始交代，再执行。对照原始交代复核后再整合，逐条注明子任务的决定和来源。只允许跨执行者转派一层。\n  {command}\n", dir.display()));
         }
     }
     text

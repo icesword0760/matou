@@ -556,10 +556,67 @@ fn orphaned(state: &Value) -> bool {
         && !pid_alive(&state["pid"])
 }
 
+// Advisory only. Compare headings against the caller's template, never a fixed list.
+// The lead still checks the evidence, subitems and whether “无” is truthful.
+fn field_notice(kind: &str, template: &str, text: &str) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+    static HEADING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:#{2,6}\s+)?(?:[一二三四五六七八九十百]+、|[0-9]+[、.)])\s*|^#{2,6}\s+",
+        )
+        .unwrap()
+    });
+    fn clean(s: &str) -> &str {
+        s.trim_matches(['*', ' ', '\t', '-', '#', '：', ':'])
+    }
+    let fields: Vec<_> = template
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim().trim_start_matches('*');
+            let prefix = HEADING.find(line)?;
+            let name = clean(line[prefix.end()..].split(['：', ':']).next()?);
+            (!name.is_empty()).then_some(name)
+        })
+        .collect();
+    if fields.is_empty() {
+        return Some(format!("{kind}未识别到分栏标题，请按原文逐项核对。"));
+    }
+    let names: HashSet<_> = fields.iter().copied().collect();
+    let mut filled = HashSet::new();
+    let mut current = None;
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let line = line.trim_start_matches(['-', '*', ' ']);
+        let body = HEADING.replace(line, "");
+        let (label, value) = body.split_once(['：', ':']).unwrap_or((&body, ""));
+        if let Some(&name) = names.get(clean(label)) {
+            current = Some(name);
+            if clean(value).is_empty() {
+                continue;
+            }
+        }
+        if !clean(line).is_empty()
+            && let Some(name) = current.take()
+        {
+            filled.insert(name);
+        }
+    }
+    let missing: Vec<_> = fields
+        .into_iter()
+        .filter(|name| !filled.contains(name))
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{kind}可能漏填或留空：{}。请逐栏核对，没有就写「无」。",
+            short(&missing.join("、"), 300)
+        )
+    })
+}
+
 fn final_text(directory: &Path, task: &str, state: &Value) -> String {
     let status = &state["status"];
     let review = mail::last_review(directory, state);
-    let final_line = match (status.as_str(), review) {
+    let final_line = match (status.as_str(), review.as_ref()) {
         (Some("completed"), Some(review)) => {
             format!(
                 "{task} 第 {} 轮 · {}",
@@ -591,6 +648,15 @@ fn final_text(directory: &Path, task: &str, state: &Value) -> String {
     let mut result = format!("{when} {final_line}");
     if status != "stopped" {
         let (path, reply) = last_reply(state);
+        if status == "completed"
+            && review.is_none()
+            && let Some(round) = turns(state).last().and_then(|turn| turn["n"].as_u64())
+            && let Ok(template) =
+                fs::read_to_string(directory.join(format!("turn-{round}.report.md")))
+            && let Some(notice) = field_notice("交活报告", &template, &reply)
+        {
+            result.push_str(&format!("\n{when} ⚠ {notice}"));
+        }
         if status == "completed" || !reply.trim().is_empty() {
             let name = agent_name(state);
             let reply = if let Some((at, _)) = reply.char_indices().nth(6000) {

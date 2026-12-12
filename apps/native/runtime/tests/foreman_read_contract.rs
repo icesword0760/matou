@@ -191,6 +191,23 @@ fn commands_work_with_empty_path_and_the_legacy_home_layout() {
 }
 
 #[test]
+fn pending_report_uses_round_headings_and_distinguishes_empty_from_none() {
+    let fixture = Fixture::legacy();
+    let dir = fixture.runs.join(COMPLETED);
+    let state = read_json(&dir.join("state.json"));
+    let reply = Path::new(state["turns"][1]["files"]["last"].as_str().unwrap());
+    let template = dir.join("turn-2.report.md");
+    let watch = || fixture.invoke(&["watch", COMPLETED], 0);
+    fs::write(&template, "## 产物\n## 证据\n## 遗留").unwrap();
+    fs::write(reply, "**产物**：\n## 遗留\n无").unwrap();
+    assert!(watch().contains("可能漏填或留空：产物、证据。"));
+    fs::write(reply, "产物：文件\n证据：截图\n遗留：无").unwrap();
+    assert!(!watch().contains("可能漏填"));
+    fs::write(template, "请用一段话说明结果。").unwrap();
+    assert!(watch().contains("请按原文逐项核对"));
+}
+
+#[test]
 fn guide_and_roles_use_the_configured_matou_role_document() {
     let fixture = Fixture::empty();
     let roles = fixture.base.join("dispatch-roles.json");
