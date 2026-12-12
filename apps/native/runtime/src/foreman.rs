@@ -3,7 +3,8 @@
 use crate::agent_hud_projection::timestamp_ms;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use matou_native_core::dispatch_roles::{
-    DispatchRolesConfig, DispatchRolesStore, ROLES_FILENAME, format_roles_markdown,
+    DEFAULT_HANDBOOK, DispatchRolesConfig, DispatchRolesStore, ROLES_FILENAME,
+    format_roles_markdown,
 };
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -18,24 +19,22 @@ mod mail;
 #[path = "foreman_process.rs"]
 mod process;
 
-const SKILL: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md"
-);
+const SKILL: &str =
+    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md");
 const BRIEF: &str = include_str!(
     "../control-assets/providers/claude-plugin/skills/agent-foreman/brief-template.md"
 );
-const PARALLEL: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/parallel.md"
-);
-const REFERENCE: &str = include_str!(
-    "../control-assets/providers/claude-plugin/skills/agent-foreman/reference.md"
-);
+const PARALLEL: &str =
+    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/parallel.md");
+const REFERENCE: &str =
+    include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/reference.md");
 const USAGE: &str = "Usage:
   mt-foreman guide [brief|parallel|reference]
   mt-foreman roles
   mt-foreman config
   mt-foreman models [--model M] [--effort E] [--refresh-models]
   mt-foreman status [任务名]
+  mt-foreman review <任务名> <轮次> accept|rework|decision [--message <文件>]
   mt-foreman watch <任务名> [--watch-min N]
   mt-foreman start <任务名> --cd <目录> [--brief <文件>] [选项]
   mt-foreman stop <任务名>
@@ -63,10 +62,16 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["guide", "brief"] => emit(BRIEF),
                 ["guide", "parallel"] => emit(PARALLEL),
                 ["guide", "reference"] => emit(REFERENCE),
-                ["guide"] => match Store::from_environment()?.roles() {
-                    Some(roles) => emit(&format!("{}\n\n{roles}\n", SKILL.trim_end())),
-                    None => emit(SKILL),
-                },
+                ["guide"] => {
+                    let store = Store::from_environment()?;
+                    let handbook = store.handbook()?;
+                    let mut guide =
+                        format!("{}\n## 当前协作手册\n\n{handbook}\n", SKILL.trim_end());
+                    if let Some(roles) = store.roles() {
+                        guide.push_str(&format!("\n{roles}\n"));
+                    }
+                    emit(&guide)
+                }
                 ["roles"] => {
                     println!("{}", Store::from_environment()?.roles().unwrap_or_else(|| {
                     "当前未配置 Matou 自定义 Agent 生态位，按内置 SKILL.md 默认分工执行。".into()
@@ -97,7 +102,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["__supervise", task] => process::supervise(&Store::from_environment()?, task),
                 ["stop", task] => process::stop(&Store::from_environment()?, task),
                 [
-                    "send" | "resume" | "ask" | "inbox" | "answer" | "note" | "__notify-owner",
+                    "review" | "send" | "resume" | "ask" | "inbox" | "answer" | "note"
+                    | "__notify-owner",
                     ..,
                 ] => mail::run(&Store::from_environment()?, &args),
                 _ => bail!("{USAGE}"),
@@ -157,6 +163,18 @@ impl Store {
 
     pub(crate) fn load(&self, task: &str) -> Result<Value> {
         read_json(&self.task_dir(task)?.join("state.json"))
+    }
+
+    fn handbook(&self) -> Result<String> {
+        let Some(path) = std::env::var_os("MATOU_FOREMAN_ROLES_FILE").map(PathBuf::from) else {
+            return Ok(DEFAULT_HANDBOOK.into());
+        };
+        if path.file_name().is_none_or(|name| name != ROLES_FILENAME) {
+            return Ok(DEFAULT_HANDBOOK.into());
+        }
+        DispatchRolesStore::for_data_root(path.parent().context("缺少派活配置目录")?)
+            .handbook()
+            .context("无法读取派活协作手册")
     }
 
     fn roles(&self) -> Option<String> {
@@ -269,6 +287,13 @@ impl Store {
         .expect("status view is a JSON object")
         .clone();
         copy_fields(&state, &mut view, &["status", "threadId", "error"]);
+        if state["status"] == "completed" {
+            view.insert(
+                "review".into(),
+                mail::last_review(&directory, &state)
+                    .unwrap_or_else(|| json!({"verdict": "pending"})),
+            );
+        }
         copy_fields(&state["options"], &mut view, &["model"]);
         if agent == "agy" {
             let effort = state["options"]["model"].as_str().and_then(|model| {
@@ -335,7 +360,7 @@ impl Store {
             Some(offset) => offset,
             None => {
                 if let Some(code) = terminal_code(&state) {
-                    out.write_all(final_text(task, &state).as_bytes())?;
+                    out.write_all(final_text(&directory, task, &state).as_bytes())?;
                     return Ok(code);
                 }
                 if let Some(question) = blocking_question(&directory, &state) {
@@ -514,22 +539,30 @@ fn orphaned(state: &Value) -> bool {
         && !pid_alive(&state["pid"])
 }
 
-fn final_text(task: &str, state: &Value) -> String {
+fn final_text(directory: &Path, task: &str, state: &Value) -> String {
     let status = &state["status"];
-    let final_line = match status.as_str() {
-        Some("completed") => {
+    let review = mail::last_review(directory, state);
+    let final_line = match (status.as_str(), review) {
+        (Some("completed"), Some(review)) => {
+            format!(
+                "{task} 第 {} 轮 · {}",
+                review["round"],
+                mail::review_text(&review)
+            )
+        }
+        (Some("completed"), None) => {
             let last = turns(state).last().unwrap_or(&Value::Null);
             let elapsed = timestamp_ms(&last["endedAt"])
                 .zip(timestamp_ms(&last["startedAt"]))
                 .map(|(end, start)| end - start);
             format!(
-                "✅ {task} 本轮完成（第 {} 轮，用时 {}）",
+                "📦 {task} 已交付，待验收（第 {} 轮，用时 {}）",
                 shown(&last["n"]),
                 duration(elapsed)
             )
         }
-        Some("stopped") => format!("■ {task} 已手动停止"),
-        Some("timeout") => {
+        (Some("stopped"), _) => format!("■ {task} 已手动停止"),
+        (Some("timeout"), _) => {
             format!("⏱ {task} 超时停下，等待处理（不算失败；用 send 让它从断点接着做）")
         }
         _ => format!(

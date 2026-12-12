@@ -13,6 +13,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const DEFAULT_HANDBOOK: &str = include_str!("dispatch-handbook.md");
+const HANDBOOK_FILENAME: &str = "dispatch-handbook.md";
 pub const ROLES_FILENAME: &str = "dispatch-roles.json";
 pub const BUILTIN_AGENTS: [&str; 3] = ["codex", "dsh", "agy"];
 pub const ROLE_MAX_CHARS: usize = 2000;
@@ -487,6 +489,30 @@ impl DispatchRolesStore {
         &self.path
     }
 
+    // The handbook has its own save/reset cycle, independent of model and role drafts.
+    pub fn handbook(&self) -> io::Result<String> {
+        match fs::read_to_string(self.path.with_file_name(HANDBOOK_FILENAME)) {
+            Ok(text) if !text.trim().is_empty() => Ok(text),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "Empty handbook")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DEFAULT_HANDBOOK.into()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_handbook(&self, text: &str) -> io::Result<()> {
+        let path = self.path.with_file_name(HANDBOOK_FILENAME);
+        if text.trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty handbook"));
+        }
+        if text == DEFAULT_HANDBOOK {
+            return match fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+        }
+        write_dispatch_file(&path, text)
+    }
+
     pub fn snapshot(&self) -> io::Result<DispatchRolesSnapshot> {
         let fallback = DispatchRolesSnapshot {
             exists: false,
@@ -563,10 +589,14 @@ impl DispatchRolesStore {
 }
 
 pub(crate) fn write_dispatch_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
+    write_dispatch_file(path, &body)
+}
+
+fn write_dispatch_file(path: &Path, body: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
     let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let mut options = OpenOptions::new();

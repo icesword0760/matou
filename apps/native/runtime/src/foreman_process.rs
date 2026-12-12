@@ -730,7 +730,7 @@ fn finish(
     state["waitingQuestionText"] = Value::Null;
     state.as_object_mut().unwrap().remove("pendingExternalSend");
 
-    let text = final_text(task, state);
+    let text = final_text(dir, task, state);
     let mut fed = append_raw_feed(dir, &text);
     let mut saved = write_json(&dir.join("state.json"), state);
     // A detached worker may be the only process able to retry a temporarily locked file.
@@ -1229,7 +1229,9 @@ impl<'a> CodexModels<'a> {
         let file = self.root.join(".model-resolution.json");
         let cache = read_json(&file).unwrap_or(Value::Null);
         let key = format!("{request}:{effort}");
-        let source = self.bin.and_then(matou_native_core::agent_cli::executable_id);
+        let source = self
+            .bin
+            .and_then(matou_native_core::agent_cli::executable_id);
         let same_source = source.as_deref() == cache["entries"][&key]["cli"].as_str();
         let cached = cached_codex(&cache, &key, request, effort)
             .filter(|_| self.bin.is_none() || same_source);
@@ -1288,8 +1290,7 @@ impl<'a> CodexModels<'a> {
         } else {
             selected
         };
-        let stored_entry =
-            json!({"model": model, "effort": effort, "at": timestamp(), "catalog": models, "cli": source});
+        let stored_entry = json!({"model": model, "effort": effort, "at": timestamp(), "catalog": models, "cli": source});
         let result = fs::create_dir_all(root).map_err(anyhow::Error::from).and_then(|_| with_lock(root, || {
             let previous = read_json(&file).unwrap_or(Value::Null);
             let mut previous_entries = previous["entries"].as_object().cloned().unwrap_or_default();
@@ -1656,7 +1657,13 @@ fn append_add_dirs(command: &mut Command, options: &Value) {
     }
 }
 
-fn protocol_footer(store: &Store, dir: &Path, state: &Value) -> String {
+fn protocol_footer(
+    store: &Store,
+    dir: &Path,
+    state: &Value,
+    handbook: &str,
+    review: &str,
+) -> String {
     let task = state["task"].as_str().unwrap_or_default();
     let argument = task_argument(task);
     let cwd = state["options"]["cd"].as_str().unwrap_or_default();
@@ -1673,20 +1680,35 @@ fn protocol_footer(store: &Store, dir: &Path, state: &Value) -> String {
     let ask = options["askWaitMin"].as_f64().unwrap_or(10.0);
     let prefix = store.command_prefix();
     let question = format!("{prefix}mt-foreman ask {argument} --message \"问题.md\"");
+    let transcript = state["ownerSession"]["transcriptPath"]
+        .as_str()
+        .or_else(|| state["transcriptPath"].as_str())
+        .filter(|path| !path.is_empty())
+        .map(|path| format!("- 交代书是对方的总结。想弄清来龙去脉、核实某个决定的由来时，可以翻对方会话的原始记录：{path}。按需查阅，不必通读；记录里中途被否掉的想法不算结论。\n"))
+        .unwrap_or_default();
+    let stage = if state["threadId"].as_str().is_some_and(|id| !id.is_empty()) {
+        "续做，沿用已确认的任务决定"
+    } else {
+        "新会话首次开工"
+    };
     let mut text = format!(
         r#"
 
 ---
-## 运行约定（由 Foreman 附加）
-- 你负责把交代目标落地。创意方向、产品取舍和审美以交代为准。影响用户体验、需要新增核心依赖或涉及不可逆迁移的未决事项，先提问。
+## 本轮协作手册（替换之前的手册）
+{handbook}
+
+## 码头运行说明
+- 你是协作者。本轮为{stage}。手册不改变用户授权、项目限制和任务目标。
+{review}{transcript}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - 工具刚启动时未出现，等 30 秒再检查。
 - 写入仅限 {cwd}{extra}。不执行 git push。仅在交代明确要求时提交到指定分支。
-- 将背景、可选做法和你的倾向写入 UTF-8 文件「问题.md」，再运行以下命令。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
+- 联系发起方（ask）：把问题写入 UTF-8 文件「问题.md」，再运行以下命令。命令超时至少设为 {} 分钟。它最多等待 {ask} 分钟。
   {question}
-  遇到可以边做边问的情况，加 --no-wait。
+  不影响后续工作的小问题可以加 --no-wait，边做边等。
 - 每完成一步运行 {prefix}mt-foreman inbox {argument} 查看回答和留言，并向 {} 追加进度。
 - 长命令输出记入 {}。自行做的取舍和原因记入 {}。
-- 到交代规定的关卡就停下。最终回复依次写已完成、产物路径、自检结果、我自己做的决定、未解决问题。
+- 到交代规定的关卡就停下，按本轮手册交付。
 "#,
         ask + 5.0,
         dir.join("progress.log").display(),
@@ -1718,7 +1740,7 @@ fn protocol_footer(store: &Store, dir: &Path, state: &Value) -> String {
     }
     if agent_id(state) == "agy" {
         text.push_str(
-            "- 通过上面的 ask 命令向人提问。不要使用 ask_question，监工无法在该界面回答。\n",
+            "- 通过上面的 ask 命令向对方提问。不要使用 ask_question，对方无法在该界面回答。\n",
         );
     }
     if depth() == 0 {
@@ -1827,18 +1849,37 @@ fn run_supervisor(
         }
     }
     let retries = state["options"]["retries"].as_u64().unwrap_or(3);
+    // A retry belongs to the same assignment, so keep its original review.
+    let review = super::mail::last_review(dir, state)
+        .map(|entry| format!("上轮验收反馈 · {}\n", super::mail::review_text(&entry)))
+        .unwrap_or_default();
     for attempt in 0..=retries {
         if stop.exists() {
             return finish(dir, task, state, "stopped", 5, None);
         }
         let round = turns(state).len() as u64 + 1;
         let files = TurnFiles::new(dir, round);
+        // A retry is a new round too. Never replace instructions mid-generation.
+        let handbook = store.handbook()?;
+        let revision = format!("{:x}", Sha256::digest(handbook.as_bytes()));
+        if state["handbookRevision"].as_str() != Some(revision.as_str()) {
+            if round > 1 {
+                feed(
+                    dir,
+                    &format!("协作手册已更新，本轮起使用以下全文：\n{handbook}"),
+                )?;
+            }
+            state["handbookRevision"] = json!(revision);
+        }
         let turn_prompt = if attempt == 0 {
-            format!("{prompt}{}", protocol_footer(store, dir, state))
+            format!(
+                "{prompt}{}",
+                protocol_footer(store, dir, state, &handbook, &review)
+            )
         } else {
             format!(
                 "上一轮因连接中断或超时没有完成。请先检查工作目录和 progress.log 的现状，不要重做已经完成的部分，然后继续完成下面这条要求：\n\n{prompt}{}",
-                protocol_footer(store, dir, state)
+                protocol_footer(store, dir, state, &handbook, &review)
             )
         };
         fs::write(&files.prompt, &turn_prompt)?;
@@ -1898,13 +1939,6 @@ fn run_supervisor(
                 )
             }
         };
-        if result.outcome == Outcome::Completed
-            && !fs::read_to_string(&files.last)
-                .unwrap_or_default()
-                .contains("我自己做的决定")
-        {
-            feed(dir, &format!("⚠ {task} 的回复缺少「我自己做的决定」"))?;
-        }
         let scope = out_of_scope(dir, state, git_before);
         if !scope.is_empty() {
             feed(
@@ -2049,7 +2083,7 @@ fn publish_status(state: &Value) {
     };
     let activity = state["activity"].as_str().unwrap_or("启动中");
     let (status, detail) = match state["status"].as_str() {
-        Some("completed") => ("completed", "本轮完成".into()),
+        Some("completed") => ("completed", "已交付，待验收".into()),
         Some("stopped") => ("stopped", "已手动停止".into()),
         Some("failed") => (
             "error",

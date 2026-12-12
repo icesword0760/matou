@@ -1,5 +1,7 @@
 //! Unified Matou-local dispatch settings and the live Foreman instruction preview.
 
+mod handbook;
+
 use std::{
     sync::Arc,
     cell::{Cell, RefCell},
@@ -230,6 +232,7 @@ impl Colors {
 }
 
 pub struct DispatchRolesPanel {
+    handbook: handbook::Handbook,
     store: Rc<DispatchRolesStore>,
     data_root: PathBuf,
     saved: DispatchRolesConfig,
@@ -265,6 +268,7 @@ impl DispatchRolesPanel {
     pub fn new(
         store: Rc<DispatchRolesStore>,
         snapshot: DispatchRolesSnapshot,
+        handbook_text: String,
         locale: InterfaceLocale,
         skin: Arc<ResolvedSkin>,
         cx: &mut Context<Self>,
@@ -317,7 +321,15 @@ impl DispatchRolesPanel {
                 cx.notify();
             }
         }));
+        let handbook = handbook::Handbook::new(handbook_text, cx);
+        subscriptions.push(cx.subscribe(&handbook.editor, |this, _, event, cx| {
+            if matches!(event, RenameInputEvent::Changed) {
+                this.handbook.changed(cx);
+                cx.notify();
+            }
+        }));
         let mut panel = Self {
+            handbook,
             store,
             data_root,
             draft: saved.clone(),
@@ -377,7 +389,7 @@ impl DispatchRolesPanel {
         let colors = Colors::new(&self.skin);
         let input_text = rgba(colors.input_text);
         let muted = rgba(colors.palette.muted);
-        for input in self.numbers.iter().chain(&self.roles).chain([&self.search]) {
+        for input in self.numbers.iter().chain(&self.roles).chain([&self.search, &self.handbook.editor, &self.handbook.original]) {
             let placeholder = if *input == self.search {
                 self.text("搜索模型…", "Search models…")
             } else {
@@ -1295,16 +1307,22 @@ impl DispatchRolesPanel {
             |this, _, cx| this.refresh(true, cx),
             cx,
         );
-        div().flex().flex_col().gap(px(3.)).flex_none()
-            .child(div().flex().items_start().justify_between().gap(px(8.)).pr(px(36.))
+        let intro = if self.handbook.open {
+            self.text("派活方和协作者共用这份手册。你可以自由改写全文，约定如何分工、处理分歧和验收。",
+                "Edit the shared instructions for delegation, disagreements and acceptance.")
+        } else {
+            self.text("设置模型和职责。保存后新派活生效，旧任务保留原执行者。协作方式可在「协作手册」中修改。",
+                "Changes apply to new tasks. Existing tasks keep their agent. Edit collaboration rules in Handbook.")
+        };
+        div().flex().flex_col().gap(px(5.)).flex_none()
+            .child(div().flex().items_center().justify_between().gap(px(8.)).pr(px(36.))
                 .child(div().text_size(px(19.)).line_height(px(23.)).font_weight(FontWeight(680.))
                     .child(self.text("派活", "Dispatch")))
-                .child(refresh))
-            .child(Self::label(colors, self.text(
-                "为码头托管会话统一设置各执行者的启停、默认模型、生态位职责与监督策略。保存后立即对新派活生效，正在运行或续跑的旧任务仍沿用原执行者。",
-                "Set agent availability, default models, responsibilities and supervision for Matou-managed sessions. Changes take effect immediately for new dispatches; ongoing or resumed tasks keep their original agent.",
-            )))
-            .when(!feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
+                .child(self.tabs(colors, cx)))
+            .child(div().flex().gap(px(6.)).items_center().justify_between()
+                .child(Self::label(colors, intro).flex_1().min_w_0().whitespace_normal())
+                .when(!self.handbook.open, |el| el.child(refresh)))
+            .when(!self.handbook.open && !feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
     }
 
     fn number_field(&self, index: usize, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -1885,7 +1903,7 @@ impl DispatchRolesPanel {
                         "dispatch-restore",
                         self.action(
                             colors,
-                            self.text("恢复全部默认", "Restore all defaults"),
+                            self.text("恢复本页默认", "Reset this tab"),
                             false,
                         ),
                         &self.restore_focus,
@@ -1955,7 +1973,7 @@ impl Render for DispatchRolesPanel {
                 probe.footer = *footer;
             }
         });
-        root
+        let root = root
             .id("dispatch-unified")
             .flex()
             .flex_col()
@@ -1978,8 +1996,12 @@ impl Render for DispatchRolesPanel {
                 .inset_0()
                 .size_full(),
             )
-            .child(self.header(colors, cx))
-            .child(self.policy(narrow, compact, viewport, colors, cx))
+            .child(self.header(colors, cx));
+        if self.handbook.open {
+            return root.capture_key_down(cx.listener(Self::handbook_key))
+                .child(self.handbook_view(colors, compact, cx));
+        }
+        root.child(self.policy(narrow, compact, viewport, colors, cx))
             .child(
                 div()
                     .id("dispatch-agent-scroll")

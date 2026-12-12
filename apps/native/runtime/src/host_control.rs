@@ -1553,10 +1553,20 @@ impl ControlServer {
                 struct Identified<'a> {
                     caller: Caller,
                     target: &'a Target,
+                    #[serde(rename = "transcriptPath", skip_serializing_if = "Option::is_none")]
+                    transcript_path: Option<PathBuf>,
                 }
                 let target = Selector::SelfTarget.resolve(&targets, &caller)?;
-                serialize_ok(&request.id, Identified { caller, target })
-                    .map(Reply::Ready)
+                let transcript_path = owner.session_transcript_path(&target.session_id);
+                serialize_ok(
+                    &request.id,
+                    Identified {
+                        caller,
+                        target,
+                        transcript_path,
+                    },
+                )
+                .map(Reply::Ready)
             }
             Action::List(scope) => {
                 #[derive(Serialize)]

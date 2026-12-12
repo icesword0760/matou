@@ -4672,7 +4672,8 @@ impl SettingsShell {
                 })
                 .and_then(|store| {
                     let snapshot = store.snapshot().map_err(|error| error.to_string())?;
-                    Ok(cx.new(|cx| DispatchRolesPanel::new(store, snapshot, locale, skin, cx)))
+                    let handbook = store.handbook().map_err(|error| error.to_string())?;
+                    Ok(cx.new(|cx| DispatchRolesPanel::new(store, snapshot, handbook, locale, skin, cx)))
                 }),
         );
         cx.notify();

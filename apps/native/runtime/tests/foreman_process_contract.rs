@@ -160,7 +160,7 @@ printf '%s\n' 'fixture diagnostic' >&2
     );
     assert!(watch.contains("sol → gpt-6.2-sol"));
     assert!(watch.contains("界面操作子代理 → gpt-6.1-terra"));
-    assert!(watch.contains("本轮完成"));
+    assert!(watch.contains("已交付，待验收"));
     assert!(watch.contains("我自己做的决定：无"));
     let state = fixture.state(task);
     assert_eq!(state["status"], "completed");
@@ -186,6 +186,10 @@ printf '%s\n' 'fixture diagnostic' >&2
     assert!(prompt.contains("mt-foreman inbox 示例-codex"));
     assert!(prompt.contains("mt-foreman ask 示例-codex --message \"问题.md\""));
     assert!(prompt.contains("验证旧工作区"));
+    // A fresh session aligns before starting; without a Matou owner there is no transcript to cite.
+    assert!(prompt.contains("开工前先对齐"));
+    assert!(prompt.contains("请升级给用户"));
+    assert!(!prompt.contains("原始记录："));
     assert_eq!(read(fixture.cwd.join("child-env.txt")), "1/codex\n");
     assert!(
         read(state["turns"][0]["files"]["events"].as_str().unwrap())
@@ -204,6 +208,63 @@ printf '%s\n' 'fixture diagnostic' >&2
     let indicator: Value = serde_json::from_str(&read(indicator)).unwrap();
     assert_eq!(indicator["state"], "completed");
     assert!(indicator["label"].as_str().unwrap().contains("快速"));
+    let review = fixture.base.join("验收反馈.md");
+    fs::write(&review, "补一张窄窗口截图").unwrap();
+    let record = |round, verdict, code| {
+        check(
+            fixture
+                .command()
+                .args(["review", task, round, verdict, "--message"])
+                .arg(&review)
+                .output()
+                .unwrap(),
+            code,
+        )
+    };
+    assert!(record("1", "rework", 0).contains("待返工"));
+    // Edit the handbook between rounds, even without a saved roles configuration.
+    let roles = fixture.base.join("dispatch-roles.json");
+    let store = matou_native_core::dispatch_roles::DispatchRolesStore::for_data_root(&fixture.base);
+    let custom = "交付时先列风险。\n本轮请附上验证步骤。";
+    store.save_handbook(custom).unwrap();
+    let guide = || {
+        check(
+            fixture
+                .command()
+                .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+                .arg("guide")
+                .output()
+                .unwrap(),
+            0,
+        )
+    };
+    assert!(guide().contains(custom));
+    assert!(!guide().contains("开工前先对齐"));
+    let watch = check(
+        fixture
+            .command()
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .args(["send", task, "--message"])
+            .arg(&fixture.brief)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let prompt = read(fixture.cwd.join("actual-prompt.txt"));
+    assert!(watch.contains(custom));
+    assert!(prompt.contains(custom));
+    assert!(prompt.contains("补一张窄窗口截图"));
+    record("1", "accept", 1);
+    fs::write(&review, "已核对截图").unwrap();
+    record("2", "accept", 0);
+    assert!(fixture.run(&["watch", task], 0).contains("验收通过"));
+    assert!(prompt.contains("续做"));
+    assert!(!prompt.contains("开工前先对齐"));
+    store
+        .save_handbook(matou_native_core::dispatch_roles::DEFAULT_HANDBOOK)
+        .unwrap();
+    assert!(guide().contains("开工前先对齐"));
+    assert!(!roles.exists());
 }
 
 #[test]
@@ -744,7 +805,7 @@ done
     let watch = check(output, 0);
     assert!(watch.contains("没有动静（网络也没有数据）"));
     assert!(watch.contains("恢复活动：生成中"));
-    assert!(watch.contains("本轮完成"));
+    assert!(watch.contains("已交付，待验收"));
 }
 
 #[test]

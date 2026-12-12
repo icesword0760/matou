@@ -78,7 +78,8 @@ fn with_text(mut command: Command, body: &str) -> Result<Output> {
 fn success(output: Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
@@ -189,7 +190,8 @@ fn reply(body: &[u8], sends: &Sends) -> Result<Vec<u8>> {
     let request: Value = serde_json::from_slice(body)?;
     let result = match request["method"].as_str() {
         Some("host.identify") => {
-            json!({"target": {"ref": "caller-reference", "title": "续跑卡片"}})
+            json!({"target": {"ref": "caller-reference", "title": "续跑卡片"},
+                "transcriptPath": "/fixture/原始 会话.jsonl"})
         }
         Some("host.list") => json!({"targets": [
             {"ref": "owner-reference", "workStatus": "idle"},
@@ -384,6 +386,29 @@ exit /b 0
 "#;
     fs::write(&fixture, script.replace('\n', "\r\n"))?;
     Ok(fixture)
+}
+
+#[test]
+fn start_passes_the_issuing_sessions_transcript_to_the_worker() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut control = ControlFixture::start(root)?;
+    fs::create_dir(root.join("empty-path"))?;
+    fs::write(root.join("brief.md"), "核实需求")?;
+    success(
+        command(root, &["start", "核实", "--model", "gpt-fixture", "--cd"])
+            .arg(root)
+            .arg("--brief")
+            .arg(root.join("brief.md"))
+            .env("CODEX_BIN", fake_agent(root)?)
+            .env("MATOU_CONTROL_ENDPOINT", &control.endpoint)
+            .env("MATOU_CONTROL_TOKEN", "local-fixture-control-token")
+            .output()?,
+    );
+    control.finish()?;
+    let prompt = fs::read_to_string(root.join("任务 Runs/核实/turn-1.prompt.md"))?;
+    assert!(prompt.contains("/fixture/原始 会话.jsonl"));
+    Ok(())
 }
 
 #[test]

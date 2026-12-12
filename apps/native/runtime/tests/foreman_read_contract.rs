@@ -168,7 +168,7 @@ fn commands_work_with_empty_path_and_the_legacy_home_layout() {
         );
     }
 
-    assert!(fixture.invoke(&["guide"], 0).contains("## 派活颗粒度"));
+    assert!(fixture.invoke(&["guide"], 0).contains("什么时候派活"));
     assert!(
         fixture
             .invoke(&["guide", "brief"], 0)
@@ -268,7 +268,7 @@ fn reads_legacy_history_and_owner_notifications_without_rewriting() {
     );
     let watch = fixture.invoke(&["watch", COMPLETED], 0);
     assert!(watch.contains("第 2 轮由 测试调用会话 拉起（所有者处于等待输入，未注入）"));
-    assert!(watch.contains("本轮完成（第 2 轮，用时 1分15秒）"));
+    assert!(watch.contains("已交付，待验收（第 2 轮，用时 1分15秒）"));
     assert!(watch.contains("Codex 回复"));
     assert!(watch.contains("已完成两项夹具检查。"));
     assert_eq!(

@@ -123,7 +123,9 @@ Different coding agents shine at different jobs — let Claude Code plan and ver
 
 Matou builds native dispatch (`mt-foreman`) directly into the runtime with zero external Node scripts required:
 
-- **Unified Settings → Dispatch panel**: Configure **Codex**, **DSH**, and **Antigravity** on a single screen — activation mode (default worker / auto by specialty / on-demand), default model, reasoning effort, specialty notes, and cross-agent delegation rules.
+- **Settings → Dispatch → Agents & models** lets you configure **Codex**, **DSH**, and **Antigravity** on a single screen — activation mode (default worker / auto by specialty / on-demand), default model, reasoning effort, specialty notes, and cross-agent delegation rules.
+- In **Settings → Dispatch → Handbook**, edit the shared instructions for planning, resolving disagreements and reviewing deliveries. Changes apply across projects to new tasks and to active tasks from their next round. You can preview the default or restore it and save without changing models, roles or the standalone skill.
+- **Delivery and review**. The lead checks the result and fills evidence gaps before accepting it. `mt-foreman review` records acceptance, rework, or a pending user decision without calling a model. Follow-up turns include the feedback.
 - **Cross-agent sub-delegation with no artificial concurrency cap**: Optionally allow an executing agent to delegate sub-tasks matching another enabled specialist's niche, and run as many parallel delegated workers as your workflow needs.
 - **Full live visibility**: Every running delegated task appears as a live card in the footer **Agents** popover showing the agent, task name, model, and effort level — with interactive Q&A, resume-from-checkpoint, and completion notifications.
 

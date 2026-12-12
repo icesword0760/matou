@@ -20,12 +20,83 @@ pub(super) fn run(store: &Store, args: &[&str]) -> Result<i32> {
     };
     let directory = store.task_dir(task)?;
     match *command {
+        "review" => review(store, task, &directory, args),
         "inbox" if args.is_empty() => inbox(store, task, &directory),
         "ask" | "answer" | "note" => message(store, task, &directory, command, args),
         "send" | "resume" => resume(store, task, &directory, args),
         "__notify-owner" if args.is_empty() => notify_owner(&directory),
         _ => bail!("无效的 Foreman 邮箱命令"),
     }
+}
+
+// Both runners store acceptance separately so a review never rewrites supervisor state.
+fn verdict_label(verdict: &str) -> Option<&'static str> {
+    match verdict {
+        "accept" => Some("验收通过"),
+        "rework" => Some("待返工"),
+        "decision" => Some("待用户决策"),
+        _ => None,
+    }
+}
+
+pub(super) fn last_review(directory: &Path, state: &Value) -> Option<Value> {
+    let round = super::turns(state).last()?["n"].as_u64()?;
+    let value = read_json(&mailbox_path(
+        directory,
+        "reviews",
+        &format!("turn-{round}"),
+    ))
+    .ok()?;
+    verdict_label(value["verdict"].as_str()?)?;
+    (value["round"] == round && value["text"].is_string()).then_some(value)
+}
+
+pub(super) fn review_text(review: &Value) -> String {
+    let label = review["verdict"]
+        .as_str()
+        .and_then(verdict_label)
+        .unwrap_or_default();
+    format!("{label}\n{}", review["text"].as_str().unwrap_or_default())
+}
+
+fn review(store: &Store, task: &str, dir: &Path, args: &[&str]) -> Result<i32> {
+    let [round, verdict, options @ ..] = args else {
+        bail!("{}", super::USAGE)
+    };
+    let round: u64 = round.parse().context("无效的交付轮次")?;
+    ensure!(
+        round > 0 && verdict_label(verdict).is_some(),
+        "{}",
+        super::USAGE
+    );
+    let file = match options {
+        [] => None,
+        ["--message", path] => Some(Path::new(path)),
+        _ => bail!("{}", super::USAGE),
+    };
+    let text = read_prompt(file)?;
+    with_lock(dir, || {
+        let state = store.load(task)?;
+        ensure!(
+            state["status"] == "completed"
+                && super::turns(&state)
+                    .last()
+                    .is_some_and(|last| last["n"] == round),
+            "请核对最新已交付轮次，不能验收运行中、失败或过期的交付"
+        );
+        ensure!(
+            last_review(dir, &state).is_none_or(|prior| prior["verdict"] == "decision"),
+            "该轮已有验收结论"
+        );
+        let review =
+            json!({"round":round, "verdict":verdict, "text":text.trim(), "createdAt":timestamp()});
+        write_json(
+            &mailbox_path(dir, "reviews", &format!("turn-{round}")),
+            &review,
+        )?;
+        println!("第 {round} 轮 · {}", review_text(&review));
+        Ok(0)
+    })
 }
 
 fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<i32> {
@@ -362,7 +433,7 @@ fn wait_for_answer(directory: &Path, n: u64, minutes: f64) -> Result<i32> {
             if started.elapsed() >= until {
                 write_json(&outcome, &json!({"status": "timedout"}))?;
                 println!(
-                    "等了 {minutes} 分钟没有收到回答。\n涉及产品范围、用户可见取舍、删除数据或不可逆操作时，请停下并在最终回复列出这个问题。其他问题按提问时的倾向处理，之后用 inbox 查看迟到的回答。"
+                    "等了 {minutes} 分钟没有收到回答。\n需要授权的操作请停下等待，其他问题按本轮协作手册处理。用 inbox 查看迟到的回答。"
                 );
                 return Ok(true);
             }
@@ -405,7 +476,14 @@ pub(super) fn identify() -> Option<Value> {
     let target = &value["target"];
     let reference = target["ref"].as_str().filter(|value| !value.is_empty())?;
     let title = target["title"].as_str()?;
-    Some(json!({"ref": reference, "title": title}))
+    let mut owner = json!({"ref": reference, "title": title});
+    if let Some(path) = value["transcriptPath"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+    {
+        owner["transcriptPath"] = json!(path);
+    }
+    Some(owner)
 }
 
 pub(super) fn notify_started(directory: &Path, state: &mut Value, round: u64) {

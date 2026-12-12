@@ -284,6 +284,11 @@ impl RenameInput {
         cx.notify();
     }
 
+    pub(crate) fn replace_document(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace(0..self.text.len(), text, false, cx);
+        self.move_to(0, false, cx);
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.replace(0..self.text.len(), "", false, cx);
     }
