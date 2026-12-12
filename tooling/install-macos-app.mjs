@@ -143,7 +143,7 @@ async function restoreBundle(path, original, archive, staging, run) {
   await rename(restored, path)
 }
 
-export async function installMacosApp({ source, destination, backups, run = runCommand }) {
+export async function installMacosApp({ source, destination, backups, skipBackup = false, run = runCommand }) {
   if (!isAbsolute(source) || !source.endsWith('.app') || !await bundleStat(source)) {
     throw new Error('请通过 --source 指定存在的 .app 绝对路径。')
   }
@@ -176,7 +176,7 @@ export async function installMacosApp({ source, destination, backups, run = runC
     await run('/usr/bin/ditto', [canonicalSource, stagedApp])
     await verifyInstallSource(stagedApp, run)
     if (originalRequirement) await checkRequirement(stagedApp, originalRequirement, run)
-    if (original) archive = await archiveBundle(canonicalTarget, backups, run)
+    if (original && !skipBackup) archive = await archiveBundle(canonicalTarget, backups, run)
 
     if (!sameBundle(original, await bundleStat(canonicalTarget))) {
       throw new Error(`${canonicalTarget} 在安装期间已变化。`)
@@ -189,6 +189,9 @@ export async function installMacosApp({ source, destination, backups, run = runC
     await rename(stagedApp, canonicalTarget)
     return { archive }
   } catch (error) {
+    if (originalChanged && !archive) {
+      throw new Error(`${error.message}\n本次未备份旧版，无法自动恢复。请从 ${canonicalSource} 重新安装。`, { cause: error })
+    }
     if (originalChanged) {
       try {
         await restoreBundle(canonicalTarget, original, archive, staging, run)
@@ -209,16 +212,20 @@ export async function installMacosApp({ source, destination, backups, run = runC
 }
 
 async function main(args) {
+  const usage = '用法：pnpm install:mac [--source /absolute/path/to/码头.app] [--no-backup]'
   if (args.length === 1 && args[0] === '--help') {
-    console.log('用法：pnpm install:mac [--source /absolute/path/to/码头.app]')
+    console.log(usage)
     return
   }
+  const skipBackup = args.includes('--no-backup')
+  if (skipBackup) args = args.filter(arg => arg !== '--no-backup')
   if (args.length !== 0 && (args.length !== 2 || args[0] !== '--source' || !isAbsolute(args[1]))) {
-    throw new Error('用法：pnpm install:mac [--source /absolute/path/to/码头.app]')
+    throw new Error(usage)
   }
   if (process.platform !== 'darwin') throw new Error('此安装命令仅支持 macOS。')
   const { archive } = await installMacosApp({
     source: args[1] ?? defaultSource,
+    skipBackup,
     destination: target,
     backups: join(homedir(), '.matou', 'backups')
   })

@@ -250,7 +250,7 @@ Use `--target x86_64-apple-darwin` on Intel Macs, or `python` with `x86_64-pc-wi
 | `pnpm router:build` | Build the patched Go model router sidecar |
 | `pnpm package:mac` | Package signed macOS DMG and ZIP releases |
 | `pnpm package:win --model-router <dir>` | Build Windows x64 / ARM64 installer or portable ZIP |
-| `pnpm install:mac --source <abs-path.app>` | Safely update `/Applications/码头.app` after quitting Matou |
+| `pnpm install:mac --source <abs-path.app> [--no-backup]` | Update `/Applications/码头.app` after quitting Matou. Use `--no-backup` to skip the old ZIP and automatic rollback |
 
 See the [release guide](docs/release/cloud-updates.md) for signing and update feed configuration.
 

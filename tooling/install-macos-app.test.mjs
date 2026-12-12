@@ -118,7 +118,7 @@ async function fixture(t, { currentSignature = signature, processScan = () => ''
   }
 
   return {
-    install: () => installMacosApp({ source, destination, backups, run }),
+    install: (options = {}) => installMacosApp({ source, destination, backups, run, ...options }),
     contents: () => contents(destination),
     applications, source, destination, archives, requirements
   }
@@ -142,6 +142,15 @@ test('upgrades the existing ad-hoc installation and leaves a zip backup', async 
   assert.equal(await app.contents(), 'new')
   assert.equal(app.archives.get(archive), 'original')
   assert.deepEqual(await readdir(app.applications), [basename(app.destination)])
+})
+
+test('explicit no-backup install keeps signature checks and creates no archive', async t => {
+  const app = await fixture(t)
+  const { archive } = await app.install({ skipBackup: true })
+  assert.equal(archive, undefined)
+  assert.equal(app.archives.size, 0)
+  assert.equal(await app.contents(), 'new')
+  assert.ok(app.requirements.some(args => args[2] === `=${designatedRequirement}` && args.at(-1) !== app.destination))
 })
 
 test('restores the original path and keeps the backup if replacement fails after removal', async t => {

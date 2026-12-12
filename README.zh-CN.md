@@ -250,7 +250,7 @@ Intel Mac 使用 `--target x86_64-apple-darwin`；Windows 使用 `python`，按�
 | `pnpm router:build` | 构建本地补丁版模型路由 sidecar |
 | `pnpm package:mac` | 打包带签名的 macOS DMG 与 ZIP |
 | `pnpm package:win --model-router <目录>` | 构建 Windows x64 / ARM64 安装包或便携 ZIP |
-| `pnpm install:mac --source <绝对路径.app>` | 退出码头后，用签名 `.app` 安全更新本机 `/Applications/码头.app` |
+| `pnpm install:mac --source <绝对路径.app> [--no-backup]` | 退出码头后更新本机 `/Applications/码头.app`。加 `--no-backup` 跳过旧版 ZIP，替换失败时无法自动恢复旧版 |
 
 发版签名与更新源配置详见 [发版手册](docs/release/cloud-updates.md)。
 
