@@ -21,7 +21,10 @@ use crate::{
     model_windows::{catalog_model_metadata, known_context_window, without_context_suffix},
     provider_config::custom_context_window,
     pty::{CALLER_SESSION_MARKERS, LaunchProfile, ShellLaunch, get_var, remove_var, set_var},
-    sessions::{ClaudeRoleLaunchPreferences, current_interface_locale, read_locale_preference},
+    sessions::{
+        ClaudeRoleLaunchPreferences, InterfaceLocale, current_interface_locale,
+        read_locale_preference,
+    },
 };
 
 mod official_oauth;
@@ -1352,24 +1355,26 @@ impl ClaudeGatewayProjection {
         serde_json::json!(projected)
     }
 
-    pub fn model_picker(&self) -> Option<Value> {
+    pub fn model_picker(&self, locale: InterfaceLocale) -> Option<Value> {
         if !self.has_role_assignments {
             return None;
         }
         let options: [Value; ROLES.len()] = std::array::from_fn(|index| {
             let role = ROLES[index];
-            let label = CLAUDE_ROLE_LABELS[index];
-            let model = self.display_model(index);
-            let provider_id = self
-                .role_target(index)
-                .map_or(self.source_provider_id.as_str(), |target| {
-                    &target.provider_id
-                });
-            serde_json::json!({
-                "model": role,
-                "label": format!("{label} · {model}"),
-                "description": provider_id,
-            })
+            let target = self.role_target(index);
+            // A missing provider name is stored as its ID upstream.
+            let provider = target
+                .filter(|t| t.provider_name.trim() != t.provider_id)
+                .map_or("", |t| t.provider_name.as_str());
+            let (label, description) = role_picker_text(
+                CLAUDE_ROLE_LABELS[index],
+                target.and_then(|t| t.display_name.as_deref()),
+                self.display_model(index),
+                provider,
+                target.and_then(|t| t.context_window),
+                locale,
+            );
+            json!({"model": role, "label": label, "description": description})
         });
         Some(serde_json::json!({
             "replaceBuiltInOptions": true,
@@ -1554,6 +1559,48 @@ fn clean_hud_model_name(raw: &str) -> Option<&str> {
     let plain = without_context_suffix(raw.trim());
     let cleaned = strip_internal_model_prefix(plain).unwrap_or(plain).trim();
     (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub fn format_role_window(window: u64) -> String {
+    if window >= 1_000_000 {
+        format!("{}M", window as f64 / 1_000_000.0)
+    } else {
+        format!("{}K", window as f64 / 1000.0)
+    }
+}
+
+pub fn role_picker_text(
+    role: &str,
+    display_name: Option<&str>,
+    model: &str,
+    provider: &str,
+    window: Option<u64>,
+    locale: InterfaceLocale,
+) -> (String, String) {
+    fn readable(value: &str) -> bool {
+        !value.is_empty()
+            && !value.contains(['\r', '\n', '\0'])
+            && uuid::Uuid::parse_str(value).is_err()
+    }
+
+    let model = clean_hud_model_name(model).filter(|v| readable(v));
+    let name = display_name
+        .and_then(clean_hud_model_name)
+        .filter(|v| readable(v))
+        .or(model)
+        .unwrap_or(role);
+    let suffix = locale.text("（启动时）", " (at launch)");
+    let window = window.filter(|n| *n > 0).map(format_role_window);
+    let description = [
+        Some(provider.trim()).filter(|v| readable(v)),
+        model,
+        window.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    (format!("{role} · {name}{suffix}"), description)
 }
 
 fn hud_role_alias(model: &str) -> Option<usize> {
@@ -4949,6 +4996,63 @@ mod tests {
                 gateway.resolve_hud_model(Some("matou-role/opus"), Some("Opus")),
                 Some("Mt-Opus/Gemini 4 Neon (High)".into())
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn role_picker_shows_launch_assignments_without_internal_ids() -> Result<()> {
+        let id = "cd3d49e8-4139-44d0-b422-a5a6dbb268e3";
+        let provider: Provider = serde_json::from_value(json!({
+            "id": id, "apiKey": "fixture", "endpoint": "https://example.invalid",
+            "model": "gpt-6.3-astra"
+        }))?;
+        let mut plan = api_projection(&json!({}), &provider);
+        plan.has_role_assignments = true;
+        let target = |name, model: &str, metadata: Value| {
+            gateway_target(
+                gateway_connection(&provider).unwrap(),
+                &provider,
+                name,
+                model,
+                Some(&metadata),
+                None,
+                None,
+            )
+        };
+        plan.roles[0] = target(
+            "ChatGPT",
+            "matou-chatgpt/gpt-6.3-astra",
+            json!({"displayName":"  GPT-6.3-Astra  ", "contextWindow":272000, "maxContextWindow":872000}),
+        );
+        plan.roles[2] = target(
+            "opencode",
+            "deepseek-v4.1-flash",
+            json!({"displayName":"  ", "resolvedModel":"matou-antigravity/deepseek-v4.1-flash[1m]"}),
+        );
+        plan.roles[3] = target(id, "matou-api/fast", json!({"contextWindow":1000000}));
+        let mut preferences = ClaudeRoleLaunchPreferences::default();
+        preferences
+            .context_windows
+            .insert(id.into(), json!("maximum"));
+        plan.apply_context_preferences(&json!({}), &preferences);
+        for (locale, suffix) in [
+            (InterfaceLocale::Chinese, "（启动时）"),
+            (InterfaceLocale::English, " (at launch)"),
+        ] {
+            let menu = plan.model_picker(locale).unwrap();
+            println!("{} {menu}", locale.value());
+            let options = &menu["options"];
+            assert_eq!(options[0]["label"], format!("Opus · GPT-6.3-Astra{suffix}"));
+            assert_eq!(options[0]["description"], "ChatGPT · gpt-6.3-astra · 872K");
+            assert_eq!(
+                options[2]["label"],
+                format!("Sonnet · deepseek-v4.1-flash{suffix}")
+            );
+            assert_eq!(options[2]["description"], "opencode · deepseek-v4.1-flash");
+            assert_eq!(options[3]["description"], "fast · 1M");
+            assert!(!menu.to_string().contains(id));
+            assert!(!menu.to_string().contains("matou-"));
         }
         Ok(())
     }

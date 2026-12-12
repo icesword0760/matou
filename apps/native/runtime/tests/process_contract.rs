@@ -4062,6 +4062,7 @@ fn start_fresh_uses_the_queued_assignment_or_the_active_provider() -> Result<()>
         seed.ready()?;
         seed.send(Command::Shutdown)?;
         seed.closed()?;
+        fs::write(seed.data.join("locale.json"), r#"{"preference":"zh-CN"}"#)?;
         let (status, stderr) = seed.wait()?;
         ensure!(status.success(), "seed runtime shutdown: {stderr}");
         let mut providers = vec![json!({
@@ -4202,7 +4203,7 @@ exec /bin/sleep 60
             );
             assert_eq!(
                 settings["modelPicker"]["options"][0]["label"],
-                "Opus · next-opus"
+                "Opus · next-opus（启动时）"
             );
             assert!(
                 settings["env"]["ANTHROPIC_BASE_URL"]
@@ -6264,6 +6265,7 @@ fn assigned_claude_gateway_changes_target_without_restarting_the_cli() -> Result
     seed.ready()?;
     seed.send(Command::Shutdown)?;
     seed.closed()?;
+    fs::write(seed.data.join("locale.json"), r#"{"preference":"en"}"#)?;
     assert!(seed.wait()?.0.success());
 
     let provider = |id, endpoint, key| {
@@ -6338,7 +6340,7 @@ done
     let model_picker = serde_json::to_string(&settings["modelPicker"])?;
     assert_eq!(
         model_picker,
-        r#"{"replaceBuiltInOptions":true,"options":[{"model":"opus","label":"Opus · shared-model","description":"a"},{"model":"fable","label":"Fable · shared-model","description":"a"},{"model":"sonnet","label":"Sonnet · shared-model","description":"b"},{"model":"haiku","label":"Haiku · upstream-haiku","description":"a"}]}"#
+        r#"{"replaceBuiltInOptions":true,"options":[{"model":"opus","label":"Opus · shared-model (at launch)","description":"Fixture provider a · shared-model"},{"model":"fable","label":"Fable · shared-model (at launch)","description":"Fixture provider a · shared-model"},{"model":"sonnet","label":"Sonnet · shared-model (at launch)","description":"Fixture provider b · shared-model"},{"model":"haiku","label":"Haiku · upstream-haiku (at launch)","description":"Fixture provider a · upstream-haiku"}]}"#
     );
     println!("modelPicker from the live CLI settings file = {model_picker}");
     post_claude_identity(

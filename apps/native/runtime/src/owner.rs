@@ -5087,6 +5087,9 @@ impl ShellOwner {
                 let plan = Arc::new(plan);
                 let context = Arc::new(Mutex::new(hud.context_usage()));
                 let read_context = Arc::clone(&context);
+                let locale = sessions::current_interface_locale(sessions::read_locale_preference(
+                    &options.launch.data_root,
+                ));
                 let listener = Gateway::start_with_context(
                     Arc::clone(&plan),
                     refresh.map(|context| (context, options.launch.data_root.clone())),
@@ -5095,16 +5098,14 @@ impl ShellOwner {
                     })),
                     subscriptions,
                     Arc::clone(&self.blocked_gateway_families),
-                    sessions::current_interface_locale(sessions::read_locale_preference(
-                        &options.launch.data_root,
-                    )),
+                    locale,
                     ProxyEnvironment::capture(&options.launch.inherited_env, &options.launch.env),
                 )?;
                 gateway_context = Some(context);
                 let env = plan.project_environment(&mut options.launch, listener.base_url());
                 secrets.push(listener.base_url().to_owned());
                 gateway = Some(listener);
-                Some((env, plan.model_picker(), subscription_settings))
+                Some((env, plan.model_picker(locale), subscription_settings))
             } else {
                 None
             };

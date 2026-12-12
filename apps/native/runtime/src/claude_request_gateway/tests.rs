@@ -1819,7 +1819,11 @@ fn gateway_effort_only_uses_the_source_and_rewrites_messages_not_counts() -> Res
     );
     assert!(environment.get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
     assert_eq!(environment["NO_PROXY"], "127.0.0.1,localhost");
-    assert!(projection.model_picker().is_none());
+    assert!(
+        projection
+            .model_picker(InterfaceLocale::default())
+            .is_none()
+    );
     assert_eq!(plan.launch.argv, ["--model", "literal"]);
 
     let literal = br#"{"model":"unmatched","output_config":{"effort":"low"}}"#;

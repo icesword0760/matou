@@ -815,8 +815,10 @@ impl SubscriptionService {
             let id = account.row.model_mapping[role].as_str()?;
             models.iter().find(|model| model.id == id)
         };
+        let locale = current_interface_locale(read_locale_preference(&self.root));
         let project = |window| {
             subscription_launch::build_launch(LaunchInput {
+                locale,
                 provider: account.provider,
                 provider_name: &account.row.name,
                 router_url: &account.connection.base_url(),
