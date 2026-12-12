@@ -8,7 +8,8 @@ use super::{
 };
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
-use matou_native_core::dispatch_model_catalog::DispatchModelCatalog;
+use matou_native_core::dispatch_model_catalog::{DispatchModelCatalog, dsh};
+use matou_native_core::dispatch_roles::DSH_PROVIDER_EFFORTS;
 use matou_native_core::dispatch_roles::{
     CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRoleMode, DispatchRolesConfig,
     agy_effort_suffix, effort_is_fixed, effort_label_zh,
@@ -309,10 +310,10 @@ fn role_options(
             if !role.model.trim().is_empty() {
                 options.insert("model".into(), json!(role.model.trim()));
             }
-            let efforts = if agent == "dsh" {
-                ["off", "low", "high", "max"]
+            let efforts: &[&str] = if agent == "dsh" {
+                &DSH_PROVIDER_EFFORTS
             } else {
-                ["low", "medium", "high", "xhigh"]
+                &["low", "medium", "high", "xhigh"]
             };
             if efforts.contains(&role.effort.as_str())
                 || agent == "codex" && role.effort == "minimal"
@@ -1010,15 +1011,9 @@ fn configure_dsh(dir: &Path, options: &mut Value) -> Result<()> {
     }
     .to_owned();
     let effort = required_str(options, "effort")?;
-    ensure!(
-        ["off", "low", "high", "max"].contains(&effort),
-        "DSH --effort must be off, low, high or max"
-    );
-    let document = format!(
-        "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: {}\n    reasoningEffort: {}\n- id: bash-sandbox\n  config:\n    timeoutMs: 1800000\n",
-        json!(model),
-        json!(effort)
-    );
+    ensure!(DSH_PROVIDER_EFFORTS.contains(&effort), "Invalid DSH effort");
+    let mut document = dsh::task_patch(&model, effort)?;
+    document.push_str("- id: bash-sandbox\n  config:\n    timeoutMs: 1800000\n");
     fs::write(dsh_patch(dir), document)?;
     options["model"] = json!(model);
     options.as_object_mut().unwrap().remove("modelRequest");

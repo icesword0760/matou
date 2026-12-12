@@ -16,7 +16,9 @@ portable-pty = "=0.9.0"
 rusqlite = { version = "=0.42.0", features = ["bundled", "backup", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
+tempfile = "3"
 url = "=2.5.8"
 uuid = { version = "=1.29.2", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -26,6 +28,3 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
-
-[dev-dependencies]
-tempfile = "3"

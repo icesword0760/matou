@@ -593,16 +593,12 @@ impl DispatchRolesPanel {
                     this.last_resolution = ForemanModelResolution::load(&this.data_root);
                     this.refreshing = false;
                     this.refresh_status = show_feedback.then_some(
-                        match (
-                            result.codex_updated,
-                            result.agy_updated,
-                            result.cache_error.is_some(),
-                        ) {
-                            (false, false, _) => "failed",
-                            (_, _, true) => "cache",
-                            (true, true, false) => "ok",
-                            (true, false, false) => "codex",
-                            (false, true, false) => "agy",
+                        match (result.codex_updated, result.agy_updated, result.dsh_updated) {
+                            (false, false, false) => "failed",
+                            _ if result.cache_error.is_some() => "cache",
+                            (true, true, true) => "ok",
+                            (_, _, false) => "dsh-failed",
+                            _ => "partial",
                         },
                     );
                     if let Some(menu) = &mut this.menu {
@@ -766,7 +762,11 @@ impl DispatchRolesPanel {
                 options.extend(entries.iter().map(|entry| ChoiceItem {
                     value: entry.value.clone(),
                     label: self.model_label(&entry.value, &entry.label_for_effort(&agent.effort)),
-                    group: self.group_label(&entry.group),
+                    group: if agent.id == "dsh" {
+                        entry.group.clone()
+                    } else {
+                        self.group_label(&entry.group)
+                    },
                 }));
                 options
             }
@@ -1338,13 +1338,13 @@ impl DispatchRolesPanel {
                 "Updated available results. Could not write the cache.",
             ),
             Some("ok") => self.text("已刷新本机模型", "Local models refreshed"),
-            Some("codex") => self.text(
-                "Codex 已刷新，反重力沿用已有目录",
-                "Codex refreshed. Kept the Antigravity catalog.",
+            Some("dsh-failed") => self.text(
+                "部分刷新成功，DSH 沿用已有目录",
+                "Partial refresh. Kept the DSH catalog.",
             ),
-            Some("agy") => self.text(
-                "反重力已刷新，Codex 沿用已有目录",
-                "Antigravity refreshed. Kept the Codex catalog.",
+            Some("partial") => self.text(
+                "DSH 已刷新，其他未能读取的目录保持不变",
+                "DSH refreshed. Unavailable catalogs were kept.",
             ),
             _ => "",
         };

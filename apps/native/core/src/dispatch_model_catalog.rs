@@ -1,5 +1,6 @@
 //! Local dispatch model discovery, with independent last-known catalogs per provider.
 
+pub mod dsh;
 pub mod foreman;
 use std::{
     borrow::Cow,
@@ -92,7 +93,7 @@ pub struct DispatchModelCatalog {
     cli_sources: BTreeMap<String, String>,
     codex: Vec<DispatchModel>,
     agy: Vec<DispatchModel>,
-    #[serde(skip, default = "dsh_models")]
+    #[serde(default = "dsh_models")]
     dsh: Vec<DispatchModel>,
 }
 
@@ -105,7 +106,7 @@ fn dsh_models() -> Vec<DispatchModel> {
         ("deepseek-v4-pro", "DeepSeek-V4-Pro（deepseek-v4-pro）"),
     ]
     .into_iter()
-    .map(|(id, label)| model("", id, label, &DSH_EFFORTS))
+    .map(|(id, label)| model("DeepSeek", id, label, &DSH_EFFORTS))
     .collect()
 }
 
@@ -207,12 +208,14 @@ impl DispatchModelCatalog {
         }
         let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         let cwd = std::env::current_dir().unwrap_or_default();
-        [AgentCli::Codex, AgentCli::Agy].into_iter().any(|cli| {
-            resolve_cli(cli, &cwd, &mut env.clone())
-                .ok()
-                .and_then(|path| executable_id(&path))
-                .is_some_and(|id| self.cli_sources.get(cli.names().0) != Some(&id))
-        })
+        [AgentCli::Codex, AgentCli::Agy, AgentCli::Dsh]
+            .into_iter()
+            .any(|cli| {
+                resolve_cli(cli, &cwd, &mut env.clone())
+                    .ok()
+                    .and_then(|path| executable_id(&path))
+                    .is_some_and(|id| self.cli_sources.get(cli.names().0) != Some(&id))
+            })
     }
 }
 
@@ -221,6 +224,7 @@ pub struct DispatchModelRefresh {
     pub catalog: DispatchModelCatalog,
     pub codex_updated: bool,
     pub agy_updated: bool,
+    pub dsh_updated: bool,
     pub cache_error: Option<io::Error>,
 }
 
@@ -230,7 +234,8 @@ pub fn probe_local_cli_models(data_root: &Path) -> DispatchModelRefresh {
     let _probe = PROBE.lock().unwrap_or_else(|error| error.into_inner());
     let environment = std::env::vars_os().collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| data_root.to_path_buf());
-    let (codex, agy) = thread::scope(|scope| {
+    let (codex, agy, dsh) = thread::scope(|scope| {
+        let dsh = scope.spawn(|| dsh::probe(&environment));
         let codex = scope.spawn(|| {
             run_cli(AgentCli::Codex, &["debug", "models"], &cwd, &environment)
                 .ok()
@@ -241,9 +246,13 @@ pub fn probe_local_cli_models(data_root: &Path) -> DispatchModelRefresh {
                 .ok()
                 .and_then(|(out, id)| Some((parse_agy(&out)?, id)))
         });
-        (codex.join().ok().flatten(), agy.join().ok().flatten())
+        (
+            codex.join().ok().flatten(),
+            agy.join().ok().flatten(),
+            dsh.join().ok().flatten(),
+        )
     });
-    merge_probe(data_root, codex, agy)
+    merge_probe(data_root, codex, agy, dsh)
 }
 
 fn epoch_seconds() -> u64 {
@@ -259,13 +268,16 @@ fn merge_probe(
     data_root: &Path,
     codex: Option<ProbedModels>,
     agy: Option<ProbedModels>,
+    dsh: Option<ProbedModels>,
 ) -> DispatchModelRefresh {
     let mut catalog = DispatchModelCatalog::load(data_root);
     let codex_updated = codex.is_some();
     let agy_updated = agy.is_some();
+    let dsh_updated = dsh.is_some();
     for (name, result, target) in [
         ("codex", codex, &mut catalog.codex),
         ("agy", agy, &mut catalog.agy),
+        ("dsh", dsh, &mut catalog.dsh),
     ] {
         if let Some((models, id)) = result {
             *target = models;
@@ -275,7 +287,7 @@ fn merge_probe(
             }
         }
     }
-    let cache_error = if codex_updated || agy_updated {
+    let cache_error = if codex_updated || agy_updated || dsh_updated {
         catalog.refreshed_at = epoch_seconds();
         write_dispatch_json(&data_root.join(CATALOG_FILENAME), &catalog).err()
     } else {
@@ -285,6 +297,7 @@ fn merge_probe(
         catalog,
         codex_updated,
         agy_updated,
+        dsh_updated,
         cache_error,
     }
 }
@@ -655,6 +668,7 @@ mod tests {
             root.path(),
             None,
             Some((agy.clone(), Some("agy-id".into()))),
+            Some((vec![model("go", "go/flash", "Go Flash", &["high"])], None)),
         );
         assert_eq!(first.catalog.models("codex").len(), 15);
         let codex = vec![model(
@@ -667,6 +681,7 @@ mod tests {
             root.path(),
             Some((codex.clone(), Some("codex-id".into()))),
             None,
+            None,
         );
         assert!(second.codex_updated && !second.agy_updated);
         assert!(second.cache_error.is_none());
@@ -675,6 +690,6 @@ mod tests {
         assert_eq!(cached.models("codex"), codex);
         assert_eq!(cached.cli_sources["agy"], "agy-id");
         assert_eq!(cached.cli_sources["codex"], "codex-id");
-        assert_eq!(cached.models("dsh").len(), 2);
+        assert_eq!(cached.models("dsh")[0].value, "go/flash");
     }
 }

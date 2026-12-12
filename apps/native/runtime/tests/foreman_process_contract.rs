@@ -566,6 +566,59 @@ fn assert_codex_speed(fixture: &Fixture, task: &str, tier: &str, label: &str) {
 }
 
 #[test]
+fn dsh_uses_selected_provider_from_desktop_without_copying_credentials() {
+    let fixture = Fixture::new(
+        r#"
+printf '%s\n' '{"type":"final","reason":{"kind":"completed"},"text":"ok"}'
+"#,
+    );
+    let profile = fixture.base.join(".dsh/profiles/desktop");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("cordis.patch.yml"),
+        "- id: llm-pi-ai\n  config:\n    providers:\n      opencode-go: {apiKeyEnv: OPENCODE_GO_API_KEY}\n").unwrap();
+    let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+    config.agents[1].enabled = true;
+    config.agents[1].model = "opencode-go/example-model".into();
+    config.agents[1].effort = "medium".into();
+    let roles = fixture.base.join("dispatch-roles.json");
+    fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+    check(
+        fixture
+            .start("go-task", &["--agent", "dsh"])
+            .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+            .env("OPENCODE_GO_API_KEY", "private-fixture-value")
+            .output()
+            .unwrap(),
+        0,
+    );
+    let patch = read(fixture.runs.join("go-task/dsh.patch.yml"));
+    assert!(patch.contains(r#"provider: "opencode-go""#));
+    assert!(patch.contains(r#"model: "example-model""#));
+    assert!(patch.contains(r#"reasoningEffort: "medium""#));
+    assert!(patch.contains("OPENCODE_GO_API_KEY"));
+    assert!(!patch.contains("private-fixture-value"));
+    assert_eq!(
+        fixture.state("go-task")["options"]["model"],
+        config.agents[1].model
+    );
+
+    fs::write(profile.join("cordis.patch.yml"), "[]").unwrap();
+    let output = fixture
+        .start("removed", &["--agent", "dsh"])
+        .env("MATOU_FOREMAN_ROLES_FILE", roles)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        fixture
+            .state("removed")
+            .to_string()
+            .contains("提供商已不可用")
+    );
+    assert!(!fixture.runs.join("removed/dsh.patch.yml").exists());
+}
+
+#[test]
 fn dsh_retries_a_transient_error_and_passes_the_thread_to_the_next_worker() {
     let fixture = Fixture::new(
         r#"

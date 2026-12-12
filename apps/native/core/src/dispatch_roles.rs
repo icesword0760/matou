@@ -53,10 +53,11 @@ pub const CODEX_MODELS: [&str; 5] = ["sol", "best", "astra", "terra", "luna"];
 pub const CODEX_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 pub const CODEX_SPEEDS: [&str; 3] = ["default", "fast", "ultrafast"];
 
-pub const DSH_MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-pro"];
+pub const DSH_PROVIDER_EFFORTS: [&str; 8] = [
+    "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 pub const DSH_EFFORTS: [&str; 4] = ["off", "low", "high", "max"];
 
-pub const AGY_MODELS: [&str; 4] = ["gemini-pro-orchestrator", "hydrogen", "argon", "carbon"];
 pub const AGY_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,23 +230,15 @@ pub fn effort_is_fixed(id: &str, model: &str) -> bool {
     id == "agy" && model.to_ascii_lowercase().contains("orchestrator")
 }
 
-fn valid_model(id: &str, value: &str) -> bool {
+fn valid_model(value: &str) -> bool {
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_whitespace) {
-        return false;
-    }
-    match id {
-        "codex" => CODEX_MODELS.contains(&trimmed) || !trimmed.is_empty(),
-        "dsh" => DSH_MODELS.contains(&trimmed) || !trimmed.is_empty(),
-        "agy" => AGY_MODELS.contains(&trimmed) || !trimmed.is_empty(),
-        _ => true,
-    }
+    !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_whitespace)
 }
 
 fn valid_effort(id: &str, value: &str) -> bool {
     match id {
         "codex" => CODEX_EFFORTS.contains(&value) || ["none", "minimal", "max"].contains(&value),
-        "dsh" => DSH_EFFORTS.contains(&value),
+        "dsh" => DSH_PROVIDER_EFFORTS.contains(&value),
         "agy" => AGY_EFFORTS.contains(&value),
         _ => !value.is_empty(),
     }
@@ -267,7 +260,7 @@ fn normalize_config(mut input: DispatchRolesConfig) -> DispatchRolesConfig {
             .iter()
             .find(|candidate| candidate.id == default_agent.id)
         {
-            let model = if valid_model(&default_agent.id, &existing.model) {
+            let model = if valid_model(&existing.model) {
                 existing.model.trim().to_owned()
             } else {
                 default_agent.model
