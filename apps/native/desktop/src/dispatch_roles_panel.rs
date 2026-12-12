@@ -1,6 +1,16 @@
 //! Unified Matou-local dispatch settings and the live Foreman instruction preview.
 
 mod handbook;
+mod guides;
+
+use guides::Topic;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Agents,
+    Document(DispatchDocument),
+    Guide(Topic),
+}
 
 use std::{
     sync::Arc,
@@ -233,10 +243,11 @@ impl Colors {
 
 pub struct DispatchRolesPanel {
     documents: [handbook::Editor; 5],
-    active_document: Option<DispatchDocument>,
+    page: Page,
+    reader: Option<Entity<RenameInput>>,
     last_template: DispatchDocument,
     last_rule: DispatchDocument,
-    document_tabs: [FocusHandle; 8],
+    document_tabs: [FocusHandle; 14],
     attachments_focus: FocusHandle,
     show_attachments: bool,
     store: Rc<DispatchRolesStore>,
@@ -339,7 +350,8 @@ impl DispatchRolesPanel {
         });
         let mut panel = Self {
             documents,
-            active_document: None,
+            page: Page::Agents,
+            reader: None,
             last_template: DispatchDocument::Brief,
             last_rule: DispatchDocument::Handbook,
             attachments_focus: cx.focus_handle().tab_stop(true),
@@ -404,7 +416,7 @@ impl DispatchRolesPanel {
         let colors = Colors::new(&self.skin);
         let input_text = rgba(colors.input_text);
         let muted = rgba(colors.palette.muted);
-        for input in self.numbers.iter().chain(&self.roles).chain([&self.search])
+        for input in self.numbers.iter().chain(&self.roles).chain([&self.search]).chain(&self.reader)
             .chain(self.documents.iter().flat_map(|doc| [&doc.editor, &doc.original])) {
             let placeholder = if *input == self.search {
                 self.text("搜索模型…", "Search models…")
@@ -1323,31 +1335,33 @@ impl DispatchRolesPanel {
             |this, _, cx| this.refresh(true, cx),
             cx,
         );
-        let intro = match self.active_document {
-            Some(DispatchDocument::Handbook) => self.text("主会话和协作者每轮共同遵循的原则。",
+        let intro = match self.page {
+            Page::Guide(topic) => self.guide_intro(topic),
+            Page::Document(DispatchDocument::Handbook) => self.text("主会话和协作者每轮共同遵循的原则。",
                 "Shared each round. Edit briefs and reports in Templates."),
-            Some(DispatchDocument::Kickoff) => self.text("双方按这份约定对齐目标、处理分歧和等待答复。",
+            Page::Document(DispatchDocument::Kickoff) => self.text("双方按这份约定对齐目标、处理分歧和等待答复。",
                 "How both parties align, handle disagreements and wait for answers."),
-            Some(DispatchDocument::Review) => self.text("主会话按这份约定检查成果、补验和安排返工。",
+            Page::Document(DispatchDocument::Review) => self.text("主会话按这份约定检查成果、补验和安排返工。",
                 "How the lead verifies the work and requests changes."),
-            Some(DispatchDocument::Brief) => self.text("派活前，主会话按这份模板写交代书。每栏必填，没有就写「无」。",
+            Page::Document(DispatchDocument::Brief) => self.text("派活前，主会话按这份模板写交代书。每栏必填，没有就写「无」。",
                 "The lead fills every brief field before dispatch. Write “None” if not applicable."),
-            Some(DispatchDocument::Report) => self.text("交活时，协作者按这份模板向主会话汇报。每栏必填，没有就写「无」。",
+            Page::Document(DispatchDocument::Report) => self.text("交活时，协作者按这份模板向主会话汇报。每栏必填，没有就写「无」。",
                 "The collaborator reports to the lead. Fill every field or write “None”."),
-            None => self.text("设置模型和职责。保存后新派活生效，旧任务保留原执行者。",
+            Page::Agents => self.text("设置模型和职责。保存后新派活生效，旧任务保留原执行者。",
                 "Changes apply to new tasks. Existing tasks keep their agent."),
         };
+        let stack_tabs = compact || self.pane_width.get() < px(520.);
         div().flex().flex_col().gap(px(5.)).flex_none()
             .child(div().flex().items_center().justify_between().gap(px(8.))
-                .when(compact, |el| el.flex_col().items_start())
-                .when(!compact, |el| el.pr(px(36.)))
+                .when(stack_tabs, |el| el.flex_col().items_start())
+                .when(!stack_tabs, |el| el.pr(px(36.)))
                 .child(div().text_size(px(19.)).line_height(px(23.)).font_weight(FontWeight(680.))
                     .child(self.text("派活", "Dispatch")))
                 .child(self.tabs(colors, cx)))
             .child(div().flex().gap(px(6.)).items_center().justify_between()
                 .child(Self::label(colors, intro).flex_1().min_w_0().whitespace_normal())
-                .when(self.active_document.is_none(), |el| el.child(refresh)))
-            .when(self.active_document.is_none() && !feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
+                .when(self.page == Page::Agents, |el| el.child(refresh)))
+            .when(self.page == Page::Agents && !feedback.is_empty(), |el| el.child(Self::label(colors, feedback)))
     }
 
     fn number_field(&self, index: usize, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -1546,9 +1560,9 @@ impl DispatchRolesPanel {
                         Self::label(
                             colors,
                             if self.preview {
-                                self.text("收起自动注入文本", "Hide injected text")
+                                self.text("收起分工预览", "Hide role preview")
                             } else {
-                                self.text("查看自动注入文本", "View injected text")
+                                self.text("查看分工预览", "Preview roles")
                             },
                         )
                         .text_color(rgba(colors.palette.accent)),
@@ -2022,7 +2036,10 @@ impl Render for DispatchRolesPanel {
                 .size_full(),
             )
             .child(self.header(colors, compact, cx));
-        if let Some(kind) = self.active_document {
+        if let Page::Guide(topic) = self.page {
+            return root.child(self.guide_view(topic, colors, cx));
+        }
+        if let Page::Document(kind) = self.page {
             return root.capture_key_down(cx.listener(Self::document_key))
                 .child(self.document_view(kind, colors, compact, cx));
         }
