@@ -200,7 +200,7 @@ impl RenameInput {
         input
     }
 
-    pub(crate) fn handoff_supplement(
+    pub fn handoff_supplement(
         locale: matou_native_core::sessions::InterfaceLocale,
         skin: &crate::skin_engine::ResolvedSkin,
         cx: &mut Context<Self>,
