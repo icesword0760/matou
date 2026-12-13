@@ -427,6 +427,29 @@ impl Gateway {
         routes.projection.resolve_model_selection(model, requested)
     }
 
+    /// Read only the currently installed route. Do not infer the destination
+    /// from a startup alias or resolve an account while opening the menu.
+    pub(crate) fn managed_role(&self, selector: &str) -> Option<(String, String)> {
+        let (revision, routes) = self.state.projection.snapshot();
+        if !selector.starts_with("matou-role/") || self.state.projection.needs_refresh(revision) {
+            return None;
+        }
+        let projection = &routes.projection;
+        let role = projection.role_target(projection.request_role(selector)?)?;
+        if role.connection.subscription.is_some()
+            || role.connection.official_oauth.is_some()
+            || role.connection.api_key.is_empty()
+        {
+            return None;
+        }
+        Some((role.provider_id().into(), role.model.clone()))
+    }
+
+    pub(crate) fn switch_projection(&self) -> Option<Arc<ClaudeGatewayProjection>> {
+        let (revision, routes) = self.state.projection.snapshot();
+        (!self.state.projection.needs_refresh(revision)).then(|| routes.projection.clone())
+    }
+
     fn current_hud_projection(&self) -> Arc<ClaudeGatewayProjection> {
         let (revision, routes) = self.state.projection.snapshot();
         if self.state.projection.needs_refresh(revision) {

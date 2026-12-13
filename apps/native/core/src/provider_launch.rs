@@ -946,6 +946,10 @@ pub struct ClaudeGatewayRole {
 }
 
 impl ClaudeGatewayRole {
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
     /// The CLI routes by alias here, so the gateway must request the longer window.
     pub fn requests_long_context(&self) -> bool {
         self.connection.subscription.is_none()
@@ -2152,6 +2156,29 @@ fn prepare_claude(
         Some(ClaudeTarget::New { .. }) => &Value::Null,
         _ => binding,
     };
+    // An existing shared conversation keeps its exact receiver even when
+    // the user subsequently assigns its tier to another provider.
+    let pinned;
+    let provider_binding = if let Some(id) = provider_binding["providerConfigId"]
+        .as_str()
+        .filter(|id| id.starts_with("matou-shared-"))
+    {
+        let row =
+            provider_entry(&config, id).context("Saved shared Claude provider unavailable")?;
+        let model = provider_binding["model"]
+            .as_str()
+            .context("Missing saved Claude model")?;
+        ensure!(
+            row["modelMetadata"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|m| m["id"] == model)),
+            "Saved shared Claude model unavailable"
+        );
+        pinned = json!({"providerConfigId":id,"model":model,"modelSelection":"exact","effort":provider_binding["effort"]});
+        &pinned
+    } else {
+        provider_binding
+    };
     let remembered = matches!(
         target,
         Some(ClaudeTarget::PermissionRestart { remembered: true })
@@ -2163,6 +2190,7 @@ fn prepare_claude(
     let redirected = if subscriptions
         && target.is_some()
         && let Some(id) = provider_binding["providerConfigId"].as_str()
+        && !id.starts_with("matou-shared-")
         && provider_entries(&config).is_some()
         && (routing_provider_entry(&config, id).is_none()
             || (config[crate::provider_config::CLAUDE_ALLOCATION_FALLBACK].as_str() == active_id
@@ -2304,6 +2332,7 @@ fn prepare_claude(
         .map(|(_, preferences, native_catalog)| (preferences, native_catalog));
     let restart = managed_restart.or(catalog_restart);
     let recover_restart_role = !provider.is_subscription()
+        && !provider.id.starts_with("matou-shared-")
         && binding["providerConfigId"].as_str() == Some(provider.id.as_str())
         && bound_role.is_none()
         && binding["assignedRole"].as_str().is_none()
@@ -3394,7 +3423,7 @@ pub fn validate_cwd(cwd: &Path) -> Result<()> {
 
 fn read_provider_config(data_root: &Path) -> Result<Value> {
     let path = data_root.join("provider-config.json");
-    let config = match fs::read(&path) {
+    let mut config = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|error| {
             anyhow::anyhow!(
                 "read {}: invalid JSON at line {}, column {}",
@@ -3411,6 +3440,16 @@ fn read_provider_config(data_root: &Path) -> Result<Value> {
         "read {}: invalid provider configuration root",
         path.display()
     );
+    crate::provider_config::project_claude(&mut config)?;
+    if let Some(id) = config["activeProviderIds"]["claude-code"]
+        .as_str()
+        .filter(|id| id.starts_with("matou-shared-"))
+    {
+        ensure!(
+            provider_entry(&config, id).is_some(),
+            "Active shared Claude provider unavailable"
+        );
+    }
     Ok(config)
 }
 

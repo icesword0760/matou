@@ -77,6 +77,7 @@ fn review(store: &Store, task: &str, dir: &Path, args: &[&str]) -> Result<i32> {
     let text = read_prompt(file)?;
     with_lock(dir, || {
         let state = store.load(task)?;
+        check_owner(&state)?;
         ensure!(
             state["status"] == "completed"
                 && super::turns(&state)
@@ -105,7 +106,6 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
     let previous_rounds = snapshot["turns"].as_array().map_or(0, Vec::len);
     let settings = super::process::prepare_resume(store, &mut snapshot, args)?;
     let prompt = read_prompt(settings.prompt_file.as_deref())?;
-    let caller = identify();
     let offset = with_lock(directory, || {
         let mut state = resumable(store, task)?;
         ensure!(
@@ -114,6 +114,7 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
             "任务状态已更新，请查看最新一轮后再续跑"
         );
         let settings = super::process::prepare_resume(store, &mut state, args)?;
+        let caller = current_caller()?;
         let owner = state["ownerSession"]["ref"].as_str().map(str::to_owned);
         state["pendingExternalSend"] = Value::Null;
         if let Some(caller) = &caller {
@@ -348,6 +349,7 @@ fn message(
         let state = open_state(store, task)?;
         let files = materials(directory, &state);
         if command == "answer" {
+            check_owner(&state)?;
             let question = numbered_mail(files, "questions", "q-")
                 .into_iter()
                 .find_map(|question| {
@@ -464,15 +466,7 @@ fn mt(args: &[&str]) -> Result<Vec<u8>> {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let exit = crate::mt_cli::run_with(
         &arguments,
-        || {
-            (
-                std::env::var_os("MATOU_CONTROL_ENDPOINT"),
-                std::env::var("MATOU_CONTROL_TOKEN")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| std::env::var("DSH_MATOU_CONTROL_TOKEN").ok()),
-            )
-        },
+        || crate::mt_cli::control_identity(|key| std::env::var_os(key)),
         &mut stdout,
         &mut stderr,
     );
@@ -480,8 +474,41 @@ fn mt(args: &[&str]) -> Result<Vec<u8>> {
     Ok(stdout)
 }
 
-pub(super) fn identify() -> Option<Value> {
+// The host revokes the process grant when retiring a run. Never fall back
+// to an anonymous caller on a managed card, even if its ID is unchanged.
+pub(super) fn current_caller() -> Result<Option<Value>> {
+    super::process::require_supervisor()?;
+    let caller = identify();
+    if let Some(session) = std::env::var_os("MATOU_SESSION_ID").filter(|s| !s.is_empty()) {
+        let expected = format!("session:{}", session.to_string_lossy());
+        ensure!(
+            caller.as_ref().is_some_and(|c| c["ref"] == expected),
+            "当前主会话已失效或无法确认卡片，请从恢复后的原卡操作"
+        );
+    }
+    if std::env::var_os(crate::host_control::CONTROL_IDENTITY_FILE_ENV).is_some()
+        || std::env::var_os("MATOU_CONTROL_CALLER_RUN").is_some()
+    {
+        ensure!(caller.is_some(), "无法确认当前主会话，请从恢复后的原卡操作");
+    }
+    Ok(caller)
+}
+
+pub(super) fn check_owner(state: &Value) -> Result<()> {
+    if let Some(owner) = state["ownerSession"]["ref"].as_str() {
+        let caller = current_caller()?.context("请从原卡操作")?;
+        ensure!(caller["ref"] == owner, "请从原卡操作");
+    }
+    Ok(())
+}
+
+fn identify() -> Option<Value> {
     let value: Value = serde_json::from_slice(&mt(&["identify", "--json"]).ok()?).ok()?;
+    if let Ok(expected_run) = std::env::var("MATOU_CONTROL_CALLER_RUN")
+        && value["caller"]["runId"] != expected_run
+    {
+        return None;
+    }
     let target = &value["target"];
     let reference = target["ref"].as_str().filter(|value| !value.is_empty())?;
     let title = target["title"].as_str()?;

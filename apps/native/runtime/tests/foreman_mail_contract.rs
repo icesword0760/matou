@@ -189,6 +189,13 @@ impl Drop for ControlFixture {
 fn reply(body: &[u8], sends: &Sends) -> Result<Vec<u8>> {
     let request: Value = serde_json::from_slice(body)?;
     let result = match request["method"].as_str() {
+        Some("host.identify") if request["token"] == "expired" => json!({}),
+        Some("host.identify") if request["token"] == "other" => {
+            json!({"target":{"ref":"session:other","title":"其他卡"}})
+        }
+        Some("host.identify") if matches!(request["token"].as_str(), Some("old" | "new")) => {
+            json!({"target":{"ref":"session:card","title":"原卡"}})
+        }
         Some("host.identify") => {
             json!({"target": {"ref": "caller-reference", "title": "续跑卡片"},
                 "transcriptPath": "/fixture/原始 会话.jsonl"})
@@ -489,4 +496,82 @@ fn concurrent_resume_starts_one_round_and_notifies_only_the_original_session() -
     assert_eq!(sends[0]["target"]["ref"], "owner-reference");
     assert!(sends[0]["text"].as_str().unwrap().contains("续跑卡片"));
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn restored_card_reclaims_a_blocking_task_without_relaunch_or_duplicate_reply() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut control = ControlFixture::start(root)?;
+    let agent = fake_agent(root)?;
+    fs::write(
+        &agent,
+        r#"#!/bin/sh
+if [ "$1" = debug ]; then echo '{"models":[]}'; exit 0; fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out=$1; fi
+  shift
+done
+echo launched >> launches
+echo '{"type":"thread.started","thread_id":"preserved-thread"}'
+echo progress >> "$FOREMAN_RUN_DIR/task/progress.log"
+echo question | "$TEST_RUNTIME" --mt-foreman ask task --wait-min 0.3 > answer || exit 2
+/bin/cat answer > "$out"
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    let run = |token: &str, args: &[&str]| {
+        let mut cmd = command(root, args);
+        cmd.env(
+            "MATOU_SESSION_ID",
+            if token == "other" { "other" } else { "card" },
+        )
+        .env("MATOU_CONTROL_ENDPOINT", &control.endpoint)
+        .env("MATOU_CONTROL_TOKEN", token)
+        .env("CODEX_BIN", &agent)
+        .env("TEST_RUNTIME", runtime_binary());
+        cmd
+    };
+    let mut start = run(
+        "old",
+        &[
+            "start",
+            "task",
+            "--no-watch",
+            "--model",
+            "gpt-fixture",
+            "--cd",
+        ],
+    );
+    start.arg(root);
+    success(with_text(start, "brief")?);
+    let owned = || -> Result<String> { Ok(success(run("new", &["owned"]).output()?)) };
+    until(|| owned().unwrap().contains("waiting-answer #1"));
+    assert!(success(run("other", &["owned"]).output()?).contains("暂无任务"));
+    assert!(!run("expired", &["owned"]).output()?.status.success());
+    let answer = |token| with_text(run(token, &["answer", "task", "1"]), "reply");
+    for token in ["expired", "other"] {
+        assert!(!answer(token)?.status.success());
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("任务 Runs/task/progress.log"))?.trim(),
+        "progress"
+    );
+    assert_eq!(
+        run("new", &["watch", "task"]).output()?.status.code(),
+        Some(7)
+    );
+    success(answer("new")?);
+    assert!(!answer("new")?.status.success());
+    assert!(success(run("new", &["watch", "task"]).output()?).contains("reply"));
+    assert!(owned()?.contains("pending-review"));
+    let review = |token| with_text(run(token, &["review", "task", "1", "accept"]), "ok");
+    assert!(!review("expired")?.status.success());
+    success(review("new")?);
+    assert!(!review("new")?.status.success());
+    assert!(owned()?.contains("accept"));
+    assert_eq!(fs::read_to_string(root.join("launches"))?, "launched\n");
+    assert!(control.sends.lock().unwrap().is_empty());
+    control.finish()
 }

@@ -116,7 +116,7 @@ impl Default for DispatchRolesConfig {
     fn default() -> Self {
         Self {
             version: 1,
-            allow_sub_dispatch: true,
+            allow_sub_dispatch: false,
             default_agent: "codex".into(),
             idle_min: 10.,
             max_min: 45.,
@@ -326,18 +326,8 @@ impl DispatchRolesConfig {
         }
     }
 
-    /// Eligible recipients across all enabled senders. A named-only agent
-    /// may send work to an auto-dispatch peer when explicitly selected.
-    pub fn sub_dispatch_targets(&self) -> impl Iterator<Item = &AgentRoleConfig> {
-        let has_peer = self
-            .agents
-            .iter()
-            .filter(|agent| agent.enabled)
-            .nth(1)
-            .is_some();
-        self.agents
-            .iter()
-            .filter(move |agent| has_peer && agent.enabled && agent.mode == DispatchRoleMode::Auto)
+    pub fn enabled(&self, id: &str) -> bool {
+        self.agents.iter().any(|role| role.id == id && role.enabled)
     }
 }
 
@@ -426,20 +416,7 @@ pub fn format_roles_markdown(config: &DispatchRolesConfig) -> String {
     if !disabled.is_empty() {
         lines.push(format!("- **已停用（禁止派活）**：{}", disabled.join("、")));
     }
-    let auto_names = config
-        .sub_dispatch_targets()
-        .map(|agent| agent_display_name(&agent.id))
-        .collect::<Vec<_>>();
-    let policy = if !config.allow_sub_dispatch {
-        "已关闭（所有执行者禁止二次转包，只允许顶层监工派活；Orchestrator 模型内部自带的并行子代理不受影响）".to_owned()
-    } else if auto_names.is_empty() {
-        "当前无可转派协作者（需至少启用两个执行者且目标协作者处于「按职责自动派」，当前仅由顶层监工直接派活）".to_owned()
-    } else {
-        format!(
-            "允许当前执行者遇到其他「启用 + 按职责自动派」协作者（{}）职责范围内的子任务时，跨执行者转派 1 层子任务",
-            auto_names.join("、")
-        )
-    };
+    let policy = "已关闭（所有执行者禁止二次转包，只允许顶层监工派活；Orchestrator 模型内部自带的并行子代理不受影响）";
     lines.push(format!("- **二次转包策略**：{policy}"));
     lines.push("- 派活时不要显式传 `--speed`、`--model` 或 `--effort`。这些默认值由 `mt-foreman` 在派活时从本设置读取，改设置后对新派活立即生效。".into());
     lines.join("\n")
@@ -551,9 +528,6 @@ impl DispatchRolesStore {
             _ => return Ok(fallback),
         };
         let mut config = normalize_config(parsed);
-        if !has_enabled_agent(&config) {
-            config.agents[0].enabled = true;
-        }
         config.normalize_default_agent();
         let defaults = DispatchRolesConfig::default();
         if !(1. ..=60.).contains(&config.idle_min) {
@@ -650,7 +624,7 @@ mod tests {
         let store = DispatchRolesStore::for_data_root(root.path());
         let initial = store.snapshot().unwrap();
         assert!(!initial.exists);
-        assert!(initial.config.allow_sub_dispatch);
+        assert!(!initial.config.allow_sub_dispatch);
         assert_eq!(initial.config.agents.len(), 3);
         assert_eq!(initial.config.agents[0].id, "codex");
         assert_eq!(initial.config.agents[0].speed.as_deref(), Some("default"));
@@ -757,7 +731,7 @@ mod tests {
         fs::write(store.path(), legacy.to_string()).unwrap();
         let recovered = store.snapshot().unwrap().config;
         assert_eq!(recovered.default_agent, "codex");
-        assert!(recovered.agents[0].enabled);
+        assert!(recovered.agents.iter().all(|agent| !agent.enabled));
     }
 
     #[test]
@@ -816,7 +790,7 @@ mod tests {
                 "- **Codex**（按职责自动派 | 模型: sol · 推理: 高 · 速度: 超快）：编码\n",
                 "- **Antigravity（反重力）**（默认兜底主力 | 模型: gemini-4-neon-xhigh · 推理: 超高）：执行\n",
                 "- **已停用（禁止派活）**：DSH\n",
-                "- **二次转包策略**：允许当前执行者遇到其他「启用 + 按职责自动派」协作者（Codex、Antigravity（反重力））职责范围内的子任务时，跨执行者转派 1 层子任务\n",
+                "- **二次转包策略**：已关闭（所有执行者禁止二次转包，只允许顶层监工派活；Orchestrator 模型内部自带的并行子代理不受影响）\n",
                 "- 派活时不要显式传 `--speed`、`--model` 或 `--effort`。这些默认值由 `mt-foreman` 在派活时从本设置读取，改设置后对新派活立即生效。",
             )
         );
@@ -845,22 +819,11 @@ mod tests {
     }
 
     #[test]
-    fn named_only_sender_can_delegate_to_the_only_auto_peer() {
+    fn legacy_sub_dispatch_flag_cannot_authorize_workers() {
         let mut config = DispatchRolesConfig::default();
-        config.default_agent = "dsh".into();
+        config.allow_sub_dispatch = true;
         config.agents[0].mode = DispatchRoleMode::Explicit;
-        config.agents[2].enabled = false;
-        assert_eq!(
-            config
-                .sub_dispatch_targets()
-                .map(|agent| agent.id.as_str())
-                .collect::<Vec<_>>(),
-            ["dsh"]
-        );
-        assert!(format_roles_markdown(&config).contains("协作者（DSH）职责范围内的子任务"));
-        config.agents[0].enabled = false;
-        assert!(config.sub_dispatch_targets().next().is_none());
-        assert!(format_roles_markdown(&config).contains("当前无可转派协作者"));
+        assert!(format_roles_markdown(&config).contains("只允许顶层监工派活"));
     }
 
     #[test]

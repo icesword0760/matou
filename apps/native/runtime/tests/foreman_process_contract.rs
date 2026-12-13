@@ -1116,3 +1116,64 @@ printf '%s\n' '{"type":"thread.started","thread_id":"history"}' '{"type":"turn.c
         1
     );
 }
+
+#[test]
+fn disabled_and_nested_dispatch_stop_before_any_cli_probe_or_turn_write() {
+    let fixture = codex_dispatch_roles_fixture();
+    check(fixture.start("prior", &[]).output().unwrap(), 0);
+    let before = fixture.state("prior");
+    fs::write(
+        &fixture.bin,
+        "#!/bin/sh\necho probe >> \"$HOME/probes\"\nexit 1\n",
+    )
+    .unwrap();
+    let roles = fixture.base.join("dispatch-roles.json");
+    for (depth, disabled, reason) in [
+        ("1", false, "执行者"),
+        ("2", false, "执行者"),
+        ("invalid", false, "执行者"),
+        ("", true, "停用"),
+    ] {
+        let mut config = matou_native_core::dispatch_roles::DispatchRolesConfig::default();
+        config.allow_sub_dispatch = true;
+        for role in &mut config.agents {
+            role.enabled = !disabled;
+        }
+        fs::write(&roles, serde_json::to_vec(&config).unwrap()).unwrap();
+        for verb in ["start", "send", "resume", "models"] {
+            let mut cmd = match verb {
+                "start" => fixture.start("blocked", &["--agent", "codex"]),
+                _ => fixture.command(),
+            };
+            match verb {
+                "models" => {
+                    cmd.args(["models", "--refresh-models"]);
+                }
+                "start" => {}
+                _ => {
+                    cmd.args([verb, "prior", "--message"]).arg(&fixture.brief);
+                }
+            }
+            let out = cmd
+                .env("MATOU_FOREMAN_ROLES_FILE", &roles)
+                .env("MATOU_FOREMAN_DEPTH", depth)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains(reason),
+                "{verb}: {error}"
+            );
+        }
+    }
+    let legacy = fixture
+        .start("legacy", &["--agent", "dsh"])
+        .env("MATOU_FOREMAN_DEPTH", "1")
+        .env("MATOU_FOREMAN_PARENT_AGENT", "codex")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("执行者"));
+    assert!(!fixture.base.join("probes").exists());
+    assert!(!fixture.runs.join("blocked").exists());
+    assert_eq!(fixture.state("prior"), before);
+}

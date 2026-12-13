@@ -99,6 +99,12 @@ pub fn prepare(input: DshLaunchInput<'_>) -> Result<DshLaunchPlan> {
     );
 
     let mut environment = input.inherited_environment;
+    // The second pass binds the run-local patch after the owner injects keys.
+    if input.patch_path.is_none() {
+        environment.retain(|key, _| {
+            !env_key_eq(key, "MATOU_DSH_ROUTE_KEY") && !env_key_eq(key, "MATOU_DSH_SUMMARY_KEY")
+        });
+    }
     environment.retain(|key, _| {
         !CONTROL_REQUIRED
             .iter()
@@ -128,6 +134,7 @@ pub fn prepare(input: DshLaunchInput<'_>) -> Result<DshLaunchPlan> {
     // bridge registers its backup token only inside the foreground shell.
     environment.retain(|key, _| {
         ![
+            "MATOU_CODEX_ROUTE_KEY",
             FALLBACK_CONTROL_TOKEN,
             "CLAUDECODE",
             "CLAUDE_CODE_CHILD_SESSION",
@@ -371,4 +378,214 @@ pub fn observation_patch(
 
 fn config_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+// Appended only to the per-run observer patch. DSH resolves the key from
+// this process at request time, never from a saved account or YAML literal.
+pub(crate) fn model_patch(
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+) -> Result<String> {
+    for id in ["llm-pi-ai", "agent-default-model"] {
+        // Cordis replaces the entire config mapping. Refuse custom entries
+        // rather than dropping options or copying private provider settings.
+        let mut lines = dump.lines();
+        let header = format!("- id: {id}");
+        ensure!(
+            dump.lines().filter(|line| *line == header).count() == 1 && lines.any(|s| s == header),
+            "DSH profile requires exactly one {id}"
+        );
+        let mut config = false;
+        for line in lines.take_while(|line| !line.starts_with("- ")) {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            ensure!(
+                !line.starts_with("  disabled:") || line == "  disabled: false",
+                "DSH model plugin {id} is disabled or conditional"
+            );
+            if line.starts_with("  config:") {
+                ensure!(
+                    line == "  config:" || line == "  config: {}",
+                    "Unsupported DSH model config"
+                );
+                config = true;
+            } else if !line.starts_with("    ") {
+                config = false;
+            } else if config {
+                let key = line
+                    .strip_prefix("    ")
+                    .and_then(|s| s.split_once(':'))
+                    .map(|p| p.0);
+                ensure!(
+                    id == "agent-default-model"
+                        && matches!(key, Some("provider" | "model" | "reasoningEffort")),
+                    "DSH custom model configuration cannot safely be overlaid"
+                );
+            }
+        }
+    }
+    let provider = format!("matou-{}", &route.endpoint_hash()[..16]);
+    let mut model = json!({"id":route.target.model,"name":route.target.model,
+        "contextWindow":route.context_window.unwrap_or(route.capacity)});
+    let mut selection = json!({"provider":provider,"model":route.target.model});
+    if let Some(effort) = &route.effort {
+        model["reasoningEfforts"] = json!({effort:effort});
+        selection["reasoningEffort"] = json!(effort);
+    }
+    let mut providers = json!({(provider.clone()):{"api":"openai-completions","apiKeyEnv":"MATOU_DSH_ROUTE_KEY",
+        "baseURL":route.endpoint,"models":[model]}});
+    let mut summary_patch = String::new();
+    if let Some(summary) = &route.compaction {
+        let model = json!({"id":summary.target.model,"name":summary.target.model,"contextWindow":summary.capacity});
+        let same = summary.target.source == route.target.source
+            && summary.target.provider_id == route.target.provider_id;
+        let summary_provider = if same {
+            if summary.target.model != route.target.model {
+                providers[&provider]["models"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(model);
+            }
+            provider.clone()
+        } else {
+            let key = format!("matou-summary-{}", &summary.endpoint_hash()[..16]);
+            providers[&key] = json!({"api":"openai-completions","apiKeyEnv":"MATOU_DSH_SUMMARY_KEY",
+                "baseURL":summary.endpoint,"models":[model]});
+            key
+        };
+        let window = route.context_window.unwrap_or(route.capacity);
+        if dump.contains("@deepseek-ai/dsh-agent-preset'") {
+            ensure!(
+                cfg!(target_os = "macos"),
+                "DSH standard compaction requires macOS"
+            );
+            summary_patch = matou_native_core::provider_config::standard_summary(
+                dump,
+                &provider,
+                &route.target.model,
+                window,
+                &summary_provider,
+                &summary.target.model,
+                if route.target == summary.target {
+                    window
+                } else {
+                    summary.capacity
+                },
+            )?;
+        } else {
+            let config = matou_native_core::provider_config::dsh_summary_config(
+                dump,
+                &provider,
+                &route.target.model,
+                window,
+                &summary_provider,
+                &summary.target.model,
+                if route.target == summary.target {
+                    window
+                } else {
+                    summary.capacity
+                },
+            )?;
+            summary_patch = format!("- id: compaction-basic\n  config: {config}\n");
+        }
+    }
+    Ok(format!(
+        "- id: llm-pi-ai\n  config:\n    providers: {providers}\n- id: agent-default-model\n  config: {selection}\n{summary_patch}"
+    ))
+}
+
+// DSH records provider and model together. The provider is the same private
+// endpoint-derived adapter identifier used by model_patch, never a URL or key.
+pub(crate) fn require_standard(patch: &str, metadata: &serde_json::Value) -> Result<String> {
+    let target = &metadata["agentCompaction"];
+    let same = target["source"] == metadata["providerSource"]
+        && target["providerId"] == metadata["providerConfigId"];
+    let main = switch_selection(metadata).context("Missing DSH main selection")?;
+    let hash = metadata["agentCompactionHash"]
+        .as_str()
+        .and_then(|v| v.get(..16))
+        .context("Missing DSH summary binding")?;
+    let provider = if same {
+        format!("matou-{hash}")
+    } else {
+        format!("matou-summary-{hash}")
+    };
+    let expected = json!({"provider":provider,"model":target["model"],"mainProvider":main["provider"],"mainModel":main["model"]});
+    let (observer, tui) = patch
+        .split_once("- id: dsh-tui\n")
+        .context("Missing DSH TUI")?;
+    Ok(format!(
+        "{observer}        standardSummary: {expected}\n- id: dsh-tui\n{tui}"
+    ))
+}
+
+fn switch_selection(metadata: &serde_json::Value) -> Option<serde_json::Value> {
+    let hash = metadata["agentEndpointHash"].as_str()?.get(..16)?;
+    let mut choice =
+        json!({"provider":format!("matou-{hash}"),"model":metadata["model"].as_str()?});
+    if let Some(level) = metadata["agentEffort"].as_str() {
+        choice["reasoningEffort"] = json!(level);
+    }
+    Some(choice)
+}
+
+pub(crate) fn matches_selection(metadata: &serde_json::Value, hud: &serde_json::Value) -> bool {
+    switch_selection(metadata).is_some_and(|choice| {
+        choice["provider"] == hud["provider"]
+            && choice["model"] == hud["model"]
+            && choice["reasoningEffort"] == hud["effort"]
+    })
+}
+
+pub(crate) fn switch_patch(patch: &str, id: &str, metadata: &serde_json::Value) -> Result<String> {
+    let choice = switch_selection(metadata).context("Incomplete DSH selection")?;
+    let (observer, tui) = patch
+        .split_once("- id: dsh-tui\n")
+        .context("Missing TUI patch")?;
+    // Keep Cordis consistent too. This alone does NOT turn off auto recap:
+    // 0.19 reads that preference from its own TUI settings document.
+    let tui = tui
+        .lines()
+        .filter(|line| !line.starts_with("    recapOnOpen:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(format!(
+        "{observer}        switchId: {}\n        switchChoice: {choice}\n- id: dsh-tui\n{tui}\n    recapOnOpen: false\n",
+        json!(id)
+    ))
+}
+
+// dsh-tui 0.19 can send a recap on --resume before the first keystroke.
+// Its settings service falls back to defaults for an invalid user layer.
+// Accept only the sparse layer verified in the isolated CLI contract until
+// the TUI exposes a resolved readback. Never edit or replicate this document.
+pub(crate) fn silent_resume(environment: &BTreeMap<OsString, OsString>) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Settings {
+        version: u32,
+        values: Values,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Values {
+        recap_on_open: bool,
+    }
+    let Some(home) = environment.get(OsStr::new("HOME")).map(Path::new) else {
+        return false;
+    };
+    if !cfg!(target_os = "macos") || !home.is_absolute() {
+        return false;
+    }
+    let file = home.join(".dsh-tui/settings.json");
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+    {
+        return false;
+    }
+    std::fs::read(file)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Settings>(&data).ok())
+        .is_some_and(|s| s.version == 1 && !s.values.recap_on_open)
 }

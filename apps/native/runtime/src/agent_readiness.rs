@@ -330,8 +330,7 @@ fn classify(check: Check, code: Option<i32>, output: &[u8]) -> AgentReadiness {
 }
 
 #[cfg(unix)]
-fn make_nonblocking(reader: &PipeReader) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+pub(crate) fn make_nonblocking(reader: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     let fd = reader.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {

@@ -93,6 +93,8 @@ use crate::{
 const PROVIDER_IDLE_RECOVERY: Duration = Duration::from_secs(15);
 
 pub(crate) struct DshLaunch {
+    pub switch: bool,
+    pub route: Option<matou_native_core::provider_config::AgentRoute>,
     pub plan: DshLaunchPlan,
     pub config_dump: String,
     pub catalog_root: Option<PathBuf>,
@@ -114,6 +116,9 @@ impl DshObservation {
 }
 
 struct AntigravityObservation {
+    verify_source: bool,
+    live_route: Option<(String, String, u64)>,
+    official_window: Option<u64>,
     run: antigravity_events::Run,
     binding: Option<String>,
     catalog_root: PathBuf,
@@ -127,11 +132,15 @@ struct AntigravityObservation {
 
 enum SpecialLaunch {
     Antigravity {
+        verify_source: bool,
+        official_window: Option<u64>,
         mode: AntigravityMode,
         permission: AntigravityPermission,
         binding: Option<String>,
     },
     Dsh {
+        route_patch: Option<String>,
+        switch: bool,
         config_dump: String,
         catalog_root: Option<PathBuf>,
         binding: Option<ProviderBinding>,
@@ -141,6 +150,22 @@ enum SpecialLaunch {
         key: String,
         authority: CodexForkAuthority,
     },
+}
+
+fn claude_status_usage(body: &Value) -> Option<u64> {
+    if body["version"] != "2.1.346" {
+        return None;
+    }
+    let usage = &body["context_window"]["current_usage"];
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .into_iter()
+    .try_fold(0u64, |sum, key| sum.checked_add(usage[key].as_u64()?))
+    .filter(|n| *n > 0)
 }
 
 struct RunningShell {
@@ -187,7 +212,10 @@ impl RunningShell {
     }
 }
 
+mod codex_model;
+
 struct RunHook {
+    codex_model: Option<codex_model::Live>,
     _registration: Registration,
     profile: LaunchProfile,
     codex: Option<codex_events::Run>,
@@ -203,6 +231,11 @@ struct RunHook {
     claude_continuation_sources: HashSet<String>,
     claude_model_statusline: Option<(String, ClaudeModelSelection)>,
     claude_has_model_switch_hook: bool,
+    claude_verified_start: Option<String>,
+    claude_priced: Option<u64>,
+    claude_switch: bool,
+    claude_pending_start: Option<Observation>,
+    claude_pending_status: Option<Observation>,
     pending_claude_model: Option<ClaudeModelSelection>,
     idle_while_running_since: Option<Instant>,
     last_submission: Option<Instant>,
@@ -229,6 +262,10 @@ struct RunHook {
     dsh: Option<DshObservation>,
     antigravity: Option<AntigravityObservation>,
     dsh_pending: Vec<(Scope, Value)>,
+    dsh_switch: bool,
+    dsh_standard: bool,
+    standard_pending: Option<Instant>,
+    dsh_usage: Option<(String, u64, Instant)>,
     fork: Option<(String, CodexForkAuthority)>,
     codex_handoff: Option<CodexHandoffStartup>,
     codex_fork_ready: bool,
@@ -1478,12 +1515,21 @@ impl ShellOwner {
             "Codex Fork checkout differs from the persisted environment"
         );
         launch.cwd = PathBuf::from(&stored.cwd);
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "codex", "cwd": launch.cwd, "permissionMode": prepared.permission_mode,
         });
+        let key = if let Some(binding) = prepared.agent_binding {
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .extend(binding.as_object().unwrap().clone());
+            "MATOU_CODEX_ROUTE_KEY"
+        } else {
+            "OPENAI_API_KEY"
+        };
         let secrets = launch
             .env
-            .get(std::ffi::OsStr::new("OPENAI_API_KEY"))
+            .get(std::ffi::OsStr::new(key))
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
@@ -4097,12 +4143,17 @@ impl ShellOwner {
         terminal: matou_native_terminal::TerminalOptions,
         plan: impl Into<PreparedClaudeLaunch>,
         binding: Option<&ClaudeBinding>,
+        switching: bool,
     ) -> Result<String> {
         let plan = plan.into();
-        let resume = ResumeMonitor::for_permission_respawn(
+        let mut resume = ResumeMonitor::for_permission_respawn(
             binding,
             plan.launch.permission_mode == "bypassPermissions",
         );
+        if switching {
+            ensure!(binding.is_some() && plan.launch.gateway.is_some(), "Missing Claude switch route");
+            resume.stop_trust();
+        }
         self.launch_claude_with_monitor(
             session_id.to_owned(),
             terminal,
@@ -4111,6 +4162,13 @@ impl ShellOwner {
             binding.and_then(|binding| binding.metadata.get("spawnRevision")),
             LaunchActivity::Record,
         )?;
+        if switching {
+            self.shells
+                .get_mut(session_id)
+                .and_then(|s| s.hook.as_mut())
+                .context("Missing Claude switch observer")?
+                .claude_switch = true;
+        }
         Ok(self.shells[session_id].run_id.clone())
     }
 
@@ -4522,7 +4580,7 @@ impl ShellOwner {
         let mut launch = plan.launch;
         launch.cols = terminal.cols;
         launch.rows = terminal.rows;
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "codex",
             "providerConfigId": plan.provider_config_id,
             "model": plan.model,
@@ -4530,9 +4588,18 @@ impl ShellOwner {
             "permissionMode": plan.permission_mode,
             "cwd": launch.cwd,
         });
+        let key = if let Some(binding) = plan.agent_binding {
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .extend(binding.as_object().unwrap().clone());
+            "MATOU_CODEX_ROUTE_KEY"
+        } else {
+            "OPENAI_API_KEY"
+        };
         let secrets = launch
             .env
-            .get(std::ffi::OsStr::new("OPENAI_API_KEY"))
+            .get(std::ffi::OsStr::new(key))
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
@@ -4718,7 +4785,9 @@ impl ShellOwner {
         activity: LaunchActivity,
     ) -> Result<String> {
         let DshLaunch {
-            plan,
+            switch,
+            route,
+            mut plan,
             config_dump,
             catalog_root,
             environment_handoff,
@@ -4728,10 +4797,32 @@ impl ShellOwner {
         } else {
             None
         };
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "dsh", "cwd": plan.cwd,
             "spawnRevision": binding.as_ref().and_then(|binding| binding.metadata.get("spawnRevision")),
         });
+        let mut secrets = Vec::new();
+        let mut route_patch = None;
+        if let Some(route) = route {
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .extend(route.binding().as_object().unwrap().clone());
+            route_patch = Some(dsh_launch::model_patch(&config_dump, &route)?);
+            plan.environment
+                .insert("MATOU_DSH_ROUTE_KEY".into(), route.api_key.clone().into());
+            if let Some(summary) = route.compaction
+                && (summary.target.source != route.target.source
+                    || summary.target.provider_id != route.target.provider_id)
+            {
+                plan.environment.insert(
+                    "MATOU_DSH_SUMMARY_KEY".into(),
+                    summary.api_key.clone().into(),
+                );
+                secrets.push(summary.api_key);
+            }
+            secrets.push(route.api_key);
+        }
         self.launch_run(
             SessionOptions {
                 session_id: session_id.to_owned(),
@@ -4754,9 +4845,11 @@ impl ShellOwner {
             },
             false,
             "",
-            Some((metadata, Vec::new(), None, None, None, None)),
+            Some((metadata, secrets, None, None, None, None)),
             None,
             Some(SpecialLaunch::Dsh {
+                switch,
+                route_patch,
                 config_dump,
                 catalog_root,
                 binding,
@@ -4767,6 +4860,122 @@ impl ShellOwner {
         let shell = self.shells.get_mut(session_id).unwrap();
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
+    }
+
+    pub(crate) fn model_card_status(&self, session: &str) -> Result<(String, String)> {
+        let shell = self
+            .shells
+            .get(session)
+            .filter(|s| !s.retiring && !s.ended && !s.provider_startup_pending)
+            .context("No active model session")?;
+        let status = self.connection.query_row(
+            "SELECT work_status FROM sessions WHERE id = ? AND archived_at IS NULL",
+            [session],
+            |row| row.get(0),
+        )?;
+        Ok((shell.run_id.clone(), status))
+    }
+
+    pub(crate) fn claude_live_role(
+        &self,
+        session: &str,
+        run: &str,
+        id: &str,
+    ) -> Option<(String, String)> {
+        let shell = self.shells.get(session)?;
+        let hook = shell.hook.as_ref()?;
+        if shell.run_id != run
+            || shell.retiring
+            || shell.ended
+            || shell.provider_startup_pending
+            || hook.claude_has_model_switch_hook
+            || hook.context_session_ended
+            || hook.claude_verified_start.as_deref() != Some(id)
+            || hook.last_observation.as_ref()?.identity.as_deref()? != id
+        {
+            return None;
+        }
+        let selector = &hook.claude_model_statusline.as_ref()?.0;
+        let (provider, model) = shell.gateway.as_ref()?.managed_role(selector)?;
+        Some((
+            safe_hook_text(&provider, &hook.secrets)?.into(),
+            safe_hook_text(&model, &hook.secrets)?.into(),
+        ))
+    }
+
+    pub(crate) fn claude_switch_snapshot(
+        &self,
+        session: &str,
+        run: &str,
+        id: &str,
+    ) -> Option<(
+        u64,
+        Arc<matou_native_core::provider_launch::ClaudeGatewayProjection>,
+    )> {
+        self.claude_live_role(session, run, id)?;
+        let shell = self.shells.get(session)?;
+        let hook = shell.hook.as_ref()?;
+        if hook.deadline.is_some() || hook.launch_metadata["permissionMode"] == "bypassPermissions"
+        {
+            return None;
+        }
+        let gateway = shell.gateway.as_ref()?;
+        let reported = hook
+            .hud
+            .context_metrics(gateway.context_observation().map(|v| v.0))
+            .1
+            .unwrap_or(0);
+        Some((
+            reported.max(hook.claude_priced?),
+            gateway.switch_projection()?,
+        ))
+    }
+
+    pub(crate) fn dsh_switch_usage(&self, session: &str, run: &str, id: &str) -> Result<u64> {
+        self.shells
+            .get(session)
+            .filter(|s| s.run_id == run && !s.retiring && !s.ended && !s.provider_startup_pending)
+            .and_then(|s| s.hook.as_ref())
+            .filter(|h| h.deadline.is_none())
+            .and_then(|h| h.dsh_usage.as_ref())
+            .filter(|(session_id, _, at)| session_id == id && at.elapsed() < Duration::from_secs(3))
+            .map(|(_, used, _)| *used)
+            .context("DSH selection or capacity unconfirmed")
+    }
+
+    pub(crate) fn agy_transport(
+        &self,
+        session: &str,
+        run: &str,
+        id: &str,
+        model: &str,
+        hash: &str,
+    ) -> Option<u64> {
+        let shell = self.shells.get(session)?;
+        let agy = shell.hook.as_ref()?.antigravity.as_ref()?;
+        let (actual, endpoint, window) = agy.live_route.as_ref()?;
+        (shell.run_id == run
+            && agy.run.conversation_id() == Some(id)
+            && actual == model
+            && endpoint == hash)
+            .then_some(*window)
+    }
+
+    pub(crate) fn antigravity_switch_usage(&self, session: &str, run: &str) -> Result<u64> {
+        let shell = self
+            .shells
+            .get(session)
+            .filter(|s| s.run_id == run && !s.retiring && !s.ended)
+            .context("Stale session run")?;
+        let hook = shell
+            .hook
+            .as_ref()
+            .filter(|h| h.antigravity.is_some())
+            .context("Not an Antigravity card")?;
+        hook.hud
+            .context_usage()
+            .0
+            .context("Current context usage unknown")
     }
 
     pub(crate) fn launch_antigravity(
@@ -4797,11 +5006,38 @@ impl ShellOwner {
             }
             AntigravityMode::Fresh => None,
         };
-        let metadata = json!({
+        let mut metadata = json!({
             "provider": "antigravity", "cwd": plan.cwd,
             "permissionMode": permission.as_str(),
             "spawnRevision": binding.as_ref().and_then(|binding| binding.metadata.get("spawnRevision")),
         });
+        let mut secrets = Vec::new();
+        if let Some((target, hash, effort)) = plan.route {
+            metadata["agentEffort"] = json!(effort);
+            metadata["providerConfigId"] = json!(target.provider_id);
+            metadata["providerSource"] = json!(target.source);
+            metadata["agentEndpointHash"] = json!(hash);
+            metadata["expectedModel"] = json!(target.model);
+            if let Some(key) =
+                antigravity_launch::env_value(&plan.environment, "AGY_LLM_GATEWAY_API_KEY")
+                    .and_then(|k| k.to_str())
+            {
+                secrets.push(key.to_owned());
+            }
+        }
+        for key in [
+            "agentContextWindow",
+            "agentSharedWindow",
+            "agentWindows",
+            "agentOfficial",
+            "agentCompaction",
+            "agentCompactionEffort",
+            "agentCompactionHash",
+        ] {
+            if let Some(v) = plan.preferences.get(key) {
+                metadata[key] = v.clone();
+            }
+        }
         self.launch_run(
             SessionOptions {
                 session_id: session_id.to_owned(),
@@ -4824,10 +5060,14 @@ impl ShellOwner {
             },
             false,
             "",
-            Some((metadata, Vec::new(), None, None, None, None)),
+            Some((metadata, secrets, None, None, None, None)),
             None,
             Some(SpecialLaunch::Antigravity {
                 mode: plan.mode,
+                verify_source: plan.verify_source,
+                official_window: binding.as_ref()
+                    .and_then(|b| antigravity_launch::official_binding(&b.metadata))
+                    .map(|(_, window)| window),
                 permission,
                 binding: binding.map(|binding| binding.id),
             }),
@@ -5037,6 +5277,8 @@ impl ShellOwner {
         };
         let mut memory = None;
         let mut permission_starting = false;
+        let mut dsh_switch = false;
+        let mut dsh_standard = false;
         let mut gateway = None;
         let mut agent_status_directory = None;
         let roles_path = options
@@ -5066,6 +5308,13 @@ impl ShellOwner {
                     ),
                 );
             let resume = resume.or_else(|| {
+                // A model switch authorizes only the restart. Do not schedule
+                // terminal keystrokes for a trust prompt on either destination.
+                if profile == LaunchProfile::Antigravity
+                    && launch_metadata["expectedModel"].is_string()
+                {
+                    return None;
+                }
                 matches!(
                     profile,
                     LaunchProfile::ClaudeCode | LaunchProfile::Antigravity
@@ -5236,6 +5485,8 @@ impl ShellOwner {
             let mut fork = None;
             match special {
                 Some(SpecialLaunch::Antigravity {
+                    verify_source,
+                    official_window,
                     mode,
                     permission,
                     binding,
@@ -5284,6 +5535,9 @@ impl ShellOwner {
                         .context("Prepare Antigravity session settings")?;
                     options.launch.env.extend(run_environment);
                     antigravity = Some(AntigravityObservation {
+                        verify_source,
+                        live_route: None,
+                        official_window,
                         run: antigravity_events::Run::new(&run_id, mode.clone(), permission),
                         binding,
                         catalog_root,
@@ -5296,6 +5550,8 @@ impl ShellOwner {
                     });
                 }
                 Some(SpecialLaunch::Dsh {
+                    switch,
+                    route_patch,
                     config_dump,
                     catalog_root,
                     binding,
@@ -5307,6 +5563,31 @@ impl ShellOwner {
                         foreman_available,
                         roles_markdown.as_deref(),
                     )?;
+                    if switch {
+                        let id = &binding
+                            .as_ref()
+                            .context("Missing DSH binding")?
+                            .provider_session_id;
+                        let patch_text = std::fs::read_to_string(&patch)?;
+                        let updated = dsh_launch::switch_patch(&patch_text, id, &launch_metadata)?;
+                        std::fs::write(&patch, updated)?;
+                        dsh_switch = true;
+                    }
+                    if let Some(document) = route_patch {
+                        use std::io::Write;
+                        if document.lines().any(|l| l == "- id: preset-standard") {
+                            ensure!(!switch, "Cannot switch a DSH summary route");
+                            let observer = std::fs::read_to_string(&patch)?;
+                            let checked =
+                                dsh_launch::require_standard(&observer, &launch_metadata)?;
+                            std::fs::write(&patch, checked)?;
+                            dsh_standard = true;
+                        }
+                        std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&patch)?
+                            .write_all(document.as_bytes())?;
+                    }
                     let expected = binding
                         .as_ref()
                         .map(|binding| binding.provider_session_id.as_str());
@@ -5453,6 +5734,8 @@ impl ShellOwner {
                 );
             }
             Some(RunHook {
+                codex_model: (profile == LaunchProfile::Codex && options.launch.argv.iter().any(|arg|arg == crate::codex_launch::MODEL_TITLE))
+                    .then(codex_model::Live::default),
                 _registration: registration,
                 profile,
                 codex_resume,
@@ -5471,6 +5754,11 @@ impl ShellOwner {
                 claude_continuation_sources: HashSet::new(),
                 claude_model_statusline: None,
                 claude_has_model_switch_hook: false,
+                claude_verified_start: None,
+                claude_priced: None,
+                claude_switch: false,
+                claude_pending_start: None,
+                claude_pending_status: None,
                 pending_claude_model: None,
                 idle_while_running_since: None,
                 last_submission: None,
@@ -5506,7 +5794,12 @@ impl ShellOwner {
                 dsh,
                 antigravity,
                 dsh_pending: Vec::new(),
-                codex_handoff: fork.as_ref()
+                dsh_switch,
+                dsh_usage: None,
+                dsh_standard,
+                standard_pending: dsh_standard.then(|| Instant::now() + identity_wait),
+                codex_handoff: fork
+                    .as_ref()
                     .filter(|(key, _)| key.starts_with(HANDOFF_FORK_KEY_PREFIX))
                     .map(|_| CodexHandoffStartup::default()),
                 fork,
@@ -5756,6 +6049,9 @@ impl ShellOwner {
     }
 
     pub fn send(&self, session_id: &str, command: WorkerCommand) -> Result<()> {
+        if matches!(&command,WorkerCommand::Write{..}|WorkerCommand::WriteShellInput{..}|WorkerCommand::WriteControlInput{..}){
+            ensure!(!self.shells.get(session_id).and_then(|s|s.hook.as_ref()).is_some_and(|h|h.standard_pending.is_some()),"DSH startup pending");
+        }
         self.shells
             .get(session_id)
             .filter(|shell| !shell.retiring)
@@ -6102,6 +6398,9 @@ impl ShellOwner {
             .iter_mut()
             .filter_map(|(id, shell)| {
                 let hook = shell.hook.as_mut()?;
+                if !shell.retiring && hook.standard_pending.is_some_and(|at| at <= Instant::now()) {
+                    return Some(id.clone());
+                }
                 if shell.ended
                     || shell.retiring
                     || !hook
@@ -6141,6 +6440,7 @@ impl ShellOwner {
         self.poll_claude_transcripts(events, hooks_drained);
         self.poll_codex_titles(events);
         self.poll_codex_handoff_identities(events);
+        self.poll_codex_switches(events);
         self.poll_antigravity_titles(events);
         self.poll_antigravity_transcripts();
         let expired_codex_forks = self
@@ -6373,6 +6673,99 @@ impl ShellOwner {
         }
         let time = now();
         let first = agy.run.conversation_id().is_none();
+        let live = (|| {
+            let data = payload
+                .get("data")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            let model = data["model"]["id"].as_str()?;
+            let digest = payload["matouAgyTransport"].as_str()?;
+            let window = data["context_window"]["context_window_size"].as_u64()?;
+            (source == antigravity_events::Source::Statusline
+                && data["version"] == "1.5.30"
+                && data["product"] == "antigravity"
+                && data["session_id"].is_string()
+                && data["session_id"] == data["conversation_id"]
+                && data["cwd"] == shell.cwd
+                && window > 0)
+                .then(|| (model.to_owned(), digest.to_owned(), window))
+        })();
+        // A resume hook can echo the previous model. Wait for the live
+        // status line before mutating the durable binding or publishing Ready.
+        // Native /model changes a model name, never a gateway. Do not
+        // persist a foreign model under the old gateway or accept more input.
+        if !first
+            && source == antigravity_events::Source::Statusline
+            && hook.launch_metadata["agentSharedWindow"].is_number()
+            && let Some(expected) = hook.launch_metadata["expectedModel"].as_str()
+        {
+            let data = payload
+                .get("data")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            if data["conversation_id"].as_str() == agy.run.conversation_id()
+                && data["session_id"] == data["conversation_id"]
+                && data["cwd"] == shell.cwd
+                && data["product"] == "antigravity"
+                && data["model"]["id"]
+                    .as_str()
+                    .is_some_and(|actual| actual != expected)
+            {
+                let reason = "Antigravity gateway model changed outside Matou. Resume the card and use the model menu.";
+                diagnostic(events, &scope.session_id, reason.into());
+                self.park_antigravity_restore(&scope, reason, events);
+                return;
+            }
+        }
+        if first && let Some(expected) = hook.launch_metadata["expectedModel"].as_str() {
+            let data = payload
+                .get("data")
+                .filter(|v| v.is_object())
+                .unwrap_or(&payload);
+            if source != antigravity_events::Source::Statusline {
+                return;
+            }
+            let Some(reported) = data["model"]["id"]
+                .as_str()
+                .or_else(|| data["model"].as_str())
+            else {
+                return;
+            };
+            let mut ids = [
+                "session_id",
+                "sessionId",
+                "conversationId",
+                "conversation_id",
+            ]
+            .iter()
+            .filter_map(|name| data[*name].as_str())
+            .filter(|id| !id.is_empty());
+            let Some(id) = ids.next() else {
+                return;
+            };
+            if reported != expected
+                || ids.any(|other| other != id)
+                || (agy.verify_source
+                    && !live.as_ref().is_some_and(|(_, hash, window)| {
+                        hook.launch_metadata["agentEndpointHash"] == *hash
+                            && hook.launch_metadata["agentSharedWindow"].as_u64().is_none_or(|n| n == *window)
+                            && (hook.launch_metadata["providerSource"] != antigravity_launch::OAUTH
+                                || agy.official_window == Some(*window))
+                    }))
+            {
+                if agy.binding.is_none() && agy.verify_source {
+                    diagnostic(events, &scope.session_id, "Antigravity model or window was not confirmed".into());
+                    self.retire_sessions(std::slice::from_ref(&scope.session_id));
+                } else if agy.binding.is_some() {
+                    self.park_antigravity_restore(
+                        &scope,
+                        "Antigravity model was not confirmed",
+                        events,
+                    );
+                }
+                return;
+            }
+        }
         let update = match agy.run.ingest(&scope.run_id, source, &payload, time) {
             AntigravityOutcome::Ignored => return,
             AntigravityOutcome::SendForkCommand => {
@@ -6401,8 +6794,23 @@ impl ShellOwner {
             }
             AntigravityOutcome::Observed(update) => update,
         };
+        if source == antigravity_events::Source::Statusline {
+            agy.live_route = live;
+        }
         if let Some(identity) = update.identity {
             let mut observed = serde_json::Map::new();
+            // Pin the first verified pair. A later statusline cannot change
+            // the return destination or enlarge the saved official window.
+            if agy.official_window.is_none()
+                && source == antigravity_events::Source::Statusline
+                && let Some((model, hash, window)) = &agy.live_route
+                && identity.model == Some(model.as_str())
+                && safe_hook_text(model, &hook.secrets) == Some(model.as_str())
+                && hash == &antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL)
+            {
+                observed.insert("agentOfficialRoot".into(),json!(antigravity_launch::endpoint_hash(&agy.catalog_root.to_string_lossy())));
+                observed.insert("agentOfficial".into(), json!({"model": model, "contextWindow": window}));
+            }
             observed.insert("cwd".into(), json!(shell.cwd));
             if let Some(model) = identity
                 .model
@@ -6417,6 +6825,25 @@ impl ShellOwner {
                 observed.insert("canFork".into(), json!(true));
             }
             let id = (self.next_id)();
+            for key in [
+                "providerSource",
+                "agentEndpointHash",
+                "agentEffort",
+                "agentContextWindow",
+                "agentSharedWindow",
+                "agentWindows",
+                "agentOfficial",
+                "agentCompaction",
+                "agentCompactionEffort",
+                "agentCompactionHash",
+            ] {
+                if let Some(value) = hook.launch_metadata.get(key) {
+                    observed.insert(key.into(), value.clone());
+                }
+            }
+            let observed_window = observed
+                .get("agentOfficial")
+                .and_then(|v| v["contextWindow"].as_u64());
             let commit = sessions::record_antigravity_identity(
                 &mut self.connection,
                 &command(id.clone(), "provider-hook.identity", id.clone()),
@@ -6440,6 +6867,7 @@ impl ShellOwner {
                     if let Some(resume) = &mut hook.resume {
                         resume.stop_trust();
                     }
+                    agy.official_window = agy.official_window.or(observed_window);
                     agy.binding = None;
                     agy.fork_pending = false;
                     hook.hud.set_resumable(true);
@@ -6741,6 +7169,9 @@ impl ShellOwner {
         let Some(observer) = &mut hook.dsh else {
             return;
         };
+        if hook.standard_pending.is_some() && payload["event_type"] != "ready" {
+            return;
+        }
         let update = match observer.observe(&scope.run_id, payload) {
             DshEventOutcome::Observed(update) => update,
             DshEventOutcome::Ignored => return,
@@ -6755,6 +7186,51 @@ impl ShellOwner {
         };
         let event = payload["event_type"].as_str();
         let data = &payload["event_data"];
+        if event == Some("ready") || event == Some("model/selection") {
+            let hud = &payload["hud"];
+            let matches = event == Some("ready")
+                && payload["ready"] == true
+                && payload["persisted"] == true
+                && payload["selectable"] == true
+                && payload["cwd"]
+                    .as_str()
+                    .is_some_and(|cwd| Path::new(cwd) == Path::new(&shell.cwd))
+                && dsh_launch::matches_selection(&hook.launch_metadata, hud);
+            if hook.dsh_standard && event == Some("ready") {
+                if payload["standardVerified"] != true
+                    || payload["ready"] != true
+                    || (hook.standard_pending.is_some()
+                        && !dsh_launch::matches_selection(&hook.launch_metadata, hud))
+                {
+                    diagnostic(
+                        events,
+                        &scope.session_id,
+                        "DSH standard compaction could not be confirmed".into(),
+                    );
+                    self.park_dsh_run(
+                        &scope.session_id,
+                        "DSH standard compaction unavailable",
+                        events,
+                    );
+                    return;
+                }
+                hook.standard_pending = None;
+            }
+            hook.dsh_usage = payload["switchTokens"]
+                .as_u64()
+                .filter(|n| {
+                    matches && *n > 0 && hud["contextWindowSize"].as_u64().is_some_and(|w| *n < w)
+                })
+                .map(|n| (update.session_id.to_owned(), n, Instant::now()));
+            if hook.dsh_switch
+                && hook.deadline.is_some()
+                && event == Some("ready")
+                && (!matches || hook.dsh_usage.is_none() || payload["switchApplied"] != true)
+            {
+                self.park_dsh_run(&scope.session_id, "DSH model recovery unconfirmed", events);
+                return;
+            }
+        }
         hook.rescue_ready |= event == Some("ready") && payload["ready"] == true;
         if event == Some("compaction/end")
             && data.get("completed").and_then(Value::as_bool) != Some(false)
@@ -6794,7 +7270,11 @@ impl ShellOwner {
                     provider_session_id: identity.session_id,
                     expected_id: expected,
                     launch_metadata: &hook.launch_metadata,
-                    observed_metadata: &Value::Null,
+                    observed_metadata: if hook.dsh_switch && expected.is_some() {
+                        &hook.launch_metadata
+                    } else {
+                        &Value::Null
+                    },
                     event_name: "ready",
                     first_for_run: hook.deadline.is_some(),
                 },
@@ -7052,11 +7532,74 @@ impl ShellOwner {
             return;
         };
         if hook.codex.is_some() {
+            // A delayed startup hook cannot settle a pending model switch.
+            if hook.codex_model.as_ref().is_some_and(|live|live.pending) {return}
             self.apply_codex_hook(scope, observation, received_at, events);
             return;
         }
         if hook.permission_identity_error.is_some() {
             return;
+        }
+        if hook.claude_switch && shell.gateway.is_none() {
+            hook.permission_identity_error = Some("Claude gateway missing".into());
+            return;
+        }
+        if hook.profile == LaunchProfile::ClaudeCode
+            && let Some(gateway) = shell.gateway.as_ref()
+        {
+            if observation.event == "SessionStart" {
+                let body = observation.hud_payload.as_ref().unwrap_or(&Value::Null);
+                let matched = body["matouGatewayDigest"]
+                    == antigravity_launch::endpoint_hash(gateway.base_url())
+                    && matches!(body["source"].as_str(), Some("startup" | "resume"))
+                    && body["cwd"]
+                        .as_str()
+                        .is_some_and(|cwd| Path::new(cwd) == Path::new(&shell.cwd));
+                hook.claude_verified_start = observation.identity.clone().filter(|_| matched);
+                hook.claude_priced = None;
+            }
+            // SessionStart has no effective model. Hold it until the matching
+            // main status line arrives, in either order, before committing.
+            if hook.claude_switch && hook.last_observation.is_none() {
+                if observation.identity != scope.expected_id || scope.expected_id.is_none() {
+                    hook.permission_identity_error = Some("Claude session changed".into());
+                    return;
+                }
+                if observation.statusline {
+                    hook.claude_pending_status = Some(observation);
+                } else if observation.event == "SessionStart" {
+                    hook.claude_pending_start = Some(observation);
+                } else {
+                    return;
+                }
+                let (Some(start), Some(status)) =
+                    (&hook.claude_pending_start, &hook.claude_pending_status)
+                else {
+                    return;
+                };
+                let id = scope.expected_id.as_deref().unwrap();
+                let body = status.hud_payload.as_ref().unwrap_or(&Value::Null);
+                let model = status.model.as_deref().unwrap_or("");
+                let valid = hook.claude_verified_start.as_deref() == Some(id)
+                    && start.hud_payload.as_ref().is_some_and(|p| {
+                        p["source"] == "resume" && p["transcript_path"] == body["transcript_path"]
+                    })
+                    && hook.main_claude_model_payload(id, body)
+                    && claude_status_usage(body).is_some()
+                    && hook.launch_metadata["assignedRole"].as_str()
+                        == model.strip_prefix("matou-role/")
+                    && gateway
+                        .managed_role(model)
+                        .is_some_and(|(provider, actual)| {
+                            hook.launch_metadata["providerConfigId"] == provider
+                                && hook.launch_metadata["model"] == actual
+                        });
+                if !valid {
+                    hook.permission_identity_error = Some("Claude route readback mismatch".into());
+                    return;
+                }
+                observation = hook.claude_pending_start.take().unwrap();
+            }
         }
         if observation.event == "PostModelSwitch" && shell.provider_startup_pending {
             hook.pending_startup_observations
@@ -7073,6 +7616,15 @@ impl ShellOwner {
                 && let Some(mut payload) = observation.hud_payload.take()
             {
                 let identity = observation.identity.as_deref().unwrap_or_default().trim();
+                if observation.statusline
+                    && hook.profile == LaunchProfile::ClaudeCode
+                    && hook.main_claude_model_payload(identity, &payload)
+                {
+                    hook.claude_priced = observation.model.as_deref()
+                        .filter(|id| id.starts_with("matou-role/"))
+                        .and_then(|id| shell.gateway.as_ref()?.managed_role(id))
+                        .and_then(|_| claude_status_usage(&payload));
+                }
                 let save_selection = hook.profile == LaunchProfile::ClaudeCode
                     && hook.main_claude_model_payload(identity, &payload)
                     && hook.observe_claude_model(&observation, &payload, shell.gateway.as_ref());
@@ -7390,6 +7942,12 @@ impl ShellOwner {
                 hook.claude_model_statusline = None;
                 hook.claude_has_model_switch_hook = false;
                 hook.pending_claude_model = None;
+                if let Some(status) = hook.claude_pending_status.take()
+                    && let Some(body) = status.hud_payload.as_ref()
+                {
+                    hook.claude_priced = claude_status_usage(body);
+                    hook.observe_claude_model(&status, body, shell.gateway.as_ref());
+                }
                 if let Some(gateway) = &shell.gateway
                     && let Some(identity) = hook
                         .last_observation
@@ -7698,10 +8256,13 @@ impl ShellOwner {
                 |binding, authority| {
                     let token = authority.lease.token.to_string();
                     let lease = native_fork_lease(&authority.lease, &token, &scope.generation)?;
-                    let metadata = json!({
+                    let mut metadata = json!({
                         "providerConfigId": binding.provider_config_id, "model": binding.model,
                         "reasoningEffort": binding.reasoning_effort, "permissionMode": binding.permission_mode, "cwd": binding.cwd,
                     });
+                    if hook.launch_metadata["providerSource"].is_string() {
+                        metadata.as_object_mut().unwrap().extend(hook.launch_metadata.as_object().unwrap().clone());
+                    }
                     commit = Some(sessions::record_codex_fork_identity(
                         &mut self.connection,
                         &command(id.clone(), "provider-hook.codex-fork", id.clone()),
@@ -8018,7 +8579,7 @@ impl ShellOwner {
             let Some(home) = hook.codex.as_ref().and_then(|codex| codex.home()) else {
                 continue;
             };
-            let Some((identity, path)) = codex_rollout_for_title(home, prefix) else {
+            let Some((identity, path)) = codex_rollout_for_title(home, prefix, false) else {
                 continue;
             };
             let Some(header) = std::fs::File::open(&path)
@@ -8455,6 +9016,9 @@ impl ShellOwner {
         let shell = self.shells.get_mut(id).expect("registered session output");
         shell.emitted_output = true;
         shell.last_output = Some(Instant::now());
+        if let Some(live) = shell.hook.as_mut().and_then(|h| h.codex_model.as_mut()) {
+            live.ingest(data);
+        }
         if let Some(hook) = &mut shell.hook
             && let Some(startup) = &mut hook.codex_handoff
         {
@@ -9400,7 +9964,7 @@ fn codex_fork_header(file: &std::fs::File) -> Option<Value> {
     (row["type"] == "session_meta").then(|| row["payload"].clone())
 }
 
-fn codex_rollout_for_title(home: &Path, prefix: &str) -> Option<(Uuid, PathBuf)> {
+fn codex_rollout_for_title(home: &Path, prefix: &str, strict: bool) -> Option<(Uuid, PathBuf)> {
     let home = home.canonicalize().ok()?;
     let sessions = home.join("sessions").canonicalize().ok()?;
     if !sessions.starts_with(home) {
@@ -9410,12 +9974,19 @@ fn codex_rollout_for_title(home: &Path, prefix: &str) -> Option<(Uuid, PathBuf)>
     let mut matched = None;
     while let Some(directory) = directories.pop() {
         let Ok(entries) = std::fs::read_dir(directory) else {
+            if strict { return None; }
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                if strict { return None; }
                 continue;
             };
+            let Ok(kind) = entry.file_type() else {
+                if strict { return None; }
+                continue;
+            };
+            if strict && kind.is_symlink() { return None; }
             let path = entry.path();
             if kind.is_dir() {
                 directories.push(path);

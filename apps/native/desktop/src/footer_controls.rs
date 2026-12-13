@@ -2,6 +2,9 @@
 // Frozen references: hud/GitControlMenu.tsx, hud/EnvironmentControlMenu.tsx,
 // and TerminalHud.tsx (QuotaDetailWindows).
 use super::*;
+#[path = "footer_models.rs"]
+mod footer_models;
+pub(super) use footer_models::ModelFeedback;
 use crate::terminal_surface::session_history_seam::local_time::local_date_time_with_year;
 use matou_native_core::git_repo::{GIT_NOT_INSTALLED, GitStatusDetail, LocalBranch};
 use matou_native_runtime::claude_accounts::ClaudeAccountsState;
@@ -19,6 +22,7 @@ const GIT_INSTALL_URL: &str = if cfg!(windows) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FooterMenu {
+    Model,
     Git,
     Environment,
     Quota,
@@ -30,6 +34,7 @@ pub(super) enum FooterMenu {
 impl FooterMenu {
     fn id(self) -> &'static str {
         match self {
+            Self::Model => "footer-model",
             Self::Git => "footer-git",
             Self::Environment => "footer-environment",
             Self::Quota => "footer-quota",
@@ -356,6 +361,7 @@ fn claude_quota_reset(
 pub(super) struct FooterPopover {
     pub(super) session: String,
     pub(super) menu: FooterMenu,
+    model_choice: Option<Value>,
     cwd: Option<PathBuf>,
     request: Option<u64>,
     result: Option<Value>,
@@ -886,6 +892,7 @@ impl Workspace {
             FooterPopover {
                 session,
                 menu,
+                model_choice: None,
                 cwd,
                 request: None,
                 result: None,
@@ -895,7 +902,11 @@ impl Workspace {
                 handoff,
                 _activation: matches!(
                     menu,
-                    FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache | FooterMenu::Handoff
+                    FooterMenu::Model
+                        | FooterMenu::Quota
+                        | FooterMenu::Stats
+                        | FooterMenu::Cache
+                        | FooterMenu::Handoff
                 )
                 .then(|| {
                     cx.observe_window_activation(window, |this, window, cx| {
@@ -907,6 +918,7 @@ impl Workspace {
             },
         );
         match menu {
+            FooterMenu::Model => self.request_models(window, cx),
             FooterMenu::Git => self.refresh_footer_git(window, cx),
             FooterMenu::Environment => self.request_footer_diagnostics(window, cx),
             FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache => {}
@@ -2150,7 +2162,8 @@ impl Workspace {
         if stroke.key == "tab"
             && matches!(
                 popup.menu,
-                FooterMenu::Git
+                FooterMenu::Model
+                    | FooterMenu::Git
                     | FooterMenu::Environment
                     | FooterMenu::Stats
                     | FooterMenu::Cache
@@ -2251,6 +2264,7 @@ impl Workspace {
         let dark = self.wiring_dark();
         let viewport = window.viewport_size();
         let (id, panel) = match popup.menu {
+            FooterMenu::Model => ("footer-model-menu", self.model_panel(popup, window, cx)),
             FooterMenu::Environment => (
                 "footer-environment-menu",
                 self.environment_panel(popup, window, cx, dark),
@@ -2358,6 +2372,7 @@ impl Workspace {
         };
         let stats_menu = popup.menu == FooterMenu::Stats;
         let panel = div()
+            .debug_selector(move || id.to_owned())
             .relative()
             .when(stats_menu, |panel| {
                 panel.max_w((viewport.width - px(32.)).max(px(0.)))
@@ -2365,7 +2380,10 @@ impl Workspace {
             .occlude()
             .child(panel)
             .children(footer_bounds_probe(id));
-        let anchor = if matches!(popup.menu, FooterMenu::Quota | FooterMenu::Cache | FooterMenu::Handoff) {
+        let anchor = if matches!(
+            popup.menu,
+            FooterMenu::Model | FooterMenu::Quota | FooterMenu::Cache | FooterMenu::Handoff
+        ) {
             anchored()
                 .anchor(Corner::BottomLeft)
                 .position_mode(AnchoredPositionMode::Local)

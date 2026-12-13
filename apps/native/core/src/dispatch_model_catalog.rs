@@ -21,8 +21,8 @@ use serde_json::Value;
 use crate::{
     agent_cli::{AgentCli, executable_id},
     dispatch_roles::{
-        AGY_EFFORTS, CODEX_EFFORTS, CODEX_MODELS, DSH_EFFORTS, agy_effort_suffix, effort_is_fixed,
-        write_dispatch_json,
+        AGY_EFFORTS, CODEX_EFFORTS, CODEX_MODELS, DSH_EFFORTS, DispatchRolesConfig,
+        agy_effort_suffix, effort_is_fixed, write_dispatch_json,
     },
 };
 
@@ -202,7 +202,7 @@ impl DispatchModelCatalog {
     }
 
     /// Run in the background, as CLI discovery may consult the login shell.
-    pub fn is_stale(&self) -> bool {
+    pub fn is_stale(&self, roles: &DispatchRolesConfig) -> bool {
         if epoch_seconds().saturating_sub(self.refreshed_at) >= 24 * 60 * 60 {
             return true;
         }
@@ -210,6 +210,7 @@ impl DispatchModelCatalog {
         let cwd = std::env::current_dir().unwrap_or_default();
         [AgentCli::Codex, AgentCli::Agy, AgentCli::Dsh]
             .into_iter()
+            .filter(|cli| roles.enabled(cli.names().0))
             .any(|cli| {
                 resolve_cli(cli, &cwd, &mut env.clone())
                     .ok()
@@ -229,19 +230,33 @@ pub struct DispatchModelRefresh {
 }
 
 /// Call on a background worker. Each provider has its own timeout and fallback.
-pub fn probe_local_cli_models(data_root: &Path) -> DispatchModelRefresh {
+pub fn probe_local_cli_models(
+    data_root: &Path,
+    roles: &DispatchRolesConfig,
+) -> DispatchModelRefresh {
     // Prevent overlapping windows from overwriting each other's partial results.
     let _probe = PROBE.lock().unwrap_or_else(|error| error.into_inner());
     let environment = std::env::vars_os().collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| data_root.to_path_buf());
     let (codex, agy, dsh) = thread::scope(|scope| {
-        let dsh = scope.spawn(|| dsh::probe(&environment));
+        let dsh = scope.spawn(|| {
+            roles
+                .enabled("dsh")
+                .then(|| dsh::probe(&environment))
+                .flatten()
+        });
         let codex = scope.spawn(|| {
+            if !roles.enabled(AgentCli::Codex.names().0) {
+                return None;
+            }
             run_cli(AgentCli::Codex, &["debug", "models"], &cwd, &environment)
                 .ok()
                 .and_then(|(out, id)| Some((parse_codex(&out)?, id)))
         });
         let agy = scope.spawn(|| {
+            if !roles.enabled(AgentCli::Agy.names().0) {
+                return None;
+            }
             run_cli(AgentCli::Agy, &["models"], &cwd, &environment)
                 .ok()
                 .and_then(|(out, id)| Some((parse_agy(&out)?, id)))

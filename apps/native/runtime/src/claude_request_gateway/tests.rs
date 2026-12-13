@@ -3395,3 +3395,29 @@ fn historical_cache_ttl_uses_the_selected_role_or_the_bound_source() -> Result<(
 
 #[path = "tests/proxy_and_oauth.rs"]
 mod proxy_and_oauth;
+
+// Companion for an isolated PTY. Both synthetic providers deliberately use
+// the same wire model: a model string alone must never identify a recipient.
+#[test]
+#[ignore = "requires two disposable loopback receivers and a private stdin/stdout pipe"]
+fn isolated_interactive_role_readback() -> Result<()> {
+    let ports: [u16; 2] =
+        serde_json::from_str(&io::stdin().lock().lines().next().context("ports")??)?;
+    let [a, b] = ports.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    let gateway = Gateway::start(Arc::new(projection(a, b)?))?;
+    println!("FIXTURE_URL={}", gateway.base_url());
+    io::stdout().flush()?;
+    let selector = io::stdin()
+        .lock()
+        .lines()
+        .next()
+        .context("statusline selector")??;
+    let route = gateway.managed_role(&selector).context("unknown role")?;
+    println!("FIXTURE_ROLE={}", json!(route));
+    io::stdout().flush()?;
+    ensure!(
+        io::stdin().lock().lines().next().context("close")?? == "close",
+        "unexpected input"
+    );
+    Ok(())
+}

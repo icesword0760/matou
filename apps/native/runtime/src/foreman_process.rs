@@ -1,6 +1,6 @@
 //! Start and supervise Foreman workers in the existing on-disk format.
 
-use super::mail::{identify, notify_started, read_prompt, timestamp, with_lock, write_json};
+use super::mail::{current_caller, notify_started, read_prompt, timestamp, with_lock, write_json};
 use super::{
     AGENTS, DEFAULT_WATCH_MINUTES, Store, USAGE, agent_id, agent_name, clock, final_text,
     mailbox_path, materials, now_ms, numbered_mail, pid_alive, read_json, short, task_argument,
@@ -11,9 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 use matou_native_core::dispatch_model_catalog::{DispatchModelCatalog, dsh};
 use matou_native_core::dispatch_roles::DSH_PROVIDER_EFFORTS;
 use matou_native_core::dispatch_roles::{
-    CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRoleMode, DispatchRolesConfig,
-    agy_effort_suffix, effort_is_fixed, effort_label_zh,
-    normalize_codex_speed as normalize_codex_tier, speed_options,
+    CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRolesConfig, agy_effort_suffix,
+    effort_is_fixed, effort_label_zh, normalize_codex_speed as normalize_codex_tier, speed_options,
 };
 use matou_native_core::git_repo::git_command;
 use regex::Regex;
@@ -263,8 +262,8 @@ pub(super) fn config(store: &Store) -> Result<i32> {
     values.insert("agent".into(), json!(agent));
     let mut defaults = Value::Object(values);
     let mut report = json!({"path": path, "exists": exists, "ignored": ignored});
-    if let Some(roles) = roles {
-        defaults["allowSubDispatch"] = json!(roles.allow_sub_dispatch);
+    defaults["allowSubDispatch"] = json!(false);
+    if roles.is_some() {
         if agent == "codex" {
             defaults["serviceTier"] = json!(codex_tier(&defaults));
         }
@@ -289,13 +288,9 @@ fn role_options(
     // Resume may load these markers from an earlier turn. Recompute them from the current file.
     options.remove("rolesAuthoritative");
     options.remove("speedFromRoles");
-    let Some(roles) = roles else {
-        options.remove("subDispatchPeers");
-        if !resume {
-            options.insert("allowDshSubDispatch".into(), json!(true));
-        }
-        return;
-    };
+    options.remove("subDispatchPeers");
+    options.remove("allowDshSubDispatch");
+    let Some(roles) = roles else { return };
     for (key, value) in SUPERVISION_FIELDS.into_iter().zip([
         json!(roles.idle_min),
         json!(roles.max_min),
@@ -332,12 +327,6 @@ fn role_options(
             options.remove("speedOverride");
         }
     }
-    let peers: Vec<_> = roles.agents.iter()
-        .filter(|role| roles.allow_sub_dispatch && role.enabled && role.mode == DispatchRoleMode::Auto
-            && role.id != agent && AGENTS.contains(&role.id.as_str()))
-        .map(|role| json!({ "id": role.id, "role": role.role, "name": agent_name(&json!({"agent": role.id})) }))
-        .collect();
-    options.insert("subDispatchPeers".into(), json!(peers));
 }
 
 fn set_status_dir(options: &mut Map<String, Value>) {
@@ -391,11 +380,39 @@ fn check_codex_config(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn depth() -> u32 {
-    std::env::var("MATOU_FOREMAN_DEPTH")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+pub(super) fn require_supervisor() -> Result<()> {
+    ensure!(
+        std::env::var_os("MATOU_FOREMAN_DEPTH")
+            .is_none_or(|depth| depth.is_empty() || depth == "0")
+            && std::env::var_os("MATOU_FOREMAN_PARENT_AGENT")
+                .is_none_or(|parent| parent.is_empty()),
+        "当前会话是 foreman 派出的执行者，禁止再次派活或续跑。"
+    );
+    Ok(())
+}
+
+fn dispatch_roles(store: &Store) -> Result<Option<DispatchRolesConfig>> {
+    require_supervisor()?;
+    let roles = store.role_config();
+    if roles.is_none()
+        && let Some(path) = std::env::var_os("MATOU_FOREMAN_ROLES_FILE")
+    {
+        ensure!(
+            !Path::new(&path).try_exists()?,
+            "无法读取派活设置，已停止派活。"
+        );
+    }
+    Ok(roles)
+}
+
+fn check_target(roles: Option<&DispatchRolesConfig>, agent: &str) -> Result<()> {
+    if let Some(config) = roles {
+        ensure!(
+            config.enabled(agent),
+            "Agent {agent} 未配置或已在 Matou 派活设置中停用，禁止派活。"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
@@ -405,32 +422,12 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
         agent,
         mut values,
     } = parse(args, false)?;
-    let roles = store.role_config();
+    let roles = dispatch_roles(store)?;
     let agent = agent
         .or_else(|| roles.as_ref().map(|config| config.default_agent.clone()))
         .or_else(|| store.legacy_default_agent())
         .unwrap_or_else(|| "codex".into());
-    let role = roles
-        .as_ref()
-        .and_then(|config| config.agents.iter().find(|role| role.id == agent));
-    ensure!(
-        !role.is_some_and(|role| !role.enabled),
-        "Agent {agent} 已在 Matou 派活设置中停用，禁止派活。"
-    );
-    let parent_agent = std::env::var("MATOU_FOREMAN_PARENT_AGENT").unwrap_or_default();
-    let allowed = if let Some(roles) = roles.as_ref() {
-        roles.allow_sub_dispatch
-            && !parent_agent.is_empty()
-            && parent_agent != agent
-            && role.is_some_and(|role| role.mode == DispatchRoleMode::Auto)
-    } else {
-        parent_agent == "codex" && agent == "dsh"
-    };
-    let depth = depth();
-    ensure!(
-        depth == 0 || depth == 1 && allowed,
-        "当前会话是 foreman 派出的执行者，禁止再次派活（防止递归套娃或已关闭二次转包）。"
-    );
+    check_target(roles.as_ref(), &agent)?;
     let cwd = values
         .get("cd")
         .and_then(Value::as_str)
@@ -466,7 +463,7 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
     options.insert("gitRoot".into(), json!(git_root(&cwd)));
     let mut state = json!({
         "task": task, "agent": agent, "createdAt": timestamp(), "status": "new", "threadId": null,
-        "pid": null, "turns": [], "options": options, "ownerSession": identify()
+        "pid": null, "turns": [], "options": options, "ownerSession": null
     });
     if !store.has_override {
         ensure!(
@@ -486,6 +483,7 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
             !dir.join("state.json").exists(),
             "Task {task} already exists; use resume or pick a new name."
         );
+        state["ownerSession"] = json!(current_caller()?);
         launch_turn_locked(
             store,
             task,
@@ -514,10 +512,12 @@ pub(super) fn prepare_resume(
             .is_none_or(|requested| requested == agent),
         "Task uses --agent {agent}; cannot switch agents on resume."
     );
+    let roles = dispatch_roles(store)?;
+    check_target(roles.as_ref(), &agent)?;
     let options = state["options"]
         .as_object_mut()
         .context("任务缺少运行设置")?;
-    role_options(&agent, store.role_config().as_ref(), options, true);
+    role_options(&agent, roles.as_ref(), options, true);
     if options.get("speedFromRoles") == Some(&Value::Bool(true))
         && values.remove("speedOverride").is_some()
     {
@@ -552,7 +552,9 @@ pub(super) fn prepare_resume(
     } else if agent == "codex" {
         options.insert("refreshModels".into(), json!(true));
     }
-    set_status_dir(options);
+    if !options.contains_key("agentStatusDir") {
+        set_status_dir(options);
+    }
     Ok(settings)
 }
 
@@ -666,6 +668,7 @@ pub(super) fn launch_turn_locked(
         if store.has_override {
             command.env("FOREMAN_RUN_DIR", &store.root);
         }
+        remove_card_gateway(&mut command);
         detach(&mut command);
         let mut child = command.spawn().context("无法启动 Foreman 监督进程")?;
         state["supervisorPid"] = json!(child.id());
@@ -784,6 +787,7 @@ pub(super) fn stop(store: &Store, task: &str) -> Result<i32> {
     let dir = store.task_dir(task)?;
     let requested = with_lock(&dir, || {
         let mut state = store.load(task)?;
+        super::mail::check_owner(&state)?;
         let supervisor = state["supervisorPid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok());
@@ -1546,6 +1550,7 @@ pub(super) fn models(store: &Store, args: &[&str]) -> Result<i32> {
         "codex" => {}
         _ => bail!("--agent must be codex, dsh or agy"),
     }
+    check_target(dispatch_roles(store)?.as_ref(), agent)?;
     let cwd = std::env::current_dir()?;
     let binary = agent_executable("codex", &cwd).ok();
     let mut lookup = CodexModels::new(store, &cwd, binary.as_deref(), None);
@@ -1578,6 +1583,51 @@ pub(super) fn models(store: &Store, args: &[&str]) -> Result<i32> {
     Ok(0)
 }
 
+// The supervisor can outlive the card. Neither it nor a model listing
+// should inherit the gateway credentials assigned to the main process.
+fn remove_card_gateway(command: &mut Command) {
+    // The supervisor outlives the card process. Its probes and workers must
+    // not retain that run's callback or depend on its Claude role gateway.
+    let profile = crate::native_hooks::PROFILE_ENV;
+    if std::env::var_os(profile).as_deref() == Some(OsStr::new("claude-code"))
+        && std::env::var_os("MATOU_SESSION_ID").is_some()
+    {
+        for name in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            command.env_remove(name);
+        }
+        for (key, _) in std::env::vars_os() {
+            if matou_native_core::provider_launch::is_claude_model_environment(&key) {
+                command.env_remove(key);
+            }
+        }
+    }
+    command
+        .env_remove(profile)
+        .env_remove("MATOU_PROVIDER_HOOK_URL")
+        .env_remove("MATOU_PROVIDER_HOOK_TOKEN");
+    command
+        .env_remove("MATOU_CODEX_ROUTE_KEY")
+        .env_remove("MATOU_DSH_ROUTE_KEY")
+        .env_remove("MATOU_DSH_SUMMARY_KEY");
+    if std::env::var_os("MATOU_AGY_CARD_GATEWAY").is_some() {
+        for name in [
+            "MATOU_AGY_CARD_GATEWAY",
+            "MATOU_AGY_WINDOW_MODEL",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_MODELS",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+        ] {
+            command.env_remove(name);
+        }
+    }
+}
+
 fn capture(bin: &Path, cwd: &Path, args: &[&str], stop: Option<&Path>) -> Result<String> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -1588,6 +1638,7 @@ fn capture(bin: &Path, cwd: &Path, args: &[&str], stop: Option<&Path>) -> Result
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
+    remove_card_gateway(&mut command);
     prepare_worker(&mut command);
     let mut child = Worker::new(command.spawn()?);
     let started = Instant::now();
@@ -1675,10 +1726,11 @@ fn worker_command(
     let mut command = Command::new(bin);
     command
         .current_dir(cwd)
-        .env("MATOU_FOREMAN_DEPTH", depth().saturating_add(1).to_string())
+        .env("MATOU_FOREMAN_DEPTH", "1")
         .env("MATOU_FOREMAN_PARENT_AGENT", agent)
         .stdout(Stdio::piped())
         .stderr(File::create(&files.stderr)?);
+    remove_card_gateway(&mut command);
     prepare_worker(&mut command);
     let input = match agent {
         "codex" => {
@@ -1803,40 +1855,11 @@ fn protocol_footer(
     round: u64,
     review: &str,
 ) -> String {
-    let task = state["task"].as_str().unwrap_or_default();
-    let options = &state["options"];
-    let cwd = options["cd"].as_str().unwrap_or_default();
     let dir = materials(dir, state);
     let prefix = store.command_prefix();
     let mut text = common_instructions(&prefix, dir, state, handbook, round, review);
     text.push_str(&agent_instructions(dir, state));
-    let mut peers = options["subDispatchPeers"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if !options["subDispatchPeers"].is_array()
-        && agent_id(state) == "codex"
-        && options["allowDshSubDispatch"] != false
-    {
-        peers.push(json!({"id":"dsh", "name":"DSH", "role":"负责前端 UI 设计与实现"}));
-    }
-    if depth() == 0 {
-        for peer in peers {
-            let Some(id) = peer["id"]
-                .as_str()
-                .filter(|id| agent_executable(id, Path::new(cwd)).is_ok())
-            else {
-                continue;
-            };
-            text.push_str(&peer_instructions(
-                &prefix,
-                &artifact_folder(dir, state, "briefs"),
-                task,
-                id,
-                &peer,
-            ));
-        }
-    }
+    text.push_str("- 仅顶层监工可使用 mt-foreman 派活或续跑。需要协作时请向发起方提问。\n");
     text
 }
 
@@ -1930,26 +1953,6 @@ fn agent_instructions(dir: &Path, state: &Value) -> String {
     text
 }
 
-fn peer_instructions(prefix: &str, dir: &Path, task: &str, id: &str, peer: &Value) -> String {
-    let name = peer["name"].as_str().unwrap_or(id);
-    let role = peer["role"]
-        .as_str()
-        .filter(|role| !role.trim().is_empty())
-        .unwrap_or("按默认职责");
-    let suffix = format!("-{id}-01");
-    let mut peer_task = task
-        .chars()
-        .take(40 - suffix.chars().count())
-        .collect::<String>();
-    peer_task.push_str(&suffix);
-    let peer_task = task_argument(&peer_task);
-    let command = format!("{prefix}mt-foreman start {peer_task} --agent {id} --cd \"工作目录\"");
-    format!(
-        "- {name} 的职责范围（{role}）先运行 {prefix}mt-foreman guide brief 逐栏写交代书，每栏必填，没有就写「无」，再用以下命令派活，从标准输入传入完整交代书。交代它先读 {} 下按序号保存的全部原始交代，再执行。对照原始交代复核后再整合，逐条注明子任务的决定和来源。只允许跨执行者转派一层。\n  {command}\n",
-        dir.display()
-    )
-}
-
 fn review_instructions(entry: &Value) -> String {
     format!("上轮验收反馈 · {}\n", super::mail::review_text(entry))
 }
@@ -2005,16 +2008,6 @@ pub fn agent_examples() -> String {
         text.push('\n');
     }
     text
-}
-
-pub fn delegation_example() -> String {
-    peer_instructions(
-        "",
-        Path::new("〈项目根目录〉/.agent-foreman/示例任务/briefs"),
-        "示例任务",
-        "dsh",
-        &json!({"name":"DSH","role":"〈设置中的职责〉"}),
-    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

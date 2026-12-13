@@ -2910,6 +2910,9 @@ fn record_provider_identity(
         let keep_launch_model_fields =
             claude_exact || claude_launch_role || claude_bound_role || catalog_model_changed;
         for (key, value) in input.launch_metadata.as_object().into_iter().flatten() {
+            if provider == "antigravity" && key == "expectedModel" {
+                continue;
+            }
             if keep_launch_model_fields && CLAUDE_MODEL_FIELDS.contains(&key.as_str()) {
                 continue;
             }
@@ -3011,6 +3014,7 @@ fn record_provider_identity(
         let mut public_metadata = serde_json::Map::new();
         for key in [
             "providerConfigId",
+            "providerSource",
             "model",
             "permissionMode",
             "loadedFromCatalog",

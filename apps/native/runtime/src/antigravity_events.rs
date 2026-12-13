@@ -101,6 +101,7 @@ pub struct Run {
     conversation: Option<String>,
     bound_cwd: Option<String>,
     bound_model: Option<String>,
+    status_window: Option<u64>,
     bound_permission: Option<PermissionMode>,
     slash_sent: bool,
     work_status: WorkStatus,
@@ -129,6 +130,7 @@ impl Run {
             conversation: None,
             bound_cwd: None,
             bound_model: None,
+            status_window: None,
             bound_permission: None,
             slash_sent: false,
             work_status: WorkStatus::Starting,
@@ -294,7 +296,22 @@ impl Run {
                     _ => true,
                 };
             let changed = self.bind_identity(&identity);
-            (changed || lifecycle).then_some(identity)
+            // A SessionStart may have confirmed the model before the first
+            // statusline supplies its window. Persist that evidence once.
+            let window = (is_statusline && identity.model.is_some()
+                && raw["matouAgyTransport"] == crate::antigravity_launch::endpoint_hash(crate::antigravity_launch::OFFICIAL))
+                .then(|| {
+                    payload
+                        .get("context_window")?
+                        .get("context_window_size")?
+                        .as_u64()
+                })
+                .flatten();
+            let new_window = window.is_some() && window != self.status_window;
+            if new_window {
+                self.status_window = window;
+            }
+            (changed || lifecycle || new_window).then_some(identity)
         });
 
         let previous_state = self.last_agent_state.as_deref();
@@ -395,6 +412,7 @@ impl Run {
             self.observed_stop = false;
             self.bound_cwd = None;
             self.bound_model = None;
+            self.status_window = None;
             self.bound_permission = None;
         }
         for (reported, bound) in [

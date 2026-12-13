@@ -2722,6 +2722,9 @@ const CONTROLS: &[&str] = &[
     "footer-git",
     "footer-environment",
     "footer-quota",
+    "footer-model",
+    "model-cancel",
+    "footer-compact",
     "footer-stats",
     "footer-cache",
     "footer-handoff",
@@ -4314,6 +4317,7 @@ pub struct Workspace {
     footer_shell: Option<String>,
     project_instructions: HashMap<AnyWindowHandle, project_instructions::Instructions>,
     footer_popovers: HashMap<AnyWindowHandle, FooterPopover>,
+    model_feedback: HashMap<String, footer_controls::ModelFeedback>,
     context_rescue_requests: HashMap<String, ContextRescueRequest>,
     dismissed_handoff_source: HashSet<String>,
     context_pack_open: HashSet<String>,
@@ -5581,6 +5585,7 @@ impl Workspace {
                 .map(str::to_owned),
             project_instructions: HashMap::new(),
             footer_popovers: HashMap::new(),
+            model_feedback: HashMap::new(),
             context_rescue_requests: HashMap::new(),
             dismissed_handoff_source: HashSet::new(),
             context_pack_open: HashSet::new(),
@@ -8451,6 +8456,7 @@ impl Workspace {
                     self.pending_loader_loads.remove(&id);
                     self.loader_remembered.remove(&id);
                     self.permission_changes.remove(&id);
+                    self.model_feedback.remove(&id);
                     self.permission_identities.remove(&id);
                     self.storage_fault_sessions.remove(&id);
                     self.storage_fault_feedback.remove(&id);
@@ -9333,6 +9339,7 @@ impl Workspace {
                     cx,
                 );
             }
+            SurfaceEventKind::Input(_) if self.model_pending(&session_id) => return,
             SurfaceEventKind::Input(bytes) => self.send(
                 Command::Input {
                     session_id: session_id.clone(),
@@ -10860,7 +10867,8 @@ impl Workspace {
         }
         for (id, terminal) in &self.terminals {
             let blocked = self.recovery_blocked(id);
-            let blocked = blocked || self.recovery_water_covers_terminal(id);
+            let blocked =
+                blocked || self.recovery_water_covers_terminal(id) || self.model_pending(id);
             let restore_hidden = self.provider_restore_hides_terminal(id);
             if restore_hidden && terminal.read(cx).focus.is_focused(window) {
                 window.blur();
@@ -13712,13 +13720,18 @@ impl Workspace {
             .values()
             .any(|change| change.outcome != PermissionOutcome::Failed);
         self.permission_changes.clear();
+        self.interrupt_model_feedback();
         if was_pending {
             self.show_permission_failure(reason, cx);
         }
     }
 
     fn show_permission_failure(&mut self, reason: &str, cx: &mut Context<Self>) {
-        self.permission_toast = Some(format!("切换失败：{reason}"));
+        self.show_card_notice(format!("切换失败：{reason}"), cx);
+    }
+
+    fn show_card_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.permission_toast = Some(message);
         self.permission_toast_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = this.update(cx, |this, cx| {
@@ -14219,6 +14232,7 @@ impl Workspace {
             object.remove("cardFocusRequestId");
             object.remove("forkSessionResult")
         });
+        self.receive_model_results(&mut graph, window, cx);
         let permission_results = graph
             .as_object_mut()
             .and_then(|object| object.remove("providerPermissionModeResults"));
@@ -21634,6 +21648,7 @@ impl Workspace {
                 )
             });
         let footer_menu = footer_menu.filter(|popup| match popup.menu {
+            FooterMenu::Model => fields.as_ref().is_some_and(|f| !f.is_shell),
             FooterMenu::Quota => quota.is_some(),
             FooterMenu::Stats => more.is_some(),
             FooterMenu::Cache => cache.is_some(),
@@ -22053,7 +22068,9 @@ impl Workspace {
                     );
                 }
             }
-            if let Some(name) = fields.name.as_deref().filter(|name| !name.is_empty()) {
+            let model_card = session.filter(|_| !fields.is_shell && matches!(fields.mode,"antigravity"|"claude-code"|"codex"|"dsh"));
+            if let Some(name) = fields.name.as_deref().filter(|name| !name.is_empty())
+                .or_else(||model_card.map(|_|locale.text("模型","Model"))) {
                 let full_label = fields
                     .live_hud
                     .as_ref()
@@ -22066,20 +22083,53 @@ impl Workspace {
                             .map(|model| model.to_owned().into())
                     })
                     .unwrap_or_else(|| name.to_owned().into());
-                primary.set(
-                    FooterSlot::Model,
-                    codex_hud::model_slot(
-                        name.to_owned().into(),
-                        full_label,
-                        locale,
-                        FOOTER_NAME_MAX_WIDTH,
-                        rgba(if fields.is_shell {
-                            palette.text
-                        } else {
-                            palette.model
-                        }),
-                    ),
+                let label = model_card
+                    .and_then(|id| self.model_pending_label(id))
+                    .unwrap_or_else(||name.to_owned());
+                let slot = codex_hud::model_slot(
+                    if model_card.is_some() {
+                        format!("{label} ▴").into()
+                    } else {
+                        label.to_owned().into()
+                    },
+                    full_label,
+                    locale,
+                    FOOTER_NAME_MAX_WIDTH,
+                    rgba(if fields.is_shell {
+                        palette.text
+                    } else {
+                        palette.model
+                    }),
                 );
+                if model_card.is_some() && self.read_only.is_none() {
+                    let button = div()
+                        .id("footer-model")
+                        .debug_selector(|| "footer-model".into())
+                        .flex()
+                        .min_w_0()
+                        .max_w(px(FOOTER_NAME_MAX_WIDTH))
+                        .child(slot);
+                    primary.set(
+                        FooterSlot::Model,
+                        self.footer_menu_trigger(
+                            button,
+                            FooterMenu::Model,
+                            footer_menu,
+                            window,
+                            cx,
+                        ),
+                    );
+                    if fields.mode=="antigravity" && let Some(model)=fields.node["manualSummaryModel"].as_str() {
+                        let text=if locale==InterfaceLocale::Chinese {format!("用 {model} 压缩")} else {format!("Compact with {model}")};
+                        let button=div().id("footer-compact").debug_selector(||"footer-compact".into())
+                            .max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .cursor_pointer().child(text);
+                        primary.set(FooterSlot::Compact,self.button(button,&self.control_focus["footer-compact"],
+                            |this,window,cx|this.open_compaction(window,cx),cx));
+                    }
+                } else {
+                    primary.set(FooterSlot::Model, slot);
+                }
             }
             let context = fields
                 .live_hud
@@ -22158,7 +22208,7 @@ impl Workspace {
                 primary.set(FooterSlot::Quota, quota);
             }
             primary.open_menu = footer_menu
-                .filter(|popup| matches!(popup.menu, FooterMenu::Cache | FooterMenu::Quota | FooterMenu::Handoff))
+                .filter(|popup| matches!(popup.menu, FooterMenu::Model | FooterMenu::Cache | FooterMenu::Quota | FooterMenu::Handoff))
                 .map(|popup| (popup.menu, cx.weak_entity()));
             status = status
                 .child(
@@ -25876,13 +25926,15 @@ enum FooterSlot {
     Model,
     Quota,
     Instructions,
+    Compact,
 }
 
 impl FooterSlot {
-    const DISPLAY_ORDER: [Self; 9] = [
+    const DISPLAY_ORDER: [Self; 10] = [
         Self::Instructions,
         Self::Permission,
         Self::Model,
+        Self::Compact,
         Self::Context,
         Self::Agents,
         Self::Quota,
@@ -25902,7 +25954,7 @@ fn fit_footer_in_order(
     widths: FooterSlotWidths,
     mut budget: Pixels,
     gap: Pixels,
-    order: [usize; 9],
+    order: [usize; 10],
 ) -> FooterSlotWidths {
     let mut fitted = FooterSlotWidths::default();
     let mut has_item = false;
@@ -26029,6 +26081,7 @@ impl Element for FooterPrimary {
                 FooterSlot::Cache,
                 FooterSlot::CacheMark,
                 FooterSlot::Instructions,
+                FooterSlot::Compact,
             ];
             fit_footer_in_order(
                 intrinsic_widths,
@@ -26077,6 +26130,7 @@ impl Element for FooterPrimary {
                     widths[FooterSlot::Cache as usize].is_some()
                         || widths[FooterSlot::CacheMark as usize].is_some()
                 }
+                FooterMenu::Model => widths[FooterSlot::Model as usize].is_some(),
                 FooterMenu::Quota => widths[FooterSlot::Quota as usize].is_some(),
                 _ => true,
             };
@@ -26582,7 +26636,13 @@ mod hud_theme_and_footer_tests {
     fn footer_primary_fits_complete_slots_in_priority_order() {
         // Permission, handoff, context, agents, cache, mark, model, quota, instructions.
         let natural = [24., 54., 40., 28., 60., 16., 120., 80., 52.].map(|width| Some(px(width)));
-        let fit = |budget| fit_footer_primary(natural, px(budget), px(6.));
+        let fit = |budget| {
+            let mut widths=FooterSlotWidths::default();
+            widths[..natural.len()].copy_from_slice(&natural);
+            let result=fit_footer_primary(widths,px(budget),px(6.));
+            assert!(result[FooterSlot::Compact as usize].is_none());
+            std::array::from_fn::<_,9,_>(|i|result[i])
+        };
         let on = |budget| fit(budget).map(|slot| slot.is_some());
         assert_eq!(
             on(520.),

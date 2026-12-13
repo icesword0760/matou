@@ -7074,3 +7074,37 @@ exec /bin/sleep 60
     ensure!(status.success(), "runtime shutdown: {stderr}");
     Ok(())
 }
+
+// Supplemental single-PID evidence only. Keep assert_shell_gone unchanged.
+struct ObservedFixturePid(i32);
+
+impl ObservedFixturePid {
+    fn live(pid: u32) -> Result<Self> {
+        let pid = i32::try_from(pid)?;
+        ensure!(pid > 1, "Invalid fixture pid");
+        // Signal zero checks existence without delivering a signal.
+        ensure!(
+            unsafe { libc::kill(pid, 0) } == 0,
+            "Cannot confirm live fixture: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(Self(pid))
+    }
+
+    fn expect_esrch(self) -> Result<()> {
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            if unsafe { libc::kill(self.0, 0) } != 0 {
+                let err = std::io::Error::last_os_error();
+                ensure!(
+                    err.raw_os_error() == Some(libc::ESRCH),
+                    "Unexpected PID check: {err}"
+                );
+                println!("fixture PID {} verified live then ESRCH", self.0);
+                return Ok(());
+            }
+            ensure!(Instant::now() < until, "Fixture still present");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

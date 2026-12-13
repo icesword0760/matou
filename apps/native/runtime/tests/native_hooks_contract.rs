@@ -61,6 +61,7 @@ fn claude_session_start_runs_with_an_empty_path_on_all_lifecycle_sources() -> Re
         ));
         assert!(context.contains("不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活"));
         assert!(context.contains("mt-foreman roles"));
+        assert!(context.contains("mt-foreman owned"));
         assert!(context.contains("用户保存的角色"));
         assert!(context.contains("反重力）**（默认兜底主力"));
         assert!(context.contains("mt ctx resume"));

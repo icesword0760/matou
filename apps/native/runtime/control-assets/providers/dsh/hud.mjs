@@ -37,7 +37,8 @@ export function observationHud(agent, host, state = createHudState()) {
   const title = text(values.title) ?? state.title
   const cwd = text(values.workingDirectory) ?? text(agent?.session?.header?.cwd)
   return {
-    ...(model ? { model } : {}), ...(model && effort ? { effort } : {}),
+    ...(model ? { model } : {}), ...(model && text(choice.provider) ? { provider: text(choice.provider) } : {}),
+    ...(used !== undefined ? { projectedTokens: Math.ceil(used) } : {}), ...(model && effort ? { effort } : {}),
     ...(used !== undefined && window !== undefined && window > 0 ? { contextPercent: Math.min(100, used / window * 100), contextWindowSize: window } : {}),
     ...(label ? { providerPermissionLabel: label } : {}), ...(title ? { title } : {}), ...(cwd ? { cwd } : {}),
     ...(state.toolsKnown ? { runningTools: [...state.active.values()].slice(0, 128).map(name => ({ name })),

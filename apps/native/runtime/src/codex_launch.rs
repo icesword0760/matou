@@ -24,6 +24,7 @@ pub(crate) const STARTUP_GRACE: Duration = Duration::from_millis(150);
 pub(crate) struct CodexLaunch {
     pub launch: ShellLaunch,
     pub provider_config_id: String,
+    pub agent_binding: Option<Value>,
     pub model: String,
     pub reasoning_effort: Option<String>,
     pub permission_mode: &'static str,
@@ -55,12 +56,11 @@ pub(crate) fn finish_argv(
         status_directory.and_then(|path| shell_environment_path_arg("MATOU_AGENT_STATUS_DIR", path))
     {
         argv.extend(["-c".into(), status_arg]);
-        if roles_file.is_file()
-            && let Some(roles_arg) =
-                shell_environment_path_arg("MATOU_FOREMAN_ROLES_FILE", roles_file)
-        {
-            argv.extend(["-c".into(), roles_arg]);
-        }
+    }
+    // The first save can happen after this process starts. Its role file is
+    // independent of whether the optional HUD status directory is writable.
+    if let Some(roles_arg) = shell_environment_path_arg("MATOU_FOREMAN_ROLES_FILE", roles_file) {
+        argv.extend(["-c".into(), roles_arg]);
     }
     argv.extend(subcommand.into_iter().flatten());
 }
@@ -92,9 +92,29 @@ pub(crate) fn prepare(
     data_root: &Path,
     cwd: &Path,
     permission_mode: Option<&Value>,
+    environment: BTreeMap<OsString, OsString>,
+    cols: u16,
+    rows: u16,
+) -> Result<CodexLaunch> {
+    prepare_for_card(
+        data_root,
+        cwd,
+        permission_mode,
+        environment,
+        cols,
+        rows,
+        None,
+    )
+}
+
+pub(crate) fn prepare_for_card(
+    data_root: &Path,
+    cwd: &Path,
+    permission_mode: Option<&Value>,
     mut environment: BTreeMap<OsString, OsString>,
     cols: u16,
     rows: u16,
+    binding: Option<&Value>,
 ) -> Result<CodexLaunch> {
     validate_cwd(cwd)?;
     let command = matou_native_core::agent_cli::AgentCli::Codex.command(&environment);
@@ -114,7 +134,13 @@ pub(crate) fn prepare(
         })
     })?;
 
-    let provider = active_provider(data_root)?;
+    use matou_native_core::provider_config::{ProviderConfigStore,ProviderConfigLocale};
+    let route=ProviderConfigStore::new(data_root, ProviderConfigLocale::En).agent_launch("codex",binding)?;
+    let provider=if let Some(route)=&route {
+        json!({"id":route.target.provider_id,"model":route.target.model,"reasoningEffort":route.effort})
+    } else {
+        active_provider(data_root)?
+    };
     ensure!(
         provider["kind"] != "subscription",
         "Subscription launch service is unavailable"
@@ -122,11 +148,34 @@ pub(crate) fn prepare(
     let field = |key: &str| provider[key].as_str().unwrap_or_default().trim();
     let model = field("model");
     let mut argv = vec!["-c".into(), "check_for_update_on_startup=false".into()];
+    if let Some(route) = &route {
+        // A dedicated Responses provider never selects the user's ChatGPT login.
+        let name = format!("matou_{}", &route.endpoint_hash()[..16]);
+        let mut overrides = vec![
+            format!("model_provider={}", json!(name)),
+            format!("model_providers.{name}.name={}", json!(name)),
+            format!(
+                "model_providers.{name}.base_url={}",
+                json!(route.endpoint.trim_end_matches('/'))
+            ),
+            format!("model_providers.{name}.env_key=\"MATOU_CODEX_ROUTE_KEY\""),
+            format!("model_providers.{name}.wire_api=\"responses\""),
+            format!("model_providers.{name}.requires_openai_auth=false"),
+        ];
+        if let Some(window)=route.context_window {overrides.push(format!("model_context_window={window}"));}
+        for arg in overrides {argv.extend(["-c".into(),arg]);}
+        environment.retain(|key,_|!["OPENAI_API_KEY","OPENAI_BASE_URL","CODEX_API_KEY","MATOU_CODEX_ROUTE_KEY"].iter().any(|k|key.eq_ignore_ascii_case(OsStr::new(k))));
+        environment.insert("MATOU_CODEX_ROUTE_KEY".into(),route.api_key.clone().into());
+    }
+    if cfg!(target_os = "macos") && route.is_some() && matches!(model,"gpt-5.4"|"gpt-5.3-codex")
+        && default_title(&cwd, &environment) {
+        argv.extend(["-c".into(), MODEL_TITLE.into()]);
+    }
     if let Some(status_line) = status_line_arg(&cwd, &environment) {
         argv.extend(["-c".into(), status_line]);
     }
     let reasoning_effort = Some(field("reasoningEffort"))
-        .filter(|effort| *effort != "follow" && EFFORTS.contains(effort));
+        .filter(|effort| *effort != "follow" && (route.is_some() || EFFORTS.contains(effort)));
     if let Some(effort) = reasoning_effort {
         argv.extend([
             "-c".into(),
@@ -159,6 +208,7 @@ pub(crate) fn prepare(
             cols,
             rows,
         },
+        agent_binding: route.as_ref().map(|r| r.binding()),
         provider_config_id: field("id").to_owned(),
         model: model.to_owned(),
         reasoning_effort: reasoning_effort.map(str::to_owned),
@@ -196,6 +246,42 @@ fn read_status_line_config(root: &Path) -> Option<StatusLineConfig> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(StatusLineConfig::default()),
         Err(_) => None,
     }
+}
+
+pub(crate) const MODEL_TITLE: &str = r#"tui.terminal_title=["thread-id","model"]"#;
+
+pub(crate) fn default_title(cwd: &Path, env: &BTreeMap<OsString, OsString>) -> bool {
+    let Some(home) = config_root(|key| get_var(env, key)) else {
+        return false;
+    };
+    // Include profile-specific settings. Never change a user's title format.
+    fn clear(dir: &Path) -> bool {
+        fn contains_title(value: &toml::Value) -> bool {
+            value.as_table().is_some_and(|table| {
+                table.contains_key("terminal_title") || table.values().any(contains_title)
+            })
+        }
+        match fs::read_to_string(dir.join("config.toml")) {
+            Ok(text) => toml::from_str::<toml::Value>(&text).is_ok_and(|v| !contains_title(&v)),
+            Err(err) => err.kind() == io::ErrorKind::NotFound,
+        }
+    }
+    let root = cwd.join(home);
+    let Some(cfg) = read_status_line_config(&root) else {
+        return false;
+    };
+    let markers = cfg
+        .project_root_markers
+        .unwrap_or_else(|| vec![".git".into()]);
+    let project = cwd
+        .ancestors()
+        .find(|dir| markers.iter().any(|name| dir.join(name).exists()))
+        .unwrap_or(cwd);
+    clear(&root)
+        && cwd
+            .ancestors()
+            .take_while(|dir| dir.starts_with(project))
+            .all(|dir| clear(&dir.join(".codex")))
 }
 
 fn status_line_arg(cwd: &Path, environment: &BTreeMap<OsString, OsString>) -> Option<String> {
@@ -438,6 +524,7 @@ status_line = ["approval-mode", "model-with-reasoning", "current-dir",
                 argv,
                 base.iter()
                     .cloned()
+                    .chain(["-c".into(), roles_arg.clone()])
                     .chain(tail.clone().into_iter().flatten())
                     .collect::<Vec<_>>()
             );
@@ -450,7 +537,15 @@ status_line = ["approval-mode", "model-with-reasoning", "current-dir",
                 tail.clone(),
             );
             let mut expected = base.clone();
-            expected.extend(["-c".into(), status_arg.clone()]);
+            expected.extend([
+                "-c".into(),
+                status_arg.clone(),
+                "-c".into(),
+                config(
+                    "MATOU_FOREMAN_ROLES_FILE",
+                    &temp.path().join("missing.json"),
+                ),
+            ]);
             expected.extend(tail.into_iter().flatten());
             assert_eq!(argv, expected);
         }

@@ -1,5 +1,10 @@
 #!/bin/sh
 set -eu
+if [ "${MATOU_CODEX_ROUTE_KEY:-}" = fixture-only ] && [ -z "${OPENAI_API_KEY:-}${OPENAI_BASE_URL:-}" ]; then
+    printf yes > "$CODEX_HOME/route-confirmed"
+else
+    printf no > "$CODEX_HOME/route-confirmed"
+fi
 printf '%s\0' "$@" > "$CODEX_HOME/argv"
 printf '%s\n' "$PWD" > "$CODEX_HOME/cwd"
 printf '%s\n' "$CODEX_HOME" "${TERM:-}" "${OPENAI_BASE_URL:-}" > "$CODEX_HOME/environment"

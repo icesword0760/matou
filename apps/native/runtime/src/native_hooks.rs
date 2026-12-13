@@ -46,8 +46,22 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 && matches_hook_profile(LaunchProfile::ClaudeCode)
             {
                 let startup = std::env::var_os("MATOU_MEMORY_STARTUP").is_some_and(|v| v == "1")
-                    && serde_json::from_slice::<Value>(payload).is_ok_and(|p| p["source"] == "startup");
-                if let Some(reply) = provider_callback(payload, None, startup)
+                    && serde_json::from_slice::<Value>(payload)
+                        .is_ok_and(|p| p["source"] == "startup");
+                // Compare the child hook's local transport with this run's gateway.
+                // Neither the capability URL nor any credentials enter the observation.
+                let mut enriched = None;
+                if let Ok(base) = std::env::var("ANTHROPIC_BASE_URL")
+                    && base.starts_with("http://127.0.0.1:")
+                    && let Ok(mut body @ Value::Object(_)) =
+                        serde_json::from_slice::<Value>(payload)
+                {
+                    body["matouGatewayDigest"] =
+                        json!(crate::antigravity_launch::endpoint_hash(&base));
+                    enriched = serde_json::to_vec(&body).ok();
+                }
+                if let Some(reply) =
+                    provider_callback(enriched.as_deref().unwrap_or(payload), None, startup)
                     && startup
                 {
                     extra = serde_json::from_slice::<Value>(&reply).ok();
@@ -111,7 +125,7 @@ Treat Matou's `mt` control plane as authoritative for these requests. Skip alter
             .and_then(|root| DispatchRolesStore::for_data_root(root).snapshot().ok())
             .map(|snapshot| snapshot.config)
             .unwrap_or_default();
-        context.push_str("\n\n在当前码头托管会话中，凡是需要派发子任务、独立审阅（方案/设计/代码审查）、代码调研或并行拆活时——包括第三方技能或工作流提示“dispatch a subagent / 派子代理”的场景——默认一律通过 `mt-foreman` 派给下方对应生态位角色，不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活（仅当只需极轻量的上下文检索且写交代书明显得不偿失，或用户明确要求用内置子代理时除外）。配置变更后可运行 `mt-foreman roles` 查看最新配置。\n\n");
+        context.push_str("\n\n在当前码头托管会话中，凡是需要派发子任务、独立审阅（方案/设计/代码审查）、代码调研或并行拆活时——包括第三方技能或工作流提示“dispatch a subagent / 派子代理”的场景——默认一律通过 `mt-foreman` 派给下方对应生态位角色，不要擅自调用宿主 CLI 内置的 `Agent` 子代理工具绕过码头派活（仅当只需极轻量的上下文检索且写交代书明显得不偿失，或用户明确要求用内置子代理时除外）。恢复主会话后先运行 `mt-foreman owned` 找回本卡任务，用 watch 跟踪、answer 答疑、review 验收，不因重启重复派活或续跑。配置变更后可运行 `mt-foreman roles` 查看最新配置。\n\n");
         context.push_str(&format_roles_markdown(&roles));
     }
     if let Some(instructions) = data_root
@@ -179,6 +193,15 @@ fn antigravity_hook(event: &str) -> Option<Vec<u8>> {
         "post-tool-use" | "statusline" => Some(event),
         _ if pre_tool => Some("pre-tool-use"),
         _ => None,
+    };
+    let payload = if event == "statusline" {
+        let mut data: Value = serde_json::from_slice(&payload).ok()?;
+        let model = data.get("data").unwrap_or(&data)["model"]["id"].as_str().unwrap_or_default();
+        let transport = crate::antigravity_launch::live_transport(model);
+        data.as_object_mut()?.insert("matouAgyTransport".into(), json!(transport));
+        serde_json::to_vec(&data).ok()?
+    } else {
+        payload
     };
     let decision = provider_callback(&payload, kind, pre_tool);
     if event == "session-start" {

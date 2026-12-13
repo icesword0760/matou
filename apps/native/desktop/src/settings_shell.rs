@@ -1,16 +1,5 @@
-//! Frozen settings shell for Claude Code provider management.
-//!
-//! Scope of this level:
-//! - the bottom-bar entry button and the full right-workspace page shell;
-//! - the settings navigation entries under static section headings
-//!   (Claude Code selected by default);
-//! - the Claude Code provider cards (display, switch, add, edit);
-//! - the API provider picker and add/edit dialog.
-//!
-//! Deferred by the assignment and deliberately not rendered as fake controls:
-//! - subscription sign-in and refresh;
-//! - the compaction block below the Claude model assignments.
-//!
+//! Native settings shell. Agent settings share a connection directory while
+//! preserving each main session client’s model choices. Dispatch stays separate.
 //! GPUI has no ARIA surface; keyboard-operable buttons and the selected/pressed
 //! visual state stand in for `aria-pressed` / `aria-current` and this limitation
 //! is reported to the integrator.
@@ -61,6 +50,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use self::skin_settings::{
     SkinSettings, action_shadow, action_surface, primary_surface, settings_header_decal,
 };
+#[path = "agent_settings.rs"]
+mod agent_settings;
+
 use crate::provider_settings::{
     DELETE_FAILED, ProviderDraft, ProviderSettings, ProviderUpdate, suffix_context_window,
 };
@@ -1354,7 +1346,7 @@ pub(crate) enum SettingsPage {
 impl SettingsPage {
     fn title(self, locale: InterfaceLocale) -> &'static str {
         match self {
-            Self::ClaudeCode => "Claude Code",
+            Self::ClaudeCode => "Agent",
             Self::Appearance => locale.text("外观与皮肤", "Appearance & Skins"),
             Self::Language => locale.text("语言与时区", "Language & time zone"),
             Self::Dispatch => locale.text("派活", "Dispatch"),
@@ -1369,7 +1361,7 @@ impl SettingsPage {
 
     fn subtitle(self, locale: InterfaceLocale) -> &'static str {
         match self {
-            Self::ClaudeCode => locale.text("管理已接入通道、模型分配和对话压缩。", "Manage connected providers, model allocation, and conversation compaction."),
+            Self::ClaudeCode => locale.text("分别设置直接开启的主会话。执行者在「派活」中设置。", "Configure main sessions here and workers in Dispatch."),
             Self::Appearance => locale.text(
                 "皮肤同时接管界面外壳与终端 16 色；选中自定义皮肤后直接锁定，不随系统明暗切换。",
                 "Skins style the interface and the 16 terminal colors. A custom skin stays in use when the system switches between light and dark.",
@@ -2646,7 +2638,10 @@ impl Editor {
         let Some(id) = self.draft.id.as_deref() else {
             return;
         };
-        let Some(provider) = providers.iter().find(|provider| provider["id"] == id) else {
+        let Some(provider) = providers
+            .iter()
+            .find(|provider| provider["id"] == id && provider["cli"] == self.draft.cli)
+        else {
             return;
         };
         let latest = ProviderDraft::from_provider(provider);
@@ -3016,6 +3011,7 @@ pub struct SettingsShell {
     time_zone_menu_open: bool,
     language_zone_focus: LanguageZoneFocus,
     providers: ProviderSettings,
+    agents: agent_settings::Panel,
     compaction: CompactionUi,
     subscription_settings_open: bool,
     assignments: ClaudeAssignments,
@@ -3096,6 +3092,7 @@ impl SettingsShell {
             time_zone_menu_open: false,
             language_zone_focus: LanguageZoneFocus::new(cx),
             providers,
+            agents: Default::default(),
             compaction: CompactionUi::new(window, cx),
             subscription_settings_open: false,
             assignments: ClaudeAssignments::new(commands),
@@ -5155,6 +5152,9 @@ impl SettingsShell {
     }
 
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_agent_picker(cx) {
+            return;
+        }
         if self.page == SettingsPage::Memory
             && self
                 .memory
@@ -5254,6 +5254,7 @@ impl SettingsShell {
             self.keyboard_focus = true;
             cx.notify();
         }
+        self.close_agent_picker(cx);
         self.dismiss_time_zone_menu(cx);
         self.dismiss_dispatch_menu(window, cx);
     }
@@ -5400,10 +5401,15 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_agent_picker(cx);
         let update = self.providers.receive(reply);
         self.apply_update(update, window, cx);
         if let Some(editor) = &mut self.editor {
-            editor.sync_provider_metadata(self.providers.providers());
+            editor.sync_provider_metadata(if editor.draft.is_codex() {
+                &self.providers.shared
+            } else {
+                self.providers.providers()
+            });
         }
         // A start/reopen reply can move the flow back to waiting without any
         // timer running; restart the single chain here.
@@ -5488,6 +5494,10 @@ impl SettingsShell {
                     editor.subscription = None;
                 }
                 self.close_editor(window, cx);
+                if use_for_all.is_none() {
+                    // Refresh derived Claude role rows after a shared connection edit.
+                    self.providers.load();
+                }
                 if let Some(id) = use_for_all {
                     let request = self.assignments.apply_all(&id, &self.providers);
                     self.watch_assignment_reply(request, cx);
@@ -5900,17 +5910,27 @@ impl SettingsShell {
         }
         self.appearance.clear_name_edit();
         if self.page == SettingsPage::ClaudeCode {
-            // Leaving the provider page discards page-local editor/picker state
-            // and the loaded provider projection; returning reads it again.
+            // Re-read the provider projection on return. Keep unsaved choices.
             self.cancel_subscription_flow();
-            self.compaction.reset();
+            self.compaction.open = None;
+            if !self
+                .compaction
+                .draft
+                .as_ref()
+                .zip(self.providers.compaction())
+                .is_some_and(|(draft, saved)| draft.is_dirty(saved))
+            {
+                self.compaction.reset();
+            }
             self.providers.discard_fetch();
             self.release_subscription_settings_round(cx);
             self.editor = None;
             self.card_controls.clear();
             self.keyboard_focus = false;
             self.providers.reset_for_page();
-            self.assignments.reset();
+            if !self.assignments.dirty() {
+                self.assignments.reset();
+            }
             self.assignment_view.update(cx, |view, cx| {
                 view.close_menu(window, cx);
                 view.collapse_tiers();
@@ -5919,6 +5939,7 @@ impl SettingsShell {
         if self.page == SettingsPage::Dispatch {
             self.dispatch_panel = None;
         }
+        self.close_agent_picker(cx);
         self.page = page;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.time_zone_menu_open = false;
@@ -6640,7 +6661,7 @@ impl SettingsShell {
             let row = match page {
                 SettingsPage::ClaudeCode => row
                     .child(icon("settings-2", 15., icon_color))
-                    .child("Claude Code"),
+                    .child("Agent"),
                 SettingsPage::Dispatch => row
                     .child(icon("task", 15., icon_color))
                     .child(page.title(self.locale)),
@@ -6800,6 +6821,7 @@ impl SettingsShell {
     fn render_page(
         &mut self,
         page: SettingsPage,
+        actions: &mut Option<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -6833,7 +6855,7 @@ impl SettingsShell {
         let mut body = div().flex().flex_col().w_full();
         match page {
             SettingsPage::ClaudeCode => {
-                let content = self.claude_content(window, cx);
+                let content = self.claude_content(actions, window, cx);
                 body = body.child(self.legacy_surface(content));
             }
             SettingsPage::Language => {
@@ -8309,33 +8331,31 @@ impl SettingsShell {
             .child(retry)
     }
 
-    fn claude_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn claude_content(
+        &mut self,
+        actions: &mut Option<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let palette = self.skin.palette;
         let mut content = div().flex().flex_col().w_full();
-        let panel = self
-            .assignments
-            .panel_localized(&self.providers, self.locale);
-        let assignments = self.assignment_view.update(cx, |view, cx| {
-            view.render_panel(panel, self.keyboard_focus, self.skin.clone(), window, cx)
-        });
+        content = content.child(self.agent_tabs(cx));
         if self.providers.loading() {
-            return content
-                .child(
-                    div()
-                        .mt(px(23.))
-                        .p(px(14.))
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(rgba(palette.workspace.line))
-                        .bg(rgba(palette.workspace.panel))
-                        .text_size(px(10.))
-                        .text_color(rgba(palette.workspace.muted))
-                        .child(
-                            self.locale
-                                .text("正在载入供应商配置…", "Loading the provider configuration…"),
-                        ),
-                )
-                .child(assignments);
+            return content.child(
+                div()
+                    .mt(px(23.))
+                    .p(px(14.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgba(palette.workspace.line))
+                    .bg(rgba(palette.workspace.panel))
+                    .text_size(px(10.))
+                    .text_color(rgba(palette.workspace.muted))
+                    .child(
+                        self.locale
+                            .text("正在载入供应商配置…", "Loading the provider configuration…"),
+                    ),
+            );
         }
 
         if let Some((title, body, error)) = self.providers.notice() {
@@ -8351,6 +8371,17 @@ impl SettingsShell {
         }
 
         content = content.child(self.provider_cards(window, cx));
+        content = content.child(self.agent_models(actions, window, cx));
+        if self.agents.tab != 0 {
+            return content;
+        }
+        let panel = self
+            .assignments
+            .panel_localized(&self.providers, self.locale);
+        let (assignments, bar) = self.assignment_view.update(cx, |view, cx| {
+            view.render_panel(panel, self.keyboard_focus, self.skin.clone(), window, cx)
+        });
+        *actions = Some(bar);
         content = content.child(assignments);
         self.sync_compaction(cx);
         content.child(self.render_compaction(window, cx))
@@ -8507,7 +8538,7 @@ impl SettingsShell {
         let button_text = provider_action.map_or(ext.primary_text, |action| action.text);
         let button_shadow = provider_action.map_or(ext.primary_shadow, |action| action.shadow);
         let busy = self.busy();
-        let count = self.providers.providers().len();
+        let count = self.agent_channels().len();
         let mut add = div()
             .id("settings-add-provider")
             .h(px(34.))
@@ -8595,8 +8626,8 @@ impl SettingsShell {
                             .text_size(px(11.))
                             .text_color(rgba(palette.workspace.muted))
                             .child(self.locale.text(
-                                "管理账号登录、API Key 与上下文窗口",
-                                "Manage account sign-in, API keys, and context windows",
+                                "第三方供应商只需添加一次，四端共享。官方账号各自独立。",
+                                "Share third-party providers across agents. Official accounts stay separate.",
                             )),
                     ),
             )
@@ -8661,7 +8692,7 @@ impl SettingsShell {
     }
 
     fn provider_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let providers = self.providers.providers().to_vec();
+        let providers = self.agent_channels();
         let container_width = provider_container_width(f32::from(window.viewport_size().width));
         let palette = self.skin.palette;
         let mut list = div()
@@ -8691,7 +8722,11 @@ impl SettingsShell {
             let id = provider["id"].as_str().unwrap_or_default();
             let controls = self
                 .card_controls
-                .entry(id.to_owned())
+                .entry(if provider["cli"] == "codex" {
+                    format!("codex:{id}")
+                } else {
+                    id.to_owned()
+                })
                 .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)))
                 .clone();
             list = list.child(self.provider_card(
@@ -9107,8 +9142,24 @@ fn globe_icon(size: f32, color: u32) -> AnyElement {
 
 impl SettingsShell {
     fn can_delete_provider(&self, id: Option<&str>) -> bool {
-        self.providers.custom_provider(id).is_some()
-            && id.is_some_and(|id| !self.assignments.provider_in_use(id, &self.providers))
+        let Some(id) = id else {
+            return false;
+        };
+        let cli = self
+            .editor
+            .as_ref()
+            .map_or("claude-code", |editor| editor.draft.cli.as_str());
+        let reference = matou_native_core::provider_config::claude_reference(cli, id);
+        (self
+            .providers
+            .shared
+            .iter()
+            .any(|p| p["cli"] == cli && p["id"] == id)
+            || cli == "claude-code" && self.providers.custom_provider(Some(id)).is_some())
+            && !self
+                .assignments
+                .provider_in_use(&reference, &self.providers)
+            && self.agent_references(cli, id).is_empty()
     }
 
     fn editor_request_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9137,7 +9188,9 @@ impl SettingsShell {
             Some(ConfirmKind::Delete) => {
                 let id = editor.draft.id.clone();
                 if !self.can_delete_provider(id.as_deref())
-                    || !id.as_deref().is_some_and(|id| self.providers.delete(id))
+                    || !id
+                        .as_deref()
+                        .is_some_and(|id| self.providers.delete(&editor.draft.cli, id))
                 {
                     self.apply_update(ProviderUpdate::DeleteFailed(None), window, cx);
                 }
@@ -10140,35 +10193,32 @@ impl SettingsShell {
         let editing = work.id.is_some();
         let can_delete = !busy && self.can_delete_provider(work.id.as_deref());
         let label = self.locale.text("删除", "Delete");
-        let delete = self
-            .providers
-            .custom_provider(work.id.as_deref())
-            .map(|_| {
-                let button = div()
-                    .id("provider-setup-delete")
-                    .min_h(px(38.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(rgba(colors.error_text))
-                    .child(label);
-                let button = if can_delete {
-                    wire_dialog_button(
-                        button.cursor_pointer().hover(|style| style.underline()),
-                        &editor.focus.delete,
-                        7.,
-                        self.keyboard_focus,
-                        |this, window, cx| this.editor_request_delete(window, cx),
-                        cx,
-                    )
-                } else {
-                    button
-                        .opacity(0.55)
-                        .cursor(CursorStyle::OperationNotAllowed)
-                };
-                mark_provider(button, "delete", label, can_delete)
-            });
+        let delete = work.id.as_deref().filter(|_| !work.built_in).map(|_| {
+            let button = div()
+                .id("provider-setup-delete")
+                .min_h(px(38.))
+                .flex()
+                .items_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight(600.))
+                .text_color(rgba(colors.error_text))
+                .child(label);
+            let button = if can_delete {
+                wire_dialog_button(
+                    button.cursor_pointer().hover(|style| style.underline()),
+                    &editor.focus.delete,
+                    7.,
+                    self.keyboard_focus,
+                    |this, window, cx| this.editor_request_delete(window, cx),
+                    cx,
+                )
+            } else {
+                button
+                    .opacity(0.55)
+                    .cursor(CursorStyle::OperationNotAllowed)
+            };
+            mark_provider(button, "delete", label, can_delete)
+        });
         let blocked = delete.is_some() && !can_delete && !busy;
         let save_label = if busy {
             self.locale.text("保存中…", "Saving…")
@@ -10189,7 +10239,7 @@ impl SettingsShell {
             cx,
             |this, window, cx| this.editor_save(false, window, cx),
         );
-        let add_all = (!editing).then(|| {
+        let add_all = (!editing && !work.is_codex() && self.agents.tab == 0).then(|| {
             let label = self
                 .locale
                 .text("添加并全部使用", "Add and use for all tiers");
@@ -10848,11 +10898,7 @@ impl SettingsShell {
         if let Some(kind) = editor.confirm {
             let deleting = kind == ConfirmKind::Delete;
             let (title, description, action_id, action) = if deleting {
-                let name = self
-                    .providers
-                    .custom_provider(editor.draft.id.as_deref())
-                    .and_then(|provider| provider["name"].as_str())
-                    .unwrap_or(&editor.draft.name);
+                let name = &editor.draft.name;
                 (
                     format!("删除「{name}」？"),
                     self.locale.text(
@@ -13528,7 +13574,8 @@ impl Render for SettingsShell {
         } else {
             Some(self.render_nav(window, cx).w(px(nav_width)))
         };
-        let page = self.render_page(self.page, window, cx);
+        let mut actions = None;
+        let page = self.render_page(self.page, &mut actions, window, cx);
         let mut main = div()
             .id("settings-main-scroll")
             .flex_1()
@@ -13548,7 +13595,33 @@ impl Render for SettingsShell {
         if let Some(nav) = nav {
             surface = surface.child(nav);
         }
-        surface = surface.child(main);
+        if let Some(actions) = actions {
+            let colors = self.skin.palette.workspace;
+            surface = surface.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(main.min_h_0())
+                    .child(
+                        actions
+                            .id("agent-actions")
+                            .debug_selector(|| "agent-actions".into())
+                            .flex_shrink_0()
+                            .px(px(pad_x))
+                            .py(px(12.))
+                            .text_size(px(12.))
+                            .text_color(rgba(colors.text))
+                            .border_t_1()
+                            .border_color(rgba(colors.line))
+                            .bg(rgba(colors.panel)),
+                    ),
+            );
+        } else {
+            surface = surface.child(main);
+        }
         // The fused Windows title bar occupies the first 48px of the stage.
         // Reserve it as padding so no settings control can slide under the
         // caption cluster; the drag strip itself is added below.

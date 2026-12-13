@@ -51,6 +51,7 @@ pub struct CodexForkAuthority {
 }
 
 pub struct CodexForkLaunch {
+    pub agent_binding: Option<serde_json::Value>,
     pub authority: CodexForkAuthority,
     pub launch: ShellLaunch,
     pub permission_mode: &'static str,
@@ -332,6 +333,7 @@ impl CodexForkIntent {
                 permission_mode: plan.permission_mode,
             });
             Ok(CodexForkLaunch {
+                agent_binding: plan.agent_binding,
                 authority,
                 launch: plan.launch,
                 permission_mode: plan.permission_mode,

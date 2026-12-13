@@ -541,7 +541,7 @@ impl AssignmentView {
         skin: Arc<ResolvedSkin>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, Div) {
         self.colors = AssignmentColors::new(&skin);
         self.skin = skin;
         let colors = self.colors;
@@ -745,14 +745,19 @@ impl AssignmentView {
                 )),
         );
 
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(10.))
-            .pt(px(2.))
-            .pb(px(14.));
-        if !collapsed {
+        let mut actions = div().flex().items_center().flex_wrap().gap(px(10.)).child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgba(colors.muted))
+                .child(if can_restore {
+                    self.locale
+                        .text("Claude Code · 未保存", "Claude Code · Unsaved")
+                } else {
+                    self.locale
+                        .text("Claude Code · 已保存", "Claude Code · Saved")
+                }),
+        );
+        {
             actions = actions
                 .child(assignment_action_button(
                     "claude-assignment-restore",
@@ -845,9 +850,6 @@ impl AssignmentView {
                     .child(note),
             );
         }
-        if !collapsed || saved {
-            footer = footer.child(actions);
-        }
         if save_error {
             footer = footer.child(
                 div()
@@ -882,7 +884,7 @@ impl AssignmentView {
             }
         }
 
-        outer.into_any_element()
+        (outer.into_any_element(), actions)
     }
 
     fn summary_bar(
@@ -2868,7 +2870,7 @@ impl ClaudeAssignments {
             .is_some_and(|pending| pending.operation == AssignmentRequest::Save)
     }
 
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.baseline.as_ref().is_some_and(|baseline| {
             baseline != &self.draft || self.search_baseline != self.search_draft
         })
@@ -3105,8 +3107,17 @@ impl ClaudeAssignments {
     }
 
     pub(crate) fn provider_in_use(&self, id: &str, providers: &ProviderSettings) -> bool {
-        self.baseline.is_none()
-            || !self.used_tiers(id, providers).is_empty()
+        self.baseline.is_none() || self.references_provider(id, providers)
+    }
+
+    // Loading blocks deletion but does not establish a reference.
+    pub(super) fn references_provider(&self, id: &str, providers: &ProviderSettings) -> bool {
+        !self.used_tiers(id, providers).is_empty()
+            || self.draft.values().any(|target| target.provider_id == id)
+            || self
+                .search_draft
+                .as_ref()
+                .is_some_and(|target| target.provider_id == id)
             || self
                 .search_baseline
                 .as_ref()

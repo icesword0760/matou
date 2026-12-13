@@ -138,6 +138,18 @@ pub(crate) fn prepare_fork(
     cols: u16,
     rows: u16,
 ) -> Result<CodexLaunch> {
+    if binding.metadata.get("providerSource").is_some()
+        || binding.metadata.get("agentEndpointHash").is_some()
+    {
+        return prepare_with_binding(
+            data_root,
+            cwd,
+            Some(&binding.metadata),
+            environment,
+            cols,
+            rows,
+        );
+    }
     let default = codex_launch::active_provider(data_root)?;
     let metadata = &binding.metadata;
     let source_id = metadata["providerConfigId"]
@@ -175,13 +187,14 @@ pub(crate) fn prepare_fork(
     if default["kind"] == "subscription" || model_unavailable(&default, &default["model"]) {
         return Err(ForkDisabledReason::NoAvailableModel.into());
     }
-    codex_launch::prepare(
+    codex_launch::prepare_for_card(
         data_root,
         cwd,
         metadata.get("permissionMode"),
         environment,
         cols,
         rows,
+        Some(metadata),
     )
 }
 
@@ -198,14 +211,18 @@ fn prepare_with_binding(
         let value = environment.get(&key).cloned();
         (key, value)
     });
-    let mut plan = codex_launch::prepare(
+    let mut plan = codex_launch::prepare_for_card(
         data_root,
         cwd,
         metadata.and_then(|metadata| metadata.get("permissionMode")),
         environment,
         cols,
         rows,
+        metadata,
     )?;
+    if plan.agent_binding.is_some() {
+        return Ok(plan);
+    }
     if let Some(metadata) = metadata {
         if let Some(id) = metadata["providerConfigId"]
             .as_str()

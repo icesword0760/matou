@@ -3,8 +3,8 @@
 use crate::agent_hud_projection::timestamp_ms;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use matou_native_core::dispatch_roles::{
-    DispatchDocument, DispatchRolesConfig, DispatchRolesStore, ROLES_FILENAME,
-    format_roles_markdown,
+    BUILTIN_AGENTS as AGENTS, DispatchDocument, DispatchRolesConfig, DispatchRolesStore,
+    ROLES_FILENAME, format_roles_markdown,
 };
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -19,7 +19,7 @@ mod mail;
 #[path = "foreman_process.rs"]
 mod process;
 
-pub use process::{agent_examples, common_example, delegation_example};
+pub use process::{agent_examples, common_example};
 
 const SKILL: &str =
     include_str!("../control-assets/providers/claude-plugin/skills/agent-foreman/SKILL.md");
@@ -34,6 +34,7 @@ const USAGE: &str = "Usage:
   mt-foreman config
   mt-foreman models [--model M] [--effort E] [--refresh-models]
   mt-foreman status [任务名]
+  mt-foreman owned  （本卡派出的任务）
   mt-foreman review <任务名> <轮次> accept|rework|decision [--message <文件>]
   mt-foreman watch <任务名> [--watch-min N]
   mt-foreman start <任务名> --cd <目录> [--brief <文件>] [选项]
@@ -41,7 +42,6 @@ const USAGE: &str = "Usage:
   mt-foreman send|resume <任务名> [--message <文件>] [选项]
   mt-foreman ask|inbox|answer|note <任务名>";
 const DEFAULT_WATCH_MINUTES: f64 = 29.0;
-const AGENTS: [&str; 3] = ["codex", "dsh", "agy"];
 
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     let result =
@@ -105,7 +105,12 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["config"] => process::config(&Store::from_environment()?),
                 ["models", options @ ..] => process::models(&Store::from_environment()?, options),
                 ["status"] => {
-                    Store::from_environment()?.list()?;
+                    Store::from_environment()?.list(None)?;
+                    Ok(0)
+                }
+                ["owned"] => {
+                    let caller = mail::current_caller()?.context("无法确认当前卡片")?;
+                    Store::from_environment()?.list(Some(&caller["ref"]))?;
                     Ok(0)
                 }
                 ["status", task] => {
@@ -265,7 +270,7 @@ impl Store {
         (config["version"].as_u64() == Some(1) && AGENTS.contains(&agent)).then(|| agent.into())
     }
 
-    fn list(&self) -> Result<()> {
+    fn list(&self, owner: Option<&Value>) -> Result<()> {
         let mut entries = Vec::new();
         for root in std::iter::once(&self.root).chain(&self.legacy) {
             match fs::read_dir(root) {
@@ -291,6 +296,30 @@ impl Store {
             };
             let state: Value =
                 serde_json::from_slice(&bytes).with_context(|| file.display().to_string())?;
+            if let Some(owner) = owner {
+                if &state["ownerSession"]["ref"] != owner {
+                    continue;
+                }
+                let dir = entry.path();
+                let status = if orphaned(&state) {
+                    "failed".into()
+                } else if state["status"] == "completed" {
+                    mail::last_review(&dir, &state)
+                        .map(|review| shown(&review["verdict"]))
+                        .unwrap_or_else(|| "pending-review".into())
+                } else if let Some(question) = blocking_question(&dir, &state) {
+                    format!("waiting-answer #{}", question["n"])
+                } else {
+                    shown(&state["status"])
+                };
+                rows.push(format!(
+                    "{}\t{status}\t{}\t{}",
+                    entry.file_name().to_string_lossy(),
+                    agent_id(&state),
+                    turns(&state).len()
+                ));
+                continue;
+            }
             rows.push(format!(
                 "{}\t{}\t{}",
                 entry.file_name().to_string_lossy(),

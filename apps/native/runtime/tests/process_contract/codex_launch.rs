@@ -548,7 +548,7 @@ fn codex_launch_rolls_back_missing_and_immediately_exiting_commands() -> Result<
             );
             assert_shell_gone(u32::try_from(runs[1].pid.context("early Codex PID")?)?)?;
             let actual = argv(&codex_home.join("argv"))?;
-            let (hook_argv, foreman_argv) = actual.split_at(actual.len() - 2);
+            let (hook_argv, foreman_argv) = actual.split_at(actual.len() - 4);
             assert_hook_argv(
                 hook_argv,
                 &[
@@ -569,6 +569,11 @@ fn codex_launch_rolls_back_missing_and_immediately_exiting_commands() -> Result<
                     format!(
                         "shell_environment_policy.set.MATOU_AGENT_STATUS_DIR={}",
                         json!(child.data.join("agent-status").join(&session))
+                    ),
+                    "-c".into(),
+                    format!(
+                        "shell_environment_policy.set.MATOU_FOREMAN_ROLES_FILE={}",
+                        json!(child.data.join("dispatch-roles.json"))
                     ),
                 ]
             );
@@ -638,5 +643,36 @@ fn project_memory_new_agent_from_shell() -> Result<()> {
     child.send(Command::Shutdown)?;
     child.closed()?;
     assert!(child.wait()?.0.success());
+    Ok(())
+}
+
+#[test]
+fn isolated_pid_shell_before_failed_codex_launch() -> Result<()> {
+    for (program, exit) in [("missing-codex", None), ("Codex fixture", Some(23))] {
+        let root = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(5)
+            .tempdir()?;
+        let (mut child, _) = fixture(&root.path().canonicalize()?, program, exit)?;
+        let old = ObservedFixturePid::live(child.shell_pid()?)?;
+        child.input("codex")?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Event::Diagnostic(message) = child.event(deadline, true)? {
+                ensure!(message.contains(if exit.is_some() {
+                    "code 23"
+                } else {
+                    "missing-codex"
+                }));
+                break;
+            }
+        }
+        child.frame(|rows, _, _| rows.iter().any(|row| row == PROMPT))?;
+        old.expect_esrch()?;
+        child.send(Command::Shutdown)?;
+        assert!(child.closed()?.is_empty());
+        let (status, stderr) = child.wait()?;
+        ensure!(status.success(), "{stderr}");
+    }
     Ok(())
 }

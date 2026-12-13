@@ -481,17 +481,10 @@ impl DispatchRolesPanel {
             )
             .to_owned(),
             Agents => foreman::agent_examples(),
-            Delegation => {
-                let status = if self.saved.allow_sub_dispatch {
-                    "已开启"
-                } else {
-                    "已关闭"
-                };
-                format!(
-                    "跨执行者转派 · {status}\n\n开启后，码头会为每位符合条件的同伴追加一条说明。同伴须已启用、设为按职责自动派、本机可调用，且与当前执行者不同。转派出去的任务不能再转派。\n\n以转派给 DSH 为例\n{}",
-                    foreman::delegation_example()
-                )
-            }
+            Delegation => self.text(
+                "只有顶层监工可以派活或续跑。执行者需要协作时，请用 mt-foreman ask 向发起方提问。",
+                "Only the supervisor can dispatch or resume work. Workers can request help with mt-foreman ask.",
+            ).to_owned(),
         };
         let colors = Colors::new(&self.skin);
         self.reader = Some(cx.new(|cx| {
@@ -531,8 +524,8 @@ impl DispatchRolesPanel {
                 "Only matching agent and model rules are appended.",
             ),
             Delegation => self.text(
-                "只有顶层任务可转派一层。",
-                "Only top-level assignments may delegate, one level deep.",
+                "执行者不能转派。",
+                "Workers cannot delegate.",
             ),
             _ => "",
         };
