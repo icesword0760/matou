@@ -164,7 +164,7 @@ pub(crate) fn provider_options(
         .iter()
         .filter_map(|provider| {
             let id = provider["id"].as_str()?;
-            let name = provider_name(provider);
+            let name = super::agent_settings::channel_name(provider,providers);
             let enabled = provider_available(provider);
             let suffix =
                 if subscription(provider) && subscription_status(provider) == "needs-sign-in" {

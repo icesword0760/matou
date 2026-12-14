@@ -139,6 +139,9 @@ impl ShellOwner {
                 "providerConfigId",
                 "providerSource",
                 "agentEndpointHash",
+                "agentCompaction",
+                "agentCompactionHash",
+                "agentCompactionEffort",
             ]
             .iter()
             .any(|k| h.launch_metadata[*k] != b.metadata[*k])

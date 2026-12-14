@@ -113,7 +113,10 @@ impl DshObservation {
     }
 }
 
+mod agy_auto;
+
 struct AntigravityObservation {
+    auto: agy_auto::Turn,
     verify_source: bool,
     live_route: Option<(String, String, u64)>,
     official_window: Option<u64>,
@@ -189,6 +192,7 @@ struct RunningShell {
     cwd_capture: Option<(Instant, bool)>,
     hook: Option<RunHook>,
     gateway: Option<Gateway>,
+    codex_router: Option<crate::codex_launch::compaction::Router>,
 }
 
 impl RunningShell {
@@ -3045,6 +3049,7 @@ impl ShellOwner {
                 }
                 shell.retiring = true;
                 shell.gateway.take();
+                shell.codex_router.take();
                 shell.hook = None;
                 shell.cwd_capture = None;
                 // Keep the run registered until its final exit record is handled.
@@ -4485,6 +4490,7 @@ impl ShellOwner {
             diagnostic(&mut self.pending, session_id, warning.into());
         }
         let shell = self.shells.get_mut(session_id).unwrap();
+        shell.codex_router = plan.router;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -4889,6 +4895,8 @@ impl ShellOwner {
             "agentSharedWindow",
             "agentWindows",
             "agentOfficial",
+            "agentAutoCompaction",
+            "agentSummaryCapacity",
             "agentCompaction",
             "agentCompactionEffort",
             "agentCompactionHash",
@@ -5092,6 +5100,7 @@ impl ShellOwner {
                 control.revoke(&previous.run_id);
             }
             previous.gateway.take();
+            previous.codex_router.take();
             previous.worker.shutdown()?;
         }
         let stored = self
@@ -5394,6 +5403,7 @@ impl ShellOwner {
                         .context("Prepare Antigravity session settings")?;
                     options.launch.env.extend(run_environment);
                     antigravity = Some(AntigravityObservation {
+                        auto: Default::default(),
                         verify_source,
                         live_route: None,
                         official_window,
@@ -5808,6 +5818,7 @@ impl ShellOwner {
                 cwd_capture: None,
                 hook,
                 gateway,
+                codex_router: None,
             },
         );
         self.pending.push(OwnerEvent::Domain(commit));
@@ -5905,6 +5916,11 @@ impl ShellOwner {
 
     pub fn send(&self, session_id: &str, command: WorkerCommand) -> Result<()> {
         if matches!(&command,WorkerCommand::Write{..}|WorkerCommand::WriteShellInput{..}|WorkerCommand::WriteControlInput{..}){
+            if let Some(agy) = self.shells.get(session_id).and_then(|s| s.hook.as_ref())
+                .and_then(|hook| hook.antigravity.as_ref())
+            {
+                agy.auto.input(&command);
+            }
             ensure!(!self.shells.get(session_id).and_then(|s|s.hook.as_ref()).is_some_and(|h|h.standard_pending.is_some()),"DSH startup pending");
         }
         self.shells
@@ -5936,13 +5952,14 @@ impl ShellOwner {
             .iter_mut()
             .filter_map(|(id, shell)| {
                 if shell.ended
-                    || !(shell.retiring || shell.gateway.is_some())
+                    || !(shell.retiring || shell.gateway.is_some() || shell.codex_router.is_some())
                     || !shell.worker.is_finished()
                 {
                     return None;
                 }
                 // A failed worker may finish without recording SavedExit.
                 shell.gateway.take();
+                shell.codex_router.take();
                 shell.retiring.then(|| id.clone())
             })
             .collect();
@@ -6589,6 +6606,13 @@ impl ShellOwner {
         if source == antigravity_events::Source::Statusline {
             agy.live_route = live;
         }
+        agy.auto.observe(
+            &update,
+            &agy.run,
+            agy.live_route.is_some(),
+            hook.launch_metadata["agentSummaryCapacity"].as_u64(),
+            received_at,
+        );
         if let Some(identity) = update.identity {
             let mut observed = serde_json::Map::new();
             // Pin the first verified pair. A later statusline cannot change
@@ -6625,6 +6649,7 @@ impl ShellOwner {
                 "agentSharedWindow",
                 "agentWindows",
                 "agentOfficial",
+                "agentAutoCompaction",
                 "agentCompaction",
                 "agentCompactionEffort",
                 "agentCompactionHash",
@@ -9050,6 +9075,7 @@ impl ShellOwner {
         }
         self.egress.unregister_session(id, now() as u64);
         shell.gateway.take();
+        shell.codex_router.take();
         let mut hook = shell.hook.take();
         self.egress_membership_changed |= hook
             .as_ref()
@@ -9353,6 +9379,7 @@ impl ShellOwner {
                 control.revoke(&shell.run_id);
             }
             shell.gateway.take();
+            shell.codex_router.take();
             if !shell.promotion_verified() {
                 shell.hook = None;
             }

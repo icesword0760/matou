@@ -6,7 +6,7 @@ pub use dsh_standard::{standard_summary,verify_standard_summary};
 pub use agents::verify_dsh_models;
 pub(crate) use agents::project_claude;
 pub use agents::{claude_reference,dsh_summary_config,verify_dsh_summary_patch};
-pub use agents::{AgentChoice, AgentRoute, AgentTarget, antigravity_efforts};
+pub use agents::{AgentChoice, AgentRoute, AgentTarget, CODEX_EFFORTS, antigravity_efforts, codex_compaction_endpoint};
 mod format;
 mod models;
 

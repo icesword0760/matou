@@ -300,7 +300,17 @@ impl Workspace {
         self.wiring.accounts.quota_state()
     }
 
-    pub(super) fn account_footer_visible(&self, window: &Window) -> bool {
+    pub(in crate::workspace) fn settings_account_name(&self) -> Option<String> {
+        let state = &self.wiring.accounts.state;
+        let id = state.current_id.as_ref()?;
+        state
+            .accounts
+            .iter()
+            .find(|a| &a.id == id)
+            .map(|a| a.name.clone())
+    }
+
+    pub(in crate::workspace) fn account_footer_visible(&self, window: &Window) -> bool {
         self.footer_session(window)
             .and_then(|id| self.hud_node(id))
             .and_then(|node| node["currentMode"].as_str())
@@ -456,7 +466,11 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::workspace) fn toggle_accounts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.wiring.overlay == Some(Overlay::Accounts)
             && self.wiring.overlay_window == Some(window.window_handle())
         {

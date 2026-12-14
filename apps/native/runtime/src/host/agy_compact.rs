@@ -13,7 +13,7 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub fn run(mut self) -> Result<bool> {
+    pub fn run(mut self, auto_root: Option<&Path>) -> Result<bool> {
         self.plan
             .use_shared_models(&self.home, &self.windows, &Value::Null)?;
         let id = self
@@ -21,13 +21,16 @@ impl Job {
             .mode
             .conversation_id()
             .context("Missing original conversation")?;
-        let model = &self
-            .plan
-            .route
-            .as_ref()
-            .context("Missing summary route")?
-            .0
-            .model;
+        let target = &self.plan.route.as_ref().context("Missing summary route")?.0;
+        // The default can be revoked while the original PTY is stopping.
+        // Returning false follows the same recovery path as a missing checkpoint.
+        if let Some(root) = auto_root {
+            let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+            if !store.agy_auto_compaction(target)? {
+                return Ok(false);
+            }
+        }
+        let model = &target.model;
         let mut child = Process::new(&self.plan.executable)
             .args(&self.plan.argv)
             .args([

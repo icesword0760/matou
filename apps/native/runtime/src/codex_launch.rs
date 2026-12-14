@@ -19,10 +19,13 @@ use serde_json::{Value, json};
 
 use crate::codex_permissions;
 
+pub(crate) mod compaction;
+
 pub(crate) const STARTUP_GRACE: Duration = Duration::from_millis(150);
 
 pub(crate) struct CodexLaunch {
     pub launch: ShellLaunch,
+    pub router: Option<compaction::Router>,
     pub provider_config_id: String,
     pub agent_binding: Option<Value>,
     pub model: String,
@@ -148,25 +151,10 @@ pub(crate) fn prepare_for_card(
     let field = |key: &str| provider[key].as_str().unwrap_or_default().trim();
     let model = field("model");
     let mut argv = vec!["-c".into(), "check_for_update_on_startup=false".into()];
-    if let Some(route) = &route {
-        // A dedicated Responses provider never selects the user's ChatGPT login.
-        let name = format!("matou_{}", &route.endpoint_hash()[..16]);
-        let mut overrides = vec![
-            format!("model_provider={}", json!(name)),
-            format!("model_providers.{name}.name={}", json!(name)),
-            format!(
-                "model_providers.{name}.base_url={}",
-                json!(route.endpoint.trim_end_matches('/'))
-            ),
-            format!("model_providers.{name}.env_key=\"MATOU_CODEX_ROUTE_KEY\""),
-            format!("model_providers.{name}.wire_api=\"responses\""),
-            format!("model_providers.{name}.requires_openai_auth=false"),
-        ];
-        if let Some(window)=route.context_window {overrides.push(format!("model_context_window={window}"));}
-        for arg in overrides {argv.extend(["-c".into(),arg]);}
-        environment.retain(|key,_|!["OPENAI_API_KEY","OPENAI_BASE_URL","CODEX_API_KEY","MATOU_CODEX_ROUTE_KEY"].iter().any(|k|key.eq_ignore_ascii_case(OsStr::new(k))));
-        environment.insert("MATOU_CODEX_ROUTE_KEY".into(),route.api_key.clone().into());
-    }
+    let router = match &route {
+        Some(route) => managed_provider(route, &mut argv, &mut environment)?,
+        None => None,
+    };
     if cfg!(target_os = "macos") && route.is_some() && matches!(model,"gpt-5.4"|"gpt-5.3-codex")
         && default_title(&cwd, &environment) {
         argv.extend(["-c".into(), MODEL_TITLE.into()]);
@@ -197,6 +185,7 @@ pub(crate) fn prepare_for_card(
         }
     }
     Ok(CodexLaunch {
+        router,
         launch: ShellLaunch {
             profile: LaunchProfile::Codex,
             executable,
@@ -215,6 +204,67 @@ pub(crate) fn prepare_for_card(
         permission_mode,
         permission_warning,
     })
+}
+
+fn managed_provider(
+    route: &matou_native_core::provider_config::AgentRoute,
+    argv: &mut Vec<String>,
+    environment: &mut BTreeMap<OsString, OsString>,
+) -> Result<Option<compaction::Router>> {
+    let router = compaction::Router::start(route, environment)?;
+    let (base, key) = match &router {
+        Some(local) => (local.base_url.as_str(), &local.token),
+        None => (route.endpoint.trim_end_matches('/'), &route.api_key),
+    };
+    // A dedicated Responses provider never selects the user's ChatGPT login.
+    let name = format!("matou_{}", &route.endpoint_hash()[..16]);
+    let mut overrides = vec![
+        format!("model_provider={}", json!(name)),
+        format!("model_providers.{name}.name={}", json!(name)),
+        format!("model_providers.{name}.base_url={}", json!(base)),
+        format!("model_providers.{name}.env_key=\"MATOU_CODEX_ROUTE_KEY\""),
+        format!("model_providers.{name}.wire_api=\"responses\""),
+        format!("model_providers.{name}.requires_openai_auth=false"),
+    ];
+    if router.is_some() {
+        // Never send the local exchange (including its run token) through an
+        // inherited HTTP proxy. Preserve exclusions for all other destinations.
+        let mut bypass = get_var(environment, "NO_PROXY")
+            .or_else(|| get_var(environment, "no_proxy"))
+            .unwrap_or_default()
+            .to_owned();
+        if !bypass.is_empty() {
+            bypass.push(",");
+        }
+        bypass.push("127.0.0.1");
+        environment.insert("NO_PROXY".into(), bypass.clone());
+        if !cfg!(windows) {
+            environment.insert("no_proxy".into(), bypass);
+        }
+        overrides.push("shell_environment_policy.set.MATOU_CODEX_ROUTE_KEY=\"\"".into());
+        overrides.push(format!(
+            "model_providers.{name}.remote_compaction=\"unsupported\""
+        ));
+        overrides.push(format!("model_providers.{name}.supports_websockets=false"));
+    }
+    if let Some(window) = route.context_window {
+        overrides.push(format!("model_context_window={window}"));
+    }
+    for arg in overrides {
+        argv.extend(["-c".into(), arg]);
+    }
+    environment.retain(|key, _| {
+        ![
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "MATOU_CODEX_ROUTE_KEY",
+        ]
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(OsStr::new(k)))
+    });
+    environment.insert("MATOU_CODEX_ROUTE_KEY".into(), key.clone().into());
+    Ok(router)
 }
 
 pub(crate) fn config_root<'a>(get: impl Fn(&str) -> Option<&'a OsStr>) -> Option<PathBuf> {

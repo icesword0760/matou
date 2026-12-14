@@ -1603,36 +1603,7 @@ touch "$trace/ready""#,
         let Ok(binary) = std::env::var("MATOU_TEST_DESKTOP_BIN") else {
             return Ok(expected(402));
         };
-        let hash = binary
-            .strip_prefix("matou_native_desktop-")
-            .context("Expected a desktop unit test binary")?;
-        ensure!(
-            !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid test build ID"
-        );
-        let output = Process::new(std::env::current_exe()?.with_file_name(binary))
-            .args([
-                "--exact",
-                "workspace::footer_controls::footer_models::interaction::model_footer_host_menu",
-                "--nocapture",
-            ])
-            .env("MATOU_TEST_FOOTER_MENU", menu.to_string())
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "Footer interaction failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout)?;
-        let mut replies = stdout
-            .lines()
-            .filter_map(|line| line.split_once("MATOU_CONFIRMED=").map(|(_, value)| value));
-        let wire = replies.next().context("No GPUI confirmation")?;
-        ensure!(
-            replies.next().is_none() && !wire.contains("private-"),
-            "Unexpected GPUI output"
-        );
-        let command: Command = serde_json::from_str(wire)?;
+        let command = desktop_command(binary, "model_footer_host_menu", &menu)?;
         let (Command::CompactAgentSession{request_id,..}|Command::ConfirmAgentModelSwitch { request_id, .. }) = command else {
             bail!("Unexpected GPUI command")
         };
@@ -1684,6 +1655,40 @@ impl Run {
         assert!(!self.args.join(" ").contains("private-"));
         Ok(())
     }
+}
+
+fn desktop_command(binary: String, test: &str, payload: &Value) -> Result<Command> {
+    let hash = binary
+        .strip_prefix("matou_native_desktop-")
+        .context("Expected a desktop unit test binary")?;
+    ensure!(
+        !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid test build ID"
+    );
+    let output = Process::new(std::env::current_exe()?.with_file_name(binary))
+        .args([
+            "--exact",
+            &format!("workspace::footer_controls::footer_models::interaction::{test}"),
+            "--nocapture",
+        ])
+        .env("MATOU_TEST_FOOTER_MENU", payload.to_string())
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Footer interaction failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let mut replies = stdout
+        .lines()
+        .filter_map(|line| line.split_once("MATOU_CONFIRMED=").map(|(_, value)| value));
+    let wire = replies.next().context("No GPUI confirmation")?;
+    ensure!(
+        replies.next().is_none() && !wire.contains("private-"),
+        "Unexpected GPUI output"
+    );
+    let command: Command = serde_json::from_str(wire)?;
+    Ok(command)
 }
 
 fn model_result(host: &RuntimeHost, request: u64, state: &str) -> Result<Value> {
@@ -2821,11 +2826,26 @@ fn codex_model_switch_wrong_title_reverts_and_reclaims_once() -> Result<()> {
     supervisor_case("codex", "codex", true, Some(true))
 }
 
+#[test]
+fn codex_model_switch_retains_summary_routing_on_resume() -> Result<()> {
+    supervisor_with_summary("codex", "codex", true, Some(false), true)
+}
+
 fn supervisor_case(
     command: &str,
     profile: &str,
     restart: bool,
     switch: Option<bool>,
+) -> Result<()> {
+    supervisor_with_summary(command, profile, restart, switch, false)
+}
+
+fn supervisor_with_summary(
+    command: &str,
+    profile: &str,
+    restart: bool,
+    switch: Option<bool>,
+    summary: bool,
 ) -> Result<()> {
     let mut f = Fixture::new()?;
     let data = tempfile::tempdir()?;
@@ -2863,11 +2883,18 @@ fn supervisor_case(
                     effort: None,
                     compaction_effort: None,
                     compact_at: None,
-                    compaction: None,
+                    compaction: summary.then(|| AgentTarget {
+                        source: "claude-code".into(),
+                        provider_id: id.into(),
+                        model: "gpt-5.3-codex".into(),
+                    }),
                 }),
             )?;
         } else {
             store.set_active(profile, id)?;
+        }
+        if summary {
+            fs::write(f.cwd.join("expect-summary"), "")?;
         }
         fs::write(f.cwd.join("managed"), profile)?;
     }
@@ -2894,7 +2921,13 @@ export TEST_RUNTIME='{}' CODEX_BIN="$PWD/worker" FOREMAN_RUN_DIR="$PWD/runs"
 if [ -f managed ]; then
   case "$(cat managed)" in
     claude-code) test "${{ANTHROPIC_AUTH_TOKEN:-}}" = fixture-only ;;
-    codex) test "${{MATOU_CODEX_ROUTE_KEY:-}}" = fixture-only ;;
+    codex)
+      if [ -f expect-summary ]; then
+        test -n "${{MATOU_CODEX_ROUTE_KEY:-}}" && test "$MATOU_CODEX_ROUTE_KEY" != fixture-only || exit 43
+        case "$*" in *remote_compaction*) ;; *) exit 44 ;; esac
+      else
+        test "${{MATOU_CODEX_ROUTE_KEY:-}}" = fixture-only
+      fi ;;
   esac
 fi
 stage=fresh
@@ -3727,6 +3760,11 @@ fn agy_window_manual_compact_model_default_drops_summary_window() -> Result<()> 
 #[cfg(target_os = "macos")]
 #[derive(PartialEq)]
 enum CompactCase {
+    Auto,
+    AutoFailure,
+    AutoStock,
+    Revoked,
+    Draft,
     Official,
     ViaGateway,
     Switch,
@@ -3745,8 +3783,9 @@ fn agy_window_manual_compact_official_and_via_gateway() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn agy_compact_case(case: CompactCase) -> Result<()> {
-    let missing = case == CompactCase::NoCheckpoint;
-    let stock = case == CompactCase::Stock;
+    let auto = matches!(case, CompactCase::Auto | CompactCase::AutoFailure | CompactCase::Draft | CompactCase::AutoStock | CompactCase::Revoked);
+    let missing = matches!(case, CompactCase::NoCheckpoint | CompactCase::AutoFailure);
+    let stock = matches!(case, CompactCase::Stock | CompactCase::AutoStock);
     let wrong_window = case == CompactCase::WrongWindow;
     let native = case == CompactCase::NativeWindow;
     let via = case == CompactCase::ViaGateway;
@@ -3949,7 +3988,14 @@ foreman() {{ "$TEST_RUNTIME" --mt-foreman "$@" 2>>errors; }}
         first.hook("PreInvocation", &id)?;
         graph(&host, |g| node(g, &session)["workStatus"] == "running")
             .context("dispatch active")?;
-        first.hook("Stop", &id)?;
+        if auto {
+            first.hook("PostInvocation", &id)?;
+            assert_eq!(first.post("", json!({"hookEventName":"Stop","conversationId":id,
+                "rootConversationId":id,"fullyIdle":true,"continuationActive":false,
+                "error":"","terminationReason":"NO_TOOL_CALL"}))?, 200);
+        } else {
+            first.hook("Stop", &id)?;
+        }
         graph(&host, |g| node(g, &session)["workStatus"] == "idle").context("dispatch finished")?;
     } else {
         first.hook("PreInvocation", &id)?;
@@ -3991,13 +4037,68 @@ foreman() {{ "$TEST_RUNTIME" --mt-foreman "$@" 2>>errors; }}
         assert!(!f.cwd.join("invoked").exists());
         fs::write(&config, saved)?;
     }
-    let command = routes.review(&host, &session, &original, &routes.two, "idle")?;
-    let Command::CompactAgentSession { request_id, .. } = command else {
-        bail!("wrong action")
+    let request_id = if auto {
+        assert!(store.agy_auto_compaction(&routes.two)?);
+        let row = json!({"version":"1.5.30","product":"antigravity","cwd":f.cwd,
+            "session_id":id,"conversation_id":id,"agent_state":"idle","cycle_mode":"plan",
+            "model":{"id":primary},"context_window":{"context_window_size":live_window,
+            "used_percentage":1,"current_usage":{"input_tokens":116000}}});
+        first.run_native_hook(&first.statusline, "statusline", row.clone())?;
+        let offer_graph = graph(&host, |g| g["agentModelResults"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| r["sessionId"] == session && r["state"] == "auto-compact-ready")
+        }))?;
+        let ready = offer_graph["agentModelResults"].as_array().unwrap().iter()
+            .find(|r| r["sessionId"] == session && r["state"] == "auto-compact-ready").unwrap();
+        assert_eq!(ready["requestId"], 0);
+        let current = node(&offer_graph, &session);
+        assert_eq!(current["currentMode"], "antigravity");
+        assert_eq!(current["workStatus"], "idle");
+        assert_eq!(current["model"], primary);
+        assert_eq!(ready["target"], json!(routes.two));
+        assert_eq!(ready["bindingId"], original["bindingId"]);
+        assert!(!f.cwd.join("invoked").exists());
+        first.run_native_hook(&first.statusline, "statusline", row)?;
+        if case == CompactCase::Draft {
+            input(&host, &session, b"recl")?;
+        }
+        if case == CompactCase::Revoked {
+            store.edit_agent_choice("antigravity", false, None)?;
+        }
+        let expected_command = Command::AutoCompactAgentSession {
+            session_id: session.clone(), run_id: ready["runId"].as_str().unwrap().into(),
+            binding_id: ready["bindingId"].as_str().unwrap().into(),
+            revision: ready["revision"].as_u64().unwrap(), target: routes.two.clone(),
+            turn_id: ready["turnId"].as_u64().unwrap(),
+        };
+        let ack = if let Ok(binary) = std::env::var("MATOU_TEST_DESKTOP_BIN") {
+            let payload = json!({"offer":ready,"model":current["model"]});
+            let command = desktop_command(binary, "auto_compaction_locks_only_current_terminal_until_final_result", &payload)?;
+            assert_eq!(serde_json::to_value(&command)?, serde_json::to_value(&expected_command)?);
+            command
+        } else {
+            expected_command
+        };
+        send(&host, ack)?;
+        if matches!(case, CompactCase::Draft | CompactCase::Revoked) {
+            model_result(&host, 0, "blocked")?;
+            input(&host, &session, if case == CompactCase::Draft { b"aim\r" } else { b"reclaim\r" })?;
+            wait(|| Ok(f.cwd.join("accepted").exists().then_some(())))?;
+            assert!(!f.cwd.join("invoked").exists());
+            assert_eq!(fs::read_dir(&f.traces)?.count(), 1);
+            return host.shutdown();
+        }
+        model_result(&host, 0, "compacting")?;
+        0
+    } else {
+        let command = routes.review(&host, &session, &original, &routes.two, "idle")?;
+        let Command::CompactAgentSession { request_id, .. } = command else {
+            bail!("wrong action")
+        };
+        assert!(!f.cwd.join("invoked").exists());
+        assert_eq!(fs::read_dir(&f.traces)?.count(), 1 + offset);
+        send(&host, command)?;
+        request_id
     };
-    assert!(!f.cwd.join("invoked").exists());
-    assert_eq!(fs::read_dir(&f.traces)?.count(), 1 + offset);
-    send(&host, command)?;
     let second = f.run(2 + offset)?;
     assert_eq!(second.resume_arg(), Some(id.as_str()));
     assert!(second.input_log().is_empty());
@@ -4291,4 +4392,35 @@ fn fresh_agy_payload_is_data_and_each_probe_observes_the_current_script() -> Res
         assert_eq!(out.stdout, format!("{version}\n").as_bytes());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_window_auto_compact_reclaims_worker() -> Result<()> {
+    agy_compact_case(CompactCase::Auto)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_window_auto_compact_preserves_racing_draft() -> Result<()> {
+    agy_compact_case(CompactCase::Draft)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_window_auto_compact_missing_checkpoint_restores() -> Result<()> {
+    agy_compact_case(CompactCase::AutoFailure)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_window_auto_compact_revoked_before_ack() -> Result<()> {
+    agy_compact_case(CompactCase::Revoked)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires isolated HOME, loopback sandbox, MATOU_TEST_AGY"]
+fn agy_window_auto_compact_stock_print() -> Result<()> {
+    agy_compact_case(CompactCase::AutoStock)
 }

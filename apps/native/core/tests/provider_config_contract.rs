@@ -1238,6 +1238,60 @@ fn agent_menu_separates_original_and_default_and_withholds_invalid_routes() -> R
 }
 
 #[test]
+fn codex_summary_is_bound_and_cannot_be_redirected() -> Result<()> {
+    use matou_native_core::provider_config::{AgentChoice, AgentTarget};
+    let dir = temp();
+    let root = root(&dir);
+    let db = store(&root);
+    let add = |model: &str| -> Result<AgentTarget> {
+        let row = db.upsert(&json!({"cli":"codex","name":model,"model":"legacy",
+            "apiKey":"synthetic","endpoint":format!("https://{model}.invalid"),
+            "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":model,"contextWindow":256000}]}}}))?;
+        Ok(AgentTarget {
+            source: "codex".into(),
+            provider_id: row["id"].as_str().unwrap().into(),
+            model: model.into(),
+        })
+    };
+    let main = add("main")?;
+    let summary = add("summary")?;
+    let mut choice = AgentChoice {
+        target: main,
+        effort: None,
+        context_window: Some(128000),
+        compaction: Some(summary.clone()),
+        compaction_effort: Some("low".into()),
+        compact_at: None,
+    };
+    let agent = "codex";
+    let direct = db.upsert(&json!({"cli":"codex","name":"Direct","model":"direct-api",
+        "apiKey":"synthetic","endpoint":"https://api.openai.com/v1",
+        "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":"direct-api","contextWindow":256000}]}}}))?;
+    let mut invalid = choice.clone();
+    invalid.compaction = Some(AgentTarget {source:CODEX.into(),provider_id:direct["id"].as_str().unwrap().into(),model:"direct-api".into()});
+    assert!(db.edit_agent_choice(agent, false, Some(&invalid)).is_err());
+    db.edit_agent_choice(agent, true, Some(&choice))?;
+    assert!(db.agent_default(agent)?.is_none());
+    assert!(db.delete("codex", &summary.provider_id).is_err());
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    let mut binding = store(&root).agent_default(agent)?.unwrap().binding();
+    assert!(!binding.to_string().contains("synthetic"));
+    let route = db.agent_launch(agent, Some(&binding))?.unwrap();
+    let routed = route.compaction.unwrap();
+    assert_eq!(routed.target, summary);
+    assert_eq!(routed.effort.as_deref(), Some("low"));
+    binding["agentCompactionHash"] = json!("changed");
+    assert!(db.agent_launch(agent, Some(&binding)).is_err());
+    choice.compaction_effort = Some("invalid".into());
+    assert!(db.edit_agent_choice(agent, false, Some(&choice)).is_err());
+    choice.compaction_effort = None;
+    choice.compaction = None;
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    assert!(db.agent_default(agent)?.unwrap().compaction.is_none());
+    Ok(())
+}
+
+#[test]
 #[cfg(target_os="macos")]
 fn agy_card_window_and_summary_reopen_independently() -> Result<()> {
     use matou_native_core::provider_config::{AgentChoice, AgentTarget};
@@ -1269,6 +1323,17 @@ fn agy_card_window_and_summary_reopen_independently() -> Result<()> {
     assert!(db.agent_default(agent)?.is_none());
     assert!(db.delete("codex", &summary.provider_id).is_err());
     db.edit_agent_choice(agent, false, Some(&choice))?;
+    assert!(db.agy_auto_compaction(&summary)?);
+    assert!(!db.agy_auto_compaction(&choice.target)?);
+    assert_eq!(db.snapshot()?["agentSettings"][agent]["autoCompaction"], true);
+    let mut prior: Value = serde_json::from_slice(&fs::read(root.join(FILE))?)?;
+    prior["agentSettings"][agent]["default"].as_object_mut().unwrap().remove("autoCompaction");
+    fs::write(root.join(FILE),serde_json::to_vec(&prior)?)?;
+    assert!(!store(&root).agy_auto_compaction(&summary)?);
+    db.edit_agent_choice(agent, true, Some(&choice))?;
+    assert!(!db.agy_auto_compaction(&summary)?);
+    db.edit_agent_choice(agent, false, Some(&choice))?;
+    assert!(db.agy_auto_compaction(&summary)?);
     let old = store(&root).agent_default(agent)?.unwrap();
     assert_eq!(old.context_window, Some(128000));
     assert_eq!(
@@ -1293,6 +1358,7 @@ fn agy_card_window_and_summary_reopen_independently() -> Result<()> {
             .compaction
             .is_none()
     );
+    assert!(!db.agy_auto_compaction(&summary)?);
     let restored = store(&root).agent_launch(agent, Some(&binding))?.unwrap();
     assert_eq!(restored.context_window, Some(128000));
     assert_eq!(restored.compaction.unwrap().target, summary);

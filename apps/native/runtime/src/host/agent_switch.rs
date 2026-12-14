@@ -854,6 +854,42 @@ pub(super) fn inspect(
     Ok(result)
 }
 
+pub(super) fn auto_offer(
+    owner: &ShellOwner,
+    options: &LaunchOptions,
+    store: &ProviderConfigStore,
+    id: &str,
+    turn: u64,
+) -> Result<Value> {
+    let binding = owner.antigravity_binding(id)?.context("No identity")?;
+    ensure!(
+        binding.resumable && binding.metadata["agentAutoCompaction"] == true,
+        "Not authorized"
+    );
+    let target: AgentTarget = serde_json::from_value(binding.metadata["agentCompaction"].clone())?;
+    ensure!(
+        store.agy_auto_compaction(&target)?,
+        "Summary setting changed"
+    );
+    let (run, status) = owner.model_card_status(id)?;
+    ensure!(status == "idle", "Busy");
+    let menu = store.agent_model_menu("antigravity", &binding.metadata)?;
+    let revision = menu["revision"].as_u64().context("Missing revision")?;
+    let (_, summary) = compact_routes(owner, store, id, &binding, &run, revision, &target)?;
+    let windows = store.agy_catalog(&options.shell_home, false)?;
+    let used = owner.antigravity_switch_usage(id, &run)?;
+    ensure!(
+        windows
+            .get(&summary.target.model)
+            .is_some_and(|n| used < *n),
+        "Insufficient summary window"
+    );
+    Ok(
+        json!({"sessionId":id,"runId":run,"bindingId":binding.id,"revision":revision,
+        "target":target,"turnId":turn,"requestId":0,"state":"auto-compact-ready"}),
+    )
+}
+
 fn compact_routes(
     owner: &ShellOwner,
     store: &ProviderConfigStore,
@@ -949,8 +985,7 @@ fn codex_preflight(
     }
     let route = store.agent_launch("codex", Some(&b.metadata)).ok()??;
     let used = owner.codex_switch_usage(id, run, b)?;
-    (route.compaction.is_none() && codex_fits(&route, route.capacity, used))
-        .then_some((route, used))
+    codex_fits(&route, route.capacity, used).then_some((route, used))
 }
 
 fn dsh_preflight(

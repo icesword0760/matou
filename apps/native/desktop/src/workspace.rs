@@ -5826,6 +5826,7 @@ impl Workspace {
             settings.configure_card_sort_mode(self.displayed_card_sort_mode());
             settings.configure_diagnostics_cwd(diagnostics_cwd);
             settings.configure_agent_readiness(self.agent_readiness.clone());
+            settings.set_claude_account_label(self.settings_account_name());
             settings.configure_data_root(self.data_root.clone());
             if let Some(active) = self.hierarchy.as_ref().and_then(|h| h.workspace.as_ref()) {
                 settings.memory_projects = std::iter::once(active)
@@ -5985,6 +5986,15 @@ impl Workspace {
                         window,
                         cx,
                     );
+                }
+                SettingsShellEvent::ManageClaudeAccounts => {
+                    if this.account_footer_visible(window) && this.close_settings_for_navigation(window, cx) {
+                        this.toggle_accounts(window, cx);
+                    } else {
+                        settings.update(cx, |shell, cx| {
+                            shell.agents_account_unavailable(cx);
+                        });
+                    }
                 }
                 SettingsShellEvent::AgentReadinessChanged(readings) => {
                     this.agent_readiness = Some(readings.clone());

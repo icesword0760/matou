@@ -33,6 +33,14 @@ impl ModelFeedback {
         self.error = result["error"].as_str().map(str::to_owned);
     }
     fn display_label(&self, l: InterfaceLocale) -> String {
+        if self.request == 0 && self.state == "compacting" {
+            return l
+                .text(
+                    "自动压缩中，暂时只读…",
+                    "Auto-compacting · temporarily read-only…",
+                )
+                .into();
+        }
         if let Some((summary, main)) = &self.compact_models {
             match self.state.as_str() {
                 "compacting" => {
@@ -271,6 +279,66 @@ impl Workspace {
         cx.notify();
     }
 
+    fn acknowledge_auto_compaction(
+        &mut self,
+        id: &str,
+        offer: &Value,
+        graph: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<()> {
+        let node = session_levels::node(session_levels::nodes(graph), id)?;
+        if node["currentMode"] != "antigravity"
+            || node["workStatus"] != "idle"
+            || !node["archivedAt"].is_null()
+            || self.focused.as_deref() != Some(id)
+            || self.level_focus() != Some(id)
+            || !self.domain_ready
+            || self.model_pending(id)
+            || self.read_only.is_some()
+            || self.settings.is_some()
+            || self.dialog.is_some()
+            || self.permission_changes.contains_key(id)
+            || self.footer_popovers.values().any(|p| p.session == id)
+            || !self.terminals.get(id)?.read(cx).can_pause_for_compaction()
+        {
+            return None;
+        }
+        let command = Command::AutoCompactAgentSession {
+            session_id: id.into(),
+            run_id: offer["runId"].as_str()?.into(),
+            binding_id: offer["bindingId"].as_str()?.into(),
+            revision: offer["revision"].as_u64()?,
+            target: serde_json::from_value(offer["target"].clone()).ok()?,
+            turn_id: offer["turnId"].as_u64()?,
+        };
+        // Lock before acknowledging: already submitted bytes precede the ACK
+        // on the runtime FIFO and invalidate the offer there.
+        self.model_feedback.insert(
+            id.into(),
+            ModelFeedback {
+                request: 0,
+                compact_models: Some((
+                    offer["target"]["model"].as_str()?.into(),
+                    node["model"].as_str()?.into(),
+                )),
+                state: "compacting".into(),
+                error: None,
+            },
+        );
+        self.sync_terminal_input(window, cx);
+        if self
+            .commands
+            .send_at(self.runtime_generation, command)
+            .is_err()
+        {
+            self.model_feedback.remove(id);
+            self.sync_terminal_input(window, cx);
+            return None;
+        }
+        Some(())
+    }
+
     pub(crate) fn receive_model_results(
         &mut self,
         graph: &mut Value,
@@ -288,6 +356,12 @@ impl Workspace {
             else {
                 continue;
             };
+            if row["state"] == "auto-compact-ready" {
+                if request == 0 {
+                    self.acknowledge_auto_compaction(id, &row, graph, window, cx);
+                }
+                continue;
+            }
             if row["state"] == "menu" {
                 for p in self.footer_popovers.values_mut().filter(|p| {
                     p.menu == FooterMenu::Model && p.session == id && p.request == Some(request)
@@ -843,6 +917,62 @@ mod interaction {
             })
         }
     }
+    #[test]
+    fn auto_compaction_locks_only_current_terminal_until_final_result() {
+        let paired = std::env::var("MATOU_TEST_FOOTER_MENU").ok();
+        let payload = paired.as_ref().map(|raw| serde_json::from_str::<super::Value>(raw).unwrap())
+            .unwrap_or_else(|| json!({"model":"A","offer":{"sessionId":"card","requestId":0,"state":"auto-compact-ready",
+            "runId":"run","bindingId":"binding","revision":7,"turnId":5,
+            "target":{"source":"codex","providerId":"test","model":"B"}}}));
+        let offer = payload["offer"].clone();
+        let id = payload["offer"]["sessionId"].as_str().unwrap();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (_tx, rx) = async_channel::unbounded();
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Card(cx.new(|cx| {
+                let mut w = Workspace::with_launch_options(commands, rx, window, cx, None);
+                w.domain_ready = true;
+                w.transport_connected = true;
+                w.session_frames.insert(id.into());
+                w.recovery.insert(id.into(), super::RecoveryState::Ready);
+                w.order.push(id.into());
+                w.focused = Some(id.into());
+                w.graph = json!({"nodes":[{"sessionId":id,"currentMode":"antigravity","model":payload["model"],"workStatus":"idle"}]});
+                w.terminals.insert(id.into(), cx.new(crate::terminal_surface::TerminalSurface::new));
+                w
+            }))
+        });
+        drain();
+        cx.update(|window, app| {
+            view.read(app).0.clone().update(app, |w, cx| {
+                let receive = |w: &mut Workspace, row, window: &mut Window, cx: &mut Context<Workspace>| {
+                    let mut graph = w.graph.clone();
+                    graph["agentModelResults"] = json!([row]);
+                    w.receive_model_results(&mut graph, window, cx);
+                };
+                w.graph["nodes"][0]["workStatus"] = json!("needs-input");
+                receive(w, offer.clone(), window, cx);
+                assert!(drain().is_empty() && !w.model_pending(id));
+                w.graph["nodes"][0]["workStatus"] = json!("idle");
+                receive(w, offer.clone(), window, cx);
+                receive(w, offer, window, cx);
+                let commands = drain();
+                assert!(matches!(commands.as_slice(), [Command::AutoCompactAgentSession { .. }]));
+                if paired.is_some() {
+                    println!("MATOU_CONFIRMED={}", serde_json::to_string(&commands[0]).unwrap());
+                } else {
+                    assert!(matches!(commands.as_slice(), [Command::AutoCompactAgentSession { turn_id: 5, revision: 7, target, .. }] if target.model == "B"));
+                }
+                assert!(w.model_pending(id));
+                assert!(!w.terminals[id].read(cx).can_pause_for_compaction());
+                receive(w, json!({"sessionId":id,"requestId":0,"state":"compacted"}), window, cx);
+                assert!(!w.model_pending(id));
+                assert!(w.terminals[id].read(cx).can_pause_for_compaction());
+            });
+        });
+    }
+
     #[test]
     fn model_footer_opens_above_card_and_cancel_sends_nothing() {
         let mut menu = tests::menu();

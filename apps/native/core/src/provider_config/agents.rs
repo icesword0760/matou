@@ -422,6 +422,13 @@ impl ProviderConfigStore {
                     .or_insert_with(|| json!({}))
                     .as_object_mut()
                     .context("Invalid agent choice")?;
+                if agent == "antigravity" {
+                    // A previously saved manual-only destination is not consent to automatic delivery.
+                    saved.shift_remove("autoCompaction");
+                    if !draft && choice.compaction.is_some() {
+                        saved.insert("autoCompaction".into(), Value::Bool(true));
+                    }
+                }
                 let incoming = serde_json::to_value(choice)?;
                 for field in [
                     "effort",
@@ -492,6 +499,9 @@ fn public_choice(value: &Value) -> Value {
 
 pub(super) fn public_settings(settings: &Value) -> Value {
     let mut result = json!({});
+    if settings["antigravity"]["default"]["autoCompaction"] == true {
+        result["antigravity"]["autoCompaction"] = Value::Bool(true);
+    }
     for agent in AGENTS {
         for slot in ["default", "draft"] {
             if settings[agent][slot].is_object() {
@@ -570,6 +580,8 @@ pub fn antigravity_efforts(model: &str) -> &'static [&'static str] {
     }
 }
 
+pub const CODEX_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+
 fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64) -> Result<()> {
     ensure!(
         choice.compact_at.is_none(),
@@ -593,10 +605,7 @@ fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64) -> Result<(
     if let Some(level) = choice.effort.as_deref() {
         let supported = match agent {
             "claude-code" => EFFORTS.contains(&level) && level != "follow",
-            "codex" => matches!(
-                level,
-                "minimal" | "low" | "medium" | "high" | "xhigh" | "none"
-            ),
+            "codex" => CODEX_EFFORTS.contains(&level),
             "antigravity" => antigravity_efforts(&choice.target.model).contains(&level),
             "dsh" => matches!(level, "low" | "medium" | "high"),
             _ => false,
@@ -674,19 +683,48 @@ pub(crate) fn agent_route(
     Ok(Some(route))
 }
 
+pub fn codex_compaction_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() == "https"
+            || url.scheme() == "http" && matches!(host, "127.0.0.1" | "[::1]"))
+        && !["openai.com", "chatgpt.com"]
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
 fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<AgentRoute> {
     let mut route = resolve(state, agent, &choice.target)?;
     validate_launch(agent, choice, route.capacity)?;
     if let Some(target) = &choice.compaction {
         ensure!(
-            matches!(agent, "dsh" | "antigravity"),
+            matches!(agent, "dsh" | "antigravity" | "codex"),
             "Separate compaction model unsupported"
         );
         let mut summary = resolve(state, agent, target)?;
+        if agent == "codex" {
+            ensure!(
+                codex_compaction_endpoint(&route.endpoint)
+                    && codex_compaction_endpoint(&summary.endpoint),
+                "Separate Codex compaction requires two managed third-party Responses destinations"
+            );
+        }
         if let Some(level) = &choice.compaction_effort {
             ensure!(
-                agent == "antigravity"
-                    && antigravity_efforts(&target.model).contains(&level.as_str()),
+                match agent {
+                    "antigravity" => antigravity_efforts(&target.model).contains(&level.as_str()),
+                    "codex" => CODEX_EFFORTS.contains(&level.as_str()),
+                    _ => false,
+                },
                 "Unsupported compaction effort"
             );
             summary.effort = Some(level.clone());
@@ -929,6 +967,12 @@ fn validate_native(state: &Value, c: &AgentChoice) -> Result<()> {
 }
 
 impl ProviderConfigStore {
+    pub fn agy_auto_compaction(&self, target: &AgentTarget) -> Result<bool> {
+        let state = self.read()?;
+        let saved = &state["agentSettings"]["antigravity"]["default"];
+        Ok(saved["autoCompaction"] == true && saved["compaction"] == json!(target))
+    }
+
     pub fn agy_summary(&self, saved: Option<&Value>) -> Result<Option<AgentRoute>> {
         let state = self.read()?;
         let (target, level) = if let Some(meta) = saved {

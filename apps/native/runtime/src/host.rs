@@ -865,6 +865,14 @@ pub enum Command {
         request_id: u64,
         session_id: String,
     },
+    AutoCompactAgentSession {
+        session_id: String,
+        run_id: String,
+        binding_id: String,
+        revision: u64,
+        target: AgentTarget,
+        turn_id: u64,
+    },
     CompactAgentSession {
         request_id: u64,
         session_id: String,
@@ -5221,6 +5229,9 @@ fn run_writable_domain(
     let mut permission_changes = HashMap::<String, PermissionChange>::new();
     let mut permission_results = Vec::new();
     let mut model_results = Vec::new();
+    // An unconfirmed checkpoint may already have changed the conversation.
+    // Do not try again on subsequent turns until a manual checkpoint succeeds.
+    let mut agy_auto_failed = HashSet::<String>::new();
     let mut latest_handoff_requests = HashMap::<String, u64>::new();
     let (handoff_previews_send, handoff_previews_receive) =
         mpsc::channel::<(u64, HandoffPreviewKey, HandoffBrief)>();
@@ -7533,13 +7544,21 @@ fn run_writable_domain(
                     continue;
                 }
                 command @ (Command::SetProviderPermissionMode { .. }
+                | Command::AutoCompactAgentSession { .. }
                 | Command::CompactAgentSession { .. }
                 | Command::ConfirmAgentModelSwitch { .. }) => {
-                    let compact=matches!(command,Command::CompactAgentSession{..});
+                    let auto_turn = match &command {
+                        Command::AutoCompactAgentSession { turn_id, .. } => Some(*turn_id),
+                        _ => None,
+                    };
+                    let compact = auto_turn.is_some() || matches!(command, Command::CompactAgentSession { .. });
                     let (session_id, mode, model_request) = match command {
                         Command::SetProviderPermissionMode { session_id, mode } => {
                             (session_id, mode, None)
                         }
+                        Command::AutoCompactAgentSession { session_id, run_id, binding_id, revision, target, .. } => (
+                            session_id, "default".to_owned(), Some((0, run_id, binding_id, revision, target)),
+                        ),
                         Command::CompactAgentSession {request_id,session_id,run_id,binding_id,revision,target}
                         | Command::ConfirmAgentModelSwitch {
                             request_id,
@@ -7555,6 +7574,13 @@ fn run_writable_domain(
                         ),
                         _ => unreachable!(),
                     };
+                    if auto_turn.is_some() && permission_changes.get(&session_id)
+                        .and_then(|c| c.switch.as_ref())
+                        .is_some_and(|switch| switch.request_id == 0 && switch.checkpoint.is_some())
+                    {
+                        // A duplicate acknowledgement must not unlock a restart in flight.
+                        continue;
+                    }
                     let model_id = model_request.as_ref().map(|r| r.0);
                     if model_id.is_none()
                         && permission_changes.get(&session_id).is_some_and(|c| {
@@ -7576,6 +7602,23 @@ fn run_writable_domain(
                             "AI Session is already stopping or recovering"
                         );
                         if let Some((request, run, binding, revision, target)) = model_request {
+                            if let Some(turn) = auto_turn {
+                                ensure!(
+                                    sessions.contains(&session_id)
+                                        && focused_session.as_ref() == Some(&session_id)
+                                        && !environment_changes.contains_key(&session_id)
+                                        && !pending_input.iter().any(|input| input.session_id == session_id)
+                                        && !shell_submissions.contains_key(&session_id)
+                                        && !operations.iter().any(|(id, _, _)| id == &session_id)
+                                        && !agy_auto_failed.contains(&binding)
+                                        && owner.agy_auto_turn(&session_id, Some(turn)).is_some()
+                                        && owner.antigravity_binding(&session_id)?.is_some_and(|b| {
+                                            b.id == binding && b.metadata["agentAutoCompaction"] == true
+                                        })
+                                        && switch_store.agy_auto_compaction(&target)?,
+                                    "Automatic compaction is no longer safe"
+                                );
+                            }
                             return ModelSwitch::begin(
                                 owner,
                                 &options,
@@ -9476,6 +9519,13 @@ fn run_writable_domain(
                 .expect("completed permission respawn");
             if let Some(switch) = &mut change.switch {
                 graph_dirty = true;
+                if let Some(binding) = &change.binding && switch.checkpoint.is_some() {
+                    if switch.checkpoint == Some(true) && matches!(result, Ok(PermissionProgress::Confirmed)) {
+                        agy_auto_failed.remove(&binding.id);
+                    } else if switch.request_id == 0 {
+                        agy_auto_failed.insert(binding.id.clone());
+                    }
+                }
                 if matches!(result, Ok(PermissionProgress::Confirmed)) {
                     failed_launches.remove(&id);
                     let state = if switch.reverting {
@@ -10095,6 +10145,19 @@ fn run_writable_domain(
                 Ok(egress_projection(status)),
             ))?;
         }
+        // A fresh high-water sample only proposes a restart. The desktop
+        // must lock input before acknowledging it on the same command FIFO.
+        if let Some(id) = focused_session.as_ref()
+            && sessions.contains(id)
+            && !permission_changes.contains_key(id)
+            && !environment_changes.contains_key(id)
+            && !pending_input.iter().any(|input| &input.session_id == id)
+            && let Some(turn) = owner.agy_auto_turn(id, None)
+            && let Ok(offer) = agent_switch::auto_offer(owner, &options, &switch_store, id, turn)
+            && offer["bindingId"].as_str().is_some_and(|binding| !agy_auto_failed.contains(binding))
+        {
+            model_results.push(offer);
+        }
         if (graph_dirty
             || !provider_identity_events.is_empty()
             || !model_results.is_empty()
@@ -10653,8 +10716,9 @@ impl PermissionChange {
                     );
                     if let Some(job)=switch.compact.take() {
                         let (send,receive)=mpsc::channel();
-                        let _=thread::Builder::new().name("agy-manual-compact".into()).spawn(move||{
-                            let _=send.send(job.run().unwrap_or(false));
+                        let auto_root = (switch.request_id == 0).then(|| options.data_root.clone());
+                        let _ = thread::Builder::new().name("agy-compact".into()).spawn(move || {
+                            let _ = send.send(job.run(auto_root.as_deref()).unwrap_or(false));
                         });
                         self.phase=PermissionPhase::Compacting(receive);
                         return Ok(PermissionProgress::Pending);
@@ -12950,6 +13014,12 @@ fn prepare_launch(
                             launch.preferences = json!({});
                         }
                         if let Some(summary) = summary {
+                            if (fresh_default && store.agy_auto_compaction(&summary.target)?)
+                                || (matches!(launch.mode, AntigravityMode::Resume(_)) && metadata["agentAutoCompaction"] == true)
+                            {
+                                launch.preferences["agentAutoCompaction"] = json!(true);
+                                launch.preferences["agentSummaryCapacity"] = json!(windows.get(&summary.target.model));
+                            }
                             launch.preferences["agentCompaction"] = json!(summary.target);
                             launch.preferences["agentCompactionHash"] = json!(summary.endpoint_hash());
                             launch.preferences["agentCompactionEffort"] = json!(summary.effort);
