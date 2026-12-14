@@ -329,7 +329,17 @@ impl Gateway {
 
     /// Read only the currently installed route. Do not infer the destination
     /// from a startup alias or resolve an account while opening the menu.
+    fn settle_projection(&self) {
+        let (revision, _) = self.state.projection.snapshot();
+        if self.state.projection.needs_refresh(revision)
+            && tokio::runtime::Handle::try_current().is_err()
+        {
+            self.runtime.block_on(self.state.projection.current());
+        }
+    }
+
     pub(crate) fn managed_role(&self, selector: &str) -> Option<(String, String)> {
+        self.settle_projection();
         let (revision, routes) = self.state.projection.snapshot();
         if !selector.starts_with("matou-role/") || self.state.projection.needs_refresh(revision) {
             return None;
@@ -357,6 +367,7 @@ impl Gateway {
     }
 
     pub(crate) fn switch_projection(&self) -> Option<Arc<ClaudeGatewayProjection>> {
+        self.settle_projection();
         let (revision, routes) = self.state.projection.snapshot();
         (!self.state.projection.needs_refresh(revision)).then(|| routes.projection.clone())
     }

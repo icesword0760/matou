@@ -156,8 +156,26 @@ enum SpecialLaunch {
     },
 }
 
+fn claude_status_version_supported(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| {
+        part.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| (!digits.is_empty()).then(|| digits.parse::<u32>().ok()))
+            .flatten()
+    });
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    (major, minor, patch) >= (2, 1, 337)
+}
+
 fn claude_status_usage(body: &Value) -> Option<u64> {
-    if body["version"] != "2.1.346" {
+    if !body["version"]
+        .as_str()
+        .is_some_and(claude_status_version_supported)
+    {
         return None;
     }
     let usage = &body["context_window"]["current_usage"];
@@ -11816,5 +11834,22 @@ mod provider_tests {
                 .is_none()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod status_version_tests {
+    use super::*;
+
+    #[test]
+    fn claude_status_versions_cover_supported_builds() {
+        assert!(claude_status_version_supported("2.1.346"));
+        assert!(claude_status_version_supported("2.1.337"));
+        assert!(claude_status_version_supported("2.1.337 (Claude Code)"));
+        assert!(claude_status_version_supported("2.2.0"));
+        assert!(!claude_status_version_supported("2.1.336"));
+        assert!(!claude_status_version_supported("2.0.99"));
+        assert!(!claude_status_version_supported("1.9.9"));
+        assert!(!claude_status_version_supported("unknown"));
     }
 }

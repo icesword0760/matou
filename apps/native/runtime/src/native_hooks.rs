@@ -80,6 +80,13 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                     .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str()),
             )
         }
+        (Some("codex-hook"), Some(url)) => {
+            let url = url.into_string().ok();
+            read_payload().and_then(|payload| {
+                url.filter(|_| matches_hook_profile(LaunchProfile::Codex))
+                    .and_then(|url| provider_callback_url(&payload, &url, None, true))
+            })
+        }
         (Some("agy"), event) => {
             let event = event
                 .as_deref()
@@ -209,16 +216,48 @@ fn matches_hook_profile(profile: LaunchProfile) -> bool {
 fn provider_callback(payload: &[u8], kind: Option<&str>, wait_for_result: bool) -> Option<Vec<u8>> {
     let url = std::env::var("MATOU_PROVIDER_HOOK_URL").ok()?;
     let token = std::env::var("MATOU_PROVIDER_HOOK_TOKEN").ok()?;
-    let (port, path) = url.strip_prefix("http://127.0.0.1:")?.split_once('/')?;
-    let port = port.parse::<u16>().ok()?;
-    if token.len() != 43
-        || !token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-        || path.strip_prefix("hooks/")? != token
-    {
+    if !valid_hook_token(&token) {
         return None;
     }
+    let (port, path) = parse_hook_url(&url)?;
+    if path.strip_prefix("hooks/")? != token {
+        return None;
+    }
+    post_callback(port, &path, payload, kind, wait_for_result)
+}
+
+fn provider_callback_url(
+    payload: &[u8],
+    url: &str,
+    kind: Option<&str>,
+    wait_for_result: bool,
+) -> Option<Vec<u8>> {
+    let (port, path) = parse_hook_url(url)?;
+    if !valid_hook_token(path.strip_prefix("hooks/")?) {
+        return None;
+    }
+    post_callback(port, &path, payload, kind, wait_for_result)
+}
+
+fn valid_hook_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
+fn parse_hook_url(url: &str) -> Option<(u16, String)> {
+    let (port, path) = url.strip_prefix("http://127.0.0.1:")?.split_once('/')?;
+    Some((port.parse::<u16>().ok()?, path.to_owned()))
+}
+
+fn post_callback(
+    port: u16,
+    path: &str,
+    payload: &[u8],
+    kind: Option<&str>,
+    wait_for_result: bool,
+) -> Option<Vec<u8>> {
     let query = kind.map_or_else(String::new, |kind| format!("?kind={kind}"));
     let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut socket = TcpStream::connect_timeout(&endpoint, CALLBACK_TIMEOUT).ok()?;
@@ -237,4 +276,61 @@ fn provider_callback(payload: &[u8], kind: Option<&str>, wait_for_result: bool) 
     }
     let start = response.windows(4).position(|bytes| bytes == b"\r\n\r\n")? + 4;
     Some(response.split_off(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn codex_callback_url_posts_raw_payload_and_returns_json_response() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "A".repeat(43);
+        let url = format!("http://127.0.0.1:{port}/hooks/{token}");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 256];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|pair| pair == b"\r\n\r\n") {
+                    let boundary = request
+                        .windows(4)
+                        .position(|pair| pair == b"\r\n\r\n")
+                        .unwrap()
+                        + 4;
+                    let headers = String::from_utf8_lossy(&request[..boundary]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("Content-Length: ")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap();
+                    if request.len() >= boundary + length {
+                        let body = String::from_utf8_lossy(&request[boundary..boundary + length]);
+                        assert!(body.contains("SessionStart"));
+                        assert!(headers.starts_with("POST /hooks/"));
+                        break;
+                    }
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        let payload = br#"{"hook_event_name":"SessionStart"}"#;
+        assert_eq!(
+            provider_callback_url(payload, &url, None, true).as_deref(),
+            Some(&b"{}"[..])
+        );
+        assert!(provider_callback_url(payload, &url.replace(&token, "short"), None, true).is_none());
+        server.join().unwrap();
+    }
 }

@@ -649,7 +649,7 @@ impl Registration {
             foreman_available,
             roles_markdown,
         );
-        let command = json!(callback_command(&self.url, &self.script_path)?);
+        let command = json!(codex_callback_command(&self.url, &self.script_path)?);
         let status = if launch
             .env
             .get(std::ffi::OsStr::new("MATOU_LOCALE"))
@@ -851,6 +851,49 @@ fn write_private(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 
 fn callback_command(url: &str, script: &Path) -> Result<String> {
     callback_command_for_platform(url, script, cfg!(windows))
+}
+
+// Codex repeats every hook command on its command line, so keep it short by
+// using the runtime itself instead of inlining a PowerShell script.
+fn codex_callback_command(url: &str, script: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let _ = script;
+        let runtime = std::env::current_exe().context("resolve native hook executable")?;
+        let runtime = windows_short_path(&runtime).unwrap_or(runtime);
+        let runtime = runtime
+            .to_str()
+            .context("native hook executable path is not UTF-8")?;
+        return Ok(format!(
+            "{runtime} {} codex-hook {url}",
+            crate::native_hooks::MODE
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        callback_command(url, script)
+    }
+}
+
+#[cfg(windows)]
+fn windows_short_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+            wide.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    };
+    if length == 0 || length as usize >= buffer.len() {
+        return None;
+    }
+    buffer.truncate(length as usize);
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer,
+    )))
 }
 
 fn callback_command_for_platform(url: &str, script: &Path, windows: bool) -> Result<String> {
