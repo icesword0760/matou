@@ -196,11 +196,7 @@ pub(crate) fn prepare_for_card(
         }
         None => None,
     };
-    if cfg!(target_os = "macos")
-        && route.is_some()
-        && title_model(model)
-        && default_title(&cwd, &environment)
-    {
+    if route.is_some() && title_model(model) && default_title(&cwd, &environment) {
         argv.extend(["-c".into(), MODEL_TITLE.into()]);
     }
     if let Some(status_line) = status_line_arg(&cwd, &environment) {

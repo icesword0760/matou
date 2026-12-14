@@ -457,8 +457,8 @@ pub(crate) fn model_patch(
         let window = route.context_window.unwrap_or(route.capacity);
         if dump.contains("@deepseek-ai/dsh-agent-preset'") {
             ensure!(
-                cfg!(target_os = "macos"),
-                "DSH standard compaction requires macOS"
+                cfg!(any(target_os = "macos", target_os = "windows")),
+                "DSH standard compaction requires a verified platform"
             );
             summary_patch = matou_native_core::provider_config::standard_summary(
                 dump,
@@ -571,10 +571,14 @@ pub(crate) fn silent_resume(environment: &BTreeMap<OsString, OsString>) -> bool 
     struct Values {
         recap_on_open: bool,
     }
-    let Some(home) = environment.get(OsStr::new("HOME")).map(Path::new) else {
+    let Some(home) = environment
+        .get(OsStr::new("HOME"))
+        .or_else(|| environment.get(OsStr::new("USERPROFILE")))
+        .map(Path::new)
+    else {
         return false;
     };
-    if !cfg!(target_os = "macos") || !home.is_absolute() {
+    if !home.is_absolute() {
         return false;
     }
     let file = home.join(".dsh-tui/settings.json");

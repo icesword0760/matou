@@ -1528,8 +1528,7 @@ fn claude_preflight(
     binding: &ProviderBinding,
     cwd: &Path,
 ) -> Option<(AgentTarget, u64, std::sync::Arc<ClaudeGatewayProjection>)> {
-    if !cfg!(target_os = "macos")
-        || !binding.resumable
+    if !binding.resumable
         || binding.restore_state != "none"
         || binding.metadata["modelSelection"] == "exact"
         || owner.pending_claude_fork(id).ok()?.is_some()

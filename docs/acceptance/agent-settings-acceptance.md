@@ -13,7 +13,8 @@
 
 - 官方 Windows 安装包按清单 SHA-512 校验通过（`734b2590ffa9b23b…`），放在 `D:\MatouTest\agentStyleALtZfV\AllVerify03\agy1530\agy.exe`，未改系统设置。实机确认 `--version` 为 `1.5.30`；经本机假 Gemini 网关发起会话得到 `init.conversation_id` 与模型 `astra`；同一 `conversation_id` 恢复成功；`-p /compact` 返回 `checkpoint` 且 `result.status=SUCCESS`。
 - 据此把 `AGY_MANAGED` 扩展到 Windows，设置页、模型分配的新增窗口/默认窗口、独立压缩改用同一平台能力，不再写死 macOS。重新构建 Windows 开发版后，实机截图确认 Antigravity 分配行显示上下文窗口选择器，对话压缩提供跟随/独立配置；未抢占其他会话窗口。Windows 定向测试 4 条核心 + 19 条运行时通过（含 agy_catalog 写入路径、Windows Job 管道探测、opencode 请求头范围），原版 CLI 的 `chat_adapter` 本地测试受其测试夹具 `env_clear` 去掉 `SystemRoot` 影响未在 Windows 通过，本机手动 agy 实机验证见上。
-- Windows 其他三端的现场模型切换仍保留各自的平台条件，待真实 CLI 场景验证；官方多账号与 DSH 原生配置同会话切换仍为未完成项。
+- Windows 其他三端：放开 Claude Code 角色切换预检、Codex 型号标题、DSH 静默恢复（兼容 `USERPROFILE`）和 DSH 标准压缩的平台限制。Windows 物理机用原版 Claude Code 2.1.337、Codex 0.169.1、DSH 0.2.2-rc.1 配合本机合成端点验证同会话切换：Claude 同一 session id 在 A/B 两个端点和型号间 A→B→A 往返；Codex 同一 thread id、同一逻辑供应商名下切换基础地址与型号 A→B→A；DSH 同一 sessionId 在两套 provider 配置间 A→B→A 往返；三者请求身份与历史标记逐次核对通过。重新构建 WinAgy4 通过，4 条核心 + 35 条运行时定向测试通过（含 agent_switch、dsh_launch、codex_launch 及界面相关回归）。
+- 已完成授权内的真实账号、Windows 测试机 CLI 更新与实机定向验证。用户 2026-12-14 明确决定：待办 09 按现有限制关闭（不新增多账号界面）；待办 11 DSH 原生配置同会话切换暂缓；待办 20 合入、推送与正式安装暂不交付。
 
 ## 2026-12-14 受管 Codex 订阅往返、失败恢复与目录验收
 
