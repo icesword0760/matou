@@ -170,6 +170,7 @@ impl Gateway {
         }
         let state = Arc::new(State {
             prefix,
+            opencode_session: uuid::Uuid::new_v4().to_string(),
             projection,
             lazy_compaction: OnceCell::new(),
             stopped: AtomicBool::new(false),
@@ -517,6 +518,8 @@ impl ProjectionSlot {
 
 struct State {
     prefix: String,
+    // Opencode's gateway requires a session identifier on every request.
+    opencode_session: String,
     projection: ProjectionSlot,
     lazy_compaction: OnceCell<ClaudeGatewayRole>,
     locale: InterfaceLocale,
@@ -955,6 +958,15 @@ impl State {
                         HeaderValue::from_static("context-1m-2025-08-07"),
                     ))),
             );
+            if opencode_session_required(&connection.endpoint) {
+                let session = HeaderValue::from_str(&self.opencode_session).map_err(|_| {
+                    Fault::bad_gateway("Claude model target session is unavailable.")
+                })?;
+                headers.insert(
+                    header::HeaderName::from_static("x-opencode-session"),
+                    session,
+                );
+            }
         }
         Ok(())
     }
@@ -1665,6 +1677,12 @@ fn filter_hop_by_hop(headers: &mut HeaderMap) {
     ] {
         headers.remove(name);
     }
+}
+
+fn opencode_session_required(endpoint: &url::Url) -> bool {
+    endpoint
+        .host_str()
+        .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
 }
 
 fn request_headers(

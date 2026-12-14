@@ -1910,6 +1910,7 @@ fn deferred_tool_cleanup_follows_the_resolved_route_and_model() -> Result<()> {
         });
         let state = State {
             prefix: String::new(),
+            opencode_session: "fixture-session".into(),
             projection: ProjectionSlot::new(Arc::new(plan), None, None),
             lazy_compaction: OnceCell::new(),
             locale: InterfaceLocale::default(),
@@ -3390,4 +3391,14 @@ fn chat_only_claude_roles_do_not_forward_messages_or_original_headers() -> Resul
     assert_eq!(serde_json::from_slice::<Value>(&reply)?["content"][0]["text"],"answer-only");
     for task in tasks { task.join().unwrap()?; }
     Ok(())
+}
+
+#[test]
+fn opencode_session_header_applies_only_to_the_opencode_gateway() {
+    let ok = |url: &str| super::opencode_session_required(&url::Url::parse(url).unwrap());
+    assert!(ok("https://opencode.ai/inference/go/anthropic"));
+    assert!(ok("https://api.opencode.ai/v1"));
+    assert!(!ok("https://api.deepseek.com/anthropic"));
+    assert!(!ok("https://notopencode.ai/v1"));
+    assert!(!ok("http://127.0.0.1:1234/v1"));
 }

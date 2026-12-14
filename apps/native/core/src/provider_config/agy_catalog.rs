@@ -302,7 +302,8 @@ fn contains_private(v: &Value) -> bool {
 impl ProviderConfigStore {
     // Enable only after a native CLI has proven model limits, resume identity
     // and independent compression on this platform. Never infer from version alone.
-    pub const AGY_MANAGED: bool = cfg!(target_os = "macos");
+    // macOS and Windows 11 x64 both passed the 1.5.30 CLI verification.
+    pub const AGY_MANAGED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
     pub fn with_agy_profile(mut self, home: &Path) -> Self {
         if Self::AGY_MANAGED {

@@ -443,7 +443,7 @@ impl SettingsShell {
                     let wt = l.text("上下文窗口", "Context window");
                     let mut options = window_options(agent, n, None, l);
                     options.retain(|(_, v)| v != "custom");
-                    let win = if agent == "antigravity" && !cfg!(target_os = "macos") {
+                    let win = if agent == "antigravity" && !matou_native_core::provider_config::ProviderConfigStore::AGY_MANAGED {
                         self.inactive_field(wt, l.text("暂不支持", "Unavailable"))
                     } else {
                         self.agent_picker(
@@ -560,7 +560,7 @@ impl SettingsShell {
                 if f != Field::AddSource && source_of(r).is_null()
                     || f == Field::AddEffort
                         && effort_levels(agent, &r["target"]["model"], self.locale).len() == 1
-                    || f == Field::AddWindow && agent == "antigravity" && !cfg!(target_os = "macos")
+                    || f == Field::AddWindow && agent == "antigravity" && !matou_native_core::provider_config::ProviderConfigStore::AGY_MANAGED
                 {
                     continue;
                 }
@@ -596,7 +596,7 @@ fn free_targets(plan: &Value, shared: &[Value], agent: &str, protocol: &str) -> 
                     json!({"target":{"source":p["cli"],"providerId":p["id"],"model":m["id"]}});
                 if agent != "antigravity" {
                     row["contextWindow"] = m["contextWindow"].clone();
-                } else if cfg!(target_os = "macos") {
+                } else if matou_native_core::provider_config::ProviderConfigStore::AGY_MANAGED {
                     row["contextWindow"] = json!(
                         [128000_u64, 256000, 512000, 1000000]
                             .into_iter()

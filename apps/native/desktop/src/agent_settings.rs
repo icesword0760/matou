@@ -4,8 +4,10 @@ use super::*;
 #[path = "agent_allocation.rs"]
 mod allocation;
 use allocation::*;
-use matou_native_core::provider_config::{CODEX_SUBSCRIPTION, codex_subscription_catalog};
+use matou_native_core::provider_config::{CODEX_SUBSCRIPTION, ProviderConfigStore, codex_subscription_catalog};
 use matou_native_desktop::provider_context_editor::compact_tokens;
+
+const AGY_MANAGED: bool = ProviderConfigStore::AGY_MANAGED;
 
 pub(super) const TABS: [(&str, &str, &str); 4] = [
     ("claude-code", "Claude Code", "anthropic-messages"),
@@ -1953,7 +1955,7 @@ impl SettingsShell {
                 } else {
                     json!(saved)
                 };
-                let win = if agy && !cfg!(target_os = "macos") {
+                let win = if agy && !AGY_MANAGED {
                     self.inactive_field(window_label, locale.text("暂不支持", "Unavailable"))
                 } else {
                     self.agent_picker(
@@ -2059,7 +2061,7 @@ impl SettingsShell {
         let dsh = agent == "dsh" && capacity;
         let checked = self.providers.dsh_checked.as_ref() == Some(current);
         let managed_codex = codex_supports_summary && capacity;
-        let enabled = (agy && cfg!(target_os = "macos") && (capacity || native))
+        let enabled = (agy && AGY_MANAGED && (capacity || native))
             || managed_codex
             || dsh && (checked || summary.is_object());
         let manual_only = agy
@@ -2102,7 +2104,7 @@ impl SettingsShell {
                 "当前仅手动压缩。重新保存后，新会话也会在空闲时自动使用下方模型。",
                 "Manual only. Save again to enable automatic compaction when new sessions are idle.",
             )
-        } else if agy && native && cfg!(target_os = "macos") && options.is_empty() {
+        } else if agy && native && AGY_MANAGED && options.is_empty() {
             locale.text(
                 "请先在供应商中配置支持 Gemini 的型号。",
                 "Configure a Gemini model in a provider first.",
@@ -2728,7 +2730,7 @@ impl SettingsShell {
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
-    use super::{Command, RuntimeCommands, SettingsShell, SourceDrafts, Value, json};
+    use super::{AGY_MANAGED, Command, RuntimeCommands, SettingsShell, SourceDrafts, Value, json};
     use gpui::{Modifiers, TestAppContext, px, size};
     use matou_native_runtime::protocol::{ProviderSettingsReply, ProviderSettingsResult};
     #[test]
@@ -3259,7 +3261,7 @@ mod tests {
         }
         drain();
         click!("agent-tab-antigravity");
-        if cfg!(target_os = "macos") {
+        if AGY_MANAGED {
             click!("agent-select-1-4");
             assert!(cx.debug_bounds("agent-choice-4-1").is_some());
             assert!(cx.debug_bounds("agent-choice-4-2").is_none());
@@ -3333,11 +3335,11 @@ mod tests {
         assert_eq!(choice.target.model, "gemini-4-neon");
         assert_eq!(
             choice.context_window,
-            cfg!(target_os = "macos").then_some(128000)
+            AGY_MANAGED.then_some(128000)
         );
         assert_eq!(
             choice.compaction_effort.as_deref(),
-            cfg!(target_os = "macos").then_some("low")
+            AGY_MANAGED.then_some("low")
         );
         let snapshot = store.edit_agent_choice(agent, true, Some(choice)).unwrap();
         assert!(
@@ -3395,7 +3397,7 @@ mod tests {
             window.refresh();
             window.draw(app).clear();
         });
-        if cfg!(target_os = "macos") {
+        if AGY_MANAGED {
             // Simulate an older, manual-only saved record. Rendering it must not opt in.
             cx.update(|win, app| {
                 view.update(app, |s, _| {
@@ -3451,7 +3453,7 @@ mod tests {
             )
         });
         assert!(cx.debug_bounds("agy-managed-window").is_some());
-        if cfg!(target_os = "macos") {
+        if AGY_MANAGED {
             assert!(cx.debug_bounds("agent-select-1-5").is_some());
         }
         click!("discard-antigravity");
@@ -3459,7 +3461,7 @@ mod tests {
         assert!(drain().is_empty());
         assert_eq!(
             cx.debug_bounds("agent-select-1-4").is_some(),
-            cfg!(target_os = "macos")
+            AGY_MANAGED
         );
         click!("agent-select-1-1");
         click!("agent-choice-1-1");
@@ -3490,7 +3492,7 @@ mod tests {
             choice.compaction_effort
         );
         assert!(reopened.agent_default("codex").unwrap().is_none());
-        if cfg!(target_os = "macos") {
+        if AGY_MANAGED {
             let snapshot = store
                 .edit_agent_choice("antigravity", true, Some(other))
                 .unwrap();
@@ -4405,7 +4407,7 @@ mod tests {
         assert_eq!(agent, "codex");
         assert_eq!(window.context_window, Some(12000));
         assert_eq!(window.target, saved.target);
-        if cfg!(target_os = "macos") {
+        if AGY_MANAGED {
             let Command::SaveAgentAllocation { request_id, .. } = &sent[0] else {
                 unreachable!()
             };

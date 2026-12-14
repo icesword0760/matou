@@ -546,3 +546,87 @@ fn rejects_mismatched_custom_result() {
     let data = json!({"input":[{"type":"custom_tool_call","name":"f","input":"data","call_id":"a"},{"type":"function_call_output","call_id":"a","output":"done"}]});
     assert!(request::convert(Protocol::Responses, &data, "demo", false).is_err());
 }
+
+#[test]
+#[ignore = "requires real third-party Chat Completions endpoint via MATOU_REAL_CHAT_ENDPOINT, MATOU_REAL_CHAT_KEY and MATOU_REAL_CHAT_MODEL"]
+fn real_third_party_interop_across_client_protocols() {
+    let endpoint = std::env::var("MATOU_REAL_CHAT_ENDPOINT").unwrap();
+    let key = std::env::var("MATOU_REAL_CHAT_KEY").unwrap();
+    let model = std::env::var("MATOU_REAL_CHAT_MODEL").unwrap();
+    let route = AgentRoute {
+        via_chat: true,
+        target: AgentTarget {
+            source: "codex".into(),
+            provider_id: "real-provider".into(),
+            model: model.clone(),
+        },
+        endpoint,
+        api_key: key,
+        capacity: 128000,
+        compaction: None,
+        effort: None,
+        context_window: None,
+    };
+    let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (agent, path, body) in [
+        (
+            "codex",
+            "/v1/responses".to_owned(),
+            json!({
+                "model": model,
+                "input": [{"role": "user", "content": "Reply with exactly: OK"}],
+                "max_output_tokens": 32,
+                "stream": true
+            }),
+        ),
+        (
+            "antigravity",
+            format!("/v1beta/models/{model}:streamGenerateContent?alt=sse"),
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "Reply with exactly: OK"}]}],
+                "generationConfig": {"maxOutputTokens": 32},
+                "stream": true
+            }),
+        ),
+        (
+            "claude-code",
+            "/v1/messages?beta=true".to_owned(),
+            json!({
+                "model": model,
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+                "stream": true
+            }),
+        ),
+    ] {
+        let adapter = ChatAdapter::start(agent, &route, &env).unwrap();
+        let res = send(
+            &adapter.base_url,
+            &path,
+            &format!("Authorization: Bearer {}", adapter.token),
+            body,
+        );
+        assert!(
+            res.starts_with("HTTP/1.1 200") && res.contains("OK"),
+            "{agent}: {res}"
+        );
+    }
+    let adapter = ChatAdapter::start("claude-code", &route, &env).unwrap();
+    let res = send(
+        &adapter.base_url,
+        "/v1/messages?beta=true",
+        &format!("Authorization: Bearer {}", adapter.token),
+        json!({
+            "model": model,
+            "max_tokens": 128,
+            "tools": [{"name": "lookup_code", "description": "Look up a code",
+                "input_schema": {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}}],
+            "messages": [{"role": "user", "content": "Call lookup_code with value 42. Do not answer in text."}],
+            "stream": true
+        }),
+    );
+    assert!(
+        res.starts_with("HTTP/1.1 200") && res.contains("tool_use") && res.contains("lookup_code"),
+        "real tool call: {res}"
+    );
+}

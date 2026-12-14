@@ -978,7 +978,7 @@ fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64) -> Result<(
     if agent == "antigravity" && (choice.context_window.is_some() || choice.compaction.is_some()) {
         ensure!(
             ProviderConfigStore::AGY_MANAGED,
-            "Card-local Antigravity settings require verified macOS support"
+            "Card-local Antigravity settings require verified platform support"
         );
     }
     if let Some(n) = choice.context_window {
