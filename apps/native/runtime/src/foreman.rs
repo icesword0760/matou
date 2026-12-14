@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod mail;
 #[path = "foreman_process.rs"]
 mod process;
+#[path = "foreman_transcript.rs"]
+mod transcript;
 
 pub use process::{agent_examples, common_example};
 
@@ -35,11 +37,12 @@ const USAGE: &str = "Usage:
   mt-foreman models [--model M] [--effort E] [--refresh-models]
   mt-foreman status [任务名]
   mt-foreman owned  （本卡派出的任务）
+  mt-foreman transcript <任务名> [--last N | --all]
   mt-foreman review <任务名> <轮次> accept|rework|decision [--message <文件>]
   mt-foreman watch <任务名> [--watch-min N]
-  mt-foreman start <任务名> --cd <目录> [--brief <文件>] [选项]
+  mt-foreman start <任务名> --cd <目录> [--brief <文件>] [--image <文件>]... [选项]
   mt-foreman stop <任务名>
-  mt-foreman send|resume <任务名> [--message <文件>] [选项]
+  mt-foreman send|resume <任务名> [--message <文件>] [--image <文件>]... [选项]
   mt-foreman ask|inbox|answer|note <任务名>";
 const DEFAULT_WATCH_MINUTES: f64 = 29.0;
 
@@ -116,6 +119,9 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 ["status", task] => {
                     Store::from_environment()?.status(task)?;
                     Ok(0)
+                }
+                ["transcript", task, options @ ..] => {
+                    transcript::run(&Store::from_environment()?, task, options)
                 }
                 ["watch", task, options @ ..] => {
                     let minutes = match options {
@@ -444,16 +450,19 @@ impl Store {
             }
         }
         if orphaned(&state) || (state["status"] == "failed" && state["exitCode"] == 6) {
+            clear_watcher(&directory);
             return unexpected_exit(&mut out);
         }
         let mut offset = match offset {
             Some(offset) => offset,
             None => {
                 if let Some(code) = terminal_code(&state) {
+                    clear_watcher(&directory);
                     out.write_all(final_text(&directory, task, &state).as_bytes())?;
                     return Ok(code);
                 }
                 if let Some(question) = blocking_question(&directory, &state) {
+                    clear_watcher(&directory);
                     self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
@@ -463,10 +472,12 @@ impl Store {
                 offset
             }
         };
+        set_watcher_attached(&directory);
         loop {
             state = self.load(task)?;
             drain_feed(&feed, &mut offset, &mut out)?;
             if let Some(code) = terminal_code(&state) {
+                clear_watcher(&directory);
                 return if code == 6 {
                     unexpected_exit(&mut out)
                 } else {
@@ -480,11 +491,13 @@ impl Store {
                         .unwrap_or(false)
                 });
                 if seen || start.elapsed() >= max {
+                    clear_watcher(&directory);
                     self.question_notice(&mut out, task, materials(&directory, &state), &question)?;
                     return Ok(7);
                 }
             }
             if !pid_alive(&state["supervisorPid"]) {
+                clear_watcher(&directory);
                 // The old supervisor may have published its final state as it exited.
                 state = self.load(task)?;
                 drain_feed(&feed, &mut offset, &mut out)?;
@@ -495,6 +508,7 @@ impl Store {
             }
             let remaining = max.saturating_sub(start.elapsed());
             if remaining.is_zero() {
+                set_watcher_detached(&directory, "watch-limit");
                 writeln!(
                     out,
                     "⏳ {task} 仍在运行（跟踪满 {minutes} 分钟自动交回，任务不受影响）；继续跟踪：{}mt-foreman watch {}",
@@ -544,6 +558,63 @@ impl Store {
 fn read_json(path: &Path) -> Result<Value> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
     serde_json::from_slice(&bytes).with_context(|| path.display().to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WatcherState {
+    Attached,
+    Detached,
+    NeverWatched,
+}
+
+fn watcher_path(directory: &Path) -> PathBuf {
+    directory.join(".watcher.json")
+}
+
+fn set_watcher_attached(directory: &Path) {
+    let _ = mail::write_json(
+        &watcher_path(directory),
+        &json!({
+            "pid": std::process::id(),
+            "attached": true,
+            "detached": false,
+            "at": mail::timestamp(),
+        }),
+    );
+}
+
+fn set_watcher_detached(directory: &Path, reason: &str) {
+    let _ = mail::write_json(
+        &watcher_path(directory),
+        &json!({
+            "pid": Value::Null,
+            "attached": false,
+            "detached": true,
+            "reason": reason,
+            "at": mail::timestamp(),
+        }),
+    );
+}
+
+pub(super) fn clear_watcher(directory: &Path) {
+    let _ = fs::remove_file(watcher_path(directory));
+}
+
+pub(super) fn watcher_status(directory: &Path) -> WatcherState {
+    let Ok(value) = read_json(&watcher_path(directory)) else {
+        return WatcherState::NeverWatched;
+    };
+    if value["attached"] == true {
+        if pid_alive(&value["pid"]) {
+            WatcherState::Attached
+        } else {
+            WatcherState::Detached
+        }
+    } else if value["detached"] == true {
+        WatcherState::Detached
+    } else {
+        WatcherState::NeverWatched
+    }
 }
 
 fn copy_fields(source: &Value, target: &mut Map<String, Value>, keys: &[&str]) {

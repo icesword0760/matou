@@ -8,7 +8,7 @@ pub(super) use footer_models::ModelFeedback;
 use crate::terminal_surface::session_history_seam::local_time::local_date_time_with_year;
 use matou_native_core::git_repo::{GIT_NOT_INSTALLED, GitStatusDetail, LocalBranch};
 use matou_native_runtime::claude_accounts::ClaudeAccountsState;
-pub(super) use matou_native_runtime::context_guard::HandoffContentMode;
+pub(super) use matou_native_runtime::handoff::HandoffContentMode;
 use matou_native_runtime::host::{GitFailure, GitReply};
 use std::collections::BTreeMap;
 
@@ -27,7 +27,6 @@ pub(super) enum FooterMenu {
     Environment,
     Quota,
     Stats,
-    Cache,
     Handoff,
 }
 
@@ -39,7 +38,6 @@ impl FooterMenu {
             Self::Environment => "footer-environment",
             Self::Quota => "footer-quota",
             Self::Stats => "footer-stats",
-            Self::Cache => "footer-cache",
             Self::Handoff => "footer-handoff",
         }
     }
@@ -905,7 +903,6 @@ impl Workspace {
                     FooterMenu::Model
                         | FooterMenu::Quota
                         | FooterMenu::Stats
-                        | FooterMenu::Cache
                         | FooterMenu::Handoff
                 )
                 .then(|| {
@@ -921,7 +918,7 @@ impl Workspace {
             FooterMenu::Model => self.request_models(window, cx),
             FooterMenu::Git => self.refresh_footer_git(window, cx),
             FooterMenu::Environment => self.request_footer_diagnostics(window, cx),
-            FooterMenu::Quota | FooterMenu::Stats | FooterMenu::Cache => {}
+            FooterMenu::Quota | FooterMenu::Stats => {}
             FooterMenu::Handoff => {
                 self.request_handoff_capabilities(window, cx);
                 if self.handoff_menu(window).is_some_and(|handoff| {
@@ -2166,7 +2163,6 @@ impl Workspace {
                     | FooterMenu::Git
                     | FooterMenu::Environment
                     | FooterMenu::Stats
-                    | FooterMenu::Cache
                     | FooterMenu::Handoff
             )
             && !stroke.modifiers.alt
@@ -2270,10 +2266,6 @@ impl Workspace {
                 self.environment_panel(popup, window, cx, dark),
             ),
             FooterMenu::Git => ("footer-git-menu", self.git_panel(popup, window, cx, dark)),
-            FooterMenu::Cache => (
-                "footer-cache-menu",
-                self.cache_panel(&popup.session, window, cx),
-            ),
             FooterMenu::Handoff => (
                 "footer-handoff-menu",
                 self.handoff_panel(popup, window, cx),
@@ -2382,7 +2374,7 @@ impl Workspace {
             .children(footer_bounds_probe(id));
         let anchor = if matches!(
             popup.menu,
-            FooterMenu::Model | FooterMenu::Quota | FooterMenu::Cache | FooterMenu::Handoff
+            FooterMenu::Model | FooterMenu::Quota | FooterMenu::Handoff
         ) {
             anchored()
                 .anchor(Corner::BottomLeft)

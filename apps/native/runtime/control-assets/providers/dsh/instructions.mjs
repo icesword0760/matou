@@ -28,8 +28,8 @@ export function attachMtShellEnvironment(ctx, env, runId, ownsAgent) {
       MATOU_FOREMAN_ROLES_FILE: { description: 'Matou dispatch settings file for mt-foreman.' },
       MATOU_AGENT_STATUS_DIR: { description: 'Matou status directory for dispatched agents.' },
       MATOU_CONTROL_RUNTIME: { description: 'Native Matou executable used by Windows mt commands.' },
-      MATOU_DATA_ROOT: { description: 'Matou data directory for mt ctx.' },
-      MATOU_SESSION_ID: { description: 'Current Matou card for mt ctx.' }
+      MATOU_DATA_ROOT: { description: 'Matou data directory for managed host tools.' },
+      MATOU_SESSION_ID: { description: 'Current Matou card identity for managed host tools.' }
     },
     resolve: execution => hasManagedMtEnvironment(env, runId) && ownsAgent(execution?.agent)
       ? {

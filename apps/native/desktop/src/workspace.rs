@@ -113,7 +113,6 @@ use footer_controls::{
 
 #[path = "context_rescue_ui.rs"]
 mod context_rescue_ui;
-use context_rescue_ui::CacheWarmFeedback;
 
 #[path = "project_instructions.rs"]
 mod project_instructions;
@@ -4321,7 +4320,6 @@ pub struct Workspace {
     context_rescue_requests: HashMap<String, ContextRescueRequest>,
     dismissed_handoff_source: HashSet<String>,
     context_pack_open: HashSet<String>,
-    cache_warm_feedback: HashMap<String, CacheWarmFeedback>,
     environment_actions: HashMap<String, EnvironmentActionState>,
     #[cfg(debug_assertions)]
     environment_picker_path: Option<PathBuf>,
@@ -5589,7 +5587,6 @@ impl Workspace {
             context_rescue_requests: HashMap::new(),
             dismissed_handoff_source: HashSet::new(),
             context_pack_open: HashSet::new(),
-            cache_warm_feedback: HashMap::new(),
             environment_actions: HashMap::new(),
             #[cfg(debug_assertions)]
             environment_picker_path: None,
@@ -8850,9 +8847,6 @@ impl Workspace {
             } => {
                 if self.is_stopped_session(&session_id) {
                     return;
-                }
-                if !matches!(state, RecoveryState::Ready) {
-                    self.cache_warm_feedback.remove(&session_id);
                 }
                 if matches!(state, RecoveryState::Ready) {
                     if let Some(code) = history_gap {
@@ -21635,7 +21629,6 @@ impl Workspace {
         let live = fields.as_ref().map_or(&Value::Null, |fields| {
             fields.live.unwrap_or(&fields.node["codexHud"])
         });
-        let cache = codex_hud::CacheHeat::from_value(&live["contextGuard"]["cache"]);
         let (agents, quota, more) = fields
             .as_ref()
             .filter(|fields| codex_hud::supports_details(fields.mode))
@@ -21651,7 +21644,6 @@ impl Workspace {
             FooterMenu::Model => fields.as_ref().is_some_and(|f| !f.is_shell),
             FooterMenu::Quota => quota.is_some(),
             FooterMenu::Stats => more.is_some(),
-            FooterMenu::Cache => cache.is_some(),
             FooterMenu::Handoff => fields.as_ref().is_some_and(|fields| {
                 !fields.is_shell
                     && self.read_only.is_none()
@@ -22156,44 +22148,19 @@ impl Workspace {
                         )),
                 );
             }
-            if let Some(cache) = cache {
-                let tooltip: SharedString = cache.cache_tooltip_label(locale).into();
-                let label = cache.compact_cache_label(locale);
-                for (slot, label) in [
-                    (FooterSlot::Cache, Some(label.as_str())),
-                    (FooterSlot::CacheMark, None),
-                ] {
-                    let tooltip = tooltip.clone();
-                    primary.set(
-                        slot,
-                        self.footer_menu_trigger(
-                            context_rescue_ui::cache_pill(cache, skin, label)
-                                .id("footer-cache")
-                                .children(footer_bounds_probe("cache"))
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| CardTooltip(tooltip.clone())).into()
-                                }),
-                            FooterMenu::Cache,
-                            footer_menu,
-                            window,
-                            cx,
-                        ),
-                    );
-                }
-            }
             if let Some(session) = session
                 && !fields.is_shell
                 && self.read_only.is_none()
                 && matches!(fields.mode, "claude-code" | "codex" | "antigravity" | "dsh")
             {
-                let pressure = matou_native_desktop::context_optimizer_settings::ContextGuardHudView::from_live_hud(live, locale)
-                    .is_some_and(|guard| guard.show_handoff_button);
-                let cache_cold = cache.is_some_and(|heat| heat.drop != codex_hud::CacheDrop::None);
+                let pressure = live["contextPercent"]
+                    .as_f64()
+                    .is_some_and(|percent| percent >= 75.0);
                 primary.set(
                     FooterSlot::Handoff,
                     self.footer_handoff_trigger(
                         session,
-                        pressure || cache_cold,
+                        pressure,
                         footer_menu,
                         window,
                         cx,
@@ -22208,7 +22175,7 @@ impl Workspace {
                 primary.set(FooterSlot::Quota, quota);
             }
             primary.open_menu = footer_menu
-                .filter(|popup| matches!(popup.menu, FooterMenu::Model | FooterMenu::Cache | FooterMenu::Quota | FooterMenu::Handoff))
+                .filter(|popup| matches!(popup.menu, FooterMenu::Model | FooterMenu::Quota | FooterMenu::Handoff))
                 .map(|popup| (popup.menu, cx.weak_entity()));
             status = status
                 .child(
@@ -25921,8 +25888,6 @@ enum FooterSlot {
     Handoff,
     Context,
     Agents,
-    Cache,
-    CacheMark,
     Model,
     Quota,
     Instructions,
@@ -25930,7 +25895,7 @@ enum FooterSlot {
 }
 
 impl FooterSlot {
-    const DISPLAY_ORDER: [Self; 10] = [
+    const DISPLAY_ORDER: [Self; 8] = [
         Self::Instructions,
         Self::Permission,
         Self::Model,
@@ -25938,8 +25903,6 @@ impl FooterSlot {
         Self::Context,
         Self::Agents,
         Self::Quota,
-        Self::Cache,
-        Self::CacheMark,
         Self::Handoff,
     ];
 }
@@ -25954,28 +25917,17 @@ fn fit_footer_in_order(
     widths: FooterSlotWidths,
     mut budget: Pixels,
     gap: Pixels,
-    order: [usize; 10],
+    order: [usize; 8],
 ) -> FooterSlotWidths {
     let mut fitted = FooterSlotWidths::default();
     let mut has_item = false;
     for index in order {
         let width = widths[index];
         let Some(width) = width else { continue };
-        if index == FooterSlot::CacheMark as usize {
-            continue;
-        }
         let spacing = if has_item { gap } else { px(0.) };
         let room = budget - spacing;
         if width > room {
-            if index == FooterSlot::Cache as usize {
-                let mark = FooterSlot::CacheMark as usize;
-                if let Some(mark_width) = widths[mark].filter(|width| *width <= room) {
-                    fitted[mark] = Some(mark_width);
-                    budget -= mark_width + spacing;
-                    has_item = true;
-                    continue;
-                }
-            } else if index == FooterSlot::Model as usize && room >= px(24.) {
+            if index == FooterSlot::Model as usize && room >= px(24.) {
                 fitted[index] = Some(room);
             }
             break;
@@ -26078,8 +26030,6 @@ impl Element for FooterPrimary {
                 FooterSlot::Context,
                 FooterSlot::Handoff,
                 FooterSlot::Agents,
-                FooterSlot::Cache,
-                FooterSlot::CacheMark,
                 FooterSlot::Instructions,
                 FooterSlot::Compact,
             ];
@@ -26092,7 +26042,7 @@ impl Element for FooterPrimary {
         } else {
             fit_footer_primary(intrinsic_widths, bounds.size.width, self.gap)
         };
-        let right_width = [FooterSlot::Quota, FooterSlot::Cache, FooterSlot::CacheMark, FooterSlot::Handoff]
+        let right_width = [FooterSlot::Quota, FooterSlot::Handoff]
             .into_iter()
             .filter_map(|slot| widths[slot as usize])
             .reduce(|total, width| total + self.gap + width)
@@ -26126,10 +26076,6 @@ impl Element for FooterPrimary {
         }
         if let Some((menu, owner)) = self.open_menu.take() {
             let visible = match menu {
-                FooterMenu::Cache => {
-                    widths[FooterSlot::Cache as usize].is_some()
-                        || widths[FooterSlot::CacheMark as usize].is_some()
-                }
                 FooterMenu::Model => widths[FooterSlot::Model as usize].is_some(),
                 FooterMenu::Quota => widths[FooterSlot::Quota as usize].is_some(),
                 _ => true,
@@ -26634,57 +26580,26 @@ mod hud_theme_and_footer_tests {
 
     #[::core::prelude::v1::test]
     fn footer_primary_fits_complete_slots_in_priority_order() {
-        // Permission, handoff, context, agents, cache, mark, model, quota, instructions.
-        let natural = [24., 54., 40., 28., 60., 16., 120., 80., 52.].map(|width| Some(px(width)));
+        // Permission, handoff, context, agents, model, quota, instructions.
+        let natural = [24., 54., 40., 28., 120., 80., 52.].map(|width| Some(px(width)));
         let fit = |budget| {
-            let mut widths=FooterSlotWidths::default();
+            let mut widths = FooterSlotWidths::default();
             widths[..natural.len()].copy_from_slice(&natural);
-            let result=fit_footer_primary(widths,px(budget),px(6.));
+            let result = fit_footer_primary(widths, px(budget), px(6.));
             assert!(result[FooterSlot::Compact as usize].is_none());
-            std::array::from_fn::<_,9,_>(|i|result[i])
+            std::array::from_fn::<_, 7, _>(|i| result[i])
         };
         let on = |budget| fit(budget).map(|slot| slot.is_some());
-        assert_eq!(
-            on(520.),
-            [true, true, true, true, true, false, true, true, true]
-        );
-        assert_eq!(
-            on(465.),
-            [true, true, true, true, true, false, true, true, false]
-        );
-        assert_eq!(
-            on(430.),
-            [true, true, true, true, true, false, true, false, false]
-        );
-        assert_eq!(
-            on(360.),
-            [true, true, true, true, true, false, true, false, false]
-        );
-        assert_eq!(fit(270.)[FooterSlot::Model as usize], Some(px(34.)));
-        assert_eq!(
-            on(236.),
-            [true, true, true, true, true, false, false, false, false]
-        );
-        let compact_cache = fit(224.);
-        assert_eq!(compact_cache[FooterSlot::Cache as usize], None);
-        assert_eq!(compact_cache[FooterSlot::CacheMark as usize], Some(px(16.)));
-        assert_eq!(compact_cache[FooterSlot::Model as usize], Some(px(32.)));
-        assert_eq!(
-            on(192.),
-            [true, true, true, true, false, true, false, false, false]
-        );
-        assert_eq!(
-            on(164.),
-            [true, true, true, true, false, false, false, false, false]
-        );
-        assert_eq!(
-            on(130.),
-            [true, true, true, false, false, false, false, false, false]
-        );
-        assert_eq!(on(0.), [false; 9]);
+        assert_eq!(on(450.), [true, true, true, true, true, true, true]);
+        assert_eq!(on(400.), [true, true, true, true, true, true, false]);
+        assert_eq!(on(300.), [true, true, true, true, true, false, false]);
+        assert_eq!(fit(204.)[FooterSlot::Model as usize], Some(px(34.)));
+        assert_eq!(on(170.), [true, true, true, true, false, false, false]);
+        assert_eq!(on(130.), [true, true, true, false, false, false, false]);
+        assert_eq!(on(0.), [false; 7]);
 
         // The same actual bounds yield the same result after a resize in either direction.
-        for budget in [520., 224., 130., 0., 270., 520.] {
+        for budget in [450., 204., 130., 0., 300., 450.] {
             let fitted = fit(budget);
             let used = fitted.iter().flatten().copied().map(f32::from).sum::<f32>();
             let gaps = fitted.iter().flatten().count().saturating_sub(1);

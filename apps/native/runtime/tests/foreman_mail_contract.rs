@@ -203,6 +203,7 @@ fn reply(body: &[u8], sends: &Sends) -> Result<Vec<u8>> {
         Some("host.list") => json!({"targets": [
             {"ref": "owner-reference", "workStatus": "idle"},
             {"ref": "caller-reference", "workStatus": "idle"},
+            {"ref": "session:card", "workStatus": "idle"},
         ], "projectionRevision": "revision-a"}),
         Some("terminal.send-text") => {
             sends.lock().unwrap().push(request["params"].clone());
@@ -573,5 +574,84 @@ echo '{"type":"turn.completed"}'
     assert!(owned()?.contains("accept"));
     assert_eq!(fs::read_to_string(root.join("launches"))?, "launched\n");
     assert!(control.sends.lock().unwrap().is_empty());
+    control.finish()
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_watch_limit_wakes_owner_on_ask_and_completion() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut control = ControlFixture::start(root)?;
+    let agent = fake_agent(root)?;
+    fs::write(
+        &agent,
+        r#"#!/bin/sh
+if [ "$1" = debug ]; then echo '{"models":[]}'; exit 0; fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out=$1; fi
+  shift
+done
+echo '{"type":"thread.started","thread_id":"detached-thread"}'
+# Wait until watch times out (exit 8), then raise a blocking question.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if [ -f "$FOREMAN_RUN_DIR/detached/trigger-ask" ]; then break; fi
+  /bin/sleep 0.1
+done
+echo "请确认是否保留旧入口" | "$TEST_RUNTIME" --mt-foreman ask detached --wait-min 0.5 > answer || exit 2
+/bin/cat answer > "$out"
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    let run = |args: &[&str]| {
+        let mut cmd = command(root, args);
+        cmd.env("MATOU_SESSION_ID", "card")
+            .env("MATOU_CONTROL_ENDPOINT", &control.endpoint)
+            .env("MATOU_CONTROL_TOKEN", "new")
+            .env("CODEX_BIN", &agent)
+            .env("TEST_RUNTIME", runtime_binary())
+            .env("FOREMAN_NOTIFY_RETRY_MS", "20");
+        cmd
+    };
+
+    // Start with a very short --watch-min so watch detaches cleanly with exit code 8.
+    let mut start = run(&[
+        "start",
+        "detached",
+        "--watch-min",
+        "0.005",
+        "--model",
+        "gpt-fixture",
+        "--cd",
+    ]);
+    start.arg(root);
+    let out = with_text(start, "detached brief")?;
+    assert_eq!(
+        out.status.code(),
+        Some(8),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Now trigger the worker to call blocking ask while watch is detached.
+    fs::write(root.join("任务 Runs/detached/trigger-ask"), b"go")?;
+    until(|| {
+        control.sends.lock().unwrap().iter().any(|s| {
+            s["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("提问 #1") && t.contains("detached"))
+        })
+    });
+
+    // Answer without re-attaching watch; worker completes while watch is still detached.
+    success(with_text(run(&["answer", "detached", "1"]), "保留")?);
+    until(|| {
+        control.sends.lock().unwrap().iter().any(|s| {
+            s["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("已结束") && t.contains("detached"))
+        })
+    });
     control.finish()
 }

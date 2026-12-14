@@ -120,12 +120,6 @@ mod workspace {
                         "title":if self.codex_handoff && id == RELAY { "排查构建问题 · 续" } else { title(id) },
                         "workStatus":"idle", "permissionMode":"default", "terminalActive":true,
                     });
-                    if id != RELAY {
-                        node["cacheHeat"] = self.cache(id);
-                    }
-                    if id == C {
-                        node["contextCardAlert"] = "critical".into();
-                    }
                     if id == RELAY && self.relay_source {
                         node["handoffSource"] = self.source();
                     }
@@ -320,119 +314,15 @@ mod workspace {
     }
 
     async fn verify(handle: WindowHandle<Workspace>, cx: &mut AsyncApp, output: Option<&std::path::Path>) {
-        wait_for(handle, cx, "cache", true).await;
-        let bounds = draw(handle, cx);
-        assert!(!bounds.keys().any(|key| key.starts_with("card-cache-heat-")));
-        assert!(!bounds.contains_key(&format!("card-cache-decision-{B}")));
-        assert!(bounds["context"].right() <= bounds["cache"].left());
-        assert!(bounds["cache"].right() <= bounds["egress"].left());
-        click(handle, cx, "cache");
-        wait_for(handle, cx, "footer-cache-menu", true).await;
-        wait_for(handle, cx, &format!("footer-cache-warm-{A}"), true).await;
-        let popover = draw(handle, cx);
-        assert!(!popover.keys().any(|key| key.starts_with("cache-radar-")));
-        capture(handle, cx, output, "cache-radar-warm").await;
-
-        click(handle, cx, &format!("footer-cache-warm-{A}"));
-        wait_for(handle, cx, "footer-cache-warm-status", true).await;
-        wait_for(handle, cx, &format!("footer-cache-warm-{A}"), false).await;
-        for _ in 0..40 {
-            let missed = handle
-                .update(cx, |view, _, _| {
-                    matches!(
-                        view.cache_warm_feedback.get(A),
-                        Some(CacheWarmFeedback::Finished {
-                            refreshed: false,
-                            used: true,
-                            ..
-                        })
-                    )
-                })
-                .unwrap();
-            if missed {
-                break;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(30))
-                .await;
-        }
-        assert!(
-            handle
-                .update(cx, |view, _, _| matches!(
-                    view.cache_warm_feedback.get(A),
-                    Some(CacheWarmFeedback::Finished {
-                        refreshed: false,
-                        used: true,
-                        ..
-                    })
-                ))
-                .unwrap()
-        );
-        capture(handle, cx, output, "cache-warm-missed").await;
-        send_input_for_probe(handle, cx, A);
-        wait_for(handle, cx, &format!("footer-cache-warm-{A}"), true).await;
-        click(handle, cx, &format!("footer-cache-warm-{A}"));
-        for _ in 0..40 {
-            let hit = handle
-                .update(cx, |view, _, _| {
-                    matches!(
-                        view.cache_warm_feedback.get(A),
-                        Some(CacheWarmFeedback::Finished {
-                            refreshed: true,
-                            ..
-                        })
-                    )
-                })
-                .unwrap();
-            if hit {
-                break;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(30))
-                .await;
-        }
-        assert!(
-            handle
-                .update(cx, |view, _, _| matches!(
-                    view.cache_warm_feedback.get(A),
-                    Some(CacheWarmFeedback::Finished {
-                        refreshed: true,
-                        used: true,
-                        ..
-                    })
-                ))
-                .unwrap()
-        );
-        capture(handle, cx, output, "cache-warm-confirmed").await;
-
-        handle
-            .update(cx, |view, window, cx| {
-                view.dismiss_footer_popover(window, cx);
-                view.activate_session_card(SMALL, window, cx);
-            })
-            .unwrap();
-        wait_for(handle, cx, "footer-cache-menu", false).await;
-        wait_for(handle, cx, "cache", true).await;
-        wait_for(handle, cx, &format!("card-cache-decision-{SMALL}"), false).await;
-        click(handle, cx, "cache");
-        wait_for(handle, cx, "footer-cache-menu", true).await;
-        let small_cache = draw(handle, cx);
-        assert!(!small_cache.contains_key("footer-cache-compare"));
-        assert!(!small_cache.keys().any(|key| key.starts_with("footer-rescue-")));
-        assert!(!draw(handle, cx).keys().any(|key| key.starts_with("cache-radar-")));
-        capture(handle, cx, output, "cache-small-cold").await;
-
         handle
             .update(cx, |view, window, cx| {
                 view.dismiss_footer_popover(window, cx);
                 view.activate_session_card(C, window, cx);
             })
             .unwrap();
-        wait_for(handle, cx, "footer-cache-menu", false).await;
         wait_for(handle, cx, &format!("session-header-{C}"), true).await;
         wait_for(handle, cx, "context", true).await;
         wait_for(handle, cx, "handoff", true).await;
-        wait_for(handle, cx, &format!("card-cache-decision-{C}"), false).await;
         capture(handle, cx, output, "context-critical").await;
 
         handle
@@ -441,7 +331,6 @@ mod workspace {
                 view.activate_session_card(B, window, cx);
             })
             .unwrap();
-        wait_for(handle, cx, "footer-cache-menu", false).await;
         cx.background_executor()
             .timer(Duration::from_millis(430))
             .await;
@@ -451,25 +340,6 @@ mod workspace {
                 .unwrap()
         );
         wait_for(handle, cx, &format!("session-header-{B}"), true).await;
-        let cold_card = draw(handle, cx);
-        assert!(
-            !cold_card
-                .keys()
-                .any(|key| key.starts_with("card-cache-heat-"))
-        );
-        assert!(!cold_card.contains_key(&format!("card-cache-decision-{B}")));
-        capture(handle, cx, output, "cache-cold-card").await;
-
-        click(handle, cx, "cache");
-        wait_for(handle, cx, "footer-cache-menu", true).await;
-        let popup = draw(handle, cx);
-        assert!(!popup.contains_key(&format!("footer-cache-warm-{B}")));
-        assert!(!popup.contains_key(&format!("footer-rescue-{B}")));
-        assert!(!popup.contains_key("footer-cache-compare"));
-        assert!(!popup.contains_key(&format!("footer-cache-pack-{B}")));
-        capture(handle, cx, output, "cache-cold-diagnosis").await;
-        handle.update(cx, |view, window, cx| view.dismiss_footer_popover(window, cx)).unwrap();
-        wait_for(handle, cx, "footer-cache-menu", false).await;
         click(handle, cx, "handoff");
         wait_for(handle, cx, "footer-handoff-menu", true).await;
         wait_for(handle, cx, "footer-handoff-target", true).await;
@@ -655,29 +525,9 @@ mod workspace {
                                     } else { "Claude Opus" },
                                     "contextPercent": match session_id.as_str() { RELAY => 1, C => 90, _ => 67 },
                                     "contextWindowSize":872000, "contextUsedTokens":fixture.cache(&session_id)["usedTokens"],
-                                    "taskStatus":"idle", "contextGuard":{
-                                        "cache":fixture.cache(&session_id),
-                                        "contextPressure": if session_id == C { "critical" } else { "normal" },
-                                    }
+                                    "taskStatus":"idle"
                                 }}
                             })),
-                            Command::WarmSessionCache { request_id, session_id } => {
-                                assert_eq!(session_id, A);
-                                assert_eq!(fixture.warm_used, 0);
-                                fixture.warm_attempts += 1;
-                                fixture.warm_used = 1;
-                                fixture.warm_hit = fixture.warm_attempts > 1;
-                                cx.background_executor().timer(Duration::from_millis(380)).await;
-                                let _ = send.send(BridgeEvent::Runtime {
-                                    generation: 1, event: Event::Graph(fixture.graph(&focused)),
-                                }).await;
-                                Event::Graph(json!({
-                                    "type":"warmSessionCacheResult", "requestId":request_id,
-                                    "result":{"refreshed":fixture.warm_hit, "usedThisTurn":1,
-                                        "cacheReadTokens":if fixture.warm_hit { 20900 } else { 0 },
-                                        "reason":if fixture.warm_hit { "" } else { "cache-missed" }}
-                                }))
-                            }
                             Command::GetHandoffCapabilities { request_id, .. } => Event::Graph(json!({
                                 "type":"handoffCapabilitiesResult", "requestId":request_id,
                                 "result":{"nativeResume":fixture.codex_handoff,"fullTranscript":true}

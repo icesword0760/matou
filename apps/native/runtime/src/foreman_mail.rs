@@ -131,6 +131,7 @@ fn resume(store: &Store, task: &str, directory: &Path, args: &[&str]) -> Result<
             task,
             &mut state,
             &prompt,
+            &settings.images,
             &settings.ignored_role_flags,
         )
     })?;
@@ -570,10 +571,55 @@ pub(super) fn notify_started(directory: &Path, state: &mut Value, round: u64) {
     }
 }
 
+pub(super) fn notify_owner_wakeup(directory: &Path, state: &Value, round: u64, message: &str) {
+    let Some(owner) = state["ownerSession"]["ref"].as_str() else {
+        return;
+    };
+    let Some(task) = state["task"].as_str() else {
+        return;
+    };
+    let result = (|| -> Result<()> {
+        let body = json!({
+            "ownerRef": owner,
+            "round": round,
+            "task": task,
+            "wakeupMessage": message,
+            "at": timestamp(),
+        });
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("supervisor.log"))?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--mt-foreman", "__notify-owner", task])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0200);
+        }
+        let mut child = command.spawn()?;
+        serde_json::to_writer(child.stdin.take().context("通知输入不可用")?, &body)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("第 {round} 轮无法唤醒发起会话：{error:#}");
+    }
+}
+
 fn notify_owner(directory: &Path) -> Result<i32> {
     let body: Value = serde_json::from_str(&read_prompt(None)?)?;
     let owner = body["ownerRef"].as_str().context("缺少发起会话")?;
     let round = body["round"].as_u64().context("缺少任务轮次")?;
+    let wakeup_message = body["wakeupMessage"].as_str();
     let query = || -> Option<String> {
         let data: Value = serde_json::from_slice(&mt(&["list", "--all", "--json"]).ok()?).ok()?;
         Some(
@@ -602,15 +648,19 @@ fn notify_owner(directory: &Path) -> Result<i32> {
     }
     let reason = match status.as_deref() {
         Some("running" | "idle") => {
-            let task = body["task"].as_str().unwrap_or("");
-            let title = body["caller"]["title"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(200)
-                .collect::<String>();
-            let message = format!("任务 {task} 被 {title} 用 send 重新拉起一轮（第 {round} 轮）");
+            let message = if let Some(wakeup) = wakeup_message {
+                wakeup.to_owned()
+            } else {
+                let task = body["task"].as_str().unwrap_or("");
+                let title = body["caller"]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(200)
+                    .collect::<String>();
+                format!("任务 {task} 被 {title} 用 send 重新拉起一轮（第 {round} 轮）")
+            };
             if mt(&["send", owner, &message, "--enter"]).is_ok() {
                 return Ok(0);
             }
@@ -622,6 +672,10 @@ fn notify_owner(directory: &Path) -> Result<i32> {
         Some("not-found") => "找不到所有者会话",
         _ => "所有者状态无法确认",
     };
+    if wakeup_message.is_some() {
+        eprintln!("{} 脱离 watch 唤醒未注入发起会话（{reason}）", timestamp());
+        return Ok(0);
+    }
     write_json(
         &mailbox_path(
             directory,

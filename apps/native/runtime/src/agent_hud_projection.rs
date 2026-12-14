@@ -10,7 +10,6 @@ use serde_json::Value;
 use crate::{
     antigravity_events,
     antigravity_launch::PermissionMode as AntigravityPermission,
-    context_guard::ContextGuardHudSummary,
     provider_hook::{HookNotification, nonempty, one_line},
 };
 
@@ -95,17 +94,6 @@ impl ContextTokens {
                     + self.cache_read_input.unwrap_or_default(),
             )
         })
-    }
-
-    pub(crate) fn has_cache_activity(self) -> bool {
-        self.cache_read_input.unwrap_or_default() > 0.
-            || self.cache_creation_input.unwrap_or_default() > 0.
-    }
-
-    pub(crate) fn cache_hit_ratio(self) -> Option<f64> {
-        let read = self.cache_read_input?;
-        let prompt = self.input? + self.cache_creation_input.unwrap_or_default() + read;
-        (prompt > 0.).then(|| read / prompt * 100.)
     }
 
     fn same_prompt(self, other: Self) -> bool {
@@ -305,8 +293,6 @@ pub struct HudSnapshot {
     pub hook_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_server_names: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_guard: Option<ContextGuardHudSummary>,
 }
 
 pub struct AgentHudProjection {
@@ -374,7 +360,6 @@ impl AgentHudProjection {
                 config_counts: None,
                 hook_names: None,
                 mcp_server_names: None,
-                context_guard: None,
             },
             context_tokens: None,
             context_used_tokens: None,
@@ -573,10 +558,6 @@ impl AgentHudProjection {
         self.hud.config_counts = Some(counts);
         self.hud.hook_names = Some(hook_names);
         self.hud.mcp_server_names = Some(mcp_server_names);
-    }
-
-    pub fn set_context_guard(&mut self, summary: Option<ContextGuardHudSummary>) {
-        self.hud.context_guard = summary;
     }
 
     pub(crate) fn cwd(&self) -> Option<&str> {

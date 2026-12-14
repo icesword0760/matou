@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::Value;
 
-use super::{TranscriptSnapshot, TurnPosition, rescue};
+use super::{TranscriptSnapshot, TurnPosition, git_context};
 
 pub(crate) const HANDOFF_LIMIT: usize = 14_000;
 const RECENT_TURNS: usize = 6;
@@ -174,7 +174,7 @@ pub(crate) fn extract(
         let current_turn = result.turn_count;
         let mut make_text = |text: &str, role: &str, image_note| {
             let text = super::canonical_text(text);
-            let redacted = rescue::redact(&text, secrets);
+            let redacted = git_context::redact(&text, secrets);
             result.redaction_count += redaction_delta(&text, &redacted);
             let text = if role == "command" && redacted.len() > CANDIDATE_BYTES {
                 if english {
@@ -233,7 +233,7 @@ pub(crate) fn extract(
                 .output
                 .and_then(canonical_output_tail)
                 .map(|text| {
-                    let redacted = rescue::redact(&text, secrets);
+                    let redacted = git_context::redact(&text, secrets);
                     output_redactions += redaction_delta(&text, &redacted);
                     redacted
                 })
@@ -1757,7 +1757,7 @@ mod tests {
     fn reported_static_transcript_replay() {
         use crate::{
             agent_hud_projection::HudProvider,
-            context_guard::{HandoffContentMode, HandoffOptions, SessionContextGuard},
+            handoff::{HandoffContentMode, HandoffOptions, SessionHandoffState},
         };
         use matou_native_core::sessions::InterfaceLocale;
         let name = std::env::var_os("MATOU_HANDOFF_REPLAY").unwrap();
@@ -1788,7 +1788,7 @@ mod tests {
             HandoffContentMode::Recent,
             HandoffContentMode::Full,
         ] {
-            let brief = SessionContextGuard::new(HudProvider::ClaudeCode)
+            let brief = SessionHandoffState::new(HudProvider::ClaudeCode)
                 .build_handoff_with_options(
                     None,
                     None,

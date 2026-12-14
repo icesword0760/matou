@@ -1,7 +1,5 @@
 #![cfg(target_os = "macos")]
 
-#[path = "process_contract/cache_hud.rs"]
-mod cache_hud;
 #[path = "process_contract/card_layout.rs"]
 mod card_layout;
 #[path = "process_contract/claude_background.rs"]

@@ -792,8 +792,7 @@ fn non_main_requests_preserve_main_line_hud_usage_and_warm_state() -> Result<()>
     let (mut headless_client, mut headless_server) = open(&other, "")?;
     reply(&mut headless_server, "200 OK", JSON, JSON_USAGE)?;
     read_response(&mut headless_client, JSON_USAGE)?;
-    assert!(gateway.context_observation().is_none());
-    assert!(!gateway.has_warm_snapshot());
+    assert!(gateway.context_usage().is_none());
     let mut hud = AgentHudProjection::new(&session, HudProvider::ClaudeCode, 1.);
     hud.ingest_provider(
         &json!({"contextWindow":{
@@ -816,29 +815,8 @@ fn non_main_requests_preserve_main_line_hud_usage_and_warm_state() -> Result<()>
     let sample = gateway.context_usage().context("main request usage")?;
     assert_eq!(sample.tokens.used_tokens(), Some(361_276.));
     assert_eq!(sample.window, Some(872_000));
-    let (snapshot, started, revision) = {
-        let mut warm = gateway.state.warm.lock().unwrap();
-        // Simulate one prewarm already used this turn. The process contract
-        // separately exercises real prewarm replays.
-        warm.used_this_turn = 1;
-        let snapshot = Arc::clone(warm.snapshot.as_ref().context("main warm snapshot")?);
-        assert_eq!(serde_json::from_slice::<Value>(&snapshot.body)?, main);
-        (snapshot, warm.latest_main.unwrap().started, warm.revision)
-    };
     let check_state = |case: &str, phase: &str| {
-        let warm = gateway.state.warm.lock().unwrap();
         assert_eq!(gateway.context_usage(), Some(sample), "{case}: {phase}");
-        assert_eq!(
-            warm.latest_main.unwrap().started,
-            started,
-            "{case}: {phase}"
-        );
-        assert!(
-            Arc::ptr_eq(warm.snapshot.as_ref().unwrap(), &snapshot),
-            "{case}: {phase}"
-        );
-        assert_eq!(warm.revision, revision, "{case}: {phase}");
-        assert_eq!(warm.used_this_turn, 1, "{case}: {phase}");
     };
     let check_response = |case: &str,
                           client: &mut BufReader<TcpStream>,
@@ -1938,7 +1916,6 @@ fn deferred_tool_cleanup_follows_the_resolved_route_and_model() -> Result<()> {
             blocked_families: Arc::default(),
             stopped: AtomicBool::default(),
             token_usage: Arc::default(),
-            warm: Mutex::default(),
             hud_model_cache: Mutex::default(),
             failed_hud_override: Mutex::default(),
             read_context_usage: None,
@@ -3358,38 +3335,6 @@ fn deepseek_gateway_reads_resumed_usage_from_hud_before_any_upstream_response() 
     for worker in workers {
         worker.join().unwrap()?;
     }
-    Ok(())
-}
-
-#[test]
-fn historical_cache_ttl_uses_the_selected_role_or_the_bound_source() -> Result<()> {
-    let address: SocketAddr = "127.0.0.1:1".parse()?;
-    let mut plan = projection(address, address)?;
-    plan.source.as_mut().unwrap().endpoint = url::Url::parse("https://api.anthropic.com")?;
-    let sonnet = plan.request_role("matou-role/sonnet").unwrap();
-    plan.roles[sonnet].as_mut().unwrap().connection.endpoint =
-        url::Url::parse("https://api.deepseek.com/anthropic")?;
-    let gateway = Gateway::start(Arc::new(plan))?;
-
-    assert!(gateway.context_observation().is_none());
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("matou-role/sonnet")),
-        Some(600)
-    );
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("source-sonnet")),
-        Some(600)
-    );
-    // A resolved role with an unknown upstream lifetime stays unknown.
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("source-haiku")),
-        None
-    );
-    assert_eq!(
-        gateway.fallback_estimated_cache_ttl(Some("literal-model")),
-        Some(300)
-    );
-    assert_eq!(gateway.fallback_estimated_cache_ttl(None), Some(300));
     Ok(())
 }
 

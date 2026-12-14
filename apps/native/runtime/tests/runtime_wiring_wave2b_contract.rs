@@ -1761,16 +1761,7 @@ exec /bin/cat
     assert_eq!(hud["hud"]["contextPercent"].as_f64(), Some(21.0));
     assert_eq!(hud["teammates"][0]["teammateId"], "reviewer@team");
     assert_eq!(hud["teammates"][0]["workStatus"], "idle");
-    let guard = &hud["hud"]["contextGuard"];
-    assert!(guard.get("cache").is_none());
-    assert_eq!(
-        *guard,
-        json!({
-            "contextPressure": "normal",
-            "savedNoiseBytes": 0,
-            "handoffReady": guard["handoffReady"]
-        })
-    );
+    assert!(hud["hud"].get("contextGuard").is_none());
     let capability_reply = reply(
         &host,
         Command::GetHandoffCapabilities {
@@ -1885,11 +1876,10 @@ exec /bin/cat
             request_id,
             "agentHudResult",
         )?;
-        let cache = &hud["hud"]["contextGuard"]["cache"];
-        if cache["usedTokens"] != 90_000 {
+        if hud["hud"]["contextUsedTokens"] != 90_000 {
             return Ok(None);
         }
-        assert_eq!(cache["manualWarmSupported"], false);
+        assert!(hud["hud"].get("contextGuard").is_none());
         Ok(Some(()))
     })?;
     host.shutdown()

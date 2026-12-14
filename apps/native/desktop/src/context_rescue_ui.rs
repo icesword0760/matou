@@ -56,7 +56,18 @@ fn full_transcript_reason(
     }
 }
 
-use matou_native_core::skin_pack::{MIN_CONTRAST, contrast_ratio};
+use super::codex_hud::{cache_percent, cache_tokens};
+
+fn handoff_accent_color(skin: &ResolvedSkin) -> u32 {
+    if skin.is_custom {
+        return skin.footer_ext.cache_pill_dot;
+    }
+    if skin.popover_is_dark() {
+        0x83c9a8ff
+    } else {
+        skin.palette.recovery_page.success_text
+    }
+}
 
 impl Workspace {
     pub(super) fn footer_handoff_trigger(
@@ -69,7 +80,7 @@ impl Workspace {
     ) -> Stateful<Div> {
         let palette = self.popover_workspace_palette();
         let (background, border, text) = if attention {
-            let tone = CacheTone::Warm.color(self.skin());
+            let tone = handoff_accent_color(self.skin());
             (
                 rgba((tone & 0xffffff00) | 0x18),
                 rgba((tone & 0xffffff00) | 0x48),
@@ -104,71 +115,8 @@ impl Workspace {
     }
 }
 
-use super::codex_hud::{
-    CacheDrop, CacheHeat, CacheTone, cache_percent, cache_time, cache_tokens,
-};
-
-pub(super) enum CacheWarmFeedback {
-    Pending(u64),
-    Finished {
-        refreshed: bool,
-        detail: Option<String>,
-        used: bool,
-    },
-}
-
-pub(super) fn cache_pill(heat: CacheHeat, skin: &ResolvedSkin, label: Option<&str>) -> Div {
-    let tone = heat.tone();
-    let mark = tone.mark();
-    let colors = if skin.is_custom {
-        skin.footer_ext
-    } else {
-        let color = tone.color(skin);
-        matou_native_desktop::skin_engine::FooterExtendedStyles {
-            cache_pill_bg: (color & 0xffffff00) | 0x11,
-            cache_pill_border: (color & 0xffffff00) | 0x26,
-            cache_pill_text: color,
-            cache_pill_dot: color,
-            ..skin.footer_ext
-        }
-    };
-    let pill = div()
-        .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(rgba(colors.cache_pill_border))
-        .bg(rgba(colors.cache_pill_bg))
-        .text_color(rgba(colors.cache_pill_text))
-        .text_size(px(10.))
-        .whitespace_nowrap();
-    if skin.is_custom {
-        let marker = if matches!(tone, CacheTone::Warm | CacheTone::Quiet) {
-            div()
-                .size(px(5.))
-                .rounded_full()
-                .bg(rgba(colors.cache_pill_dot))
-        } else {
-            div()
-                .text_color(rgba(colors.cache_pill_dot))
-                .child(ui_text(mark))
-        };
-        pill.flex()
-            .items_center()
-            .gap(px(4.))
-            .child(marker.flex_none())
-            .children(label.map(|label| ui_text(label.to_owned())))
-    } else {
-        pill.child(ui_text(match label {
-            Some(label) => format!("{mark} {label}"),
-            None => mark.to_owned(),
-        }))
-    }
-}
-
 impl Workspace {
-    fn cache_action(
+    fn handoff_action(
         &self,
         id: String,
         label: impl Into<SharedString>,
@@ -286,10 +234,12 @@ impl Workspace {
             }
         };
         let id = session.to_owned();
-        let close = self.cache_action(
+        let close = self.popover_action(
             format!("card-handoff-dismiss-{session}"),
             "×",
             false,
+            true,
+            None,
             window,
             cx,
             move |this, _, cx| {
@@ -297,7 +247,7 @@ impl Workspace {
                 cx.notify();
             },
         );
-        let color = CacheTone::Warm.color(self.skin());
+        let color = handoff_accent_color(self.skin());
         Some(
             div()
                 .flex()
@@ -325,175 +275,6 @@ impl Workspace {
 }
 
 impl Workspace {
-    pub(super) fn cache_panel(
-        &self,
-        session: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let node = self.hud_node(session).unwrap_or(&Value::Null);
-        let live = self.live_agent_hud(session).unwrap_or(&node["codexHud"]);
-        let cache = &live["contextGuard"]["cache"];
-        let Some(heat) = CacheHeat::from_value(cache) else {
-            return div();
-        };
-        let locale = self.locale;
-        let colors = self.popover_workspace_palette();
-        let skin = self.skin();
-        let tone = heat.tone().color(skin);
-        let lifetime_color = if skin.is_custom
-            && contrast_ratio(tone, colors.panel | 0xff) < MIN_CONTRAST
-        {
-            colors.text
-        } else {
-            tone
-        };
-        let width = (window.viewport_size().width - px(24.)).clamp(px(180.), px(360.));
-        let height = (window.viewport_size().height - px(62.)).clamp(px(120.), px(540.));
-        let stat = |label, value: Option<String>| {
-            div()
-                .flex()
-                .flex_1()
-                .flex_col()
-                .min_w_0()
-                .gap(px(1.))
-                .px(px(7.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .bg(rgba(colors.panel_muted))
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(rgba(colors.muted))
-                        .child(ui_text(label)),
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(ui_text(value.unwrap_or_else(|| "—".into()))),
-                )
-        };
-        let lifetime = match (heat.estimate, heat.remaining) {
-            (true, Some(remaining)) => format!(
-                "{} · {}",
-                cache_time(remaining),
-                locale.text("剩余时间为估算", "Remaining time is estimated")
-            ),
-            (true, None) if heat.cold_since.is_some() => locale
-                .text("按估算时效已过期", "Expired based on estimated lifetime")
-                .into(),
-            (_, Some(remaining)) => cache_time(remaining),
-            _ => heat.hot_label(locale),
-        };
-
-        let mut panel = div()
-            .id("cache-popover-body")
-            .w(width)
-            .max_h(height)
-            .whitespace_normal()
-            .line_clamp(usize::MAX)
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgba(colors.line))
-            .bg(rgba(colors.panel))
-            .text_color(rgba(colors.text))
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .shadow(vec![skin_popover_colors(self.skin()).menu_shadow()])
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(ui_text(locale.text("本轮缓存", "Cache on this turn"))),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgba(lifetime_color))
-                            .child(ui_text(lifetime)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(5.))
-                    .child(stat(
-                        locale.text("复用", "Reused"),
-                        cache["cacheReadTokens"].as_u64().map(cache_tokens),
-                    ))
-                    .child(stat(
-                        locale.text("新读", "New read"),
-                        cache["newInputTokens"].as_u64().map(cache_tokens),
-                    ))
-                    .child(stat(
-                        locale.text("省下重读", "Rereading saved"),
-                        cache["savedReadPercent"].as_f64().map(cache_percent),
-                    )),
-            );
-        if cache["manualWarmSupported"] == true
-            && cache["manualWarmEnabled"] == true
-            && self.read_only.is_none()
-        {
-            panel = panel.children(self.manual_warm_panel(session, heat, cache, window, cx));
-        }
-        if heat.drop != CacheDrop::None {
-            let detail = match heat.drop {
-                CacheDrop::Expired => {
-                    let reason = locale.text("上次请求的缓存已过期。", "The previous request’s cache expired.");
-                    cache["expiredAgoSec"].as_u64().filter(|secs| *secs > 0).map_or_else(
-                        || reason.to_owned(),
-                        |secs| match locale {
-                            InterfaceLocale::Chinese => format!("{reason} 距上次请求约 {}。", cache_time(secs).trim_start_matches('~')),
-                            InterfaceLocale::English => format!("{reason} Last request {} ago.", cache_time(secs)),
-                        },
-                    )
-                }
-                CacheDrop::Switched => locale.text(
-                    "模型或账号线路已切换，原缓存无法复用。随后几轮用量会重新建立缓存。",
-                    "The model or account route changed. Subsequent turns can build a new cache.",
-                ).into(),
-                CacheDrop::Prefix => locale.text(
-                    "连续至少两轮命中低于 50%。线路、插件或 MCP 可能改写了缓存前缀。",
-                    "At least two consecutive turns hit below 50%. The route, a plugin, or MCP may have changed the cache prefix.",
-                ).into(),
-                CacheDrop::None => unreachable!(),
-            };
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .pt(px(5.))
-                    .border_t_1()
-                    .border_color(rgba(colors.line))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(ui_text(
-                        locale.text("缓存变化原因", "Why the cache changed"),
-                    )))
-                    .child(div().text_color(rgba(colors.muted)).child(ui_text(detail)))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgba(colors.muted & 0xffffff55))
-                            .child(ui_text(locale.text(
-                                "需要换新卡或换 Agent 时，点底栏「交接 ↗」",
-                                "Use “Handoff ↗” in the footer to start a new card or switch agents.",
-                            ))),
-                    ),
-            );
-        }
-        div().child(panel)
-    }
-
     fn handoff_agent(kind: &str) -> &'static str {
         match kind {
             "codex" => "Codex",
@@ -952,7 +733,7 @@ impl Workspace {
         } else {
             locale.text("预览交接单 ›", "Preview brief ›")
         };
-        let toggle_preview = self.cache_action(
+        let toggle_preview = self.handoff_action(
             "footer-handoff-preview-toggle".into(),
             preview_label,
             false,
@@ -1200,7 +981,7 @@ impl Workspace {
             })
             .and_then(|op| op.target.clone())
             .map(|target| {
-                self.cache_action(
+                self.handoff_action(
                     "footer-handoff-open-target".into(),
                     if phase == Some(HandoffPhase::Uncertain) {
                         locale.text("打开目标卡核对", "Open target card to check")
@@ -1265,7 +1046,7 @@ impl Workspace {
                             .child(ui_text(format!("{redaction_count} {}", locale.text("处已脱敏", "redacted"))))
                     }))
                     .child(
-                        self.cache_action("footer-handoff-close".to_owned(), "×", false, window, cx, |this, window, cx| {
+                        self.handoff_action("footer-handoff-close".to_owned(), "×", false, window, cx, |this, window, cx| {
                             this.dismiss_footer_popover(window, cx);
                         }).border_0().bg(rgba(0)).text_color(rgba(colors.muted)).text_size(px(20.)),
                     ),
@@ -1371,82 +1152,6 @@ impl Workspace {
             }))
             .child(menu)
     }
-
-    fn manual_warm_panel(
-        &self,
-        session: &str,
-        heat: CacheHeat,
-        cache: &Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let locale = self.locale;
-        let colors = self.popover_workspace_palette();
-        let feedback = self.cache_warm_feedback.get(session);
-        let used = cache["manualWarmUsedThisTurn"].as_u64().unwrap_or_default() > 0;
-        if !heat.soon && !used && feedback.is_none() {
-            return None;
-        }
-        let status = match feedback {
-            Some(CacheWarmFeedback::Pending(_)) => {
-                Some(locale.text("正在续温…", "Warming cache…").to_owned())
-            }
-            Some(CacheWarmFeedback::Finished {
-                refreshed: true, ..
-            }) => Some(
-                locale
-                    .text("已续温 · 本轮 1/1 次", "Cache refreshed · 1/1 this turn")
-                    .to_owned(),
-            ),
-            Some(CacheWarmFeedback::Finished {
-                detail: Some(detail),
-                ..
-            }) => Some(detail.clone()),
-            Some(CacheWarmFeedback::Finished {
-                refreshed: false,
-                detail: None,
-                ..
-            }) => Some(
-                locale
-                    .text(
-                        "这次未命中，剩余时间未刷新 · 本轮已用 1/1 次",
-                        "Cache miss. Lifetime did not refresh · 1/1 used this turn",
-                    )
-                    .to_owned(),
-            ),
-            None if used => Some(
-                locale
-                    .text("本轮已用 1/1 次", "1/1 used this turn")
-                    .to_owned(),
-            ),
-            None => None,
-        };
-        let pending = matches!(feedback, Some(CacheWarmFeedback::Pending(_)));
-        let used = used
-            || matches!(
-                feedback,
-                Some(CacheWarmFeedback::Finished { used: true, .. })
-            );
-        let button = (heat.soon && !pending && !used).then(|| {
-            let id = session.to_owned();
-            self.cache_action(
-                format!("footer-cache-warm-{session}"),
-                locale.text("手动续温 1 次", "Warm once"),
-                true,
-                window,
-                cx,
-                move |this, _, cx| this.request_cache_warm(&id, cx),
-            )
-        });
-        Some(div().flex().flex_col().gap(px(5.)).p(px(7.)).rounded(px(6.)).bg(rgba(colors.panel_muted))
-            .children(status.map(|status| div().font_weight(FontWeight::SEMIBOLD)
-                .children(workspace_wiring::wiring_probe_bounds("footer-cache-warm-status".into())).child(ui_text(status))))
-            .when(!used, |panel| panel.child(div().text_color(rgba(colors.muted)).child(ui_text(locale.text(
-                "点一次会发 1 次极短请求，消耗 1 次请求配额。只在你点击时发送。",
-                "Clicking sends one minimal request and uses one request quota. It only runs when you click.",
-            )))))
-            .children(button.map(|button| div().child(button))))
-    }
 }
 
 #[cfg(test)]
@@ -1530,12 +1235,6 @@ mod tests {
         cx: &mut Context<Workspace>,
     ) {
         view.receive_wiring_reply(kind, id, &json!({"result": result}), window, cx);
-    }
-
-    #[::core::prelude::v1::test]
-    fn cache_time_uses_readable_units() {
-        assert_eq!(cache_time(42), "~45s");
-        assert_eq!(cache_time(44), "~45s");
     }
 
     #[::core::prelude::v1::test]

@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -13,7 +12,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use matou_native_core::{
     backup::{BackupService, CLEAN_EXIT_BACKUP_TIMEOUT},
-    context_optimizer_config::{ContextOptimizerConfig, ContextOptimizerSnapshot},
     dispatch_roles::{DispatchRolesStore, format_roles_markdown},
     fork_source::{self, ForkBinding},
     git_repo::{self, Head},
@@ -53,7 +51,7 @@ use crate::{
     antigravity_launch::{
         self, LaunchMode as AntigravityMode, PermissionMode as AntigravityPermission,
     },
-    claude_request_gateway::{Gateway, ProxyEnvironment, WarmCacheOutcome},
+    claude_request_gateway::{Gateway, ProxyEnvironment},
     codex_events::{self, title as codex_title},
     codex_fork::{
         CodexForkAuthority, CodexForkCandidate, CodexForkHook, CodexForkSettings, CodexForkSource,
@@ -61,9 +59,9 @@ use crate::{
     },
     codex_launch::CodexLaunch,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::{
-        CardCacheHeat, HandoffBrief, HandoffCapabilities, HandoffContentMode, HandoffOptions,
-        SessionContextGuard, rescue,
+    handoff::{
+        HandoffBrief, HandoffCapabilities, HandoffContentMode, HandoffOptions, SessionHandoffState,
+        git_context as rescue,
     },
     derived::{CwdTracker, WorkStatusTracker, terminal_summary_lines, utf16_tail},
     dsh_catalog::DshSessionCatalog,
@@ -223,7 +221,6 @@ struct RunHook {
     launch_metadata: Value,
     claude_catalog_load: bool,
     secrets: Vec<String>,
-    uses_gateway: bool,
     direct_footer_source: Option<crate::subscription_footer::Source>,
     default_claude_login: bool,
     deadline: Option<Instant>,
@@ -244,15 +241,12 @@ struct RunHook {
     reported_missing: bool,
     pending_startup_observations: Vec<(Scope, Observation, Instant)>,
     hud: AgentHudProjection,
-    context_guard: SessionContextGuard,
-    context_card_alert: Option<&'static str>,
-    cache_heat: Option<CardCacheHeat>,
+    context_guard: SessionHandoffState,
     rescue_ready: bool,
     context_session_ended: bool,
     dsh_compacted_percent: Option<f64>,
     codex_context_tools: Vec<RunningTool>,
     codex_context_last_tool: Option<ToolActivity>,
-    optimizer_data_root: PathBuf,
     codex_context_percent: Option<f64>,
     gateway_context: Option<Arc<Mutex<(Option<u64>, Option<u64>)>>>,
     external_agents: Option<(PathBuf, ExternalAgents)>,
@@ -342,36 +336,10 @@ impl RunHook {
         &mut self,
         gateway: Option<&Gateway>,
     ) -> (Option<f64>, Option<u64>, Option<u64>) {
-        let request = gateway
-            .and_then(Gateway::context_observation)
-            .filter(|(sample, _, _)| {
-                sample
-                    .observed_at_ms
-                    .is_some_and(|at| self.hud.accepts_request_usage(at))
-            });
-        let (sample, route_key, manual_warm) = request
-            .map(|(sample, key, manual)| (Some(sample), key, manual))
-            .unwrap_or_default();
-        let usage = sample.or_else(|| {
-            let mut fallback = self.hud.usage_sample()?;
-            fallback.estimated_cache_ttl_sec = match (gateway, self.profile) {
-                (Some(gateway), _) => {
-                    let model = self
-                        .hud
-                        .raw_model_candidates()
-                        .0
-                        .or(self.launch_metadata["model"].as_str());
-                    gateway.fallback_estimated_cache_ttl(model)
-                }
-                (None, LaunchProfile::ClaudeCode)
-                    if self.default_claude_login && !self.uses_gateway =>
-                {
-                    Some(300)
-                }
-                (None, LaunchProfile::Antigravity) => Some(900),
-                _ => None,
-            };
-            Some(fallback)
+        let sample = gateway.and_then(Gateway::context_usage).filter(|sample| {
+            sample
+                .observed_at_ms
+                .is_some_and(|at| self.hud.accepts_request_usage(at))
         });
         let (percent, used, window) = self.hud.context_metrics(sample);
         let mut percent = self.codex_context_percent.or(percent);
@@ -382,28 +350,7 @@ impl RunHook {
                 None => {}
             }
         }
-        let model_key = if gateway.is_some() {
-            route_key
-        } else {
-            let (model, label) = self.hud.raw_model_candidates();
-            model
-                .or(label)
-                .or(self.launch_metadata["model"].as_str())
-                .map(|model| {
-                    let mut key = DefaultHasher::new();
-                    model.hash(&mut key);
-                    self.launch_metadata["providerConfigId"]
-                        .as_str()
-                        .hash(&mut key);
-                    key.finish()
-                })
-        };
-        self.context_guard
-            .observe_usage(usage, used, model_key, manual_warm);
-        self.context_guard.set_manual_warm_status(
-            gateway.is_some_and(Gateway::has_warm_snapshot),
-            gateway.map_or(0, Gateway::manual_warm_used_this_turn),
-        );
+        self.context_guard.set_used_tokens(used);
         if self.context_guard.context_percent() != percent {
             self.context_guard.on_context_percent(percent);
         }
@@ -791,7 +738,7 @@ impl HandoffPreviewKey {
             session_id: session_id.into(),
             target_kind: target_kind.map(|kind| kind.trim().to_ascii_lowercase()),
             supplement: supplement
-                .map(crate::context_guard::canonical_text)
+                .map(crate::handoff::canonical_text)
                 .filter(|text| !text.trim().is_empty()),
             content_mode,
             locale: sessions::current_interface_locale(sessions::read_locale_preference(data_root)),
@@ -941,9 +888,8 @@ pub(crate) struct HandoffSnapshot {
     pub(crate) key: HandoffPreviewKey,
     pub(crate) title: String,
     pub(crate) cwd: String,
-    pub(crate) context_guard: SessionContextGuard,
+    pub(crate) context_guard: SessionHandoffState,
     pub(crate) secrets: Vec<String>,
-    pub(crate) optimizer_data_root: PathBuf,
     pub(crate) provider_session_id: Option<String>,
     pub(crate) transcript_path: Option<PathBuf>,
     pub(crate) source_busy: bool,
@@ -1033,7 +979,6 @@ pub(crate) fn build_handoff_from_snapshot(snapshot: HandoffSnapshot) -> HandoffB
     } else {
         (HandoffGit::default(), false, true)
     };
-    let log_ids = rescue::recent_log_ids(&snapshot.optimizer_data_root, &snapshot.key.session_id);
     let options = HandoffOptions {
         source_session_id: Some(&snapshot.key.session_id),
         target_kind: snapshot.key.target_kind.as_deref(),
@@ -1053,7 +998,7 @@ pub(crate) fn build_handoff_from_snapshot(snapshot: HandoffSnapshot) -> HandoffB
         Some(&snapshot.cwd),
         snapshot.key.locale,
         &git.files,
-        &log_ids,
+        &[],
         &snapshot.secrets,
         &options,
     );
@@ -1766,11 +1711,7 @@ impl ShellOwner {
         data_root: &Path,
         foreground: bool,
     ) -> Result<Value> {
-        let saved_noise_bytes = self
-            .hook_server
-            .as_ref()
-            .map(|server| server.saved_noise_bytes(session_id))
-            .unwrap_or(0);
+        let _ = data_root;
         let Some(shell) = self
             .shells
             .get_mut(session_id)
@@ -1884,12 +1825,6 @@ impl ShellOwner {
             .unwrap_or_default();
         let (context_percent, context_used, context_window) =
             hook.observe_context_usage(shell.gateway.as_ref());
-        hook.context_guard.set_saved_noise_bytes(saved_noise_bytes);
-        let optimizer_settings = ContextOptimizerConfig::for_data_root(data_root)
-            .effective_for(hook.context_guard.provider_id())
-            .unwrap_or_default();
-        hook.hud
-            .set_context_guard(hook.context_guard.project_hud(time, &optimizer_settings));
         let mut hud = json!(hook.hud.snapshot_with_agents(time, agents));
         if let Some(gateway) = shell.gateway.as_ref() {
             let (model_id, model_label) = hook.hud.raw_model_candidates();
@@ -1911,9 +1846,7 @@ impl ShellOwner {
         if let Some(window) = context_window {
             hud["contextWindowSize"] = json!(window);
         }
-        if optimizer_settings.enabled
-            && optimizer_settings.cache_monitor
-            && let Some(used) = context_used
+        if let Some(used) = context_used
             && context_window.is_some()
         {
             hud["contextUsedTokens"] = json!(used);
@@ -2175,7 +2108,6 @@ impl ShellOwner {
             cwd: shell.cwd.clone(),
             context_guard: hook.context_guard.clone(),
             secrets: hook.secrets.clone(),
-            optimizer_data_root: hook.optimizer_data_root.clone(),
             provider_session_id,
             transcript_path,
             source_busy,
@@ -2430,65 +2362,7 @@ impl ShellOwner {
     }
 
     pub(crate) fn context_user_submitted(&mut self, session_id: &str) {
-        if let Some(gateway) = self
-            .shells
-            .get(session_id)
-            .and_then(|shell| shell.gateway.as_ref())
-        {
-            gateway.reset_manual_warm_turn();
-        }
         self.context_cards_changed |= self.handoff_sources.remove(session_id).is_some();
-    }
-
-    pub(crate) fn warm_session_cache(
-        &mut self,
-        session_id: &str,
-        complete: impl FnOnce(String, Result<WarmCacheOutcome>) + Send + 'static,
-    ) -> Result<()> {
-        let shell = self
-            .shells
-            .get_mut(session_id)
-            .filter(|shell| !shell.ended && !shell.retiring && !shell.worker.is_finished())
-            .context("There is no active session to warm")?;
-        let hook = shell
-            .hook
-            .as_mut()
-            .context("Manual cache warming isn't supported for this session")?;
-        let gateway = shell
-            .gateway
-            .as_ref()
-            .filter(|gateway| gateway.has_warm_snapshot())
-            .context("Manual cache warming isn't supported for this session yet")?;
-        let settings = ContextOptimizerConfig::for_data_root(&hook.optimizer_data_root)
-            .effective_for(hook.context_guard.provider_id())?;
-        ensure!(
-            settings.enabled && settings.cache_monitor && settings.cache_keepalive,
-            "Manual cache warming is turned off for this agent"
-        );
-        hook.observe_context_usage(Some(gateway));
-        ensure!(
-            hook.context_guard.can_warm_cache(now() as f64),
-            "Manual cache warming is available when the session's cache is close to expiring"
-        );
-        let run_id = shell.run_id.clone();
-        gateway.warm_cache(move |result| complete(run_id, result))
-    }
-
-    pub(crate) fn finish_session_cache_warm(&mut self, session_id: &str, run_id: &str) -> bool {
-        let Some(shell) = self.shells.get_mut(session_id).filter(|shell| {
-            shell.run_id == run_id && !shell.ended && !shell.retiring && !shell.worker.is_finished()
-        }) else {
-            return false;
-        };
-        if let Some(hook) = shell.hook.as_mut() {
-            hook.observe_context_usage(shell.gateway.as_ref());
-            if let Ok(settings) = ContextOptimizerConfig::for_data_root(&hook.optimizer_data_root)
-                .effective_for(hook.context_guard.provider_id())
-            {
-                hook.cache_heat = hook.context_guard.card_cache_heat(now() as f64, &settings);
-            }
-        }
-        true
     }
 
     pub fn graph(&self, scene_id: &str, window_id: Option<&str>) -> Result<Value> {
@@ -2501,21 +2375,6 @@ impl ShellOwner {
                 if let Some(id) = node["sessionId"].as_str().map(str::to_owned) {
                     if let Some(source) = self.handoff_sources.get(&id) {
                         node["handoffSource"] = json!(source);
-                    }
-                    if let Some(hook) = self
-                        .shells
-                        .get(&id)
-                        .filter(|shell| {
-                            !shell.ended && !shell.retiring && !shell.worker.is_finished()
-                        })
-                        .and_then(|shell| shell.hook.as_ref())
-                    {
-                        if let Some(alert) = hook.context_card_alert {
-                            node["contextCardAlert"] = json!(alert);
-                        }
-                        if let Some(heat) = &hook.cache_heat {
-                            node["cacheHeat"] = json!(heat);
-                        }
                     }
                 }
                 if node["environment"]["kind"] == "worktree"
@@ -4922,7 +4781,7 @@ impl ShellOwner {
         let gateway = shell.gateway.as_ref()?;
         let reported = hook
             .hud
-            .context_metrics(gateway.context_observation().map(|v| v.0))
+            .context_metrics(gateway.context_usage())
             .1
             .unwrap_or(0);
         Some((
@@ -5747,7 +5606,6 @@ impl ShellOwner {
                 direct_footer_source: (profile == LaunchProfile::ClaudeCode && gateway.is_none())
                     .then(|| crate::subscription_footer::Source::direct(&options.launch))
                     .flatten(),
-                uses_gateway: gateway.is_some(),
                 default_claude_login,
                 deadline,
                 last_observation: None,
@@ -5767,15 +5625,12 @@ impl ShellOwner {
                 reported_missing: false,
                 pending_startup_observations: Vec::new(),
                 hud,
-                context_guard: SessionContextGuard::new(hud_provider),
-                context_card_alert: None,
-                cache_heat: None,
+                context_guard: SessionHandoffState::new(hud_provider),
                 rescue_ready: false,
                 context_session_ended: false,
                 dsh_compacted_percent: None,
                 codex_context_tools: Vec::new(),
                 codex_context_last_tool: None,
-                optimizer_data_root: options.launch.data_root.clone(),
                 codex_context_percent: None,
                 gateway_context,
                 external_agents: agent_status_directory
@@ -6175,8 +6030,6 @@ impl ShellOwner {
         self.next_context_reminder_poll = tick + Duration::from_secs(1);
         let time = now();
         let mut idle_sessions = Vec::new();
-        let mut settings_by_root: HashMap<PathBuf, Option<ContextOptimizerSnapshot>> =
-            HashMap::new();
         for (session_id, shell) in &mut self.shells {
             if shell.ended
                 || shell.retiring
@@ -6217,25 +6070,6 @@ impl ShellOwner {
             } else {
                 hook.idle_while_running_since = None;
             }
-            let root = hook.optimizer_data_root.clone();
-            let Some(settings) = settings_by_root
-                .entry(root.clone())
-                .or_insert_with(|| ContextOptimizerConfig::for_data_root(&root).snapshot().ok())
-                .as_ref()
-                .and_then(|snapshot| {
-                    snapshot
-                        .agents
-                        .get(hook.context_guard.provider_id())
-                        .map(|entry| &entry.settings)
-                })
-            else {
-                continue;
-            };
-            if !settings.enabled || !settings.cache_monitor {
-                self.context_cards_changed |= hook.context_card_alert.take().is_some();
-                self.context_cards_changed |= hook.cache_heat.take().is_some();
-                continue;
-            }
             let Some(work_status) = work_status else {
                 continue;
             };
@@ -6246,48 +6080,6 @@ impl ShellOwner {
                 &work_status,
                 &snapshot,
             );
-            let card_alert = hook
-                .context_guard
-                .has_critical_context()
-                .then_some("critical");
-            self.context_cards_changed |= hook.context_card_alert != card_alert;
-            hook.context_card_alert = card_alert;
-            let cache_heat = hook.context_guard.card_cache_heat(time as f64, settings);
-            self.context_cards_changed |= hook.cache_heat != cache_heat;
-            hook.cache_heat = cache_heat;
-            let reminders: Vec<_> = hook
-                .context_guard
-                .pending_reminders(time as f64, settings)
-                .collect();
-            if reminders.is_empty() {
-                continue;
-            }
-            let locale =
-                sessions::current_interface_locale(sessions::read_locale_preference(&root));
-            for reminder in reminders {
-                let id = (self.next_id)();
-                let mut notification = reminder.notification(locale);
-                // The guard deduplicates cache deadlines. Distinct cache cycles
-                // can occur inside the UI cooldown.
-                notification["cooldownKey"] = json!(id);
-                match sessions::publish_provider_notification(
-                    &mut self.connection,
-                    &command(id.clone(), "agent.notification.publish", id),
-                    session_id,
-                    &shell.run_id,
-                    &self.generation,
-                    hook.context_guard.provider_id(),
-                    notification,
-                    time,
-                ) {
-                    Ok(commit) if commit.result["published"] == true => {
-                        hook.context_guard.mark_reminded(reminder);
-                        events.push(OwnerEvent::Domain(commit));
-                    }
-                    Ok(_) => {}
-                    Err(error) => diagnostic(events, session_id, format!("{error:#}")),
-                }
-            }
         }
         for session_id in idle_sessions {
             if let Err(error) = self.set_work_status(&session_id, events, |current| {
@@ -11641,7 +11433,6 @@ mod provider_tests {
         assert!(
             matches!(events.last(), Some(OwnerEvent::ProviderIdentity(value)) if value["reason"] == "retired-run")
         );
-        let config = ContextOptimizerConfig::for_data_root(root.path());
         let at = now() - 270_000;
         let payload = json!({
             "session_id": "current-id", "timestamp": at, "context_window":{
@@ -11655,57 +11446,9 @@ mod provider_tests {
         statusline.statusline = true;
         statusline.hud_payload = Some(payload);
         owner.apply_hook(current.clone(), statusline, &mut events);
-        let poll_reminders = |owner: &mut ShellOwner| {
-            owner.next_context_reminder_poll = Instant::now();
-            let mut events = Vec::new();
-            owner.poll_context_reminders(&mut events);
-            events
-                .into_iter()
-                .filter_map(|event| match event {
-                    OwnerEvent::Domain(commit) => Some(commit.result["agentNotification"].clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        config.set_agent_settings(
-            "claude-code",
-            matou_native_core::context_optimizer_config::AgentOptimizerSettings {
-                enabled: false,
-                cache_expiry_notify: true,
-                ..Default::default()
-            },
-        )?;
-        assert!(poll_reminders(&mut owner).is_empty());
-        assert!(owner.agent_hud(session, root.path())?["hud"]["contextGuard"].is_null());
-        config.set_agent_settings(
-            "claude-code",
-            matou_native_core::context_optimizer_config::AgentOptimizerSettings::default(),
-        )?;
-        assert!(poll_reminders(&mut owner).is_empty());
-        assert_eq!(notification_count(&owner)?, previous_notifications + 1);
         let hud = owner.agent_hud(session, root.path())?;
         assert_eq!(hud["hud"]["contextPercent"], 88.0);
-        assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "critical");
-        assert_eq!(hud["hud"]["contextGuard"]["handoffReady"], true);
-
-        config.set_agent_settings(
-            "claude-code",
-            matou_native_core::context_optimizer_config::AgentOptimizerSettings {
-                cache_expiry_notify: true,
-                ..Default::default()
-            },
-        )?;
-        let notices = poll_reminders(&mut owner);
-        assert_eq!(notices.len(), 1);
-        let notice = &notices[0];
-        assert_eq!(notice["eventType"], "context-cache-expiry");
-        assert_eq!(notice["sessionId"], session);
-        assert_eq!(notice["taskId"], "task");
-        assert_eq!(notice["workspaceId"], "workspace");
-        let hud = owner.agent_hud(session, root.path())?;
         assert_eq!(hud["hud"]["contextUsedTokens"], 175000);
-        assert_eq!(hud["hud"]["contextGuard"]["cache"]["timing"], "estimate");
-        assert!(poll_reminders(&mut owner).is_empty());
 
         let compact = json!({
             "session_id": "current-id", "hook_event_name": "SessionStart",
@@ -11718,12 +11461,8 @@ mod provider_tests {
         };
         owner.apply_hook(current.clone(), complete(), &mut events);
         owner.apply_hook(current.clone(), complete(), &mut events);
-        let hud = owner.agent_hud(session, root.path())?;
-        assert_eq!(hud["hud"]["contextGuard"]["contextPressure"], "normal");
-        assert!(hud["hud"]["contextGuard"]["cache"].is_null());
-        assert!(poll_reminders(&mut owner).is_empty());
         let after_context_reminders = notification_count(&owner)?;
-        assert_eq!(after_context_reminders, previous_notifications + 2);
+        assert_eq!(after_context_reminders, previous_notifications + 1);
 
         owner.retire_sessions(&[session.into()]);
         owner.apply_hook(current, stop("current-id"), &mut events);
@@ -11911,7 +11650,3 @@ mod provider_tests {
         Ok(())
     }
 }
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "context_guard/rescue_tests.rs"]
-mod context_rescue_tests;

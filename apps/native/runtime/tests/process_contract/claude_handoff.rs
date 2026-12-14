@@ -1,6 +1,6 @@
 use super::*;
 use matou_native_core::sessions::{get_session, list_runs};
-use matou_native_runtime::{context_guard::HandoffContentMode, host::RecoveryState};
+use matou_native_runtime::{handoff::HandoffContentMode, host::RecoveryState};
 use serde_json::{Value, json};
 
 fn handoff_reply(child: &mut RuntimeChild, request_id: u64, kind: &str) -> Result<Value> {

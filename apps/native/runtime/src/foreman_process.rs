@@ -1,10 +1,13 @@
 //! Start and supervise Foreman workers in the existing on-disk format.
 
-use super::mail::{current_caller, notify_started, read_prompt, timestamp, with_lock, write_json};
+use super::mail::{
+    current_caller, notify_owner_wakeup, notify_started, read_prompt, timestamp, with_lock,
+    write_json,
+};
 use super::{
-    AGENTS, DEFAULT_WATCH_MINUTES, Store, USAGE, agent_id, agent_name, clock, final_text,
-    mailbox_path, materials, now_ms, numbered_mail, pid_alive, read_json, short, task_argument,
-    terminal_code, timestamp_ms, turns,
+    AGENTS, DEFAULT_WATCH_MINUTES, Store, USAGE, WatcherState, agent_id, agent_name, clear_watcher,
+    clock, final_text, mailbox_path, materials, now_ms, numbered_mail, pid_alive, read_json, short,
+    task_argument, terminal_code, timestamp_ms, turns, watcher_status,
 };
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
@@ -38,6 +41,7 @@ pub(super) struct LaunchSettings {
     pub(super) follow: bool,
     pub(super) watch_minutes: f64,
     pub(super) prompt_file: Option<PathBuf>,
+    pub(super) images: Vec<PathBuf>,
     pub(super) ignored_role_flags: Vec<&'static str>,
 }
 
@@ -52,6 +56,7 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
         follow: true,
         watch_minutes: DEFAULT_WATCH_MINUTES,
         prompt_file: None,
+        images: Vec::new(),
         ignored_role_flags: Vec::new(),
     };
     let mut values = Map::new();
@@ -70,6 +75,15 @@ fn parse(options: &[&str], resume: bool) -> Result<Arguments> {
             "--watch-min" => settings.watch_minutes = positive_minutes(next()?)?,
             "--brief" if !resume => settings.prompt_file = Some(std::path::absolute(next()?)?),
             "--message" if resume => settings.prompt_file = Some(std::path::absolute(next()?)?),
+            "--image" => {
+                let path = physical_path(&std::path::absolute(next()?)?);
+                ensure!(
+                    path.is_file(),
+                    "图片文件不存在或不可读：{}",
+                    path.display()
+                );
+                settings.images.push(path);
+            }
             "--cd" if !resume => {
                 values.insert("cd".into(), json!(std::path::absolute(next()?)?));
             }
@@ -489,6 +503,7 @@ pub(super) fn start(store: &Store, task: &str, args: &[&str]) -> Result<i32> {
             task,
             &mut state,
             &prompt,
+            &settings.images,
             &settings.ignored_role_flags,
         )
     })?;
@@ -571,6 +586,7 @@ pub(super) fn launch_turn_locked(
     task: &str,
     state: &mut Value,
     prompt: &str,
+    images: &[PathBuf],
     ignored_role_flags: &[&str],
 ) -> Result<u64> {
     let dir = store.task_dir(task)?;
@@ -650,6 +666,8 @@ pub(super) fn launch_turn_locked(
         .join(format!("run-{}.prompt.md", turns(state).len() + 1));
     fs::write(&prompt_file, prompt)?;
     state["pendingPrompt"] = json!(prompt_file);
+    state["pendingImages"] = json!(images);
+    clear_watcher(&dir);
     let state_path = dir.join("state.json");
     // The standalone runner can start the same name concurrently from another project.
     super::mail::persist_json(&state_path, state, state["threadId"].is_null())?;
@@ -755,6 +773,7 @@ fn finish(
     state["pid"] = Value::Null;
     state["waitingQuestions"] = json!([]);
     state["waitingQuestionText"] = Value::Null;
+    state["pendingImages"] = Value::Null;
     state.as_object_mut().unwrap().remove("pendingExternalSend");
 
     let text = final_text(dir, task, state);
@@ -776,6 +795,22 @@ fn finish(
     saved?;
     fed?;
     publish_status(state);
+    if matches!(status, "completed" | "failed" | "timeout")
+        && watcher_status(dir) == WatcherState::Detached
+    {
+        let round = turns(state).len() as u64;
+        let label = match status {
+            "completed" => "已交付待验收",
+            "timeout" => "超时停下",
+            _ => "运行失败",
+        };
+        let arg = task_argument(task);
+        let msg = format!(
+            "任务 {task} 第 {round} 轮已结束（{label}，当前无 watch 跟踪），请运行 mt-foreman status {arg} 查看并处理"
+        );
+        notify_owner_wakeup(dir, state, round, &msg);
+        clear_watcher(dir);
+    }
     Ok(code)
 }
 
@@ -1734,6 +1769,7 @@ fn worker_command(
     prepare_worker(&mut command);
     let input = match agent {
         "codex" => {
+            let images = pending_images(state);
             command
                 .args([
                     "exec",
@@ -1745,7 +1781,13 @@ fn worker_command(
                     permission,
                     "-C",
                 ])
-                .arg(cwd)
+                .arg(cwd);
+            if resume.is_none() {
+                for image in &images {
+                    command.arg("-i").arg(image);
+                }
+            }
+            command
                 .args(["-m", model, "-c"])
                 .arg(format!("model_reasoning_effort={}", json!(effort)))
                 .arg("-c")
@@ -1762,7 +1804,11 @@ fn worker_command(
             }
             append_add_dirs(&mut command, state);
             if let Some(thread) = resume {
-                command.args(["resume", thread]);
+                command.arg("resume");
+                for image in &images {
+                    command.arg("-i").arg(image);
+                }
+                command.arg(thread);
             }
             command.arg("-");
             Some(prompt.as_bytes().to_vec())
@@ -1835,14 +1881,39 @@ fn agy_prompt(command: &mut Command, prompt: &str, use_stdin: bool) -> Result<Op
     Ok(Some(line))
 }
 
+fn pending_images(state: &Value) -> Vec<String> {
+    state["pendingImages"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn append_add_dirs(command: &mut Command, state: &Value) {
+    let mut seen = HashSet::new();
+    let mut push = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            command.arg("--add-dir").arg(path);
+        }
+    };
     if let Some(path) = state["artifactsDir"].as_str() {
-        command.arg("--add-dir").arg(physical_path(Path::new(path)));
+        push(physical_path(Path::new(path)));
     }
     let options = &state["options"];
     if let Some(dirs) = options["addDirs"].as_array() {
         for dir in dirs.iter().filter_map(Value::as_str) {
-            command.arg("--add-dir").arg(dir);
+            push(PathBuf::from(dir));
+        }
+    }
+    for image in pending_images(state) {
+        if let Some(parent) = Path::new(&image).parent() {
+            push(physical_path(parent));
         }
     }
 }
@@ -1890,8 +1961,25 @@ fn common_instructions(
         .as_str()
         .or_else(|| state["transcriptPath"].as_str())
         .filter(|path| !path.is_empty())
-        .map(|path| format!("- 交代书是对方的总结。想弄清来龙去脉、核实某个决定的由来时，可以翻对方会话的原始记录：{path}。按需查阅，不必通读；记录里中途被否掉的想法不算结论。\n"))
+        .map(|path| {
+            format!(
+                "- 交代书是发起方的转述摘要，不是圣旨。涉及产品目标、视觉交互细节、关键取舍或你怀疑交代书漏掉/压缩了用户原意时，运行 `{prefix}mt-foreman transcript {argument}` 直接查看用户原话和主会话讨论脉络（加 `--last N` 或 `--all` 调整范围；原始记录：{path}）。对话里中途被用户否掉的想法以用户后续确认为准。\n"
+            )
+        })
         .unwrap_or_default();
+    let images = pending_images(state);
+    let images_section = if images.is_empty() {
+        String::new()
+    } else {
+        let list = images
+            .iter()
+            .map(|path| format!("- {path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "\n## 本轮附图\n{list}\n（如当前工具支持多模态看图已直接附带；需要核对原图细节时也可直接读取上述路径。）\n"
+        )
+    };
     let stage = if state["threadId"].as_str().is_some_and(|id| !id.is_empty()) {
         "续做，沿用已确认的任务决定"
     } else {
@@ -1903,10 +1991,10 @@ fn common_instructions(
 ---
 ## 本轮协作手册（替换之前的手册）
 {handbook}
-
+{images_section}
 ## 码头运行说明
-- 你是协作者。本轮为{stage}。手册不改变用户授权、项目限制和任务目标。
-- 本轮动手前运行 {prefix}mt-foreman guide kickoff {argument} {round}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问用下方 ask。
+- 你是协作者，与发起方是并肩同事，共同对用户的原始意图负责。本轮为{stage}。手册不改变用户授权、项目限制和任务目标。
+- 本轮动手前运行 {prefix}mt-foreman guide kickoff {argument} {round}，按本轮「开工与沟通」处理对齐、提问和分歧。需提问或提出异议用下方 ask。
 {review}{transcript}- 付费、对外发送、发布、删除数据或不可逆操作须先得到用户授权。
 - 工具刚启动时未出现，等 30 秒再检查。
 - 写入仅限 {cwd}{extra} 和本任务材料目录。不执行 git push。仅在交代明确要求时提交到指定分支。
@@ -2138,10 +2226,15 @@ fn run_supervisor(
             .is_some_and(|value| !value.is_empty());
         let cwd_title = if resumed { "接续会话" } else { "新会话" };
         let now = json!(timestamp());
+        let mut turn_entry = json!({"n": round, "resume": resumed, "startedAt": now, "files": files});
+        let turn_images = pending_images(state);
+        if !turn_images.is_empty() {
+            turn_entry["images"] = json!(turn_images);
+        }
         state["turns"]
             .as_array_mut()
             .context("任务轮次记录无效")?
-            .push(json!({"n": round, "resume": resumed, "startedAt": now, "files": files}));
+            .push(turn_entry);
         state["activity"] = json!("启动中");
         state["lastActivityAt"] = now.clone();
         state["activityAt"] = now;
@@ -2722,6 +2815,15 @@ fn run_worker(
     let mut activity = LastActivity::new();
     let mut last_mail_scan = None;
     let mut warning = false;
+    let mut max_warned = false;
+    let mut waiting_first_seen: Option<(u64, Instant)> = None;
+    let detached_ask_grace = Duration::from_millis(
+        std::env::var("FOREMAN_DETACHED_ASK_NOTIFY_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(15_000),
+    );
     let mut killed = None;
     let mut dispatch = None;
     let mut closed = false;
@@ -2783,6 +2885,32 @@ fn run_worker(
             if let Some(mtime) = newest_progress(materials(dir, state)) {
                 activity.observe(mtime);
             }
+            if let Some(number) = state["waitingQuestions"].get(0).and_then(Value::as_u64) {
+                let first_seen = match waiting_first_seen {
+                    Some((prev, at)) if prev == number => at,
+                    _ => {
+                        let now = Instant::now();
+                        waiting_first_seen = Some((number, now));
+                        now
+                    }
+                };
+                let should_wake = match watcher_status(dir) {
+                    WatcherState::Attached => false,
+                    WatcherState::Detached => true,
+                    WatcherState::NeverWatched => first_seen.elapsed() >= detached_ask_grace,
+                };
+                if should_wake && mark_mail(state, &format!("wakeup-q-{number}")) {
+                    let arg = task_argument(&task);
+                    let preview = state["waitingQuestionText"].as_str().unwrap_or_default();
+                    let msg = format!(
+                        "任务 {task} 提问 #{number} 正在等你回答（当前无 watch 跟踪）：{preview}。请运行 mt-foreman watch {arg} 或 mt-foreman answer {arg} {number}"
+                    );
+                    notify_owner_wakeup(dir, state, round, &msg);
+                    updated = true;
+                }
+            } else {
+                waiting_first_seen = None;
+            }
             last_mail_scan = Some(Instant::now());
         }
         if exit.is_none() && stop.exists() {
@@ -2826,11 +2954,33 @@ fn run_worker(
                     state["warningAt"] = json!(timestamp());
                     updated = true;
                 }
-                if started.elapsed() >= limit {
+                if !max_warned
+                    && limit >= Duration::from_secs(60)
+                    && started.elapsed() >= limit.mul_f64(0.8)
+                {
+                    let elapsed_min = (started.elapsed().as_secs() + 30) / 60;
+                    let current = state["activity"].as_str().unwrap_or("运行中");
                     feed(
                         dir,
                         &format!(
-                            "⏱ {task} 本轮超过 {} 分钟，已停下，等待处理",
+                            "⏱ {task} 已运行约 {elapsed_min} 分钟（单轮上限 {} 分钟，当前：{current}）；如任务量较大可等停下后用 send 续跑或调大 --max-min",
+                            state["options"]["maxMin"]
+                        ),
+                    )?;
+                    max_warned = true;
+                    updated = true;
+                }
+                if started.elapsed() >= limit {
+                    let live_hint = if quiet < Duration::from_secs(60) {
+                        let current = state["activity"].as_str().unwrap_or("运行中");
+                        format!("（停下前仍在活动：{current}）")
+                    } else {
+                        String::new()
+                    };
+                    feed(
+                        dir,
+                        &format!(
+                            "⏱ {task} 本轮超过 {} 分钟{live_hint}，已停下，等待处理",
                             state["options"]["maxMin"]
                         ),
                     )?;

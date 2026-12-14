@@ -393,3 +393,56 @@ fn orphaned_old_task_is_reported_without_rewriting_or_creating_files() {
         assert!(!fixture.runs.join(RUNNING).join("supervisor.log").exists());
     }
 }
+
+#[test]
+fn transcript_subcommand_extracts_clean_owner_dialogue_and_supports_last_and_all() {
+    let fixture = Fixture::legacy();
+    let transcript = fixture.base.join("owner-session.jsonl");
+    let rows = [
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"image","source":{"type":"file","path":"/tmp/mockup-ref.png"}},
+            {"type":"text","text":"请完整还原这个布局，不要删字段"}
+        ]}}),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"thinking","thinking":"hidden chain"},
+            {"type":"tool_use","id":"t1","name":"Read","input":{}},
+            {"type":"text","text":"明白，我会附上原图路径。"}
+        ]}}),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t1","content":"huge-tool-blob-noise"}
+        ]}}),
+        json!({"type":"user","message":{"role":"user","content":"另外不要用硬校验，只提供工具，api_key=sk-secret-999"}}),
+        json!({"type":"assistant","message":{"role":"assistant","content":"收到，只提供工具由 agent 主动调用。"}}),
+    ];
+    fs::write(
+        &transcript,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    fixture.update_state(COMPLETED, |state| {
+        state["ownerSession"] = json!({
+            "ref": "session:owner",
+            "title": "主会话",
+            "transcriptPath": transcript,
+        });
+    });
+
+    let full = fixture.invoke(&["transcript", COMPLETED], 0);
+    assert!(full.contains("[附图: /tmp/mockup-ref.png]"), "{full}");
+    assert!(full.contains("请完整还原这个布局，不要删字段"), "{full}");
+    assert!(full.contains("另外不要用硬校验，只提供工具"), "{full}");
+    assert!(full.contains("[REDACTED]"), "{full}");
+    assert!(!full.contains("sk-secret-999"), "{full}");
+    assert!(!full.contains("huge-tool-blob-noise"), "{full}");
+    assert!(!full.contains("hidden chain"), "{full}");
+
+    let last_one = fixture.invoke(&["transcript", COMPLETED, "--last", "1"], 0);
+    assert!(last_one.contains("另外不要用硬校验，只提供工具"), "{last_one}");
+    assert!(!last_one.contains("请完整还原这个布局"), "{last_one}");
+
+    let missing = fixture.command().args(["transcript", FAILED]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+}

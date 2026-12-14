@@ -1,58 +1,17 @@
-//! Built-in context & KV-cache optimizer engine (Phase 1: observation,
-//! KV-cache countdown, context pressure reminders, and redacted handoff briefs).
-//!
-//! All state stays in-process inside `matou-native-runtime` with zero MCP
-//! servers and zero extra background processes. Behavior is gated per-agent by
-//! `matou_native_core::context_optimizer_config::AgentOptimizerSettings`.
+//! Cross-agent session handoff brief builder and transcript extractor.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-
-mod claude_output;
-pub mod cli;
-pub mod dedup;
-pub mod filter;
-mod handoff;
-pub mod interceptor;
-pub mod outline;
-pub mod store;
-
-use matou_native_core::{
-    context_optimizer_config::{AgentOptimizerSettings, ContextOptimizerConfig},
-    sessions::InterfaceLocale,
-};
-use regex::Regex;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use crate::agent_hud_projection::{ContextUsageSample, HudProvider, ToolActivity, ToolStatus};
+use matou_native_core::sessions::InterfaceLocale;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 
-#[path = "rescue.rs"]
-pub(crate) mod rescue;
+use crate::agent_hud_projection::{HudProvider, ToolActivity, ToolStatus};
 
-const CACHE_EXPIRING_SOON_SEC: u64 = 60;
-pub const LARGE_CONTEXT_TOKENS: u64 = 80_000;
-pub(crate) const MANUAL_WARM_MAX_PER_TURN: u8 = 1;
-
-const MT_CTX_MANAGED_INSTRUCTIONS: &str = "\
-## Matou Context Helpers (`mt ctx`)
-- Before reading an unfamiliar large file, run `mt ctx outline <file>` and read only targeted line ranges.
-- Combine multiple symbol lookups in one call with `mt ctx batch-search <q1> <q2> ...`.
-- When a log is trimmed and saved as `log_XXXX`, search it with `mt ctx search <query> --source log_XXXX`.
-- After `/compact`, run `mt ctx resume` to recover saved log sources and progress clues.";
-
-/// Returns the short opt-in `mt ctx` routing note only when `cli_tools` is
-/// enabled for `agent_id`. Disabled agents receive `None` (zero extra tokens).
-pub fn managed_cli_instructions(data_root: &Path, agent_id: &str) -> Option<&'static str> {
-    let settings = ContextOptimizerConfig::for_data_root(data_root)
-        .effective_for(agent_id)
-        .ok()?;
-    (settings.enabled && settings.cli_tools).then_some(MT_CTX_MANAGED_INSTRUCTIONS)
-}
-
-const CONTEXT_WARN_PERCENT: f64 = 75.0;
-const CONTEXT_CRITICAL_PERCENT: f64 = 85.0;
+pub(crate) mod extract;
+pub(crate) mod git_context;
 
 const MAX_RECENT_FILES: usize = 20;
 const MAX_RECENT_TOOLS: usize = 10;
@@ -69,89 +28,6 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .filter_map(|p| Regex::new(p).ok())
     .collect()
 });
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ContextPressure {
-    Normal,
-    Warning,
-    Critical,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheTiming {
-    Precise,
-    Estimate,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheDropReason {
-    #[default]
-    None,
-    Expired,
-    ModelOrAccountSwitched,
-    PrefixAnomaly,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheHudStatus {
-    pub timing: CacheTiming,
-    pub ttl_sec: u64,
-    pub remaining_sec: u64,
-    pub warm: bool,
-    pub expiring_soon: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hit_ratio_percent: Option<f64>,
-    pub used_tokens: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_read_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub new_input_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub saved_read_percent: Option<f64>,
-    pub consecutive_low_hits: u32,
-    pub drop_reason: CacheDropReason,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expired_ago_sec: Option<u64>,
-    /// The cache deadline once it has passed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cold_since_ms: Option<u64>,
-    pub manual_warm_supported: bool,
-    pub manual_warm_enabled: bool,
-    pub manual_warm_used_this_turn: u8,
-    pub manual_warm_max_per_turn: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CardCacheHeat {
-    used_tokens: u64,
-    timing: CacheTiming,
-    remaining_sec: u64,
-    warm: bool,
-    expiring_soon: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hit_ratio_percent: Option<f64>,
-    drop_reason: CacheDropReason,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cold_since_ms: Option<u64>,
-}
-
-/// Compact optimizer projection embedded into `HudSnapshot` whenever enabled
-/// for the session's agent provider.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextGuardHudSummary {
-    pub context_pressure: ContextPressure,
-    pub saved_noise_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache: Option<CacheHudStatus>,
-    pub handoff_ready: bool,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolTraceEntry {
@@ -302,49 +178,26 @@ pub(crate) struct HandoffOptions<'a> {
     pub git_snapshot_timed_out: bool,
 }
 
-/// Per-session KV-cache, context pressure, and handoff state.
+
+/// Per-session handoff observation state (recent writes, tools, and usage).
 #[derive(Clone, Debug)]
-pub struct SessionContextGuard {
+pub struct SessionHandoffState {
     provider: HudProvider,
-    usage: Option<ContextUsageSample>,
     used_tokens: Option<u64>,
-    last_model_key: Option<u64>,
-    last_usage_manual_warm: bool,
-    last_cache_activity: Option<ContextUsageSample>,
-    previous_cache_activity: Option<ContextUsageSample>,
-    prior_low_hits: u32,
-    consecutive_low_hits: u32,
-    drop_reason: CacheDropReason,
-    manual_warm_supported: bool,
-    manual_warm_used_this_turn: u8,
-    warned_cache_deadline_ms: Option<f64>,
     has_active_tool: bool,
     context_percent: Option<f64>,
-    saved_noise_bytes: u64,
     modified_files: VecDeque<String>,
     recent_tools: VecDeque<ToolTraceEntry>,
     observed_last_tool: Option<ToolActivity>,
 }
 
-impl SessionContextGuard {
+impl SessionHandoffState {
     pub fn new(provider: HudProvider) -> Self {
         Self {
             provider,
-            usage: None,
             used_tokens: None,
-            last_model_key: None,
-            last_usage_manual_warm: false,
-            last_cache_activity: None,
-            previous_cache_activity: None,
-            prior_low_hits: 0,
-            consecutive_low_hits: 0,
-            drop_reason: CacheDropReason::None,
-            manual_warm_supported: false,
-            manual_warm_used_this_turn: 0,
-            warned_cache_deadline_ms: None,
             has_active_tool: false,
             context_percent: None,
-            saved_noise_bytes: 0,
             modified_files: VecDeque::new(),
             recent_tools: VecDeque::new(),
             observed_last_tool: None,
@@ -357,14 +210,6 @@ impl SessionContextGuard {
 
     pub(crate) fn has_active_tool(&self) -> bool {
         self.has_active_tool
-    }
-
-    pub fn record_saved_noise(&mut self, bytes: u64) {
-        self.saved_noise_bytes = self.saved_noise_bytes.saturating_add(bytes);
-    }
-
-    pub fn set_saved_noise_bytes(&mut self, bytes: u64) {
-        self.saved_noise_bytes = bytes;
     }
 
     pub(crate) fn set_active_tool(&mut self, active: bool) {
@@ -386,10 +231,6 @@ impl SessionContextGuard {
         }
     }
 
-    pub(crate) fn has_critical_context(&self) -> bool {
-        classify_context_pressure(self.context_percent) == ContextPressure::Critical
-    }
-
     pub(crate) fn context_percent(&self) -> Option<f64> {
         self.context_percent
     }
@@ -398,122 +239,13 @@ impl SessionContextGuard {
         self.context_percent = percent;
     }
 
-    pub(crate) fn observe_usage(
-        &mut self,
-        sample: Option<ContextUsageSample>,
-        used: Option<u64>,
-        model_key: Option<u64>,
-        manual_warm: bool,
-    ) {
+    pub(crate) fn set_used_tokens(&mut self, used: Option<u64>) {
         self.used_tokens = used;
-        let Some(sample) = sample else {
-            return;
-        };
-        if (self.usage == Some(sample) && self.last_usage_manual_warm == manual_warm)
-            || self.usage.is_some_and(|previous| {
-                sample
-                    .observed_at_ms
-                    .zip(previous.observed_at_ms)
-                    .is_some_and(|(current, previous)| current < previous)
-            })
-        {
-            return;
-        }
-        let same_request = self.usage.is_some_and(|previous| {
-            sample.observed_at_ms.is_some()
-                && sample.observed_at_ms == previous.observed_at_ms
-                && model_key.is_none_or(|key| Some(key) == self.last_model_key)
-                && manual_warm == self.last_usage_manual_warm
-        });
-        if !same_request {
-            self.prior_low_hits = self.consecutive_low_hits;
-            self.previous_cache_activity = self.last_cache_activity;
-        }
-        let switched = if same_request {
-            self.drop_reason == CacheDropReason::ModelOrAccountSwitched
-        } else {
-            model_key
-                .zip(self.last_model_key)
-                .is_some_and(|(current, previous)| current != previous)
-        };
-        if let Some(key) = model_key {
-            self.last_model_key = Some(key);
-        }
-        let large = used.unwrap_or_default() >= LARGE_CONTEXT_TOKENS;
-        let low_hit = large && sample.tokens.cache_hit_ratio().is_some_and(|hit| hit < 50.);
-        let expired = !switched
-            && low_hit
-            && self
-                .previous_cache_activity
-                .and_then(Self::sample_deadline)
-                .zip(sample.observed_at_ms)
-                .is_some_and(|((deadline, _, _), at)| at >= deadline);
-        self.consecutive_low_hits = if switched || expired || !low_hit {
-            0
-        } else if manual_warm {
-            self.prior_low_hits
-        } else {
-            self.prior_low_hits.saturating_add(1)
-        };
-        self.drop_reason = if expired {
-            CacheDropReason::Expired
-        } else if switched {
-            CacheDropReason::ModelOrAccountSwitched
-        } else if self.consecutive_low_hits >= 2 {
-            CacheDropReason::PrefixAnomaly
-        } else {
-            CacheDropReason::None
-        };
-        if sample.tokens.has_cache_activity() {
-            self.last_cache_activity = Some(sample);
-        } else if switched {
-            self.last_cache_activity = None;
-        }
-        self.usage = Some(sample);
-        self.last_usage_manual_warm = manual_warm;
-    }
-
-    pub(crate) fn set_manual_warm_status(&mut self, supported: bool, used_this_turn: u8) {
-        self.manual_warm_supported = supported;
-        self.manual_warm_used_this_turn = used_this_turn;
     }
 
     pub(crate) fn on_compaction(&mut self) {
         self.context_percent = None;
-        self.usage = None;
         self.used_tokens = None;
-        self.last_cache_activity = None;
-        self.previous_cache_activity = None;
-        self.prior_low_hits = 0;
-        self.consecutive_low_hits = 0;
-        self.drop_reason = CacheDropReason::None;
-        self.warned_cache_deadline_ms = None;
-    }
-
-    pub(crate) fn pending_reminders(
-        &self,
-        now_ms: f64,
-        settings: &AgentOptimizerSettings,
-    ) -> impl Iterator<Item = ContextReminder> {
-        (settings.enabled && settings.cache_monitor && settings.cache_expiry_notify)
-            .then(|| self.cache_deadline())
-            .flatten()
-            .filter(|(deadline, _, _)| {
-                let remaining = *deadline - now_ms;
-                remaining > 0.0
-                    && remaining <= CACHE_EXPIRING_SOON_SEC as f64 * 1000.0
-                    && self.warned_cache_deadline_ms != Some(*deadline)
-            })
-            .map(|(deadline_ms, timing, _)| ContextReminder::CacheExpiry {
-                deadline_ms,
-                timing,
-            })
-            .into_iter()
-    }
-
-    pub(crate) fn mark_reminded(&mut self, reminder: ContextReminder) {
-        let ContextReminder::CacheExpiry { deadline_ms, .. } = reminder;
-        self.warned_cache_deadline_ms = Some(deadline_ms);
     }
 
     pub(crate) fn record_tool_result(
@@ -543,68 +275,6 @@ impl SessionContextGuard {
         while self.modified_files.len() > MAX_RECENT_FILES {
             self.modified_files.pop_front();
         }
-    }
-
-    /// Computes the compact HUD projection respecting the effective per-agent
-    /// settings. Requires both the master switch and cache monitoring.
-    pub fn project_hud(
-        &self,
-        now_ms: f64,
-        raw_settings: &AgentOptimizerSettings,
-    ) -> Option<ContextGuardHudSummary> {
-        let settings = raw_settings.effective_for(self.provider_id());
-        if !settings.enabled || !settings.cache_monitor {
-            return None;
-        }
-
-        let context_pressure = classify_context_pressure(self.context_percent);
-        let handoff_ready = context_pressure == ContextPressure::Critical
-            || !self.modified_files.is_empty()
-            || !self.recent_tools.is_empty()
-            || self.has_active_tool;
-
-        Some(ContextGuardHudSummary {
-            context_pressure,
-            saved_noise_bytes: self.saved_noise_bytes,
-            cache: self.compute_cache_status(now_ms).map(|mut cache| {
-                cache.manual_warm_enabled = settings.cache_keepalive;
-                cache
-            }),
-            handoff_ready,
-        })
-    }
-
-    pub(crate) fn card_cache_heat(
-        &self,
-        now_ms: f64,
-        settings: &AgentOptimizerSettings,
-    ) -> Option<CardCacheHeat> {
-        if !settings.enabled || !settings.cache_monitor {
-            return None;
-        }
-        let cache = self.compute_cache_status(now_ms)?;
-        // Publish distinct, coarse snapshots for the graph. The focused HUD
-        // still carries the full estimate for client-side presentation.
-        let remaining_sec = if cache.expiring_soon {
-            cache.remaining_sec.div_ceil(15) * 15
-        } else {
-            cache.remaining_sec.saturating_add(30) / 60 * 60
-        };
-        Some(CardCacheHeat {
-            used_tokens: cache.used_tokens,
-            timing: cache.timing,
-            remaining_sec,
-            warm: cache.warm,
-            expiring_soon: cache.expiring_soon,
-            hit_ratio_percent: cache.hit_ratio_percent,
-            drop_reason: cache.drop_reason,
-            cold_since_ms: cache.cold_since_ms,
-        })
-    }
-
-    pub(crate) fn can_warm_cache(&self, now_ms: f64) -> bool {
-        self.compute_cache_status(now_ms)
-            .is_some_and(|cache| cache.expiring_soon)
     }
 
     /// Generates a redacted, localized rescue handoff brief ready to copy or
@@ -654,7 +324,7 @@ impl SessionContextGuard {
     ) -> HandoffBrief {
         let mut redaction_count = 0;
         let mut redact = |text: &str| {
-            let redacted = rescue::redact(&canonical_text(text), secrets);
+            let redacted = git_context::redact(&canonical_text(text), secrets);
             redaction_count += redaction_delta(text, &redacted);
             redacted
         };
@@ -706,7 +376,7 @@ impl SessionContextGuard {
             .filter(|text| !text.trim().is_empty())
             .map(&mut redact);
         let log_ids: Vec<_> = log_ids.iter().map(|id| redact(id)).collect();
-        let mut conversation = handoff::extract(
+        let mut conversation = extract::extract(
             &source_kind,
             provider_session_id.as_deref(),
             options
@@ -800,92 +470,6 @@ impl SessionContextGuard {
         brief
     }
 
-    fn cache_deadline(&self) -> Option<(f64, CacheTiming, u64)> {
-        self.last_cache_activity.and_then(Self::sample_deadline)
-    }
-
-    fn sample_deadline(usage: ContextUsageSample) -> Option<(f64, CacheTiming, u64)> {
-        if let Some(expires_at) = usage.cache_expires_at_ms {
-            let ttl = usage
-                .observed_at_ms
-                .map_or(0, |at| ((expires_at - at).max(0.0) / 1000.0).ceil() as u64);
-            return Some((expires_at, CacheTiming::Precise, ttl));
-        }
-        let at = usage.observed_at_ms?;
-        let ttl = usage.estimated_cache_ttl_sec?;
-        usage.tokens.has_cache_activity().then_some((
-            at + ttl as f64 * 1000.0,
-            CacheTiming::Estimate,
-            ttl,
-        ))
-    }
-
-    fn compute_cache_status(&self, now_ms: f64) -> Option<CacheHudStatus> {
-        let usage = self.usage?;
-        let tokens = usage.tokens;
-        let hit = tokens.cache_hit_ratio();
-        if hit.is_none() && !tokens.has_cache_activity()
-            && !(tokens.cache_read_input.is_some()
-                && (self.last_cache_activity.is_some()
-                    || self.drop_reason != CacheDropReason::None))
-        {
-            return None;
-        }
-        let used_tokens = self.used_tokens?;
-        let deadline = self.cache_deadline();
-        let (remaining_sec, timing, ttl_sec) =
-            deadline.map_or((0, CacheTiming::Unknown, 0), |(deadline, timing, ttl)| {
-                (
-                    ((deadline - now_ms).max(0.0) / 1000.0).ceil() as u64,
-                    timing,
-                    ttl,
-                )
-            });
-        let warm = remaining_sec > 0;
-        let cold_since_ms = deadline
-            .filter(|_| !warm)
-            .map(|(deadline, _, _)| deadline as u64);
-        let drop_reason = if cold_since_ms.is_some() {
-            CacheDropReason::Expired
-        } else {
-            self.drop_reason
-        };
-        let expired_ago_sec = (drop_reason == CacheDropReason::Expired)
-            .then(|| {
-                let (before, after) = if cold_since_ms.is_some() {
-                    (self.last_cache_activity?.observed_at_ms?, now_ms)
-                } else {
-                    (
-                        self.previous_cache_activity?.observed_at_ms?,
-                        usage.observed_at_ms?,
-                    )
-                };
-                Some(((after - before).max(0.) / 1000.) as u64)
-            })
-            .flatten();
-        Some(CacheHudStatus {
-            timing,
-            ttl_sec,
-            remaining_sec,
-            warm,
-            expiring_soon: warm && remaining_sec <= CACHE_EXPIRING_SOON_SEC,
-            hit_ratio_percent: hit,
-            used_tokens,
-            cache_read_tokens: tokens.cache_read_input.map(|n| n as u64),
-            new_input_tokens: tokens
-                .input
-                .map(|input| (input + tokens.cache_creation_input.unwrap_or_default()) as u64),
-            saved_read_percent: hit,
-            consecutive_low_hits: self.consecutive_low_hits,
-            drop_reason,
-            expired_ago_sec,
-            cold_since_ms,
-            manual_warm_supported: self.manual_warm_supported,
-            manual_warm_enabled: false,
-            manual_warm_used_this_turn: self.manual_warm_used_this_turn,
-            manual_warm_max_per_turn: MANUAL_WARM_MAX_PER_TURN,
-        })
-    }
 
     fn push_tool_trace(&mut self, entry: ToolTraceEntry) {
         if let Some(previous) = self.recent_tools.back_mut().filter(|previous| {
@@ -939,44 +523,6 @@ pub fn redact_secrets(input: &str) -> String {
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ContextReminder {
-    CacheExpiry {
-        deadline_ms: f64,
-        timing: CacheTiming,
-    },
-}
-
-impl ContextReminder {
-    pub(crate) fn notification(self, locale: InterfaceLocale) -> Value {
-        let Self::CacheExpiry { timing, .. } = self;
-        let (title, body) = match timing {
-            CacheTiming::Estimate => (
-                locale.text("缓存预计即将过期", "Cache estimated to expire soon"),
-                locale.text(
-                    "按该路由的默认时长估算，剩余不超过 60 秒。点击查看这张卡片。",
-                    "About 60 seconds or less based on the route’s default lifetime. Click to open the card.",
-                ),
-            ),
-            _ => (
-                locale.text("缓存即将过期", "Cache expiring soon"),
-                locale.text(
-                    "路由报告的到期时间距现在不超过 60 秒。点击查看这张卡片。",
-                    "The route reports an expiry within 60 seconds. Click to open the card.",
-                ),
-            ),
-        };
-        json!({"eventType": "context-cache-expiry", "title": title, "body": body, "sound": true})
-    }
-}
-
-fn classify_context_pressure(percent: Option<f64>) -> ContextPressure {
-    match percent {
-        Some(p) if p >= CONTEXT_CRITICAL_PERCENT => ContextPressure::Critical,
-        Some(p) if p >= CONTEXT_WARN_PERCENT => ContextPressure::Warning,
-        _ => ContextPressure::Normal,
-    }
-}
 
 pub(crate) fn canonical_text(text: &str) -> String {
     text.replace("\r\n", "\n")
@@ -1257,7 +803,7 @@ fn section(title: &str, body: &str) -> String {
 fn history_excerpt(
     fence: &HistoryFence,
     label: &str,
-    message: &handoff::TurnText,
+    message: &extract::TurnText,
     budget: usize,
     locale: InterfaceLocale,
 ) -> String {
@@ -1384,14 +930,14 @@ fn omitted_items(locale: InterfaceLocale, count: usize) -> String {
 
 fn render_extended_handoff_markdown(
     brief: &mut HandoffBrief,
-    conversation: &mut handoff::Conversation,
+    conversation: &mut extract::Conversation,
     supplement: Option<&str>,
     tools: &[ToolTraceEntry],
     groups: &[ModifiedFileGroup],
     renames: usize,
     locale: InterfaceLocale,
 ) {
-    use handoff::StopPoint;
+    use extract::StopPoint;
     let t = |zh, en| locale.text(zh, en);
     let user = t("历史·用户", "History · user");
     let assistant = t("历史·助手", "History · assistant");
@@ -1442,7 +988,7 @@ fn render_extended_handoff_markdown(
     let mut parts = vec![handoff_header(brief, &fence, locale)];
     let mut included = HashSet::new();
     let mut selected = BTreeMap::new();
-    let mut select = |index, message: &handoff::TurnText| {
+    let mut select = |index, message: &extract::TurnText| {
         included.insert(index);
         selected.insert(
             message.position.byte_offset,
@@ -1663,7 +1209,7 @@ fn render_extended_handoff_markdown(
             // Section ceilings sum past the overall limit. Spend only the
             // remaining bytes after A and its reserved pointer and closing.
             let used: usize = parts.iter().map(String::len).sum();
-            let budget = handoff::HANDOFF_LIMIT
+            let budget = extract::HANDOFF_LIMIT
                 .saturating_sub(used + RESERVED_TAIL)
                 .min(2_000)
                 .saturating_sub(section(title, "").len() + 250);
@@ -1746,7 +1292,7 @@ fn render_extended_handoff_markdown(
         locale,
     ));
     brief.markdown = parts.concat();
-    debug_assert!(brief.markdown.len() <= handoff::HANDOFF_LIMIT);
+    debug_assert!(brief.markdown.len() <= extract::HANDOFF_LIMIT);
     brief.included_turns = included.len();
     if let Some(mut snapshot) = conversation.snapshot.take() {
         let mut ranges = std::mem::take(&mut conversation.omitted);
@@ -2021,175 +1567,15 @@ fn strip_workspace_cd<'a>(target: &'a str, cwd: &str) -> Option<&'a str> {
     (!command.is_empty()).then_some(command)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::agent_hud_projection::ContextTokens;
-
-    fn cache_sample(at: f64, expires_at: Option<f64>) -> ContextUsageSample {
-        ContextUsageSample {
-            tokens: ContextTokens {
-                input: Some(10_000.),
-                output: Some(2_000.),
-                cache_creation_input: Some(20_000.),
-                cache_read_input: Some(40_000.),
-                total: None,
-            },
-            observed_at_ms: Some(at),
-            cache_expires_at_ms: expires_at,
-            estimated_cache_ttl_sec: Some(300),
-            window: Some(200_000),
-        }
-    }
-
-    #[test]
-    fn cache_timing_uses_request_timestamp_and_distinguishes_all_three_levels() {
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
-        let settings = AgentOptimizerSettings::default();
-        let at = 1_000_000.;
-        let sample = cache_sample(at, None);
-        guard.observe_usage(Some(sample), Some(72_000), None, false);
-        let cache = guard
-            .project_hud(at + 250_000., &settings)
-            .unwrap()
-            .cache
-            .unwrap();
-        assert_eq!(cache.timing, CacheTiming::Estimate);
-        assert_eq!(cache.remaining_sec, 50);
-        assert!(cache.expiring_soon);
-        assert!((cache.hit_ratio_percent.unwrap() - 57.142857).abs() < 0.001);
-
-        guard.observe_usage(
-            Some(cache_sample(at, Some(at + 310_500.))),
-            Some(72_000),
-            None,
-            false,
-        );
-        let cache = guard
-            .project_hud(at + 250_000., &settings)
-            .unwrap()
-            .cache
-            .unwrap();
-        assert_eq!(cache.timing, CacheTiming::Precise);
-        assert_eq!(cache.remaining_sec, 61);
-        assert!(!cache.expiring_soon);
-
-        for sample in [
-            ContextUsageSample {
-                observed_at_ms: None,
-                ..sample
-            },
-            ContextUsageSample {
-                estimated_cache_ttl_sec: None,
-                ..sample
-            },
-        ] {
-            guard.observe_usage(Some(sample), Some(72_000), None, false);
-            let cache = guard
-                .project_hud(at + 250_000., &settings)
-                .unwrap()
-                .cache
-                .unwrap();
-            assert_eq!(cache.timing, CacheTiming::Unknown);
-            assert!(!cache.warm);
-        }
-        guard.observe_usage(
-            Some(ContextUsageSample {
-                tokens: ContextTokens {
-                    input: Some(10_000.),
-                    ..Default::default()
-                },
-                ..sample
-            }),
-            Some(10_000),
-            None,
-            false,
-        );
-        assert!(guard.compute_cache_status(at).is_none());
-    }
-
-    #[test]
-    fn first_measured_cache_miss_is_visible_without_starting_a_timer() {
-        let at = 1_000.;
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
-        let mut sample = cache_sample(at, None);
-        sample.tokens = ContextTokens {
-            input: Some(6_297.),
-            ..Default::default()
-        };
-        guard.observe_usage(Some(sample), Some(6_297), None, false);
-        assert!(guard.compute_cache_status(at).is_none());
-        sample.tokens.cache_read_input = Some(0.);
-        guard.observe_usage(Some(sample), Some(6_297), None, false);
-        let status = guard.compute_cache_status(at).unwrap();
-        assert_eq!(status.hit_ratio_percent, Some(0.));
-        assert_eq!(status.cache_read_tokens, Some(0));
-        assert_eq!(status.timing, CacheTiming::Unknown);
-    }
-
-    #[test]
-    fn context_reminders_only_fire_for_opted_in_cache_deadlines() {
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
-        let at = 1_000_000.;
-        let settings = AgentOptimizerSettings {
-            cache_expiry_notify: true,
-            ..Default::default()
-        };
-        let due = at + 240_000.;
-        guard.observe_usage(Some(cache_sample(at, None)), Some(72_000), None, false);
-        guard.on_context_percent(Some(74.99));
-        assert_eq!(guard.pending_reminders(due - 1., &settings).count(), 0);
-        guard.on_context_percent(Some(75.));
-        assert_eq!(guard.pending_reminders(due - 1., &settings).count(), 0);
-        let cache_expiry = ContextReminder::CacheExpiry {
-            deadline_ms: at + 300_000.,
-            timing: CacheTiming::Estimate,
-        };
-        let reminders: Vec<_> = guard.pending_reminders(due, &settings).collect();
-        assert_eq!(reminders, [cache_expiry]);
-        guard.mark_reminded(cache_expiry);
-        assert_eq!(guard.pending_reminders(due + 1., &settings).count(), 0);
-        guard.on_context_percent(Some(85.));
-        assert_eq!(guard.pending_reminders(due, &settings).count(), 0);
-        let hud = guard.project_hud(due, &settings).unwrap();
-        assert_eq!(hud.context_pressure, ContextPressure::Critical);
-        assert!(hud.handoff_ready);
-        guard.on_context_percent(Some(80.));
-        assert_eq!(guard.pending_reminders(due, &settings).count(), 0);
-
-        guard.on_compaction();
-        assert_eq!(guard.pending_reminders(due, &settings).count(), 0);
-        guard.on_context_percent(Some(85.));
-        guard.observe_usage(Some(cache_sample(at, None)), Some(72_000), None, false);
-        for disabled in [
-            AgentOptimizerSettings {
-                enabled: false,
-                ..settings.clone()
-            },
-            AgentOptimizerSettings {
-                cache_monitor: false,
-                ..settings.clone()
-            },
-            AgentOptimizerSettings::default(),
-        ] {
-            assert_eq!(guard.pending_reminders(due, &disabled).count(), 0);
-        }
-        assert_eq!(
-            guard.pending_reminders(due, &settings).collect::<Vec<_>>(),
-            [cache_expiry]
-        );
-
-        guard.on_context_percent(Some(22.));
-        guard.record_modified_file("src/main.rs");
-        let hud = guard.project_hud(due, &settings).unwrap();
-        assert_eq!(hud.context_pressure, ContextPressure::Normal);
-        assert!(hud.handoff_ready);
-    }
+    use serde_json::{Value, json};
 
     #[test]
     fn handoff_brief_redacts_secrets_and_respects_locale() {
-        let mut guard = SessionContextGuard::new(HudProvider::Antigravity);
+        let mut guard = SessionHandoffState::new(HudProvider::Antigravity);
         guard.on_context_percent(Some(88.0));
         guard.record_modified_file("apps/native/runtime/src/host.rs");
         guard.record_tool_result(
@@ -2238,7 +1624,7 @@ mod tests {
         let supplement = "很长的补充交代".repeat(3000);
         let observations = vec!["很长的运行记录".repeat(2000)];
         let logs = vec!["log".repeat(1000)];
-        let guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let guard = SessionHandoffState::new(HudProvider::ClaudeCode);
         for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
             let options = HandoffOptions {
                 transcript_path: Some(&path),
@@ -2260,7 +1646,7 @@ mod tests {
             };
             let brief = build();
             assert_eq!(brief.markdown, build().markdown);
-            assert!(brief.markdown.len() <= handoff::HANDOFF_LIMIT);
+            assert!(brief.markdown.len() <= extract::HANDOFF_LIMIT);
             assert!(brief.markdown.contains("要求0-") && brief.markdown.contains("要求8-"));
             assert!(brief.markdown.contains(&format!(
                 "结尾8\n{}",
@@ -2296,7 +1682,7 @@ mod tests {
     fn handoff_keeps_full_commands_when_hud_reports_truncated_targets() {
         use crate::agent_hud_projection::{RunningTool, target_for_tool};
 
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let mut guard = SessionHandoffState::new(HudProvider::ClaudeCode);
         let command = "cd '/repo/long workspace name' && printf first\n\tprintf    second";
         let hud_tool = ToolActivity {
             tool: RunningTool {
@@ -2351,7 +1737,7 @@ mod tests {
 
     #[test]
     fn handoff_keeps_a_complete_command_or_uses_a_reference() {
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let mut guard = SessionHandoffState::new(HudProvider::ClaudeCode);
         let cwd = format!("/repo/{}", "x".repeat(700));
         let command = format!("cd {cwd}\r\nprintf {}", "测试".repeat(170));
         guard.record_tool_result("Bash", Some(&command), true, None);
@@ -2382,7 +1768,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\r\n");
         std::fs::write(&path, &transcript).unwrap();
-        let guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let guard = SessionHandoffState::new(HudProvider::ClaudeCode);
         for mode in [
             HandoffContentMode::Brief,
             HandoffContentMode::Recent,
@@ -2469,7 +1855,7 @@ mod tests {
     fn handoff_command_stop_requires_structured_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("commands.jsonl");
-        let guard = SessionContextGuard::new(HudProvider::Codex);
+        let guard = SessionHandoffState::new(HudProvider::Codex);
         let options = HandoffOptions {
             transcript_path: Some(&path),
             ..Default::default()
@@ -2525,7 +1911,7 @@ mod tests {
             assert_eq!(capability.full_transcript_reason, reason);
             assert_eq!(capability.full_transcript, reason.is_none());
             if reason.is_some() {
-                let brief = SessionContextGuard::new(HudProvider::ClaudeCode)
+                let brief = SessionHandoffState::new(HudProvider::ClaudeCode)
                     .build_handoff_with_options(
                         None,
                         None,
@@ -2562,7 +1948,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let guard = SessionHandoffState::new(HudProvider::ClaudeCode);
         let expanded_by_redaction = "凭据 x\r\n".repeat(750);
         let brief = guard.build_handoff_with_options(
             None,
@@ -2579,7 +1965,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(brief.markdown.len() <= handoff::HANDOFF_LIMIT);
+        assert!(brief.markdown.len() <= extract::HANDOFF_LIMIT);
         assert!(brief.markdown.contains("补充已截断"));
         assert!(brief.markdown.contains("先别发布"));
         assert!(brief.markdown.contains("开头"));
@@ -2614,7 +2000,7 @@ mod tests {
         let paths = (0..8)
             .map(|index| format!("{index}{}/file.rs", "d".repeat(115)))
             .collect::<Vec<_>>();
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let mut guard = SessionHandoffState::new(HudProvider::ClaudeCode);
         guard.record_tool_result(
             "Bash",
             Some(&format!("printf {}", "x".repeat(630))),
@@ -2635,7 +2021,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(brief.markdown.len() <= handoff::HANDOFF_LIMIT);
+        assert!(brief.markdown.len() <= extract::HANDOFF_LIMIT);
         assert!(brief.markdown.contains(&"s".repeat(5_290)));
         assert!(brief.markdown.contains("keep ending 8"));
         assert!(brief.markdown.contains("## 最近对话"));
@@ -2656,7 +2042,7 @@ mod tests {
             "crates/pty/pty.rs".into(),
         ]);
         paths.extend((0..7).map(|index| format!("ext{index}/ file.rs")));
-        let guard = SessionContextGuard::new(HudProvider::ClaudeCode);
+        let guard = SessionHandoffState::new(HudProvider::ClaudeCode);
         let brief = guard.build_handoff_with_options(
             None,
             Some("C:\\Repo"),
@@ -2707,7 +2093,7 @@ mod tests {
         }
         docs.push(runtime.expect("one changed runtime file"));
         assert_eq!(docs.len(), 150);
-        let brief = SessionContextGuard::new(HudProvider::ClaudeCode)
+        let brief = SessionHandoffState::new(HudProvider::ClaudeCode)
             .build_handoff_with_observations(
                 None,
                 repo.to_str(),
@@ -2739,110 +2125,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hud_projection_requires_an_enabled_cache_monitor() {
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
-        guard.on_context_percent(Some(90.0));
-        for settings in [
-            AgentOptimizerSettings {
-                enabled: false,
-                ..Default::default()
-            },
-            AgentOptimizerSettings {
-                cache_monitor: false,
-                ..Default::default()
-            },
-        ] {
-            assert!(guard.project_hud(2_000.0, &settings).is_none());
-        }
-    }
-
-    #[test]
-    fn managed_cli_instructions_respect_recommendations_and_saved_opt_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = managed_cli_instructions(dir.path(), "claude-code").unwrap();
-        assert!(text.contains("mt ctx outline"));
-
-        let cfg = ContextOptimizerConfig::for_data_root(dir.path());
-        cfg.set_agent_settings(
-            "claude-code",
-            AgentOptimizerSettings {
-                cli_tools: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(managed_cli_instructions(dir.path(), "claude-code").is_none());
-        assert!(managed_cli_instructions(dir.path(), "codex").is_some());
-    }
-
-    #[test]
-    fn small_cache_heat_tracks_expiry_and_warming() {
-        let settings = AgentOptimizerSettings::default();
-        let at = 1_000_000.;
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
-        let mut sample = cache_sample(at, None);
-        sample.tokens.input = Some(1_000.);
-        sample.tokens.cache_read_input = Some(20_000.);
-        sample.tokens.cache_creation_input = None;
-        guard.observe_usage(Some(sample), Some(21_000), Some(1), false);
-        let soon = at + 270_000.;
-        assert!(
-            guard
-                .card_cache_heat(soon, &settings)
-                .unwrap()
-                .expiring_soon
-        );
-        assert!(guard.can_warm_cache(soon));
-        let cold = guard.card_cache_heat(at + 300_000., &settings).unwrap();
-        assert_eq!(cold.cold_since_ms, Some(1_300_000));
-        assert_eq!(cold.drop_reason, CacheDropReason::Expired);
-        assert!(!guard.can_warm_cache(at + 300_000.));
-    }
-
-    #[test]
-    fn large_cache_heat_uses_distinct_requests_and_explains_drops() {
-        let settings = AgentOptimizerSettings::default();
-        let at = 1_000_000.;
-        let mut guard = SessionContextGuard::new(HudProvider::ClaudeCode);
-        let mut sample = cache_sample(at, None);
-        sample.tokens.input = Some(70_000.);
-        sample.tokens.cache_read_input = Some(10_000.);
-        guard.observe_usage(Some(sample), Some(LARGE_CONTEXT_TOKENS - 1), Some(1), false);
-        guard.observe_usage(Some(sample), Some(LARGE_CONTEXT_TOKENS), Some(1), false);
-        assert!(guard.card_cache_heat(at, &settings).is_some());
-
-        sample.observed_at_ms = Some(at + 1_000.);
-        guard.observe_usage(Some(sample), Some(104_000), Some(1), false);
-        sample.tokens.output = Some(4_000.);
-        guard.observe_usage(Some(sample), Some(104_000), Some(1), false);
-        let cache = guard.compute_cache_status(at + 1_000.).unwrap();
-        assert_eq!(cache.consecutive_low_hits, 1);
-        assert_eq!(cache.new_input_tokens, Some(90_000));
-        assert_eq!(cache.saved_read_percent, Some(10.));
-
-        sample.observed_at_ms = Some(at + 2_000.);
-        guard.observe_usage(Some(sample), Some(104_000), Some(1), false);
-        let cache = guard.compute_cache_status(at + 2_000.).unwrap();
-        assert_eq!(cache.drop_reason, CacheDropReason::PrefixAnomaly);
-        assert_eq!(cache.consecutive_low_hits, 2);
-
-        sample.observed_at_ms = Some(at + 3_000.);
-        guard.observe_usage(Some(sample), Some(104_000), Some(2), false);
-        assert_eq!(
-            guard.compute_cache_status(at + 3_000.).unwrap().drop_reason,
-            CacheDropReason::ModelOrAccountSwitched
-        );
-        let cold = guard.compute_cache_status(at + 305_000.).unwrap();
-        assert_eq!(cold.drop_reason, CacheDropReason::Expired);
-        assert_eq!(cold.expired_ago_sec, Some(302));
-        assert_eq!(cold.cold_since_ms, Some(1_303_000));
-
-        sample.observed_at_ms = Some(at + 306_000.);
-        guard.observe_usage(Some(sample), Some(104_000), Some(2), false);
-        let cache = guard.compute_cache_status(at + 306_000.).unwrap();
-        assert!(cache.warm);
-        assert_eq!(cache.drop_reason, CacheDropReason::Expired);
-        assert_eq!(cache.expired_ago_sec, Some(303));
-    }
 }

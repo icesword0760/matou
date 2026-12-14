@@ -19,12 +19,10 @@ use gpui::{prelude::*, *};
 use matou_native_core::claude_role_budget::{
     CLAUDE_ROLE_LABELS as ROLE_LABELS, CLAUDE_ROLES as ROLES,
 };
-use matou_native_core::context_optimizer_config::ContextOptimizerConfig;
 use matou_native_core::dispatch_roles::DispatchRolesStore;
 use matou_native_core::model_windows::{catalog_model_metadata, without_context_suffix};
 use matou_native_core::session_graph::CardSortMode;
 use matou_native_core::sessions::{InterfaceLocale, LocalePreference};
-use matou_native_desktop::context_optimizer_settings::ContextOptimizerSettingsPanel;
 use matou_native_desktop::dispatch_roles_panel::DispatchRolesPanel;
 use matou_native_desktop::notification_sound::{BUILTIN_SOUNDS, ImportSoundError, SoundSnapshot};
 use matou_native_desktop::provider_brand::{PROVIDER_LOGO_SIZE, ProviderBrand, ProviderLogoSize};
@@ -1336,7 +1334,6 @@ pub(crate) enum SettingsPage {
     Appearance,
     Dispatch,
     Diagnostics,
-    ContextOptimizer,
     Memory,
     SessionCards,
     Notifications,
@@ -1354,7 +1351,6 @@ impl SettingsPage {
             Self::Notifications => locale.text("通知", "Notifications"),
             Self::Diagnostics => locale.text("诊断", "Diagnostics"),
             Self::Memory => locale.text("记忆", "Memory"),
-            Self::ContextOptimizer => locale.text("上下文优化", "Context optimizer"),
             Self::Feedback => locale.text("反馈", "Feedback"),
         }
     }
@@ -1386,10 +1382,6 @@ impl SettingsPage {
                 "Check local agents, the runtime environment, and account status.",
             ),
             Self::Memory => locale.text("长期项目知识的跨 Agent 共享范围与开场摘要","Cross-agent sharing and opening summaries for this project"),
-            Self::ContextOptimizer => locale.text(
-                "让 AI 少读废话、少花额度。默认已经按推荐配置好。",
-                "Help AI read less and use less quota. The recommended settings are already in place.",
-            ),
             Self::Feedback => locale.text(
                 "加入 QQ 交流群，反馈问题或提出建议。",
                 "Join the QQ group to report problems or share suggestions.",
@@ -1403,12 +1395,11 @@ impl SettingsPage {
             Self::Language => 1,
             Self::Dispatch => 2,
             Self::Diagnostics => 3,
-            Self::ContextOptimizer => 4,
-            Self::SessionCards => 5,
-            Self::Notifications => 6,
-            Self::Appearance => 7,
-            Self::Feedback => 8,
-            Self::Memory => 9,
+            Self::SessionCards => 4,
+            Self::Notifications => 5,
+            Self::Appearance => 6,
+            Self::Feedback => 7,
+            Self::Memory => 8,
         }
     }
 }
@@ -1417,7 +1408,6 @@ fn visible_settings_pages() -> &'static [SettingsPage] {
     &[
         SettingsPage::ClaudeCode,
         SettingsPage::Dispatch,
-        SettingsPage::ContextOptimizer,
         SettingsPage::Memory,
         SettingsPage::Appearance,
         SettingsPage::Language,
@@ -1947,7 +1937,6 @@ mod navigation_tests {
             [
                 SettingsPage::ClaudeCode,
                 SettingsPage::Dispatch,
-                SettingsPage::ContextOptimizer,
                 SettingsPage::Memory,
                 SettingsPage::Appearance,
                 SettingsPage::Language,
@@ -2987,7 +2976,6 @@ impl EventEmitter<SettingsShellEvent> for SettingsShell {}
 
 static NEXT_TIME_ZONE_REQUEST: AtomicU64 = AtomicU64::new(1);
 static NEXT_DIAGNOSTIC_REQUEST: AtomicU64 = AtomicU64::new(1);
-const CONTEXT_OPTIMIZER_STATS_RESULT: &str = "contextOptimizerStatsResult";
 
 #[derive(Default)]
 struct RuntimeDiagnostic {
@@ -3023,13 +3011,12 @@ pub struct SettingsShell {
     memory: Option<Entity<project_memory_ui::Panel>>,
     dispatch_panel: Option<Result<Entity<DispatchRolesPanel>, String>>,
     dispatch_roles_store: Option<Rc<DispatchRolesStore>>,
-    context_optimizer_config: Option<Rc<ContextOptimizerConfig>>,
-    context_optimizer_panel: Option<Result<Entity<ContextOptimizerSettingsPanel>, String>>,
+    data_root: Option<std::path::PathBuf>,
     skin: Arc<ResolvedSkin>,
     pub(crate) appearance: SkinSettings,
     keyboard_focus: bool,
     scroll: ScrollHandle,
-    nav_focus: [FocusHandle; 10],
+    nav_focus: [FocusHandle; 9],
     card_sort_mode: CardSortMode,
     card_sort_focus: [FocusHandle; 3],
     feedback_copied: bool,
@@ -3104,10 +3091,7 @@ impl SettingsShell {
             memory_projects: Vec::new(),
             dispatch_panel: None,
             dispatch_roles_store: None,
-            context_optimizer_config: std::env::var_os("MATOU_DATA_ROOT")
-                .map(std::path::PathBuf::from)
-                .map(|root| Rc::new(ContextOptimizerConfig::for_data_root(root))),
-            context_optimizer_panel: None,
+            data_root: std::env::var_os("MATOU_DATA_ROOT").map(std::path::PathBuf::from),
             skin: resolve_builtin_skin(AppTheme::Light, 0),
             appearance: SkinSettings::new(cx),
             keyboard_focus: false,
@@ -4702,77 +4686,7 @@ impl SettingsShell {
             self.dispatch_roles_store = dispatch_store;
             self.dispatch_panel = None;
         }
-        self.context_optimizer_config =
-            data_root.map(|root| Rc::new(ContextOptimizerConfig::for_data_root(root)));
-        self.context_optimizer_panel = None;
-    }
-
-    fn load_context_optimizer(&mut self, cx: &mut Context<Self>) {
-        let locale = self.locale;
-        let skin = self.skin.clone();
-        self.context_optimizer_panel = Some(
-            self.context_optimizer_config
-                .clone()
-                .ok_or_else(|| {
-                    locale
-                        .text("未能定位数据目录", "Data root unavailable")
-                        .to_owned()
-                })
-                .and_then(|config| {
-                    let panel = ContextOptimizerSettingsPanel::new(
-                        config,
-                        locale,
-                        skin,
-                        self.scroll.clone(),
-                        cx,
-                    )?;
-                    Ok(cx.new(|_| panel))
-                }),
-        );
-        if matches!(self.context_optimizer_panel, Some(Ok(_))) {
-            self.request_context_optimizer_stats(cx);
-        }
-        cx.notify();
-    }
-
-    fn request_context_optimizer_stats(&mut self, cx: &mut Context<Self>) {
-        self.request_runtime_diagnostic(CONTEXT_OPTIMIZER_STATS_RESULT, |request_id| {
-            Command::GetContextOptimizerStats { request_id }
-        });
-        let Some(pending) = self.runtime_diagnostics[CONTEXT_OPTIMIZER_STATS_RESULT].pending else {
-            return;
-        };
-        let timer = cx.background_executor().timer(Duration::from_secs(10));
-        cx.spawn(async move |shell, cx| {
-            timer.await;
-            let _ = shell.update(cx, |shell, _| {
-                if let Some(request) = shell
-                    .runtime_diagnostics
-                    .get_mut(CONTEXT_OPTIMIZER_STATS_RESULT)
-                    && request.pending == Some(pending)
-                {
-                    // A new panel starts empty, so expiry simply drops the request.
-                    request.pending = None;
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn context_optimizer_content(&mut self, cx: &mut Context<Self>) -> Div {
-        if self.context_optimizer_panel.is_none() {
-            self.load_context_optimizer(cx);
-        }
-        match self.context_optimizer_panel.as_ref() {
-            Some(Ok(panel)) => div().w_full().child(panel.clone()),
-            Some(Err(err)) => div()
-                .w_full()
-                .py(px(12.))
-                .text_size(px(11.5))
-                .text_color(rgba(self.skin.palette.settings.language_error))
-                .child(err.clone()),
-            None => div(),
-        }
+        self.data_root = data_root;
     }
 
     pub(crate) fn set_skin(&mut self, skin: Arc<ResolvedSkin>, cx: &mut Context<Self>) {
@@ -4780,9 +4694,6 @@ impl SettingsShell {
             return;
         }
         self.skin = skin;
-        if let Some(Ok(panel)) = &self.context_optimizer_panel {
-            panel.update(cx, |panel, cx| panel.set_skin(self.skin.clone(), cx));
-        }
         cx.notify();
     }
 
@@ -4925,9 +4836,6 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) {
         self.configure_locale(preference, locale, false);
-        if let Some(Ok(panel)) = &self.context_optimizer_panel {
-            panel.update(cx, |panel, cx| panel.set_locale(locale, cx));
-        }
         self.language_block.error = LanguageZoneError::None;
         self.forced_locale = (from_this_view
             && preference != LocalePreference::System
@@ -5973,9 +5881,6 @@ impl SettingsShell {
                     self.refresh_agent_diagnostics(cx);
                 }
             }
-            SettingsPage::ContextOptimizer => {
-                self.load_context_optimizer(cx);
-            }
         }
         let focus = self.nav_focus[page.index()].clone();
         window.focus(&focus);
@@ -6162,20 +6067,6 @@ impl SettingsShell {
     #[allow(dead_code)]
     pub(crate) fn probe_card_sort_focus(&self, index: usize, window: &mut Window) {
         window.focus(&self.card_sort_focus[index]);
-    }
-
-    #[cfg(debug_assertions)]
-    #[allow(dead_code)]
-    pub(crate) fn probe_context_optimizer<'a>(
-        &self,
-        cx: &'a App,
-    ) -> &'a ContextOptimizerSettingsPanel {
-        self.context_optimizer_panel
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .read(cx)
     }
 
     #[cfg(debug_assertions)]
@@ -6668,9 +6559,6 @@ impl SettingsShell {
                 SettingsPage::Memory => row
                     .child(icon("layers", 15., icon_color))
                     .child(page.title(self.locale)),
-                SettingsPage::ContextOptimizer => row
-                    .child(icon("layers", 15., icon_color))
-                    .child(page.title(self.locale)),
                 SettingsPage::Appearance => row.child(icon("palette", 15., icon_color)).child(
                     div()
                         .min_w_0()
@@ -6704,7 +6592,7 @@ impl SettingsShell {
                     .child(page.title(self.locale)),
             };
             nav = nav.child(row);
-            if page == SettingsPage::ContextOptimizer {
+            if page == SettingsPage::Memory {
                 nav = nav.child(nav_section_label(
                     self.locale.text("通用", "General"),
                     palette.workspace.muted,
@@ -6870,10 +6758,6 @@ impl SettingsShell {
             SettingsPage::Notifications => body = body.child(self.notifications_content(cx)),
             SettingsPage::Diagnostics => {
                 let content = self.diagnostics_content(cx);
-                body = body.child(content);
-            }
-            SettingsPage::ContextOptimizer => {
-                let content = self.context_optimizer_content(cx);
                 body = body.child(content);
             }
             SettingsPage::Memory => {
@@ -7835,10 +7719,9 @@ impl SettingsShell {
 
     fn browser_preference_switch(&self, cx: &mut Context<Self>) -> Div {
         use matou_native_runtime::browser_integration;
-        let Some(root) = self.context_optimizer_config.as_ref()
-            .and_then(|config| config.path().parent())
-        else { return div() };
-        let root = root.to_owned();
+        let Some(root) = self.data_root.clone() else {
+            return div();
+        };
         let enabled = browser_integration::prefers_controlled_browser(&root);
         let installed =
             std::path::Path::new(browser_integration::DEFAULT_BROWSER_EXECUTABLE).is_file();
@@ -8032,17 +7915,6 @@ impl SettingsShell {
             return;
         }
         diagnostic.pending = None;
-        if key == CONTEXT_OPTIMIZER_STATS_RESULT {
-            if let Some(Ok(panel)) = &self.context_optimizer_panel {
-                let result = if reply["error"].is_null() {
-                    &reply["result"]
-                } else {
-                    &Value::Null
-                };
-                panel.update(cx, |panel, cx| panel.set_savings(result, cx));
-            }
-            return;
-        }
         diagnostic.result = Some(if let Some(error) = reply["error"].as_str() {
             Err(if reply["code"] == "STORAGE_READ_ONLY" {
                 self.locale

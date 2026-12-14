@@ -1177,3 +1177,104 @@ fn disabled_and_nested_dispatch_stop_before_any_cli_probe_or_turn_write() {
     assert!(!fixture.runs.join("blocked").exists());
     assert_eq!(fixture.state("prior"), before);
 }
+
+#[test]
+fn start_and_send_forward_images_to_codex_and_clear_on_next_turn() {
+    let fixture = Fixture::new(
+        r#"
+if [ "$1" = debug ]; then
+  printf '%s\n' '{"models":[{"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"high"}]}]}'
+  exit 0
+fi
+round=1
+if [ -f round.count ]; then round=$(($(/bin/cat round.count) + 1)); fi
+printf '%s' "$round" > round.count
+printf '%s\n' "$@" > "argv-$round.txt"
+/bin/cat > "prompt-$round.txt"
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out=$1; fi
+  shift
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"img-thread-1"}'
+printf '第 %s 轮完成\n' "$round" > "$out"
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+    );
+    let img_dir = fixture.base.join("参考 截图");
+    fs::create_dir_all(&img_dir).unwrap();
+    let img1 = img_dir.join("shot-1.png");
+    let img2 = img_dir.join("shot-2.png");
+    let img3 = img_dir.join("shot-3.png");
+    for img in [&img1, &img2, &img3] {
+        fs::write(img, b"fake-png-bytes").unwrap();
+    }
+
+    // Reject missing image before creating state.json.
+    let bad = fixture
+        .start("图-失败", &["--image", "/nonexistent/missing.png"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(!fixture.runs.join("图-失败/state.json").exists());
+
+    // Turn 1: two images passed on start.
+    check(
+        fixture
+            .start(
+                "图-透传",
+                &[
+                    "--model",
+                    "gpt-6.2-sol",
+                    "--image",
+                    img1.to_str().unwrap(),
+                    "--image",
+                    img2.to_str().unwrap(),
+                ],
+            )
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv1 = read(fixture.cwd.join("argv-1.txt"));
+    let prompt1 = read(fixture.cwd.join("prompt-1.txt"));
+    assert!(argv1.contains(&format!("-i\n{}", img1.canonicalize().unwrap().display())), "{argv1}");
+    assert!(argv1.contains(&format!("-i\n{}", img2.canonicalize().unwrap().display())), "{argv1}");
+    assert!(argv1.contains(&format!("--add-dir\n{}", img_dir.canonicalize().unwrap().display())), "{argv1}");
+    assert!(prompt1.contains("## 本轮附图"), "{prompt1}");
+    assert!(prompt1.contains("shot-1.png") && prompt1.contains("shot-2.png"), "{prompt1}");
+    let state1 = fixture.state("图-透传");
+    assert_eq!(state1["turns"][0]["images"].as_array().unwrap().len(), 2);
+
+    // Turn 2: send with a single new image (must place -i after resume, before thread_id).
+    check(
+        fixture
+            .command()
+            .args(["send", "图-透传", "--message"])
+            .arg(&fixture.brief)
+            .args(["--image", img3.to_str().unwrap()])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv2 = read(fixture.cwd.join("argv-2.txt"));
+    let img3_real = img3.canonicalize().unwrap();
+    let expected_resume_seq = format!("resume\n-i\n{}\nimg-thread-1\n-", img3_real.display());
+    assert!(argv2.contains(&expected_resume_seq), "{argv2}");
+    assert!(!argv2.contains("shot-1.png"), "{argv2}");
+
+    // Turn 3: send without --image must NOT resend previous images.
+    check(
+        fixture
+            .command()
+            .args(["send", "图-透传", "--message"])
+            .arg(&fixture.brief)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let argv3 = read(fixture.cwd.join("argv-3.txt"));
+    let prompt3 = read(fixture.cwd.join("prompt-3.txt"));
+    assert!(!argv3.contains("\n-i\n"), "{argv3}");
+    assert!(!prompt3.contains("## 本轮附图"), "{prompt3}");
+}

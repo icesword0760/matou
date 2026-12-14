@@ -1,22 +1,9 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::{LazyLock, mpsc},
-};
+use std::{path::Path, sync::LazyLock};
 
-use matou_native_core::git_repo::{git_command, git_status_porcelain};
 use regex::Regex;
-
 use serde_json::Value;
 
-use super::{redact_secrets, store::ContextGuardStore};
-
-const LOG_LIMIT: usize = 10;
-
-#[derive(Debug, Default)]
-pub(crate) struct GitSnapshot {
-    pub modified_files: Vec<String>,
-    pub branch: Option<String>,
-}
+use super::redact_secrets;
 
 pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
     let mut text = text.to_owned();
@@ -37,61 +24,6 @@ pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
     CREDENTIALS
         .replace_all(&redact_secrets(&text), "${1}[REDACTED]")
         .into_owned()
-}
-
-pub(crate) fn start_git_snapshot_detailed(
-    cwd: PathBuf,
-) -> std::io::Result<mpsc::Receiver<GitSnapshot>> {
-    let (send, receive) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("context-handoff-git".into())
-        .spawn(move || {
-            let _ = send.send(git_snapshot(&cwd));
-        })?;
-    Ok(receive)
-}
-
-fn git_snapshot(cwd: &Path) -> GitSnapshot {
-    let Ok(status) = git_status_porcelain(cwd) else {
-        return GitSnapshot::default();
-    };
-    let repo_root = git_command(cwd)
-        .ok()
-        .and_then(|mut command| command.args(["rev-parse", "--show-toplevel"]).output().ok())
-        .filter(|output| output.status.success())
-        .map(|output| {
-            PathBuf::from(
-                String::from_utf8_lossy(&output.stdout)
-                    .trim_end_matches('\n')
-                    .trim_end_matches('\r'),
-            )
-        });
-    let repo_root = repo_root.as_deref().unwrap_or(cwd);
-    let mut entries = status.split(|byte| *byte == 0);
-    let mut files = Vec::new();
-    while let Some(entry) = entries.next().filter(|entry| entry.len() > 3) {
-        for path in std::iter::once(&entry[3..]).chain(
-            entry[..2]
-                .iter()
-                .any(|flag| matches!(flag, b'R' | b'C'))
-                .then(|| entries.next())
-                .flatten(),
-        ) {
-            let path = String::from_utf8_lossy(path);
-            let absolute = repo_root.join(path.as_ref());
-            files.push(display_path(cwd, &absolute));
-        }
-    }
-    let branch = git_command(cwd)
-        .ok()
-        .and_then(|mut command| command.args(["branch", "--show-current"]).output().ok())
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|branch| !branch.is_empty());
-    GitSnapshot {
-        modified_files: files,
-        branch,
-    }
 }
 
 pub(crate) fn display_path(cwd: &Path, path: &Path) -> String {
@@ -158,33 +90,10 @@ pub(crate) fn write_targets(name: &str, input: &Value) -> Vec<String> {
     targets
 }
 
-pub(crate) fn recent_log_ids(root: &Path, session: &str) -> Vec<String> {
-    ContextGuardStore::open(root)
-        .and_then(|store| store.list_session_logs(session, 50))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|log| log.tool_name != "mt-ctx-index")
-        .take(LOG_LIMIT)
-        .map(|log| log.id)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Result;
     use serde_json::json;
-
-    #[test]
-    fn recent_log_ids_are_session_scoped() -> Result<()> {
-        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-        let store = ContextGuardStore::open(root.path())?;
-        let source = store.save_log("owner", "Bash", "cargo test", "output")?;
-        store.save_log("other", "Bash", "echo other", "other card")?;
-        assert_eq!(recent_log_ids(root.path(), "owner"), [source.id]);
-        assert!(recent_log_ids(root.path(), "other").len() == 1);
-        Ok(())
-    }
 
     #[test]
     fn patch_targets_match_written_files_without_taking_context_lines() {

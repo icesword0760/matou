@@ -42,10 +42,10 @@ use crate::{
     codex_launch::{self, CodexLaunch},
     codex_permissions,
     codex_resume::{self, Resume as CodexResume},
-    context_guard::{HandoffBrief, HandoffContentMode, store::get_saved_stats},
     dsh_catalog::{self, DshSessionCatalog},
     egress_probe::{self, EgressMonitor, EgressSample, Family, LiveEgressSampler, RuleMode},
     environment_runtime::{self, EnvironmentTarget, WorktreeExpectation},
+    handoff::{HandoffBrief, HandoffContentMode},
     history_worker::{HistoryReply, HistoryRequest, HistoryWorker},
     host_control::{ControlServer, RescueDelivery, RescuePrompt},
     owner::{
@@ -1104,9 +1104,6 @@ pub enum Command {
     GetAccountSummary {
         request_id: u64,
     },
-    GetContextOptimizerStats {
-        request_id: u64,
-    },
     GetAgentHud {
         request_id: u64,
         session_id: String,
@@ -1166,10 +1163,6 @@ pub enum Command {
         operation_id: Option<String>,
         #[serde(default)]
         origin_canvas_id: Option<String>,
-    },
-    WarmSessionCache {
-        request_id: u64,
-        session_id: String,
     },
     ForkSession {
         scene_id: String,
@@ -1401,7 +1394,6 @@ impl StoragePhase {
                 | Command::EvaluateExternalLink { .. }
                 | Command::GetUpdateStatus { .. }
                 | Command::GetAccountSummary { .. }
-                | Command::GetContextOptimizerStats { .. }
                 | Command::GetAgentHud { .. }
                 | Command::GetSessionHandoffBrief { .. }
                 | Command::GetSessionHandoffPreview { .. }
@@ -2792,11 +2784,6 @@ impl RuntimeWiring {
                 *request_id,
                 account_summary(data_root),
             ),
-            Command::GetContextOptimizerStats { request_id } => (
-                "contextOptimizerStatsResult",
-                *request_id,
-                Ok(json!(get_saved_stats(data_root, SystemTime::now()))),
-            ),
             Command::GetAgentHud {
                 request_id,
                 session_id,
@@ -2821,7 +2808,7 @@ impl RuntimeWiring {
                 *request_id,
                 owner.map_or_else(
                     || {
-                        Ok(json!(crate::context_guard::HandoffCapabilities::for_path(
+                        Ok(json!(crate::handoff::HandoffCapabilities::for_path(
                             None
                         )))
                     },
@@ -4257,9 +4244,6 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         | Command::SubmitHandoffPreview { request_id, .. } => {
             Some(("rescueSessionWithHandoffResult", *request_id))
         }
-        Command::WarmSessionCache { request_id, .. } => {
-            Some(("warmSessionCacheResult", *request_id))
-        }
         Command::LoadDshSession { request_id, .. } => Some(("dshSessionLoadResult", *request_id)),
         Command::LoadAntigravitySession { request_id, .. } => {
             Some(("antigravitySessionLoadResult", *request_id))
@@ -4310,7 +4294,6 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         | Command::GetClaudeRoleAssignments { request_id }
         | Command::GetClaudeModelPreferences { request_id }
         | Command::GetTimeZoneSettings { request_id }
-        | Command::GetContextOptimizerStats { request_id }
         | Command::SetTimeZoneSettings { request_id, .. }
         | Command::SetCardDynamicSort { request_id, .. }
         | Command::SetClaudeRoleAssignments { request_id, .. }
@@ -5359,7 +5342,6 @@ fn run_writable_domain(
     let mut catalog_load_errors = Vec::new();
     let mut tasks_dirty = false;
     let mut rescues = HashMap::<u64, PendingRescue>::new();
-    let (warm_completed, warm_results) = mpsc::channel();
     if recovery_request.is_some() {
         // Reject commands already on the wire during the recovered bootstrap.
         // Neither a second action nor ordinary writes join the new workspace.
@@ -6412,24 +6394,6 @@ fn run_writable_domain(
                 continue;
             }
             if wiring.dispatch_live_update(&command, &data_root, send) {
-                continue;
-            }
-            if let Command::WarmSessionCache {
-                request_id,
-                session_id,
-            } = &command
-            {
-                let request = *request_id;
-                let session = session_id.clone();
-                let completed = warm_completed.clone();
-                if let Err(error) = owner.warm_session_cache(session_id, move |run, result| {
-                    let _ = completed.send((request, session, run, result));
-                }) {
-                    let reply = wiring_result("warmSessionCacheResult", request, Err(error));
-                    let projection =
-                        active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
-                    send.send_blocking(with_graph_projection(reply, projection))?;
-                }
                 continue;
             }
             if let Some(request) = HandoffSubmission::from_command(&command, &data_root) {
@@ -8791,7 +8755,6 @@ fn run_writable_domain(
                 | Command::InstallUpdate { .. }
                 | Command::RunRetentionCleanup { .. }
                 | Command::GetAccountSummary { .. }
-                | Command::GetContextOptimizerStats { .. }
                 | Command::GetClaudeAccounts { .. }
                 | Command::ClaudeAccountCommand { .. }
                 | Command::GetAgentHud { .. }
@@ -8799,8 +8762,7 @@ fn run_writable_domain(
                 | Command::GetSessionHandoffPreview { .. }
                 | Command::GetHandoffCapabilities { .. }
                 | Command::SubmitHandoffPreview { .. }
-                | Command::RescueSessionWithHandoff { .. }
-                | Command::WarmSessionCache { .. } => {
+                | Command::RescueSessionWithHandoff { .. } => {
                     unreachable!("Runtime wiring command handled above")
                 }
                 #[cfg(all(test, target_os = "macos"))]
@@ -9625,17 +9587,6 @@ fn run_writable_domain(
             };
             permission_results.push(permission_result(&id, &change.mode, error));
             graph_dirty = true;
-        }
-        for (request, session, run, result) in warm_results.try_iter() {
-            if owner.finish_session_cache_warm(&session, &run) {
-                let result = result.map(|outcome| json!(outcome));
-                let reply = wiring_result("warmSessionCacheResult", request, result);
-                let projection =
-                    active_graph(owner, scene_id.as_deref(), window_id, &startup_deferred)?;
-                send.send_blocking(with_graph_projection(reply, projection))?;
-                // Detached and other subscribed windows may need the new heat as well.
-                graph_dirty = true;
-            }
         }
         while let Ok((request_id, key, brief)) = handoff_previews_receive.try_recv() {
             if latest_handoff_requests.get(&key.session_id) != Some(&request_id) {
@@ -14057,42 +14008,6 @@ pub(crate) fn start_handoff_submission(
         brief_id: brief.brief_id,
         native_resume: false,
     }))
-}
-
-#[cfg(all(test, unix))]
-pub(crate) fn start_context_rescue(
-    owner: &mut ShellOwner,
-    data_root: &Path,
-    generation: &str,
-    window_id: &str,
-    request_id: u64,
-    source: &str,
-    target_kind: Option<&str>,
-    supplement: Option<&str>,
-) -> Result<Option<(Value, RescuePrompt, HandoffSource)>> {
-    let request = HandoffSubmission {
-        request_id,
-        key: HandoffPreviewKey::new(
-            source,
-            target_kind,
-            supplement,
-            HandoffContentMode::Brief,
-            data_root,
-        ),
-        brief_id: None,
-        operation_id: None,
-        origin_canvas_id: None,
-        resume_native: false,
-        native_supplement: None,
-    };
-    match start_handoff_submission(owner, &request, generation, window_id, None)? {
-        RescueStart::Pending(pending) => Ok(Some((
-            pending.created,
-            pending.prompt,
-            pending.source.expect("rescue source"),
-        ))),
-        RescueStart::Reply(_) => Ok(None),
-    }
 }
 
 fn navigate(
