@@ -549,13 +549,11 @@ impl RunHook {
         let requested = explicit
             .then(|| payload["requested_model"].as_str())
             .flatten();
+        let accepted = !explicit
+            || (matches!(payload["source"].as_str(), Some("picker" | "command"))
+                && requested != Some("opusplan"));
         if explicit {
             self.claude_has_model_switch_hook = true;
-            if !matches!(payload["source"].as_str(), Some("picker" | "command"))
-                || requested == Some("opusplan")
-            {
-                return false;
-            }
         } else if self.claude_has_model_switch_hook || self.launch_metadata["model"] == "opusplan" {
             return self.pending_claude_model.is_some();
         }
@@ -593,13 +591,18 @@ impl RunHook {
         let Some(selection) = selection else {
             return false;
         };
-        if !explicit {
-            let previous = self
-                .claude_model_statusline
-                .replace((selector.into(), selection.clone()));
-            if previous.is_none_or(|(_, previous)| previous == selection) {
-                return self.pending_claude_model.is_some();
-            }
+        // Track the live selector from both the status line and the explicit
+        // switch event. Newer CLIs stop reporting model changes through the
+        // status line once PostModelSwitch is installed, so leaving this to
+        // the status-line fallback alone would keep the previous tier forever.
+        let previous = self
+            .claude_model_statusline
+            .replace((selector.into(), selection.clone()));
+        if !explicit && previous.is_none_or(|(_, previous)| previous == selection) {
+            return self.pending_claude_model.is_some();
+        }
+        if !accepted {
+            return false;
         }
         self.pending_claude_model = Some(selection);
         true
@@ -4787,7 +4790,6 @@ impl ShellOwner {
             || shell.retiring
             || shell.ended
             || shell.provider_startup_pending
-            || hook.claude_has_model_switch_hook
             || hook.context_session_ended
             || hook.claude_verified_start.as_deref() != Some(id)
             || hook.last_observation.as_ref()?.identity.as_deref()? != id
@@ -7540,8 +7542,13 @@ impl ShellOwner {
                         .and_then(|id| shell.gateway.as_ref()?.managed_role(id))
                         .and_then(|_| claude_status_usage(&payload));
                 }
-                let save_selection = hook.profile == LaunchProfile::ClaudeCode
-                    && hook.main_claude_model_payload(identity, &payload)
+                let main_payload = hook.profile == LaunchProfile::ClaudeCode
+                    && hook.main_claude_model_payload(identity, &payload);
+                let previous_selector = hook
+                    .claude_model_statusline
+                    .as_ref()
+                    .map(|(selector, _)| selector.clone());
+                let save_selection = main_payload
                     && hook.observe_claude_model(&observation, &payload, shell.gateway.as_ref());
                 if observation.statusline {
                     if let Some(data) = payload.as_object_mut() {
@@ -7551,6 +7558,21 @@ impl ShellOwner {
                     hook.remember_claude_transcript(&payload);
                     hook.hud.ingest_provider(&payload, now() as f64);
                     hook.sync_gateway_context();
+                } else if main_payload
+                    && previous_selector
+                        != hook
+                            .claude_model_statusline
+                            .as_ref()
+                            .map(|(selector, _)| selector.clone())
+                {
+                    // PostModelSwitch carries no status line. Apply its model
+                    // to the HUD immediately instead of waiting for the next
+                    // status line, which may not arrive while the card is idle.
+                    if let Some(model) = observation.model.as_deref() {
+                        hook.hud
+                            .ingest_provider(&json!({"model":{"id":model}}), now() as f64);
+                        hook.sync_gateway_context();
+                    }
                 }
                 if save_selection && let Some(selected) = hook.pending_claude_model.as_ref() {
                     let id = (self.next_id)();

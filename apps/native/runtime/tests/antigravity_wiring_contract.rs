@@ -3662,6 +3662,182 @@ done
     cold.shutdown()
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_native_model_switch_updates_hud_and_keeps_footer_verification() -> Result<()> {
+    const ID: &str = "a1b2c3d4-1111-4222-8333-444455556666";
+    let mut f = Fixture::new()?;
+    let data = tempfile::tempdir()?;
+    f.data = data.path().to_owned();
+    let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
+    let add = |name: &str, port: u16, model: &str| -> Result<AgentTarget> {
+        let row = store.upsert(&json!({
+            "cli": "claude-code", "name": name, "apiKey": format!("fixture-{port}"),
+            "endpoint": format!("http://127.0.0.1:{port}"), "model": model,
+            "modelMapping": {"opus": model, "fable": model, "sonnet": model, "haiku": model},
+            "modelMetadata": [{"id": model, "contextWindow": 128000}],
+            "agentCatalogs": {"claude-code": {"protocol": "anthropic-messages",
+                "models": [{"id": model, "contextWindow": 128000}]}}
+        }))?;
+        Ok(AgentTarget {
+            source: "claude-code".into(),
+            provider_id: row["id"].as_str().unwrap().into(),
+            model: model.into(),
+        })
+    };
+    let one = add("First", 4322, "opus-model")?;
+    let two = add("Second", 4323, "sonnet-model")?;
+    store.set_active("claude-code", &one.provider_id)?;
+    let launch = || f.start_with_commands(&["MATOU_CLAUDE_COMMAND"]);
+    let mut seed = launch()?;
+    let (_, session) = ready(&seed)?;
+    seed.shutdown()?;
+    let db = rusqlite::Connection::open(f.data.join("matou.sqlite"))?;
+    let prefs = json!({
+        "contextWindows": {},
+        "compaction": {"mode": "follow", "effort": "follow"},
+        "claudeRoleAssignments": {
+            "opus": {"providerId": one.provider_id, "model": "opus-model", "effort": "high"},
+            "sonnet": {"providerId": two.provider_id, "model": "sonnet-model", "effort": "low"}
+        }
+    });
+    db.execute(
+        "INSERT OR REPLACE INTO preferences VALUES ('agent.modelPreferences', ?1, 1)",
+        [prefs.to_string()],
+    )?;
+    let projects = f.traces.join(".claude/projects").join(
+        f.cwd
+            .to_string_lossy()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-"),
+    );
+    fs::create_dir_all(&projects)?;
+    let transcript = projects.join(format!("{ID}.jsonl"));
+    fs::write(
+        &transcript,
+        ["user", "assistant"]
+            .map(|role| {
+                format!(
+                    "{}\n",
+                    json!({"sessionId":ID,"cwd":f.cwd,"type":role,
+                        "message":{"role":role,"content":"retained"}})
+                )
+            })
+            .concat(),
+    )?;
+    fs::write(
+        &f.executable,
+        format!(
+            r#"#!/bin/sh
+set -eu
+exec 2>>errors
+export TEST_RUNTIME='{}'
+test "$ANTHROPIC_API_KEY" = matou-local-role-gateway
+n=1
+while [ -e "$n.argv" ]; do n=$((n+1)); done
+printf '%s\0' "$@" > "$n.argv"
+echo "$MATOU_SESSION_ID" > "$n.card.tmp" && mv "$n.card.tmp" "$n.card"
+echo FIXTURE READY
+source=startup
+if [ "$n" -gt 1 ]; then source=resume; fi
+printf '{{"hook_event_name":"SessionStart","source":"%s","session_id":"{ID}","permission_mode":"default","cwd":"%s","transcript_path":"{}"}}' "$source" "$PWD" | "$TEST_RUNTIME" --hook claude-session-start >/dev/null
+echo "$MATOU_PROVIDER_HOOK_URL" > "$n.hook"
+exec /bin/sleep 60
+"#,
+            env!("CARGO_BIN_EXE_matou-native-runtime"),
+            transcript.display()
+        ),
+    )?;
+    let mut host = launch()?;
+    assert_eq!(ready(&host)?.1, session);
+    input(&host, &session, b"claude\r")?;
+    let hook = wait(|| {
+        Ok(fs::read_to_string(f.cwd.join("1.hook"))
+            .ok()
+            .filter(|s| s.ends_with('\n')))
+    })?;
+    let hook = hook.trim();
+    graph(&host, |g| {
+        g["providerIdentityEvents"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["providerSessionId"] == ID && row["result"] == "confirmed")
+        })
+    })?;
+    let status = |role: &str, model: &str| -> Value {
+        json!({
+            "session_id": ID, "version": "2.1.346", "cwd": f.cwd,
+            "transcript_path": transcript, "model": {"id": format!("matou-role/{role}")},
+            "context_window": {"context_window_size": 128000, "used_percentage": 20,
+                "current_usage": {"input_tokens": 80, "output_tokens": 5,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
+            "fixture_model": model
+        })
+    };
+    assert_eq!(
+        Run::post_to(hook, "?kind=statusline", status("opus", "opus-model"))?,
+        200
+    );
+    let mut request_id = 650;
+    send(
+        &host,
+        Command::InspectAgentModels {
+            request_id,
+            session_id: session.clone(),
+        },
+    )?;
+    let menu = model_result(&host, request_id, "menu")?;
+    assert!(menu["reason"].is_null(), "{menu}");
+    assert_eq!(menu["currentRole"], json!("opus"), "{menu}");
+    assert_eq!(menu["current"]["model"], json!("opus-model"), "{menu}");
+
+    assert_eq!(
+        Run::post_to(
+            hook,
+            "",
+            json!({
+                "hook_event_name": "PostModelSwitch", "source": "command",
+                "requested_model": "sonnet", "to_model": "matou-role/sonnet",
+                "session_id": ID, "cwd": f.cwd, "transcript_path": transcript
+            })
+        )?,
+        200
+    );
+    let binding = wait(|| {
+        let binding = matou_native_core::sessions::claude_binding(&db, &session)?;
+        Ok(binding
+            .filter(|b| b.metadata["assignedRole"] == "sonnet")
+            .map(|b| b.metadata))
+    })?;
+    assert_eq!(binding["providerConfigId"], json!(two.provider_id));
+    assert_eq!(binding["model"], json!("sonnet-model"));
+    assert!(binding["modelSelection"].is_null(), "{binding}");
+    request_id += 1;
+    send(
+        &host,
+        Command::GetAgentHud {
+            request_id,
+            session_id: session.clone(),
+            foreground: false,
+        },
+    )?;
+    let hud = graph(&host, |g| {
+        g["type"] == "agentHudResult" && g["requestId"] == request_id
+    })?;
+    assert_eq!(hud["result"]["hud"]["model"], json!("Mt-Sonnet/sonnet-model"));
+    request_id += 1;
+    send(
+        &host,
+        Command::InspectAgentModels {
+            request_id,
+            session_id: session.clone(),
+        },
+    )?;
+    let menu = model_result(&host, request_id, "menu")?;
+    assert!(menu["reason"].is_null(), "{menu}");
+    assert_eq!(menu["currentRole"], json!("sonnet"), "{menu}");
+    assert_eq!(menu["current"]["model"], json!("sonnet-model"), "{menu}");
+    host.shutdown()
+}
+
 const LEGACY_MODEL: &str = "gemini-4-neon-low";
 
 fn subscription_routes(f: &Fixture) -> Result<Routes> {

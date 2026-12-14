@@ -34,7 +34,12 @@ impl Fixture {
     fn new() -> Result<Self> {
         // The host uses a Unix socket beneath this root. Deep worktree paths
         // can exceed SUN_LEN even before the fixture appends its data folder.
-        let root = tempfile::tempdir_in("/tmp")?;
+        // Prefer the canonical short directory so card cwd comparisons agree.
+        let base = ["/private/tmp", "/tmp"]
+            .into_iter()
+            .find(|path| Path::new(path).is_dir())
+            .context("No short temporary directory")?;
+        let root = tempfile::tempdir_in(base)?;
         let router = root.path().join("router-fixture");
         fs::write(&router, include_str!("../fixtures/subscription-router.py"))?;
         fs::set_permissions(&router, fs::Permissions::from_mode(0o700))?;
@@ -1604,6 +1609,12 @@ fn claude_model_switch_back_to_a_tier_follows_allocation_on_live_and_restored_ru
         host.event(deadline, true)?;
     }
     let pinned = binding()?.metadata;
+    // The explicit switch event is the only observation of the new model until
+    // the next status line. The HUD must not stay on the previous tier.
+    assert_eq!(
+        read_restored_hud_model(&mut host, &initial, 79)?,
+        json!("Mt-Fable/agy-extra")
+    );
     pick(Some("fable"), "matou-role/haiku")?;
     pick(Some("fable"), alias)?;
     for event in ["UserPromptSubmit", "Stop"] {
