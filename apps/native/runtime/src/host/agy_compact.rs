@@ -1,10 +1,7 @@
 //! A one-shot print process owns the conversation only between two PTYs.
 //! Neither its stdout (which may contain history) nor the environment is logged.
 use super::*;
-use std::{
-    io::{BufRead, Read},
-    process::{Command as Process, Stdio},
-};
+use std::{io::BufRead, process::Command as Process};
 
 pub(super) struct Job {
     pub plan: antigravity_launch::LaunchPlan,
@@ -31,8 +28,8 @@ impl Job {
             }
         }
         let model = &target.model;
-        let mut child = Process::new(&self.plan.executable)
-            .args(&self.plan.argv)
+        let mut cmd = Process::new(&self.plan.executable);
+        cmd.args(&self.plan.argv)
             .args([
                 "--output-format",
                 "stream-json",
@@ -43,39 +40,13 @@ impl Job {
             ])
             .env_clear()
             .envs(&self.plan.environment)
-            .current_dir(&self.plan.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdout = child.stdout.take().context("Missing result stream")?;
-        let (send, receive) = mpsc::channel();
-        let read = thread::Builder::new()
-            .name("agy-checkpoint".into())
-            .spawn(move || {
-                let mut out = Vec::new();
-                if stdout.take(1024 * 1024 + 1).read_to_end(&mut out).is_ok()
-                    && out.len() <= 1024 * 1024
-                {
-                    let _ = send.send(out);
-                }
-            });
-        let deadline = Instant::now() + Duration::from_secs(100);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) => return Ok(false),
-                Ok(None) if read.is_ok() && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(40))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(false);
-                }
-            }
-        }
-        let data = receive.recv_timeout(Duration::from_secs(1))?;
+            .current_dir(&self.plan.cwd);
+        let data = antigravity_launch::bounded_output(
+            cmd,
+            "checkpoint",
+            Duration::from_secs(100),
+            1024 * 1024,
+        )?;
         verify(&data, id, model)
     }
 }

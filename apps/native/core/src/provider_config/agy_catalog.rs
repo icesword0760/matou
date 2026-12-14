@@ -9,10 +9,15 @@ type Windows = BTreeMap<String, u64>;
 // Compare only catalog inputs. In particular an unrelated edit must still
 // work if a user's native settings require manual conflict resolution.
 pub(super) fn inputs(state: &Value) -> Value {
-    let mut rows = vec![state["agentSettings"]["antigravity"]["default"].clone()];
+    let settings = &state["agentSettings"]["antigravity"];
+    let mut rows = vec![
+        settings["default"].clone(),
+        settings["allocation"]["rows"].clone(),
+    ];
     for source in CLIS {
         for row in state["providers"][source].as_array().into_iter().flatten() {
-            let catalog = &row["agentCatalogs"]["antigravity"];
+            let catalog =
+                chat_fallback(row, "antigravity").unwrap_or(&row["agentCatalogs"]["antigravity"]);
             if !catalog.is_null() {
                 rows.push(json!([source, row["id"], catalog]));
             }
@@ -21,23 +26,48 @@ pub(super) fn inputs(state: &Value) -> Value {
     Value::Array(rows)
 }
 
-fn declarations(state: &Value) -> Result<Windows> {
-    let saved = &state["agentSettings"]["antigravity"]["default"];
-    let target = &saved["target"];
+fn assignments(state: &Value) -> &[Value] {
+    let settings = &state["agentSettings"]["antigravity"];
+    settings["allocation"]["rows"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&settings["default"]))
+}
+
+pub(super) fn declarations(state: &Value) -> Result<Windows> {
+    let selected = assignments(state);
     let mut out = Windows::new();
     let mut limits = Windows::new();
     for source in CLIS {
         for row in state["providers"][source].as_array().into_iter().flatten() {
-            let cat = &row["agentCatalogs"]["antigravity"];
+            let chat = chat_fallback(row, "antigravity");
+            let cat = chat.unwrap_or(&row["agentCatalogs"]["antigravity"]);
             if cat.is_null() {
                 continue;
             }
-            ensure!(cat["protocol"] == "gemini", "Invalid agy protocol");
+            ensure!(
+                chat.is_some() || cat["protocol"] == "gemini",
+                "Invalid agy protocol"
+            );
             for model in cat["models"].as_array().context("Missing agy catalog")? {
                 let id = model["id"]
                     .as_str()
                     .filter(|id| agents::valid_model(id))
                     .context("Invalid agy model")?;
+                // Don't publish every Chat model in the shared Gemini namespace.
+                if chat.is_some()
+                    && !selected
+                        .iter()
+                        .map(|r| &r["target"])
+                        .chain([&state["agentSettings"]["antigravity"]["default"]["compaction"]])
+                        .any(|t| {
+                            t["providerId"] == row["id"]
+                                && t["source"] == source
+                                && t["model"] == id
+                        })
+                {
+                    continue;
+                }
                 let max = model["contextWindow"]
                     .as_u64()
                     .filter(|v| *v > 0)
@@ -46,14 +76,16 @@ fn declarations(state: &Value) -> Result<Windows> {
                     limits.insert(id.into(), max).is_none_or(|v| v == max),
                     "同名型号 {id} 的目录容量不一致。"
                 );
-                let selected = target["source"] == source
-                    && target["providerId"] == row["id"]
-                    && target["model"] == id;
-                let n = if selected {
-                    saved["contextWindow"].as_u64().unwrap_or(max)
-                } else {
-                    max
-                };
+                let n = selected
+                    .iter()
+                    .find(|saved| {
+                        let target = &saved["target"];
+                        target["source"] == source
+                            && target["providerId"] == row["id"]
+                            && target["model"] == id
+                    })
+                    .and_then(|saved| saved["contextWindow"].as_u64())
+                    .unwrap_or(max);
                 ensure!(n > 0 && n <= max, "Invalid model window");
                 ensure!(
                     out.insert(id.to_owned(), n).is_none_or(|old| old == n),
@@ -126,6 +158,15 @@ fn checked(path: &Path, dir: bool) -> Result<bool> {
                 if dir { m.is_dir() } else { m.is_file() },
                 "Unsafe Antigravity config path"
             );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                ensure!(
+                    m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "Redirected Antigravity configuration"
+                );
+            }
             #[cfg(unix)]
             if !dir {
                 use std::os::unix::fs::MetadataExt;
@@ -136,6 +177,81 @@ fn checked(path: &Path, dir: bool) -> Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+fn check_tree(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "Invalid configuration directory"
+    );
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        #[cfg(windows)]
+        if !ancestor.is_absolute() {
+            continue; // A drive prefix alone would inspect its current directory.
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/var" | "/tmp")) {
+            continue; // macOS system aliases into /private.
+        }
+        if !checked(ancestor, true)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_regular(path: &Path, lock: bool) -> Result<fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(lock)
+        .create(lock)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns a live handle, info is a writable output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    ensure!(
+        info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            && info.nNumberOfLinks == 1,
+        "Unsafe Antigravity file"
+    );
+    Ok(file)
+}
+
+fn read_regular(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    #[cfg(windows)]
+    let file = open_regular(path, false)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let info = file.metadata()?;
+        ensure!(
+            info.is_file() && info.nlink() == 1,
+            "Unsafe Antigravity file"
+        );
+        file
+    };
+    let mut bytes = Vec::new();
+    file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 8 * 1024 * 1024,
+        "Antigravity configuration too large"
+    );
+    Ok(bytes)
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -184,14 +300,22 @@ fn contains_private(v: &Value) -> bool {
 }
 
 impl ProviderConfigStore {
+    // Enable only after a native CLI has proven model limits, resume identity
+    // and independent compression on this platform. Never infer from version alone.
+    pub const AGY_MANAGED: bool = cfg!(target_os = "macos");
+
     pub fn with_agy_profile(mut self, home: &Path) -> Self {
-        if cfg!(target_os = "macos") {
+        if Self::AGY_MANAGED {
             self.agy_profile = Some(home.join(".gemini"));
         }
         self
     }
 
     pub fn agy_catalog(&self, home: &Path, write: bool) -> Result<Windows> {
+        ensure!(
+            !write || Self::AGY_MANAGED,
+            "Unverified Antigravity platform"
+        );
         self.merge_catalog(&home.join(".gemini"), None, write)
     }
 
@@ -210,15 +334,8 @@ impl ProviderConfigStore {
         proposed: Option<&Value>,
         write: bool,
     ) -> Result<Windows> {
-        ensure!(
-            profile.is_absolute()
-                && !profile
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir),
-            "Invalid profile"
-        );
-        checked(profile.parent().context("Missing home")?, true)?;
-        checked(&self.root, true)?;
+        check_tree(profile)?;
+        check_tree(&self.root)?;
         let folder = profile.join("config");
         for dir in [profile, &folder] {
             if !checked(dir, true)? && write {
@@ -230,8 +347,13 @@ impl ProviderConfigStore {
                 checked(dir, true)?;
             }
         }
-        let _lock = if folder.exists() {
+        let _lock = if folder.try_exists()? && (write || cfg!(unix)) {
+            #[cfg(unix)]
             let lock = fs::File::open(&folder)?;
+            // Windows LockFileEx needs a regular file, not a directory. Keep
+            // the lock stable across config replacement and all Matou roots.
+            #[cfg(windows)]
+            let lock = open_regular(&folder.join(".matou-catalog.lock"), true)?;
             let start = std::time::Instant::now();
             loop {
                 match lock.try_lock() {
@@ -257,7 +379,7 @@ impl ProviderConfigStore {
             }
         };
         let mut desired = declarations(state)?;
-        let default = &state["agentSettings"]["antigravity"]["default"];
+        let selected = assignments(state);
         let mut pinned = Windows::new();
         let db = self.root.join("matou.sqlite");
         if db.try_exists()? {
@@ -279,7 +401,9 @@ impl ProviderConfigStore {
                     );
                     let limit = desired.get_mut(model).context("已绑定的型号不能删除。")?;
                     ensure!(
-                        *limit == n || (default["target"]["model"] != *model && n < *limit),
+                        *limit == n
+                            || (!selected.iter().any(|row| row["target"]["model"] == *model)
+                                && n < *limit),
                         "已有会话仍使用 {model} 的原窗口，不能更改或删除。"
                     );
                     *limit = n;
@@ -289,7 +413,7 @@ impl ProviderConfigStore {
         let path = folder.join("config.json");
         let manifest = self.root.join("agy-model-ownership.json");
         let record = if checked(&manifest, false)? {
-            parse_config(&fs::read(&manifest)?)?
+            parse_config(&read_regular(&manifest)?)?
         } else {
             json!({})
         };
@@ -298,7 +422,7 @@ impl ProviderConfigStore {
         }
         let read = || -> Result<Vec<u8>> {
             if checked(&path, false)? {
-                Ok(fs::read(&path)?)
+                read_regular(&path)
             } else {
                 Ok(b"{}".to_vec())
             }
@@ -384,5 +508,82 @@ impl ProviderConfigStore {
             atomic(&manifest, &serde_json::to_vec(&desired)?)?;
         }
         Ok(desired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_catalog_rejects_redirected_ancestor_before_creating_profile() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir_all(root.join("outside/home"))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside"), root.join("alias"))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let created = std::process::Command::new(shell)
+                .current_dir(temp.path())
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path 'alias' -Target (Resolve-Path 'outside').Path | Out-Null"])
+                .output()?;
+            assert!(
+                created.status.success(),
+                "Junction fixture failed: {}",
+                String::from_utf8_lossy(&created.stderr)
+            );
+            assert_eq!(fs::canonicalize(root.join("alias"))?, root.join("outside"));
+        }
+        let store = ProviderConfigStore::new(&root, ProviderConfigLocale::En);
+        assert!(
+            store
+                .merge_catalog(&root.join("alias/home/.gemini"), Some(&json!({})), true)
+                .is_err()
+        );
+        assert!(!root.join("outside/home/.gemini").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn agy_catalog_isolated_publication_and_link_refusal() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let store = ProviderConfigStore::new(&root, ProviderConfigLocale::En);
+        let profile = root.join(".gemini");
+        let config = profile.join("config/config.json");
+        let state = json!({"providers":{"codex":[{"id":"fixture","agentCatalogs":{"antigravity":{"protocol":"gemini","models":[{"id":"fixture","contextWindow":128000}]}}}]}});
+        if !ProviderConfigStore::AGY_MANAGED {
+            assert!(store.agy_catalog(&root, true).is_err());
+            assert!(!profile.exists());
+        }
+        assert_eq!(
+            store.merge_catalog(&profile, Some(&state), false)?["fixture"],
+            128000
+        );
+        assert!(!profile.exists());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| store.merge_catalog(&profile, Some(&state), true).unwrap());
+            }
+        });
+        let bytes = fs::read(&config)?;
+        assert_eq!(
+            parse_config(&bytes)?["models"]["list"],
+            json!([declaration("fixture", 128000)])
+        );
+        fs::hard_link(&config, root.join("outside"))?;
+        assert!(
+            store
+                .merge_catalog(&profile, Some(&json!({})), true)
+                .is_err()
+        );
+        assert_eq!(fs::read(&config)?, bytes);
+        Ok(())
     }
 }

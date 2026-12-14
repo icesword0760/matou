@@ -298,6 +298,7 @@ pub struct LaunchInput<'a> {
 }
 
 pub struct LaunchPlan {
+    pub(crate) search: Option<crate::agent_search::Router>,
     pub executable: PathBuf,
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
@@ -349,8 +350,8 @@ pub(crate) fn prepare_routed(
     input.inherited_environment.retain(|k, _| !override_key(k));
     input.run_environment.extend([
         ("MATOU_AGY_CARD_GATEWAY".into(), "1".into()),
-        ("AGY_LLM_GATEWAY_URL".into(), route.endpoint.into()),
-        ("AGY_LLM_GATEWAY_API_KEY".into(), route.api_key.into()),
+        ("AGY_LLM_GATEWAY_URL".into(), route.endpoint.clone().into()),
+        ("AGY_LLM_GATEWAY_API_KEY".into(), route.api_key.clone().into()),
         (
             "AGY_LLM_GATEWAY_MODELS".into(),
             route.target.model.clone().into(),
@@ -365,6 +366,9 @@ pub(crate) fn prepare_routed(
         plan.argv.extend([OsString::from("--effort"), level.into()]);
     }
     plan.preferences = preferences;
+    if route.via_chat {
+        plan.search = Some(crate::agent_search::agy_chat(&route,&mut plan.environment)?);
+    }
     plan.route = Some((route.target, hash, route.effort));
     Ok(plan)
 }
@@ -521,6 +525,7 @@ pub fn prepare(input: LaunchInput<'_>) -> Result<LaunchPlan> {
         verify_source: false,
         preferences: Value::Null,
         profile: None,
+        search: None,
         route: None,
     })
 }
@@ -926,11 +931,19 @@ fn override_key(key: &OsStr) -> bool {
     gateway_variable(key)
         || gemini_variable(key)
         || key.to_str().is_some_and(|s| {
+            let normalized;
+            let s = if cfg!(windows) {
+                normalized = s.to_ascii_uppercase();
+                normalized.as_str()
+            } else {
+                s
+            };
             s.starts_with("GEMINI_")
                 || s.starts_with("GOOGLE_GEMINI_")
                 || matches!(
                     s,
                     "MATOU_AGY_CARD_GATEWAY"
+                        | "MATOU_AGY_WINDOW_MODEL"
                         | "GOOGLE_APPLICATION_CREDENTIALS"
                         | "GOOGLE_GENAI_USE_VERTEXAI"
                 )
@@ -958,6 +971,11 @@ pub(crate) fn live_transport(model: &str) -> Option<String> {
         .then(|| endpoint_hash(url))
 }
 
+#[cfg(windows)]
+mod windows_probe;
+
+pub(crate) const VERIFIED_AGY: &str = "1.5.30";
+
 impl LaunchPlan {
     pub(crate) fn native_summary_profile(&mut self, home: &Path) -> Result<()> {
         self.environment.retain(|key, _| !override_key(key));
@@ -968,10 +986,8 @@ impl LaunchPlan {
             "Unknown profile"
         );
         self.profile = Some(profile.clone());
-        ensure!(
-            self.oauth_available(),
-            "Official subscription not confirmed"
-        );
+        let digest = self.oauth_identity().context("Official subscription not confirmed")?;
+        self.preferences["agentOAuthIdentity"] = json!(digest);
         self.argv
             .extend([OsString::from("--gemini_dir"), profile.into_os_string()]);
         Ok(())
@@ -1018,8 +1034,7 @@ impl LaunchPlan {
     // Only short, local CLI status queries. Bound output, never reflect it in
     // diagnostics and never wait indefinitely on an unavailable keychain.
     fn local_status(&self, args: &[&str], official: bool) -> Result<String> {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         let mut cmd = Command::new(&self.executable);
         cmd.current_dir(&self.cwd)
             .env_clear()
@@ -1032,107 +1047,84 @@ impl LaunchPlan {
                 cmd.env_remove(key);
             }
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Cannot start agy status check")?;
         // The same binary and profile are used from inspection and launch.
         // A cold version check can exceed three seconds under concurrent load.
-        let deadline = Instant::now()
-            + if args == ["--version"] {
-                Duration::from_secs(6)
-            } else if self.profile.is_some() {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_millis(900)
-            };
-        let mut output = Vec::new();
-        let status = (|| -> Result<std::process::ExitStatus> {
-            #[cfg(unix)]
-            let mut stdout = child.stdout.take().context("Missing agy status pipe")?;
-            #[cfg(unix)]
-            crate::agent_readiness::make_nonblocking(&stdout)?;
-            loop {
-                // Drain while running. Wait for EOF before reaping so a descendant
-                // retaining stdout cannot outlive the deadline or reuse the group ID.
-                #[cfg(unix)]
-                let eof = {
-                    let remaining = 4097 - output.len();
-                    let read = (&mut stdout)
-                        .take(remaining as u64)
-                        .read_to_end(&mut output);
-                    ensure!(output.len() <= 4096, "Antigravity status output too long");
-                    match read {
-                        Ok(_) => true,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-                        Err(e) => return Err(e.into()),
-                    }
-                };
-                #[cfg(not(unix))]
-                let eof = true;
-                if eof
-                    && let Some(status) = child
-                        .try_wait()
-                        .context("Antigravity status check wait failed")?
-                {
-                    return Ok(status);
-                }
-                ensure!(
-                    Instant::now() < deadline,
-                    "Antigravity {} check timed out",
-                    if args == ["--version"] {
-                        "version"
-                    } else {
-                        "login"
-                    }
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        })();
-        if status.is_err() {
-            // SAFETY: this probe owns its process group and has not been reaped.
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let status = status?;
-        ensure!(
-            status.success(),
-            "Antigravity status check exited with {status}"
-        );
-        #[cfg(not(unix))]
-        child
-            .stdout
-            .take()
-            .context("Missing agy status pipe")?
-            .take(4097)
-            .read_to_end(&mut output)?;
-        ensure!(output.len() <= 4096, "Antigravity status output too long");
+        let timeout = if args == ["--version"] {
+            Duration::from_secs(6)
+        } else if self.profile.is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(900)
+        };
+        let operation = if args == ["--version"] {
+            "version check"
+        } else {
+            "login check"
+        };
+        cmd.args(args);
+        let output = bounded_output(cmd, operation, timeout, 4096)?;
         Ok(std::str::from_utf8(&output)
             .context("Invalid agy status output")?
             .trim()
             .to_string())
     }
+    // Match the version and exact status contract used by transport checks.
+    // Never persist the account name or pass it to a gateway or the CLI.
+    pub(crate) fn oauth_identity(&self) -> Option<String> {
+        if self.local_status(&["--version"], true).ok()? != VERIFIED_AGY {
+            return None;
+        }
+        let status = self.local_status(&["login", "--status"], true).ok()?;
+        let name = status.strip_prefix("Signed in as ")?.strip_suffix(" (Google OAuth).")?;
+        (!name.is_empty() && name.trim() == name && !name.chars().any(char::is_control))
+            .then(|| endpoint_hash(&format!("agy-google-oauth\0{name}")))
+    }
+
+    #[cfg(test)]
     pub(crate) fn oauth_available(&self) -> bool {
-        self.local_status(&["--version"], true).ok().as_deref() == Some("1.5.30")
-            && self
-                .local_status(&["login", "--status"], true)
-                .is_ok_and(|s| {
-                    s.strip_prefix("Signed in as ")
-                        .and_then(|s| s.strip_suffix(" (Google OAuth)."))
-                        .is_some_and(|v| !v.is_empty() && !v.contains(['\n', '\r']))
-                })
+        self.oauth_identity().is_some()
+    }
+
+    pub(crate) fn check_oauth_identity(&self, metadata: &Value) -> Result<()> {
+        let digest = self.oauth_identity().context("Google OAuth unavailable")?;
+        ensure!(metadata["agentOAuthIdentity"] == digest, "Google OAuth identity unconfirmed");
+        Ok(())
+    }
+
+    pub(crate) fn bind_native_identity(&mut self, metadata: &Value) -> Result<()> {
+        // A gateway may have an optional return destination. Do not prevent
+        // resuming that gateway when its unrelated Google login is signed out.
+        if self.route.as_ref().is_some_and(|(t, _, _)| t.source != OAUTH) {
+            return Ok(());
+        }
+        let pinned = metadata.get("agentOAuthIdentity");
+        let requires_identity = pinned.is_some() || official_binding(metadata).is_some()
+            || metadata["providerSource"] == OAUTH || self.route.is_some();
+        let local_profile = env_value(&self.environment,"HOME").map(Path::new).is_some_and(|home| {
+            home.is_absolute() && crate::antigravity_catalog::catalog_root(home, &self.environment)
+                == home.join(".gemini/antigravity-cli")
+        });
+        if !requires_identity && self.environment.keys().any(|key| override_key(key)) {
+            // Inherited settings may be ignored by the CLI. Carry only a
+            // candidate until the independent statusline attests OAuth.
+            if local_profile && let Some(digest) = self.oauth_identity() {
+                self.preferences["oauthCandidate"] = json!(digest);
+            }
+            return Ok(());
+        }
+        let digest = if local_profile && !self.environment.keys().any(|key| override_key(key)) {
+            if self.profile.is_some() || self.verify_source {
+                self.preferences["agentOAuthIdentity"].as_str().map(str::to_owned)
+            } else { self.oauth_identity() }
+        } else { None };
+        if requires_identity {
+            ensure!(digest.is_some() && pinned.and_then(Value::as_str) == digest.as_deref(),
+                "无法确认原 Google 账号，请在原账号下恢复或新建会话。Original Google account unconfirmed.");
+        }
+        if let Some(digest) = digest {
+            self.preferences["agentOAuthIdentity"] = json!(digest);
+        }
+        Ok(())
     }
     pub(crate) fn verify_transport(&mut self) -> Result<()> {
         let (target, hash, _) = self.route.as_ref().context("Missing agy source")?;
@@ -1152,14 +1144,16 @@ impl LaunchPlan {
         self.argv
             .extend([OsString::from("--gemini_dir"), profile.into_os_string()]);
         let verified = if target.source == OAUTH {
-            self.oauth_available() && !self.environment.keys().any(|k| override_key(k))
+            let digest = self.oauth_identity().context("Google OAuth unavailable")?;
+            self.preferences["agentOAuthIdentity"] = json!(digest);
+            !self.environment.keys().any(|k| override_key(k))
         } else {
             ensure!(
                 gateway_matches(&self.environment, &target.model),
                 "Antigravity gateway model not confirmed"
             );
             ensure!(
-                self.local_status(&["--version"], false)? == "1.5.30",
+                self.local_status(&["--version"], false)? == VERIFIED_AGY,
                 "Antigravity 1.5.30 version not confirmed"
             );
             let status = self
@@ -1168,12 +1162,104 @@ impl LaunchPlan {
             status
                 .strip_prefix("Signed in via Enterprise LLM Gateway (")
                 .and_then(|s| s.strip_suffix(")."))
-                .is_some_and(|url| endpoint_hash(url) == *hash)
+                .is_some_and(|url| {
+                    let local = endpoint_hash(url);
+                    match &self.search {
+                        Some(r) => r.upstream_hash(&local)==Some(hash.as_str()),
+                        None => local==*hash,
+                    }
+                })
         };
         ensure!(verified, "Antigravity 1.5.30 source unconfirmed");
         self.verify_source = true;
         Ok(())
     }
+}
+
+// Both probes and the one-shot checkpoint process must finish *and* close
+// stdout before the original conversation may be resumed. Never log output.
+pub(crate) fn bounded_output(
+    mut cmd: std::process::Command,
+    operation: &str,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    use std::io::Read;
+    use std::process::Stdio;
+    let deadline = Instant::now() + timeout;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    let job = windows_probe::Job::prepare(&mut cmd)?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Cannot start Antigravity {operation}"))?;
+    let mut output = Vec::new();
+    let status = (|| -> Result<std::process::ExitStatus> {
+        #[cfg(windows)]
+        job.start(&child)?;
+        let mut stdout = child.stdout.take().context("Missing agy status pipe")?;
+        #[cfg(unix)]
+        crate::agent_readiness::make_nonblocking(&stdout)?;
+        loop {
+            // Drain while running. Wait for EOF before reaping so a descendant
+            // retaining stdout cannot outlive the deadline or reuse the group ID.
+            #[cfg(unix)]
+            let eof = {
+                let remaining = limit + 1 - output.len();
+                let read = (&mut stdout)
+                    .take(remaining as u64)
+                    .read_to_end(&mut output);
+                ensure!(
+                    output.len() <= limit,
+                    "Antigravity {operation} output too long"
+                );
+                match read {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            #[cfg(windows)]
+            let eof = windows_probe::drain(&mut stdout, &mut output, limit)?;
+            if eof
+                && let Some(status) = child
+                    .try_wait()
+                    .with_context(|| format!("Antigravity {operation} wait failed"))?
+            {
+                return Ok(status);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Antigravity {operation} timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    #[cfg(windows)]
+    drop(job); // Also reap descendants that closed stdout early.
+    if status.is_err() {
+        // SAFETY: this probe owns its process group and has not been reaped.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let status = status?;
+    ensure!(
+        status.success(),
+        "Antigravity {operation} exited with {status}"
+    );
+    Ok(output)
 }
 
 #[cfg(all(test, unix))]
@@ -1195,8 +1281,36 @@ mod status_tests {
             verify_source: false,
             preferences: Value::Null,
             profile: None,
+            search: None,
             route: None,
         }
+    }
+
+    #[test]
+    fn agy_status_rejects_another_valid_account_on_restore() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut launch = plan(root.path());
+        let status = |name: &str| fs::write(root.path().join("agy"), format!(
+            "case \"$3\" in --version) echo '1.5.30';; login) echo 'Signed in as {name} (Google OAuth).';; *) exit 1;; esac"
+        ));
+        status("first-fixture")?;
+        let old = json!({"agentOfficial":{"model":"official-b","contextWindow":128000}});
+        assert!(launch.bind_native_identity(&old).is_err());
+        assert!(launch.check_oauth_identity(&old).is_err());
+        launch.bind_native_identity(&Value::Null)?;
+        let binding = launch.preferences.clone();
+        assert_eq!(binding["agentOAuthIdentity"].as_str().unwrap().len(), 64);
+        assert!(!binding.to_string().contains("first-fixture"));
+        launch.mode = LaunchMode::Resume("fixture".into());
+        launch.bind_native_identity(&binding)?;
+        status("second-fixture")?;
+        let error = launch.bind_native_identity(&binding).unwrap_err();
+        assert!(!error.to_string().contains("fixture"));
+        assert!(launch.check_oauth_identity(&binding).is_err());
+        status("first-fixture")?;
+        launch.environment.insert("AGY_LLM_GATEWAY_URL".into(), "http://127.0.0.1".into());
+        assert!(launch.bind_native_identity(&binding).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1205,6 +1319,9 @@ mod status_tests {
         let plan = plan(root.path());
         for (version, login, ok) in [
             ("1.5.30", "Signed in as fixture (Google OAuth).", true),
+            ("1.5.27", "Signed in as fixture (Google OAuth).", false),
+            ("1.5.30", "Signed in as   (Google OAuth).", false),
+            ("1.5.30", "Signed in as fixture\t (Google OAuth).", false),
             ("1.5.31", "Signed in as fixture (Google OAuth).", false),
             (
                 "1.5.30",
@@ -1269,6 +1386,71 @@ mod status_tests {
         let start = Instant::now();
         assert!(plan.local_status(&["login", "--status"], true).is_err());
         assert!(start.elapsed() < Duration::from_millis(1800));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_status_tests {
+    use super::*;
+
+    #[test]
+    fn agy_status_windows_job_pipe_and_identity() -> Result<()> {
+        let root = tempfile::Builder::new().prefix("测试 profile ").tempdir()?;
+        let dir = root.path();
+        let plan = LaunchPlan {
+            executable: dir.join("probe.cmd"),
+            argv: vec![],
+            cwd: dir.to_owned(),
+            environment: BTreeMap::from([
+                ("HOME".into(), dir.as_os_str().to_owned()),
+                ("USERPROFILE".into(), dir.as_os_str().to_owned()),
+                ("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap()),
+                ("google_application_credentials".into(), "fixture".into()),
+                ("agy_llm_gateway_url".into(), "fixture".into()),
+            ]),
+            mode: LaunchMode::Fresh,
+            verify_source: false,
+            preferences: Value::Null,
+            profile: None,
+            search: None,
+            route: None,
+        };
+        for (version, expected) in [("1.5.30", true), ("1.5.27", false)] {
+            fs::write(
+                &plan.executable,
+                format!(
+                    "@echo off\r\nif defined GOOGLE_APPLICATION_CREDENTIALS exit /b 2\r\nif defined AGY_LLM_GATEWAY_URL exit /b 2\r\nif \"%~3\"==\"--version\" (echo {version}& exit /b 0)\r\necho Signed in as fixture (Google OAuth).\r\nexit /b 0\r\n"
+                ),
+            )?;
+            assert_eq!(plan.oauth_available(), expected);
+        }
+        fs::write(
+            &plan.executable,
+            "@echo off\r\nfor /L %%i in (1,1,10000) do echo 1234567890\r\n",
+        )?;
+        let err = plan.local_status(&["login", "--status"], true).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+        // The wrapper exits, but its child inherits stdout and holds a file open.
+        fs::write(
+            dir.join("hold.cmd"),
+            "@echo off\r\ncall :hold >held\r\nexit /b\r\n:hold\r\necho ready>started\r\nfor /L %%i in (1,1,10000000) do rem wait\r\nexit /b\r\n",
+        )?;
+        fs::write(
+            &plan.executable,
+            "@echo off\r\nstart \"\" /b \"%SystemRoot%\\System32\\cmd.exe\" /d /c hold.cmd\r\necho partial\r\nexit /b 0\r\n",
+        )?;
+        let start = Instant::now();
+        let err = plan.local_status(&["login", "--status"], true).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(dir.join("started").exists());
+        while let Err(err) = fs::remove_file(dir.join("held")) {
+            if start.elapsed() > Duration::from_secs(4) {
+                return Err(err.into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         Ok(())
     }
 }

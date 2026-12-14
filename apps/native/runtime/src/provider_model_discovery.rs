@@ -312,6 +312,13 @@ mod tests {
     }
 
     #[test]
+    fn search_declarations_are_not_verification() {
+        let result=discovery_result(&json!({"data":[{"id":"search-chat","capabilities":{"tools":true}},{"id":"b","capabilities":{"web_search":true}},{"id":"c","capabilities":{"web_search":false}}]})).unwrap();
+        assert!(result["modelCandidates"][0].get("webSearchHint").is_none());
+        assert_eq!(result["modelCandidates"][1]["webSearchHint"], "declared");
+        assert_eq!(result["modelCandidates"][2]["webSearchHint"], "unsupported");
+    }
+    #[test]
     fn preserves_response_order_for_candidates_without_reordering_the_catalog() {
         let discovery = discovery_result(&json!({
             "data": [{"id":"z-first"}, {"id":false}, {"id":"a-last"}]
@@ -457,6 +464,12 @@ fn discovery_result(body: &Value) -> Result<Value, &'static str> {
         .filter_map(|row| {
             let id = row["id"].as_str().filter(|id| valid_ids.contains(id))?;
             let mut candidate = json!({"id": id});
+            // Discovery only reads the model catalog. A claim is not a verified
+            // search, nor does ordinary function calling imply web access.
+            if let Some(declared) = row["capabilities"]["web_search"].as_bool() {
+                candidate["webSearchHint"] =
+                    json!(if declared { "declared" } else { "unsupported" });
+            }
             if let Some(created_at) = model_created_at(row) {
                 candidate["createdAt"] = json!(created_at);
             }

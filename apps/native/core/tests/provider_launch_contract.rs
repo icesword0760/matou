@@ -2805,6 +2805,26 @@ fn single_default_window_leaves_official_and_builtin_models_to_claude() -> Resul
 }
 
 #[test]
+fn shared_claude_endpoint_only_changes_launch_not_the_editable_connection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+    let row = store.upsert(&json!({"cli":"claude-code","name":"Gateway","endpoint":"https://example.invalid/base",
+        "apiKey":"fixture-secret","model":"legacy","agentCatalogs":{"claude-code":{"protocol":"anthropic-messages",
+        "endpoint":"https://example.invalid/messages","models":[{"id":"fixture-tier","contextWindow":128000}]}}}))?;
+    let id = row["id"].as_str().unwrap();
+    let assignments = json!({"opus":{"providerId":id,"model":"fixture-tier","effort":"high"}});
+    store.save_claude_allocation(id, false, || Ok(()))?;
+    let launch = prepare_new(root, &assignments)?;
+    assert_env(&launch.launch, "ANTHROPIC_BASE_URL", "https://example.invalid/messages");
+    let snapshot = store.snapshot()?;
+    let original = snapshot["providers"]["claude-code"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(original["endpoint"], "https://example.invalid/base");
+    assert_eq!(original["agentCatalogs"]["claude-code"]["endpoint"], "https://example.invalid/messages");
+    Ok(())
+}
+
+#[test]
 fn shared_claude_role_uses_original_row_and_pins_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -2876,5 +2896,22 @@ fn shared_claude_role_uses_original_row_and_pins_restart() -> Result<()> {
         resume().is_err(),
         "must not send shared history to official"
     );
+    Ok(())
+}
+
+#[test]
+fn shared_chat_requires_gateway_for_claude() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = ProviderConfigStore::new(root, ProviderConfigLocale::En);
+    let saved=store.upsert(&json!({"cli":"codex","name":"Third party","endpoint":"https://example.invalid/v1",
+        "apiKey":"fixture-secret","model":"chat-one","agentCatalogs":{"dsh":{"protocol":"openai-completions",
+        "models":[{"id":"chat-one","contextWindow":128000}]}}}))?;
+    let id=matou_native_core::provider_config::claude_reference("codex",saved["id"].as_str().unwrap());
+    store.save_claude_allocation(&id, false, || Ok(()))?;
+    let assignments=json!({"opus":{"providerId":id,"model":"chat-one"}});
+    validate_claude_role_assignments(root,&assignments)?;
+    let launch=prepare_new(root,&assignments)?;
+    assert!(launch.gateway.is_some(),"Messages must never go directly to Chat Completions");
     Ok(())
 }

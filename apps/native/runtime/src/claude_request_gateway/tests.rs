@@ -3366,3 +3366,28 @@ fn isolated_interactive_role_readback() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn chat_only_claude_roles_do_not_forward_messages_or_original_headers() -> Result<()> {
+    let main = listener()?;
+    let web = listener()?;
+    let mut projection = projection(main.local_addr()?,web.local_addr()?)?;
+    let index = projection.request_role("matou-role/sonnet").unwrap();
+    let connection = &mut projection.roles[index].as_mut().unwrap().connection;
+    connection.endpoint = url::Url::parse(&format!("http://{}/v1",web.local_addr()?))?;
+    connection.via_chat = true;
+    let gateway = Gateway::start(Arc::new(projection))?;
+    let (hits,tasks)=record(web,1,"200 OK","Content-Type: application/json\r\n",br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"answer-only"},"finish_reason":"stop"}],"usage":{"prompt_tokens":17,"completion_tokens":3,"total_tokens":20}}"#);
+    let payload=json!({"model":"matou-role/sonnet","messages":[{"role":"user","content":"Question from A"}],"max_tokens":1024,"stream":false});
+    let (status,_,reply)=exchange(&gateway,MESSAGES,&serde_json::to_vec(&payload)?,"X-Demo: local-only\r\n")?;
+    assert_eq!(status,200,"{}",String::from_utf8_lossy(&reply));
+    let (start,headers,bytes)=hits.recv_timeout(TIMEOUT)?;
+    assert_eq!(start,"POST /v1/chat/completions HTTP/1.1\r\n");
+    assert_eq!(headers["authorization"],"Bearer synthetic-b");
+    assert!(!headers.contains_key("x-demo"));
+    let sent:Value=serde_json::from_slice(&bytes)?;
+    assert_eq!(sent["model"],"shared");
+    assert_eq!(serde_json::from_slice::<Value>(&reply)?["content"][0]["text"],"answer-only");
+    for task in tasks { task.join().unwrap()?; }
+    Ok(())
+}

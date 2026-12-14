@@ -1,4 +1,4 @@
-mod stock;
+pub(crate) mod stock;
 use super::*;
 use matou_native_core::provider_config::AgentTarget;
 use serde_json::{Value, json};
@@ -9,6 +9,7 @@ use std::{
 
 fn fixture(model: &str, endpoint: String) -> AgentRoute {
     AgentRoute {
+        via_chat: false,
         target: AgentTarget {
             source: "codex".into(),
             provider_id: format!("test-{model}"),
@@ -32,7 +33,7 @@ fn upstream() -> (AgentRoute, TcpListener) {
     (route, listener)
 }
 
-fn send(router: &Router, key: &str, metadata: &str, model: &str) -> String {
+pub(crate) fn send(router: &Router, key: &str, metadata: &str, model: &str) -> String {
     let addr = router
         .base_url
         .strip_prefix("http://")
@@ -54,11 +55,14 @@ fn send(router: &Router, key: &str, metadata: &str, model: &str) -> String {
     result
 }
 
-fn exchange(listener: &TcpListener, status: &str) -> thread::JoinHandle<(String, Value)> {
+pub(crate) fn exchange(
+    listener: &TcpListener,
+    status: &str,
+) -> thread::JoinHandle<(String, Value)> {
     exchange_body(
         listener,
         status,
-        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"summary\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\ndata: [DONE]\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"summary\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_api\",\"status\":\"completed\"}}\n\ndata: [DONE]\n\n",
     )
 }
 
@@ -94,7 +98,7 @@ fn exchange_body(
     })
 }
 
-const COMPACT: &str = "x-codex-turn-metadata: {\"request_kind\":\"compaction\"}\r\n";
+pub(crate) const COMPACT: &str = "x-codex-turn-metadata: {\"request_kind\":\"compaction\"}\r\n";
 
 #[test]
 fn only_native_compaction_uses_secondary_and_no_redirect_or_fallback() {
@@ -264,4 +268,31 @@ fn empty_or_incomplete_summary_never_reaches_the_cli_as_success() {
         worker.join().unwrap();
         assert!(reply.starts_with("HTTP/1.1 502"));
     }
+}
+
+#[test]
+fn chat_only_codex_uses_temporary_local_credentials_and_never_passes_a_chat_url() {
+    let mut route = fixture("example-model", "https://demo.invalid/v1".into());
+    route.via_chat = true;
+    let mut args = vec![];
+    let mut env = BTreeMap::new();
+    let local = crate::codex_launch::managed_provider(&route, &mut args, &mut env).unwrap();
+    assert!(local.is_some());
+    assert!(!args.join(" ").contains("demo.invalid"));
+    assert!(args.contains(&"web_search=\"disabled\"".into()));
+    assert!(!env.values().any(|v| v == "fixture-example-model"));
+    assert_eq!(route.binding()["agentEndpointHash"], route.endpoint_hash());
+}
+
+#[test]
+fn codex_subscription_never_uses_an_api_endpoint_or_unbound_engine() {
+    let (mut route, _) = upstream();
+    route.target.source = "codex-subscription".into();
+    assert!(Router::start(&route, &Default::default()).is_err());
+    route.endpoint = "matou-subscription://codex/invalid".into();
+    route.api_key.clear();
+    assert!(Router::start(&route, &Default::default()).is_err());
+    let (mut main, _) = upstream();
+    main.compaction = Some(Box::new(route));
+    assert!(Router::start(&main, &Default::default()).is_err());
 }

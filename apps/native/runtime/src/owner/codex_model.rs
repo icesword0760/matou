@@ -13,13 +13,28 @@ pub(super) struct Live {
     next: Option<Instant>,
 }
 
+// 0.169.1 shortens ASCII components exceeding 32 columns to 29 + "...".
+// The hint never supplies the model: verify() checks the complete slug in
+// the latest thread_settings_applied before a switch can be confirmed.
+fn title_matches(display: &str, model: &str) -> bool {
+    crate::codex_launch::title_model(model)
+        && if model.len() > 32 {
+            display.strip_suffix("...") == model.get(..29)
+        } else {
+            display == model
+        }
+}
+
 impl Live {
     pub(super) fn ingest(&mut self, data: &str) {
         static TITLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\x1b\](?:0|2);([^\x07\x1b]*)(?:\x07|\x1b\\)").unwrap()
         });
         static PAIR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{5})\.\.\. \| (gpt-5\.4|gpt-5\.3-codex)$").unwrap()
+            regex::Regex::new(
+                r"^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{5})\.\.\. \| ([^\r\n]{1,32})\z",
+            )
+            .unwrap()
         });
         self.tail.push_str(data);
         if self.version.is_none() {
@@ -31,6 +46,11 @@ impl Live {
         if let Some(cap) = TITLE.captures_iter(&self.tail).last() {
             self.title = PAIR
                 .captures(&cap[1])
+                .filter(|pair| {
+                    let hint = &pair[2];
+                    crate::codex_launch::title_model(hint)
+                        || (hint.len() == 32 && hint.ends_with("...") && hint.is_ascii())
+                })
                 .map(|pair| (pair[1].into(), pair[2].into()));
             let end = cap.get(0).unwrap().end();
             self.tail.drain(..end);
@@ -44,12 +64,13 @@ impl Live {
 
 // Ignore neither unreadable subtrees nor ambiguous prefixes. Only open the
 // matched thread, and only inspect a bounded tail of completed turn metadata.
-fn verify(shell: &RunningShell, id: &str) -> Option<(PathBuf, u64)> {
+fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(PathBuf, u64)> {
     let hook = shell.hook.as_ref()?;
     let live = hook.codex_model.as_ref()?;
-    let (prefix, model) = live.title.as_ref()?;
+    let (prefix, display) = live.title.as_ref()?;
     let meta = &hook.launch_metadata;
-    if live.version != Some(true) || !id.starts_with(prefix) || meta["model"] != *model {
+    let model = meta["model"].as_str()?;
+    if live.version != Some(true) || !id.starts_with(prefix) || !title_matches(display, model) {
         return None;
     }
     let home = hook.codex.as_ref()?.home()?;
@@ -59,7 +80,11 @@ fn verify(shell: &RunningShell, id: &str) -> Option<(PathBuf, u64)> {
     }
     let mut file = File::open(&path).ok()?;
     let header = codex_fork_header(&file)?;
-    let provider = format!("matou_{}", meta["agentEndpointHash"].as_str()?.get(..16)?);
+    let provider = if meta["agentCodexStable"] == true {
+        crate::codex_launch::STABLE_PROVIDER.to_owned()
+    } else {
+        format!("matou_{}", meta["agentEndpointHash"].as_str()?.get(..16)?)
+    };
     if header["id"] != id
         || header["cli_version"] != "0.169.1"
         || header["model_provider"] != provider
@@ -72,16 +97,32 @@ fn verify(shell: &RunningShell, id: &str) -> Option<(PathBuf, u64)> {
     let start = len.saturating_sub(512 * 1024);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut tail = Vec::new();
-    file.take(len - start).read_to_end(&mut tail).ok()?;
+    (&mut file).take(len - start).read_to_end(&mut tail).ok()?;
+    if tail.len() as u64 != len - start || file.metadata().ok()?.len() != len {
+        return None;
+    }
+    let used = verified_usage(&tail, start != 0, id, model, &provider, require_failure)?;
+    Some((path, used))
+}
+
+fn verified_usage(
+    tail: &[u8],
+    partial: bool,
+    id: &str,
+    model: &str,
+    provider: &str,
+    require_failure: bool,
+) -> Option<u64> {
     if !tail.ends_with(b"\n") {
         return None;
     }
     let mut used = None;
     let mut complete = false;
     let mut settings = false;
+    let mut failed = false;
     for line in tail
         .split(|b| *b == b'\n')
-        .skip(usize::from(start != 0))
+        .skip(usize::from(partial))
         .filter(|l| !l.is_empty())
     {
         let row: Value = serde_json::from_slice(line).ok()?;
@@ -89,7 +130,7 @@ fn verify(shell: &RunningShell, id: &str) -> Option<(PathBuf, u64)> {
         match (row["type"].as_str()?, p["type"].as_str().unwrap_or("")) {
             ("event_msg", "thread_settings_applied") => {
                 settings = p["thread_id"] == id
-                    && p["thread_settings"]["model"] == *model
+                    && p["thread_settings"]["model"] == model
                     && p["thread_settings"]["model_provider_id"] == provider;
             }
             (
@@ -103,14 +144,30 @@ fn verify(shell: &RunningShell, id: &str) -> Option<(PathBuf, u64)> {
             ("event_msg", "token_count") => {
                 used = p["info"]["last_token_usage"]["total_tokens"].as_u64()
             }
-            ("event_msg", "task_complete") => complete = used.is_some(),
+            ("event_msg", "task_complete") => {
+                if complete {
+                    return None;
+                }
+                failed = !p["error"].is_null();
+                // A failed task can repeat the previous turn's count. A null
+                // response with no error is not evidence of a paid turn either.
+                complete =
+                    failed || (used.is_some() && p.get("last_agent_message") != Some(&Value::Null));
+            }
             _ => {}
         }
     }
     if !settings || !complete {
         return None;
     }
-    Some((path, used.filter(|n| *n > 0)?))
+    if failed {
+        return if !partial && provider == crate::codex_launch::STABLE_PROVIDER {
+            failed_turn::budget(tail, id, model, provider)
+        } else {
+            None
+        };
+    }
+    used.filter(|n| *n > 0 && !require_failure)
 }
 
 impl ShellOwner {
@@ -119,6 +176,7 @@ impl ShellOwner {
         session: &str,
         run: &str,
         b: &ProviderBinding,
+        require_failure: bool,
     ) -> Option<u64> {
         let shell = self.shells.get(session)?;
         let h = shell.hook.as_ref()?;
@@ -139,7 +197,15 @@ impl ShellOwner {
                 "providerConfigId",
                 "providerSource",
                 "agentEndpointHash",
+                "agentCodexStable",
+                "agentContextWindow",
+                "agentEffort",
+                "agentWebSearch",
+                "agentWebSearchHash",
+                "agentWebSearchEffort",
                 "agentCompaction",
+                "agentViaChat",
+                "agentCompactionViaChat",
                 "agentCompactionHash",
                 "agentCompactionEffort",
             ]
@@ -148,7 +214,7 @@ impl ShellOwner {
         {
             return None;
         }
-        let (path, used) = verify(shell, &b.provider_session_id)?;
+        let (path, used) = verify(shell, &b.provider_session_id, require_failure)?;
         (h.codex.as_ref()?.transcript_path()?.canonicalize().ok()? == path).then_some(used)
     }
 
@@ -179,13 +245,14 @@ impl ShellOwner {
                 continue;
             };
             let id = resume.provider_session_id.clone();
-            let (prefix, model) = live.title.as_ref().unwrap();
-            if !id.starts_with(prefix) || hook.launch_metadata["model"] != *model {
+            let (prefix, display) = live.title.as_ref().unwrap();
+            let model = hook.launch_metadata["model"].as_str().unwrap_or_default();
+            if !id.starts_with(prefix) || !title_matches(display, model) {
                 hook.permission_identity_error = Some("Codex title changed".into());
                 continue;
             }
-            let model = model.clone();
-            let Some((path, _)) = verify(shell, &id) else {
+            let model = model.to_owned();
+            let Some((path, _)) = verify(shell, &id, false) else {
                 continue;
             };
             let payload = json!({"transcript_path":path});
@@ -241,6 +308,73 @@ impl ShellOwner {
 mod tests {
     use super::*;
     #[test]
+    fn codex_title_matches_only_a_complete_safe_managed_slug() {
+        let mut live = Live::default();
+        let prefix = "01a1ddc1-88fd-7fc1-8c66-ab8d3";
+        for model in [
+            "deepseek-v3.2",
+            "glm-5.1",
+            "deepseek/deepseek-v3.2",
+            "qwen3:32b",
+        ] {
+            live.ingest(&format!("\x1b]2;{prefix}... | {model}\x07"));
+            assert_eq!(live.title, Some((prefix.into(), model.into())));
+        }
+        for model in [
+            "deepseek-v3...",
+            "glm 5",
+            "x | fake",
+            "model\nname",
+            "../model",
+            "x/../model",
+            "model…",
+            "-option",
+            "deepseek/",
+        ] {
+            live.ingest(&format!("\x1b]2;{prefix}... | {model}\x07"));
+            assert!(live.title.is_none(), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn codex_title_long_and_legacy_models_use_complete_settings() {
+        let model = "long/model-0123456789012345678901234567890123456789";
+        let prefix = "01a1ddc1-88fd-7fc1-8c66-ab8d3";
+        let mut live = Live::default();
+        live.ingest(&format!(
+            "\x1b]2;{prefix}... | long/model-012345678901234567...\x07"
+        ));
+        let (_, display) = live.title.unwrap();
+        assert!(title_matches(&display, model));
+        assert!(!title_matches(&display, &model[..32]));
+        assert!(!title_matches(&display, &format!("x{model}")));
+        let other = format!("{model}-other");
+        assert!(title_matches(&display, &other));
+        let settings = |name: &str| json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"thread","thread_settings":{"model":name,"model_provider_id":"managed"}}});
+        let mut tail = format!(
+            "{}\n{}\n{}\n",
+            settings(model),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":321}}}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete"}})
+        );
+        let usage = |text: &str, slug: &str| {
+            verified_usage(text.as_bytes(), false, "thread", slug, "managed", false)
+        };
+        assert_eq!(usage(&tail, model), Some(321));
+        assert_eq!(usage(&tail, &other), None);
+        assert_eq!(
+            verified_usage(tail.as_bytes(), false, "thread", model, "other", false),
+            None
+        );
+        tail += &format!("{}\n", settings(&other));
+        assert_eq!(usage(&tail, model), None);
+        assert_eq!(usage(&tail, &other), Some(321));
+        assert!(crate::codex_launch::title_model(model));
+        assert!(crate::codex_launch::title_model("glm-5.1"));
+        assert!(!crate::codex_launch::title_model(&"a".repeat(257)));
+    }
+
+    #[test]
     fn codex_title_requires_one_rollout_and_a_supported_banner() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("sessions");
@@ -288,3 +422,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod failed_tests;
+mod failed_turn;

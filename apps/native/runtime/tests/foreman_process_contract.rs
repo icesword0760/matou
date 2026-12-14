@@ -112,6 +112,52 @@ fn read(path: impl AsRef<Path>) -> String {
 }
 
 #[test]
+fn watch_attaching_after_final_feed_before_terminal_state_gets_reply_once() {
+    use std::io::{BufRead, BufReader, Read};
+    let fixture = Fixture::new(
+        r#"
+set -eu
+if [ "$1" = debug ]; then printf '%s\n' '{"models":[]}'; exit 0; fi
+/bin/cat "$FOREMAN_RUN_DIR/race/state.json" > running.json
+while [ "$1" != -o ]; do shift; done
+printf 'continued\n' > "$2"
+printf '%s\n' '{"type":"thread.started","thread_id":"test"}' '{"type":"turn.completed"}'
+"#,
+    );
+    let attached = check(
+        fixture
+            .start("race", &["--model", "gpt-fixture"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(attached.matches("continued").count(), 1, "{attached}");
+    let dir = fixture.runs.join("race");
+    assert!(read(dir.join("feed.log")).contains("continued"));
+    // Replay finish's two publications, pausing after the feed append until watch
+    // has sampled its initial cursor and printed the running notice.
+    let mut running: Value = serde_json::from_str(&read(fixture.cwd.join("running.json"))).unwrap();
+    running["supervisorPid"] = json!(std::process::id());
+    fs::rename(dir.join("state.json"), dir.join("terminal.json")).unwrap();
+    fs::write(dir.join("state.json"), running.to_string()).unwrap();
+    let mut watch = fixture
+        .command()
+        .args(["watch", "race", "--watch-min", "0.05"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(watch.stdout.take().unwrap());
+    let mut text = String::new();
+    output.read_line(&mut text).unwrap();
+    assert!(text.contains("进行中"), "{text}");
+    fs::rename(dir.join("terminal.json"), dir.join("state.json")).unwrap();
+    output.read_to_string(&mut text).unwrap();
+    assert!(watch.wait().unwrap().success());
+    assert_eq!(text.matches("continued").count(), 1, "{text}");
+    assert!(!text.contains("第 1 轮开始"), "{text}");
+}
+
+#[test]
 fn start_runs_codex_with_existing_scope_and_model_argv_and_persists_the_reply() {
     let fixture = Fixture::new(
         r#"

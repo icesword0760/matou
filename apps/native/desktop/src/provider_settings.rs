@@ -90,6 +90,7 @@ pub(crate) struct ProviderDraft {
     pub(crate) has_api_key: bool,
     pub(crate) original_endpoint: String,
     pub(crate) model_metadata: Value,
+    pub(crate) catalog_patch: Option<Value>,
 }
 
 impl ProviderDraft {
@@ -428,6 +429,9 @@ impl ProviderDraft {
             input["kind"] = json!("subscription");
             return input;
         }
+        if let Some(catalogs) = &self.catalog_patch {
+            input["agentCatalogs"] = catalogs.clone();
+        }
         input["endpoint"] = json!(self.endpoint.trim());
         input["model"] = json!(if model.is_empty() {
             "__cli_default__"
@@ -489,6 +493,7 @@ fn key_valid(key: &str) -> bool {
 }
 
 pub(crate) enum ProviderUpdate {
+    AllocationSaved(String),
     None,
     Saved(Option<String>),
     SaveFailed(String),
@@ -501,6 +506,7 @@ pub(crate) enum ProviderUpdate {
 enum Operation {
     CheckDsh(InterfaceLocale, Value),
     Agent(InterfaceLocale),
+    CommitAllocation(InterfaceLocale, String),
     Load,
     Save { use_for_all: bool },
     Delete,
@@ -997,7 +1003,7 @@ impl ProviderSettings {
         !self.loaded && self.is_reading()
     }
 
-    fn is_reading(&self) -> bool {
+    pub(crate) fn is_reading(&self) -> bool {
         matches!(
             self.pending.as_ref().map(|p| &p.operation),
             Some(Operation::Load)
@@ -1031,7 +1037,7 @@ impl ProviderSettings {
     pub(crate) fn saving(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|pending| matches!(pending.operation, Operation::Save { .. } | Operation::Agent(_) | Operation::CheckDsh(..)))
+            .is_some_and(|pending| matches!(pending.operation, Operation::Save { .. } | Operation::Agent(_) | Operation::CommitAllocation(..) | Operation::CheckDsh(..)))
             || self.subscription_request.is_some_and(|(_, operation)| {
                 matches!(operation, SubscriptionOperation::Commit { .. })
             })
@@ -1142,6 +1148,24 @@ impl ProviderSettings {
         self.fail(Operation::CheckDsh(locale, value), None);
     }
 
+    pub(crate) fn edit_allocation(
+        &mut self, locale: InterfaceLocale, agent: &str, draft: bool, allocation: Option<Value>,
+    ) {
+        let revision = self.revision;
+        let command = |request_id| Command::SaveAgentAllocation {
+            request_id, agent: agent.into(), draft, revision, allocation,
+        };
+        if draft {
+            self.agent_request(locale, command);
+        } else if self.pending.is_none() {
+            self.dismiss_notice();
+            if !self.send(Operation::CommitAllocation(locale, agent.to_owned()), command) {
+                self.fail(Operation::Agent(locale), None);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn edit_choice(
         &mut self,
         locale: InterfaceLocale,
@@ -1273,6 +1297,12 @@ impl ProviderSettings {
                 self.dsh_checked = Some(choice);
                 ProviderUpdate::None
             }
+            (Operation::CommitAllocation(locale, agent), ProviderSettingsResult::Snapshot(snapshot)) => {
+                if !self.accept_snapshot(snapshot) {
+                    return self.fail(Operation::Agent(locale), None);
+                }
+                ProviderUpdate::AllocationSaved(agent)
+            }
             (Operation::Agent(locale), ProviderSettingsResult::Snapshot(snapshot)) => {
                 if !self.accept_snapshot(snapshot) {
                     return self.fail(Operation::Agent(locale), None);
@@ -1382,7 +1412,7 @@ impl ProviderSettings {
                 ));
                 ProviderUpdate::None
             }
-            Operation::Agent(locale) => {
+            Operation::Agent(locale) | Operation::CommitAllocation(locale, _) => {
                 self.notice=Some((locale.text("更改未保存","Changes were not saved").into(),
                     message.unwrap_or_else(||locale.text("请检查连接和模型设置。","Check the connection and model settings.").into()),true));
                 ProviderUpdate::None

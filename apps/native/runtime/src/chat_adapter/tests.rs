@@ -1,0 +1,548 @@
+use super::*;
+use matou_native_core::provider_config::AgentTarget;
+use std::io::{BufRead, BufReader, Read, Write};
+
+fn fixture() -> (AgentRoute, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    (
+        AgentRoute {
+            via_chat: true,
+            target: AgentTarget {
+                source: "codex".into(),
+                provider_id: "fixture".into(),
+                model: "deepseek-chat".into(),
+            },
+            endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
+            api_key: "synthetic-provider-key".into(),
+            capacity: 100000,
+            compaction: None,
+            effort: None,
+            context_window: None,
+        },
+        listener,
+    )
+}
+
+#[test]
+fn refuses_unknown_tools_and_modalities() {
+    for (protocol, body) in [
+        (
+            Protocol::Responses,
+            json!({"input":"hello","tools":[{"type":"web_search"}]}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"messages":[{"role":"user","content":[{"type":"image"}]}]}),
+        ),
+        (
+            Protocol::Gemini,
+            json!({"contents":[{"parts":[{"text":"a"},{"inlineData":{}}]}]}),
+        ),
+    ] {
+        assert!(request::convert(protocol, &body, "demo", true).is_err())
+    }
+}
+
+fn mock(listener: TcpListener, reply: String) -> thread::JoinHandle<Value> {
+    thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok((mut socket, _)) = listener.accept() {
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).unwrap() > 0)
+                }
+                assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                assert!(headers.contains("Bearer synthetic-provider-key"));
+                let mut data = vec![
+                    0;
+                    headers
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap()
+                ];
+                reader.read_exact(&mut data).unwrap();
+                let body: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(body["model"], "deepseek-chat");
+                assert!(body["messages"].to_string().contains("MARKER"));
+                assert!(!headers.contains("private-header"));
+                assert!(!body.to_string().contains("private-metadata"));
+                let content_type = if body["stream"] == true {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{reply}",reply.len()).unwrap();
+                return body;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "No Chat Completions request"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    })
+}
+
+fn send(url: &str, path: &str, auth: &str, body: Value) -> String {
+    let addr = url.strip_prefix("http://").unwrap();
+    let mut socket = std::net::TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\nX-Test: private-header\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.to_string().len()
+    );
+    socket.write_all(request.as_bytes()).unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    reply
+}
+#[test]
+fn token_host_path_and_lifetime_are_run_scoped() {
+    let (mut route, listener) = fixture();
+    listener.set_nonblocking(true).unwrap();
+    let adapter = ChatAdapter::start("codex", &route, &Default::default()).unwrap();
+    let auth = format!("Authorization: Bearer {}", adapter.token);
+    for (path, headers, status) in [
+        ("/v1/responses", "Authorization: Bearer unrelated", 403),
+        (
+            "/v1/responses",
+            &format!("{auth}\r\nOrigin: https://example.invalid"),
+            403,
+        ),
+        (
+            "/v1/responses",
+            &format!("{auth}\r\nx-api-key: unrelated"),
+            403,
+        ),
+        (
+            "/v1/responses",
+            &format!("{auth}\r\nHost: example.invalid"),
+            403,
+        ),
+        ("/v1/messages", &auth, 404),
+        ("/v1/responses/compact", &auth, 404),
+    ] {
+        let res = send(&adapter.base_url, path, headers, json!({"input":"MARKER"}));
+        assert!(res.starts_with(&format!("HTTP/1.1 {status}")), "{res}");
+    }
+    assert!(listener.accept().is_err());
+    let url = adapter.base_url.clone();
+    drop(adapter);
+    assert!(std::net::TcpStream::connect(url.strip_prefix("http://").unwrap()).is_err());
+    for invalid in [
+        "http://example.invalid",
+        "https://user:pass@example.invalid",
+        "https://example.invalid/?token=x",
+        "https://example.invalid/#fragment",
+    ] {
+        route.endpoint = invalid.into();
+        assert!(ChatAdapter::start("codex", &route, &Default::default()).is_err());
+    }
+}
+#[test]
+fn tool_calls_stream_in_fragments_and_round_trip_in_all_protocols() {
+    for (agent, path, mut body, alias, expected) in [
+        (
+            "codex",
+            "/v1/responses",
+            json!({"tools":[{"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]}],"input":[{"role":"user","content":"MARKER"},{"type":"function_call","namespace":"files","name":"read","arguments":"{}","call_id":"old"},{"type":"function_call_output","call_id":"old","output":"tool_ok"}]}),
+            "files__read",
+            "response.completed",
+        ),
+        (
+            "antigravity",
+            "/v1beta/models/deepseek-chat:streamGenerateContent?alt=sse",
+            json!({"tools":[{"functionDeclarations":[{"name":"read"}]}],"contents":[{"role":"user","parts":[{"text":"MARKER"}]},{"role":"model","parts":[{"functionCall":{"name":"read","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"tool_ok"}}}]}]}),
+            "read",
+            "functionCall",
+        ),
+        (
+            "claude-code",
+            "/v1/messages?beta=true",
+            json!({"tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"MARKER"},{"role":"assistant","content":[{"type":"tool_use","name":"read","input":{},"id":"old"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"old","content":"tool_ok"}]}]}),
+            "read",
+            "message_stop",
+        ),
+    ] {
+        let (route, listener) = fixture();
+        let adapter = ChatAdapter::start(agent, &route, &Default::default()).unwrap();
+        let chunks = [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"new-id","type":"function","function":{"name":alias,"arguments":"{\"x\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}),
+        ];
+        let server = mock(
+            listener,
+            chunks
+                .iter()
+                .map(|v| format!("data: {v}\r\n\r\n"))
+                .collect::<String>()
+                + "data: [DONE]\r\n\r\n",
+        );
+        body["stream"] = json!(true);
+        body["metadata"] = json!({"id":"private-metadata"});
+        let res = send(
+            &adapter.base_url,
+            path,
+            &format!("Authorization: Bearer {}", adapter.token),
+            body,
+        );
+        assert!(
+            res.contains(expected)
+                && res.contains("new-id")
+                && res.contains("42")
+                && res.contains("\"name\":\"read\""),
+            "{res}"
+        );
+        if agent == "codex" {
+            assert!(res.contains("\"namespace\":\"files\""))
+        }
+        let chat = server.join().unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], alias);
+        let call = &chat["messages"][1]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], alias);
+        assert_eq!(chat["messages"][2]["tool_call_id"], call["id"]);
+        assert!(
+            chat["messages"][2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("tool_ok")
+        );
+    }
+}
+#[test]
+fn non_streaming_and_incomplete_tool_rejection() {
+    for (agent, path, body, expected) in [
+        (
+            "codex",
+            "/v1/responses",
+            json!({"input":"MARKER"}),
+            "output_text",
+        ),
+        (
+            "claude-code",
+            "/v1/messages",
+            json!({"messages":[{"role":"user","content":"MARKER"}]}),
+            "end_turn",
+        ),
+        (
+            "antigravity",
+            "/v1beta/models/deepseek-chat:generateContent",
+            json!({"contents":[{"parts":[{"text":"MARKER"}]}]}),
+            "STOP",
+        ),
+    ] {
+        let (route, listener) = fixture();
+        let adapter = ChatAdapter::start(agent, &route, &Default::default()).unwrap();
+        let auth = format!("Authorization: Bearer {}", adapter.token);
+        let incomplete=mock(listener.try_clone().unwrap(),json!({"choices":[{"message":{"tool_calls":[{"id":"bad","function":{"name":"invented","arguments":"{"}}]},"finish_reason":"length"}]}).to_string());
+        assert!(send(&adapter.base_url, path, &auth, body.clone()).starts_with("HTTP/1.1 502"));
+        incomplete.join().unwrap();
+        let server = mock(
+            listener,
+            json!({"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}).to_string(),
+        );
+        let res = send(&adapter.base_url, path, &auth, body);
+        assert!(res.contains(expected) && res.contains("hello"), "{res}");
+        assert_eq!(server.join().unwrap()["stream"], false);
+    }
+}
+
+fn stock(agent: &str, bin: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let (route, listener) = fixture();
+    let adapter = ChatAdapter::start(agent, &route, &Default::default()).unwrap();
+    let server = mock(listener,"data: {\"choices\":[{\"delta\":{\"content\":\"FIXTURE_OK\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+    let mut cmd = std::process::Command::new(std::env::var_os(bin).unwrap());
+    cmd.env_clear()
+        .env("HOME", root.path())
+        .env("TMPDIR", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(root.path());
+    match agent {
+        "antigravity" => cmd
+            .env("AGY_LLM_GATEWAY_URL", &adapter.base_url)
+            .env("AGY_LLM_GATEWAY_API_KEY", &adapter.token)
+            .env("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai")
+            .arg("--gemini_dir")
+            .arg(root.path().join(".gemini"))
+            .args([
+                "--model",
+                "deepseek-chat",
+                "--output-format",
+                "stream-json",
+                "--print-timeout",
+                "10s",
+                "-p",
+            ]),
+        "codex" => cmd
+            .env("CODEX_HOME", root.path())
+            .env("DEMO_KEY", &adapter.token)
+            .args([
+                "exec",
+                "--skip-git-repo-check",
+                "--json",
+                "-c",
+                "check_for_update_on_startup=false",
+                "-c",
+                "web_search=\"disabled\"",
+                "-c",
+                "model_provider=\"fixture\"",
+                "-c",
+                "model=\"deepseek-chat\"",
+                "-c",
+                "model_providers.fixture.name=\"fixture\"",
+                "-c",
+                &format!(
+                    "model_providers.fixture.base_url=\"{}/v1\"",
+                    adapter.base_url
+                ),
+                "-c",
+                "model_providers.fixture.wire_api=\"responses\"",
+                "-c",
+                "model_providers.fixture.env_key=\"DEMO_KEY\"",
+                "-c",
+                "model_providers.fixture.request_max_retries=0",
+                "-c",
+                "model_providers.fixture.stream_max_retries=0",
+            ]),
+        _ => cmd
+            .env("ANTHROPIC_BASE_URL", &adapter.base_url)
+            .env("ANTHROPIC_API_KEY", &adapter.token)
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .args(["--bare", "--model", "deepseek-chat", "-p"]),
+    };
+    let out = cmd.arg("MARKER").output().unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("FIXTURE_OK"),
+        "{out:?}"
+    );
+    server.join().unwrap();
+}
+#[test]
+#[ignore = "requires isolated HOME, loopback-only sandbox and MATOU_TEST_CODEX"]
+fn stock_codex() {
+    stock("codex", "MATOU_TEST_CODEX");
+}
+#[test]
+#[ignore = "requires isolated HOME, loopback-only sandbox and MATOU_TEST_AGY"]
+fn stock_agy() {
+    stock("antigravity", "MATOU_TEST_AGY");
+}
+#[test]
+#[ignore = "requires isolated HOME, loopback-only sandbox and MATOU_TEST_CLAUDE"]
+fn stock_claude() {
+    stock("claude-code", "MATOU_TEST_CLAUDE");
+}
+
+#[test]
+fn chat_only_agy_launch_keeps_identity_after_search_overlay() {
+    use crate::antigravity_launch as agy;
+    let tmp = tempfile::tempdir().unwrap();
+    let (route, _upstream) = fixture();
+    let hash = route.endpoint_hash();
+    let mut env = BTreeMap::new();
+    env.insert(
+        "AGY_BIN".into(),
+        std::env::current_exe().unwrap().into_os_string(),
+    );
+    let mut plan = agy::prepare_routed(
+        agy::LaunchInput {
+            cwd: tmp.path(),
+            settings_path: None,
+            model: None,
+            permission: agy::PermissionMode::Default,
+            mode: agy::LaunchMode::Fresh,
+            inherited_environment: env,
+            run_environment: Default::default(),
+        },
+        Some(route),
+    )
+    .unwrap();
+    assert_eq!(plan.preferences["agentEndpointHash"], hash);
+    assert!(
+        !plan
+            .environment
+            .values()
+            .any(|v| v == "synthetic-provider-key")
+    );
+    let mut previous = String::new();
+    for round in 0..2 {
+        if round == 1 {
+            let (mut search, _listener) = fixture();
+            search.via_chat = false;
+            crate::agent_search::antigravity(&search, &mut plan).unwrap();
+        }
+        let actual = agy::endpoint_hash(
+            agy::env_value(&plan.environment, "AGY_LLM_GATEWAY_URL")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        );
+        let proxy = plan.search.as_ref().unwrap();
+        assert_ne!(actual, hash);
+        assert_eq!(proxy.upstream_hash(&actual), Some(hash.as_str()));
+        assert_eq!(proxy.upstream_hash(&previous), None);
+        previous = actual;
+    }
+}
+
+#[test]
+fn chat_preserves_agent_effort_and_rejects_unknown_settings() {
+    for (kind, mut data) in [
+        (
+            Protocol::Messages,
+            json!({"messages":[{"role":"user","content":"text"}],"output_config":{"effort":"high"}}),
+        ),
+        (
+            Protocol::Responses,
+            json!({"input":"text","reasoning":{"effort":"high"}}),
+        ),
+        (
+            Protocol::Gemini,
+            json!({"contents":[{"role":"user","parts":[{"text":"text"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}),
+        ),
+    ] {
+        assert_eq!(
+            request::convert(kind, &data, "model", true).unwrap().body["reasoning_effort"],
+            "high"
+        );
+        match kind {
+            Protocol::Messages => data["output_config"]["effort"] = json!("unknown"),
+            Protocol::Responses => data["reasoning"]["effort"] = json!("unknown"),
+            Protocol::Gemini => {
+                data["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!("unknown")
+            }
+        }
+        assert!(request::convert(kind, &data, "model", true).is_err());
+    }
+}
+
+#[test]
+fn custom_roundtrip_and_aliases() {
+    let ns = "files".repeat(25);
+    let raw = "patch\n\"中文\"\\";
+    let mut input = json!({"tools":[{"type":"namespace","name":ns,"tools":[{"type":"custom","name":"write","format":{"type":"text"}}]}],"tool_choice":{"type":"custom","name":"write","namespace":ns},"input":[{"type":"custom_tool_call","call_id":"old","namespace":ns,"name":"write","input":raw},{"type":"custom_tool_call_output","call_id":"old","output":"ok"}]});
+    let chat = request::convert(Protocol::Responses, &input, "demo", false).unwrap();
+    let f = &chat.body["messages"][0]["tool_calls"][0]["function"];
+    assert_eq!(f["name"], chat.body["tool_choice"]["function"]["name"]);
+    assert_eq!(f["name"], chat.body["tools"][0]["function"]["name"]);
+    assert!(f["name"].as_str().unwrap().len() <= 64);
+    for (args, ok) in [
+        (json!({"input":raw}), true),
+        (json!({"input":"bad","extra":1}), false),
+    ] {
+        let reply=response::Output::new(Protocol::Responses,"demo",chat.names.clone()).complete(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"new","function":{"name":f["name"],"arguments":args.to_string()}}]}}]}));
+        assert_eq!(reply.is_ok(), ok);
+        if ok {
+            let item = &reply.unwrap()["output"][0];
+            assert_eq!(item["type"], "custom_tool_call");
+            assert_eq!(item["input"], raw);
+            assert_eq!(item["namespace"], ns);
+        }
+    }
+    input["tools"][0]["tools"][0]["format"] = json!({"type":"grammar"});
+    assert!(request::convert(Protocol::Responses, &input, "demo", false).is_err());
+}
+#[test]
+fn inline_images_and_unmatched_results() {
+    let url = "data:image/png;base64,aGk=";
+    for (protocol, data) in [
+        (
+            Protocol::Responses,
+            json!({"input":[{"role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_image","image_url":url}]}]}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]}]}),
+        ),
+        (
+            Protocol::Gemini,
+            json!({"contents":[{"parts":[{"text":"hi"},{"inlineData":{"mimeType":"image/png","data":"aGk="}}]}]}),
+        ),
+    ] {
+        let chat = request::convert(protocol, &data, "demo", false).unwrap();
+        assert_eq!(
+            chat.body["messages"][0]["content"][1]["image_url"]["url"],
+            url
+        );
+        assert!(
+            request::convert(
+                protocol,
+                &serde_json::from_str(&data.to_string().replace("aGk=", "!bad")).unwrap(),
+                "demo",
+                false
+            )
+            .is_err()
+        );
+    }
+    assert!(request::convert(Protocol::Messages,&json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"bad","content":"ok"}]}]}),"demo",false).is_err());
+}
+#[test]
+fn custom_stream_usage_and_safe_error() {
+    for error in [true, false] {
+        let (route, listener) = fixture();
+        let adapter = ChatAdapter::start("codex", &route, &Default::default()).unwrap();
+        let end = if error {
+            json!({"error":{"message":"private-marker"}})
+        } else {
+            json!({"usage":{"prompt_tokens":12,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":3}}})
+        };
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"new","function":{"name":"patch","arguments":"{\"input\":\"abc\"}"}}]},"finish_reason":"tool_calls"}]});
+        let server = mock(
+            listener,
+            format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+        );
+        let res = send(
+            &adapter.base_url,
+            "/v1/responses",
+            &format!("Authorization: Bearer {}", adapter.token),
+            json!({"input":"MARKER","tools":[{"type":"custom","name":"patch"}],"stream":true}),
+        );
+        assert!(!res.contains("private-marker"));
+        assert_eq!(res.contains("response.failed"), error, "{res}");
+        assert_eq!(res.contains("response.custom_tool_call_input.done"), !error);
+        if !error {
+            assert!(res.contains("\"cached_tokens\":3"));
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn handoff_keeps_ids_and_rejects_reordered_or_ambiguous_turns() {
+    let mut gemini = json!({"contents":[{"role":"model","parts":[{"functionCall":{"name":"f","id":"a","args":{}}},{"functionCall":{"name":"f","id":"b","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"f","id":"b","response":{"ok":true}}},{"functionResponse":{"name":"f","id":"a","response":{"ok":true}}}]}]});
+    let chat = request::convert(Protocol::Gemini, &gemini, "demo", false).unwrap();
+    assert_eq!(chat.body["messages"][1]["tool_call_id"], "b");
+    for part in gemini["contents"][1]["parts"].as_array_mut().unwrap() {
+        part["functionResponse"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+    }
+    assert!(request::convert(Protocol::Gemini, &gemini, "demo", false).is_err());
+    let mut claude = json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"f","id":"a","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"},{"type":"text","text":"next"}]}]});
+    let chat = request::convert(Protocol::Messages, &claude, "demo", false).unwrap();
+    assert_eq!(chat.body["messages"][2]["content"], "next");
+    claude["messages"][1]["content"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    assert!(request::convert(Protocol::Messages, &claude, "demo", false).is_err());
+}
+#[test]
+fn rejects_mismatched_custom_result() {
+    let data = json!({"input":[{"type":"custom_tool_call","name":"f","input":"data","call_id":"a"},{"type":"function_call_output","call_id":"a","output":"done"}]});
+    assert!(request::convert(Protocol::Responses, &data, "demo", false).is_err());
+}

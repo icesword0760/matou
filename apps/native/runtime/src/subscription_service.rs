@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use matou_native_core::{
     claude_role_budget::{CLAUDE_ROLES, disables_1m_context},
     provider_config::{
-        ProviderConfigStore, StoredSubscription, SubscriptionAccountIdentity, iso_time,
+        AgentRoute, ProviderConfigStore, StoredSubscription, SubscriptionAccountIdentity, iso_time,
     },
     provider_launch::{
         ClaudeLaunch, PreparedSubscriptionLaunch, PreparedSubscriptionTarget, role_model_env_key,
@@ -101,6 +101,16 @@ impl std::fmt::Display for LaunchIssue {
 impl std::error::Error for LaunchIssue {}
 
 impl LaunchIssue {
+    pub(crate) fn quota_blocked(&self) -> bool {
+        matches!(
+            self,
+            Self::CredentialUnavailable(CredentialIssue {
+                reason: CredentialReason::QuotaExhausted,
+                ..
+            })
+        )
+    }
+
     pub(crate) fn cacheable_for_request(&self) -> bool {
         !matches!(
             self,
@@ -676,7 +686,84 @@ impl SubscriptionService {
         })
     }
 
-    #[cfg(test)]
+    /// The logical endpoint identifies a saved account, never a network address.
+    /// Re-read on both sides of preparation: a re-login may reuse the provider id.
+    pub(crate) fn bind_codex(&self, route: &AgentRoute) -> Result<Arc<TargetBinding>> {
+        self.prepare_codex_binding(route)
+            .map_err(|e| self.safe_launch_error(e))
+    }
+
+    fn prepare_codex_binding(&self, route: &AgentRoute) -> Result<Arc<TargetBinding>> {
+        let check = || -> Result<()> {
+            ensure!(
+                route.is_codex_subscription()
+                    && route.api_key.is_empty()
+                    && !route.via_chat
+                    && self
+                        .store
+                        .codex_subscription_route(&route.target)?
+                        .endpoint_hash()
+                        == route.endpoint_hash(),
+                LaunchIssue::AccountUnavailable
+            );
+            Ok(())
+        };
+        check()?;
+        let binding = self.prepare_model_target(&PreparedSubscriptionTarget {
+            provider_id: route.target.provider_id.clone(),
+            provider: "codex",
+            model: Some(route.target.model.clone()),
+        })?;
+        check()?;
+        self.codex_connection(&binding)?;
+        Ok(binding)
+    }
+
+    /// A lease keeps the engine alive, not the account authorized. Check the
+    /// current engine view even if its generation hasn't changed since launch.
+    pub(crate) fn codex_connection(&self, binding: &TargetBinding) -> Result<RouterConnection> {
+        let _serial = self.serial.lock().unwrap();
+        ensure!(
+            binding.target.provider == "codex",
+            LaunchIssue::AccountUnavailable
+        );
+        let connection = self.connection(binding, None)?;
+        let row = self
+            .store
+            .subscription(&binding.target.provider_id)?
+            .context(LaunchIssue::AccountUnavailable)?;
+        let files = ManagementClient::new(&connection).credentials()?;
+        let file = credential_entry(&files, SubscriptionProvider::ChatGpt, &binding.identity)
+            .context(LaunchIssue::AccountUnavailable)?;
+        let fallback = if quota_timestamp(&file["next_retry_after"])
+            .is_some_and(|until| until > SystemTime::now())
+        {
+            CredentialReason::QuotaExhausted
+        } else {
+            CredentialReason::Unavailable
+        };
+        if let Some(issue) = credential_issue(&row, Some(file), fallback) {
+            return Err(issue.into());
+        }
+        ensure!(
+            credential_active(file)
+                && file["auth_index"] == binding.auth_index
+                && binding
+                    .identity
+                    .email
+                    .as_deref()
+                    .is_none_or(|expected| file["email"] == expected)
+                && files
+                    .iter()
+                    .filter(|entry| entry["provider"] == "codex" && entry["disabled"] != true)
+                    .count()
+                    == 1,
+            LaunchIssue::AccountUnavailable
+        );
+        self.assert_identity(binding)?;
+        Ok(connection)
+    }
+
     pub fn prepare_model_target(
         &self,
         target: &PreparedSubscriptionTarget,

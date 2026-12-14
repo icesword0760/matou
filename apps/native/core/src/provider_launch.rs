@@ -226,6 +226,8 @@ pub const CLAUDE_PERMISSION_MODES: [&str; 6] = [
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Provider {
+    #[serde(default)]
+    via_chat: bool,
     id: String,
     endpoint: String,
     model: String,
@@ -871,6 +873,7 @@ pub struct PreparedSubscriptionTarget {
 
 #[derive(Clone)]
 pub struct ClaudeGatewayConnection {
+    pub via_chat: bool,
     pub endpoint: url::Url,
     pub api_key: String,
     pub official_oauth: Option<OfficialClaudeOAuth>,
@@ -934,6 +937,7 @@ pub struct ClaudeGatewayRole {
     pub connection: ClaudeGatewayConnection,
     pub model: String,
     catalog_model: String,
+    subscription_identity: Option<String>,
     display_name: Option<String>,
     provider_id: String,
     pub provider_name: String,
@@ -948,6 +952,50 @@ pub struct ClaudeGatewayRole {
 impl ClaudeGatewayRole {
     pub fn provider_id(&self) -> &str {
         &self.provider_id
+    }
+
+    pub fn catalog_model(&self) -> &str {
+        &self.catalog_model
+    }
+
+    fn subscription_digest(row: &Value) -> String {
+        use sha2::{Digest, Sha256};
+        let identity = (&row["credentialRef"], &row["account"]["email"]);
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap())
+        )
+    }
+
+    pub(crate) fn matches_subscription(&self, row: &Value) -> bool {
+        self.subscription_identity.as_ref() == Some(&Self::subscription_digest(row))
+    }
+
+    // Internal only. Bind the confirmation to the actual wire receiver, not
+    // just a display name. OAuth tokens may rotate under the same identity.
+    pub fn receiver_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let c = &self.connection;
+        let receiver = (
+            &self.provider_id,
+            &self.catalog_model,
+            &self.model,
+            &self.effort,
+            self.context_window,
+            self.max_output_tokens,
+            c.endpoint.as_str(),
+            c.via_chat,
+            &c.api_key,
+            c.official_oauth.as_ref().map(|o| &o.identity),
+            &self.subscription_identity,
+            c.subscription
+                .as_ref()
+                .map(|s| (&s.provider_id, s.provider, &s.model)),
+        );
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&receiver).unwrap())
+        )
     }
 
     /// The CLI routes by alias here, so the gateway must request the longer window.
@@ -1073,10 +1121,47 @@ impl ClaudeGatewayProjection {
     ) -> impl Iterator<Item = &ClaudeGatewayConnection> {
         let role =
             current_role.and_then(|role| ROLES.iter().position(|candidate| *candidate == role));
-        self.source.iter().chain(
-            role.into_iter()
-                .filter_map(|index| self.role_target(index).map(|role| &role.connection)),
-        )
+        let selected = role.and_then(|index| self.role_target(index));
+        let assigned = selected.is_some() && self.startup_role == current_role;
+        // An exact subscription reused as the default source is lazy when
+        // the CLI starts on a managed tier. Binding it here would block an
+        // API tier on an unrelated account's quota. Keep literal routes intact.
+        self.source
+            .iter()
+            .filter(move |source| {
+                !assigned
+                    || source
+                        .subscription
+                        .as_ref()
+                        .is_none_or(|s| s.model.is_none())
+            })
+            .chain(selected.map(|role| &role.connection))
+    }
+
+    /// A missing service may only leave an unused tier offline. Never
+    /// substitute a different account for that tier, search or compaction.
+    pub fn requires_subscription_service(&self) -> bool {
+        let Some(role) = self
+            .startup_role
+            .filter(|r| self.role_assignments.contains_key(*r))
+        else {
+            return self.subscription_providers().next().is_some();
+        };
+        self.startup_connections(Some(role))
+            .any(|c| c.subscription.is_some())
+            || self
+                .web_search
+                .as_ref()
+                .is_some_and(|t| t.connection.subscription.is_some())
+            || match &self.compaction {
+                Some(ClaudeGatewayCompaction::Snapshot { target, .. }) => {
+                    target.connection.subscription.is_some()
+                }
+                Some(ClaudeGatewayCompaction::OnFirstRequest(lazy)) => {
+                    lazy.subscription_provider.is_some()
+                }
+                None => false,
+            }
     }
 
     pub fn subscription_providers(&self) -> impl Iterator<Item = &'static str> {
@@ -1199,7 +1284,7 @@ impl ClaudeGatewayProjection {
     fn direct_gateway_required(&self) -> bool {
         self.stream_keep_alive
             || self.source.as_ref().is_some_and(|source| {
-                source.subscription.is_some()
+                source.via_chat || source.subscription.is_some()
                     || (source.endpoint.host_str() == Some("api.deepseek.com")
                         && source.endpoint.path().trim_end_matches('/') == "/anthropic")
             })
@@ -1986,6 +2071,11 @@ pub fn prepare_claude_fork(
 
 #[derive(Clone, Copy)]
 pub enum ClaudeTarget<'a> {
+    SwitchRole {
+        id: &'a str,
+        preferences: &'a ClaudeRoleLaunchPreferences,
+        native_catalog: &'a dyn Fn() -> Vec<Value>,
+    },
     New {
         assignments: Option<&'a ClaudeRoleAssignments>,
         budget_preferences: Option<(&'a ClaudeRoleLaunchPreferences, &'a dyn Fn() -> Vec<Value>)>,
@@ -2137,7 +2227,31 @@ fn prepare_claude(
     }
     validate_cwd(cwd)?;
     let config = read_provider_config(data_root)?;
+    let switching = matches!(target, Some(ClaudeTarget::SwitchRole { .. }));
     let (managed_restart, target) = match target {
+        Some(ClaudeTarget::SwitchRole {
+            id,
+            preferences,
+            native_catalog,
+        }) => {
+            let role = binding["assignedRole"]
+                .as_str()
+                .context("Missing switch role")?;
+            let a = preferences
+                .assignments
+                .get(role)
+                .context("Missing switch assignment")?;
+            ensure!(
+                !id.trim().is_empty()
+                    && binding["providerConfigId"] == a.provider_id
+                    && binding["model"] == a.model,
+                "Claude switch binding changed"
+            );
+            (
+                Some((preferences, native_catalog)),
+                Some(ClaudeTarget::Resume(id)),
+            )
+        }
         Some(ClaudeTarget::Restart {
             resume_id,
             remembered,
@@ -2157,11 +2271,12 @@ fn prepare_claude(
         _ => binding,
     };
     // An existing shared conversation keeps its exact receiver even when
-    // the user subsequently assigns its tier to another provider.
+    // the user subsequently assigns its tier to another provider. Only an
+    // explicitly confirmed switch requests a new assigned receiver.
     let pinned;
     let provider_binding = if let Some(id) = provider_binding["providerConfigId"]
         .as_str()
-        .filter(|id| id.starts_with("matou-shared-"))
+        .filter(|id| !switching && id.starts_with("matou-shared-"))
     {
         let row =
             provider_entry(&config, id).context("Saved shared Claude provider unavailable")?;
@@ -2603,6 +2718,16 @@ fn prepare_claude(
     {
         launch.capture_restart_gateway(preferences, native_catalog, &environment)?;
     }
+    if switching {
+        let gateway = launch
+            .gateway
+            .as_ref()
+            .context("Missing Claude switch gateway")?;
+        ensure!(
+            gateway.startup_role == launch.assigned_role && launch.assigned_role.is_some(),
+            "Claude switch lost requested tier"
+        );
+    }
     Ok(launch)
 }
 
@@ -2874,6 +2999,10 @@ fn gateway_target(
         connection,
         model,
         catalog_model: catalog_model.into(),
+        subscription_identity: provider
+            .subscription
+            .as_ref()
+            .map(ClaudeGatewayRole::subscription_digest),
         display_name: metadata
             .and_then(|item| item["displayName"].as_str())
             .map(str::trim)
@@ -3361,6 +3490,7 @@ impl<'a> OfficialCapture<'a> {
             .account
             .get_or_init(|| self.environment.capture(name).ok());
         Some(ClaudeGatewayConnection {
+            via_chat: false,
             endpoint: url::Url::parse(OFFICIAL_ENDPOINT).expect("official HTTPS endpoint"),
             api_key: String::new(),
             official_oauth: Some(account.as_ref()?.clone()),
@@ -3373,6 +3503,7 @@ fn gateway_connection(provider: &Provider) -> Option<ClaudeGatewayConnection> {
     if provider.is_subscription() {
         let provider_kind = subscription_provider(provider.subscription.as_ref()?)?;
         return Some(ClaudeGatewayConnection {
+            via_chat: false,
             endpoint: url::Url::parse("http://127.0.0.1").expect("loopback endpoint"),
             api_key: String::new(),
             official_oauth: None,
@@ -3396,6 +3527,7 @@ fn gateway_connection(provider: &Provider) -> Option<ClaudeGatewayConnection> {
         return None;
     }
     Some(ClaudeGatewayConnection {
+        via_chat: provider.via_chat,
         endpoint,
         api_key: api_key.into(),
         official_oauth: None,

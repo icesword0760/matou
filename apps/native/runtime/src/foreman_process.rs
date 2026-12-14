@@ -650,6 +650,7 @@ pub(super) fn launch_turn_locked(
         "pid",
         "supervisorPid",
         "nativeSupervisorPid",
+        "finalFeedOffset",
         "endedAt",
         "exitCode",
         "error",
@@ -777,6 +778,12 @@ fn finish(
     state.as_object_mut().unwrap().remove("pendingExternalSend");
 
     let text = final_text(dir, task, state);
+    // A watch can attach between the final append and publication of state.json.
+    state["finalFeedOffset"] = match fs::metadata(dir.join("feed.log")) {
+        Ok(file) => json!(file.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => json!(0),
+        Err(_) => Value::Null,
+    };
     let mut fed = append_raw_feed(dir, &text);
     let mut saved = write_json(&dir.join("state.json"), state);
     // A detached worker may be the only process able to retry a temporarily locked file.

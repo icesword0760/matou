@@ -33,7 +33,7 @@ use url::Url;
 
 type ConnectionError = Box<dyn Error + Send + Sync>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ProxyEnvironment(BTreeMap<&'static str, String>);
 
 impl ProxyEnvironment {

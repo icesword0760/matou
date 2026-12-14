@@ -1,6 +1,7 @@
 //! Agent choices reference a single existing provider row. Only the launch
 //! resolver reads its key. Official accounts never participate in this lookup.
 use super::*;
+mod allocation;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub struct AgentChoice {
 
 // Intentionally neither Debug nor Serialize.
 pub struct AgentRoute {
+    /// True only for an explicit shared Chat Completions catalog, never OAuth.
+    pub via_chat: bool,
     pub target: AgentTarget,
     pub endpoint: String,
     pub api_key: String,
@@ -72,6 +75,11 @@ pub(super) fn update_catalogs(
         row.get("builtIn") != Some(&Value::Bool(true)),
         "Official accounts cannot be shared"
     );
+    let base = row
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .context("Missing provider endpoint")?
+        .to_owned();
     let saved = row
         .entry("agentCatalogs")
         .or_insert_with(|| json!({}))
@@ -82,44 +90,276 @@ pub(super) fn update_catalogs(
             catalog["protocol"] == protocol(agent)?,
             "Incompatible model protocol"
         );
-        let models = catalog["models"]
-            .as_array()
-            .context("Missing agent models")?;
-        let mut ids = std::collections::HashSet::new();
-        for model in models {
-            let id = model["id"].as_str().context("Missing agent model ID")?;
-            ensure!(
-                valid_model(id)
-                    && ids.insert(id)
-                    && model["contextWindow"].as_u64().is_some_and(|n| n > 0)
-                    && model.as_object().is_some_and(|m| m.len() == 2),
-                "Invalid agent model"
-            );
-        }
+        ensure!(
+            catalog
+                .as_object()
+                .is_some_and(|obj| obj.keys().all(|key| matches!(
+                    key.as_str(),
+                    "protocol" | "endpoint" | "models" | "searchEndpoint" | "searchModels"
+                ))),
+            "Invalid catalog fields"
+        );
+        ensure!(catalog["models"].is_array(), "Missing agent models");
+        ensure!(
+            agent != "claude-code"
+                || (catalog["searchModels"].is_null() && catalog["searchEndpoint"].is_null()),
+            "Use Claude web search assignments"
+        );
         let entry = saved
             .entry(agent)
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .context("Invalid agent catalog")?;
         entry.insert("protocol".into(), catalog["protocol"].clone());
-        let mut updated = Vec::new();
-        for model in models {
-            let mut item = entry
-                .get("models")
-                .and_then(Value::as_array)
-                .and_then(|list| list.iter().find(|m| m["id"] == model["id"]))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            item["id"] = model["id"].clone();
-            item["contextWindow"] = model["contextWindow"].clone();
-            updated.push(item);
+        for field in ["endpoint", "searchEndpoint"] {
+            if let Some(value) = catalog.get(field) {
+                if value.is_null() || value == "" {
+                    entry.shift_remove(field);
+                } else {
+                    let url = value.as_str().context("Invalid catalog endpoint")?;
+                    scoped_endpoint(&base, url)?;
+                    entry.insert(field.into(), json!(url));
+                }
+            }
         }
-        entry.insert("models".into(), Value::Array(updated));
+        for field in ["models", "searchModels"] {
+            let Some(value) = catalog.get(field) else {
+                continue;
+            };
+            let mut ids = std::collections::HashSet::new();
+            let mut updated = Vec::new();
+            for model in value.as_array().context("Invalid model list")? {
+                let id = model["id"].as_str().context("Missing agent model ID")?;
+                ensure!(
+                    valid_model(id)
+                        && ids.insert(id)
+                        && model["contextWindow"]
+                            .as_u64()
+                            .is_some_and(|n| n > 0 && i64::try_from(n).is_ok())
+                        && model.as_object().is_some_and(|m| m.len() == 2),
+                    "Invalid agent model"
+                );
+                let mut item = entry
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .and_then(|list| list.iter().find(|m| m["id"] == model["id"]))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                item["id"] = model["id"].clone();
+                item["contextWindow"] = model["contextWindow"].clone();
+                updated.push(item);
+            }
+            entry.insert(field.into(), Value::Array(updated));
+        }
+        if entry.contains_key("searchEndpoint")
+            || entry
+                .get("searchModels")
+                .and_then(Value::as_array)
+                .is_some_and(|list| !list.is_empty())
+        {
+            check_search_endpoint(
+                entry
+                    .get("searchEndpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&base),
+            )?;
+        }
     }
     Ok(())
 }
 
+fn safe_endpoint(endpoint: &str) -> Result<url::Url> {
+    ensure!(
+        !endpoint.contains(['\\', '\r', '\n', '\t']) && endpoint.trim() == endpoint,
+        "Invalid endpoint"
+    );
+    let url = url::Url::parse(endpoint).ok().context("Invalid endpoint")?;
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && (url.scheme() == "https"
+                || url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))),
+        "Unsafe model endpoint"
+    );
+    Ok(url)
+}
+
+// Subscription login/session hosts do not implement the API-key adapters.
+// This is independent of the provider that owns the user's primary model.
+fn check_search_endpoint(endpoint: &str) -> Result<()> {
+    let url = safe_endpoint(endpoint)?;
+    let host = url
+        .host_str()
+        .context("Missing search host")?
+        .trim_end_matches('.');
+    let subscription = [
+        "chatgpt.com",
+        "auth.openai.com",
+        "chat.openai.com",
+        "claude.ai",
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "autopush-cloudcode-pa.googleapis.com",
+    ];
+    ensure!(
+        !subscription
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))),
+        "Web search requires an API key endpoint, not a subscription endpoint"
+    );
+    Ok(())
+}
+
+fn scoped_endpoint(base: &str, selected: &str) -> Result<()> {
+    ensure!(
+        safe_endpoint(base)?.origin() == safe_endpoint(selected)?.origin(),
+        "Agent endpoint must use the provider origin"
+    );
+    Ok(())
+}
+
+/// Use the declared Chat API as a secondary transport, never infer it from
+/// a URL or a model name. A search-only catalog is not a main-model override.
+pub fn chat_fallback<'a>(row: &'a Value, agent: &str) -> Option<&'a Value> {
+    let cat = &row["agentCatalogs"]["dsh"];
+    let native = &row["agentCatalogs"][agent];
+    let search_only = native["models"].as_array().is_some_and(Vec::is_empty)
+        && native["searchModels"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+        && native["endpoint"].is_null()
+        && protocol(agent).is_ok_and(|p| native["protocol"] == p);
+    (matches!(agent, "codex" | "antigravity" | "claude-code")
+        && (native.is_null() || search_only)
+        && (agent != "claude-code" || row["cli"] == "codex")
+        && row["builtIn"] != true
+        && row["kind"] != "subscription"
+        && row.get("subscription").is_none()
+        && cat["protocol"] == "openai-completions"
+        && cat["models"].as_array().is_some_and(|m| !m.is_empty()))
+    .then_some(cat)
+}
+
+pub const CODEX_SUBSCRIPTION: &str = "codex-subscription";
+
+/// Only the account's own directory can make a subscription model selectable.
+/// Never present bundled model IDs as account entitlements.
+pub fn codex_subscription_catalog(row: &Value) -> Option<Value> {
+    let sub = &row["subscription"];
+    let id = row["id"].as_str().filter(|id| !id.is_empty())?;
+    if row["kind"] != "subscription"
+        || sub["provider"] != "codex"
+        || sub["account"]["status"] != "ready"
+        || row["builtIn"] == true
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut models = vec![];
+    for model in sub["modelMetadata"].as_array()? {
+        let Some(name) = model["id"].as_str().filter(|name| valid_model(name)) else {
+            continue;
+        };
+        if !seen.insert(name) {
+            return None;
+        }
+        if validate_subscription_role(sub, std::slice::from_ref(model), name, None).is_err()
+            || name.starts_with("matou-")
+        {
+            continue;
+        }
+        let Some(limit) = model["contextWindow"]
+            .as_u64()
+            .filter(|n| *n > 0 && i64::try_from(*n).is_ok())
+        else {
+            continue;
+        };
+        let mut item = json!({"id":name,"contextWindow":limit});
+        if let Some(levels) = model["supportedEfforts"].as_array() {
+            item["supportedEfforts"] = json!(
+                levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|k| CODEX_EFFORTS.contains(k))
+                    .collect::<Vec<_>>()
+            );
+        }
+        models.push(item);
+    }
+    if models.is_empty() {
+        return None;
+    }
+    Some(
+        json!({"cli":CODEX_SUBSCRIPTION,"name":row["name"],"id":id,"agentCatalogs":{"codex":{"protocol":"openai-responses","models":models}}}),
+    )
+}
+
+fn subscription_route(state: &Value, target: &AgentTarget) -> Result<AgentRoute> {
+    use sha2::{Digest, Sha256};
+    ensure!(
+        target.source == CODEX_SUBSCRIPTION,
+        "Not a managed Codex subscription"
+    );
+    let mut accounts = state["providers"]["claude-code"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["id"] == target.provider_id);
+    let row = accounts.next().context("Missing Codex subscription")?;
+    ensure!(accounts.next().is_none(), "Ambiguous Codex subscription");
+    let identity = subscription_identity(row).context("Missing subscription identity")?;
+    let directory = codex_subscription_catalog(row).context("ChatGPT subscription unavailable")?;
+    let capacity = directory["agentCatalogs"]["codex"]["models"]
+        .as_array()
+        .and_then(|list| list.iter().find(|item| item["id"] == target.model))
+        .and_then(|item| item["contextWindow"].as_u64())
+        .context("Selected model is not available for this account")?;
+    // This is a local identity stamp, not a routable URL or a credential.
+    let pin = Sha256::digest(serde_json::to_vec(&(
+        &target.provider_id,
+        identity.credential_name,
+        identity.auth_index,
+        identity.email,
+    ))?);
+    Ok(AgentRoute {
+        target: target.clone(),
+        endpoint: format!("matou-subscription://codex/{pin:x}"),
+        api_key: String::new(),
+        capacity,
+        via_chat: false,
+        compaction: None,
+        effort: None,
+        context_window: None,
+    })
+}
+
 fn resolve(state: &Value, agent: &str, target: &AgentTarget) -> Result<AgentRoute> {
+    if agent == "codex" && target.source == CODEX_SUBSCRIPTION {
+        return subscription_route(state, target);
+    }
+    resolve_catalog(state, agent, target, false)
+}
+
+// The original Claude editor already records Messages models and their limits.
+// A different protocol, a search route or a different endpoint always needs
+// its own explicitly confirmed catalog.
+fn claude_metadata<'a>(row: &'a Value, agent: &str, source: &str) -> Option<&'a Value> {
+    (agent == "claude-code" && source == agent && row["agentCatalogs"][agent].is_null())
+        .then_some(&row["modelMetadata"])
+}
+
+// Search has its own explicit allowlist. Its wire format is fixed by the
+// adapter (Gemini / Responses / DSH Messages), never inferred from model IDs.
+fn resolve_catalog(
+    state: &Value,
+    agent: &str,
+    target: &AgentTarget,
+    search: bool,
+) -> Result<AgentRoute> {
     ensure!(
         CLIS.contains(&target.source.as_str())
             && !target.provider_id.is_empty()
@@ -139,35 +379,38 @@ fn resolve(state: &Value, agent: &str, target: &AgentTarget) -> Result<AgentRout
             && row.get("subscription").is_none(),
         "Ambiguous or official provider"
     );
-    let catalog = &row["agentCatalogs"][agent];
+    let chat = chat_fallback(row, agent).filter(|_| !search);
+    let catalog = chat.unwrap_or(&row["agentCatalogs"][agent]);
+    let metadata = claude_metadata(row, agent, &target.source).filter(|_| !search);
     ensure!(
-        catalog["protocol"] == protocol(agent)?,
+        chat.is_some() || metadata.is_some() || catalog["protocol"] == protocol(agent)?,
         "Provider protocol not confirmed"
     );
-    let capacity = catalog["models"]
+    let models = metadata.unwrap_or(&catalog[if search { "searchModels" } else { "models" }]);
+    let capacity = models
         .as_array()
         .and_then(|models| models.iter().find(|m| m["id"] == target.model))
         .and_then(|m| m["contextWindow"].as_u64())
         .filter(|n| *n > 0)
         .context("Model or context limit not confirmed")?;
     let endpoint = row["endpoint"].as_str().context("No endpoint")?;
-    let url = url::Url::parse(endpoint).ok().context("Invalid endpoint")?;
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && (url.scheme() == "https"
-                || url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))),
-        "Unsafe model endpoint"
-    );
+    let field = if search { "searchEndpoint" } else { "endpoint" };
+    let selected = match catalog.get(field) {
+        Some(value) => value.as_str().context("Invalid catalog endpoint")?,
+        None => endpoint,
+    };
+    scoped_endpoint(endpoint, selected)?;
+    if search || chat.is_some() {
+        check_search_endpoint(selected)?;
+    }
     let key = row["apiKey"]
         .as_str()
         .filter(|key| !key.is_empty() && key.bytes().all(|b| (0x21..=0x7e).contains(&b)))
         .context("Missing provider API key")?;
     Ok(AgentRoute {
+        via_chat: chat.is_some(),
         target: target.clone(),
-        endpoint: endpoint.to_owned(),
+        endpoint: selected.to_owned(),
         api_key: key.to_owned(),
         capacity,
         compaction: None,
@@ -177,21 +420,39 @@ fn resolve(state: &Value, agent: &str, target: &AgentTarget) -> Result<AgentRout
 }
 
 pub(super) fn referenced(state: &Value, source: &str, id: &str) -> bool {
+    if source == "claude-code" && referenced(state, CODEX_SUBSCRIPTION, id) {
+        return true;
+    }
     state["agentSettings"]
         .as_object()
         .into_iter()
         .flat_map(|a| a.values())
         .any(|slots| {
-            ["default", "draft"].iter().any(|slot| {
-                ["target", "compaction"].iter().any(|key| {
-                    let target = &slots[*slot][key];
-                    target["source"] == source && target["providerId"] == id
+            allocation::SLOTS
+                .iter()
+                .any(|slot| allocation::references(&slots[*slot], source, id))
+                || ["default", "draft"].iter().any(|slot| {
+                    ["target", "compaction"].iter().any(|key| {
+                        let target = &slots[*slot][key];
+                        target["source"] == source && target["providerId"] == id
+                    })
                 })
-            })
         })
 }
 
 impl ProviderConfigStore {
+    pub fn codex_subscription_route(&self, target: &AgentTarget) -> Result<AgentRoute> {
+        let state = self.read()?;
+        let account = self
+            .subscription(&target.provider_id)?
+            .context("Missing Codex subscription")?;
+        ensure!(
+            account.account["status"] == "ready",
+            "Sign in to ChatGPT again"
+        );
+        subscription_route(&state, target)
+    }
+
     /// Resolve menu availability against a single settings revision. Never
     /// forward provider rows, subscription metadata or unvalidated URLs.
     pub fn agent_model_menu(&self, agent: &str, binding: &Value) -> Result<Value> {
@@ -209,6 +470,20 @@ impl ProviderConfigStore {
                     continue;
                 };
                 let name = row["name"].as_str().unwrap_or(id);
+                if agent == "codex" && source == "claude-code" && row["kind"] == "subscription" {
+                    if let Some(directory) = codex_subscription_catalog(row) {
+                        if default["source"] == CODEX_SUBSCRIPTION && default["providerId"] == id {
+                            menu["defaultName"] = json!(name);
+                        }
+                        if binding["providerSource"] == CODEX_SUBSCRIPTION
+                            && binding["providerConfigId"] == id
+                        {
+                            menu["currentName"] = json!(name);
+                        }
+                        groups.push(json!({"source":CODEX_SUBSCRIPTION,"providerId":id,"name":name,"endpoint":"","models":directory["agentCatalogs"]["codex"]["models"]}));
+                    }
+                    continue;
+                }
                 let is_current = if agent == "claude-code" {
                     binding["providerConfigId"] == claude_reference(source, id)
                 } else {
@@ -231,11 +506,10 @@ impl ProviderConfigStore {
                 }
                 let mut models = Vec::new();
                 let mut endpoint = None;
-                for model in row["agentCatalogs"][agent]["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
+                let catalog = claude_metadata(row, agent, source)
+                    .or_else(|| chat_fallback(row, agent).map(|cat| &cat["models"]))
+                    .unwrap_or(&row["agentCatalogs"][agent]["models"]);
+                for model in catalog.as_array().into_iter().flatten() {
                     let Some(model_id) = model["id"].as_str() else {
                         continue;
                     };
@@ -257,6 +531,78 @@ impl ProviderConfigStore {
         }
         menu["groups"] = Value::Array(groups);
         Ok(menu)
+    }
+
+    /// Managed Claude roles may use an account instead of a catalog API key.
+    /// Never construct an API route for these accounts.
+    pub fn claude_switch_capacity(
+        &self,
+        revision: Option<u64>,
+        target: &AgentTarget,
+        active: &crate::provider_launch::ClaudeGatewayRole,
+    ) -> Result<u64> {
+        let state = self.read()?;
+        ensure!(
+            revision.is_none_or(|r| state["revision"] == r),
+            "Provider settings changed"
+        );
+        ensure!(
+            active.provider_id() == claude_reference(&target.source, &target.provider_id)
+                && active.catalog_model() == target.model,
+            "Claude assignment changed"
+        );
+        let c = &active.connection;
+        if c.subscription.is_some() || c.official_oauth.is_some() {
+            ensure!(
+                target.source == "claude-code" && c.api_key.is_empty(),
+                "Invalid managed source"
+            );
+            let mut rows = state["providers"]["claude-code"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["id"] == target.provider_id);
+            let row = rows.next().context("Missing account")?;
+            ensure!(rows.next().is_none(), "Ambiguous account");
+            if let Some(sub) = &c.subscription {
+                ensure!(
+                    c.official_oauth.is_none()
+                        && sub.provider_id == target.provider_id
+                        && sub.model.as_ref() == Some(&target.model)
+                        && subscription_identity(row).is_some()
+                        && row["subscription"]["provider"] == sub.provider
+                        && active.matches_subscription(&row["subscription"])
+                        && row["subscription"]["modelMetadata"]
+                            .as_array()
+                            .is_some_and(|ms| ms.iter().any(|m| m["id"] == target.model)),
+                    "Subscription binding changed"
+                );
+            } else {
+                ensure!(
+                    target.provider_id == "anthropic-official"
+                        && row["builtIn"] == true
+                        && row["endpoint"]
+                            .as_str()
+                            .is_some_and(|s| s.trim_end_matches('/') == "https://api.anthropic.com")
+                        && c.endpoint.as_str() == "https://api.anthropic.com/"
+                        && row["apiKey"].as_str().is_none_or(|s| s.trim().is_empty()),
+                    "Official binding changed"
+                );
+            }
+            return active
+                .context_window
+                .filter(|n| *n > 0)
+                .context("Unknown managed capacity");
+        }
+        let route = resolve(&state, "claude-code", target)?;
+        ensure!(
+            c.api_key == route.api_key
+                && c.via_chat == route.via_chat
+                && c.endpoint.as_str().trim_end_matches('/')
+                    == route.endpoint.trim_end_matches('/'),
+            "Claude API binding changed"
+        );
+        Ok(route.capacity)
     }
 
     /// Validate both routes against the one revision shown at confirmation.
@@ -349,19 +695,20 @@ impl ProviderConfigStore {
                 true,
             )?;
             for (agent, catalog) in input["agentCatalogs"].as_object().unwrap() {
-                if let Some(model) = catalog["models"]
-                    .as_array()
-                    .and_then(|models| models.first())
-                {
-                    resolve(
-                        state,
-                        agent,
-                        &AgentTarget {
-                            source: source.into(),
-                            provider_id: id.into(),
-                            model: model["id"].as_str().unwrap().into(),
-                        },
-                    )?;
+                for (field, search) in [("models", false), ("searchModels", true)] {
+                    if let Some(model) = catalog[field].as_array().and_then(|models| models.first())
+                    {
+                        resolve_catalog(
+                            state,
+                            agent,
+                            &AgentTarget {
+                                source: source.into(),
+                                provider_id: id.into(),
+                                model: model["id"].as_str().unwrap().into(),
+                            },
+                            search,
+                        )?;
+                    }
                 }
             }
             validate_references(state, source, id, true)?;
@@ -379,6 +726,12 @@ impl ProviderConfigStore {
     ) -> Result<Value> {
         protocol(agent)?;
         self.mutate(|state| {
+            ensure!(
+                allocation::SLOTS
+                    .iter()
+                    .all(|slot| state["agentSettings"][agent][*slot].is_null()),
+                "Edit the existing allocation instead"
+            );
             if let Some(choice) = choice {
                 if native_primary(agent, choice) {
                     validate_native(state, choice)?;
@@ -503,6 +856,11 @@ pub(super) fn public_settings(settings: &Value) -> Value {
         result["antigravity"]["autoCompaction"] = Value::Bool(true);
     }
     for agent in AGENTS {
+        for slot in allocation::SLOTS {
+            if let Some(value) = allocation::public(&settings[agent][slot]) {
+                result[agent][slot] = value;
+            }
+        }
         for slot in ["default", "draft"] {
             if settings[agent][slot].is_object() {
                 result[agent][slot] = public_choice(&settings[agent][slot]);
@@ -515,12 +873,20 @@ pub(super) fn public_settings(settings: &Value) -> Value {
 pub(super) fn public_catalogs(catalogs: &Value) -> Value {
     let mut result = json!({});
     for agent in AGENTS {
-        if let Some(models) = catalogs[agent]["models"].as_array() {
-            let models: Vec<_> = models
-                .iter()
-                .map(|m| json!({"id":m["id"],"contextWindow":m["contextWindow"]}))
-                .collect();
-            result[agent] = json!({"protocol":catalogs[agent]["protocol"],"models":models});
+        let catalog = &catalogs[agent];
+        if !catalog["models"].is_array() {
+            continue;
+        }
+        result[agent] = json!({"protocol":catalog["protocol"].as_str()});
+        for field in ["models", "searchModels"] {
+            if let Some(models) = catalog[field].as_array() {
+                result[agent][field]=Value::Array(models.iter().map(|m|json!({"id":m["id"].as_str(),"contextWindow":m["contextWindow"].as_u64()})).collect());
+            }
+        }
+        for field in ["endpoint", "searchEndpoint"] {
+            if let Some(endpoint) = catalog[field].as_str().filter(|s| safe_endpoint(s).is_ok()) {
+                result[agent][field] = json!(endpoint);
+            }
         }
     }
     result
@@ -532,6 +898,22 @@ pub(super) fn validate_references(
     id: &str,
     same_endpoint: bool,
 ) -> Result<()> {
+    if source == "codex"
+        && state["activeProviderIds"]["claude-code"] == claude_reference(source, id)
+    {
+        let active = state["providers"][source]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == id))
+            .context("Missing shared Claude provider")?;
+        ensure!(
+            same_endpoint
+                && (chat_fallback(active, "claude-code").is_some()
+                    || active["agentCatalogs"]["claude-code"]["models"]
+                        .as_array()
+                        .is_some_and(|m| !m.is_empty())),
+            "Provider is active in Claude assignments"
+        );
+    }
     if !referenced(state, source, id) {
         return Ok(());
     }
@@ -540,6 +922,12 @@ pub(super) fn validate_references(
         "Provider address is referenced by agent settings"
     );
     for agent in AGENTS {
+        for slot in allocation::SLOTS {
+            let value = &state["agentSettings"][agent][slot];
+            if allocation::references(value, source, id) {
+                allocation::validate(state, agent, value)?;
+            }
+        }
         for slot in ["default", "draft"] {
             let value = &state["agentSettings"][agent][slot];
             if ["target", "compaction"]
@@ -589,7 +977,7 @@ fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64) -> Result<(
     );
     if agent == "antigravity" && (choice.context_window.is_some() || choice.compaction.is_some()) {
         ensure!(
-            cfg!(target_os = "macos"),
+            ProviderConfigStore::AGY_MANAGED,
             "Card-local Antigravity settings require verified macOS support"
         );
     }
@@ -616,6 +1004,10 @@ fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64) -> Result<(
 }
 
 impl AgentRoute {
+    pub fn is_codex_subscription(&self) -> bool {
+        self.target.source == CODEX_SUBSCRIPTION
+    }
+
     pub fn endpoint_hash(&self) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(self.endpoint.as_bytes()))
@@ -625,7 +1017,13 @@ impl AgentRoute {
         let mut binding = json!({"providerSource":self.target.source,"providerConfigId":self.target.provider_id,
             "agentEndpointHash":self.endpoint_hash(),"model":self.target.model,
             "agentEffort":self.effort,"agentContextWindow":self.context_window});
+        if self.via_chat {
+            binding["agentViaChat"] = json!(true);
+        }
         if let Some(summary) = &self.compaction {
+            if summary.via_chat {
+                binding["agentCompactionViaChat"] = json!(true);
+            }
             binding["agentCompaction"] = json!(summary.target);
             if let Some(level) = &summary.effort {
                 binding["agentCompactionEffort"] = json!(level);
@@ -646,7 +1044,12 @@ pub(crate) fn agent_route(
         if saved.get("providerSource").is_none() && saved.get("agentEndpointHash").is_none() {
             ensure!(
                 saved.get("agentCompaction").is_none()
-                    && saved.get("agentCompactionHash").is_none(),
+                    && saved.get("agentCompactionHash").is_none()
+                    && saved["agentViaChat"].is_null()
+                    && saved["agentCompactionViaChat"].is_null()
+                    && saved["agentWebSearch"].is_null()
+                    && saved["agentWebSearchHash"].is_null()
+                    && saved["agentWebSearchEffort"].is_null(),
                 "Incomplete saved primary route"
             );
             return Ok(None);
@@ -672,11 +1075,14 @@ pub(crate) fn agent_route(
     if let Some(saved) = binding {
         ensure!(
             saved["agentCompactionHash"]
-                == json!(route.compaction.as_ref().map(|r| r.endpoint_hash())),
+                == json!(route.compaction.as_ref().map(|r| r.endpoint_hash()))
+                && (saved["agentCompactionViaChat"] == true)
+                    == route.compaction.as_ref().is_some_and(|r| r.via_chat),
             "Saved compaction address changed"
         );
         ensure!(
-            saved["agentEndpointHash"] == route.endpoint_hash(),
+            saved["agentEndpointHash"] == route.endpoint_hash()
+                && (saved["agentViaChat"] == true) == route.via_chat,
             "Saved provider address changed"
         );
     }
@@ -705,6 +1111,33 @@ pub fn codex_compaction_endpoint(endpoint: &str) -> bool {
 fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<AgentRoute> {
     let mut route = resolve(state, agent, &choice.target)?;
     validate_launch(agent, choice, route.capacity)?;
+    if let Some(level) = choice.effort.as_deref() {
+        let storage = if route.is_codex_subscription() {
+            "claude-code"
+        } else {
+            &choice.target.source
+        };
+        if let Some(row) = state["providers"][storage]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == choice.target.provider_id))
+        {
+            let metadata = if route.is_codex_subscription() {
+                &row["subscription"]["modelMetadata"]
+            } else {
+                &row["modelMetadata"]
+            };
+            if let Some(levels) = metadata
+                .as_array()
+                .and_then(|items| items.iter().find(|m| m["id"] == choice.target.model))
+                .and_then(|m| m["supportedEfforts"].as_array())
+            {
+                ensure!(
+                    levels.iter().any(|v| v == level),
+                    "Unsupported reasoning effort for the selected model"
+                );
+            }
+        }
+    }
     if let Some(target) = &choice.compaction {
         ensure!(
             matches!(agent, "dsh" | "antigravity" | "codex"),
@@ -713,9 +1146,10 @@ fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<Ag
         let mut summary = resolve(state, agent, target)?;
         if agent == "codex" {
             ensure!(
-                codex_compaction_endpoint(&route.endpoint)
+                (route.is_codex_subscription() || codex_compaction_endpoint(&route.endpoint))
+                    && !summary.is_codex_subscription()
                     && codex_compaction_endpoint(&summary.endpoint),
-                "Separate Codex compaction requires two managed third-party Responses destinations"
+                "Separate Codex compaction requires a managed primary and an API summary destination"
             );
         }
         if let Some(level) = &choice.compaction_effort {
@@ -754,13 +1188,46 @@ pub fn claude_reference(source: &str, id: &str) -> String {
     )
 }
 
+// Only launch sees the Claude-specific path. In the editable snapshot the
+// original row must retain its base address for all other adapters.
 pub(crate) fn project_claude(state: &mut Value) -> Result<()> {
+    project_claude_catalog(state)?;
+    for row in state["providers"]["claude-code"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        let catalog = &row["agentCatalogs"]["claude-code"];
+        if catalog["protocol"] != "anthropic-messages"
+            || row["builtIn"] == true
+            || row["kind"] == "subscription"
+            || row.get("subscription").is_some()
+            || !catalog["models"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            continue;
+        }
+        if let Some(endpoint) = catalog.get("endpoint") {
+            let endpoint = endpoint
+                .as_str()
+                .context("Invalid Claude catalog endpoint")?;
+            scoped_endpoint(
+                row["endpoint"]
+                    .as_str()
+                    .context("Missing provider endpoint")?,
+                endpoint,
+            )?;
+            row["endpoint"] = json!(endpoint);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn project_claude_catalog(state: &mut Value) -> Result<()> {
     let mut additions = Vec::new();
     for row in state["providers"]["codex"].as_array().into_iter().flatten() {
-        let Some(models) = row["agentCatalogs"]["claude-code"]["models"]
-            .as_array()
-            .filter(|m| !m.is_empty())
-        else {
+        let catalog =
+            chat_fallback(row, "claude-code").unwrap_or(&row["agentCatalogs"]["claude-code"]);
+        let Some(models) = catalog["models"].as_array().filter(|m| !m.is_empty()) else {
             continue;
         };
         let Some(id) = row["id"].as_str() else {
@@ -775,9 +1242,11 @@ pub(crate) fn project_claude(state: &mut Value) -> Result<()> {
             continue;
         };
         let reference = claude_reference("codex", id);
-        let models = public_catalogs(&row["agentCatalogs"])["claude-code"]["models"].clone();
+        let models = public_catalogs(&row["agentCatalogs"])
+            [if route.via_chat { "dsh" } else { "claude-code" }]["models"]
+            .clone();
         additions.push(json!({"cli":"claude-code","id":reference,"sharedProviderId":id,"name":row["name"],
-            "endpoint":route.endpoint,"apiKey":route.api_key,"model":route.target.model,"modelMetadata":models}));
+            "endpoint":route.endpoint,"apiKey":route.api_key,"model":route.target.model,"modelMetadata":models,"viaChat":route.via_chat}));
     }
     let Some(rows) = state["providers"]["claude-code"].as_array_mut() else {
         return Ok(());
@@ -801,7 +1270,9 @@ pub(crate) fn project_claude(state: &mut Value) -> Result<()> {
             let list = row["modelMetadata"]
                 .as_array_mut()
                 .context("Invalid Claude model catalog")?;
-            if !list.iter().any(|m| m["id"] == model["id"]) {
+            if let Some(existing) = list.iter_mut().find(|m| m["id"] == model["id"]) {
+                existing["contextWindow"] = model["contextWindow"].clone();
+            } else {
                 list.push(model.clone());
             }
         }
@@ -954,7 +1425,7 @@ fn validate_native(state: &Value, c: &AgentChoice) -> Result<()> {
     if let Some(target) = &c.compaction {
         resolve(state, "antigravity", target)?;
         ensure!(
-            cfg!(target_os = "macos")
+            ProviderConfigStore::AGY_MANAGED
                 && c.compaction_effort
                     .as_deref()
                     .is_none_or(|e| antigravity_efforts(&target.model).contains(&e)),
@@ -991,7 +1462,8 @@ impl ProviderConfigStore {
         )?;
         if let Some(meta) = saved {
             ensure!(
-                meta["agentCompactionHash"] == route.endpoint_hash(),
+                meta["agentCompactionHash"] == route.endpoint_hash()
+                    && (meta["agentCompactionViaChat"] == true) == route.via_chat,
                 "Summary destination changed"
             );
         }

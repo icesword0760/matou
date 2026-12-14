@@ -390,12 +390,17 @@ impl Drop for RuntimeChild {
 
 fn assert_shell_gone(pid: u32) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
-    while ProcessCommand::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid="])
-        .output()?
-        .status
-        .success()
-    {
+    // A sandbox may reject launching ps, and nonzero ps exit status need
+    // not mean the child exited. Signal zero only tests this exact PID.
+    let id = i32::try_from(pid)?;
+    ensure!(id > 0, "Expected a positive child pid");
+    loop {
+        // SAFETY: no signal is delivered for sig=0. Only ESRCH proves absence.
+        if unsafe { libc::kill(id, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {break;}
+            return Err(error.into());
+        }
         ensure!(Instant::now() < deadline, "child left Shell {pid} behind");
         thread::sleep(Duration::from_millis(20));
     }

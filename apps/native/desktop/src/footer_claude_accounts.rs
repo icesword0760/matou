@@ -459,9 +459,15 @@ impl Workspace {
             }
             ui.notice |= state.switched;
         }
+        let changed=state.switched || ui.state.current_id!=state.current_id ||
+            ui.state.detected.as_ref().map(|a|&a.id)!=state.detected.as_ref().map(|a|&a.id);
         ui.state = state;
         if ui.state.error.is_some() {
             ui.show_error(request);
+        }
+        if changed && let Some((settings,_))=&self.settings {
+            let name=self.settings_account_name();
+            settings.update(cx,|s,cx|s.claude_account_changed(name,cx));
         }
         cx.notify();
     }

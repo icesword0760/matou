@@ -31,7 +31,9 @@ use matou_native_desktop::provider_context_editor::{
     context_unknown_hint, context_window_badge_view, format_tokens, provider_window_badge_label,
     resolve_context_tokens,
 };
-use matou_native_desktop::skin_decorations::{paint_skin_fill, render_decoration_layers};
+use matou_native_desktop::skin_decorations::{
+    paint_skin_fill, render_decoration_layers, render_rounded_decoration_layers,
+};
 use matou_native_desktop::skin_engine::{ResolvedSkin, SurfaceRole, resolve_builtin_skin};
 use matou_native_desktop::system_notifications::{self, AlertStyle, Authorization};
 use matou_native_desktop::theme_tokens::{AppTheme, ThemePalette, ThemePreference};
@@ -43,7 +45,9 @@ use matou_native_runtime::protocol::{
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
-use self::skin_settings::{SkinSettings, primary_surface, settings_header_decal};
+use self::skin_settings::{
+    SkinSettings, action_shadow, action_surface, primary_surface, settings_header_decal,
+};
 #[path = "agent_settings.rs"]
 mod agent_settings;
 
@@ -1349,7 +1353,7 @@ impl SettingsPage {
 
     fn subtitle(self, locale: InterfaceLocale) -> &'static str {
         match self {
-            Self::ClaudeCode => locale.text("分别设置直接开启的主会话。执行者在「派活」中设置。", "Configure main sessions here and workers in Dispatch."),
+            Self::ClaudeCode => locale.text("管理已接入通道、模型分配和对话压缩。", "Manage connected providers, model allocation, and conversation compaction."),
             Self::Appearance => locale.text(
                 "皮肤同时接管界面外壳与终端 16 色；选中自定义皮肤后直接锁定，不随系统明暗切换。",
                 "Skins style the interface and the 16 terminal colors. A custom skin stays in use when the system switches between light and dark.",
@@ -2058,6 +2062,7 @@ struct Editor {
     model_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     model_chooser: bool,
     model_preselection: Option<ModelPreselection>,
+    search_hints: HashMap<String,bool>,
     recommendations_open: bool,
     fetch_error: Option<String>,
     fetch_snapshot: Option<(String, String)>,
@@ -2181,7 +2186,7 @@ struct CompactionUi {
     bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
     scroll: ScrollHandle,
     focus: [FocusHandle; 3],
-
+    mode_focus: [FocusHandle; 2],
     save_focus: FocusHandle,
     retry_focus: FocusHandle,
     relogin_focus: FocusHandle,
@@ -2236,7 +2241,7 @@ impl CompactionUi {
             bounds: Rc::new(RefCell::new([None; 3])),
             scroll: ScrollHandle::new(),
             focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-
+            mode_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             save_focus: cx.focus_handle().tab_stop(true),
             retry_focus: cx.focus_handle().tab_stop(true),
             relogin_focus: cx.focus_handle().tab_stop(true),
@@ -2559,6 +2564,7 @@ impl Editor {
             model_bounds: Rc::new(RefCell::new(None)),
             model_chooser: false,
             model_preselection: None,
+            search_hints: HashMap::new(),
             recommendations_open: false,
             fetch_error: None,
             fetch_snapshot: None,
@@ -2837,7 +2843,8 @@ impl ProviderLogo {
             .as_str()
             .filter(|_| provider["builtIn"] == true);
         let brand = ProviderBrand::identify(
-            subscription_kind(provider),
+            subscription_kind(provider)
+                .or_else(|| built_in_id.filter(|id| matches!(*id, "codex" | "antigravity"))),
             built_in_id,
             provider["endpoint"].as_str().unwrap_or_default(),
         );
@@ -3587,7 +3594,6 @@ impl SettingsShell {
             return String::new();
         };
         match select {
-            CompactionSelect::Provider if draft.mode == "follow" => String::new(),
             CompactionSelect::Provider => draft.provider_id.clone().unwrap_or_default(),
             CompactionSelect::Model if self.compaction.manual_model => "__manual__".into(),
             CompactionSelect::Model => selected_provider(draft, self.providers.providers())
@@ -3608,18 +3614,7 @@ impl SettingsShell {
             return Vec::new();
         };
         match select {
-            CompactionSelect::Provider => {
-                let mut options = provider_options(self.providers.providers(), self.locale);
-                options.insert(
-                    0,
-                    CompactionOption {
-                        value: String::new(),
-                        label: self.locale.text("跟随主模型", "Follow main model").into(),
-                        enabled: true,
-                    },
-                );
-                options
-            }
+            CompactionSelect::Provider => provider_options(self.providers.providers(), self.locale),
             CompactionSelect::Model => {
                 let Some(provider) = selected_provider(draft, self.providers.providers()) else {
                     return Vec::new();
@@ -3873,12 +3868,7 @@ impl SettingsShell {
         if let Some(draft) = &mut self.compaction.draft {
             match select {
                 CompactionSelect::Provider => {
-                    if value.is_empty() {
-                        draft.mode = "follow".into();
-                    } else {
-                        draft.mode = "custom".into();
-                        draft.choose_provider(&value, self.providers.providers());
-                    }
+                    draft.choose_provider(&value, self.providers.providers());
                     self.compaction.manual_model = false;
                 }
                 CompactionSelect::Model if value == "__manual__" => {
@@ -3948,12 +3938,6 @@ impl SettingsShell {
             .is_some_and(|(draft, saved)| draft.is_dirty(saved))
     }
 
-    fn compaction_valid(&self) -> bool {
-        self.compaction.draft.as_ref().is_some_and(|draft| {
-            compaction_validation(draft, self.providers.providers(), self.locale).is_none()
-        })
-    }
-
     fn save_compaction_now(&mut self, cx: &mut Context<Self>) {
         if self.providers.saving_compaction() {
             return;
@@ -3973,6 +3957,131 @@ impl SettingsShell {
         let input = draft.save_input(self.providers.providers());
         self.providers.save_compaction(&input);
         cx.notify();
+    }
+
+    fn compaction_card(&self) -> Div {
+        let colors = EditorColors::new(&self.skin);
+        div()
+            .p(px(14.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(colors.line))
+            .bg(rgba(colors.panel))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+    }
+
+    fn compaction_modes(
+        &self,
+        custom: bool,
+        available: bool,
+        saving: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = EditorColors::new(&self.skin);
+        // Two mode choices.
+        let mut choices = div().flex().flex_wrap().gap(px(8.));
+        for (index, (mode, title, subtitle)) in [
+            (
+                "follow",
+                self.locale.text("跟随会话", "Follow session"),
+                self.locale.text(
+                    "使用会话当前的模型和推理强度",
+                    "Use the session model and reasoning effort",
+                ),
+            ),
+            (
+                "custom",
+                self.locale.text("独立配置", "Separate configuration"),
+                self.locale.text(
+                    "仅影响压缩请求，不改变工作模型",
+                    "Affects compaction requests only",
+                ),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = custom == (mode == "custom");
+            let saving = saving || (mode == "custom" && !available);
+            let mut choice = div()
+                .debug_selector(|| format!("compaction-mode-{mode}"))
+                .id(SharedString::from(format!("compaction-mode-{mode}")))
+                .flex_1()
+                .min_w(px(190.))
+                .flex()
+                .items_start()
+                .gap(px(9.))
+                .p(px(11.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(if selected {
+                    colors.focus
+                } else {
+                    colors.line_strong
+                }))
+                .bg(rgba(if selected {
+                    colors.menu_selected_bg
+                } else {
+                    colors.panel
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .text_color(rgba(if selected { colors.link } else { colors.muted }))
+                        .child(if selected { "◉" } else { "○" }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(650.))
+                                .text_color(rgba(colors.label))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .line_height(relative(1.5))
+                                .text_color(rgba(colors.muted))
+                                .whitespace_normal()
+                                .child(subtitle),
+                        ),
+                );
+            if saving {
+                choice = choice.opacity(0.55);
+            } else {
+                choice = choice.cursor_pointer();
+                choice = wire_button(
+                    choice,
+                    &self.compaction.mode_focus[index],
+                    8.,
+                    self.keyboard_focus,
+                    move |this, window, cx| {
+                        if this.agents.tab == 0 {
+                            this.select_compaction_mode(mode, cx);
+                        } else {
+                            this.select_agent_compaction(mode == "custom", window, cx);
+                        }
+                    },
+                    cx,
+                );
+            }
+            choices = choices.child(mark_provider(
+                choice,
+                format!("compaction-mode-{mode}"),
+                title,
+                !saving,
+            ));
+        }
+        choices
     }
 
     fn render_compaction(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -4035,32 +4144,16 @@ impl SettingsShell {
                         .text_size(px(13.))
                         .font_weight(FontWeight(680.))
                         .text_color(rgba(colors.label))
-                        .child(self.locale.text("对话压缩", "Compaction")),
+                        .child(self.locale.text("对话压缩模型", "Compaction model")),
                 )
-                .child(text)
-                .child(
-                    div()
-                        .mt(px(10.))
-                        .p(px(14.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(rgba(colors.line))
-                        .bg(rgba(colors.panel))
-                        .flex()
-                        .gap(px(10.))
-                        .child(self.inactive_field(
-                            self.locale.text("对话压缩模型", "Compaction model"),
-                            "—",
-                        ))
-                        .child(self.inactive_field(self.locale.text("型号", "Model"), "—"))
-                        .child(self.inactive_field(self.locale.text("推理强度", "Reasoning"), "—")),
-                );
+                .child(text);
         }
         let Some(draft) = draft else {
             return div();
         };
         let providers = self.providers.providers();
         let validation = compaction_validation(&draft, providers, self.locale);
+        let dirty = self.compaction_dirty();
         let provider = selected_provider(&draft, providers);
         let needs_sign_in = provider.is_some_and(|provider| {
             provider["subscription"].is_object()
@@ -4076,102 +4169,73 @@ impl SettingsShell {
             && provider.is_some_and(|provider| {
                 provider_available(provider) && effort_fallback(provider, draft.model.trim())
             });
-        let mut section = div().mt(px(19.)).flex().flex_col().w_full().child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight(680.))
-                                .text_color(rgba(colors.label))
-                                .child(self.locale.text("对话压缩", "Compaction")),
-                        )
-                        .child(
-                            div()
-                                .mt(px(4.))
-                                .text_size(px(11.))
-                                .line_height(relative(1.65))
-                                .text_color(rgba(colors.muted))
-                                .whitespace_normal()
-                                .child(self.locale.text(
-                                    "手动和自动压缩都使用下方模型。未指定时跟随主模型。",
-                                    "Manual and automatic compaction use this model, or the main model if unset.",
-                                )),
-                        ),
-                )
-                .when(self.compaction.saved, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(rgba(success_text))
-                            .child(
-                                self.locale
-                                    .text("已保存，新会话生效", "Saved · applies to new sessions"),
-                            ),
-                    )
-                }),
-        );
-        let mut card = div()
-            .debug_selector(|| "claude-summary".into())
-            .mt(px(10.))
-            .p(px(14.))
-            .rounded(px(10.))
-            .border_1()
+        let mut section = div()
+            .mt(px(24.))
+            .pt(px(18.))
+            .border_t_1()
             .border_color(rgba(colors.line))
-            .bg(rgba(colors.panel))
             .flex()
             .flex_col()
-            .gap(px(12.));
-        if draft.mode == "follow" {
-            let follow = self.locale.text("跟随主模型", "Follow main model");
-            card = card.child(
+            .w_full()
+            .child(
                 div()
                     .flex()
+                    .items_start()
                     .gap(px(10.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .text_size(px(11.))
-                            .text_color(rgba(colors.muted))
-                            .debug_selector(|| "summary-provider".into())
-                            .child(self.locale.text("对话压缩模型", "Compaction model"))
-                            .child(self.render_compaction_trigger(
-                                CompactionSelect::Provider,
-                                &colors,
-                                window,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight(680.))
+                                    .text_color(rgba(colors.label))
+                                    .child(self.locale.text("对话压缩模型", "Compaction model")),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(4.))
+                                    .text_size(px(11.))
+                                    .line_height(relative(1.65))
+                                    .text_color(rgba(colors.muted))
+                                    .whitespace_normal()
+                                    .child(self.locale.text(
+                                        "长对话触发 /compact 时，默认跟随会话模型；也可单独指定轻量快模型生成摘要，减少高推理档位下的等待。",
+                                        "Follows the session model during /compact by default, or use a lighter model for faster summaries without changing your working model.",
+                                    )),
+                            ),
                     )
-                    .child(
-                        self.inactive_field(self.locale.text("型号", "Model"), follow)
-                            .debug_selector(|| "summary-model".into()),
-                    )
-                    .child(
-                        self.inactive_field(self.locale.text("推理强度", "Reasoning"), follow)
-                            .debug_selector(|| "summary-effort".into()),
+                    .when(
+                        self.compaction.saved && draft.mode == "follow",
+                        |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(rgba(success_text))
+                                    .child(self.locale.text(
+                                        "已保存，新会话生效",
+                                        "Saved · applies to new sessions",
+                                    )),
+                            )
+                        },
                     ),
             );
-        } else {
-            let mut grid = div().flex().flex_wrap().gap(px(10.));
-            let mut provider_field = div().flex().flex_col().gap(px(5.)).flex_1().min_w(px(140.));
+        let mut card = self
+            .compaction_card()
+            .mt(px(10.))
+            .child(self.compaction_modes(draft.mode == "custom", true, saving, cx));
+        if draft.mode == "custom" {
+            let mut grid = div().flex().flex_wrap().gap(px(12.));
+            let mut provider_field = div().flex().flex_col().gap(px(5.)).flex_1().min_w(px(170.));
             provider_field = provider_field.child(
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight(650.))
                     .text_color(rgba(colors.muted))
-                    .child(self.locale.text("对话压缩模型", "Compaction model")),
+                    .child(self.locale.text("压缩供应商", "Compaction provider")),
             );
             provider_field = provider_field.child(self.render_compaction_trigger(
                 CompactionSelect::Provider,
@@ -4205,13 +4269,13 @@ impl SettingsShell {
                 ));
             }
             grid = grid.child(provider_field);
-            let mut model_field = div().flex().flex_col().gap(px(5.)).flex_1().min_w(px(140.));
+            let mut model_field = div().flex().flex_col().gap(px(5.)).flex_1().min_w(px(190.));
             model_field = model_field.child(
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight(650.))
                     .text_color(rgba(colors.muted))
-                    .child(self.locale.text("型号", "Model")),
+                    .child(self.locale.text("压缩模型", "Compaction model")),
             );
             if self.compaction.manual_model {
                 let list_label = self.locale.text("从列表选择", "Choose from list");
@@ -4247,7 +4311,7 @@ impl SettingsShell {
                 ));
             }
             grid = grid.child(model_field);
-            let mut effort_field = div().flex().flex_col().gap(px(5.)).flex_1().min_w(px(140.));
+            let mut effort_field = div().flex().flex_col().gap(px(5.)).flex_1().min_w(px(150.));
             effort_field = effort_field.child(
                 div()
                     .text_size(px(10.))
@@ -4306,6 +4370,84 @@ impl SettingsShell {
                     }),
             );
         }
+        let can_save = draft.mode == "custom"
+            && dirty
+            && validation.is_none()
+            && !saving
+            && self.providers.compaction().is_some();
+        if draft.mode == "custom" || dirty {
+            let mut actions = div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(10.))
+                .mt(px(2.));
+            let mut save = div()
+                .id("compaction-save")
+                .relative()
+                .flex_none()
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(14.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgba(colors.primary))
+                .when(self.skin.is_custom, |save| {
+                    save.group("settings-primary")
+                        .child(primary_surface(&self.skin, 7.))
+                })
+                .when(!self.skin.is_custom, |save| save.bg(rgba(colors.primary)))
+                .text_size(px(11.))
+                .font_weight(FontWeight(650.))
+                .text_color(rgba(self.skin.settings_ext.primary_text))
+                .child(div().relative().child(if saving {
+                    self.locale.text("保存中…", "Saving…")
+                } else {
+                    self.locale.text("保存", "Save")
+                }));
+            if can_save || (draft.mode == "follow" && dirty && !saving) {
+                save = save
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgba(colors.primary_hover)));
+                save = wire_button(
+                    save,
+                    &self.compaction.save_focus,
+                    7.,
+                    self.keyboard_focus,
+                    |this, _, cx| this.save_compaction_now(cx),
+                    cx,
+                );
+            } else {
+                save = save.opacity(0.55).cursor(CursorStyle::OperationNotAllowed);
+            }
+            // The confirmation sits before the right-aligned button, so the
+            // button keeps its right edge whether or not the text is visible.
+            if self.compaction.saved && draft.mode == "custom" {
+                actions = actions.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_align(TextAlign::Right)
+                        .text_size(px(10.))
+                        .line_height(relative(1.5))
+                        .text_color(rgba(success_text))
+                        .whitespace_normal()
+                        .child(self.locale.text(
+                            "已保存，下次启动或恢复会话时生效；正在运行的会话不会被打断。",
+                            "Saved. Applies to the next launched or resumed session; running sessions are not interrupted.",
+                        )),
+                );
+            }
+            actions = actions.child(mark_provider(
+                save,
+                "compaction-save",
+                self.locale.text("保存", "Save"),
+                can_save || (draft.mode == "follow" && dirty && !saving),
+            ));
+            card = card.child(actions);
+        }
         section = section.child(card);
         if let Some(error) = self
             .providers
@@ -4345,7 +4487,7 @@ impl SettingsShell {
                 select.index()
             )))
             .w_full()
-            .h(px(30.))
+            .h(px(34.))
             .flex()
             .items_center()
             .justify_between()
@@ -4961,7 +5103,7 @@ impl SettingsShell {
             cx.notify();
             return;
         }
-        if self.close_agent_picker(cx) {
+        if self.close_agent_picker(cx) || self.dismiss_model_dialog(cx) {
             return;
         }
         if self.page == SettingsPage::Memory
@@ -5001,6 +5143,7 @@ impl SettingsShell {
             self.editor_request_close(window, cx);
             return;
         }
+        let catalog_dirty = self.catalog_dirty(cx);
         if let Some(editor) = &mut self.editor {
             if self.providers.saving() || self.providers.deleting() {
                 return;
@@ -5024,7 +5167,7 @@ impl SettingsShell {
                 cx.notify();
                 return;
             }
-            if editor.step == EditorStep::Form && editor.is_dirty(cx) {
+            if editor.step == EditorStep::Form && (editor.is_dirty(cx) || catalog_dirty) {
                 editor.ask_confirmation(ConfirmKind::Close, window, cx);
                 return;
             }
@@ -5139,32 +5282,13 @@ impl SettingsShell {
                 self.providers.load();
                 self.load_assignments(cx);
             }
-            AssignmentAction::Restore => {
-                if !self.assignments.saving() && !self.providers.saving_compaction() {
-                    self.assignments.change(action, &self.providers);
-                    self.compaction.reset();
-                    self.sync_compaction(cx);
-                }
+            AssignmentAction::ApplyAll(id) => {
+                let request = self.assignments.apply_all(id, &self.providers);
+                self.watch_assignment_reply(request, cx);
             }
             AssignmentAction::Save => {
-                // Keep allocation semantics (including the active fallback provider).
-                // Each reply updates only its own baseline; retry only unsaved changes.
-                let summary = self.compaction_dirty();
-                if self.assignments.saving()
-                    || self.providers.saving_compaction()
-                    || (summary && !self.compaction_valid())
-                {
-                    return;
-                }
-                if self.assignments.dirty() {
-                    let Some(request) = self.assignments.save(&self.providers) else {
-                        return;
-                    };
-                    self.watch_assignment_reply(Some(request), cx);
-                }
-                if summary {
-                    self.save_compaction_now(cx);
-                }
+                let request = self.assignments.save(&self.providers);
+                self.watch_assignment_reply(request, cx);
             }
             _ => self.assignments.change(action, &self.providers),
         }
@@ -5199,7 +5323,7 @@ impl SettingsShell {
             }
             if collapse {
                 self.assignment_view
-                    .update(cx, |view, _| view.reset_tier_controls());
+                    .update(cx, |view, _| view.collapse_tiers());
             }
         }
         self.load_assignment_catalog(false, cx);
@@ -5309,7 +5433,7 @@ impl SettingsShell {
     ) {
         self.update_agent_notice(&update, cx);
         match update {
-            ProviderUpdate::None => {}
+            ProviderUpdate::None | ProviderUpdate::AllocationSaved(_) => {}
             ProviderUpdate::SubscriptionDraft(draft) => {
                 self.adopt_subscription_draft(draft, window, cx);
             }
@@ -5322,7 +5446,15 @@ impl SettingsShell {
                 if let Some(editor) = &mut self.editor {
                     editor.subscription = None;
                 }
+                let add = self.agents.tab != 0 && self.editor.as_ref().is_some_and(|e| {
+                    e.draft.id.is_none() && e.draft.subscription_kind.is_none()
+                });
                 self.close_editor(window, cx);
+                if add {
+                    let (agent, _, protocol) = agent_settings::TABS[self.agents.tab];
+                    let provider = self.providers.shared.last().cloned();
+                    self.add_model(agent, protocol, provider.as_ref());
+                }
                 if use_for_all.is_none() {
                     // Refresh derived Claude role rows after a shared connection edit.
                     self.providers.load();
@@ -5337,6 +5469,7 @@ impl SettingsShell {
             }
             ProviderUpdate::Deleted => {
                 self.agents.removal = None;
+                self.clear_catalog_editor();
                 if let Some(editor) = &mut self.editor {
                     editor.subscription = None;
                 }
@@ -5430,6 +5563,12 @@ impl SettingsShell {
             cx.notify();
             return;
         }
+        editor.search_hints = result["modelCandidates"].as_array().into_iter().flatten().filter_map(|m|{
+            let supported = match m["webSearchHint"].as_str()? {
+                "declared" => true, "unsupported" => false, _ => return None,
+            };
+            Some((m["id"].as_str()?.to_owned(),supported))
+        }).collect();
         editor.draft.fetched_metadata = Some(Value::Array(rows));
         editor.fetch_error = None;
         let preselection = (editor.draft.id.is_none()
@@ -5487,6 +5626,7 @@ impl SettingsShell {
         if self.editor_busy() {
             return;
         }
+        let catalog_dirty = self.catalog_dirty(cx);
         let Some(editor) = &mut self.editor else {
             return;
         };
@@ -5503,7 +5643,7 @@ impl SettingsShell {
             self.close_editor(window, cx);
             return;
         }
-        if editor.step == EditorStep::Form && editor.is_dirty(cx) {
+        if editor.step == EditorStep::Form && (editor.is_dirty(cx) || catalog_dirty) {
             editor.ask_confirmation(ConfirmKind::Close, window, cx);
             return;
         }
@@ -5514,13 +5654,14 @@ impl SettingsShell {
         if self.providers.saving() {
             return;
         }
+        let catalog_dirty = self.catalog_dirty(cx);
         let Some(editor) = &mut self.editor else {
             return;
         };
         if editor.confirm.is_some() {
             return;
         }
-        if editor.is_dirty(cx) {
+        if editor.is_dirty(cx) || catalog_dirty {
             editor.ask_confirmation(ConfirmKind::Back, window, cx);
             return;
         }
@@ -5532,6 +5673,7 @@ impl SettingsShell {
         let Some(current) = self.editor.take() else {
             return;
         };
+        self.clear_catalog_editor();
         let query = current.query.read(cx).text.clone();
         let selection = current.selection;
         let opener = current.opener.clone();
@@ -5571,7 +5713,7 @@ impl SettingsShell {
             PickChoice::Preset(id) => Some(id),
             PickChoice::Subscription(_) | PickChoice::Custom => None,
         };
-        let editor = Editor::new(
+        let mut editor = Editor::new(
             self.locale,
             None,
             EditorStep::Form,
@@ -5582,7 +5724,22 @@ impl SettingsShell {
             window,
             cx,
         );
-        let focus = editor.name.read(cx).focus.clone();
+        let agent = agent_settings::TABS[self.agents.tab].0;
+        if agent != "claude-code" {
+            editor.draft.cli = "codex".into();
+            // The original presets are Messages URLs. A provider name alone
+            // does not establish support for Gemini or Responses.
+            if let Some(id) = preset_id {
+                let endpoint = match (agent, id) {
+                    ("dsh", "deepseek") => "https://api.deepseek.com/v1",
+                    ("dsh", _) => CODEX_PRESETS.iter().find(|p| p.id == id).map_or("", |p| p.endpoint),
+                    _ => "",
+                };
+                editor.draft.endpoint = endpoint.into();
+                editor.endpoint.update(cx, |field,cx| field.replace_document(endpoint,cx));
+            }
+        }
+        let focus = editor.focus.key.clone();
         self.editor = Some(editor);
         window.focus(&focus);
         cx.notify();
@@ -5653,6 +5810,14 @@ impl SettingsShell {
             cx.notify();
             return;
         }
+        if let Err(message) = self.apply_catalog_form(&mut draft, cx) {
+            if let Some(editor) = &mut self.editor {
+                editor.error = Some(message);
+                editor.body_scroll.scroll_to_bottom();
+            }
+            cx.notify();
+            return;
+        }
         match self.providers.save(&draft, use_for_all) {
             Ok(()) => {
                 if let Some(editor) = &mut self.editor {
@@ -5716,7 +5881,11 @@ impl SettingsShell {
             window,
             cx,
         );
-        let focus = editor.name.read(cx).focus.clone();
+        let focus = if editor.draft.subscription_kind.is_some() {
+            editor.name.read(cx).focus.clone()
+        } else {
+            editor.focus.key.clone()
+        };
         if self.assignments.native_catalog_models().is_empty()
             && official_context_picker_models(&editor.draft, self.providers.providers(), &[])
                 .is_some()
@@ -5771,7 +5940,7 @@ impl SettingsShell {
             }
             self.assignment_view.update(cx, |view, cx| {
                 view.close_menu(window, cx);
-                view.reset_tier_controls();
+                view.collapse_tiers();
             });
         }
         if self.page == SettingsPage::Dispatch {
@@ -6600,13 +6769,18 @@ impl SettingsShell {
         if page == SettingsPage::Dispatch && matches!(self.dispatch_panel, Some(Ok(_))) {
             return div().absolute().top_0().right_0().child(controls);
         }
+        let title = if page == SettingsPage::ClaudeCode {
+            agent_settings::TABS[self.agents.tab].1
+        } else {
+            page.title(self.locale)
+        };
         let mut heading = div().flex().flex_col().min_w_0().child(
             div()
                 .text_size(px(if self.skin.is_custom { 23. } else { 19. }))
                 .line_height(px(if self.skin.is_custom { 28. } else { 23. }))
                 .font_weight(FontWeight(680.))
                 .text_color(rgba(palette.workspace.text))
-                .child(language_zone_label(page.title(self.locale))),
+                .child(language_zone_label(title)),
         );
         heading = heading.child(
             div()
@@ -6639,7 +6813,6 @@ impl SettingsShell {
     fn render_page(
         &mut self,
         page: SettingsPage,
-        actions: &mut Option<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -6673,8 +6846,8 @@ impl SettingsShell {
         let mut body = div().flex().flex_col().w_full();
         match page {
             SettingsPage::ClaudeCode => {
-                let content = self.claude_content(actions, window, cx);
-                body = body.child(content);
+                let content = self.claude_content(window, cx);
+                body = body.child(self.legacy_surface(content));
             }
             SettingsPage::Language => {
                 let content = self.render_language_zone(window, cx);
@@ -7564,6 +7737,14 @@ impl SettingsShell {
         content.child(self.retention_cleanup_section(cx))
     }
 
+    pub(crate) fn select_agent_tab(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = agent_settings::TABS.iter().position(|item| item.0 == agent) {
+            self.select_page(SettingsPage::ClaudeCode, window, cx);
+            self.agents.tab = index;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn configure_agent_readiness(&mut self, readings: Option<Vec<AgentStatus>>) {
         self.agent_diagnostics = readings;
     }
@@ -8133,31 +8314,35 @@ impl SettingsShell {
             .child(retry)
     }
 
-    fn claude_content(
-        &mut self,
-        actions: &mut Option<Div>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn claude_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = self.skin.palette;
-        let mut content = div().flex().flex_col().w_full();
-        content = content.child(self.agent_tabs(cx));
+        let mut content = div().flex().flex_col().w_full().child(self.agent_tabs(cx));
+        let assignments = (self.agents.tab == 0).then(|| {
+            let panel = self
+                .assignments
+                .panel_localized(&self.providers, self.locale);
+            self.assignment_view.update(cx, |view, cx| {
+                view.render_panel(panel, self.keyboard_focus, self.skin.clone(), window, cx)
+            })
+        });
         if self.providers.loading() {
-            return content.child(
-                div()
-                    .mt(px(23.))
-                    .p(px(14.))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(rgba(palette.workspace.line))
-                    .bg(rgba(palette.workspace.panel))
-                    .text_size(px(10.))
-                    .text_color(rgba(palette.workspace.muted))
-                    .child(
-                        self.locale
-                            .text("正在载入供应商配置…", "Loading the provider configuration…"),
-                    ),
-            );
+            return content
+                .child(
+                    div()
+                        .mt(px(23.))
+                        .p(px(14.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(rgba(palette.workspace.line))
+                        .bg(rgba(palette.workspace.panel))
+                        .text_size(px(10.))
+                        .text_color(rgba(palette.workspace.muted))
+                        .child(
+                            self.locale
+                                .text("正在载入供应商配置…", "Loading the provider configuration…"),
+                        ),
+                )
+                .children(assignments);
         }
 
         if let Some((title, body, true)) = self.providers.notice() {
@@ -8166,42 +8351,22 @@ impl SettingsShell {
             content = content.child(self.notice_block(&title, &body, true, cx));
         }
 
-        content = content.child(self.provider_toolbar(cx));
+        let providers = self.agent_channels();
+        content = content.child(self.provider_toolbar(providers.len(), cx));
 
         if let Some(error) = self.providers.load_error().map(str::to_owned) {
             content = content.child(self.load_error_block(&error, cx));
         }
 
-        content = content.child(self.channel_list(window, cx));
-        content = content.child(self.agent_models(actions, window, cx));
-        if self.agents.tab != 0 {
-            return content;
+        content = content.child(self.provider_cards(&providers, window, cx));
+        if let Some(assignments) = assignments {
+            self.sync_compaction(cx);
+            content
+                .child(assignments)
+                .child(self.render_compaction(window, cx))
+        } else {
+            content.child(self.agent_models(window, cx))
         }
-        self.sync_compaction(cx);
-        let mut panel = self
-            .assignments
-            .panel_localized(&self.providers, self.locale);
-        if self.compaction_dirty() {
-            panel.can_save = (!panel.can_restore || panel.can_save) && self.compaction_valid();
-            panel.can_restore = true;
-        }
-        panel.saving |= self.providers.saving_compaction();
-        panel.saved &= !panel.can_restore && !panel.saving;
-        self.compaction.save_focus = self.assignment_view.read(cx).save_focus.clone();
-        let window_picker = self.claude_window_picker(window, cx);
-        let (assignments, bar) = self.assignment_view.update(cx, |view, cx| {
-            view.render_panel(
-                panel,
-                window_picker,
-                self.keyboard_focus,
-                self.skin.clone(),
-                window,
-                cx,
-            )
-        });
-        *actions = Some(bar);
-        content = content.child(assignments);
-        content.child(self.render_compaction(window, cx))
     }
 
     fn notice_block(&self, title: &str, body: &str, error: bool, cx: &mut Context<Self>) -> Div {
@@ -8232,8 +8397,8 @@ impl SettingsShell {
             0x0000000a
         };
         let mut dismiss = div()
-            .id("settings-notice-dismiss")
             .debug_selector(|| "settings-notice-dismiss".into())
+            .id("settings-notice-dismiss")
             .size(px(NOTICE_ICON_SIZE))
             .flex_none()
             .flex()
@@ -8333,53 +8498,71 @@ impl SettingsShell {
             .child(dismiss)
     }
 
-    fn provider_toolbar(&self, cx: &mut Context<Self>) -> Div {
+    fn provider_toolbar(&self, count: usize, cx: &mut Context<Self>) -> Div {
         let palette = self.skin.palette;
+        let dark = self.skin.settings_is_dark();
+        let add_bg = if dark {
+            0x2f79dfff
+        } else {
+            palette.workspace.accent
+        };
+        let add_border = if dark {
+            palette.workspace.accent_line
+        } else {
+            0x2670c52e
+        };
+        let add_hover = if dark {
+            0x2274dfff
+        } else {
+            palette.settings.language_primary_hover
+        };
+        let ext = self.skin.settings_ext;
+        let provider_action = self.skin.provider_add_action.as_ref();
+        let button_text = provider_action.map_or(ext.primary_text, |action| action.text);
+        let button_shadow = provider_action.map_or(ext.primary_shadow, |action| action.shadow);
         let busy = self.busy();
-        let count = 1
-            + self.providers.shared.len()
-            + if self.agents.tab == 0 {
-                self.providers
-                    .providers()
-                    .iter()
-                    .filter(|row| row["kind"] == "subscription")
-                    .count()
-            } else {
-                0
-            };
         let mut add = div()
-            .id("settings-add-provider")
             .debug_selector(|| "settings-add-provider".into())
-            .h(px(30.))
+            .id("settings-add-provider")
+            .h(px(34.))
             .flex()
             .items_center()
             .justify_center()
             .px(px(11.))
             .rounded(px(7.))
             .border_1()
-            .border_color(rgba(palette.workspace.line))
-            .bg(rgba(palette.workspace.panel))
-            .text_color(rgba(palette.workspace.text))
+            .border_color(rgba(add_border))
             .text_size(px(12.))
-            .gap(px(5.))
-            .hover(move |style| style.bg(rgba(palette.workspace.panel_muted)))
-            .child("+")
-            .child(self.locale.text("新增供应商", "New provider"));
+            .font_weight(FontWeight(650.))
+            .relative()
+            .group("settings-primary")
+            .text_color(rgba(button_text))
+            .shadow(vec![action_shadow(button_shadow)])
+            .when(self.skin.is_custom, |add| {
+                add.border_color(rgba(self.skin.settings_ext.secondary_btn_border))
+                    .child(provider_action.map_or_else(
+                        || primary_surface(&self.skin, 7.),
+                        |action| action_surface(&action.fill, &action.hover_fill, 7.),
+                    ))
+            })
+            .when(!self.skin.is_custom, |add| add.bg(rgba(add_bg)))
+            .child(
+                div()
+                    .relative()
+                    .child(self.locale.text("＋ 新增供应商", "+ New provider")),
+            );
         if busy {
             add = add.opacity(0.55).cursor(CursorStyle::OperationNotAllowed);
         } else {
+            if !self.skin.is_custom {
+                add = add.hover(move |style| style.bg(rgba(add_hover)));
+            }
             add = wire_button(
                 add,
                 &self.new_provider_focus,
                 7.,
-                self.keyboard_focus,
-                |this, window, cx| {
-                    this.open_new_editor(window, cx);
-                    if let Some(editor) = &mut this.editor {
-                        editor.selection = Some(PickChoice::Custom);
-                        this.editor_next(window, cx);
-                    }
-                },
+                true,
+                |this, window, cx| this.open_new_editor(window, cx),
                 cx,
             );
         }
@@ -8426,8 +8609,8 @@ impl SettingsShell {
                             .text_size(px(11.))
                             .text_color(rgba(palette.workspace.muted))
                             .child(self.locale.text(
-                                "第三方供应商只需添加一次，四端共享。官方账号各自独立。",
-                                "Share third-party providers across agents. Official accounts stay separate.",
+                                "管理账号登录、API Key 与上下文窗口",
+                                "Manage account sign-in, API keys, and context windows",
                             )),
                     ),
             )
@@ -8491,15 +8674,67 @@ impl SettingsShell {
             .child(retry)
     }
 
+    fn provider_cards(
+        &mut self,
+        providers: &[Value],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let container_width = provider_container_width(f32::from(window.viewport_size().width));
+        let palette = self.skin.palette;
+        let mut list = div()
+            .id("provider-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgba(palette.workspace.line))
+            .relative()
+            .when(!self.skin.is_custom, |list| {
+                list.bg(rgba(palette.workspace.panel))
+            })
+            .when(self.skin.is_custom, |list| {
+                list.child(div().absolute().inset_0().child(paint_skin_fill(
+                    &self.skin.fills.settings_provider_card_bg,
+                    10.,
+                )))
+                .child(render_rounded_decoration_layers(
+                    &self.skin.decorations.settings_cards,
+                    10.,
+                ))
+            });
+        for (index, provider) in providers.iter().enumerate() {
+            let id = provider["id"].as_str().unwrap_or_default();
+            let cli = provider["cli"].as_str().unwrap_or("claude-code");
+            let controls = self
+                .card_controls
+                .entry(matou_native_core::provider_config::claude_reference(
+                    cli, id,
+                ))
+                .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)))
+                .clone();
+            list = list.child(self.provider_card(
+                provider,
+                index + 1 == providers.len(),
+                container_width,
+                &controls,
+                cx,
+            ));
+        }
+        list
+    }
+
     fn provider_card(
-        &self,
+        &mut self,
         provider: &Value,
         is_last: bool,
         container_width: f32,
         controls: &[FocusHandle; 3],
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let palette = &self.skin.palette;
+        let palette = self.skin.palette;
         let dark = self.skin.settings_is_dark();
         let id = provider["id"].as_str().unwrap_or_default();
         let subscription = &provider["subscription"];
@@ -8521,8 +8756,19 @@ impl SettingsShell {
                 .text("模型路由未运行", "Model router is not running"),
             _ => "",
         };
-        let used = self.assignments.used_tiers(id, &self.providers);
-        let action_width = if !is_subscription {
+        let cli = provider["cli"].as_str().unwrap_or("claude-code");
+        let reference = matou_native_core::provider_config::claude_reference(cli, id);
+        let id = reference.as_str();
+        let native = provider["builtIn"] == true;
+        let claude = self.agents.tab == 0;
+        let used = if claude {
+            self.assignments.used_tiers(id, &self.providers)
+        } else {
+            self.agent_usage(provider)
+        };
+        let action_width = if native && !claude {
+            98.
+        } else if !is_subscription {
             56.
         } else if status == "needs-sign-in" {
             253.
@@ -8554,7 +8800,11 @@ impl SettingsShell {
                 name,
                 true,
             ))
-            .child(self.render_provider_window_badge(provider));
+            .child(if claude && cli != "codex" {
+                self.render_provider_window_badge(provider)
+            } else {
+                context_window_badge_view(self.agent_capacity(provider), &self.skin)
+            });
         if !used.is_empty() {
             let label = if used.len() == ROLES.len() {
                 self.locale
@@ -8616,7 +8866,9 @@ impl SettingsShell {
                 true,
             ));
         }
-        let metadata = if is_subscription {
+        let metadata = if native && !claude {
+            self.local_identity(agent_settings::TABS[self.agents.tab].0)
+        } else if is_subscription {
             [account["email"].as_str(), account["plan"].as_str()]
                 .into_iter()
                 .flatten()
@@ -8700,13 +8952,20 @@ impl SettingsShell {
                     true,
                 )
             });
-        let actions = mark_provider(
-            self.provider_actions(provider, is_subscription, status, controls, cx),
-            format!("provider-actions-{id}"),
-            "",
-            true,
-        );
+        let buttons = if native && !claude {
+            div().flex().child(self.account_button(cx))
+        } else {
+            self.provider_actions(provider, is_subscription, status, controls, cx)
+        };
+        let actions = mark_provider(buttons, format!("provider-actions-{id}"), "", true);
         let mut row = div()
+            .debug_selector(|| {
+                if native {
+                    "agent-official-card".into()
+                } else {
+                    "agent-shared-card".into()
+                }
+            })
             .id(SharedString::from(format!("provider-card-{id}")))
             .flex()
             .w_full()
@@ -8761,7 +9020,9 @@ impl SettingsShell {
                 .whitespace_nowrap()
                 .child(label)
         };
-        let edit = button("edit", self.locale.text("编辑", "Edit"));
+        let cli = provider["cli"].as_str().unwrap_or("claude-code");
+        let edit = button("edit", self.locale.text("编辑", "Edit"))
+            .debug_selector(|| format!("channel-edit-{cli}-{id}"));
         let edit_provider = provider.clone();
         let edit_opener = controls[0].clone();
         let edit = if busy {
@@ -8918,6 +9179,10 @@ impl SettingsShell {
     }
 
     fn editor_request_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.tab != 0 && !self.editor_busy() {
+            self.request_shared_removal(window, cx);
+            return;
+        }
         let id = self
             .editor
             .as_ref()
@@ -9051,16 +9316,19 @@ impl SettingsShell {
                 }
             }
             EditorStep::Form => {
+                if editor.draft.id.is_none() && editor.subscription.is_none() {
+                    order.push(editor.focus.back.clone());
+                }
                 order.push(editor.focus.close.clone());
+                if editor.draft.id.is_none() && editor.subscription.is_none() {
+                    order.push(editor.focus.change.clone());
+                }
                 let work = editor.working_draft(cx);
                 let subscription = work.subscription_kind.is_some();
-                order.push(editor.focus.name.clone());
-                if !subscription {
+                if self.agents.tab != 0 && work.id.is_some() {
                     self.append_catalog_focus(&mut order, &work, cx);
-                    if work.id.is_none() {
-                        order.push(editor.focus.change.clone());
-                    }
-                    order.push(editor.focus.endpoint.clone());
+                }
+                if !subscription {
                     if provider_preset_for_endpoint(work.is_codex(), &work.original_endpoint)
                         .is_some()
                         || (!work.id.is_some()
@@ -9070,6 +9338,7 @@ impl SettingsShell {
                     }
                     order.push(editor.focus.key.clone());
                     order.push(editor.focus.reveal.clone());
+                    order.push(editor.focus.endpoint.clone());
                     if !self.providers.fetching()
                         && self.commands.connection().1 == ConnectionPhase::Ready
                     {
@@ -9077,13 +9346,14 @@ impl SettingsShell {
                     }
                     order.push(editor.focus.model.clone());
                     if work.is_codex() {
-                        order.push(editor.focus.recommendations.clone());
-                        if editor.recommendations_open {
-                            order.push(editor.focus.efforts[0].clone());
-                        }
+                        order.push(editor.focus.efforts[0].clone());
                     }
                 }
-                if !work.is_codex() && (!subscription || !work.available_models().is_empty()) {
+                order.push(editor.focus.name.clone());
+                if self.agents.tab == 0
+                    && !work.is_codex()
+                    && (!subscription || !work.available_models().is_empty())
+                {
                     order.push(editor.focus.recommendations.clone());
                     if editor.recommendations_open {
                         for index in 0..ROLES.len() {
@@ -9096,23 +9366,23 @@ impl SettingsShell {
                             order.push(editor.focus.efforts[index].clone());
                         }
                     }
-                    if subscription || editor.recommendations_open {
-                        order.extend(editor.focus.context_modes.iter().cloned());
-                    }
+                    order.extend(editor.focus.context_modes.iter().cloned());
+                }
+                if self.agents.tab == 0 || work.id.is_none() {
+                    self.append_catalog_focus(&mut order, &work, cx);
                 }
                 if editor.confirm.is_some() {
                     order.push(editor.focus.keep_editing.clone());
                     order.push(editor.focus.confirm_action.clone());
                 }
-                if !subscription {
-                    order.push(editor.focus.cancel.clone());
-                } else if self.can_delete_provider(editor.draft.id.as_deref()) {
+                if (self.agents.tab != 0 && work.id.is_some())
+                    || self.can_delete_provider(editor.draft.id.as_deref())
+                {
                     order.push(editor.focus.delete.clone());
                 }
                 if provider_editor_can_save(&work) {
                     order.push(editor.focus.save.clone());
-                    if subscription && self.agents.tab == 0
-                        && !work.is_codex()
+                    if self.agents.tab == 0
                         && work.id.is_none()
                         && self.assignments.ready(&self.providers)
                     {
@@ -9139,7 +9409,7 @@ impl SettingsShell {
     }
 
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let catalog = self.catalog_editor(cx);
+        let catalog = self.catalog_editor(window, cx);
 
         let colors = EditorColors::new(&self.skin);
         let Some(editor) = self.editor.as_ref() else {
@@ -9147,10 +9417,10 @@ impl SettingsShell {
         };
         let viewport = window.viewport_size();
         let viewport_height = f32::from(viewport.height);
-        let shared_form = editor.step == EditorStep::Form
-            && editor.subscription.is_none() && editor.draft.subscription_kind.is_none();
-        let width: f32 = if shared_form { 452. } else { 520. };
-        let panel_width = width.min((self.shell_width(window) - 44.).max(0.));
+        // The real baseline centers the dialog in the right workspace. Use
+        // that area for the `min(520px, 100%)` width so it also fits the
+        // 720px minimum window instead of overflowing into the sidebar.
+        let panel_width = 520.0_f32.min((self.shell_width(window) - 44.).max(0.));
         let subscription_step = editor.step == EditorStep::Subscription;
         let login = self.providers.subscription_login();
         let login_phase = if subscription_step { login.phase } else { "" };
@@ -9162,15 +9432,11 @@ impl SettingsShell {
         let panel_height = if subscription_step || editor.subscription.is_some() {
             620.0_f32.min((viewport_height - 44.).max(0.))
         } else {
-            680.0_f32.min((viewport_height - 44.).max(0.))
+            820.0_f32.min((viewport_height - 44.).max(0.))
         };
         let editing = editor.draft.id.is_some();
         let pick = editor.step == EditorStep::Pick;
-        let app = if editor.draft.is_codex() {
-            "Codex"
-        } else {
-            "Claude Code"
-        };
+        let app = agent_settings::TABS[self.agents.tab].1;
         let title = if pick {
             self.locale.text("添加供应商", "Add provider").to_owned()
         } else if subscription_step {
@@ -9199,10 +9465,50 @@ impl SettingsShell {
         } else if editing {
             self.locale.text("编辑供应商", "Edit provider").to_owned()
         } else {
-            self.locale.text("新增供应商", "New provider").to_owned()
+            match editor.selection {
+                Some(PickChoice::Preset(id)) => format!(
+                    "{} {}",
+                    self.locale.text("配置", "Configure"),
+                    preset_by_id(id).map_or(
+                        self.locale.text("自定义服务", "custom service"),
+                        |preset| preset.name
+                    )
+                ),
+                _ => self
+                    .locale
+                    .text("配置 自定义服务", "Configure custom service")
+                    .to_owned(),
+            }
         };
 
+        let mut back = div()
+            .debug_selector(|| "provider-setup-back".into())
+            .id("provider-setup-back")
+            .size(px(30.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .text_size(px(22.))
+            .line_height(relative(1.))
+            .text_color(rgba(colors.header_icon))
+            .child("←");
+        if busy {
+            back = back.opacity(0.55);
+        } else {
+            back = back.hover(move |style| style.bg(rgba(colors.header_icon_hover)));
+            back = wire_dialog_button(
+                back,
+                &editor.focus.back,
+                7.,
+                self.keyboard_focus,
+                |this, window, cx| this.editor_go_back(window, cx),
+                cx,
+            );
+        }
         let mut close = div()
+            .debug_selector(|| "provider-setup-close".into())
             .id("provider-setup-close")
             .size(px(30.))
             .flex_none()
@@ -9233,35 +9539,15 @@ impl SettingsShell {
             .flex()
             .items_center()
             .gap(px(12.))
-            .px(px(if shared_form { 20. } else { 26. }))
-            .pt(px(16.))
-            .pb(px(12.))
+            .px(px(26.))
+            .pt(px(24.))
+            .pb(px(20.))
             .border_b_1()
             .border_color(rgba(colors.header_line));
-        let subtitle = if subscription_step
-            || editor.subscription.is_some()
-            || editor.draft.id.as_deref() == Some("anthropic-official")
-        {
-            format!("{} {app}", self.locale.text("用于", "For"))
-        } else {
-            if pick {
-                self.locale
-                    .text(
-                        "选择预设或自定义服务。",
-                        "Choose a preset or custom service.",
-                    )
-                    .into()
-            } else if editing {
-                self.locale.text("保存后同步更新四端的连接，各端单独选择型号。","Connection changes apply to all agents. Each agent selects its own models.").into()
-            } else {
-                self.locale
-                    .text(
-                        "四端共享连接。添加后，点击铅笔设置各端型号。",
-                        "Add once, then use Edit to set each agent’s models.",
-                    )
-                    .into()
-            }
-        };
+        if !pick && !editing && editor.subscription.is_none() {
+            header = header.child(back);
+        }
+        let subtitle = format!("{} {app}", self.locale.text("用于", "For"));
         header = header
             .child(
                 div()
@@ -9269,8 +9555,8 @@ impl SettingsShell {
                     .min_w_0()
                     .child(mark_provider(
                         div()
-                            .text_size(px(17.))
-                            .line_height(px(23.))
+                            .text_size(px(21.))
+                            .line_height(px(28.35))
                             .font_weight(FontWeight(650.))
                             .text_color(rgba(colors.label))
                             .child(title.clone()),
@@ -9302,13 +9588,13 @@ impl SettingsShell {
         };
         let body = div()
             .id("provider-setup-body")
-            .when(!shared_form, |body| body.flex_1())
+            .flex_1()
             .min_h_0()
-            .px(px(if shared_form { 20. } else { 26. }))
-            .py(px(if shared_form { 10. } else { 14. }))
+            .px(px(26.))
+            .py(px(22.))
             .overflow_y_scroll()
             .track_scroll(&editor.body_scroll)
-            .child(body.when(shared_form, |b| b.flex_none()));
+            .child(body);
 
         let save_enabled = !busy && provider_editor_can_save(&work);
         let footer = if subscription_step {
@@ -9943,15 +10229,29 @@ impl SettingsShell {
     ) -> Div {
         let busy = self.editor_busy();
         let editing = work.id.is_some();
-        let shared = work.subscription_kind.is_none();
-        let can_delete = !shared && !busy && self.can_delete_provider(work.id.as_deref());
+        let can_delete =
+            !busy && (self.agents.tab != 0 || self.can_delete_provider(work.id.as_deref()));
         let label = self.locale.text("删除", "Delete");
         let delete = work
             .id
             .as_deref()
-            .filter(|_| !shared && !work.built_in)
+            .filter(|id| {
+                self.providers
+                    .shared
+                    .iter()
+                    .any(|row| row["cli"] == work.cli && row["id"] == **id)
+                    || work.cli == "claude-code"
+                        && self.providers.custom_provider(Some(id)).is_some()
+            })
             .map(|_| {
                 let button = div()
+                    .debug_selector(|| {
+                        format!(
+                            "channel-delete-{}-{}",
+                            work.cli,
+                            work.id.as_deref().unwrap_or_default()
+                        )
+                    })
                     .id("provider-setup-delete")
                     .min_h(px(38.))
                     .flex()
@@ -9980,15 +10280,17 @@ impl SettingsShell {
         let save_label = if busy {
             self.locale.text("保存中…", "Saving…")
         } else if editing {
-            self.locale.text("保存更改", "Save changes")
+            self.locale.text("保存", "Save")
+        } else if self.agents.tab != 0 {
+            self.locale.text("保存并添加模型", "Save and add model")
         } else {
-            self.locale.text("添加供应商", "Add provider")
+            self.locale.text("仅保存", "Save only")
         };
         let save = dialog_button(
             &self.skin,
             "provider-setup-save",
             save_label,
-            true,
+            editing,
             save_enabled,
             &editor.focus.save,
             self.keyboard_focus,
@@ -9996,52 +10298,35 @@ impl SettingsShell {
             cx,
             |this, window, cx| this.editor_save(false, window, cx),
         );
-        let cancel = shared.then(|| {
-            let text = self.locale.text("取消", "Cancel");
-            let button = dialog_button(
-                &self.skin,
-                "provider-setup-cancel",
-                text,
-                false,
-                !busy,
-                &editor.focus.cancel,
-                self.keyboard_focus,
-                colors,
-                cx,
-                |this, window, cx| this.editor_request_close(window, cx),
-            );
-            mark_provider(div().child(button), "cancel", text, !busy)
-        });
-        let add_all =
-            (!shared && !editing && !work.is_codex() && self.agents.tab == 0).then(|| {
-                let label = self
-                    .locale
-                    .text("添加并全部使用", "Add and use for all tiers");
-                mark_provider(
-                    div().child(dialog_button(
-                        &self.skin,
-                        "provider-setup-add-all",
-                        label,
-                        true,
-                        save_enabled && self.assignments.ready(&self.providers),
-                        &editor.focus.add_all,
-                        self.keyboard_focus,
-                        colors,
-                        cx,
-                        |this, window, cx| this.editor_save(true, window, cx),
-                    )),
-                    "add-all",
+        let add_all = (!editing && self.agents.tab == 0).then(|| {
+            let label = self
+                .locale
+                .text("添加并全部使用", "Add and use for all tiers");
+            mark_provider(
+                div().child(dialog_button(
+                    &self.skin,
+                    "provider-setup-add-all",
                     label,
-                    save_enabled,
-                )
-            });
+                    true,
+                    save_enabled && self.assignments.ready(&self.providers),
+                    &editor.focus.add_all,
+                    self.keyboard_focus,
+                    colors,
+                    cx,
+                    |this, window, cx| this.editor_save(true, window, cx),
+                )),
+                "add-all",
+                label,
+                save_enabled,
+            )
+        });
         div()
             .flex_none()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .px(px(if shared { 20. } else { 26. }))
-            .py(px(if shared { 10. } else { 14. }))
+            .px(px(26.))
+            .py(px(14.))
             .border_t_1()
             .border_color(rgba(colors.footer_line))
             .bg(rgba(colors.dialog))
@@ -10059,7 +10344,6 @@ impl SettingsShell {
                     .gap(px(10.))
                     .children(delete)
                     .child(div().flex_1())
-                    .children(cancel)
                     .child(mark_provider(
                         div().child(save),
                         "save",
@@ -10088,7 +10372,7 @@ impl SettingsShell {
         };
         let mut body = div().flex().flex_col().w(px(body_width));
         body = body.child(
-            rename_field(editor.query.clone(), 34., 13., window, &colors, cx).w(px(body_width)),
+            rename_field(editor.query.clone(), 44., 13., window, &colors, cx).w(px(body_width)),
         );
         let query_lower = query.trim().to_lowercase();
         let matches = |title: &str, description: &str, id: &str| {
@@ -10127,11 +10411,11 @@ impl SettingsShell {
             let mut card = div()
                 .id(SharedString::from(format!("provider-subscription-{kind}")))
                 .w(px(card_width))
-                .min_h(px(64.))
+                .min_h(px(83.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .p(px(12.))
+                .p(px(13.))
                 .rounded(px(10.))
                 .border_1()
                 .border_color(rgba(if selected {
@@ -10162,7 +10446,7 @@ impl SettingsShell {
                         .flex_col()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight(650.))
                                 .text_color(rgba(colors.label))
                                 .whitespace_normal()
@@ -10219,7 +10503,7 @@ impl SettingsShell {
         if any_subscription {
             body = body.child(
                 div()
-                    .mt(px(14.))
+                    .mt(px(22.))
                     .mb(px(10.))
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
@@ -10230,7 +10514,7 @@ impl SettingsShell {
         }
         body = body.child(
             div()
-                .mt(px(14.))
+                .mt(px(22.))
                 .mb(px(10.))
                 .text_size(px(12.))
                 .font_weight(FontWeight(600.))
@@ -10248,11 +10532,11 @@ impl SettingsShell {
             let mut card = div()
                 .id(SharedString::from(format!("provider-preset-{}", preset.id)))
                 .w(px(card_width))
-                .min_h(px(64.))
+                .min_h(px(83.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .p(px(12.))
+                .p(px(13.))
                 .rounded(px(10.))
                 .border_1()
                 .border_color(rgba(if selected {
@@ -10283,7 +10567,7 @@ impl SettingsShell {
                         .flex_col()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight(650.))
                                 .text_color(rgba(colors.label))
                                 .whitespace_normal()
@@ -10349,11 +10633,11 @@ impl SettingsShell {
                 .id("provider-preset-custom")
                 .mt(px(14.))
                 .w_full()
-                .min_h(px(64.))
+                .min_h(px(83.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .p(px(12.))
+                .p(px(13.))
                 .rounded(px(10.))
                 .border_1()
                 .border_color(rgba(if selected {
@@ -10380,7 +10664,7 @@ impl SettingsShell {
                         .justify_center()
                         .rounded(px(9.))
                         .bg(rgba(colors.icon_bg))
-                        .text_size(px(16.))
+                        .text_size(px(24.))
                         .font_weight(FontWeight(650.))
                         .text_color(rgba(colors.icon_fg))
                         .child("＋"),
@@ -10393,7 +10677,7 @@ impl SettingsShell {
                         .flex_col()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight(650.))
                                 .text_color(rgba(colors.label))
                                 .child(self.locale.text("自定义服务", "custom service")),
@@ -10441,7 +10725,7 @@ impl SettingsShell {
 
         body.child(
             div()
-                .mt(px(14.))
+                .mt(px(22.))
                 .text_size(px(11.))
                 .line_height(px(18.15))
                 .text_color(rgba(colors.muted))
@@ -10464,11 +10748,18 @@ impl SettingsShell {
         let native = self.native_editor_models(work);
         let models = editor_models(work, native);
         let mut body = div().flex().flex_col().w_full();
+        let mut catalog = catalog;
+        if self.agents.tab != 0 && editing {
+            body = body.children(catalog.take());
+        }
+        if !subscription {
+            body = body.child(self.render_api_fields(editor, work, &models, window, &colors, cx));
+        }
         let name = self.locale.text("供应商名称", "Provider name");
         body = body.child(mark_provider(
             field_label(name, &colors).child(rename_field(
                 editor.name.clone(),
-                34.,
+                44.,
                 13.,
                 window,
                 &colors,
@@ -10479,45 +10770,24 @@ impl SettingsShell {
             !busy,
         ));
 
-        if !subscription {
-            body = body
-                .children(catalog)
-                .child(self.render_api_fields(editor, work, &models, window, &colors, cx));
-        }
         if subscription && models.is_empty() {
             body = body.child(provider_inline_error(
                 self.locale
                     .text("没有读到可用的模型", "No available models were found"),
                 &colors,
             ));
-        } else if !subscription || !work.is_codex() {
-            let heading = self.locale.text(
-                "Claude Code 推荐模型（一键全切时使用）",
-                "Recommended Claude Code models for Apply to all",
+        } else if !work.is_codex() && self.agents.tab == 0 {
+            let caption = self.locale.text(
+                "默认推荐模型（一键全切时使用）",
+                "Recommended models for Apply to all",
             );
-            let caption = if subscription {
-                heading
-            } else if work.is_codex() {
-                self.locale.text(
-                    "更多配置（连接推理强度）",
-                    "More settings (reasoning effort)",
-                )
-            } else if editing {
-                self.locale.text(
-                    "更多配置（推荐模型与通道窗口）",
-                    "More settings (models and context window)",
-                )
-            } else {
-                self.locale
-                    .text("更多配置（选填）", "More settings (optional)")
-            };
             let disclosure = wire_dialog_button(
                 div()
                     .id("provider-recommendations")
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .mt(px(2.))
+                    .mt(px(12.))
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
                     .text_color(rgba(colors.link))
@@ -10554,49 +10824,8 @@ impl SettingsShell {
                     &colors,
                 ));
             }
-            if editor.recommendations_open && work.is_codex() {
-                let metadata = editor_model_metadata(work, native, work.model.trim());
-                let title = self.locale.text("推理强度", "Reasoning effort");
-                let explanation = if !work.ignore_model_efforts
-                    && metadata.is_some_and(|row| row["supportedEfforts"].is_array())
-                {
-                    self.locale.text(
-                        "推理强度选项来自接口返回的模型信息。",
-                        "Reasoning effort options come from the fetched model information.",
-                    )
-                } else {
-                    self.effort_fallback()
-                };
-                let mut section = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .mt(px(7.))
-                    .child(div().child(title))
-                    .child(self.provider_select_trigger(
-                        editor,
-                        work,
-                        ProviderSelect::Effort(0),
-                        &colors,
-                        cx,
-                    ))
-                    .child(help_text(explanation, &colors));
-                if !work.effort_supported(0, &work.reasoning_effort) {
-                    section = section.child(self.provider_effort_error(
-                        self.locale.text(
-                            "当前模型不支持所选推理强度。",
-                            "This model does not support the selected reasoning effort.",
-                        ),
-                        0,
-                        &colors,
-                    ));
-                }
-                body = body.child(mark_provider(section, "codex-effort", title, !busy));
-            } else if editor.recommendations_open {
+            if editor.recommendations_open {
                 let mut roles = div().flex().flex_col().gap(px(10.)).mt(px(4.));
-                if !subscription {
-                    roles = roles.child(help_text(heading, &colors));
-                }
                 for index in 0..ROLES.len() {
                     let current = work.model_mapping[index].trim();
                     let known = editor_model_metadata(work, native, current).is_some();
@@ -10700,11 +10929,28 @@ impl SettingsShell {
                 }
                 body = body.child(roles);
             }
-            if !work.is_codex() && (subscription || editor.recommendations_open) {
-                body = body.child(self.render_context_picker(editor, work, &models, &colors, cx));
-            }
+            body = body.child(self.render_context_picker(editor, work, &models, &colors, cx));
+        }
+        if !subscription {
+            body = body.child(help_text(
+                if self.agents.tab != 0 {
+                    self.locale.text("连接四端共享，型号与路径按本端配置。", "Shared connection, agent-specific models and paths.")
+                } else if editing {
+                    self.locale.text(
+                        "ⓘ 保存修改不会重新连接运行中的会话。",
+                        "ⓘ Saving does not reconnect running sessions.",
+                    )
+                } else {
+                    self.locale.text(
+                        "ⓘ 仅保存不会切换；添加并使用会更新默认供应商。",
+                        "ⓘ Save only keeps the configuration; Add and use changes the default.",
+                    )
+                },
+                &colors,
+            ));
         }
 
+        body = body.children(catalog);
         if let Some(error) = editor.error.as_deref() {
             let mut error_box = div()
                 .id("provider-setup-error")
@@ -10835,17 +11081,47 @@ impl SettingsShell {
             .map_or(self.locale.text("自定义服务", "Custom service"), |p| {
                 p.name
             });
+        let protocol = match self.agents.tab {
+            0 if work.is_codex() => "OpenAI Responses",
+            tab => agent_settings::PROTOCOL_LABELS[tab],
+        };
         let mut strip = div()
             .flex()
             .items_center()
-            .justify_between()
-            .mb(px(10.))
-            .text_size(px(12.))
-            .child(display_name);
+            .gap(px(11.))
+            .p(px(12.))
+            .mb(px(20.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(colors.line))
+            .bg(rgba(colors.panel_muted))
+            .child(provider_editor_logo(work, &self.skin))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight(650.))
+                            .child(display_name),
+                    )
+                    .child(mark_provider(
+                        div()
+                            .mt(px(5.))
+                            .text_size(px(11.))
+                            .line_height(px(15.4))
+                            .text_color(rgba(colors.hint_text))
+                            .child(protocol),
+                        "protocol",
+                        protocol,
+                        true,
+                    )),
+            );
         if !editing && !busy {
             strip = strip.child(link_button(
                 "provider-setup-change",
-                self.locale.text("选择预设", "Presets"),
+                self.locale.text("更换", "Change"),
                 &editor.focus.change,
                 self.keyboard_focus,
                 FocusRingStyle::Dialog,
@@ -10889,7 +11165,7 @@ impl SettingsShell {
             .child(key_heading)
             .child(secret_field(
                 editor.key.clone(),
-                34.,
+                44.,
                 13.,
                 editor.revealed_key,
                 &editor.focus.reveal,
@@ -10903,11 +11179,20 @@ impl SettingsShell {
                     }
                     cx.notify();
                 },
+            ))
+            .child(help_text(
+                self.locale.text(
+                    "密钥保存在本机，仅向你配置的服务发送。",
+                    "Stored locally and sent only to your configured service.",
+                ),
+                colors,
             ));
-        let endpoint_field =
-            field_label(self.locale.text("API 基础地址", "API base URL"), colors).child(
-                rename_field(editor.endpoint.clone(), 34., 13., window, colors, cx),
-            );
+        let endpoint_field = field_label(self.locale.text("API 地址", "API URL"), colors)
+            .child(rename_field(editor.endpoint.clone(), 44., 13., window, colors, cx))
+            .child(help_text(self.locale.text(
+                "填写基础地址，不含 /messages 或 /responses；需支持上方协议。",
+                "Use a base URL without /messages or /responses, supporting the protocol above.",
+            ), colors));
 
         let fetching = self.providers.fetching();
         let fetch_text = if fetching {
@@ -10935,7 +11220,7 @@ impl SettingsShell {
                 .child(fetch_text)
                 .into_any_element()
         };
-        let model_label = self.locale.text("连接默认型号", "Connection default model");
+        let model_label = self.locale.text("默认模型", "Default model");
         let model_id = work.model.trim();
         let native = self.native_editor_models(work);
         let metadata = editor_model_metadata(work, native, model_id);
@@ -10989,24 +11274,65 @@ impl SettingsShell {
                 metadata,
             )
         };
-        if confirmed || fetching || native.is_some() || editor.fetch_error.is_some() {
-            model_field = model_field.child(mark_provider(
-                help_text(source.clone(), colors),
-                "model-source",
-                source,
-                true,
-            ));
-        }
+        let source=match editor.search_hints.get(model_id).filter(|_|confirmed && !fetching) {
+            Some(true)=>self.locale.text("供应商声明支持网页搜索，尚未实测。","Web search advertised, not verified.").to_owned(),
+            Some(false)=>self.locale.text("供应商声明该型号不支持网页搜索。","Provider reports no web search support.").to_owned(),
+            None=>source,
+        };
+        model_field = model_field.child(mark_provider(
+            help_text(source.clone(), colors),
+            "model-source",
+            source.clone(),
+            true,
+        ));
         if let Some(error) = &editor.fetch_error {
             model_field = model_field.child(help_text(self.model_fetch_message(error), colors));
+        }
+        if work.is_codex() {
+            let title = self.locale.text("推理强度", "Reasoning effort");
+            let explanation = if !work.ignore_model_efforts
+                && metadata.is_some_and(|row| row["supportedEfforts"].is_array())
+            {
+                self.locale.text(
+                    "推理强度选项来自接口返回的模型信息。",
+                    "Reasoning effort options come from the fetched model information.",
+                )
+            } else {
+                self.effort_fallback()
+            };
+            let mut section = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .mt(px(7.))
+                .child(div().child(title))
+                .child(self.provider_select_trigger(
+                    editor,
+                    work,
+                    ProviderSelect::Effort(0),
+                    colors,
+                    cx,
+                ))
+                .child(help_text(explanation, colors));
+            if !work.effort_supported(0, &work.reasoning_effort) {
+                section = section.child(self.provider_effort_error(
+                    self.locale.text(
+                        "当前模型不支持所选推理强度。",
+                        "This model does not support the selected reasoning effort.",
+                    ),
+                    0,
+                    colors,
+                ));
+            }
+            model_field = model_field.child(mark_provider(section, "codex-effort", title, !busy));
         }
 
         div()
             .flex()
             .flex_col()
-            .when(!editing, |body| body.child(strip))
-            .child(endpoint_field)
+            .child(strip)
             .child(key_field)
+            .child(endpoint_field)
             .children(work.endpoint.starts_with("http:").then(|| {
                 provider_inline_error(
                     self.locale.text(
@@ -11015,7 +11341,7 @@ impl SettingsShell {
                     ),
                     colors,
                 )
-                .mb(px(12.))
+                .mb(px(20.))
             }))
             .child(model_field)
     }
@@ -11131,7 +11457,7 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let bounds = editor.model_bounds.clone();
-        let input = rename_field(editor.model.clone(), 34., 13., window, colors, cx)
+        let input = rename_field(editor.model.clone(), 44., 13., window, colors, cx)
             .id("provider-model-input")
             .relative()
             .child(
@@ -12592,6 +12918,17 @@ mod provider_model_preselection_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn search_declaration_is_distinct_from_a_successful_call() {
+        for (hint,expected) in [("unsupported","不支持网页搜索"),("declared","尚未实测")] {
+            let mut app=TestAppContext::single();
+            let handle=open_editor(&mut app,RuntimeCommands::for_test(),"codex",None,"chosen");
+            apply_response(&mut app,handle,json!({"models":["chosen"],"modelCandidates":[{"id":"chosen","webSearchHint":hint}]}));
+            let label=model_hint(&mut app,handle);
+            assert!(label.contains(expected),"{label}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn fetch_does_not_overwrite_a_model_already_in_the_draft() {
         let mut app = TestAppContext::single();
         let handle = open_editor(
@@ -13051,7 +13388,8 @@ impl SettingsShell {
             "provider" => &self.compaction.focus[CompactionSelect::Provider.index()],
             "model" => &self.compaction.focus[CompactionSelect::Model.index()],
             "effort" => &self.compaction.focus[CompactionSelect::Effort.index()],
-            "follow" | "custom" => &self.compaction.focus[CompactionSelect::Provider.index()],
+            "follow" => &self.compaction.mode_focus[0],
+            "custom" => &self.compaction.mode_focus[1],
             "save" => &self.compaction.save_focus,
             "retry" => &self.compaction.retry_focus,
             "relogin" => &self.compaction.relogin_focus,
@@ -13163,9 +13501,9 @@ fn field_container(colors: &EditorColors) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .mb(px(9.))
-        .text_size(px(12.))
+        .gap(px(8.))
+        .mb(px(20.))
+        .text_size(px(13.))
         .font_weight(FontWeight(600.))
         .text_color(rgba(colors.label))
 }
@@ -13331,8 +13669,7 @@ impl Render for SettingsShell {
         } else {
             Some(self.render_nav(window, cx).w(px(nav_width)))
         };
-        let mut actions = None;
-        let page = self.render_page(self.page, &mut actions, window, cx);
+        let page = self.render_page(self.page, window, cx);
         let mut main = div()
             .id("settings-main-scroll")
             .flex_1()
@@ -13352,34 +13689,9 @@ impl Render for SettingsShell {
         if let Some(nav) = nav {
             surface = surface.child(nav);
         }
-        if let Some(actions) = actions {
-            let colors = self.skin.palette.workspace;
-            surface = surface.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(main.min_h_0())
-                    .child(
-                        actions
-                            .relative()
-                            .id("agent-actions")
-                            .debug_selector(|| "agent-actions".into())
-                            .flex_shrink_0()
-                            .px(px(pad_x))
-                            .py(px(12.))
-                            .text_size(px(12.))
-                            .text_color(rgba(colors.text))
-                            .border_t_1()
-                            .border_color(rgba(colors.line))
-                            .bg(rgba(colors.panel))
-                            .children(self.agent_toast()),
-                    ),
-            );
-        } else {
-            surface = surface.child(main);
+        surface = surface.child(main);
+        if self.page == SettingsPage::ClaudeCode {
+            surface = surface.children(self.agent_toast());
         }
         // The fused Windows title bar occupies the first 48px of the stage.
         // Reserve it as padding so no settings control can slide under the
@@ -13404,9 +13716,14 @@ impl Render for SettingsShell {
                 }
             },
         );
+        let allocation_dialog = self.allocation_dialog(window, cx);
         let account_dialog = self.account_dialog(cx);
         let removal = self.removal_dialog(cx);
-        let dialog = self.render_editor(window, cx);
+        let dialog = if removal.is_some() || account_dialog.is_some() {
+            None
+        } else {
+            self.render_editor(window, cx)
+        };
         let appearance_modal =
             self.appearance
                 .render_modal(&self.skin, self.locale, window.viewport_size(), cx);
@@ -13482,6 +13799,7 @@ impl Render for SettingsShell {
                     .occlude(),
             );
         root.children(appearance_modal)
+            .children(allocation_dialog)
             .children(account_dialog)
             .children(removal)
             .children(dialog)

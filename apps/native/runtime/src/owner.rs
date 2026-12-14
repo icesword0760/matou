@@ -91,6 +91,7 @@ use crate::{
 const PROVIDER_IDLE_RECOVERY: Duration = Duration::from_secs(15);
 
 pub(crate) struct DshLaunch {
+    pub search: Option<matou_native_core::provider_config::AgentRoute>,
     pub switch: bool,
     pub route: Option<matou_native_core::provider_config::AgentRoute>,
     pub plan: DshLaunchPlan,
@@ -120,6 +121,7 @@ struct AntigravityObservation {
     verify_source: bool,
     live_route: Option<(String, String, u64)>,
     official_window: Option<u64>,
+    oauth_candidate: Option<String>,
     run: antigravity_events::Run,
     binding: Option<String>,
     catalog_root: PathBuf,
@@ -135,6 +137,7 @@ enum SpecialLaunch {
     Antigravity {
         verify_source: bool,
         official_window: Option<u64>,
+        oauth_candidate: Option<String>,
         mode: AntigravityMode,
         permission: AntigravityPermission,
         binding: Option<String>,
@@ -193,6 +196,7 @@ struct RunningShell {
     hook: Option<RunHook>,
     gateway: Option<Gateway>,
     codex_router: Option<crate::codex_launch::compaction::Router>,
+    search_router: Option<crate::agent_search::Router>,
 }
 
 impl RunningShell {
@@ -1399,6 +1403,7 @@ impl ShellOwner {
         }
 
         let environment = self.launch_environment();
+        let access = self.codex_subscription_access();
         let commit = std::cell::RefCell::new((&mut self.connection, &mut self.pending));
         let save = |stage, lease: &ForkLease, binding: Option<&WorktreeBinding>| -> Result<()> {
             let stage = match stage {
@@ -1430,7 +1435,7 @@ impl ShellOwner {
             .codex_forks
             .get_mut(&record.submission_key)
             .context("Codex Fork intent lost")?
-            .begin(
+            .begin_with_access(
                 continuing,
                 CodexForkSettings {
                     data_root,
@@ -1438,6 +1443,7 @@ impl ShellOwner {
                     cols: terminal.cols,
                     rows: terminal.rows,
                 },
+                access.as_ref(),
                 |stage, lease| save(stage, lease, None),
                 |binding, _| {
                     self.fork_setup
@@ -1483,6 +1489,7 @@ impl ShellOwner {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .into_iter()
+            .chain(prepared.search.as_ref().map(|s| s.token()))
             .collect();
         let authority = prepared.authority;
         let key = record.submission_key;
@@ -1510,6 +1517,10 @@ impl ShellOwner {
             && let Some(intent) = self.codex_forks.get_mut(&key)
         {
             intent.fail(&authority, error, |_| Ok(()))?;
+        }
+        if result.is_ok() && let Some(shell) = self.shells.get_mut(session_id) {
+            shell.search_router = prepared.search;
+            shell.codex_router = prepared.router;
         }
         if let Some(warning) = prepared.permission_warning {
             diagnostic(&mut self.pending, session_id, warning.into());
@@ -3050,6 +3061,7 @@ impl ShellOwner {
                 shell.retiring = true;
                 shell.gateway.take();
                 shell.codex_router.take();
+                shell.search_router.take();
                 shell.hook = None;
                 shell.cwd_capture = None;
                 // Keep the run registered until its final exit record is handled.
@@ -4432,6 +4444,15 @@ impl ShellOwner {
         Ok(shell.run_id.clone())
     }
 
+    pub(crate) fn codex_subscription_access(
+        &self,
+    ) -> Option<crate::codex_launch::compaction::SubscriptionAccess> {
+        Some(crate::codex_launch::compaction::SubscriptionAccess {
+            service: self.subscriptions.clone()?,
+            blocked: self.blocked_gateway_families.clone(),
+        })
+    }
+
     pub(crate) fn launch_codex(
         &mut self,
         session_id: &str,
@@ -4468,6 +4489,7 @@ impl ShellOwner {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .into_iter()
+            .chain(plan.search.as_ref().map(|s| s.token()))
             .collect();
         self.launch_run(
             SessionOptions {
@@ -4491,6 +4513,7 @@ impl ShellOwner {
         }
         let shell = self.shells.get_mut(session_id).unwrap();
         shell.codex_router = plan.router;
+        shell.search_router = plan.search;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -4557,7 +4580,7 @@ impl ShellOwner {
         launch.cols = terminal.cols;
         launch.rows = terminal.rows;
         if let Some(gateway) = &plan.gateway
-            && gateway.subscription_providers().next().is_some()
+            && gateway.requires_subscription_service()
         {
             ensure!(
                 subscriptions.is_some(),
@@ -4650,6 +4673,7 @@ impl ShellOwner {
         activity: LaunchActivity,
     ) -> Result<String> {
         let DshLaunch {
+            search,
             switch,
             route,
             mut plan,
@@ -4664,16 +4688,25 @@ impl ShellOwner {
         };
         let mut metadata = json!({
             "provider": "dsh", "cwd": plan.cwd,
+            "dshProfile": plan.argv[0].to_str(),
+            "dshProfileHash": dsh_launch::profile_hash(&config_dump),
             "spawnRevision": binding.as_ref().and_then(|binding| binding.metadata.get("spawnRevision")),
         });
         let mut secrets = Vec::new();
         let mut route_patch = None;
+        let mut search_router = None;
         if let Some(route) = route {
             metadata
                 .as_object_mut()
                 .unwrap()
                 .extend(route.binding().as_object().unwrap().clone());
-            route_patch = Some(dsh_launch::model_patch(&config_dump, &route)?);
+            let mut patch = dsh_launch::model_patch(&config_dump, &route)?;
+            if let Some(search) = search {
+                let router = crate::agent_search::dsh(&search, &config_dump, &mut metadata, &mut patch, &mut plan.environment)?;
+                secrets.push(router.token());
+                search_router = Some(router);
+            }
+            route_patch = Some(patch);
             plan.environment
                 .insert("MATOU_DSH_ROUTE_KEY".into(), route.api_key.clone().into());
             if let Some(summary) = route.compaction
@@ -4723,6 +4756,7 @@ impl ShellOwner {
             activity,
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
+        shell.search_router = search_router;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -4746,7 +4780,7 @@ impl ShellOwner {
         session: &str,
         run: &str,
         id: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, String)> {
         let shell = self.shells.get(session)?;
         let hook = shell.hook.as_ref()?;
         if shell.run_id != run
@@ -4763,6 +4797,7 @@ impl ShellOwner {
         let selector = &hook.claude_model_statusline.as_ref()?.0;
         let (provider, model) = shell.gateway.as_ref()?.managed_role(selector)?;
         Some((
+            selector.strip_prefix("matou-role/")?.into(),
             safe_hook_text(&provider, &hook.secrets)?.into(),
             safe_hook_text(&model, &hook.secrets)?.into(),
         ))
@@ -4796,12 +4831,38 @@ impl ShellOwner {
         ))
     }
 
-    pub(crate) fn dsh_switch_usage(&self, session: &str, run: &str, id: &str) -> Result<u64> {
+    pub(crate) fn dsh_switch_usage(
+        &self,
+        session: &str,
+        run: &str,
+        binding: &ProviderBinding,
+    ) -> Result<u64> {
+        let id = &binding.provider_session_id;
         self.shells
             .get(session)
             .filter(|s| s.run_id == run && !s.retiring && !s.ended && !s.provider_startup_pending)
             .and_then(|s| s.hook.as_ref())
-            .filter(|h| h.deadline.is_none())
+            .filter(|h| {
+                h.deadline.is_none()
+                    && h.standard_pending.is_none()
+                    && (!binding.metadata["agentCompaction"].is_object() || h.dsh_standard)
+                    && [
+                        "model",
+                        "providerSource",
+                        "providerConfigId",
+                        "agentEndpointHash",
+                        "agentEffort",
+                        "agentContextWindow",
+                        "agentCompaction",
+                        "agentViaChat", "agentCompactionViaChat", "agentCompactionHash",
+                        "agentCompactionEffort",
+                        "agentWebSearch",
+                        "agentWebSearchHash",
+                        "agentWebSearchEffort",
+                    ]
+                    .iter()
+                    .all(|key| h.launch_metadata[*key] == binding.metadata[*key])
+            })
             .and_then(|h| h.dsh_usage.as_ref())
             .filter(|(session_id, _, at)| session_id == id && at.elapsed() < Duration::from_secs(3))
             .map(|(_, used, _)| *used)
@@ -4895,11 +4956,15 @@ impl ShellOwner {
             "agentSharedWindow",
             "agentWindows",
             "agentOfficial",
+            "agentOAuthIdentity",
             "agentAutoCompaction",
             "agentSummaryCapacity",
             "agentCompaction",
             "agentCompactionEffort",
-            "agentCompactionHash",
+            "agentViaChat", "agentCompactionViaChat", "agentCompactionHash",
+            "agentWebSearch",
+            "agentWebSearchEffort",
+            "agentWebSearchHash",
         ] {
             if let Some(v) = plan.preferences.get(key) {
                 metadata[key] = v.clone();
@@ -4932,6 +4997,7 @@ impl ShellOwner {
             Some(SpecialLaunch::Antigravity {
                 mode: plan.mode,
                 verify_source: plan.verify_source,
+                oauth_candidate: plan.preferences["oauthCandidate"].as_str().map(str::to_owned),
                 official_window: binding.as_ref()
                     .and_then(|b| antigravity_launch::official_binding(&b.metadata))
                     .map(|(_, window)| window),
@@ -4941,6 +5007,7 @@ impl ShellOwner {
             activity,
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
+        shell.search_router = plan.search;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -5077,13 +5144,21 @@ impl ShellOwner {
             .chain(&options.launch.env)
             .filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value.to_str()?.to_owned())))
             .collect();
-        let egress_families = launch_egress_families(
-            profile,
-            &launch_environment,
-            provider
+        let egress_families = if profile == LaunchProfile::Codex
+            && provider
                 .as_ref()
-                .and_then(|p| p.3.as_ref().map(|(projection, _)| projection)),
-        );
+                .is_some_and(|p| p.0["providerSource"] == "codex-subscription")
+        {
+            vec![Family::ChatgptSubscription]
+        } else {
+            launch_egress_families(
+                profile,
+                &launch_environment,
+                provider
+                    .as_ref()
+                    .and_then(|p| p.3.as_ref().map(|(projection, _)| projection)),
+            )
+        };
         for &family in &egress_families {
             self.egress
                 .assert_target_allowed(Some(family))
@@ -5101,6 +5176,7 @@ impl ShellOwner {
             }
             previous.gateway.take();
             previous.codex_router.take();
+            previous.search_router.take();
             previous.worker.shutdown()?;
         }
         let stored = self
@@ -5355,6 +5431,7 @@ impl ShellOwner {
                 Some(SpecialLaunch::Antigravity {
                     verify_source,
                     official_window,
+                    oauth_candidate,
                     mode,
                     permission,
                     binding,
@@ -5407,6 +5484,7 @@ impl ShellOwner {
                         verify_source,
                         live_route: None,
                         official_window,
+                        oauth_candidate,
                         run: antigravity_events::Run::new(&run_id, mode.clone(), permission),
                         binding,
                         catalog_root,
@@ -5445,7 +5523,8 @@ impl ShellOwner {
                     if let Some(document) = route_patch {
                         use std::io::Write;
                         if document.lines().any(|l| l == "- id: preset-standard") {
-                            ensure!(!switch, "Cannot switch a DSH summary route");
+                            // A switch must satisfy both the model-selection and
+                            // standard summary checks before identity is committed.
                             let observer = std::fs::read_to_string(&patch)?;
                             let checked =
                                 dsh_launch::require_standard(&observer, &launch_metadata)?;
@@ -5485,7 +5564,7 @@ impl ShellOwner {
                         resume_session_id: expected,
                         inherited_environment: std::mem::take(&mut options.launch.env),
                         run_environment: Default::default(),
-                    })?;
+                    })?.select_profile(launch_metadata["dshProfile"].as_str().context("Missing DSH profile")?)?;
                     options.launch.argv = os_arguments(plan.argv)?;
                     options.launch.env = plan.environment;
                 }
@@ -5819,6 +5898,7 @@ impl ShellOwner {
                 hook,
                 gateway,
                 codex_router: None,
+                search_router: None,
             },
         );
         self.pending.push(OwnerEvent::Domain(commit));
@@ -5952,7 +6032,7 @@ impl ShellOwner {
             .iter_mut()
             .filter_map(|(id, shell)| {
                 if shell.ended
-                    || !(shell.retiring || shell.gateway.is_some() || shell.codex_router.is_some())
+                    || !(shell.retiring || shell.gateway.is_some() || shell.codex_router.is_some() || shell.search_router.is_some())
                     || !shell.worker.is_finished()
                 {
                     return None;
@@ -5960,6 +6040,7 @@ impl ShellOwner {
                 // A failed worker may finish without recording SavedExit.
                 shell.gateway.take();
                 shell.codex_router.take();
+                shell.search_router.take();
                 shell.retiring.then(|| id.clone())
             })
             .collect();
@@ -6489,9 +6570,13 @@ impl ShellOwner {
                 .unwrap_or(&payload);
             let model = data["model"]["id"].as_str()?;
             let digest = payload["matouAgyTransport"].as_str()?;
+            let digest = match &shell.search_router {
+                Some(router) => router.upstream_hash(digest)?,
+                None => digest,
+            };
             let window = data["context_window"]["context_window_size"].as_u64()?;
             (source == antigravity_events::Source::Statusline
-                && data["version"] == "1.5.30"
+                && data["version"] == crate::antigravity_launch::VERIFIED_AGY
                 && data["product"] == "antigravity"
                 && data["session_id"].is_string()
                 && data["session_id"] == data["conversation_id"]
@@ -6618,12 +6703,14 @@ impl ShellOwner {
             // Pin the first verified pair. A later statusline cannot change
             // the return destination or enlarge the saved official window.
             if agy.official_window.is_none()
+                && let Some(digest) = hook.launch_metadata["agentOAuthIdentity"].as_str().or(agy.oauth_candidate.as_deref())
                 && source == antigravity_events::Source::Statusline
                 && let Some((model, hash, window)) = &agy.live_route
                 && identity.model == Some(model.as_str())
                 && safe_hook_text(model, &hook.secrets) == Some(model.as_str())
                 && hash == &antigravity_launch::endpoint_hash(antigravity_launch::OFFICIAL)
             {
+                observed.insert("agentOAuthIdentity".into(), json!(digest));
                 observed.insert("agentOfficialRoot".into(),json!(antigravity_launch::endpoint_hash(&agy.catalog_root.to_string_lossy())));
                 observed.insert("agentOfficial".into(), json!({"model": model, "contextWindow": window}));
             }
@@ -6649,10 +6736,14 @@ impl ShellOwner {
                 "agentSharedWindow",
                 "agentWindows",
                 "agentOfficial",
+                "agentOAuthIdentity",
                 "agentAutoCompaction",
                 "agentCompaction",
                 "agentCompactionEffort",
-                "agentCompactionHash",
+                "agentViaChat", "agentCompactionViaChat", "agentCompactionHash",
+                "agentWebSearch",
+                "agentWebSearchEffort",
+                "agentWebSearchHash",
             ] {
                 if let Some(value) = hook.launch_metadata.get(key) {
                     observed.insert(key.into(), value.clone());
@@ -7036,7 +7127,14 @@ impl ShellOwner {
             hook.dsh_usage = payload["switchTokens"]
                 .as_u64()
                 .filter(|n| {
-                    matches && *n > 0 && hud["contextWindowSize"].as_u64().is_some_and(|w| *n < w)
+                    matches
+                        && *n > 0
+                        && hud["contextWindowSize"].as_u64().is_some_and(|w| {
+                            *n < w
+                                && hook.launch_metadata["agentContextWindow"]
+                                    .as_u64()
+                                    .is_none_or(|size| size == w)
+                        })
                 })
                 .map(|n| (update.session_id.to_owned(), n, Instant::now()));
             if hook.dsh_switch
@@ -8154,11 +8252,30 @@ impl ShellOwner {
             .codex_resume
             .as_ref()
             .map(|resume| resume.provider_session_id.as_str());
-        let observed = observation
+        let mut observed = observation
             .model
             .as_deref()
             .and_then(|model| safe_hook_text(model, &hook.secrets))
             .map_or_else(|| json!({}), |model| json!({"model": model}));
+        // Launch metadata only fills missing fields on resume. Once the title and
+        // rollout confirm the switch, commit the new primary as an observation
+        // so cold resume cannot combine a new model with the previous budget.
+        if expected.is_some()
+            && hook.launch_metadata["providerSource"].is_string()
+            && observed["model"].is_string()
+            && observed["model"] == hook.launch_metadata["model"]
+        {
+            for key in [
+                "providerSource",
+                "agentEndpointHash",
+                "agentViaChat",
+                "agentEffort",
+                "agentContextWindow",
+                "reasoningEffort",
+            ] {
+                observed[key] = hook.launch_metadata[key].clone();
+            }
+        }
         let id = (self.next_id)();
         let commit = sessions::record_codex_identity(
             &mut self.connection,
@@ -9076,6 +9193,7 @@ impl ShellOwner {
         self.egress.unregister_session(id, now() as u64);
         shell.gateway.take();
         shell.codex_router.take();
+        shell.search_router.take();
         let mut hook = shell.hook.take();
         self.egress_membership_changed |= hook
             .as_ref()
@@ -9380,6 +9498,7 @@ impl ShellOwner {
             }
             shell.gateway.take();
             shell.codex_router.take();
+            shell.search_router.take();
             if !shell.promotion_verified() {
                 shell.hook = None;
             }

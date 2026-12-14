@@ -1514,3 +1514,36 @@ fn agy_shared_catalog_respects_restorable_bindings_before_save() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn codex_subscription_uses_the_confirmed_account_without_an_api_key() -> Result<()> {
+    use matou_native_core::provider_config::AgentTarget;
+    let dir=temp(); let root=root(&dir); let db=store(&root);
+    let mut account=subscription("codex");
+    account["subscription"]["credentialRef"]["authIndex"]=json!("test-index");
+    account["subscription"]["account"]["email"]=json!("first@example.invalid");
+    account["subscription"]["modelMetadata"].as_array_mut().unwrap().push(json!({"id":"gpt-image-1","contextWindow":32000}));
+    let row=db.adopt_subscription(&account)?;
+    let id=row["id"].as_str().unwrap();
+    let t=json!({"source":"codex-subscription","providerId":id,"model":"demo-sub"});
+    let target:AgentTarget=serde_json::from_value(t.clone())?;
+    let rev=|| db.snapshot().unwrap()["revision"].as_u64().unwrap();
+    let plan=json!({"defaultIndex":0,"rows":[{"target":t,"effort":"high","contextWindow":128000}]});
+    let snap=db.edit_agent_allocation(CODEX,false,rev(),Some(&plan))?;
+    let primary=db.agent_default(CODEX)?.unwrap();
+    assert!(primary.api_key.is_empty());
+    assert_eq!(primary.capacity,272000);
+    let binding=primary.binding();
+    let menu=db.agent_model_menu(CODEX,&binding)?;
+    assert_eq!(menu["groups"][0]["source"],"codex-subscription");
+    assert_eq!(menu["groups"][0]["models"].as_array().unwrap().len(),1);
+    assert_eq!(menu["groups"][0]["models"][0]["id"],"demo-sub");
+    for v in [&menu,&binding,&snap["agentSettings"]] {assert_redacted(&v.to_string());assert!(!v.to_string().contains("test-index"));assert!(!v.to_string().contains("first@example.invalid"));}
+    assert!(db.delete(CLAUDE,id).is_err());
+    for field in ["webSearch","compaction"] {let mut bad=plan.clone();bad[field]=t.clone();assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());}
+    let mut bad=plan.clone();bad["rows"][0]["effort"]=json!("low");assert!(db.edit_agent_allocation(CODEX,false,rev(),Some(&bad)).is_err());
+    assert!(db.resolve_agent("dsh",&target).is_err());
+    let mut changed=state(&root);changed["providers"][CLAUDE][1]["subscription"]["account"]["email"]=json!("second@example.invalid");edit_disk(&root,&changed)?;
+    assert!(db.agent_launch(CODEX,Some(&binding)).is_err());
+    Ok(())
+}

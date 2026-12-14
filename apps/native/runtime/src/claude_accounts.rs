@@ -868,9 +868,18 @@ impl AccountWorker {
             .name("claude-accounts".into())
             .spawn(move || {
                 let mut manager = Manager::new(data_root, manager_country, engine);
+                let mut previous = None;
+                let mut publish = |id, state: ClaudeAccountsState| {
+                    let identity = (state.current_id.clone(), state.detected.as_ref().map(|a| a.id.clone()));
+                    if state.switched || previous.as_ref() != Some(&identity) {
+                        crate::claude_model_catalog::invalidate();
+                        previous = Some(identity);
+                    }
+                    outgoing.send((id, state))
+                };
                 loop {
                     if let Some((id, state, cleanup)) = manager.poll_login() {
-                        let _ = outgoing.send((id, state));
+                        let _ = publish(id, state);
                         if let Some(nonce) = cleanup {
                             let _ = manager.run(json!({"action":"cancel-login", "nonce":nonce}));
                         }
@@ -889,7 +898,7 @@ impl AccountWorker {
                     };
                     let result = if matches!(command, ClaudeAccountCommand::CancelLogin) {
                         if let Some(login_id) = manager.cancel() {
-                            let _ = outgoing.send((login_id, manager.state(None, false)));
+                            let _ = publish(login_id, manager.state(None, false));
                         }
                         Ok(false)
                     } else {
@@ -899,7 +908,7 @@ impl AccountWorker {
                         Ok(switched) => manager.state(None, switched),
                         Err(code) => manager.state(Some(code), false),
                     };
-                    if outgoing.send((id, state)).is_err() {
+                    if publish(id, state).is_err() {
                         break;
                     }
                 }

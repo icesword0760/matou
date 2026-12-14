@@ -32,7 +32,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        // The host uses a Unix socket beneath this root. Deep worktree paths
+        // can exceed SUN_LEN even before the fixture appends its data folder.
+        let root = tempfile::tempdir_in("/tmp")?;
         let router = root.path().join("router-fixture");
         fs::write(&router, include_str!("../fixtures/subscription-router.py"))?;
         fs::set_permissions(&router, fs::Permissions::from_mode(0o700))?;

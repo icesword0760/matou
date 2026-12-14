@@ -2,6 +2,7 @@
 
 pub mod dsh;
 pub mod foreman;
+pub mod native;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -498,10 +499,8 @@ pub fn antigravity_model_available(
     environment: &BTreeMap<OsString, OsString>,
     model: &str,
 ) -> Option<bool> {
-    let (output, _) = run_cli(AgentCli::Agy, &["models"], cwd, environment).ok()?;
-    let mut models = output.lines().filter_map(agy_model_line).peekable();
-    models.peek()?;
-    Some(models.any(|(slug, _)| slug == model))
+    let rows = native::antigravity(cwd, environment).ok()?;
+    (!rows.is_empty()).then(|| rows.iter().any(|row| row.id == model))
 }
 
 fn agy_model_line(line: &str) -> Option<(&str, &str)> {

@@ -4,7 +4,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,14 +25,23 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+// The account worker can change identity while the CLI is still answering.
+// Never make a switch wait for the catalog mutex or publish a late reply.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn invalidate() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
 struct CachedCatalog {
+    generation: u64,
     started: Instant,
     models: Vec<ClaudeCatalogModel>,
 }
 
 impl CachedCatalog {
-    fn is_fresh_at(&self, now: Instant) -> bool {
-        now.duration_since(self.started) < CACHE_TTL
+    fn is_fresh_at(&self, now: Instant, generation: u64) -> bool {
+        generation == self.generation && now.duration_since(self.started) < CACHE_TTL
     }
 }
 
@@ -38,11 +51,19 @@ pub(crate) fn models() -> Vec<ClaudeCatalogModel> {
     // Hold the cache lock across the probe so separate hosts share the in-flight result.
     let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
     let now = Instant::now();
-    if let Some(cached) = cache.as_ref().filter(|cached| cached.is_fresh_at(now)) {
+    let generation = GENERATION.load(Ordering::Acquire);
+    if let Some(cached) = cache
+        .as_ref()
+        .filter(|cached| cached.is_fresh_at(now, generation))
+    {
         return cached.models.clone();
     }
     let models = probe().unwrap_or_default();
+    if GENERATION.load(Ordering::Acquire) != generation {
+        return Vec::new();
+    }
     *cache = Some(CachedCatalog {
+        generation,
         started: now,
         models: models.clone(),
     });
@@ -287,9 +308,11 @@ mod tests {
         let started = Instant::now();
         let cached = CachedCatalog {
             started,
+            generation: 7,
             models: Vec::new(),
         };
-        assert!(cached.is_fresh_at(started + Duration::from_millis(59_999)));
-        assert!(!cached.is_fresh_at(started + Duration::from_secs(60)));
+        assert!(!cached.is_fresh_at(started, 8));
+        assert!(cached.is_fresh_at(started + Duration::from_millis(59_999), 7));
+        assert!(!cached.is_fresh_at(started + Duration::from_secs(60), 7));
     }
 }

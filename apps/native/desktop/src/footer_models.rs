@@ -115,7 +115,18 @@ enum Action {
     Unavailable,
 }
 fn action(menu: &Value, group: &Value, model: &Value) -> Action {
-    if menu["current"] == target(group, model) {
+    if menu["agent"] == "codex"
+        && group["source"] == "codex-native"
+        && menu["current"] == target(group, model)
+    {
+        return Action::Current;
+    }
+    if group["native"] == true || group["unverified"] == true {
+        return Action::Unavailable;
+    }
+    if menu["current"] == target(group, model)
+        && (menu["agent"] != "claude-code" || menu["currentRole"] == model["role"])
+    {
         return Action::Current;
     }
     if menu["agent"] == "antigravity"
@@ -138,9 +149,10 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
     }
     if menu["agent"] == "codex" {
         if !menu["currentEndpoint"].is_string()
-            || menu["currentEndpoint"] != group["endpoint"]
-            || menu["current"]["source"] != group["source"]
-            || menu["current"]["providerId"] != group["providerId"]
+            || (menu["stableProvider"] != true
+                && (menu["currentEndpoint"] != group["endpoint"]
+                    || menu["current"]["source"] != group["source"]
+                    || menu["current"]["providerId"] != group["providerId"]))
             || !model["fits"].is_boolean()
             || !menu["reason"].is_null()
         {
@@ -155,9 +167,12 @@ fn action(menu: &Value, group: &Value, model: &Value) -> Action {
             return Action::Unavailable;
         }
         if !menu["currentEndpoint"].is_string()
-            || group["endpoint"] == menu["currentEndpoint"]
-            || (group["source"] == menu["current"]["source"]
-                && group["providerId"] == menu["current"]["providerId"])
+            || (menu["agent"] == "dsh"
+                && (menu["dshManagedSwitch"] != true || model["id"] == menu["current"]["model"])
+                && (group["endpoint"] == menu["currentEndpoint"]
+                    || (group["source"] == menu["current"]["source"]
+                        && group["providerId"] == menu["current"]["providerId"])))
+            || (menu["agent"] == "claude-code" && !model["role"].is_string())
         {
             return Action::Unavailable;
         }
@@ -224,13 +239,21 @@ fn confirmation(menu: &Value, choice: &Value, request_id: u64) -> Option<Command
     if !authorized {
         return None;
     }
+    let mut selected = choice["target"].clone();
+    if menu["agent"] == "claude-code" {
+        let role = choice["role"].as_str()?;
+        selected["source"] = json!(format!(
+            "claude-role/{role}/{}",
+            selected["source"].as_str()?
+        ));
+    }
     Some(Command::ConfirmAgentModelSwitch {
         request_id,
         session_id: menu["sessionId"].as_str()?.into(),
         run_id: menu["runId"].as_str()?.into(),
         binding_id: menu["bindingId"].as_str()?.into(),
         revision: menu["revision"].as_u64()?,
-        target: serde_json::from_value(choice["target"].clone()).ok()?,
+        target: serde_json::from_value(selected).ok()?,
     })
 }
 
@@ -530,7 +553,9 @@ impl Workspace {
         let Some(menu) = &p.result else {
             return body.child(l.text("正在读取模型…", "Loading models…"));
         };
-        let current = if menu["current"]["source"] == "agy-google-oauth" {
+        let current = if menu["current"]["source"] == "codex-native" {
+            l.text("本机原生", "Native")
+        } else if menu["current"]["source"] == "agy-google-oauth" {
             l.text("官方订阅", "Official subscription")
         } else {
             menu["currentName"]
@@ -544,10 +569,12 @@ impl Workspace {
             .or_else(|| menu["model"].as_str())
             .unwrap_or("—");
         if let Some(choice) = &p.model_choice {
-            let busy = menu["workStatus"] != "idle"
-                || self
-                    .graph_node(&p.session)
-                    .is_none_or(|n| n["workStatus"] != "idle");
+            let failed = menu["agent"] == "codex" && menu["workStatus"] == "error";
+            let busy = !failed
+                && (menu["workStatus"] != "idle"
+                    || self
+                        .graph_node(&p.session)
+                        .is_none_or(|n| n["workStatus"] != "idle"));
             let name = if choice["target"]["source"] == "agy-google-oauth" {
                 l.text("官方订阅", "Official subscription")
             } else {
@@ -565,6 +592,11 @@ impl Workspace {
             };
             let impact = if manual {
                 l.text("将暂停当前会话，执行一次原生压缩，再切回当前模型。可能产生费用。","Pause this session, compact once and return to the current model. Charges may apply.")
+            } else if failed {
+                l.text(
+                    "上一轮请求失败。将恢复原会话，不会自动重发。",
+                    "The last request failed. Resume the thread without automatically resending.",
+                )
             } else if busy {
                 l.text(
                     "将立即中断当前主任务，已完成的修改不会撤销。",
@@ -578,10 +610,23 @@ impl Workspace {
                 .child(format!("{current} · {model} → {name} · {next}"))
                 .child(impact)
                 .child(l.text("待审批请求会中止，不会自动同意。已派出的独立任务继续运行。","Pending approvals stop without approval. Independent tasks continue."))
-                .child(format!("{} {name} · {}",l.text("历史接收方","History recipient"),choice["endpoint"].as_str().unwrap_or("—")))
+                .child(format!("{} {name} · {}",l.text("历史接收方","History recipient"),if choice["target"]["source"]=="codex-subscription" {l.text("ChatGPT 官方订阅","ChatGPT subscription")}else{choice["endpoint"].as_str().unwrap_or("—")}))
                 .child(note(l.text("已发送但失败或中断的文字也可能随历史发送。不会代发或重放草稿。","History may include text from failed or interrupted turns. Drafts will not be submitted or replayed.").into()))
                 .child(title(l.text("未发送的输入可能丢失，请提前复制保留。","Unsent input may be lost. Copy it before switching.").into())
                     .debug_selector(||"model-draft-warning".into()));
+            if !manual && menu["agent"] == "antigravity" && menu["boundSearch"] == true {
+                if choice["target"]["source"] == "agy-google-oauth" {
+                    body=body.child(note(l.text("切到官方后使用原生搜索，切回受管模型时恢复本卡的搜索设置。","Official models use native search. Returning to a managed model restores this card’s search settings.").into()));
+                } else if menu["current"]["source"] == "agy-google-oauth" {
+                    body = body.child(note(
+                        l.text(
+                            "切回受管模型后恢复本卡的搜索设置。",
+                            "This restores the card’s managed search settings.",
+                        )
+                        .into(),
+                    ));
+                }
+            }
             let buttons = div()
                 .flex()
                 .flex_wrap()
@@ -621,6 +666,8 @@ impl Workspace {
             .unwrap_or_else(|| {
                 if menu["default"]["source"] == "agy-native" {
                     l.text("官方订阅", "Official subscription").into()
+                } else if menu["default"]["source"] == "codex-native" {
+                    l.text("沿用本机配置", "Local configuration").into()
                 } else if menu["default"].is_object() || menu["agent"].is_null() {
                     l.text("配置未确认", "Settings unconfirmed").into()
                 } else if menu["agent"] == "claude-code" {
@@ -629,13 +676,41 @@ impl Workspace {
                     l.text("沿用原启动配置", "Native launch settings").into()
                 }
             });
-        body = body
-            .child(title(l.text("仅切换当前会话", "This session only").into()))
+        let claude = menu["agent"] == "claude-code";
+        let count: usize = menu["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group["models"].as_array())
+            .map(Vec::len)
+            .sum();
+        body = if claude {
+            body.child(title(
+                l.text("切换当前会话档位", "Switch session tier").into(),
+            ))
+            .child(note(
+                l.text(
+                    "只切换当前会话，不修改四档分配。",
+                    "This session only. Tier assignments stay unchanged.",
+                )
+                .into(),
+            ))
+        } else {
+            body.child(title(format!(
+                "{}  ·  {count}",
+                l.text("切换当前会话模型", "Switch session model")
+            )))
             .child(note(format!(
                 "{} · {default}",
                 l.text("新会话默认", "New session default")
             )))
-            .child(format!("✓  {current} · {model}"));
+        };
+        if count == 0 {
+            body = body.child(note(format!(
+                "{} · {current} · {model}",
+                l.text("当前", "Current")
+            )));
+        }
         let reason = match menu["reason"].as_str() {
             Some("unsupported") if menu["agent"] == "claude-code" => l.text(
                 "无法确认当前角色、网关、容量或原会话。请使用 Claude Code 的模型选择。",
@@ -646,13 +721,18 @@ impl Workspace {
                 "DSH may request a recap on resume. Switching requires a verified configuration with auto recap off. Matou leaves DSH settings unchanged.",
             ),
             Some("unsupported") if menu["agent"] == "dsh" => l.text(
-                "需确认原模型和历史，窗口至少 128,000 且有足够余量。暂不支持独立摘要。",
-                "Requires verified model and history, a 128,000+ window with room to spare, and no separate summary.",
+                "请核对原模型、历史与压缩配置，窗口至少 128K 且须有足够余量。",
+                "Check model, history, compaction settings and available space in a 128K+ window.",
+            ),
+            Some("codex-native") if menu["agent"] == "codex" => l.text(
+                "Codex 不支持把本机会话切到受管供应商。可在 Codex 内用 /model 切换同一来源的型号。",
+                "Codex cannot move a native thread to a managed provider. Use /model within the same provider.",
             ),
             Some("unsupported") if menu["agent"] == "codex" => l.text(
-                "仅支持同一受管供应商。需核实原线程、型号和可用容量。也可在 Codex 中手动选模型。",
-                "Requires a verified thread, model and capacity at the same managed provider. You can also choose a model in Codex.",
+                "暂时无法确认原线程、型号或可用容量。也可在 Codex 中手动选模型。",
+                "Requires a verified thread, model and capacity. You can also choose a model in Codex.",
             ),
+            None if menu["agent"] == "codex" && menu["stableProvider"] == true => "",
             None if menu["agent"] == "codex" => l.text(
                 "仅限当前供应商。通过码头切换需重启会话，也可在 Codex 中手动选择。",
                 "Same provider only. Switching here restarts the session. You can also select a model in Codex.",
@@ -674,26 +754,14 @@ impl Workspace {
                 "仅 agy 1.5.30 支持官方订阅与受管 Gemini 网关往返。需核实登录、历史和窗口。原生 /model 不切换供应商，跨商请用底栏。",
                 "Subscription ↔ managed Gemini gateway requires agy 1.5.30. Verify login, history and capacity. Native /model keeps the same gateway.",
             ),
+            None => "",
             _ => l.text(
                 "官方订阅 · 尚未验证跨来源恢复，无法切换。",
                 "Official subscription · Cross-source recovery has not been verified.",
             ),
         };
-        body = body.child(note(reason.into()));
-        if menu["agent"] == "claude-code" && menu["reason"].is_null() {
-            body = body.child(note(l.text(
-                "仅可切换到唯一分配的第三方角色，后续沿用该角色的分配。同一来源请使用 Claude Code 的模型选择。",
-                "Only unique third-party roles are available. This session will follow the selected role. Use Claude Code’s picker within a provider.",
-            ).into()));
-        }
-        if menu["agent"] == "dsh" && menu["reason"].is_null() {
-            body = body.child(note(
-                l.text(
-                    "仅支持受管第三方之间切换。同一来源请使用 DSH 自带的模型选择。",
-                    "Managed providers only. Use DSH’s picker within the same provider.",
-                )
-                .into(),
-            ));
+        if !reason.is_empty() {
+            body = body.child(note(reason.into()));
         }
         if menu["agent"] == "antigravity" {
             body = body.child(note(
@@ -740,37 +808,111 @@ impl Workspace {
             .max_h((viewport.height - px(245.)).clamp(px(60.), px(330.)))
             .overflow_y_scroll();
         for (i, group) in menu["groups"].as_array().into_iter().flatten().enumerate() {
-            list = list.child(div().mt(px(9.)).mb(px(4.)).text_color(rgba(c.muted)).child(
+            let heading = if group["native"] == true {
+                l.text("本机原生", "Native").to_owned()
+            } else if group["unverified"] == true {
+                group["name"]
+                    .as_str()
+                    .unwrap_or_else(|| l.text("未分配或无法核实来源", "Unassigned or unverified"))
+                    .to_owned()
+            } else {
                 format!(
                     "{} · {}",
-                    if group["source"] == "agy-google-oauth" {
+                    if group["source"] == "agy-google-oauth"
+                        || group["source"] == "codex-subscription"
+                    {
                         l.text("官方订阅", "Official subscription")
                     } else {
                         l.text("第三方", "Third party")
                     },
                     group["name"].as_str().unwrap_or("—")
-                ),
-            ));
+                )
+            };
+            if !claude {
+                list = list.child(
+                    div()
+                        .mt(px(9.))
+                        .mb(px(4.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(heading.clone()),
+                );
+            }
             for (j, m) in group["models"].as_array().into_iter().flatten().enumerate() {
-                let model = m["id"].as_str().unwrap_or("—");
-                let model = m["role"]
+                let name = m["id"]
                     .as_str()
-                    .map_or_else(|| model.to_owned(), |role| format!("{model} · {role}"));
+                    .unwrap_or(l.text("CLI 默认", "CLI default"));
+                let effort = m["effort"]
+                    .as_str()
+                    .unwrap_or(l.text("模型默认", "Default"));
+                let capacity = match m["contextWindow"].as_u64() {
+                    Some(n) if n % 1_000_000 == 0 => format!("{}M", n / 1_000_000),
+                    Some(n) if n % 1_000 == 0 => format!("{}K", n / 1_000),
+                    Some(n) => n.to_string(),
+                    None => l.text("窗口未核实", "Unknown window").into(),
+                };
+                let role = match m["role"].as_str() {
+                    Some("opus") => "Opus",
+                    Some("fable") => "Fable",
+                    Some("sonnet") => "Sonnet",
+                    Some("haiku") => "Haiku",
+                    _ => "",
+                };
+                let (model, detail) = if claude {
+                    (
+                        format!("{role}　{name}"),
+                        format!("{} · {effort}", group["name"].as_str().unwrap_or(&heading)),
+                    )
+                } else if group["native"] == true {
+                    (
+                        l.text("沿用本机配置", "Local configuration").to_owned(),
+                        String::new(),
+                    )
+                } else {
+                    let default_mark = if menu["default"] == target(group, m) {
+                        l.text("　默认", " · Default")
+                    } else {
+                        ""
+                    };
+                    (
+                        format!("{name}{default_mark}"),
+                        format!("{effort} · {capacity}"),
+                    )
+                };
                 let action = action(menu, group, m);
                 let suffix = match action {
                     Action::Current => l.text("当前", "Current"),
                     Action::TooSmall => l.text("容量不足", "Insufficient capacity"),
+                    Action::Unavailable if m["inherited"] == true => {
+                        l.text("沿用设置，未单独分配", "Inherited, not explicitly assigned")
+                    }
+                    Action::Unavailable if menu["agent"] == "codex" && group["native"] == true => l
+                        .text(
+                            "原会话不能切到本机配置",
+                            "Cannot switch this thread to native settings",
+                        ),
+                    Action::Unavailable if group["native"] == true => {
+                        l.text("未验证原生恢复", "Native resume unverified")
+                    }
+                    Action::Unavailable if menu["agent"] == "codex" => l.text(
+                        "不支持此供应商或型号组合",
+                        "Unsupported provider or model pair",
+                    ),
+                    Action::Unavailable
+                        if menu["agent"] == "dsh"
+                            && group["endpoint"] == menu["currentEndpoint"] =>
+                    {
+                        l.text("同一来源请在 DSH 中切换", "Use DSH for the same provider")
+                    }
                     Action::Unavailable => l.text("暂不可用", "Unavailable"),
                     Action::Restart => l.text("需重启会话", "Restart required"),
                 };
                 let label = format!(
-                    "{}{}   ·   {suffix}",
+                    "{}{model}  ·  {suffix}\n    {detail}",
                     if action == Action::Current {
                         "✓  "
                     } else {
-                        ""
-                    },
-                    model
+                        "    "
+                    }
                 );
                 if action == Action::Restart {
                     let choice = json!({"role":m["role"],"name":group["name"],"endpoint":group["endpoint"],"target":target(group,m)});
@@ -807,11 +949,35 @@ impl Workspace {
                 }
             }
         }
+        body = body.child(list);
+        if !self.wiring.is_detached(&p.session) && self.settings.is_none() {
+            let agent = menu["agent"].as_str().unwrap_or_default().to_owned();
+            let label = if claude {
+                l.text("管理四档分配", "Manage tiers")
+            } else {
+                l.text("管理可切换模型", "Manage models")
+            };
+            body = body.child(self.model_button(
+                "model-manage".into(),
+                label.into(),
+                false,
+                window,
+                cx,
+                move |this, window, cx| {
+                    this.dismiss_footer_popover(window, cx);
+                    if this.settings.is_none() {
+                        this.toggle_settings(window, cx);
+                        if let Some((settings, _)) = &this.settings {
+                            settings.update(cx, |s, cx| s.select_agent_tab(&agent, window, cx));
+                        }
+                    }
+                },
+            ));
+        }
         div().child(
             body.id("model-groups")
                 .max_h((viewport.height - px(65.)).max(px(48.)))
-                .overflow_y_scroll()
-                .child(list),
+                .overflow_y_scroll(),
         )
     }
 }
@@ -829,6 +995,45 @@ mod tests {
 "groups":[{"source":"codex","providerId":"a","name":"A","endpoint":"http://localhost",
 "models":[{"id":"first","contextWindow":200},{"id":"next","contextWindow":500},{"id":"small","contextWindow":100}]}]})
     }
+    #[test]
+    fn role_confirmation_disambiguates_the_same_model() {
+        let mut menu = menu();
+        menu["agent"] = json!("claude-code");
+        menu["currentRole"] = json!("opus");
+        menu["currentEndpoint"] = json!("http://localhost");
+        menu["groups"][0]["models"] = json!([{"id":"first","role":"opus","fits":true,"contextWindow":200},{"id":"first","role":"sonnet","fits":true,"contextWindow":200}]);
+        let g = &menu["groups"][0];
+        assert_eq!(action(&menu, g, &g["models"][0]), Action::Current);
+        assert_eq!(action(&menu, g, &g["models"][1]), Action::Restart);
+        let choice =
+            json!({"name":"A","endpoint":g["endpoint"],"target":menu["current"],"role":"sonnet"});
+        let Some(Command::ConfirmAgentModelSwitch { target, .. }) = confirmation(&menu, &choice, 9)
+        else {
+            panic!("missing confirmation")
+        };
+        assert_eq!(target.source, "claude-role/sonnet/codex");
+        assert_eq!(target.model, "first");
+    }
+    #[test]
+    fn codex_native_is_not_a_managed_restart_target() {
+        let mut m = menu();
+        m["agent"] = json!("codex");
+        m["stableProvider"] = json!(true);
+        m["currentEndpoint"] = json!("http://localhost");
+        let native =
+            json!({"source":"codex-native","providerId":"","native":true,"models":[{"id":""}]});
+        let model = &native["models"][0];
+        assert_eq!(action(&m, &native, model), Action::Unavailable);
+        m["current"] = target(&native, model);
+        m["reason"] = json!("codex-native");
+        assert_eq!(action(&m, &native, model), Action::Current);
+        let managed = &m["groups"][0];
+        assert_eq!(
+            action(&m, managed, &managed["models"][1]),
+            Action::Unavailable
+        );
+    }
+
     #[test]
     fn current_capacity_and_source_are_distinct() {
         let mut m = menu();
@@ -974,6 +1179,13 @@ mod interaction {
     }
 
     #[test]
+    fn model_footer_manage_does_not_send_or_switch() {
+        let mut menu = tests::menu();
+        menu["workStatus"] = json!("idle");
+        exercise_review(menu, "model-manage", "", false);
+    }
+
+    #[test]
     fn model_footer_opens_above_card_and_cancel_sends_nothing() {
         let mut menu = tests::menu();
         menu["workStatus"] = json!("needs-input");
@@ -995,23 +1207,53 @@ mod interaction {
                     .to_owned();
                 exercise_review(row, "manual-compact", &model, true);
             } else if row["agent"] == "codex" {
-                exercise_review(row, "model-0-1", "gpt-5.3-codex", true);
+                let (option, expected) = if row["groups"].as_array().unwrap().len() == 1 {
+                    ("model-0-1", "gpt-5.3-codex".to_owned())
+                } else {
+                    let i = row["groups"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .position(|g| {
+                            g["models"][0]["fits"] == true
+                                && g["providerId"] != row["current"]["providerId"]
+                        })
+                        .unwrap();
+                    (
+                        ["model-0-0", "model-1-0"][i],
+                        row["groups"][i]["models"][0]["id"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    )
+                };
+                exercise_review(row, option, &expected, true);
             } else if row["agent"] == "claude-code" {
                 let i = row["groups"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .position(|g| g["models"][0]["fits"] == true)
+                    .position(|g| {
+                        g["models"][0]["role"] == "sonnet" && g["models"][0]["fits"] == true
+                    })
                     .unwrap();
-                exercise_review(row, ["model-0-0", "model-1-0"][i], "shared-model", true);
+                exercise_review(
+                    row,
+                    ["model-0-0", "model-1-0", "model-2-0", "model-3-0"][i],
+                    "shared-model",
+                    true,
+                );
             } else if row["agent"] == "dsh" {
-                let i = row["groups"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .position(|g| g["models"][0]["id"] == "summary-b")
-                    .unwrap();
-                exercise_review(row, ["model-0-0", "model-1-0"][i], "summary-b", true);
+                let groups = row["groups"].as_array().unwrap();
+                if groups.len() == 1 {
+                    exercise_review(row, "model-0-1", "dsh-next", true);
+                } else {
+                    let i = groups
+                        .iter()
+                        .position(|g| g["models"][0]["id"] == "summary-b")
+                        .unwrap();
+                    exercise_review(row, ["model-0-0", "model-1-0"][i], "summary-b", true);
+                }
             } else if row["current"]["source"] == "agy-google-oauth" {
                 let expected = row["groups"][0]["models"][0]["id"]
                     .as_str()
@@ -1095,6 +1337,23 @@ mod interaction {
             let panel = cx.debug_bounds("footer-model-menu").unwrap();
             assert!(panel.bottom() <= trigger.top());
             if !direct {
+                let manage = cx
+                    .debug_bounds("model-manage")
+                    .expect("open the current agent settings");
+                assert!(panel.contains(&manage.center()));
+                if option_id == "model-manage" {
+                    cx.simulate_click(manage.center(), Modifiers::none());
+                    cx.update(|_, app| {
+                        let w = view.read(app).0.read(app);
+                        assert!(w.settings.is_some());
+                        assert!(w.footer_popovers.is_empty());
+                    });
+                    assert!(!drain().iter().any(|command| matches!(
+                        command,
+                        Command::Input { .. } | Command::ConfirmAgentModelSwitch { .. }
+                    )));
+                    return;
+                }
                 let option = cx.debug_bounds(option_id).unwrap();
                 assert!(panel.contains(&option.center()));
                 cx.simulate_click(option.center(), Modifiers::none());

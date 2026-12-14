@@ -10,7 +10,7 @@ use matou_native_core::provider_config::ProviderConfigLocale;
 use super::*;
 
 struct Fixture {
-    service: SubscriptionService,
+    service: Arc<SubscriptionService>,
     root: tempfile::TempDir,
     ports: [u16; 2],
 }
@@ -65,7 +65,7 @@ impl Fixture {
             },
         };
         Ok(Self {
-            service,
+            service: Arc::new(service),
             root,
             ports,
         })
@@ -180,7 +180,7 @@ fn credential_state(path: &std::path::Path) -> Result<Value> {
 #[test]
 fn reports_system_browser_failure_after_automatic_fallback() -> Result<()> {
     let mut fixture = Fixture::new("", LOGIN_TIMEOUT)?;
-    let service = &mut fixture.service;
+    let service = Arc::get_mut(&mut fixture.service).unwrap();
     service.login_options.open = |url, system| {
         let tried_controlled = std::cell::Cell::new(false);
         open_subscription_browser(
@@ -462,7 +462,10 @@ fn login_timeout_busy_port_and_untrusted_redirect() -> Result<()> {
             fixture.root.path().join("model-router/fixture-oauth-ports"),
             json!({"codex": port, "antigravity": fixture.ports[1]}).to_string(),
         )?;
-        fixture.service.login_options.ports = Some(fixture.ports);
+        Arc::get_mut(&mut fixture.service)
+            .unwrap()
+            .login_options
+            .ports = Some(fixture.ports);
         Ok(())
     };
     fixture.service.begin_settings(1)?;
@@ -596,5 +599,294 @@ fn settings_cache_uses_current_credential_and_catalog_refresh_is_explicit() -> R
     );
     service.close_settings(4);
     wait_for(|| service.manager.current_connection().is_none());
+    Ok(())
+}
+
+#[test]
+fn codex_subscription_managed_round_trip() -> Result<()> {
+    subscription_round_trip(false)
+}
+
+#[test]
+#[ignore = "requires MATOU_TEST_CODEX and a loopback-only sandbox"]
+fn stock_codex_subscription_round_trip() -> Result<()> {
+    subscription_round_trip(true)
+}
+
+fn subscription_round_trip(stock: bool) -> Result<()> {
+    use crate::codex_launch::compaction::{
+        SubscriptionAccess,
+        tests::{COMPACT, exchange, send},
+    };
+    use crate::{codex_resume, egress_probe::Family};
+    use matou_native_core::sessions::ProviderBinding;
+    use std::{ffi::OsStr, net::TcpListener};
+    let fixture = Fixture::new("", LOGIN_TIMEOUT)?;
+    let root = fixture.root.path();
+    let service = &fixture.service;
+    service.begin_settings(1)?;
+    let view = fixture.authorize(1, SubscriptionProvider::ChatGpt, "first")?;
+    let saved = service.commit_draft(
+        1,
+        &view.attempt_id,
+        &input(&view),
+        false,
+        &mut preferences()?,
+        1,
+    )?;
+    let id = saved["id"].as_str().unwrap();
+    let store = &service.store;
+    let secondary = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", secondary.local_addr()?);
+    let api = store.upsert(&json!({"cli":"codex","name":"gateway","model":"summary","apiKey":"fixture-private-key","endpoint":endpoint,
+        "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":"summary","contextWindow":512000}]}}}))?;
+    let model = "gpt-6-astra";
+    let primary = json!({"source":"codex-subscription","providerId":id,"model":model});
+    let other = json!({"source":"codex","providerId":api["id"],"model":"summary"});
+    let mut plan = json!({"rows":[{"target":primary},{"target":other}],"defaultIndex":0});
+    let save = |plan: &Value| {
+        store.edit_agent_allocation(
+            "codex",
+            false,
+            store.snapshot()?["revision"].as_u64().unwrap(),
+            Some(plan),
+        )
+    };
+    save(&plan)?;
+    let access = SubscriptionAccess {
+        service: service.clone(),
+        blocked: Arc::default(),
+    };
+    let env = BTreeMap::from([
+        (
+            "MATOU_CODEX_COMMAND".into(),
+            std::env::current_exe()?.into_os_string(),
+        ),
+        ("CODEX_HOME".into(), root.into()),
+        ("OPENAI_API_KEY".into(), "inherited-private".into()),
+        ("HTTP_PROXY".into(), "http://127.0.0.1:1".into()),
+    ]);
+    let launch = |binding: Option<&ProviderBinding>| {
+        codex_resume::prepare(
+            root,
+            root,
+            binding,
+            binding.is_none(),
+            env.clone(),
+            80,
+            24,
+            Some(&access),
+        )
+    };
+    if stock {
+        let mut id = Value::Null;
+        let mut card: Option<ProviderBinding> = None;
+        // Long, entirely synthetic history. Force a real compact after returning
+        // from the API provider; the original thread must keep the same receiver.
+        let first = format!("START_FIXTURE {} END_FIXTURE", "例子 abc ".repeat(6000));
+        plan["compaction"] = other.clone();
+        save(&plan)?;
+        for (step, target) in [&primary, &other, &primary, &primary]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(b) = &mut card {
+                let dest =
+                    store.assigned_route("codex", &serde_json::from_value(target.clone())?)?;
+                for key in [
+                    "model",
+                    "providerSource",
+                    "providerConfigId",
+                    "agentEndpointHash",
+                    "agentViaChat",
+                    "agentContextWindow",
+                    "agentEffort",
+                ] {
+                    b.metadata[key] = dest.binding()[key].clone();
+                }
+            }
+            let (process, resume) = launch(card.as_ref())?;
+            if let Some(resume) = resume {
+                assert_eq!(id, resume.provider_session_id);
+            }
+            let mut cmd = std::process::Command::new(std::env::var_os("MATOU_TEST_CODEX").unwrap());
+            cmd.current_dir(root)
+                .env_clear()
+                .envs(&process.launch.env)
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root)
+                .env("TMPDIR", root)
+                .env("NO_PROXY", "127.0.0.1")
+                .arg("app-server");
+            for args in process.launch.argv.chunks_exact(2) {
+                if args[0] == "-c" {
+                    cmd.args(args);
+                }
+            }
+            let model = process
+                .launch
+                .argv
+                .windows(2)
+                .find(|args| args[0] == "--model")
+                .unwrap()[1]
+                .as_str();
+            assert_eq!(target["model"], model);
+            assert_eq!(
+                process.agent_binding.as_ref().unwrap()["agentCompaction"],
+                other
+            );
+            let worker = (step == 1 || step == 3).then(|| exchange(&secondary, "200 OK"));
+            crate::codex_launch::compaction::tests::stock::stock_turn(
+                cmd,
+                &mut id,
+                Some(model),
+                step == 3,
+                if step == 0 {
+                    &first
+                } else if step == 1 {
+                    "round 1"
+                } else {
+                    "round 2"
+                },
+            );
+            if let Some(worker) = worker {
+                let (headers, request) = worker.join().unwrap();
+                assert!(headers.contains("bearer fixture-private-key"));
+                assert_eq!(request["model"], "summary");
+                let history = request["input"].to_string();
+                assert!(history.contains("subscription_answer"));
+                assert!(history.contains("START_FIXTURE") && history.contains("END_FIXTURE"));
+            }
+            card = Some(ProviderBinding {
+                id: "card".into(),
+                provider_session_id: id.as_str().unwrap().into(),
+                metadata: process.agent_binding.unwrap(),
+                resumable: true,
+                restore_state: "none".into(),
+            });
+        }
+        let audit = fs::read_to_string(root.join("model-router/fixture-events.jsonl"))?;
+        let requests: Vec<_> = audit
+            .lines()
+            .filter(|line| line.contains("codex-response"))
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("\"continued\": true"));
+        return Ok(());
+    }
+    let (a, _) = launch(None)?;
+    let meta = a.agent_binding.clone().unwrap();
+    assert_eq!(meta["agentCodexStable"], true);
+    assert_eq!(meta["model"], model);
+    assert!(
+        a.launch
+            .argv
+            .iter()
+            .any(|s| s == "model_provider=\"matou_managed\"")
+    );
+    let router = a.router.as_ref().unwrap();
+    let token = a.launch.env[OsStr::new("MATOU_CODEX_ROUTE_KEY")]
+        .to_str()
+        .unwrap();
+    let cli = format!("{:?}{:?}{meta}", a.launch.argv, a.launch.env);
+    for secret in [
+        "inherited-private",
+        "matou-subscription:",
+        "fixture-private-key",
+        "fixture-secret-token",
+        &service.manager.current_connection().unwrap().client_key,
+    ] {
+        assert!(!cli.contains(secret));
+    }
+    assert!(send(router, token, "", "unassigned").contains("400 Bad Request"));
+    assert!(send(router, token, "", model).contains("[DONE]"));
+    assert!(send(router, token, COMPACT, model).contains("[DONE]"));
+    let directory = root.join("model-router");
+    let count = || {
+        fs::read_to_string(directory.join("fixture-events.jsonl"))
+            .unwrap()
+            .matches("codex-response")
+            .count()
+    };
+    assert_eq!(count(), 2);
+    access
+        .blocked
+        .store(1 << Family::ChatgptSubscription as u8, Ordering::Release);
+    assert!(send(router, token, "", model).contains("403 Forbidden"));
+    assert!(launch(None).is_err());
+    access.blocked.store(0, Ordering::Release);
+    let file = fixture.credential("codex-first.json");
+    let original = credential_state(&file)?;
+    for (key, value) in [
+        ("auth_index", json!("wrong")),
+        ("quota_blocked", json!(true)),
+        ("next_retry_after", json!("2099-01-01T00:00:00Z")),
+        ("email", Value::Null),
+    ] {
+        let mut changed = original.clone();
+        changed[key] = value;
+        fs::write(&file, changed.to_string())?;
+        let response = send(router, token, "", model);
+        if matches!(key, "quota_blocked" | "next_retry_after") {
+            assert!(
+                response.contains("429 Too Many Requests") && response.contains("retry manually")
+            );
+        } else {
+            assert!(response.contains("502 Bad Gateway"));
+        }
+        if key == "next_retry_after" {
+            assert!(launch(None).is_err());
+        }
+    }
+    fs::write(&file, original.to_string())?;
+    assert_eq!(count(), 2);
+    fs::write(directory.join("fixture-codex-limit"), "")?;
+    let response = send(router, token, "", model);
+    assert!(response.contains("429 Too Many Requests") && !response.contains("fixture-private"));
+    assert_eq!(count(), 3);
+    fs::remove_file(directory.join("fixture-codex-limit"))?;
+    let thread = Uuid::new_v4();
+    let mut binding = ProviderBinding {
+        id: "card".into(),
+        provider_session_id: thread.to_string(),
+        metadata: meta.clone(),
+        resumable: true,
+        restore_state: "none".into(),
+    };
+    drop(a);
+    binding.metadata = store
+        .assigned_route("codex", &serde_json::from_value(other.clone())?)?
+        .binding();
+    binding.metadata["agentCodexStable"] = json!(true);
+    let (b, resume) = launch(Some(&binding))?;
+    assert_eq!(resume.unwrap().identity, thread);
+    assert!(
+        b.launch
+            .argv
+            .iter()
+            .any(|s| s == "model_provider=\"matou_managed\"")
+    );
+    assert!(b.router.is_none());
+    binding.metadata = meta;
+    let (back, resume) = launch(Some(&binding))?;
+    assert_eq!(resume.unwrap().identity, thread);
+    assert_eq!(count(), 3);
+    drop(back);
+    plan["compaction"] = other;
+    save(&plan)?;
+    let (combined, _) = launch(None)?;
+    let router = combined.router.as_ref().unwrap();
+    let token = combined.launch.env[OsStr::new("MATOU_CODEX_ROUTE_KEY")]
+        .to_str()
+        .unwrap();
+    assert!(send(router, token, "", model).contains("[DONE]"));
+    let worker = exchange(&secondary, "200 OK");
+    assert!(send(router, token, COMPACT, model).contains("[DONE]"));
+    let (headers, body) = worker.join().unwrap();
+    assert_eq!(body["model"], "summary");
+    assert!(headers.contains("bearer fixture-private-key") && !headers.contains(token));
+    service.revoke_provider_targets(id);
+    assert!(!send(router, token, "", model).contains("[DONE]"));
+    assert_eq!(count(), 4);
     Ok(())
 }

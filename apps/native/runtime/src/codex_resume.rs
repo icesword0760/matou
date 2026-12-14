@@ -113,6 +113,7 @@ pub(crate) fn prepare(
     environment: BTreeMap<OsString, OsString>,
     cols: u16,
     rows: u16,
+    access: Option<&codex_launch::compaction::SubscriptionAccess>,
 ) -> Result<(CodexLaunch, Option<Resume>)> {
     let resume = if fresh {
         None
@@ -126,6 +127,7 @@ pub(crate) fn prepare(
         environment,
         cols,
         rows,
+        access,
     )?;
     Ok((plan, resume))
 }
@@ -137,8 +139,10 @@ pub(crate) fn prepare_fork(
     environment: BTreeMap<OsString, OsString>,
     cols: u16,
     rows: u16,
+    access: Option<&codex_launch::compaction::SubscriptionAccess>,
 ) -> Result<CodexLaunch> {
-    if binding.metadata.get("providerSource").is_some()
+    if binding.metadata["providerConfigId"] == codex_launch::NATIVE
+        || binding.metadata.get("providerSource").is_some()
         || binding.metadata.get("agentEndpointHash").is_some()
     {
         return prepare_with_binding(
@@ -148,6 +152,7 @@ pub(crate) fn prepare_fork(
             environment,
             cols,
             rows,
+            access,
         );
     }
     let default = codex_launch::active_provider(data_root)?;
@@ -174,8 +179,15 @@ pub(crate) fn prepare_fork(
             config["kind"] != "subscription" && !model_unavailable(config, &metadata["model"])
         })
     {
-        let mut plan =
-            prepare_with_binding(data_root, cwd, Some(metadata), environment, cols, rows)?;
+        let mut plan = prepare_with_binding(
+            data_root,
+            cwd,
+            Some(metadata),
+            environment,
+            cols,
+            rows,
+            access,
+        )?;
         if let Some(effort) = metadata["reasoningEffort"]
             .as_str()
             .filter(|effort| EFFORTS.contains(effort))
@@ -195,6 +207,7 @@ pub(crate) fn prepare_fork(
         cols,
         rows,
         Some(metadata),
+        access,
     )
 }
 
@@ -205,6 +218,7 @@ fn prepare_with_binding(
     environment: BTreeMap<OsString, OsString>,
     cols: u16,
     rows: u16,
+    access: Option<&codex_launch::compaction::SubscriptionAccess>,
 ) -> Result<CodexLaunch> {
     let inherited_api = ["OPENAI_API_KEY", "OPENAI_BASE_URL"].map(|key| {
         let key = OsString::from(key);
@@ -219,6 +233,7 @@ fn prepare_with_binding(
         cols,
         rows,
         metadata,
+        access,
     )?;
     if plan.agent_binding.is_some() {
         return Ok(plan);

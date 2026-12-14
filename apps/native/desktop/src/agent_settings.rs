@@ -1,12 +1,24 @@
 //! Shared connection directory and independent main-session choices.
 //! Claude uses the existing assignment, search and compaction editors.
 use super::*;
+#[path = "agent_allocation.rs"]
+mod allocation;
+use allocation::*;
+use matou_native_core::provider_config::{CODEX_SUBSCRIPTION, codex_subscription_catalog};
+use matou_native_desktop::provider_context_editor::compact_tokens;
 
-const TABS: [(&str, &str, &str); 4] = [
+pub(super) const TABS: [(&str, &str, &str); 4] = [
     ("claude-code", "Claude Code", "anthropic-messages"),
     ("antigravity", "Antigravity", "gemini"),
     ("codex", "Codex", "openai-responses"),
     ("dsh", "DSH", "openai-completions"),
+];
+
+pub(super) const PROTOCOL_LABELS: [&str; 4] = [
+    "Anthropic Messages",
+    "Gemini",
+    "OpenAI Responses",
+    "OpenAI Completions",
 ];
 
 pub(super) struct Removal {
@@ -22,16 +34,27 @@ pub(super) struct Panel {
     pub(super) tab: usize,
     pub(super) toast: Option<(String, gpui::Task<()>)>,
     pub(super) account_open: bool,
+    dsh_profiles: Vec<String>,
+    dsh_selected: Option<String>,
+    dsh_busy: bool,
+    dsh_error: Option<&'static str>,
     sources: SourceDrafts,
-    picker: Option<(Field, usize)>,
-    bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 7]>>,
+    pending_summary: HashSet<&'static str>,
+    picker: Option<(Field, usize, usize)>,
+    render_row: usize,
+    model_dialog: Option<ModelDialog>,
+    bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     scroll: ScrollHandle,
     buttons: std::collections::HashMap<String, FocusHandle>,
+    catalog_open: bool,
+    search_catalog: bool,
+    endpoints: Option<[Entity<RenameInput>; 2]>,
+    new_fields: Option<[Entity<RenameInput>; 3]>,
     catalogs: std::collections::HashMap<String, (Entity<RenameInput>, Entity<RenameInput>)>,
 
     editing: HashMap<String, Value>,
     submitted: Option<(String, Vec<Value>)>,
-    windows: HashMap<&'static str, WindowEdit>,
+    windows: HashMap<String, WindowEdit>,
     error: Option<&'static str>,
 }
 
@@ -86,18 +109,11 @@ fn window_options(
             options.push((format!("{}K", n / 1000), json!(n)));
         }
     }
-    options.push((
-        format!(
-            "{} · {}",
-            l.text("最大可用", "Maximum"),
-            format_tokens(limit)
-        ),
-        json!(limit),
-    ));
+    options.push((compact_tokens(limit), json!(limit)));
     if let Some(n) = current
         && !options.iter().any(|(_, v)| *v == n)
     {
-        options.push((format!("{} tokens", format_tokens(n)), json!(n)));
+        options.push((compact_tokens(n), json!(n)));
     }
     options.push((l.text("自定义…", "Custom…").to_owned(), json!("custom")));
     options
@@ -143,7 +159,7 @@ fn native_source(agent: &str, l: InterfaceLocale) -> &'static str {
         "antigravity" => l.text("使用本机配置", "Use local settings"),
         "codex" => l.text("沿用 Codex 启动配置", "Use Codex launch settings"),
         "dsh" => l.text("沿用 DSH 原生配置", "Use native DSH profile"),
-        _ => l.text("按角色分配", "Role assignments"),
+        _ => l.text("跟随原生", "Native"),
     }
 }
 
@@ -170,32 +186,104 @@ fn saved_source(agent: &str, slots: &Value, rows: &[Value], l: InterfaceLocale) 
 }
 
 fn catalog_models<'a>(row: &'a Value, agent: &str, protocol: &str) -> Option<&'a Vec<Value>> {
-    let catalog = &row["agentCatalogs"][agent];
-    (catalog["protocol"] == protocol)
+    let fallback = matou_native_core::provider_config::chat_fallback(row, agent);
+    let catalog = fallback.unwrap_or(&row["agentCatalogs"][agent]);
+    (fallback.is_some() || catalog["protocol"] == protocol)
         .then(|| catalog["models"].as_array())
         .flatten()
         .filter(|m| !m.is_empty())
 }
 
+// Subscription models are scoped to the corresponding agent. They are
+// neither editable API connections nor search or compaction destinations.
+fn main_sources<'a>(
+    agent: &str,
+    providers: &'a super::ProviderSettings,
+) -> std::borrow::Cow<'a, [Value]> {
+    let mut rows = std::borrow::Cow::Borrowed(providers.shared.as_slice());
+    if agent == "codex" {
+        for mut row in providers
+            .providers()
+            .iter()
+            .filter_map(codex_subscription_catalog)
+        {
+            row["name"] = json!(format!(
+                "ChatGPT · {}",
+                row["name"].as_str().unwrap_or("ChatGPT")
+            ));
+            rows.to_mut().push(row);
+        }
+    }
+    rows
+}
+
+fn targeted_efforts(
+    agent: &str,
+    target: &Value,
+    sources: &[Value],
+    locale: InterfaceLocale,
+) -> Vec<(String, Value)> {
+    let mut levels = effort_levels(agent, &target["model"], locale);
+    let Some(provider) = sources
+        .iter()
+        .find(|p| p["cli"] == target["source"] && p["id"] == target["providerId"])
+    else {
+        return levels;
+    };
+    let metadata = if target["source"] == CODEX_SUBSCRIPTION {
+        &provider["agentCatalogs"][agent]["models"]
+    } else {
+        &provider["modelMetadata"]
+    };
+    if let Some(allowed) = metadata
+        .as_array()
+        .and_then(|ms| ms.iter().find(|m| m["id"] == target["model"]))
+        .and_then(|m| m["supportedEfforts"].as_array())
+    {
+        levels.retain(|(_, v)| v.is_null() || allowed.contains(v));
+    }
+    levels
+}
+fn effort_levels(agent: &str, model: &Value, locale: InterfaceLocale) -> Vec<(String, Value)> {
+    use matou_native_core::provider_config::{CODEX_EFFORTS, antigravity_efforts};
+    let choices = match agent {
+        "antigravity" => antigravity_efforts(model.as_str().unwrap_or_default()),
+        "codex" => CODEX_EFFORTS,
+        _ => &["low", "medium", "high"][..],
+    };
+    let mut values = vec![(locale.text("跟随原生", "Native").to_owned(), Value::Null)];
+    values.extend(choices.iter().map(|level| {
+        let title = match *level {
+            "none" => locale.text("关闭", "None"),
+            "minimal" => locale.text("最低", "Minimal"),
+            _ => editor_effort_name(level, locale),
+        };
+        (title.to_owned(), json!(level))
+    }));
+    values
+}
 fn group() -> Div {
     div().flex().items_center().flex_wrap().gap(px(6.))
 }
-fn field_box(input: Entity<RenameInput>, color: u32) -> Div {
+fn field_box(
+    input: Entity<RenameInput>,
+    window: &Window,
+    colors: &EditorColors,
+    cx: &mut App,
+) -> Div {
     div()
-        .flex()
-        .items_center()
         .min_w(px(118.))
         .flex_1()
-        .h(px(30.))
-        .px(px(8.))
-        .border_1()
-        .border_color(rgba(color))
-        .rounded(px(6.))
-        .child(input)
+        .child(rename_field(input, 34., 9., window, colors, cx))
 }
 
 impl SettingsShell {
     pub(super) fn update_agent_notice(&mut self, update: &ProviderUpdate, cx: &mut Context<Self>) {
+        if let ProviderUpdate::AllocationSaved(agent) = update {
+            self.agents.windows.retain(|k, _| !belongs(k, agent));
+            self.agents.sources.0.retain(|k, _| !belongs(k, agent));
+            self.agents.pending_summary.remove(agent.as_str());
+        }
         let Some((title, _, error)) = self.providers.notice() else {
             if matches!(
                 update,
@@ -252,7 +340,7 @@ impl SettingsShell {
         Some(
             div()
                 .absolute()
-                .bottom(relative(1.))
+                .top(px(10.))
                 .left_0()
                 .w_full()
                 .pb(px(14.))
@@ -282,6 +370,13 @@ impl SettingsShell {
         cx.notify();
     }
 
+    pub(crate) fn claude_account_changed(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.set_claude_account_label(name);
+        self.assignments.invalidate_account_catalog();
+        self.load_assignment_catalog(true, cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_claude_account_label(&mut self, name: Option<String>) {
         self.agents.claude_account = name;
     }
@@ -298,9 +393,52 @@ impl SettingsShell {
         work: &ProviderDraft,
         cx: &App,
     ) {
+        if self.agents.tab == 0 {
+            if work.id.as_deref() == Some("anthropic-official") && !work.is_codex() {
+                if let Some(handle) = self.agents.buttons.get("agent-account") {
+                    order.push(handle.clone());
+                }
+                return;
+            }
+            if let Some(handle) = self.agents.buttons.get("catalog-toggle")
+                && self.providers.shared.iter().any(|r| {
+                    r["cli"] == work.cli && r["id"] == work.id.as_deref().unwrap_or_default()
+                })
+            {
+                order.push(handle.clone());
+            }
+            if !self.agents.catalog_open {
+                return;
+            }
+        }
+        if let Some(inputs) = &self.agents.endpoints {
+            for input in inputs.iter().take(if self.agents.tab == 0 { 1 } else { 2 }) {
+                order.push(input.read(cx).focus.clone());
+            }
+        }
+        if let Some(inputs) = &self.agents.new_fields {
+            for input in inputs {
+                order.push(input.read(cx).focus.clone());
+            }
+        }
         let Some(id) = work.id.as_deref() else { return };
         let agent = TABS[self.agents.tab].0;
-        let key = format!("{agent}/{}/{id}", work.cli);
+        if self.agents.tab != 0 {
+            for k in ["catalog-main", "catalog-search"] {
+                if let Some(h) = self.agents.buttons.get(k) {
+                    order.push(h.clone());
+                }
+            }
+        }
+        let key = format!(
+            "{agent}/{}/{id}{}",
+            work.cli,
+            if self.agents.search_catalog {
+                "/search"
+            } else {
+                ""
+            }
+        );
         let Some((model, limit)) = self.agents.catalogs.get(&key) else {
             return;
         };
@@ -320,7 +458,12 @@ impl SettingsShell {
             .shared
             .iter()
             .find(|r| r["cli"] == work.cli && r["id"] == id)
-            && let Some(models) = row["agentCatalogs"][agent]["models"].as_array()
+            && let Some(models) = row["agentCatalogs"][agent][if self.agents.search_catalog {
+                "searchModels"
+            } else {
+                "models"
+            }]
+            .as_array()
         {
             for i in 0..models.len() {
                 add(format!("edit-{key}-{i}"));
@@ -335,7 +478,19 @@ impl SettingsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let keys: &[&str] = if let Some(dialog) = &self.agents.removal {
+        let profile_keys = (0..self.agents.dsh_profiles.len())
+            .map(|i| format!("dsh-profile-{i}"))
+            .collect::<Vec<_>>();
+        let dsh_keys = std::iter::once("account-details")
+            .chain(profile_keys.iter().map(String::as_str))
+            .chain(["account-close"])
+            .collect::<Vec<_>>();
+        let modal = self.model_focus_keys();
+        let modal_keys = modal.iter().map(String::as_str).collect::<Vec<_>>();
+        let keys: &[&str] = if self.agents.model_dialog.is_some() {
+            self.close_agent_picker(cx);
+            &modal_keys
+        } else if let Some(dialog) = &self.agents.removal {
             if self.removable_channel(&dialog.row) {
                 &["remove-cancel", "remove-accept"]
             } else {
@@ -344,6 +499,8 @@ impl SettingsShell {
         } else if self.agents.account_open {
             if self.agents.tab == 0 {
                 &["account-details", "manage-claude", "account-close"]
+            } else if self.agents.tab == 3 {
+                &dsh_keys
             } else {
                 &["account-details", "account-close"]
             }
@@ -371,7 +528,7 @@ impl SettingsShell {
         true
     }
 
-    fn local_identity(&self, agent: &str) -> String {
+    pub(super) fn local_identity(&self, agent: &str) -> String {
         let l = self.locale;
         let readiness = self
             .agent_diagnostics
@@ -401,139 +558,142 @@ impl SettingsShell {
         .to_owned()
     }
 
-    pub(super) fn channel_list(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let (agent, _, protocol) = TABS[self.agents.tab];
-        let p = self.skin.palette.workspace;
-        let l = self.locale;
-        let official = [
-            l.text("Anthropic 官方", "Anthropic official"),
-            l.text("Google 官方订阅", "Google subscription"),
-            l.text("ChatGPT 官方", "ChatGPT official"),
-            l.text("DSH 原生配置", "DSH native profile"),
-        ][self.agents.tab];
-        let rows = self.agent_channels();
-        let mut cards = vec![];
-        let builtin = rows.iter().find(|r| r["builtIn"] == true);
-        let line = |title: String, detail: String| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(12.))
-                        .child(title),
-                )
-                .child(div().truncate().text_color(rgba(p.muted)).child(detail))
+    pub(super) fn account_button(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = if self.agents.tab == 3 {
+            self.locale.text("管理配置", "Profile")
+        } else {
+            self.locale.text("管理账号", "Account")
         };
-        let make = || {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(rgba(p.line))
-                .bg(rgba(p.panel))
-                .text_size(px(11.))
-                .text_color(rgba(p.text))
-        };
-        let mut card = make()
-            .debug_selector(|| "agent-official-card".into())
-            .child(line(official.into(), self.local_identity(agent)))
-            .child(
-                self.agent_button(
-                    "agent-account".into(),
-                    if agent == "dsh" {
-                        l.text("管理配置", "Profile")
-                    } else {
-                        l.text("管理账号", "Account")
-                    }
-                    .into(),
-                    self.agents.account_open,
-                    |this, _| this.agents.account_open = !this.agents.account_open,
-                    cx,
-                ),
-            );
-        if let Some(row) = builtin {
-            card = card.child(self.channel_icon(row, false, cx));
+        self.agent_button(
+            "agent-account".into(),
+            label.into(),
+            self.agents.account_open,
+            |this, cx| {
+                this.agents.account_open = !this.agents.account_open;
+                if this.agents.account_open && this.agents.tab == 3 {
+                    this.dsh_profiles(None, cx);
+                }
+            },
+            cx,
+        )
+    }
+
+    fn dsh_profiles(&mut self, choice: Option<String>, cx: &mut Context<Self>) {
+        use matou_native_runtime::dsh_launch;
+        if self.agents.dsh_busy {
+            return;
         }
-        cards.push(card);
-        let mut subs = vec![];
-        for row in &rows {
+        let Some(root) = self.data_root.clone() else {
+            return;
+        };
+        self.agents.dsh_busy = true;
+        self.agents.dsh_error = None;
+        let worker = cx.background_executor().spawn(async move {
+            let env = std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>();
+            let failed = choice
+                .is_some_and(|name| dsh_launch::choose_profile(&root, &name, env.clone()).is_err());
+            (dsh_launch::profiles(&root, &env).ok(), failed)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, failed) = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                let panel = &mut this.agents;
+                (panel.dsh_selected, panel.dsh_profiles) = result
+                    .map(|(name, names)| (Some(name), names))
+                    .unwrap_or_default();
+                if failed {
+                    panel.dsh_error = Some(this.locale.text(
+                        "未能验证或保存此配置，请检查 DSH 终端界面。",
+                        "Could not verify or save this profile. Check the DSH TUI.",
+                    ));
+                }
+                panel.dsh_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn agent_usage(&self, row: &Value) -> Vec<&'static str> {
+        let (agent, _, _) = TABS[self.agents.tab];
+        let slots = &self.providers.agents[agent];
+        let plan = &slots["allocation"];
+        let matches = |target: &Value| {
             if row["builtIn"] == true {
-                continue;
+                target.is_null() || *target == native_target(agent)
+            } else {
+                target["source"] == row["cli"] && target["providerId"] == row["id"]
             }
-            let id = row["id"].as_str().unwrap_or_default();
-            if row["kind"] == "subscription" {
-                let handles = self
-                    .card_controls
-                    .entry(id.to_owned())
-                    .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)))
-                    .clone();
-                subs.push(self.provider_card(
-                    row,
-                    true,
-                    provider_container_width(f32::from(window.viewport_size().width)),
-                    &handles,
-                    cx,
-                ));
-                continue;
+        };
+        let mut used = Vec::new();
+        if plan["rows"].as_array().map_or_else(
+            || matches(&slots["default"]["target"]),
+            |rows| rows.iter().any(|r| matches(&r["target"])),
+        ) {
+            used.push(self.locale.text("主模型", "Main model"));
+        }
+        let saved = if plan.is_object() {
+            plan
+        } else {
+            &slots["default"]
+        };
+        for (field, label) in [
+            ("compaction", self.locale.text("对话压缩", "Compaction")),
+            ("webSearch", self.locale.text("网页搜索", "Web search")),
+        ] {
+            if saved[field].is_object() && matches(&saved[field]) {
+                used.push(label);
             }
-            let refs = self.agent_references(row["cli"].as_str().unwrap_or_default(), id);
-            let mut desc = l.text("第三方 · ", "Third party · ").to_owned();
-            desc.push_str(
-                if catalog_models(row, agent, protocol).is_some()
-                    || (agent == "claude-code" && row["cli"] == "claude-code")
+        }
+        used
+    }
+
+    pub(super) fn agent_capacity(&self, row: &Value) -> String {
+        let (agent, _, protocol) = TABS[self.agents.tab];
+        let saved = &self.providers.agents[agent]["default"];
+        let label = if matou_native_core::provider_config::chat_fallback(row, agent).is_some() {
+            self.locale.text("Chat 自动转换", "Chat adapter")
+        } else {
+            PROTOCOL_LABELS[self.agents.tab]
+        };
+        if row["builtIn"] == true {
+            return native_source(agent, self.locale).into();
+        }
+        let catalog = &row["agentCatalogs"][agent];
+        let Some(models) = catalog_models(row, agent, protocol) else {
+            let status = if catalog.is_object() && catalog["protocol"] != protocol {
+                self.locale.text("协议不兼容", "Incompatible")
+            } else {
+                if catalog["searchModels"]
+                    .as_array()
+                    .is_some_and(|m| !m.is_empty())
                 {
-                    ["Messages", "Gemini", "Responses", "pi-ai"][self.agents.tab]
-                } else if row["agentCatalogs"][agent].is_object()
-                    && row["agentCatalogs"][agent]["protocol"] != protocol
-                {
-                    l.text("协议不兼容", "Incompatible")
+                    self.locale.text("仅配置搜索型号", "Search models only")
                 } else {
-                    l.text("未配置型号", "No models")
-                },
-            );
-            if !refs.is_empty() {
-                desc.push_str(l.text(" · 使用中", " · In use"));
-            }
-            cards.push(
-                make()
-                    .debug_selector(|| "agent-shared-card".into())
-                    .child(line(channel_name(row, &self.providers.shared), desc))
-                    .child(self.channel_icon(row, false, cx))
-                    .child(self.channel_icon(row, true, cx)),
-            );
+                    self.locale.text("未配置型号", "No models")
+                }
+            };
+            return format!("{label} · {status}");
+        };
+        let target = &saved["target"];
+        let active = target["source"] == row["cli"] && target["providerId"] == row["id"];
+        if active
+            && let Some(limit) = saved["contextWindow"].as_u64().or_else(|| {
+                models.iter().find(|m| m["id"] == target["model"])?["contextWindow"].as_u64()
+            })
+        {
+            return format!("{label} · {}", compact_tokens(limit));
         }
-        let mut list = div()
-            .id("provider-list")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.));
-        let wide = provider_container_width(f32::from(window.viewport_size().width)) >= 500.;
-        let mut iter = cards.into_iter();
-        while let Some(first) = iter.next() {
-            let mut row = div().flex().gap(px(8.)).child(first);
-            if wide {
-                row = row.child(iter.next().unwrap_or_else(|| make().opacity(0.)));
+        let limits = models
+            .iter()
+            .filter_map(|model| model["contextWindow"].as_u64());
+        match (limits.clone().min(), limits.max()) {
+            (Some(min), Some(max)) if min != max => {
+                format!("{label} · {}–{}", compact_tokens(min), compact_tokens(max))
             }
-            list = list.child(row);
+            (Some(n), _) => format!("{label} · {}", compact_tokens(n)),
+            _ => label.into(),
         }
-        list.children(subs)
     }
 
     pub(super) fn account_dialog(&mut self, cx: &mut Context<Self>) -> Option<Div> {
@@ -544,8 +704,8 @@ impl SettingsShell {
             let help=match agent{
                 "claude-code"=>l.text("在 Claude Code 会话底栏管理本机账号。切换会改变本机默认账号。","Manage accounts in the Claude Code session footer. Switching changes the device default."),
                 "antigravity"=>l.text("使用 Antigravity 管理 Google 登录。沿用本机设置也可能使用网关。","Manage Google sign-in in Antigravity. Local settings may use a gateway."),
-                "codex"=>l.text("使用 Codex 管理 ChatGPT 登录。本机配置也可能指定其他服务。","Manage ChatGPT sign-in in Codex. Local settings may specify another provider."),
-                _=>l.text("在 DSH 中管理原生配置。本页不更改本机配置文件。","Manage native profiles in DSH. This page leaves local files unchanged.")};
+                "codex"=>l.text("在 Claude Code 的已接入通道中管理 ChatGPT 订阅，再在这里添加订阅型号。选择本机配置则由 Codex 自行登录。","Manage ChatGPT under Claude Code connections, then add its models here. Local mode uses Codex sign-in."),
+                _=>l.text("选择新会话使用的配置。已有会话沿用原配置，不修改 DSH 文件。","Choose a profile for new sessions. Existing sessions keep their profile. DSH files stay unchanged.")};
             let focus = self
                 .agents
                 .buttons
@@ -566,11 +726,52 @@ impl SettingsShell {
                 6.,
                 self.keyboard_focus,
                 |this, _, cx| {
+                    if this.agents.tab == 3 {
+                        this.dsh_profiles(None, cx);
+                    }
                     this.refresh_agent_diagnostics(cx);
                     cx.notify();
                 },
                 cx,
             );
+            let profiles = (agent == "dsh").then(|| {
+                let mut list = div()
+                    .id("dsh-profiles")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.));
+                if self.agents.dsh_busy {
+                    list = list.child(l.text("检查中…", "Checking…"));
+                } else if self.agents.dsh_profiles.is_empty() {
+                    list = list.child(l.text("未找到本机配置", "No local profiles found"));
+                } else {
+                    if let Some(name) = &self.agents.dsh_selected
+                        && !self.agents.dsh_profiles.contains(name)
+                    {
+                        list = list.child(format!(
+                            "{} · {name}",
+                            l.text("当前配置不可用", "Profile unavailable")
+                        ));
+                    }
+                    for (i, name) in self.agents.dsh_profiles.clone().into_iter().enumerate() {
+                        let selected = self.agents.dsh_selected.as_ref() == Some(&name);
+                        list = list.child(
+                            self.agent_button(
+                                format!("dsh-profile-{i}"),
+                                name.clone(),
+                                selected,
+                                move |this, cx| this.dsh_profiles(Some(name.clone()), cx),
+                                cx,
+                            )
+                            .flex_shrink_0()
+                            .overflow_hidden(),
+                        );
+                    }
+                }
+                list.children(self.agents.dsh_error)
+            });
             let mut actions = group().child(check);
             if agent == "claude-code" {
                 actions = actions.child(self.agent_button(
@@ -578,8 +779,10 @@ impl SettingsShell {
                     l.text("打开账号管理", "Manage accounts").into(),
                     false,
                     |this, cx| {
-                        if this.assignments.dirty()
+                        if this.editor.as_ref().is_some_and(|e| e.is_dirty(cx))
+                            || this.assignments.dirty()
                             || this.compaction_dirty()
+                            || !this.agents.pending_summary.is_empty()
                             || !this.agents.sources.0.is_empty()
                             || !this.agents.windows.is_empty()
                         {
@@ -631,6 +834,7 @@ impl SettingsShell {
                             )
                             .child(self.local_identity(agent))
                             .child(help)
+                            .children(profiles)
                             .children(self.agents.error)
                             .child(actions.justify_end()),
                     ),
@@ -639,71 +843,28 @@ impl SettingsShell {
         None
     }
 
-    fn channel_icon(&mut self, row: &Value, delete: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let cli = row["cli"].as_str().unwrap_or("claude-code");
-        let id = row["id"].as_str().unwrap_or_default();
-        let handles = self
-            .card_controls
-            .entry(if cli == "codex" {
-                format!("codex:{id}")
-            } else {
-                id.to_string()
-            })
-            .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)))
-            .clone();
-        let key = format!(
-            "channel-{}-{cli}-{id}",
-            if delete { "delete" } else { "edit" }
-        );
-        let p = self.skin.palette.workspace;
-        let btn = div()
-            .debug_selector(|| key.clone())
-            .id(SharedString::from(key))
-            .size(px(26.))
-            .rounded(px(6.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(
-                if delete { "trash-2" } else { "pencil" },
-                15.,
-                p.muted >> 8,
-            ))
-            .hover(move |s| s.bg(rgba(p.line)));
-        if self.busy() {
-            return btn.opacity(0.55);
-        }
-        let handle = handles[usize::from(delete)].clone();
-        let opener = handle.clone();
-        let row = row.clone();
-        wire_button(
-            btn,
-            &handle,
-            6.,
-            self.keyboard_focus,
-            move |this, w, cx| {
-                this.agents.error = None;
-                if delete {
-                    this.agents.removal = Some(Removal {
-                        row: row.clone(),
-                        opener: opener.clone(),
-                        error: None,
-                    });
-                    let cancel = this
-                        .agents
-                        .buttons
-                        .entry("remove-cancel".into())
-                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
-                    w.focus(cancel);
-                    cx.notify();
-                } else {
-                    this.open_edit_editor(row.clone(), opener.clone(), w, cx);
-                }
-            },
-            cx,
-        )
+    pub(super) fn request_shared_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else { return };
+        let Some(row) = self.providers.shared.iter().find(|r| {
+            r["cli"] == editor.draft.cli
+                && r["id"] == editor.draft.id.as_deref().unwrap_or_default()
+        }) else {
+            return;
+        };
+        self.agents.removal = Some(Removal {
+            row: row.clone(),
+            opener: editor.focus.delete.clone(),
+            error: None,
+        });
+        let cancel = self
+            .agents
+            .buttons
+            .entry("remove-cancel".into())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        window.focus(cancel);
+        cx.notify();
     }
+
     pub(super) fn close_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.providers.deleting()
             && let Some(dialog) = self.agents.removal.take()
@@ -898,16 +1059,26 @@ impl SettingsShell {
     }
 
     pub(super) fn agent_channels(&self) -> Vec<Value> {
-        let mut rows = Vec::new();
+        // The Claude projection may include derived rows for Codex connections.
+        // Show each editable connection once, in its original provider order.
         if self.agents.tab == 0 {
-            rows.extend(
-                self.providers
-                    .providers()
-                    .iter()
-                    .filter(|r| r["builtIn"] == true || r["kind"] == "subscription")
-                    .cloned(),
-            );
+            return self
+                .providers
+                .providers()
+                .iter()
+                .filter(|r| r.get("sharedProviderId").is_none())
+                .chain(self.providers.shared.iter().filter(|r| r["cli"] == "codex"))
+                .cloned()
+                .collect();
         }
+        let agent = TABS[self.agents.tab].0;
+        let l = self.locale;
+        let name = match agent {
+            "antigravity" => l.text("Google 官方订阅", "Google subscription"),
+            "codex" => l.text("ChatGPT 官方", "ChatGPT official"),
+            _ => l.text("DSH 原生配置", "DSH native profile"),
+        };
+        let mut rows = vec![json!({"builtIn":true,"id":agent,"name":name})];
         rows.extend(self.providers.shared.iter().cloned());
         rows
     }
@@ -925,14 +1096,17 @@ impl SettingsShell {
                             value["mode"] == "custom" && value["providerId"] == reference
                         })
                 } else {
-                    self.agents.sources.0.get(key).is_some_and(|staged| {
-                        staged["source"] == source && staged["providerId"] == id
-                    }) || ["default", "draft"].iter().any(|slot| {
-                        ["target", "compaction"].iter().any(|field| {
-                            let target = &self.providers.agents[key][slot][field];
-                            target["source"] == source && target["providerId"] == id
+                    self.agents.sources.0.iter().any(|(k, staged)| {
+                        belongs(k, key) && staged["source"] == source && staged["providerId"] == id
+                    }) || ["default", "draft", "allocation", "allocationDraft"]
+                        .iter()
+                        .any(|slot| {
+                            let data = &self.providers.agents[key][slot];
+                            references(data, source, id)
+                                || (source == "claude-code"
+                                    && key == "codex"
+                                    && references(data, CODEX_SUBSCRIPTION, id))
                         })
-                    })
                 };
                 used.then_some(label)
             })
@@ -956,7 +1130,8 @@ impl SettingsShell {
             .clone();
         let is_account = key == "agent-account";
         let is_close = key == "account-close";
-        let primary = key.starts_with("save-");
+        let remove_model =
+            key.starts_with("remove-") && key.chars().last().is_some_and(|c| c.is_ascii_digit());
         let button = div()
             .debug_selector(|| key.clone())
             .id(SharedString::from(key))
@@ -969,13 +1144,17 @@ impl SettingsShell {
             .bg(rgba(color.panel))
             .text_size(px(12.))
             .text_color(rgba(if selected { color.accent } else { color.text }))
-            .when(primary, |btn| {
-                btn.bg(rgba(EditorColors::new(&self.skin).primary))
-                    .text_color(rgba(self.skin.settings_ext.primary_text))
-            })
             .hover(move |s| s.border_color(rgba(color.accent)))
-            .child(label);
-        if self.busy() || self.providers.loading() {
+            .when(!remove_model, |b| b.child(label))
+            .when(remove_model, |b| {
+                b.px(px(6.))
+                    .h(px(32.))
+                    .items_center()
+                    .border_color(rgba(0))
+                    .bg(rgba(0))
+                    .child(icon("trash-2", 14., color.muted >> 8))
+            });
+        if self.busy() || self.providers.is_reading() {
             return button.opacity(0.6);
         }
         wire_button(
@@ -1006,17 +1185,7 @@ impl SettingsShell {
     }
 
     pub(super) fn agent_tabs(&mut self, cx: &mut Context<Self>) -> Div {
-        let p = self.skin.palette.workspace;
-        let mut row = div()
-            .flex()
-            .w_full()
-            .mt(px(16.))
-            .rounded(px(9.))
-            .border_1()
-            .border_color(rgba(p.line))
-            .bg(rgba(p.line))
-            .p(px(3.))
-            .gap(px(3.));
+        let mut row = group().mt(px(16.));
         for (i, (agent, name, _)) in TABS.into_iter().enumerate() {
             let dirty = if i == 0 {
                 self.assignments.dirty()
@@ -1027,69 +1196,283 @@ impl SettingsShell {
                         .zip(self.providers.compaction())
                         .is_some_and(|(draft, saved)| draft.is_dirty(saved))
             } else {
-                self.providers.agents[agent]["draft"].is_object()
-                    || self.agents.sources.0.contains_key(agent)
-                    || self.agents.windows.get(agent).is_some_and(|edit| {
-                        let slots = &self.providers.agents[agent];
-                        let active = if slots["draft"].is_object() {
-                            "draft"
-                        } else {
-                            "default"
-                        };
-                        edit.tokens(cx)
-                            .is_none_or(|n| slots[active]["contextWindow"] != n)
-                    })
+                let slots = &self.providers.agents[agent];
+                slots["draft"].is_object()
+                    || slots["allocationDraft"].is_object()
+                    || self.agents.pending_summary.contains(agent)
+                    || self
+                        .agents
+                        .sources
+                        .0
+                        .keys()
+                        .chain(self.agents.windows.keys())
+                        .any(|key| belongs(key, agent))
             };
-            let selected = i == self.agents.tab;
-            let mut tab = self
-                .agent_button(
-                    format!("agent-tab-{agent}"),
-                    name.into(),
-                    selected,
-                    move |this, _| {
-                        if this.agents.tab != i {
-                            this.agents.toast = None;
-                        }
-                        this.agents.tab = i;
-                        this.agents.account_open = false;
-                        this.agents.picker = None;
-                    },
-                    cx,
-                )
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .justify_center()
-                .h(px(31.))
-                .px(px(2.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .border_color(rgba(if selected { p.line } else { 0 }))
-                .bg(rgba(if selected { p.panel } else { 0 }));
-            if dirty {
-                tab = tab.child(
+            let button = self.agent_button(
+                format!("agent-tab-{agent}"),
+                name.into(),
+                i == self.agents.tab,
+                move |this, _| {
+                    this.agents.tab = i;
+                    this.agents.picker = None;
+                    this.agents.account_open = false;
+                    this.agents.toast = None;
+                    this.compaction.open = None;
+                },
+                cx,
+            );
+            row = row.child(button.relative().when(dirty, |button| {
+                button.child(
                     div()
                         .absolute()
-                        .right(px(5.))
-                        .top(px(5.))
-                        .size(px(5.))
+                        .top(px(4.))
+                        .right(px(4.))
+                        .size(px(4.))
                         .rounded_full()
-                        .bg(rgba(p.accent)),
-                );
-            }
-            row = row.child(tab);
+                        .bg(rgba(self.skin.palette.workspace.accent)),
+                )
+            }));
         }
         row
     }
 
     pub(super) fn clear_catalog_editor(&mut self) {
+        self.agents.catalog_open = false;
+        self.agents.search_catalog = false;
+        self.agents.endpoints = None;
+        self.agents.new_fields = None;
         self.agents.catalogs.clear();
         self.agents.editing.clear();
         self.agents.submitted = None;
         self.agents.error = None;
     }
-    pub(super) fn catalog_editor(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        let draft = &self.editor.as_ref()?.draft;
+    fn model_inputs_dirty(&self, cx: &App) -> bool {
+        self.agents.catalogs.iter().any(|(key, (model, limit))| {
+            let original = self.agents.editing.get(key).unwrap_or(&Value::Null);
+            model.read(cx).text.trim() != original["id"].as_str().unwrap_or_default()
+                || limit.read(cx).text.trim()
+                    != original["contextWindow"]
+                        .as_u64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_default()
+        })
+    }
+    pub(super) fn catalog_dirty(&self, cx: &App) -> bool {
+        if self.model_inputs_dirty(cx)
+            || self
+                .agents
+                .new_fields
+                .as_ref()
+                .is_some_and(|fields| fields.iter().any(|e| !e.read(cx).text.trim().is_empty()))
+        {
+            return true;
+        }
+        let (Some(paths), Some(editor)) = (&self.agents.endpoints, &self.editor) else {
+            return false;
+        };
+        let cat = self
+            .providers
+            .shared
+            .iter()
+            .find(|r| {
+                r["cli"] == editor.draft.cli
+                    && r["id"] == editor.draft.id.as_deref().unwrap_or_default()
+            })
+            .map(|r| &r["agentCatalogs"][TABS[self.agents.tab].0])
+            .unwrap_or(&Value::Null);
+        ["endpoint", "searchEndpoint"]
+            .iter()
+            .enumerate()
+            .any(|(i, k)| paths[i].read(cx).text.trim() != cat[*k].as_str().unwrap_or_default())
+    }
+    pub(super) fn apply_catalog_form(
+        &self,
+        draft: &mut ProviderDraft,
+        cx: &App,
+    ) -> Result<(), String> {
+        if self.model_inputs_dirty(cx) {
+            return Err(self
+                .locale
+                .text(
+                    "请先添加或保存正在编辑的型号。",
+                    "Finish adding or saving the model first.",
+                )
+                .into());
+        }
+        let Some(paths) = &self.agents.endpoints else {
+            return Ok(());
+        };
+        let (agent, _, protocol) = TABS[self.agents.tab];
+        let text = |e: &Entity<RenameInput>| e.read(cx).text.trim().to_owned();
+        let main = text(&paths[0]);
+        let search = text(&paths[1]);
+        let mut cat = json!({"protocol":protocol,"models":[]});
+        let mut item = None;
+        if let Some(fields) = &self.agents.new_fields {
+            // A row stored in claude-code is already trusted by all four Claude tiers.
+            // Use the other shared directory until Messages is explicitly confirmed.
+            draft.cli = "codex".into();
+            let limit = |field: &Entity<RenameInput>| {
+                text(field)
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        self.locale
+                            .text(
+                                "请填写型号的最大窗口（正整数）。",
+                                "Enter a positive model token limit.",
+                            )
+                            .to_owned()
+                    })
+            };
+            if draft.model.trim().is_empty() {
+                return Err(self
+                    .locale
+                    .text("请填写默认模型 ID。", "Enter the default model ID.")
+                    .into());
+            }
+            cat["models"] = json!([{"id":draft.model.trim(),"contextWindow":limit(&fields[0])?}]);
+            let id = text(&fields[1]);
+            if !id.is_empty() {
+                item = Some(json!({"id":id,"contextWindow":limit(&fields[2])?}));
+            } else if !text(&fields[2]).is_empty() || !search.is_empty() {
+                return Err(self
+                    .locale
+                    .text("请填写搜索型号。", "Enter the search model ID.")
+                    .into());
+            }
+        } else {
+            let Some(row) = self.providers.shared.iter().find(|p| {
+                p["cli"] == draft.cli && p["id"] == draft.id.as_deref().unwrap_or_default()
+            }) else {
+                return Ok(());
+            };
+            let original = &row["agentCatalogs"][agent];
+            if main == original["endpoint"].as_str().unwrap_or_default()
+                && search == original["searchEndpoint"].as_str().unwrap_or_default()
+            {
+                return Ok(());
+            }
+            if draft.endpoint.trim() != draft.original_endpoint.trim() {
+                return Err(self
+                    .locale
+                    .text(
+                        "请先单独保存共享地址，再配置本端路径。",
+                        "Save the shared URL separately first.",
+                    )
+                    .into());
+            }
+            cat["models"] = original["models"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into();
+        }
+        // The stock DSH provider uses Messages for search, not its chat URL.
+        let search = if agent == "dsh"
+            && item.is_some()
+            && search.is_empty()
+            && draft.endpoint.trim_end_matches('/') == "https://api.deepseek.com/v1"
+        {
+            "https://api.deepseek.com/anthropic/v1"
+        } else {
+            &search
+        };
+        set_catalog_fields(&mut cat, agent, &main, search, item);
+        draft.catalog_patch = Some(json!({agent:cat}));
+        Ok(())
+    }
+    fn catalog_paths(&mut self, cat: &Value, host: &Window, cx: &mut Context<Self>) -> Div {
+        let l = self.locale;
+        let colors = EditorColors::new(&self.skin);
+        let paths = self.agents.endpoints.get_or_insert_with(|| {
+            [
+                input_entity(
+                    cat["endpoint"].as_str().unwrap_or_default(),
+                    l.text(
+                        "本端 API 地址（留空沿用共享地址）",
+                        "Agent URL (shared by default)",
+                    ),
+                    cx,
+                ),
+                input_entity(
+                    cat["searchEndpoint"].as_str().unwrap_or_default(),
+                    l.text(
+                        "搜索 API 地址（留空沿用共享地址）",
+                        "Search URL (shared by default)",
+                    ),
+                    cx,
+                ),
+            ]
+        });
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(l.text(
+                "本端 API 地址 · 可选，同域名、协议和端口的完整地址",
+                "Agent URL · optional, same scheme, host and port",
+            ))
+            .child(field_box(paths[0].clone(), host, &colors, cx));
+        if self.agents.tab != 0 {
+            let protocol = if self.agents.tab == 3 {
+                PROTOCOL_LABELS[0]
+            } else {
+                PROTOCOL_LABELS[self.agents.tab]
+            };
+            body = body
+                .child(format!("{} · {protocol}", l.text("搜索地址", "Search URL")))
+                .child(field_box(paths[1].clone(), host, &colors, cx));
+        }
+        body
+    }
+    pub(super) fn catalog_editor(&mut self, host: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let edit = self.editor.as_ref()?;
+        if edit.step != EditorStep::Form || edit.draft.subscription_kind.is_some() {
+            return None;
+        }
+        let draft = &edit.draft;
+        if draft.id.is_none() && self.agents.tab != 0 {
+            let l = self.locale;
+            let colors = EditorColors::new(&self.skin);
+            let paths = self.catalog_paths(&Value::Null, host, cx);
+            let fields = self.agents.new_fields.get_or_insert_with(|| {
+                [
+                    input_entity("", l.text("最大窗口（tokens）", "Max tokens"), cx),
+                    input_entity(
+                        "",
+                        l.text("搜索模型 ID（可选）", "Search model ID (optional)"),
+                        cx,
+                    ),
+                    input_entity("", l.text("搜索窗口（tokens）", "Search max tokens"), cx),
+                ]
+            });
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .mt(px(12.))
+                    .child(l.text(
+                        "将默认模型加入本端目录，确认支持上述协议后填写窗口。",
+                        "Confirm protocol support and enter the default model capacity.",
+                    ))
+                    .child(field_box(fields[0].clone(), host, &colors, cx))
+                    .child(paths)
+                    .child(
+                        group()
+                            .child(field_box(fields[1].clone(), host, &colors, cx))
+                            .child(field_box(fields[2].clone(), host, &colors, cx)),
+                    ),
+            );
+        }
+        if self.agents.tab == 0
+            && draft.id.as_deref() == Some("anthropic-official")
+            && !draft.is_codex()
+        {
+            return Some(group().child(self.account_button(cx)));
+        }
         let row = self
             .providers
             .shared
@@ -1097,24 +1480,43 @@ impl SettingsShell {
             .find(|r| r["cli"] == draft.cli && r["id"] == draft.id.as_deref().unwrap_or_default())?
             .clone();
         let (agent, name, protocol) = TABS[self.agents.tab];
+        let toggle = (self.agents.tab == 0).then(|| {
+            self.agent_button(
+                "catalog-toggle".into(),
+                self.locale.text("型号目录", "Model catalog").into(),
+                self.agents.catalog_open,
+                |this, _| this.agents.catalog_open = !this.agents.catalog_open,
+                cx,
+            )
+        });
+        let section = div().flex().flex_col().gap(px(8.)).children(toggle);
+        if self.agents.tab == 0 && !self.agents.catalog_open {
+            return Some(section);
+        }
         let source = row["cli"].as_str()?;
         let id = row["id"].as_str()?;
-        let key = format!("{agent}/{source}/{id}");
+        let search = self.agents.search_catalog;
+        let field = if search { "searchModels" } else { "models" };
+        let key = format!(
+            "{agent}/{source}/{id}{}",
+            if search { "/search" } else { "" }
+        );
         let locale = self.locale;
-        let colors = self.skin.palette.workspace;
+        let colors = EditorColors::new(&self.skin);
         let refs = self.agent_references(source, id);
         let mut body = self
             .model_card()
             .gap(px(6.))
             .p(px(9.))
             .mb(px(9.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                "{name} · {}",
-                ["Messages", "Gemini", "Responses", "OpenAI Completions"][self.agents.tab]
-            )))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{name} · {}", PROTOCOL_LABELS[self.agents.tab])),
+            )
             .child(locale.text(
-                "型号单独保存，请确认协议兼容。",
-                "Model edits save separately on this shared connection.",
+                "添加型号即确认协议兼容。地址用下方「保存」提交。",
+                "Add only compatible models. Use Save for URL changes.",
             ));
         if !refs.is_empty() {
             body = body.child(format!(
@@ -1123,10 +1525,28 @@ impl SettingsShell {
                 refs.join(" / ")
             ));
         }
-        let models = row["agentCatalogs"][agent]["models"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let catalog = &row["agentCatalogs"][agent];
+        let paths = self.catalog_paths(catalog, host, cx);
+        if self.agents.tab != 0 {
+            body = body.child(
+                group()
+                    .child(self.agent_button(
+                        "catalog-main".into(),
+                        locale.text("主模型", "Models").into(),
+                        !search,
+                        |s, _| s.agents.search_catalog = false,
+                        cx,
+                    ))
+                    .child(self.agent_button(
+                        "catalog-search".into(),
+                        locale.text("搜索型号", "Search models").into(),
+                        search,
+                        |s, _| s.agents.search_catalog = true,
+                        cx,
+                    )),
+            );
+        }
+        let models = catalog[field].as_array().cloned().unwrap_or_default();
         if self
             .agents
             .submitted
@@ -1154,9 +1574,10 @@ impl SettingsShell {
                 })
                 .clone();
             let mut editor = group()
-                .child(field_box(model.clone(), colors.line))
-                .child(field_box(window.clone(), colors.line));
-            let input = json!({"cli":source,"id":id,"agentCatalogs":{agent:{"protocol":protocol,"models":models}}});
+                .child(field_box(model.clone(), host, &colors, cx))
+                .child(field_box(window.clone(), host, &colors, cx));
+            let mut input = json!({"cli":source,"id":id,"agentCatalogs":{agent:{"protocol":protocol,"models":catalog["models"].as_array().cloned().unwrap_or_default()}}});
+            input["agentCatalogs"][agent][field] = json!(models);
             let add = input.clone();
             let original = self.agents.editing.get(&key).cloned();
             let edit_key = key.clone();
@@ -1200,9 +1621,7 @@ impl SettingsShell {
                             return;
                         };
                         let mut patch = add.clone();
-                        let list = patch["agentCatalogs"][agent]["models"]
-                            .as_array_mut()
-                            .unwrap();
+                        let list = patch["agentCatalogs"][agent][field].as_array_mut().unwrap();
                         if !catalog_change(
                             list,
                             original.as_ref(),
@@ -1225,7 +1644,7 @@ impl SettingsShell {
                 let edit = key.clone();
                 let row = item.clone();
                 let mut remove = input.clone();
-                remove["agentCatalogs"][agent]["models"]
+                remove["agentCatalogs"][agent][field]
                     .as_array_mut()
                     .unwrap()
                     .remove(i);
@@ -1266,7 +1685,7 @@ impl SettingsShell {
         if let Some((_, message, true)) = self.providers.notice() {
             body = body.child(message.to_string());
         }
-        Some(body)
+        Some(section.child(body.child(paths)))
     }
 
     fn model_card(&self) -> Div {
@@ -1284,61 +1703,30 @@ impl SettingsShell {
             .text_color(rgba(p.text))
     }
 
-    pub(super) fn agent_models(
-        &mut self,
-        bar: &mut Option<Div>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn agent_models(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let locale = self.locale;
         let colors = self.skin.palette.workspace;
         let (agent, name, protocol) = TABS[self.agents.tab];
         let slots = self.providers.agents[agent].clone();
-        let dirty = slots["draft"].is_object();
-        let current = &slots[if dirty { "draft" } else { "default" }];
+        let dirty = slots["draft"].is_object() || slots["allocationDraft"].is_object();
+        let plan = allocation_for(agent, &slots);
+        let mut pending = plan.clone();
+        let rows = plan["rows"].as_array().unwrap();
+        let primary_sources = main_sources(agent, &self.providers).into_owned();
+        let mut valid_window = true;
+        let mut staged = false;
+        let mut incomplete_source = false;
+        let row = || div().flex().items_start().gap(px(10.)).w_full();
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .mt(px(19.))
+            .mt(px(22.))
+            .pt(px(20.))
+            .border_t_1()
+            .border_color(rgba(colors.line))
             .text_size(px(12.))
             .text_color(rgba(colors.text));
-        if self.agents.tab == 0 {
-            return div();
-        }
-        let source_choice = self.agents.sources.selected(agent, current);
-        if source_choice == source_of(current) {
-            self.agents.sources.0.remove(agent);
-        }
-        let staged = self.agents.sources.0.contains_key(agent);
-        let reset = staged && source_choice.is_null();
-        let mut sources = vec![(native_source(agent, locale).to_owned(), Value::Null)];
-        let mut model_choices = vec![];
-        let mut capacity = None;
-        let mut codex_supports_summary = false;
-        let eligible_endpoint = |row: &Value| row["endpoint"].as_str().is_some_and(
-            matou_native_core::provider_config::codex_compaction_endpoint,
-        );
-        for row in &self.providers.shared {
-            let source = row["cli"].as_str().unwrap_or_default();
-            let id = row["id"].as_str().unwrap_or_default();
-            let Some(models) = catalog_models(row, agent, protocol) else {
-                continue;
-            };
-            let channel = json!({"source":source,"providerId":id});
-            sources.push((channel_name(row, &self.providers.shared), channel.clone()));
-            if channel != source_choice {
-                continue;
-            }
-            for item in models {
-                let target = json!({"source":source,"providerId":id,"model":item["id"]});
-                if current["target"] == target {
-                    capacity = item["contextWindow"].as_u64();
-                    codex_supports_summary = agent == "codex" && eligible_endpoint(row);
-                }
-                model_choices.push((item["id"].as_str().unwrap_or_default().to_owned(), target));
-            }
-        }
         if let Some(error) = self.agents.error {
             body = body.child(
                 div()
@@ -1349,18 +1737,7 @@ impl SettingsShell {
 
         let agy = agent == "antigravity";
         let codex = agent == "codex";
-        let levels = |model: &Value| {
-            use matou_native_core::provider_config::{CODEX_EFFORTS, antigravity_efforts};
-            let choices = match agent {
-                "antigravity" => antigravity_efforts(model.as_str().unwrap_or_default()),
-                "codex" => CODEX_EFFORTS,
-                _ => &["low", "medium", "high"][..],
-            };
-            let mut values = vec![(locale.text("跟随原生", "Native").to_owned(), Value::Null)];
-            values.extend(choices.iter().map(|level| (level.to_string(), json!(level))));
-            values
-        };
-        let native = source_choice.is_null();
+        let levels = |model: &Value| effort_levels(agent, model, locale);
         let label = locale.text("跟随原生", "Native");
         let reason = locale.text("推理强度", "Reasoning");
         let window_label = locale.text("上下文窗口", "Context window");
@@ -1382,161 +1759,320 @@ impl SettingsShell {
                         .child(desc),
                 )
         };
-        body = body.child(heading(
-            locale.text("模型分配", "Model allocation"),
-            match agent {
-                "antigravity" => locale.text(
-                    "上下文窗口决定模型一次能读多少内容，包括之前的对话和文件。",
-                    "The context window includes previous messages and files.",
-                ),
-                "codex" => locale.text(
-                    "使用 Responses 通道。沿用本机配置时，模型由 Codex 管理。",
-                    "Uses Responses. Codex manages models for local profiles.",
-                ),
-                _ => locale.text(
-                    "按原生配置或已接入的供应商选择主模型。",
-                    "Choose the native profile or a connected provider.",
-                ),
-            },
-        ));
-        let src = self.agent_picker(
-            Field::Source,
-            locale.text("供应商 / 账号", "Provider / account"),
-            sources,
-            source_choice.clone(),
-            window,
+        let add = self.agent_button(
+            format!("add-model-{agent}"),
+            locale.text("＋ 添加模型", "+ Add model").into(),
+            false,
+            move |s, _| s.add_model(agent, protocol, None),
             cx,
         );
-        let model_title = locale.text("主模型", "Main model");
-        let model = if native {
-            self.inactive_field(model_title, label)
-        } else {
-            self.agent_picker(
-                Field::Model,
-                model_title,
-                model_choices,
-                current["target"].clone(),
+        let title = heading(
+            locale.text("模型分配", "Model allocation"),
+            locale.text(
+                "保存后，底栏只列出这里的模型。默认模型只用于新会话。",
+                "Only saved models appear in the footer. The default applies to new sessions.",
+            ),
+        );
+        body = body.child(group().justify_between().child(title).child(add));
+        let mut allocation = claude_role_assignments::allocation_card(&self.skin)
+            .py(px(12.))
+            .gap(px(12.))
+            .debug_selector(|| "agent-allocation".into());
+        let eligible_endpoint = |row: &Value| {
+            row["agentCatalogs"][agent]["endpoint"]
+                .as_str()
+                .or_else(|| row["endpoint"].as_str())
+                .is_some_and(matou_native_core::provider_config::codex_compaction_endpoint)
+        };
+        let wide = provider_container_width(f32::from(window.viewport_size().width)) >= 680.;
+        let english = locale == InterfaceLocale::English;
+        let action_width = if english { 148. } else { 120. };
+        let window_width = if english { 130. } else { 112. };
+        let effort_width = if english { 108. } else { 100. };
+        let source_title = locale.text("供应商 / 账号", "Provider / account");
+        let model_title = locale.text("模型", "Model");
+        if wide {
+            let ext = self.skin.settings_ext;
+            let header = row()
+                .debug_selector(|| "allocation-table-header".into())
+                .relative()
+                .when(self.skin.is_custom, |bar| {
+                    bar.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(-6.))
+                            .right(px(-6.))
+                            .child(paint_skin_fill(
+                                &self.skin.fills.settings_table_header_bg,
+                                ext.table_header_radius,
+                            )),
+                    )
+                })
+                .py(px(7.))
+                .text_size(px(11.))
+                .font_weight(FontWeight(650.))
+                .text_color(rgba(if self.skin.is_custom {
+                    ext.table_header_text
+                } else {
+                    colors.muted
+                }))
+                .child(div().flex_1().child(source_title))
+                .child(div().flex_1().child(model_title))
+                .child(div().flex_none().w(px(effort_width)).child(reason))
+                .child(div().flex_none().w(px(window_width)).child(window_label))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(action_width))
+                        .child(locale.text("新会话", "New session")),
+                );
+            allocation = allocation.child(header);
+        }
+        let caption = |title: &'static str| if wide { "" } else { title };
+        for (i, current) in rows.iter().enumerate() {
+            self.agents.render_row = i;
+            let key = row_key(agent, i);
+            let source_choice = self.agents.sources.selected(&key, current);
+            if source_choice == source_of(current) {
+                self.agents.sources.0.remove(&key);
+            }
+            let changed_source = self.agents.sources.0.contains_key(&key);
+            staged |= changed_source;
+            if changed_source {
+                if source_choice.is_null() {
+                    pending["rows"][i] = json!({"target":native_target(agent)});
+                } else {
+                    incomplete_source = true;
+                }
+            }
+            let mut sources = vec![(native_source(agent, locale).to_owned(), Value::Null)];
+            let mut model_choices = vec![];
+            let mut capacity = None;
+            let mut source_info = None;
+
+            for row in &primary_sources {
+                let source = row["cli"].as_str().unwrap_or_default();
+                let id = row["id"].as_str().unwrap_or_default();
+                let Some(models) = catalog_models(row, agent, protocol) else {
+                    continue;
+                };
+                let channel = json!({"source":source,"providerId":id});
+                sources.push((channel_name(row, &primary_sources), channel.clone()));
+                if channel != source_choice {
+                    continue;
+                }
+                source_info = Some((
+                    ProviderLogo::new(row),
+                    short_endpoint(
+                        row["agentCatalogs"][agent]["endpoint"]
+                            .as_str()
+                            .or_else(|| row["endpoint"].as_str())
+                            .unwrap_or_default(),
+                    ),
+                ));
+                for item in models {
+                    let target = json!({"source":source,"providerId":id,"model":item["id"]});
+                    if current["target"] == target {
+                        capacity = item["contextWindow"].as_u64();
+                    }
+                    model_choices
+                        .push((item["id"].as_str().unwrap_or_default().to_owned(), target));
+                }
+            }
+            let native = source_choice.is_null();
+            let unavailable_subscription = !changed_source
+                && source_choice["source"] == CODEX_SUBSCRIPTION
+                && capacity.is_none();
+            if unavailable_subscription {
+                incomplete_source = true;
+                if !sources.iter().any(|(_, source)| *source == source_choice) {
+                    sources.push((
+                        locale
+                            .text("ChatGPT · 需重新登录", "ChatGPT · Sign in again")
+                            .into(),
+                        source_choice.clone(),
+                    ));
+                }
+                model_choices.push((
+                    current["target"]["model"]
+                        .as_str()
+                        .unwrap_or("—")
+                        .to_owned(),
+                    current["target"].clone(),
+                ));
+            }
+            let mut src = self.agent_picker(
+                Field::Source,
+                caption(source_title),
+                sources,
+                source_choice.clone(),
                 window,
                 cx,
-            )
-        };
-        let mut pending = current.clone();
-        let mut valid_window = true;
-        let mut allocation = self
-            .model_card()
-            .debug_selector(|| "agent-allocation".into());
-        let (effort, win) = if let Some(limit) = capacity {
-            let opts = levels(&current["target"]["model"]);
-            let effort = if opts.len() == 1 {
-                self.inactive_field(reason, locale.text("模型默认", "Model default"))
-            } else {
-                self.agent_picker(
-                    Field::Effort,
-                    reason,
-                    opts,
-                    current["effort"].clone(),
-                    window,
-                    cx,
-                )
-            };
-            let saved = current["contextWindow"].as_u64();
-            let selected = if self.agents.windows.contains_key(agent) {
-                json!("custom")
-            } else {
-                json!(saved)
-            };
-            let win = if agy && !cfg!(target_os = "macos") {
-                self.inactive_field(window_label, locale.text("暂不支持", "Unavailable"))
-            } else {
-                self.agent_picker(
-                    Field::Window,
-                    window_label,
-                    window_options(agent, limit, saved, locale),
-                    selected,
-                    window,
-                    cx,
-                )
-            };
-            (effort, win)
-        } else {
-            let mut win = self.inactive_field(
-                window_label,
-                if agy && native {
-                    locale.text("由 Google 管理", "Managed by Google")
-                } else {
-                    label
-                },
             );
-            if agy && native {
-                win = win.debug_selector(|| "agy-managed-window".into());
-            }
-            (self.inactive_field(reason, label), win)
-        };
-        let row = || div().flex().gap(px(10.)).w_full();
-        allocation = if agy && f32::from(window.viewport_size().width) <= 910. {
-            allocation
-                .child(row().child(src).child(model))
-                .child(row().child(effort).child(win))
-        } else if agy {
-            allocation.child(
-                row()
-                    .child(src.flex_grow().flex_basis(relative(0.30)))
-                    .child(model.flex_basis(relative(0.25)))
-                    .child(effort.flex_basis(relative(0.17)))
-                    .child(win.flex_basis(relative(0.21))),
-            )
-        } else {
-            allocation
-                .child(row().child(src).child(model).child(effort))
-                .child(row().child(win))
-        };
-        body = body.child(allocation);
-        if !native && capacity.is_none() {
-            body = body.child(locale.text(
-                "请选择该来源的主模型，再保存分配。",
-                "Choose a model from this source before saving.",
-            ));
-        } else if let Some(limit) = capacity.filter(|_| !agy) {
-            if let Some(edit) = self.agents.windows.get(agent) {
-                body = body.child(
+            if !wide && let Some((logo, endpoint)) = source_info {
+                src = src.child(
                     group()
-                        .child(locale.text("自定义窗口（tokens）", "Custom window (tokens)"))
-                        .child(
-                            field_box(edit.input.clone(), colors.line)
-                                .debug_selector(|| "agent-window-input".into()),
-                        )
-                        .child(format!("≤ {}", format_tokens(limit))),
+                        .child(logo.render(16., &self.skin))
+                        .child(div().min_w_0().flex_1().truncate().child(endpoint)),
                 );
-                if let Some(tokens) = edit.tokens(cx).filter(|n| *n <= limit) {
-                    pending["contextWindow"] = json!(tokens);
+            }
+            let model_title = caption(model_title);
+            let window_label = caption(window_label);
+            let reason = caption(reason);
+            let model = if native {
+                self.inactive_field(model_title, label)
+            } else {
+                self.agent_picker(
+                    Field::Model,
+                    model_title,
+                    model_choices,
+                    current["target"].clone(),
+                    window,
+                    cx,
+                )
+            };
+            let (effort, win) = if let Some(limit) = capacity {
+                let opts = targeted_efforts(agent, &current["target"], &primary_sources, locale);
+                let effort = if opts.len() == 1 {
+                    self.inactive_field(reason, locale.text("模型默认", "Model default"))
                 } else {
-                    valid_window = false;
-                    body = body.child(
-                        div()
-                            .debug_selector(|| "agent-window-invalid".into())
-                            .text_color(rgba(EditorColors::new(&self.skin).error_text))
-                            .child(locale.text(
-                                "窗口必须为正数且不超过型号上限。",
-                                "Enter a positive window within model capacity.",
-                            )),
+                    self.agent_picker(
+                        Field::Effort,
+                        reason,
+                        opts,
+                        current["effort"].clone(),
+                        window,
+                        cx,
+                    )
+                };
+                let saved = current["contextWindow"].as_u64();
+                let selected = if self.agents.windows.contains_key(&key) {
+                    json!("custom")
+                } else {
+                    json!(saved)
+                };
+                let win = if agy && !cfg!(target_os = "macos") {
+                    self.inactive_field(window_label, locale.text("暂不支持", "Unavailable"))
+                } else {
+                    self.agent_picker(
+                        Field::Window,
+                        window_label,
+                        window_options(agent, limit, saved, locale),
+                        selected,
+                        window,
+                        cx,
+                    )
+                };
+                (effort, win)
+            } else {
+                let mut win = self.inactive_field(
+                    window_label,
+                    if agy && native {
+                        locale.text("由 Google 管理", "Managed by Google")
+                    } else {
+                        label
+                    },
+                );
+                if agy && native {
+                    win = win.debug_selector(|| "agy-managed-window".into());
+                }
+                (self.inactive_field(reason, label), win)
+            };
+            let tools = self.allocation_actions(agent, &plan, i, cx);
+            let line = row().when(i > 0, |r| {
+                r.pt(px(10.)).border_t_1().border_color(rgba(colors.line))
+            });
+            allocation = if !wide {
+                allocation
+                    .child(line.child(src).child(model))
+                    .child(row().child(effort).child(win).child(tools))
+            } else {
+                allocation.child(
+                    line.child(src)
+                        .child(model)
+                        .child(div().flex_none().w(px(effort_width)).child(effort))
+                        .child(div().flex_none().w(px(window_width)).child(win))
+                        .child(tools.flex_none().w(px(action_width))),
+                )
+            };
+            if unavailable_subscription {
+                allocation = allocation.child(div().debug_selector(||format!("unavailable-codex-row-{i}"))
+                    .text_color(rgba(EditorColors::new(&self.skin).error_text))
+                    .child(locale.text("无法使用这项订阅配置。请重新登录或刷新型号，也可以更换供应商或移除此行。", "Subscription unavailable. Sign in, refresh models, change provider or remove this row.")));
+            } else if !native && capacity.is_none() {
+                allocation = allocation.child(locale.text(
+                    "请选择该来源的主模型，再保存分配。",
+                    "Choose a model from this source before saving.",
+                ));
+            } else if let Some(limit) = capacity.filter(|_| !agy) {
+                if let Some(edit) = self.agents.windows.get(&key) {
+                    allocation = allocation.child(
+                        group()
+                            .child(locale.text("自定义窗口（tokens）", "Custom window (tokens)"))
+                            .child(
+                                field_box(
+                                    edit.input.clone(),
+                                    window,
+                                    &EditorColors::new(&self.skin),
+                                    cx,
+                                )
+                                .debug_selector(|| "agent-window-input".into()),
+                            )
+                            .child(format!("≤ {}", format_tokens(limit))),
                     );
+                    if let Some(tokens) = edit.tokens(cx).filter(|n| *n <= limit) {
+                        pending["rows"][i]["contextWindow"] = json!(tokens);
+                    } else {
+                        valid_window = false;
+                        allocation = allocation.child(
+                            div()
+                                .debug_selector(|| "agent-window-invalid".into())
+                                .text_color(rgba(EditorColors::new(&self.skin).error_text))
+                                .child(locale.text(
+                                    "窗口必须为正数且不超过型号上限。",
+                                    "Enter a positive window within model capacity.",
+                                )),
+                        );
+                    }
                 }
             }
         }
-        let summary = if reset && !agy { &Value::Null } else { &current["compaction"] };
-        let dsh = agent == "dsh" && capacity.is_some();
+        self.agents.render_row = 0;
+        let choice = projected(&pending);
+        let current = &choice;
+        let native = source_of(current).is_null();
+        let provider = primary_sources.iter().find(|p| {
+            p["cli"] == current["target"]["source"] && p["id"] == current["target"]["providerId"]
+        });
+        let capacity = provider
+            .and_then(|p| catalog_models(p, agent, protocol))
+            .and_then(|ms| ms.iter().find(|m| m["id"] == current["target"]["model"]))
+            .is_some();
+        let codex_supports_summary = codex
+            && provider.is_some_and(|p| p["cli"] == CODEX_SUBSCRIPTION || eligible_endpoint(p));
+        let summary = &plan["compaction"];
+        allocation = allocation
+            .child(self.search_row_for_agent(agent, protocol, &plan, !native, &levels, window, cx));
+        body = body.child(allocation);
+        let dsh = agent == "dsh" && capacity;
         let checked = self.providers.dsh_checked.as_ref() == Some(current);
-        let managed_codex = codex_supports_summary && capacity.is_some();
-        let enabled = (agy && cfg!(target_os = "macos") && (capacity.is_some() || native))
+        let managed_codex = codex_supports_summary && capacity;
+        let enabled = (agy && cfg!(target_os = "macos") && (capacity || native))
             || managed_codex
-            || dsh && checked;
-        let manual_only = agy && enabled && !dirty && summary.is_object() && slots["autoCompaction"] != true;
+            || dsh && (checked || summary.is_object());
+        let manual_only = agy
+            && enabled
+            && summary.is_object()
+            && slots["default"]["compaction"] == *summary
+            && slots["autoCompaction"] != true;
         let follow = if agy || codex {
             locale.text("用当前模型", "Current model")
         } else {
             label
         };
-        let mut options = vec![(follow.to_string(), Value::Null)];
+        let mut options = Vec::new();
         let mut models = Vec::new();
         let mut selected = Value::Null;
         let mut selected_name = follow.to_string();
@@ -1560,10 +2096,16 @@ impl SettingsShell {
                 );
             }
         }
+        let enabled = enabled && !options.is_empty();
         let desc = if manual_only {
             locale.text(
                 "当前仅手动压缩。重新保存后，新会话也会在空闲时自动使用下方模型。",
                 "Manual only. Save again to enable automatic compaction when new sessions are idle.",
+            )
+        } else if agy && native && cfg!(target_os = "macos") && options.is_empty() {
+            locale.text(
+                "请先在供应商中配置支持 Gemini 的型号。",
+                "Configure a Gemini model in a provider first.",
             )
         } else if agy && enabled {
             locale.text(
@@ -1591,7 +2133,19 @@ impl SettingsShell {
                 "Native compaction only.",
             )
         };
-        body = body.child(heading(locale.text("对话压缩", "Compaction"), desc).mt(px(9.)));
+        body = body.child(
+            heading(locale.text("对话压缩模型", "Compaction model"), desc)
+                .mt(px(14.))
+                .pt(px(18.))
+                .border_t_1()
+                .border_color(rgba(colors.line)),
+        );
+        // Expanding the independent settings does not choose a provider or authorize delivery.
+        if summary.is_object() || !enabled {
+            self.agents.pending_summary.remove(agent);
+        }
+        let incomplete = self.agents.pending_summary.contains(agent);
+        let custom = summary.is_object() || incomplete;
         let st = if agy || codex {
             locale.text("供应商 / 账号", "Provider / account")
         } else {
@@ -1633,12 +2187,15 @@ impl SettingsShell {
             self.inactive_field(reason, label)
         };
         let mut card = self
-            .model_card()
+            .compaction_card()
             .debug_selector(|| "agent-summary".into())
-            .child(row().child(source).child(sm).child(effort));
-        if dsh && !checked {
+            .child(self.compaction_modes(custom, enabled, self.busy(), cx))
+            .when(custom, |card| {
+                card.child(row().child(source).child(sm).child(effort))
+            });
+        if dsh && !checked && !summary.is_object() {
             let choice = current.clone();
-            let mut controls = group().child(
+            let controls = group().child(
                 self.agent_button(
                     "check-dsh-summary".into(),
                     locale
@@ -1649,24 +2206,24 @@ impl SettingsShell {
                     cx,
                 ),
             );
-            if summary.is_object() {
-                let mut clear = current.clone();
-                clear["compaction"] = Value::Null;
-                controls = controls.child(self.agent_button(
-                    "dsh-summary-native".into(),
-                    label.into(),
-                    false,
-                    move |this, _| {
-                        this.providers
-                            .edit_choice(locale, "dsh", true, clear.clone())
-                    },
-                    cx,
-                ));
-            }
             card = card.child(controls);
         }
-        body=body.child(card).child(div().text_size(px(11.)).text_color(rgba(colors.muted)).child(locale.text("保存后，自动和手动压缩都会将对话历史交给所选供应商，可能包含工具记录和附件并产生费用。未发送的草稿不会发出。","Saving authorizes manual and automatic compaction to send history, including tool records and attachments, to the selected provider. Charges may apply. Unsent drafts stay local.")));
-        let changed = dirty || staged || !valid_window || pending != *current;
+        let consent = locale.text(
+            "保存后，自动和手动压缩都会将对话历史交给所选供应商，可能包含工具记录和附件并产生费用。未发送的草稿不会发出。",
+            "Saving authorizes manual and automatic compaction to send history, including tool records and attachments, to the selected provider. Charges may apply. Unsent drafts stay local.",
+        );
+        body = body.child(card).child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgba(colors.muted))
+                .child(consent),
+        );
+        let changed = incomplete
+            || dirty
+            || staged
+            || !valid_window
+            || pending != plan
+            || self.agents.windows.keys().any(|k| belongs(k, agent));
         let status = if self.providers.saving() {
             locale.text("正在保存…", "Saving…")
         } else if changed {
@@ -1674,80 +2231,95 @@ impl SettingsShell {
         } else {
             locale.text("已保存", "Saved")
         };
-        let mut actions = group().child(
-            div()
-                .text_size(px(11.))
-                .text_color(rgba(colors.muted))
-                .flex_1()
-                .child(format!(
-                    "{name} · {status} · {}",
-                    locale.text("仅新会话生效", "New sessions only")
-                )),
-        );
+        let status = div()
+            .text_size(px(11.))
+            .text_color(rgba(colors.muted))
+            .child(format!(
+                "{name} · {status} · {}",
+                locale.text("仅新会话生效", "New sessions only")
+            ));
+        let mut actions = group().gap(px(10.));
         let discard = locale.text("放弃修改", "Discard");
         let save = if manual_only {
             locale.text("保存并启用自动压缩", "Save and enable auto-compaction")
         } else {
             locale.text("保存分配", "Save allocation")
         };
-        let disabled = |label: &'static str| {
-            div()
-                .px(px(10.))
-                .py(px(6.))
-                .border_1()
-                .rounded(px(6.))
-                .border_color(rgba(colors.line))
-                .opacity(0.55)
-                .text_color(rgba(colors.muted))
-                .child(label)
-        };
-        actions = if changed {
-            actions.child(self.agent_button(
-                format!("discard-{agent}"),
-                discard.into(),
-                false,
-                move |this, _| {
-                    this.agents.sources.0.remove(agent);
-                    this.agents.windows.remove(agent);
-                    if dirty {
-                        this.providers.edit_choice(locale, agent, true, Value::Null);
-                    }
-                },
-                cx,
-            ))
-        } else {
-            actions.child(disabled(discard))
-        };
-        actions = if reset || manual_only
-            || (changed
-                && valid_window
-                && (capacity.is_some() || (agent == "antigravity" && source_choice.is_null())))
-        {
-            let choice = if reset && agent == "antigravity" && pending["compaction"].is_object() {
-                native_summary(&pending)
-            } else if reset {
-                Value::Null
+        let compatible =
+            !(native && (plan["webSearch"].is_object() || (!agy && summary.is_object())));
+        let unique = pending["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .all(|(i, r)| {
+                !pending["rows"].as_array().unwrap()[..i]
+                    .iter()
+                    .any(|p| p["target"] == r["target"])
+            });
+        if !unique || !compatible {
+            body = body.child(if !unique {
+                locale.text("同一供应商下的型号重复。", "Duplicate model.")
             } else {
-                pending
-            };
-            actions.child(self.agent_button(
-                format!("save-{agent}"),
-                save.into(),
-                true,
-                move |this, _| {
-                    if reset {
-                        this.agents.windows.remove(agent);
-                    }
-                    this.providers
-                        .edit_choice(locale, agent, false, choice.clone());
-                },
+                locale.text(
+                    "请先恢复原生搜索和受支持的压缩方式。",
+                    "Restore native search and supported compaction first.",
+                )
+            });
+        }
+        let can_save = !incomplete
+            && !incomplete_source
+            && compatible
+            && unique
+            && valid_window
+            && (manual_only || changed);
+        let choice = pending;
+        let palette = claude_role_assignments::AssignmentColors::new(&self.skin);
+        let busy = self.busy() || self.providers.is_reading();
+        for (key, label, primary, enabled) in [
+            (format!("discard-{agent}"), discard, false, changed),
+            (format!("save-{agent}"), save, true, can_save),
+        ] {
+            let focus = self
+                .agents
+                .buttons
+                .entry(key.clone())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                .clone();
+            let choice = choice.clone();
+            actions = actions.child(claude_role_assignments::assignment_action_button(
+                key,
+                label,
+                primary,
+                enabled && !busy,
+                focus,
+                self.keyboard_focus,
+                &palette,
+                &self.skin,
                 cx,
-            ))
-        } else {
-            actions.child(disabled(save))
-        };
-        *bar = Some(actions);
-        body
+                move |this, _, cx| {
+                    if primary {
+                        this.providers
+                            .edit_allocation(locale, agent, false, Some(choice.clone()));
+                    } else {
+                        this.agents.pending_summary.remove(agent);
+                        if dirty {
+                            this.providers.edit_allocation(locale, agent, true, None);
+                        }
+                    }
+                    if !primary {
+                        this.agents.windows.retain(|k, _| !belongs(k, agent));
+                        this.agents.sources.0.retain(|k, _| !belongs(k, agent));
+                    }
+                    cx.notify();
+                },
+            ));
+        }
+        body.child(
+            actions
+                .child(status)
+                .debug_selector(|| "agent-actions".into()),
+        )
     }
 
     pub(super) fn inactive_field(&self, title: &'static str, label: &str) -> Div {
@@ -1760,20 +2332,15 @@ impl SettingsShell {
             .gap(px(5.))
             .text_size(px(11.))
             .text_color(rgba(p.muted))
-            .child(title)
+            .when(!title.is_empty(), |field| field.child(title))
             .child(
-                div()
-                    .h(px(30.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(rgba(p.input_line))
-                    .bg(rgba(p.input_background))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .opacity(0.55)
-                    .child(div().flex_1().truncate().child(label.to_owned()))
-                    .child(icon("chevron-down", 12., p.muted >> 8)),
+                claude_role_assignments::agent_trigger(
+                    format!("inactive-{title}-{label}"),
+                    label.to_owned(),
+                    false,
+                    &self.skin,
+                )
+                .opacity(0.55),
             )
     }
 }
@@ -1787,17 +2354,24 @@ enum Field {
     Window,
     SummarySource,
     SummaryEffort,
+    SearchSource,
+    SearchModel,
+    SearchEffort,
+    AddSource,
+    AddModel,
+    AddEffort,
+    AddWindow,
 }
 
 #[derive(Default)]
-struct SourceDrafts(std::collections::HashMap<&'static str, Value>);
+struct SourceDrafts(HashMap<String, Value>);
 
 impl SourceDrafts {
-    fn select(&mut self, agent: &'static str, value: Value, current: &Value) {
+    fn select(&mut self, agent: &str, value: Value, current: &Value) {
         if source_of(current) == value {
             self.0.remove(agent);
         } else {
-            self.0.insert(agent, value);
+            self.0.insert(agent.into(), value);
         }
     }
     fn selected(&self, agent: &str, current: &Value) -> Value {
@@ -1808,13 +2382,14 @@ impl SourceDrafts {
     }
 }
 
-fn native_summary(current: &Value) -> Value {
-    json!({"target":{"source":"agy-native","providerId":"","model":""},"compaction":current["compaction"],"compactionEffort":current["compactionEffort"]})
-}
-
 fn source_of(choice: &Value) -> Value {
     let target = &choice["target"];
-    if target.is_object() && target["source"] != "agy-native" {
+    if target.is_object()
+        && !matches!(
+            target["source"].as_str(),
+            Some("agy-native" | "dsh-native" | "codex-native")
+        )
+    {
         json!({"source":target["source"],"providerId":target["providerId"]})
     } else {
         Value::Null
@@ -1822,6 +2397,15 @@ fn source_of(choice: &Value) -> Value {
 }
 
 impl SettingsShell {
+    pub(super) fn dismiss_model_dialog(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.agents.model_dialog.take().is_some() {
+            self.agents.error = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
     pub(super) fn close_agent_picker(&mut self, cx: &mut Context<Self>) -> bool {
         if self.agents.picker.take().is_none() {
             return false;
@@ -1830,68 +2414,55 @@ impl SettingsShell {
         true
     }
 
-    pub(super) fn claude_window_picker(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let title = self.locale.text("上下文窗口", "Context window");
-        let options: Vec<_> = self
-            .providers
-            .providers()
-            .iter()
-            .filter(|p| p.get("sharedProviderId").is_none() && p["cli"] != "codex")
-            .map(|p| {
-                let label = provider_window_badge_label(
-                    p,
-                    self.assignments.native_catalog_models(),
-                    self.locale,
-                );
-                (
-                    format!("{} · {label}", p["name"].as_str().unwrap_or("—")),
-                    p["id"].clone(),
-                )
-            })
-            .collect();
-        if options.is_empty() {
-            return self.inactive_field(title, self.locale.text("由型号决定", "Model default"));
+    pub(super) fn select_agent_compaction(
+        &mut self,
+        custom: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = TABS[self.agents.tab].0;
+        self.close_agent_picker(cx);
+        if custom {
+            self.agents.pending_summary.insert(agent);
+        } else if !self.agents.pending_summary.remove(agent) {
+            self.choose_agent_option(Field::SummarySource, Value::Null, window, cx);
         }
-        self.agent_picker(Field::Window, title, options, Value::Null, window, cx)
+        cx.notify();
     }
 
     fn choose_agent_option(
         &mut self,
         field: Field,
         value: Value,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let i = self.agents.picker.map_or(0, |(_, _, row)| row);
         self.close_agent_picker(cx);
-        if self.busy() || self.providers.loading() {
+        if self.busy() || self.providers.is_reading() {
             return;
         }
         let agent = TABS[self.agents.tab].0;
         if agent == "claude-code" {
-            if field == Field::Window
-                && let Some(row) = self
-                    .providers
-                    .providers()
-                    .iter()
-                    .find(|p| p["id"] == value)
-                    .cloned()
-            {
-                let opener =
-                    self.agents.buttons[&format!("agent-select-0-{}", field as usize)].clone();
-                self.open_edit_editor(row, opener, window, cx);
-            }
             return;
         }
-        let slots = &self.providers.agents[agent];
-        let current = &slots[if slots["draft"].is_object() {
-            "draft"
-        } else {
-            "default"
-        }];
+        if let Some(ModelDialog::Add(r, _)) = &mut self.agents.model_dialog {
+            match field {
+                Field::AddSource | Field::AddModel => *r = value,
+                Field::AddWindow => r["contextWindow"] = value,
+                Field::AddEffort => r["effort"] = value,
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
+        let mut plan = allocation_for(agent, &self.providers.agents[agent]);
+        let key = row_key(agent, i);
+        let current = &plan["rows"][i];
         self.agents.error = None;
         if field == Field::Window {
             if value == "custom" {
-                self.agents.windows.entry(agent).or_insert_with(|| {
+                self.agents.windows.entry(key).or_insert_with(|| {
                     let input = input_entity(
                         current["contextWindow"]
                             .as_u64()
@@ -1909,81 +2480,54 @@ impl SettingsShell {
                 });
                 return;
             }
-            self.agents.windows.remove(agent);
-        }
-        let mut draft = if agent == "antigravity"
-            && self.agents.sources.selected(agent, current).is_null()
-            && matches!(
-                field,
-                Field::Summary | Field::SummarySource | Field::SummaryEffort
-            ) {
-            native_summary(current)
-        } else {
-            current.clone()
-        };
-        if agent == "antigravity" && field == Field::Model && value != current["target"] {
-            draft["contextWindow"] = Value::Null;
-        }
-        if matches!(field, Field::Summary | Field::SummarySource) {
-            draft["compactionEffort"] = Value::Null;
-        }
-        if field == Field::Model && value != current["target"] {
-            draft["effort"] = Value::Null;
-        }
-        if field == Field::Model
-            && let Some(edit) = self.agents.windows.get(agent)
-        {
-            let Some(n) = edit.tokens(cx) else {
-                self.agents.error = Some(self.locale.text(
-                    "请先填写有效窗口，或放弃修改。",
-                    "Enter a valid window or discard changes first.",
-                ));
-                return;
-            };
-            draft["contextWindow"] = json!(n);
-        }
-        if field == Field::Model
-            && let Some(n) = draft["contextWindow"].as_u64()
-        {
-            let limit = self
-                .providers
-                .shared
-                .iter()
-                .find(|row| row["cli"] == value["source"] && row["id"] == value["providerId"])
-                .and_then(|row| row["agentCatalogs"][agent]["models"].as_array())
-                .and_then(|models| models.iter().find(|m| m["id"] == value["model"]))
-                .and_then(|m| m["contextWindow"].as_u64());
-            if limit.is_some_and(|limit| n > limit) {
-                self.agents.error=Some(self.locale.text("原窗口超过所选型号的上限。请先在原型号下调小窗口，再选择新型号。","The existing window exceeds the new model limit. Reduce it on the original model first."));
-                return;
-            }
+            self.agents.windows.remove(&key);
         }
         if field == Field::Source {
-            self.agents.sources.select(agent, value, current);
+            self.agents.sources.select(&key, value, current);
+            cx.notify();
             return;
         }
-        let key = match field {
-            Field::Window => "contextWindow",
-            Field::Model => "target",
-            Field::Effort => "effort",
-            Field::Summary | Field::SummarySource => "compaction",
-            Field::SummaryEffort => "compactionEffort",
-            Field::Source => unreachable!(),
-        };
-        if draft[key] == value {
-            return;
+        if matches!(
+            field,
+            Field::Summary
+                | Field::SummarySource
+                | Field::SummaryEffort
+                | Field::SearchSource
+                | Field::SearchModel
+                | Field::SearchEffort
+        ) {
+            let (route, effort) = if matches!(
+                field,
+                Field::SearchSource | Field::SearchModel | Field::SearchEffort
+            ) {
+                ("webSearch", "webSearchEffort")
+            } else {
+                ("compaction", "compactionEffort")
+            };
+            if matches!(field, Field::SummaryEffort | Field::SearchEffort) {
+                plan[effort] = value;
+            } else if plan[route] != value {
+                plan[route] = value;
+                plan[effort] = Value::Null;
+            } else {
+                return;
+            }
+        } else {
+            let r = &mut plan["rows"][i];
+            match field {
+                Field::Model => {
+                    if r["target"] == value {
+                        return;
+                    }
+                    *r = json!({"target":value});
+                    self.agents.windows.remove(&key);
+                }
+                Field::Effort => r["effort"] = value,
+                Field::Window => r["contextWindow"] = value,
+                _ => unreachable!(),
+            }
         }
-        if agent == "antigravity"
-            && field == Field::Model
-            && matou_native_core::provider_config::antigravity_efforts(
-                value["model"].as_str().unwrap_or_default(),
-            )
-            .is_empty()
-        {
-            draft["effort"] = Value::Null;
-        }
-        draft[key] = value;
-        self.providers.edit_choice(self.locale, agent, true, draft);
+        self.stage_plan(agent, plan);
     }
 
     fn agent_picker(
@@ -1996,7 +2540,8 @@ impl SettingsShell {
         cx: &mut Context<Self>,
     ) -> Div {
         let colors = EditorColors::new(&self.skin);
-        let index = field as usize;
+        let row = self.agents.render_row;
+        let index = field as usize + row * 16;
         let key = format!("agent-select-{}-{index}", self.agents.tab);
         let focus = self
             .agents
@@ -2008,59 +2553,30 @@ impl SettingsShell {
         let active = self
             .agents
             .picker
-            .filter(|(f, _)| *f == field)
-            .map(|(_, i)| i);
-        let label = current.map(|i| options[i].0.clone()).unwrap_or_else(|| {
-            if self.agents.tab == 0 {
-                self.locale
-                    .text("按通道设置", "Configure by provider")
-                    .into()
-            } else {
-                self.locale.text("请选择", "Select").into()
-            }
-        });
+            .filter(|(f, _, r)| *f == field && *r == row)
+            .map(|(_, i, _)| i);
+        let label = current
+            .map(|i| options[i].0.clone())
+            .unwrap_or_else(|| self.locale.text("请选择", "Select").into());
         let bounds = self.agents.bounds.clone();
-        let mut trigger = div()
-            .debug_selector(|| key.clone())
-            .id(SharedString::from(key))
-            .relative()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(30.))
-            .px(px(9.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(rgba(
-                if active.is_some() || (self.keyboard_focus && focus.is_focused(window)) {
-                    colors.focus
-                } else {
-                    colors.input_line
+        let mut trigger = claude_role_assignments::agent_trigger(
+            key,
+            label,
+            active.is_some() || focus.is_focused(window),
+            &self.skin,
+        )
+        .relative()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |painted, _, _, _| {
+                    bounds.borrow_mut().insert(index, painted);
                 },
-            ))
-            .bg(rgba(colors.input_background))
-            .text_color(rgba(colors.label))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label),
             )
-            .child(icon("chevron-down", 12., colors.muted >> 8))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |painted, _, _, _| {
-                        bounds.borrow_mut()[index] = Some(painted);
-                    },
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            );
+            .absolute()
+            .inset_0()
+            .size_full(),
+        );
         let mut container = div()
             .min_w_0()
             .text_size(px(11.))
@@ -2069,8 +2585,8 @@ impl SettingsShell {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .child(title);
-        if self.busy() || self.providers.loading() || options.is_empty() {
+            .when(!title.is_empty(), |field| field.child(title));
+        if self.busy() || self.providers.is_reading() || options.is_empty() {
             return container.child(trigger.opacity(0.6));
         }
         let len = options.len();
@@ -2078,7 +2594,7 @@ impl SettingsShell {
         let mouse_focus = focus.clone();
         let open = move |this: &mut Self, cx: &mut Context<Self>| {
             let i = current.unwrap_or(0);
-            this.agents.picker = Some((field, i));
+            this.agents.picker = Some((field, i, row));
             this.agents.scroll.scroll_to_item(i);
             cx.notify();
         };
@@ -2105,7 +2621,11 @@ impl SettingsShell {
                     return;
                 }
                 cx.stop_propagation();
-                let Some((_, i)) = this.agents.picker.filter(|(f, _)| *f == field) else {
+                let Some((_, i, _)) = this
+                    .agents
+                    .picker
+                    .filter(|(f, _, r)| *f == field && *r == row)
+                else {
                     open(this, cx);
                     return;
                 };
@@ -2119,13 +2639,15 @@ impl SettingsShell {
                     } else {
                         (i + 1) % len
                     };
-                    this.agents.picker = Some((field, next));
+                    this.agents.picker = Some((field, next, row));
                     this.agents.scroll.scroll_to_item(next);
                     cx.notify();
                 }
             }));
         container = container.child(trigger);
-        let (Some(active), Some(bounds)) = (active, self.agents.bounds.borrow()[index]) else {
+        let (Some(active), Some(bounds)) =
+            (active, self.agents.bounds.borrow().get(&index).copied())
+        else {
             return container;
         };
         let viewport = window.viewport_size();
@@ -2345,7 +2867,10 @@ mod tests {
             reply(cx, save_id(), ProviderSettingsResult::Provider(row));
             assert_eq!(geometry(cx), before);
             let toast = cx.debug_bounds("agent-success-toast").unwrap();
-            assert!(toast.bottom() < before[5].top());
+            assert!(
+                toast.top() >= px(0.) && toast.bottom() < before[0].top(),
+                "{toast:?} {before:?}"
+            );
             reply(cx, load_id(), ProviderSettingsResult::Snapshot(state));
             assert_eq!(geometry(cx), before);
         };
@@ -2596,6 +3121,7 @@ mod tests {
         });
         let id = row["id"].as_str().unwrap();
         drain();
+        click(cx, format!("channel-edit-codex-{id}"));
         click(cx, format!("channel-delete-codex-{id}"));
         assert!(drain().is_empty());
         for denied in [true, false] {
@@ -2621,7 +3147,7 @@ mod tests {
                 );
                 cx.update(|_, app| {
                     let shell = view.read(app);
-                    assert!(shell.editor.is_none());
+                    assert_eq!(shell.editor.as_ref().unwrap().draft.id.as_deref(), Some(id));
                     assert!(shell.agents.removal.as_ref().unwrap().error.is_some());
                 });
             } else {
@@ -2665,6 +3191,12 @@ mod tests {
         assert!(!drafts.0.contains_key("codex"));
         assert!(drafts.0.contains_key("dsh"));
     }
+    fn single_choice(plan: &Value) -> matou_native_core::provider_config::AgentChoice {
+        assert_eq!(plan["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["defaultIndex"], 0);
+        serde_json::from_value(super::projected(plan)).unwrap()
+    }
+
     #[test]
     fn managed_neon_offers_only_verified_levels() {
         let mut app = TestAppContext::single();
@@ -2735,16 +3267,18 @@ mod tests {
                 () => {{
                     let sent = drain();
                     let [
-                        Command::SaveAgentChoice {
+                        Command::SaveAgentAllocation {
                             agent,
                             draft: true,
-                            choice: Some(choice),
+                            allocation: Some(plan),
                             request_id,
+                            ..
                         },
                     ] = sent.as_slice()
                     else {
                         panic!("expected draft")
                     };
+                    let choice = &single_choice(plan);
                     assert_eq!(agent, "antigravity");
                     let snapshot = store.edit_agent_choice(agent, true, Some(choice)).unwrap();
                     cx.update(|window, app| {
@@ -2765,8 +3299,10 @@ mod tests {
             }
             click!("agent-choice-4-1");
             receive_draft!();
+            click!("compaction-mode-custom");
+            assert!(drain().is_empty());
             click!("agent-select-1-5");
-            click!("agent-choice-5-1");
+            click!("agent-choice-5-0");
             receive_draft!();
             click!("agent-select-1-6");
             click!("agent-choice-6-1");
@@ -2780,16 +3316,18 @@ mod tests {
         click!("agent-choice-2-2");
         let sent = drain();
         let [
-            Command::SaveAgentChoice {
+            Command::SaveAgentAllocation {
                 agent,
                 draft: true,
-                choice: Some(choice),
+                allocation: Some(plan),
                 request_id,
+                ..
             },
         ] = sent.as_slice()
         else {
             panic!("expected a single Neon draft")
         };
+        let choice = &single_choice(plan);
         assert_eq!(agent, "antigravity");
         assert_eq!(choice.effort.as_deref(), Some("medium"));
         assert_eq!(choice.target.model, "gemini-4-neon");
@@ -2827,19 +3365,20 @@ mod tests {
         click!("save-antigravity");
         let sent = drain();
         let [
-            Command::SaveAgentChoice {
+            Command::SaveAgentAllocation {
                 agent,
                 draft: false,
-                choice: Some(saved),
+                allocation: Some(plan),
                 ..
             },
         ] = sent.as_slice()
         else {
             panic!("expected a single explicit save")
         };
+        let saved = &single_choice(plan);
         assert_eq!(saved, choice);
         let snapshot = store.edit_agent_choice(agent, false, Some(saved)).unwrap();
-        let Command::SaveAgentChoice { request_id, .. } = &sent[0] else {
+        let Command::SaveAgentAllocation { request_id, .. } = &sent[0] else {
             unreachable!()
         };
         cx.update(|window, app| {
@@ -2856,6 +3395,53 @@ mod tests {
             window.refresh();
             window.draw(app).clear();
         });
+        if cfg!(target_os = "macos") {
+            // Simulate an older, manual-only saved record. Rendering it must not opt in.
+            cx.update(|win, app| {
+                view.update(app, |s, _| {
+                    s.providers.agents["antigravity"]["autoCompaction"] = Value::Null;
+                    let row = &s.providers.shared[0];
+                    assert_eq!(s.agent_usage(row), vec!["主模型", "对话压缩"]);
+                    assert_eq!(s.agent_capacity(row), "Gemini · 128K");
+                });
+                win.refresh();
+                win.draw(app).clear();
+            });
+            assert!(drain().is_empty());
+            click!("save-antigravity");
+            let commands = drain();
+            let [
+                Command::SaveAgentAllocation {
+                    draft: false,
+                    request_id,
+                    allocation: Some(plan),
+                    ..
+                },
+            ] = commands.as_slice()
+            else {
+                panic!("expected explicit authorization")
+            };
+            let reconfirmed = &single_choice(plan);
+            assert_eq!(reconfirmed, saved);
+            let snapshot = store
+                .edit_agent_choice(agent, false, Some(reconfirmed))
+                .unwrap();
+            assert_eq!(snapshot["agentSettings"][agent]["autoCompaction"], true);
+            cx.update(|win, app| {
+                view.update(app, |s, cx| {
+                    s.receive(
+                        ProviderSettingsReply {
+                            request_id: *request_id,
+                            result: ProviderSettingsResult::Snapshot(snapshot),
+                        },
+                        win,
+                        cx,
+                    )
+                });
+                win.refresh();
+                win.draw(app).clear();
+            });
+        }
         click!("agent-select-1-0");
         click!("agent-choice-0-0");
         cx.update(|_, app| {
@@ -2879,9 +3465,9 @@ mod tests {
         click!("agent-choice-1-1");
         let edited = drain();
         let [
-            Command::SaveAgentChoice {
+            Command::SaveAgentAllocation {
                 draft: true,
-                choice: Some(other),
+                allocation: Some(plan),
                 request_id: draft_id,
                 ..
             },
@@ -2889,6 +3475,7 @@ mod tests {
         else {
             panic!("expected alternate model draft")
         };
+        let other = &single_choice(plan);
         assert_eq!(other.target.model, "alternate");
         assert_eq!(other.context_window, None);
         assert_eq!(other.compaction, choice.compaction);
@@ -2926,15 +3513,16 @@ mod tests {
             click!("save-antigravity");
             let saved = drain();
             let [
-                Command::SaveAgentChoice {
+                Command::SaveAgentAllocation {
                     draft: false,
-                    choice: Some(native),
+                    allocation: Some(plan),
                     ..
                 },
             ] = saved.as_slice()
             else {
                 panic!("expected native default with summary")
             };
+            let native = &single_choice(plan);
             assert_eq!(native.target.source, "agy-native");
             assert_eq!(native.context_window, None);
             assert_eq!(native.compaction, choice.compaction);
@@ -2949,6 +3537,346 @@ mod tests {
             assert!(store.delete("codex", row["id"].as_str().unwrap()).is_err());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn third_party_presets_do_not_send_other_protocols_to_messages() {
+        let mut app = TestAppContext::single();
+        let (commands, _) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|w, cx| SettingsShell::new(commands, w, cx));
+        cx.update(|w, app| {
+            view.update(app, |s, cx| {
+                for (tab, endpoint) in [
+                    (0, "https://api.deepseek.com/anthropic"),
+                    (1, ""),
+                    (2, ""),
+                    (3, "https://api.deepseek.com/v1"),
+                ] {
+                    s.agents.tab = tab;
+                    s.open_new_editor(w, cx);
+                    s.editor.as_mut().unwrap().selection =
+                        Some(super::PickChoice::Preset("deepseek"));
+                    s.editor_next(w, cx);
+                    let editor = s.editor.as_ref().unwrap();
+                    assert_eq!(editor.working_draft(cx).endpoint, endpoint);
+                    s.close_editor(w, cx);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn new_provider_saves_agent_and_search_models_before_opening_add_dialog() {
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|w, cx| SettingsShell::new(commands, w, cx));
+        let request = drain()
+            .into_iter()
+            .find_map(|c| {
+                if let Command::GetProviderSettings { request_id } = c {
+                    Some(request_id)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        cx.simulate_resize(size(px(1200.), px(950.)));
+        cx.update(|w, app| {
+            view.update(app, |s, cx| {
+                s.agents.tab = 3;
+                s.receive(
+                    ProviderSettingsReply {
+                        request_id: request,
+                        result: ProviderSettingsResult::Snapshot(
+                            json!({"revision":2,"providers":{"claude-code":[],"codex":[]}}),
+                        ),
+                    },
+                    w,
+                    cx,
+                );
+                s.open_new_editor(w, cx);
+                s.editor.as_mut().unwrap().selection = Some(super::PickChoice::Custom);
+                s.editor_next(w, cx);
+            });
+            w.refresh();
+            w.draw(app).clear();
+        });
+        drain();
+        cx.update(|w, app| {
+            view.update(app, |s, cx| {
+                assert!(!s.catalog_dirty(cx));
+                s.agents.new_fields.as_ref().unwrap()[0]
+                    .update(cx, |field, cx| field.replace_document("64000", cx));
+                assert!(s.catalog_dirty(cx));
+                let e = s.editor.as_ref().unwrap();
+                let paths = s.agents.endpoints.as_ref().unwrap();
+                let fields = s.agents.new_fields.as_ref().unwrap();
+                for (input, value) in [
+                    (&e.name, "Example"),
+                    (&e.model, "work"),
+                    (&e.endpoint, "https://example.invalid/v1"),
+                    (&paths[0], "https://example.invalid/work"),
+                    (&paths[1], "https://example.invalid/search"),
+                    (&fields[0], "64000"),
+                    (&fields[1], "find"),
+                    (&fields[2], "32000"),
+                ] {
+                    input.update(cx, |field, cx| field.replace_document(value, cx));
+                }
+                e.key.update(cx, |key, _| key.text = "fixture-only".into());
+                s.editor_save(false, w, cx);
+            });
+        });
+        let sent = drain();
+        let [Command::SaveProvider { request_id, input }] = sent.as_slice() else {
+            panic!("expected a single provider save")
+        };
+        assert_eq!(
+            input["cli"], "codex",
+            "an unconfirmed Messages connection must not enter Claude role menus"
+        );
+        assert_eq!(
+            input["agentCatalogs"],
+            json!({"dsh":{"protocol":"openai-completions","models":[{"id":"work","contextWindow":64000}],"searchModels":[{"id":"find","contextWindow":32000}],"endpoint":"https://example.invalid/work","searchEndpoint":"https://example.invalid/search"}})
+        );
+        let mut result = input.clone();
+        result.as_object_mut().unwrap().remove("apiKey");
+        result["id"] = json!("example");
+        cx.update(|w, app| {
+            view.update(app, |s, cx| {
+                s.receive(
+                    ProviderSettingsReply {
+                        request_id: *request_id,
+                        result: ProviderSettingsResult::Provider(result),
+                    },
+                    w,
+                    cx,
+                );
+                let Some(super::ModelDialog::Add(row, false)) = &s.agents.model_dialog else {
+                    panic!("new connection should open the model dialog")
+                };
+                assert_eq!(row["target"]["model"], "work");
+                assert_eq!(row["target"]["providerId"], "example");
+                assert!(s.editor.is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn managed_subscription_from_directory_is_not_a_shared_api_or_a_native_card() {
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|w, cx| SettingsShell::new(commands, w, cx));
+        let request = drain()
+            .into_iter()
+            .find_map(|c| {
+                if let Command::GetProviderSettings { request_id } = c {
+                    Some(request_id)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let account = json!({"id":"plan1","name":"Work","kind":"subscription","cli":"claude-code","subscription":{"provider":"codex","account":{"status":"ready"},"modelMetadata":[{"id":"gpt-demo","contextWindow":256000,"supportedEfforts":["high"]},{"id":"gpt-image-1","contextWindow":100000}]}});
+        let snapshot = json!({"revision":4,"providers":{"claude-code":[account],"codex":[]}});
+        cx.simulate_resize(size(px(1200.), px(1150.)));
+        cx.update(|w, app| {
+            view.update(app, |s, cx| {
+                s.agents.tab = 2;
+                s.receive(
+                    ProviderSettingsReply {
+                        request_id: request,
+                        result: ProviderSettingsResult::Snapshot(snapshot),
+                    },
+                    w,
+                    cx,
+                );
+                assert!(s.providers.shared.is_empty());
+                s.add_model("codex", "openai-responses", None);
+                assert!(s.agents.model_dialog.is_some());
+            });
+            w.refresh();
+            w.draw(app).clear();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(
+            super::SETTINGS_ANIMATION_MS + 10,
+        ));
+        cx.update(|w, app| {
+            w.refresh();
+            w.draw(app).clear();
+        });
+        drain();
+        for key in [
+            "agent-select-2-12",
+            "agent-choice-12-1",
+            "new-default",
+            "model-confirm",
+        ] {
+            let bounds = cx.debug_bounds(key).expect(key);
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.update(|w, app| {
+                w.refresh();
+                w.draw(app).clear();
+            });
+            if key == "agent-select-2-12" {
+                assert!(cx.debug_bounds("agent-choice-12-2").is_none());
+            }
+        }
+        let sent = drain();
+        let [
+            Command::SaveAgentAllocation {
+                allocation: Some(plan),
+                draft: true,
+                revision: 4,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("Expected a Codex draft")
+        };
+        assert_eq!(plan["defaultIndex"], 1);
+        assert_eq!(
+            plan["rows"][1]["target"],
+            json!({"source":"codex-subscription","providerId":"plan1","model":"gpt-demo"})
+        );
+        assert_eq!(plan["rows"][1]["effort"], "high");
+        let [Command::SaveAgentAllocation { request_id, .. }] = sent.as_slice() else {
+            unreachable!()
+        };
+        cx.update(|w,app|{
+            view.update(app,|s,cx|{
+                let mut snapshot = json!({"revision":5,"agentSettings":{"codex":{"allocationDraft":plan}},"providers":{"claude-code":[account],"codex":[]}});
+                snapshot["providers"]["claude-code"][0]["subscription"]["account"]["status"]=json!("needs-sign-in");
+                s.receive(ProviderSettingsReply{request_id:*request_id,result:ProviderSettingsResult::Snapshot(snapshot)},w,cx);
+            });w.refresh();w.draw(app).clear();
+        });
+        assert!(cx.debug_bounds("unavailable-codex-row-1").is_some());
+        assert!(cx.debug_bounds("agent-select-2-16").is_some());
+    }
+
+    #[test]
+    fn add_confirm_search_and_remove_use_one_revisioned_allocation() {
+        let mut app = TestAppContext::single();
+        let (commands, drain) = RuntimeCommands::recording_for_test();
+        let (view, cx) = app.add_window_view(|w, cx| SettingsShell::new(commands, w, cx));
+        let request = drain()
+            .into_iter()
+            .find_map(|c| {
+                if let Command::GetProviderSettings { request_id } = c {
+                    Some(request_id)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        cx.simulate_resize(size(px(1200.), px(1150.)));
+        let mut snapshot = json!({"revision":5,"providers":{"claude-code":[],"codex":[{"cli":"codex","id":"gateway","name":"Local","endpoint":"http://127.0.0.1:19876","agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":"first","contextWindow":8192},{"id":"second","contextWindow":16384}],"searchModels":[{"id":"search","contextWindow":1000}]}}}]}});
+        macro_rules! receive {
+            ($id:expr) => {{
+                cx.update(|w, app| {
+                    view.update(app, |s, cx| {
+                        s.agents.tab = 2;
+                        s.receive(
+                            ProviderSettingsReply {
+                                request_id: $id,
+                                result: ProviderSettingsResult::Snapshot(snapshot.clone()),
+                            },
+                            w,
+                            cx,
+                        );
+                    });
+                    w.refresh();
+                    w.draw(app).clear();
+                });
+            }};
+        }
+        receive!(request);
+        std::thread::sleep(std::time::Duration::from_millis(
+            super::SETTINGS_ANIMATION_MS + 10,
+        ));
+        cx.update(|w, app| {
+            w.refresh();
+            w.draw(app).clear();
+        });
+        drain();
+        macro_rules! click {
+            ($id:literal) => {{
+                let rect = cx.debug_bounds($id).expect($id);
+                cx.simulate_click(rect.center(), Modifiers::none());
+                cx.update(|w, app| {
+                    w.refresh();
+                    w.draw(app).clear();
+                });
+            }};
+        }
+        macro_rules! draft {
+            () => {{
+                let sent = drain();
+                let [
+                    Command::SaveAgentAllocation {
+                        request_id,
+                        agent,
+                        draft: true,
+                        revision,
+                        allocation: Some(a),
+                    },
+                ] = sent.as_slice()
+                else {
+                    panic!("expected a single draft")
+                };
+                assert_eq!(agent, "codex");
+                assert_eq!(snapshot["revision"], *revision);
+                snapshot["revision"] = json!(revision + 1);
+                snapshot["agentSettings"]["codex"]["allocationDraft"] = a.clone();
+                receive!(*request_id);
+                a.clone()
+            }};
+        }
+        click!("add-model-codex");
+        click!("agent-select-2-11");
+        click!("agent-choice-11-1");
+        click!("new-default");
+        assert!(drain().is_empty());
+        click!("model-confirm");
+        let a = draft!();
+        assert_eq!(a["defaultIndex"], 1);
+        assert_eq!(a["rows"][1]["target"]["model"], "second");
+        click!("agent-select-2-7");
+        click!("agent-choice-7-1");
+        let b = draft!();
+        assert_eq!(b["webSearch"]["model"], "search");
+        assert_eq!(b["rows"], a["rows"]);
+        click!("add-model-codex");
+        click!("model-confirm");
+        let c = draft!();
+        assert_eq!(c["rows"][2]["target"]["model"], "first");
+        assert!(cx.debug_bounds("allocation-table-header").is_some());
+        for (first, second) in [
+            ("agent-select-2-16", "agent-select-2-32"),
+            ("agent-select-2-20", "agent-select-2-36"),
+        ] {
+            let a = cx.debug_bounds(first).unwrap();
+            let b = cx.debug_bounds(second).unwrap();
+            assert!(a.size.width >= px(90.), "collapsed model field: {a:?}");
+            assert_eq!(a.left(), b.left());
+            assert_eq!(a.size.width, b.size.width);
+        }
+        click!("remove-codex-2");
+        click!("model-cancel");
+        assert!(drain().is_empty());
+        click!("remove-codex-2");
+        click!("model-confirm");
+        assert_eq!(draft!(), b);
+        click!("discard-codex");
+        assert!(matches!(
+            drain().as_slice(),
+            [Command::SaveAgentAllocation {
+                allocation: None,
+                draft: true,
+                revision: 9,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -3057,7 +3985,10 @@ mod tests {
             "agent-tab-dsh",
         ] {
             let rect = cx.debug_bounds(tab).expect(tab);
-            assert!(rect.size.width > px(100.));
+            assert!(
+                rect.size.width >= px(42.) && rect.size.height >= px(26.),
+                "{rect:?}"
+            );
             assert_eq!(
                 rect.top(),
                 cx.debug_bounds("agent-tab-codex").unwrap().top()
@@ -3072,12 +4003,6 @@ mod tests {
                 s.set_claude_account_label(None);
             })
         });
-        let order =
-            ["tier-0", "tier-2", "tier-3", "tier-1"].map(|key| cx.debug_bounds(key).unwrap());
-        for pair in order.windows(2) {
-            let pitch = pair[1].top() - pair[0].top();
-            assert!((px(42.)..=px(44.)).contains(&pitch), "{order:?}");
-        }
         let inspect = |cx: &mut gpui::VisualTestContext| {
             super::super::probe_provider_editor(|| {
                 cx.update(|window, app| {
@@ -3095,143 +4020,182 @@ mod tests {
             let target = cx.debug_bounds(tab).unwrap();
             cx.simulate_click(target.center(), Modifiers::none());
             inspect(cx);
-            for (selector, action) in [
-                ("settings-add-provider", "添加供应商"),
-                ("channel-edit-codex-gateway", "保存更改"),
-            ] {
-                let target = cx.debug_bounds(selector).unwrap();
-                cx.simulate_click(target.center(), Modifiers::none());
-                let form = inspect(cx);
-                let panel = cx.debug_bounds("provider-setup-panel").unwrap();
-                assert_eq!(panel.size.width, px(452.));
-                assert_eq!(form.labels["save"], action);
-                assert_eq!(form.labels["cancel"], "取消");
-                assert!(!form.labels.contains_key("add-all"));
-                assert!(!form.labels.contains_key("delete"));
-                assert!(!form.labels.contains_key("context"));
-                assert!(form.bounds["cancel"].right() < form.bounds["save"].left());
-                if selector == "settings-add-provider" {
-                    assert!(panel.size.height < px(580.), "{tab}: {panel:?}");
-                    let advanced = form.bounds["recommendations"];
-                    assert!(advanced.bottom() < form.bounds["cancel"].top());
-                    cx.simulate_click(advanced.center(), Modifiers::none());
-                    let expanded = inspect(cx);
-                    assert_eq!(expanded.context_mode.as_deref(), Some("default"));
-                    cx.update(|_, app| {
-                        view.read(app)
-                            .editor
-                            .as_ref()
-                            .unwrap()
-                            .body_scroll
-                            .scroll_to_bottom()
-                    });
-                    let picker = inspect(cx);
-                    let choice = picker.bounds["context-512k"].center();
-                    assert!(choice.y < picker.bounds["cancel"].top());
-                    cx.simulate_click(choice, Modifiers::none());
-                    assert_eq!(inspect(cx).context_mode.as_deref(), Some("512k"));
-                    let toggle = inspect(cx).bounds["recommendations"].center();
-                    cx.simulate_click(toggle, Modifiers::none());
-                    assert!(!inspect(cx).labels.contains_key("context"));
-                    let toggle = inspect(cx).bounds["recommendations"].center();
-                    cx.simulate_click(toggle, Modifiers::none());
-                    let reopened = inspect(cx);
-                    assert_eq!(reopened.context_mode.as_deref(), Some("512k"));
-                    cx.update(|_, app| {
-                        view.read(app)
-                            .editor
-                            .as_ref()
-                            .unwrap()
-                            .body_scroll
-                            .scroll_to_bottom()
-                    });
-                    let picker = inspect(cx);
-                    cx.simulate_click(picker.bounds["context-default"].center(), Modifiers::none());
-                    assert_eq!(inspect(cx).context_mode.as_deref(), Some("default"));
-                    cx.simulate_click(picker.bounds["recommendations"].center(), Modifiers::none());
-                    assert!(!inspect(cx).labels.contains_key("context"));
+            click!("settings-add-provider");
+            let picker = inspect(cx);
+            assert_eq!(picker.labels["title"], "添加供应商");
+            assert_eq!(
+                cx.debug_bounds("provider-setup-panel").unwrap().size.width,
+                px(520.)
+            );
+            cx.update(|window, app| {
+                view.update(app, |s, cx| {
+                    let editor = s.editor.as_mut().unwrap();
+                    assert!(editor.step == super::EditorStep::Pick);
+                    editor.selection = Some(super::PickChoice::Custom);
+                    s.editor_next(window, cx);
+                })
+            });
+            let form = inspect(cx);
+            assert_eq!(
+                form.labels["save"],
+                if tab == "agent-tab-claude-code" {
+                    "仅保存"
                 } else {
-                    assert!(!form.labels.contains_key("codex-effort"));
-                    cx.simulate_click(form.bounds["recommendations"].center(), Modifiers::none());
-                    assert!(inspect(cx).labels.contains_key("codex-effort"));
+                    "保存并添加模型"
                 }
-                let cancel = inspect(cx).bounds["cancel"];
-                cx.simulate_click(cancel.center(), Modifiers::none());
-                inspect(cx);
-                cx.update(|_, app| assert!(view.read(app).editor.is_none()));
-                assert!(drain().is_empty());
+            );
+            assert_eq!(
+                form.labels["protocol"],
+                super::PROTOCOL_LABELS[cx.update(|_, app| view.read(app).agents.tab)]
+            );
+            assert!(!form.labels.contains_key("delete"));
+            let claude = tab == "agent-tab-claude-code";
+            assert_eq!(form.labels.contains_key("add-all"), claude);
+            if claude {
+                assert!(form.bounds["save"].right() < form.bounds["add-all"].left());
+                assert_eq!(form.context_mode.as_deref(), Some("default"));
+                cx.update(|_, app| {
+                    view.read(app)
+                        .editor
+                        .as_ref()
+                        .unwrap()
+                        .body_scroll
+                        .scroll_to_bottom()
+                });
+                let picker = inspect(cx);
+                assert!(picker.bounds["context-512k"].bottom() < picker.bounds["save"].top());
+                cx.simulate_click(picker.bounds["context-512k"].center(), Modifiers::none());
+                assert_eq!(inspect(cx).context_mode.as_deref(), Some("512k"));
+                for _ in 0..2 {
+                    cx.update(|_, app| {
+                        view.read(app)
+                            .editor
+                            .as_ref()
+                            .unwrap()
+                            .body_scroll
+                            .scroll_to_bottom()
+                    });
+                    let toggle = inspect(cx).bounds["recommendations"];
+                    cx.simulate_click(toggle.center(), Modifiers::none());
+                    assert_eq!(inspect(cx).context_mode.as_deref(), Some("512k"));
+                }
+                cx.update(|_, app| {
+                    view.read(app)
+                        .editor
+                        .as_ref()
+                        .unwrap()
+                        .body_scroll
+                        .scroll_to_bottom()
+                });
+                let default = inspect(cx).bounds["context-default"].center();
+                cx.simulate_click(default, Modifiers::none());
+                assert_eq!(inspect(cx).context_mode.as_deref(), Some("default"));
+            } else {
+                assert!(form.context_mode.is_none());
+                assert!(!form.labels.contains_key("recommendations"));
             }
+            click!("provider-setup-back");
+            cx.update(|_, app| {
+                assert!(view.read(app).editor.as_ref().unwrap().step == super::EditorStep::Pick)
+            });
+            click!("provider-setup-close");
+            click!("channel-edit-codex-gateway");
+            let form = inspect(cx);
+            assert_eq!(form.labels["save"], "保存");
+            assert!(form.labels.contains_key("delete"));
+            assert!(form.labels.contains_key("codex-effort"));
+            assert!(!form.labels.contains_key("add-all"));
+            if claude {
+                cx.update(|_, app| {
+                    view.read(app)
+                        .editor
+                        .as_ref()
+                        .unwrap()
+                        .body_scroll
+                        .scroll_to_bottom()
+                });
+                inspect(cx);
+                click!("catalog-toggle");
+                cx.update(|_, app| assert!(view.read(app).agents.catalog_open));
+            }
+            click!("provider-setup-close");
+            cx.update(|_, app| assert!(view.read(app).editor.is_none()));
+            assert!(drain().is_empty());
         }
-        click!("settings-add-provider");
-        cx.update(|window, app| {
-            view.update(app, |s, cx| {
-                let editor = s.editor.as_ref().unwrap();
-                assert!(editor.step == super::EditorStep::Form);
-                assert!(editor.draft.id.is_none());
-                s.editor_go_back(window, cx);
-                assert!(s.editor.as_ref().unwrap().step == super::EditorStep::Pick);
-                s.close_editor(window, cx);
-            })
+        click!("channel-edit-claude-code-anthropic-official");
+        cx.update(|_, app| {
+            view.read(app)
+                .editor
+                .as_ref()
+                .unwrap()
+                .body_scroll
+                .scroll_to_bottom()
         });
-        cx.update(|window, app| {
-            window.refresh();
-            window.draw(app).clear();
-        });
-        click!("all-open");
-        click!("all-cancel");
+        inspect(cx);
+        click!("agent-account");
+        assert!(cx.debug_bounds("manage-claude").is_some());
+        click!("account-close");
+        click!("provider-setup-close");
+        let panel = inspect(cx);
+        assert!(
+            panel
+                .labels
+                .contains_key("provider-window-badge-anthropic-official")
+        );
+        assert!(panel.bounds.contains_key("allocation-collapsed"));
+        assert!(panel.bounds.contains_key("allocation-tier-4"));
+        assert!(!panel.bounds.contains_key("allocation-tier-0"));
+        click!("claude-assignment-expand");
+        let panel = inspect(cx);
+        let tiers = [0, 1, 2, 3, 4].map(|i| panel.bounds[&format!("allocation-tier-{i}")]);
+        for pair in tiers.windows(2) {
+            assert!(
+                pair[0].size.height >= px(58.) && pair[0].bottom() <= pair[1].top(),
+                "{tiers:?}"
+            );
+        }
+        click!("claude-assignment-5-0");
+        assert!(inspect(cx).bounds.contains_key("allocation-menu"));
+        cx.simulate_keystrokes("escape");
+        assert!(!inspect(cx).bounds.contains_key("allocation-menu"));
         assert!(drain().is_empty());
         cx.simulate_resize(size(px(1200.), px(565.)));
-        cx.update(|window, app| {
-            window.refresh();
-            window.draw(app).clear();
-        });
-        let before = cx.debug_bounds("tier-0").unwrap();
-        let bar = cx.debug_bounds("agent-actions").unwrap();
+        let before = inspect(cx).bounds["allocation-tier-0"];
+        let save_before = cx.debug_bounds("claude-assignment-save").unwrap();
         cx.simulate_event(gpui::ScrollWheelEvent {
-            position: point(bar.center().x, bar.top() - px(40.)),
+            position: point(before.center().x, px(440.)),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1500.))),
             ..Default::default()
         });
-        cx.update(|window, app| {
-            window.refresh();
-            window.draw(app).clear();
-        });
-        let after = cx.debug_bounds("tier-0").unwrap();
+        let after = inspect(cx).bounds["allocation-tier-0"];
         assert!(
             after.top() < before.top() - px(50.),
             "{before:?} -> {after:?}"
         );
-        assert_eq!(bar, cx.debug_bounds("agent-actions").unwrap());
-        assert!(cx.debug_bounds("claude-summary").unwrap().bottom() <= bar.top());
-        let fields = ["summary-provider", "summary-model", "summary-effort"]
-            .map(|key| cx.debug_bounds(key).unwrap());
-        for pair in fields.windows(2) {
-            assert_eq!(pair[0].top(), pair[1].top());
-            assert!(pair[0].right() < pair[1].left());
-        }
-        cx.update(|window, app| {
-            view.read(app).scroll.set_offset(point(px(0.), px(0.)));
-            window.refresh();
-            window.draw(app).clear();
-        });
+        let save_after = cx.debug_bounds("claude-assignment-save").unwrap();
+        assert_eq!(
+            save_before.top() - save_after.top(),
+            before.top() - after.top()
+        );
+        cx.update(|_, app| view.read(app).scroll.set_offset(point(px(0.), px(0.))));
         cx.simulate_resize(size(px(1200.), px(950.)));
-        cx.update(|window, app| {
-            window.refresh();
-            window.draw(app).clear();
-        });
+        inspect(cx);
         click!("agent-tab-dsh");
+        let modes = inspect(cx);
+        assert!(modes.enabled["compaction-mode-follow"]);
+        assert!(!modes.enabled["compaction-mode-custom"]);
         assert!(cx.debug_bounds("agent-account").is_some());
         let official = cx.debug_bounds("agent-official-card").unwrap();
         let api = cx.debug_bounds("agent-shared-card").unwrap();
         assert_eq!(official.size.width, api.size.width);
-        assert_eq!(official.top(), api.top());
+        assert_eq!(official.bottom(), api.top());
         assert!(cx.debug_bounds("agent-allocation").is_some());
         let summary = cx.debug_bounds("agent-summary").unwrap();
         assert!(summary.top() > cx.debug_bounds("agent-allocation").unwrap().bottom());
         assert!(summary.size.height > px(58.));
         assert!(cx.debug_bounds("channel-edit-codex-gateway").is_some());
-        assert!(cx.debug_bounds("channel-delete-codex-gateway").is_some());
         click!("channel-edit-codex-gateway");
+        assert!(cx.debug_bounds("channel-delete-codex-gateway").is_some());
         cx.update(|window, app| {
             view.update(app, |s, cx| {
                 assert_eq!(
@@ -3264,19 +4228,30 @@ mod tests {
         });
 
         let bar = cx.debug_bounds("agent-actions").unwrap();
-        assert!(bar.bottom() <= px(950.) && bar.top() > px(820.), "{bar:?}");
+        assert!(
+            bar.bottom() <= px(950.)
+                && bar.top() > cx.debug_bounds("agent-summary").unwrap().bottom(),
+            "{bar:?}"
+        );
+        click!("channel-edit-codex-gateway");
         click!("channel-delete-codex-gateway");
         assert!(cx.debug_bounds("remove-confirm").is_some());
         cx.update(|_, app| {
             let s = view.read(app);
-            assert!(s.editor.is_none());
+            assert_eq!(
+                s.editor.as_ref().unwrap().draft.id.as_deref(),
+                Some("gateway")
+            );
             assert!(s.removable_channel(&s.agents.removal.as_ref().unwrap().row));
         });
         click!("remove-cancel");
+        click!("provider-setup-close");
         cx.update(|_, app| assert!(view.read(app).agents.removal.is_none()));
         assert!(drain().is_empty());
+        let tab_before = cx.debug_bounds("agent-tab-dsh").unwrap();
         click!("agent-select-2-0");
         click!("agent-choice-0-1");
+        assert_eq!(cx.debug_bounds("agent-tab-dsh").unwrap(), tab_before);
         click!("agent-tab-dsh");
         cx.update(|window, app| {
             assert_eq!(view.read(app).agents.tab, 3);
@@ -3302,11 +4277,15 @@ mod tests {
             )
         });
         assert!(drain().is_empty());
+        click!("channel-edit-codex-gateway");
         click!("channel-delete-codex-gateway");
         assert!(cx.debug_bounds("remove-blocked").is_some());
         cx.update(|window, app| {
             view.update(app, |s, cx| {
-                assert!(s.editor.is_none());
+                assert_eq!(
+                    s.editor.as_ref().unwrap().draft.id.as_deref(),
+                    Some("gateway")
+                );
                 assert!(!s.removable_channel(&s.agents.removal.as_ref().unwrap().row));
                 assert_eq!(s.agent_references("codex", "gateway"), vec!["Codex"]);
                 s.escape(window, cx);
@@ -3314,20 +4293,24 @@ mod tests {
             })
         });
         assert!(drain().is_empty());
+        inspect(cx);
+        click!("provider-setup-close");
         click!("agent-select-2-1");
         click!("agent-choice-1-1");
         let sent = drain();
         let [
-            Command::SaveAgentChoice {
+            Command::SaveAgentAllocation {
                 request_id,
                 agent,
                 draft: true,
-                choice: Some(choice),
+                allocation: Some(plan),
+                ..
             },
         ] = sent.as_slice()
         else {
             panic!("expected only a draft")
         };
+        let choice = &single_choice(plan);
         assert_eq!(agent, "codex");
         assert_eq!(choice.target.model, "second");
         snapshot["agentSettings"]["codex"]["draft"] = json!(choice);
@@ -3345,20 +4328,26 @@ mod tests {
             window.refresh();
             window.draw(app).clear();
         });
-        assert_eq!(cx.debug_bounds("agent-actions").unwrap(), bar);
+        // The original dark settings surface adds 18px padding and a 1px border on each side.
+        let dark_bar = cx.debug_bounds("agent-actions").unwrap();
+        assert_eq!(dark_bar.size.width, bar.size.width - px(38.));
+        assert_eq!(dark_bar.size.height, bar.size.height);
+        assert!(dark_bar.top() > cx.debug_bounds("agent-summary").unwrap().bottom());
         click!("save-codex");
         let sent = drain();
         let [
-            Command::SaveAgentChoice {
+            Command::SaveAgentAllocation {
                 agent,
                 draft: false,
-                choice: Some(saved),
+                allocation: Some(plan),
                 request_id,
+                ..
             },
         ] = sent.as_slice()
         else {
             panic!("expected explicit save")
         };
+        let saved = &single_choice(plan);
         assert_eq!(agent, "codex");
         assert_eq!(saved, choice);
         snapshot["agentSettings"]["codex"] = json!({"default":saved});
@@ -3375,6 +4364,12 @@ mod tests {
             });
             window.refresh();
             window.draw(app).clear();
+        });
+        cx.update(|_, app| {
+            let shell = view.read(app);
+            let row = &shell.providers.shared[0];
+            assert_eq!(shell.agent_capacity(row), "OpenAI Responses · 16K");
+            assert_eq!(shell.agent_usage(row), vec!["主模型"]);
         });
         click!("agent-select-2-4");
         click!("agent-choice-4-2");
@@ -3396,39 +4391,59 @@ mod tests {
         click!("save-codex");
         let sent = drain();
         let [
-            Command::SaveAgentChoice {
+            Command::SaveAgentAllocation {
                 agent,
                 draft: false,
-                choice: Some(window),
+                allocation: Some(plan),
                 ..
             },
         ] = sent.as_slice()
         else {
             panic!("expected a single window save")
         };
+        let window = &single_choice(plan);
         assert_eq!(agent, "codex");
         assert_eq!(window.context_window, Some(12000));
         assert_eq!(window.target, saved.target);
         if cfg!(target_os = "macos") {
-            let Command::SaveAgentChoice { request_id, .. } = &sent[0] else { unreachable!() };
+            let Command::SaveAgentAllocation { request_id, .. } = &sent[0] else {
+                unreachable!()
+            };
             cx.update(|win, app| {
                 view.update(app, |s, cx| {
-                    let mut result = json!({"providers":{"codex":s.providers.shared}});
+                    let mut result =
+                        json!({"providers":{"claude-code":[],"codex":s.providers.shared}});
                     result["agentSettings"]["codex"]["default"] = json!(window);
-                    s.receive(ProviderSettingsReply {
-                        request_id: *request_id,
-                        result: ProviderSettingsResult::Snapshot(result),
-                    }, win, cx);
+                    s.receive(
+                        ProviderSettingsReply {
+                            request_id: *request_id,
+                            result: ProviderSettingsResult::Snapshot(result),
+                        },
+                        win,
+                        cx,
+                    );
                 });
                 win.refresh();
                 win.draw(app).clear();
             });
+            click!("compaction-mode-custom");
+            assert!(drain().is_empty());
+            cx.update(|_, app| view.read(app).scroll.scroll_to_bottom());
+            inspect(cx);
             click!("agent-select-2-5");
-            click!("agent-choice-5-1");
+            click!("agent-choice-5-0");
             let sent = drain();
-            let [Command::SaveAgentChoice { choice: Some(draft), draft: true, .. }] = sent.as_slice() else {
+            let [
+                Command::SaveAgentAllocation {
+                    allocation: Some(plan),
+                    draft: true,
+                    ..
+                },
+            ] = sent.as_slice()
+            else {
                 panic!("expected a separate Codex compaction draft");
             };
+            let draft = &single_choice(plan);
             assert_eq!(draft.target, saved.target);
             assert_eq!(draft.compaction.as_ref().unwrap().model, "first");
             assert!(draft.compaction_effort.is_none());
@@ -3436,7 +4451,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_footer_discards_or_saves_only_changed_compaction() {
+    fn claude_assignment_restore_and_save_do_not_overwrite_independent_compaction() {
         let mut app = TestAppContext::single();
         let (commands, drain) = RuntimeCommands::recording_for_test();
         let (view, cx) = app.add_window_view(|window, cx| SettingsShell::new(commands, window, cx));
@@ -3468,11 +4483,14 @@ mod tests {
                 s.compaction.draft.as_mut().unwrap().mode = "follow".into();
                 assert!(s.compaction_dirty());
                 s.assignment_action(&super::AssignmentAction::Restore, None, cx);
-                assert!(!s.compaction_dirty());
+                assert!(s.compaction_dirty());
                 assert_eq!(s.compaction.draft.as_ref().unwrap().model, "mini");
                 assert!(drain().is_empty());
                 s.compaction.draft.as_mut().unwrap().mode = "follow".into();
                 s.assignment_action(&super::AssignmentAction::Save, None, cx);
+                assert!(drain().is_empty());
+                s.compaction.draft.as_mut().unwrap().mode = "custom".into();
+                s.select_compaction_mode("follow", cx);
                 let sent = drain();
                 let [
                     Command::SetClaudeModelPreferences {
@@ -3511,5 +4529,22 @@ mod tests {
             json!(values),
             json!([null, 128000, 200000, 96000, "custom"])
         );
+    }
+}
+
+#[cfg(test)]
+mod chat_catalog_tests {
+    use super::{TABS, catalog_models};
+    use serde_json::json;
+    #[test]
+    fn chat_only_shared_models_are_selectable_without_reentering_a_key() {
+        let shared = json!({"cli":"codex","id":"shared","agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[{"id":"verified","contextWindow":128000}]}}});
+        for (agent, _, protocol) in TABS {
+            assert_eq!(
+                catalog_models(&shared, agent, protocol).map(Vec::len),
+                Some(1),
+                "{agent}"
+            );
+        }
     }
 }

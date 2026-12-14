@@ -146,7 +146,12 @@ fn interactive_launch_with_cc(
     if crate::dsh_launch::matches_shell_command(command) {
         return Some(InteractiveLaunch {
             profile: LaunchProfile::Dsh,
-            mode: "default",
+            // An explicit dsh-tui overrides the new-session preference.
+            mode: if command.trim_matches(crate::dsh_events::js_whitespace) == "dsh" {
+                "default"
+            } else {
+                "dsh-tui"
+            },
         });
     }
 

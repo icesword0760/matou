@@ -335,13 +335,24 @@ impl Gateway {
         }
         let projection = &routes.projection;
         let role = projection.role_target(projection.request_role(selector)?)?;
-        if role.connection.subscription.is_some()
-            || role.connection.official_oauth.is_some()
-            || role.connection.api_key.is_empty()
-        {
+        if let Some(target) = &role.connection.subscription {
+            let subscriptions = routes.subscriptions.as_ref()?;
+            let binding = subscriptions.targets.get(target).cloned().or_else(|| {
+                subscriptions
+                    .cache
+                    .cell(target)
+                    .get()?
+                    .as_ref()
+                    .ok()
+                    .cloned()
+            })?;
+            if binding.is_revoked() {
+                return None;
+            }
+        } else if role.connection.official_oauth.is_none() && role.connection.api_key.is_empty() {
             return None;
         }
-        Some((role.provider_id().into(), role.model.clone()))
+        Some((role.provider_id().into(), role.catalog_model().into()))
     }
 
     pub(crate) fn switch_projection(&self) -> Option<Arc<ClaudeGatewayProjection>> {
@@ -412,7 +423,7 @@ impl GatewayRoutes {
                 cache: Arc::clone(&previous.cache),
             }))
         } else {
-            anyhow::ensure!(projection.subscription_providers().next().is_none());
+            anyhow::ensure!(!projection.requires_subscription_service());
             None
         };
         Ok(Some(Self {
@@ -717,12 +728,38 @@ impl State {
         {
             return Err(Fault::new(StatusCode::NOT_FOUND, PATH_ERROR));
         }
-        self.authenticate_headers(
-            connection,
-            &mut parts.headers,
-            message_response.long_context,
-        )
-        .await?;
+        // Only after normal role resolution and the real destination's egress
+        // checks. Never forward the CLI headers or any subscription state.
+        let mut bridge = None;
+        let destination = if connection.via_chat {
+            if !is_message || connection.subscription.is_some() || connection.official_oauth.is_some() {
+                return Err(Fault::bad_gateway("This Chat provider only supports Messages requests."));
+            }
+            let message:Value = serde_json::from_slice(buffered.as_ref().ok_or_else(||Fault::bad_gateway(CONNECTION_ERROR))?)
+                .map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
+            let model=message["model"].as_str().ok_or_else(||Fault::bad_gateway(CONNECTION_ERROR))?;
+            let target = matou_native_core::provider_config::AgentRoute {
+                via_chat:true,
+                target:matou_native_core::provider_config::AgentTarget{
+                    source:"codex".into(),provider_id:"role".into(),model:model.into(),
+                },
+                endpoint:connection.endpoint.as_str().into(),api_key:connection.api_key.clone(),
+                capacity:0,compaction:None,effort:None,context_window:None,
+            };
+            let adapter=crate::chat_adapter::ChatAdapter::start_with_proxy("claude-code",&target,self.proxy_env.clone())
+                .map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
+            parts.headers.clear();
+            parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let mut key=HeaderValue::from_str(&adapter.token).map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
+            key.set_sensitive(true);
+            parts.headers.insert("x-api-key",key);
+            let uri = format!("{}/v1/messages",adapter.base_url).parse().map_err(|_|Fault::bad_gateway(CONNECTION_ERROR))?;
+            bridge=Some(adapter);
+            uri
+        } else {
+            self.authenticate_headers(connection,&mut parts.headers,message_response.long_context).await?;
+            destination
+        };
         let track_deepseek = message_response.track_usage && deepseek_tools::matches(&destination);
         if track_deepseek {
             remove_brotli(&mut parts.headers);
@@ -829,6 +866,7 @@ impl State {
             }
             (response, body)
         };
+        body._chat_bridge = bridge;
         let observable = observable_media(&response.headers).zip(observable_encoding(&response.headers));
         if response.status.is_success()
             && let Some(scope) = message_response.hud_scope
@@ -1920,6 +1958,7 @@ async fn send_once(
         ));
     }
     let body = UpstreamBody {
+        _chat_bridge: None,
         incoming,
         prefetched: VecDeque::new(),
         _connection: task,
@@ -1931,6 +1970,7 @@ async fn send_once(
 }
 
 struct UpstreamBody {
+    _chat_bridge: Option<crate::chat_adapter::ChatAdapter>,
     incoming: Incoming,
     prefetched: VecDeque<Bytes>,
     _connection: AbortOnDrop,

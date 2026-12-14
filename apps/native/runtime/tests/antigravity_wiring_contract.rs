@@ -1589,17 +1589,34 @@ touch "$trace/ready""#,
         assert_eq!(menu["runId"], identity["runId"]);
         assert_eq!(menu["revision"], self.revision);
         assert!(menu.get("reason").is_none());
-        let expected = |request_id| if menu["compact"]["target"]==json!(target) {
-            Command::CompactAgentSession {request_id,session_id:session.into(),revision:self.revision,
-                run_id:identity["runId"].as_str().unwrap().into(),binding_id:identity["bindingId"].as_str().unwrap().into(),target:target.clone()}
-        } else { Command::ConfirmAgentModelSwitch {
-            request_id,
-            session_id: session.into(),
-            revision: self.revision,
-            run_id: identity["runId"].as_str().unwrap().into(),
-            binding_id: identity["bindingId"].as_str().unwrap().into(),
-            target: target.clone(),
-        }};
+        let expected = |request_id| {
+            if menu["compact"]["target"] == json!(target) {
+                Command::CompactAgentSession {
+                    request_id,
+                    session_id: session.into(),
+                    revision: self.revision,
+                    run_id: identity["runId"].as_str().unwrap().into(),
+                    binding_id: identity["bindingId"].as_str().unwrap().into(),
+                    target: target.clone(),
+                }
+            } else {
+                Command::ConfirmAgentModelSwitch {
+                    request_id,
+                    session_id: session.into(),
+                    revision: self.revision,
+                    run_id: identity["runId"].as_str().unwrap().into(),
+                    binding_id: identity["bindingId"].as_str().unwrap().into(),
+                    target: if menu["agent"] == "claude-code" {
+                        AgentTarget {
+                            source: format!("claude-role/sonnet/{}", target.source),
+                            ..target.clone()
+                        }
+                    } else {
+                        target.clone()
+                    },
+                }
+            }
+        };
         let Ok(binary) = std::env::var("MATOU_TEST_DESKTOP_BIN") else {
             return Ok(expected(402));
         };
@@ -2089,16 +2106,16 @@ fn dsh_supervisor_reclaims_waiting_worker_after_bound_cold_restart() -> Result<(
 
 #[test]
 fn dsh_model_switch_reclaims_once() -> Result<()> {
-    exercise_dsh(false, true, Some(false))
+    exercise_dsh(false, true, Some(false), false, false)
 }
 
 #[test]
 fn dsh_model_switch_wrong_readback_reverts_and_reclaims_once() -> Result<()> {
-    exercise_dsh(false, true, Some(true))
+    exercise_dsh(false, true, Some(true), false, false)
 }
 
 fn dsh_main_with_summary(separate: bool, supervise: bool) -> Result<()> {
-    exercise_dsh(separate, supervise, None)
+    exercise_dsh(separate, supervise, None, false, false)
 }
 
 fn dsh_ready(patch: &str, cwd: &Path, seq: u64, wrong: bool) -> Result<()> {
@@ -2128,8 +2145,8 @@ fn dsh_ready(patch: &str, cwd: &Path, seq: u64, wrong: bool) -> Result<()> {
     let mut payload = json!({"dsh_observation":1,"run_id":get("runId: ")?,"foreground":true,"sequence":seq,
         "generation":1,"session_id":"dsh-bound","event_type":"ready","ready":true,"persisted":true,"cwd":cwd,
         "agent_status":if seq==2 {"running"} else {"idle"},"selectable":true,"switchApplied":patch.contains("switchId:"),
-        "hud":{"provider":selection["provider"],"model":selection["model"],"effort":"high",
-            "projectedTokens":11,"contextWindowSize":128000},"switchTokens":555});
+        "hud":{"provider":selection["provider"],"model":selection["model"],"effort":if patch.contains("192000"){"low"}else{"high"},
+            "projectedTokens":11,"contextWindowSize":if patch.contains("192000"){192000}else{128000}},"switchTokens":555});
     if wrong {
         payload["hud"]["provider"] = json!("wrong");
     }
@@ -2137,14 +2154,30 @@ fn dsh_ready(patch: &str, cwd: &Path, seq: u64, wrong: bool) -> Result<()> {
     Ok(())
 }
 
-fn exercise_dsh(separate: bool, supervise: bool, fail: Option<bool>) -> Result<()> {
+#[test]
+fn dsh_model_switch_allocation_uses_target_effort_and_window() -> Result<()> {
+    exercise_dsh(false, true, Some(false), true, false)
+}
+
+#[test]
+fn dsh_model_switch_allocated_same_provider_and_cold_resume() -> Result<()> {
+    exercise_dsh(false, true, Some(false), true, true)
+}
+
+fn exercise_dsh(
+    separate: bool,
+    supervise: bool,
+    fail: Option<bool>,
+    allocated: bool,
+    same: bool,
+) -> Result<()> {
     use matou_native_runtime::dsh_catalog::encode_project_path;
     let mut f = Fixture::new()?;
     let temp = tempfile::tempdir()?;
     f.data = temp.path().into();
     let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
     let saved=store.upsert(&json!({"cli":"codex","name":"Shared","model":"legacy","apiKey":"fixture-only","endpoint":"http://127.0.0.1:4322/v1",
-        "agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[{"id":"dsh-main","contextWindow":128000}]}}}))?;
+        "agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[{"id":"dsh-main","contextWindow":128000},{"id":"dsh-next","contextWindow":256000}]}}}))?;
     let summary=store.upsert(&json!({"cli":"claude-code","name":"Summary","model":"legacy","apiKey":"summary-only","endpoint":"http://127.0.0.1:4323/v1",
         "agentCatalogs":{"dsh":{"protocol":"openai-completions","models":[{"id":"summary-b","contextWindow":256000}]}}}))?;
     let summary_id = summary["id"].as_str().unwrap();
@@ -2152,6 +2185,15 @@ fn exercise_dsh(separate: bool, supervise: bool, fail: Option<bool>) -> Result<(
         source: "claude-code".into(),
         provider_id: summary_id.into(),
         model: "summary-b".into(),
+    };
+    let destination = if same {
+        AgentTarget {
+            source: "codex".into(),
+            provider_id: saved["id"].as_str().unwrap().to_owned(),
+            model: "dsh-next".into(),
+        }
+    } else {
+        summary_target.clone()
     };
     let choice = AgentChoice {
         target: AgentTarget {
@@ -2210,7 +2252,7 @@ while read -r line; do :; done
                 r#"
 export TEST_RUNTIME='{}' CODEX_BIN="$PWD/worker" FOREMAN_RUN_DIR="$PWD/runs"
 foreman() {{ "$TEST_RUNTIME" --mt-foreman "$@" 2>>errors; }}
-echo "$MATOU_SESSION_ID" > "$stage.card"
+echo "$MATOU_SESSION_ID" > "$stage.card.tmp" && mv "$stage.card.tmp" "$stage.card"
 while read -r command; do
   case "$stage:$command" in
     fresh:dispatch)
@@ -2248,7 +2290,18 @@ done
     )?;
     let mut first_run = None;
     let mut previous = None;
+    // Both the config/summary probes and the actual PTY must keep the same
+    // selected profile, even after a different new-session default is saved.
+    let custom_profile = separate && !supervise;
+    if custom_profile {
+        let script = fs::read_to_string(&f.executable)?.replace("set -eu", "set -eu\ntest \"$1\" = studio");
+        fs::write(&f.executable, script)?;
+    }
     for stage in ["fresh", "resume"] {
+        if custom_profile {
+            let name = if stage == "fresh" { "studio" } else { "other" };
+            fs::write(f.data.join("dsh-profile.json"), json!(name).to_string())?;
+        }
         let mut host = f.start()?;
         let (_, session) = ready(&host)?;
         if stage == "fresh" {
@@ -2301,6 +2354,15 @@ done
                 "{}",
                 reply["providerSettingsResult"]["error"]
             );
+            if allocated {
+                let plan = json!({"rows":[{"target":choice.target,"contextWindow":128000,"effort":"high"},{"target":destination,"contextWindow":192000,"effort":"low"}],"defaultIndex":0});
+                store.edit_agent_allocation(
+                    "dsh",
+                    false,
+                    store.snapshot()?["revision"].as_u64().unwrap(),
+                    Some(&plan),
+                )?;
+            }
             input(&host, &session, b"dsh\r")?;
         }
         let file = f.cwd.join(stage);
@@ -2420,7 +2482,7 @@ done
                     let before = store.snapshot()?;
                     let routes = Routes {
                         one: choice.target.clone(),
-                        two: summary_target.clone(),
+                        two: destination.clone(),
                         revision: before["revision"].as_u64().unwrap(),
                     };
                     // A mere persisted session has neither a priced history nor an effective target.
@@ -2464,9 +2526,15 @@ done
                                 }))
                         })
                     };
-                    let dest = next_patch("summary-b")?;
-                    assert!(dest.contains("4323/v1") && !dest.contains("summary-only"));
+                    let dest = next_patch(&destination.model)?;
+                    assert!(
+                        dest.contains(if same { "4322/v1" } else { "4323/v1" })
+                            && !dest.contains("summary-only")
+                    );
                     assert!(!dest.contains(&run));
+                    if allocated {
+                        assert!(dest.contains("192000") && dest.contains("low"));
+                    }
                     dsh_ready(&dest, &f.cwd, 1, wrong)?;
                     let expected = if wrong {
                         model_result(&host, req, "restoring-original")?;
@@ -2507,6 +2575,9 @@ done
                             .ok()
                             .filter(|s| s.contains(&expected.model) && !s.contains("switchId:")))
                     })?;
+                    if allocated {
+                        assert!(restored.contains("192000") && restored.contains("low"));
+                    }
                     dsh_ready(&restored, &f.cwd, 1, false)?;
                     graph(&cold, |g| {
                         g["providerIdentityEvents"].as_array().is_some_and(|rows| {
@@ -2828,7 +2899,7 @@ fn codex_model_switch_wrong_title_reverts_and_reclaims_once() -> Result<()> {
 
 #[test]
 fn codex_model_switch_retains_summary_routing_on_resume() -> Result<()> {
-    supervisor_with_summary("codex", "codex", true, Some(false), true)
+    supervisor_with_summary("codex", "codex", true, Some(false), true, None)
 }
 
 fn supervisor_case(
@@ -2837,7 +2908,48 @@ fn supervisor_case(
     restart: bool,
     switch: Option<bool>,
 ) -> Result<()> {
-    supervisor_with_summary(command, profile, restart, switch, false)
+    supervisor_with_summary(command, profile, restart, switch, false, None)
+}
+
+#[test]
+fn codex_model_switch_allocated_provider_keeps_thread_and_uses_row() -> Result<()> {
+    supervisor_with_summary(
+        "codex",
+        "codex",
+        true,
+        Some(false),
+        false,
+        Some(("gpt-5.4", "gpt-5.3-codex")),
+    )
+}
+
+#[test]
+fn codex_model_switch_same_slug_between_allocated_providers() -> Result<()> {
+    supervisor_with_summary(
+        "codex",
+        "codex",
+        true,
+        Some(false),
+        false,
+        Some(("deepseek-v3.2", "deepseek-v3.2")),
+    )
+}
+
+#[test]
+fn codex_model_switch_third_party_slugs() -> Result<()> {
+    supervisor_with_summary(
+        "codex",
+        "codex",
+        true,
+        Some(false),
+        false,
+        Some(("glm-5.1", "deepseek/deepseek-v3.2")),
+    )
+}
+
+#[test]
+fn codex_model_switch_into_chat_adapter_persists_new_transport() -> Result<()> {
+    supervisor_with_summary("codex","codex",true,Some(false),false,Some(("glm-5.1","fixture-chat")))
 }
 
 fn supervisor_with_summary(
@@ -2846,14 +2958,17 @@ fn supervisor_with_summary(
     restart: bool,
     switch: Option<bool>,
     summary: bool,
+    allocation: Option<(&str, &str)>,
 ) -> Result<()> {
+    let allocated = allocation.is_some();
+    let (first_model, second_model) = allocation.unwrap_or(("gpt-5.4", "gpt-5.3-codex"));
     let mut f = Fixture::new()?;
     let data = tempfile::tempdir()?;
     f.data = data.path().to_owned();
     let store = ProviderConfigStore::new(&f.data, ProviderConfigLocale::En);
     if restart {
         let models = if switch.is_some() {
-            json!([{"id":"gpt-5.4","contextWindow":258400},{"id":"gpt-5.3-codex","contextWindow":258400}])
+            json!([{"id":first_model,"contextWindow":258400},{"id":"gpt-5.3-codex","contextWindow":258400}])
         } else {
             json!([{"id":"fixture-main","contextWindow":128000}])
         };
@@ -2873,7 +2988,7 @@ fn supervisor_with_summary(
                         source: "claude-code".into(),
                         provider_id: id.into(),
                         model: if switch.is_some() {
-                            "gpt-5.4"
+                            first_model
                         } else {
                             "fixture-main"
                         }
@@ -2897,6 +3012,12 @@ fn supervisor_with_summary(
             fs::write(f.cwd.join("expect-summary"), "")?;
         }
         fs::write(f.cwd.join("managed"), profile)?;
+    }
+    if allocated {
+        let one = store.agent_default("codex")?.unwrap().target;
+        let (group, protocol)=if second_model=="fixture-chat" {("dsh","openai-completions")}else{("codex","openai-responses")};
+        let other=store.upsert(&json!({"cli":"claude-code","name":"Other","model":"fixture-main","endpoint":"http://127.0.0.1:4323","apiKey":"fixture-only","agentCatalogs":{(group):{"protocol":protocol,"models":[{"id":second_model,"contextWindow":258400}]}}}))?;
+        store.edit_agent_allocation("codex",false,store.snapshot()?["revision"].as_u64().unwrap(),Some(&json!({"defaultIndex":0,"rows":[{"target":one,"effort":"low","contextWindow":64000},{"target":{"source":"claude-code","providerId":other["id"],"model":second_model},"effort":"high","contextWindow":128000}]})))?;
     }
     if let Some(wrong) = switch {
         fs::write(
@@ -2922,18 +3043,22 @@ if [ -f managed ]; then
   case "$(cat managed)" in
     claude-code) test "${{ANTHROPIC_AUTH_TOKEN:-}}" = fixture-only ;;
     codex)
-      if [ -f expect-summary ]; then
+      case "$*" in *'model_reasoning_effort=""'*) exit 45 ;; esac
+      case " $* " in *' --model fixture-chat '*)
+        test -n "${{MATOU_CODEX_ROUTE_KEY:-}}" && test "$MATOU_CODEX_ROUTE_KEY" != fixture-only || exit 43
+        case "$*" in *web_search*) ;; *) exit 44 ;; esac ;;
+      *) if [ -f expect-summary ]; then
         test -n "${{MATOU_CODEX_ROUTE_KEY:-}}" && test "$MATOU_CODEX_ROUTE_KEY" != fixture-only || exit 43
         case "$*" in *remote_compaction*) ;; *) exit 44 ;; esac
       else
         test "${{MATOU_CODEX_ROUTE_KEY:-}}" = fixture-only
-      fi ;;
+      fi ;; esac ;;
   esac
 fi
 stage=fresh
 for arg do case "$arg" in --resume|resume) stage=resume;; esac; done
 printf '%s\0' "$@" > "$stage.argv"
-echo "$MATOU_SESSION_ID" > "$stage.card"
+echo "$MATOU_SESSION_ID" > "$stage.card.tmp" && mv "$stage.card.tmp" "$stage.card"
 if [ -f codex-test ]; then
   prev=""
   for arg do
@@ -3018,6 +3143,10 @@ while read -r line; do :; done
         let one = store.agent_default("codex")?.unwrap().target;
         let mut two = one.clone();
         two.model = "gpt-5.3-codex".into();
+        if allocated {
+            let rows = store.agent_allocation("codex")?.unwrap();
+            two = serde_json::from_value(rows["rows"][1]["target"].clone())?;
+        }
         let routes = Routes {
             one,
             two,
@@ -3032,7 +3161,28 @@ while read -r line; do :; done
         let unnamed = model_result(&host, 800, "menu")?;
         assert_eq!(unnamed["used"], 256);
         assert_eq!(unnamed["bindingId"], menu["bindingId"]);
-        assert_eq!(unnamed["groups"][0]["models"][1]["fits"], true);
+        if allocated {
+            let groups = unnamed["groups"].as_array().unwrap();
+            assert_eq!(groups.len(), 2);
+            assert!(
+                groups
+                    .iter()
+                    .all(|g| g["models"].as_array().unwrap().len() == 1)
+            );
+            let other = &groups
+                .iter()
+                .find(|g| g["providerId"] == routes.two.provider_id)
+                .unwrap()["models"][0];
+            assert_eq!(other["fits"], true);
+            assert_eq!(other["contextWindow"], 128000);
+            assert_eq!(other["effort"], "high");
+            let mut unassigned = routes.one.clone();
+            unassigned.model = "gpt-5.3-codex".into();
+            routes.switch(&host, &session, &menu, &unassigned, 803)?;
+            model_result(&host, 803, "blocked")?;
+        } else {
+            assert_eq!(unnamed["groups"][0]["models"][1]["fits"], true);
+        }
         let duplicate = f
             .traces
             .join(".codex/sessions/rollout-test-01a1ddc1-88fd-7fc1-8c66-ab8d38719da9.jsonl");
@@ -3069,9 +3219,9 @@ while read -r line; do :; done
         assert_eq!(
             fs::read_to_string(f.cwd.join("resumed"))?,
             if wrong {
-                "gpt-5.3-codex\ngpt-5.4\n"
+                "gpt-5.3-codex\ngpt-5.4\n".to_owned()
             } else {
-                "gpt-5.3-codex\n"
+                format!("{second_model}\n")
             }
         );
         let _ = Run::post_to(
@@ -3144,9 +3294,25 @@ while read -r line; do :; done
         host = f.start_with_commands(&["MATOU_CODEX_COMMAND", "MATOU_CLAUDE_COMMAND"])?;
         assert_eq!(ready(&host)?.1, session);
         await_file("cold-model")?;
+        if allocated {
+            let argv = fs::read_to_string(f.cwd.join("resume.argv"))?;
+            assert!(
+                argv.contains("model_context_window=128000")
+                    && argv.contains("model_reasoning_effort=\"high\"")
+                    && if second_model=="fixture-chat" {
+                        argv.contains("web_search=\"disabled\"") && !argv.contains("127.0.0.1:4323")
+                    } else {argv.contains("127.0.0.1:4323")}
+            );
+            let fresh = fs::read_to_string(f.cwd.join("fresh.argv"))?;
+            let provider = fresh
+                .split('\0')
+                .find(|arg| arg.starts_with("model_provider="))
+                .unwrap();
+            assert!(argv.split('\0').any(|arg| arg == provider));
+        }
         assert_eq!(
             fs::read_to_string(f.cwd.join("cold-model"))?.trim(),
-            if wrong { "gpt-5.4" } else { "gpt-5.3-codex" }
+            if wrong { first_model } else { second_model }
         );
         assert!(!f.cwd.join("sent").exists());
     }
@@ -3211,17 +3377,34 @@ fn assert_supervisor_result(f: &Fixture, session: &str) -> Result<()> {
 #[test]
 #[cfg(target_os = "macos")]
 fn claude_model_switch_live_role_and_worker() -> Result<()> {
-    claude_role_restart(false)
+    claude_role_restart(false, false)
 }
 
 #[test]
 #[cfg(target_os = "macos")]
 fn claude_model_switch_wrong_role_reverts_and_reclaims() -> Result<()> {
-    claude_role_restart(true)
+    claude_role_restart(true, false)
 }
 
 #[cfg(target_os = "macos")]
-fn claude_role_restart(wrong: bool) -> Result<()> {
+#[test]
+fn claude_model_switch_between_roles_on_the_same_provider_and_model() -> Result<()> {
+    claude_role_restart(false, true)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_model_switch_with_independent_compaction_and_search() -> Result<()> {
+    claude_role_restart_with_aux(false, false, true)
+}
+
+#[cfg(target_os = "macos")]
+fn claude_role_restart(wrong: bool, same: bool) -> Result<()> {
+    claude_role_restart_with_aux(wrong, same, false)
+}
+
+#[cfg(target_os = "macos")]
+fn claude_role_restart_with_aux(wrong: bool, same: bool, independent: bool) -> Result<()> {
     const ID: &str = "0aeb587d-8357-4c1d-a952-88bc7a51b500";
     let mut f = Fixture::new()?;
     let data = tempfile::tempdir()?;
@@ -3239,21 +3422,39 @@ fn claude_role_restart(wrong: bool) -> Result<()> {
         })
     };
     let one = add("First", 4322)?;
-    let two = add("Second", 4323)?;
+    let two = if same {
+        one.clone()
+    } else {
+        add("Second", 4323)?
+    };
     store.set_active("claude-code", &one.provider_id)?;
     let launch = || f.start_with_commands(&["MATOU_CODEX_COMMAND", "MATOU_CLAUDE_COMMAND"]);
     let mut seed = launch()?;
     let (_, session) = ready(&seed)?;
     seed.shutdown()?;
     let db = rusqlite::Connection::open(f.data.join("matou.sqlite"))?;
+    let mut prefs = json!({"contextWindows":{},"compaction":{"mode":"follow","effort":"follow"},
+        "claudeRoleAssignments":{"opus":{"providerId":one.provider_id,"model":"shared-model"},
+            "sonnet":{"providerId":two.provider_id,"model":"shared-model"}}});
+    if independent {
+        // No subscription service is running in the offline host. This
+        // unused role must not prevent the two API roles from switching.
+        let subscription = store.adopt_subscription(&json!({
+            "name":"Unused", "modelMapping":{"opus":"sub","sonnet":"sub","haiku":"sub"},
+            "subscription":{"provider":"codex","credentialRef":{"name":"synthetic.json"},
+                "account":{"status":"ready"},"modelMetadata":[{"id":"sub","contextWindow":128000}]}
+        }))?;
+        prefs["claudeRoleAssignments"]["fable"] =
+            json!({"providerId":subscription["id"],"model":"sub"});
+        let compact = add("Compact", 4324)?;
+        let search = add("Search", 4325)?;
+        prefs["claudeRoleAssignments"]["haiku"] = prefs["claudeRoleAssignments"]["opus"].clone();
+        prefs["compaction"] = json!({"mode":"custom","providerId":compact.provider_id,"model":"shared-model","effort":"follow"});
+        prefs["claudeWebSearch"] = json!({"providerId":search.provider_id,"model":"shared-model"});
+    }
     db.execute(
         "INSERT OR REPLACE INTO preferences VALUES ('agent.modelPreferences', ?1, 1)",
-        [
-            json!({"contextWindows":{},"compaction":{"mode":"follow","effort":"follow"},
-            "claudeRoleAssignments":{"opus":{"providerId":one.provider_id,"model":"shared-model"},
-                "sonnet":{"providerId":two.provider_id,"model":"shared-model"}}})
-            .to_string(),
-        ],
+        [prefs.to_string()],
     )?;
     let before = store.snapshot()?;
     let routes = Routes {
@@ -3280,6 +3481,7 @@ fn claude_role_restart(wrong: bool) -> Result<()> {
             })
             .concat(),
     )?;
+    let original_history = fs::read(&transcript)?;
     install_supervisor_worker(&f)?;
     fs::write(
         &f.executable,
@@ -3293,7 +3495,7 @@ test "$ANTHROPIC_API_KEY" = matou-local-role-gateway
 n=1
 while [ -e "$n.argv" ]; do n=$((n+1)); done
 printf '%s\0' "$@" > "$n.argv"
-echo "$MATOU_SESSION_ID" > "$n.card"
+echo "$MATOU_SESSION_ID" > "$n.card.tmp" && mv "$n.card.tmp" "$n.card"
 echo FIXTURE READY
 source=startup
 if [ "$n" -gt 1 ]; then source=resume; fi
@@ -3380,6 +3582,10 @@ done
     let menu = model_result(&host, 388, "menu")?;
     assert_eq!(menu["current"], json!(routes.one), "{menu}");
     assert_eq!(menu["used"], 85, "{menu}");
+    if independent {
+        assert!(menu["groups"][1]["models"][0]["fits"].is_null());
+        assert_eq!(menu["groups"][2]["models"][0]["fits"], true);
+    }
     let command = routes.review(
         &host,
         &session,
@@ -3446,6 +3652,13 @@ done
         })
     })?;
     assert!(before == store.snapshot()?);
+    assert_eq!(fs::read(&transcript)?, original_history);
+    let saved: String = db.query_row(
+        "SELECT value_json FROM preferences WHERE key='agent.modelPreferences'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(serde_json::from_str::<Value>(&saved)?, prefs);
     cold.shutdown()
 }
 
@@ -3466,6 +3679,7 @@ case "$1" in
    test "$2" = --status
    if [ -n "${AGY_LLM_GATEWAY_URL:-}" ]; then echo "Signed in via Enterprise LLM Gateway ($AGY_LLM_GATEWAY_URL)."
    elif [ -f logout ]; then echo 'Not signed in.'
+   elif [ -f changed-login ]; then echo 'Signed in as another (Google OAuth).'
    else echo 'Signed in as synthetic (Google OAuth).'; fi
    exit 0;;
 esac"#).replace("touch \"$trace/ready\"",r#"
@@ -3542,7 +3756,7 @@ fn subscription_roundtrip(official: &str, window: u64, gateway: &str, capacity: 
     let first = f.run(1)?;
     first.transport_window(SOURCE, official, "idle", window, 50)?;
     let original = identity(&host, &session, "confirmed")?;
-    for (n, name) in [(81, "wrong-version"), (82, "logout")] {
+    for (n, name) in [(81, "wrong-version"), (82, "logout"), (95, "changed-login")] {
         let flag = f.cwd.join(name);
         fs::write(&flag, "")?;
         routes.switch(&host, &session, &original, &routes.two, n)?;

@@ -3,7 +3,7 @@ mod agy_catalog;
 mod agents;
 mod dsh_standard;
 pub use dsh_standard::{standard_summary,verify_standard_summary};
-pub use agents::verify_dsh_models;
+pub use agents::{chat_fallback,verify_dsh_models,CODEX_SUBSCRIPTION,codex_subscription_catalog};
 pub(crate) use agents::project_claude;
 pub use agents::{claude_reference,dsh_summary_config,verify_dsh_summary_patch};
 pub use agents::{AgentChoice, AgentRoute, AgentTarget, CODEX_EFFORTS, antigravity_efforts, codex_compaction_endpoint};
@@ -370,7 +370,11 @@ impl ProviderConfigStore {
             .map_err(|_| anyhow::anyhow!("Provider configuration write lock failed"))?;
         let previous = self.read_bytes()?;
         let mut state = self.decode(previous.as_deref())?;
+        let catalog = self.agy_profile.as_ref().map(|_| agy_catalog::inputs(&state));
         let mut public = apply(&mut state)?;
+        if let Some(before) = catalog {
+            self.check_catalog_change(&before, &state)?;
+        }
         let id = public["id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
@@ -679,7 +683,7 @@ impl ProviderConfigStore {
         let previous = self.read_bytes()?;
         let mut state = self.decode(previous.as_deref())?;
         let mut available = state.clone();
-        project_claude(&mut available)?;
+        agents::project_claude_catalog(&mut available)?;
         let provider = list_mut(&mut available, CLIS[0])
             .iter()
             .find(|provider| provider["id"] == id)
@@ -1273,9 +1277,9 @@ fn subscription_max_effort(subscription: &Value, model: &Value) -> bool {
 
 fn snapshot(state: &Value) -> Result<Value> {
     let mut available;
-    let state=if CLIS.iter().any(|cli|state["providers"][cli].as_array().is_some_and(|rows|rows.iter().any(|r|r["agentCatalogs"]["claude-code"].is_object()))) {
+    let state=if CLIS.iter().any(|cli|state["providers"][cli].as_array().is_some_and(|rows|rows.iter().any(|r|r["agentCatalogs"]["claude-code"].is_object() || chat_fallback(r,"claude-code").is_some()))) {
         available=state.clone();
-        project_claude(&mut available)?;
+        agents::project_claude_catalog(&mut available)?;
         &available
     } else {
         state

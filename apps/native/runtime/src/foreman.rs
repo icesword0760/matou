@@ -472,10 +472,23 @@ impl Store {
                 offset
             }
         };
+        let initial_offset = offset;
+        let mut drain = |state: &Value, out: &mut io::StdoutLock<'_>| {
+            // Recover a final record skipped at attachment, not one already streamed
+            // by an earlier poll while state.json still said running.
+            if offset == initial_offset
+                && let Some(start) = state["finalFeedOffset"].as_u64()
+                && start < initial_offset
+                && terminal_code(state).is_some()
+            {
+                offset = start;
+            }
+            drain_feed(&feed, &mut offset, out)
+        };
         set_watcher_attached(&directory);
         loop {
             state = self.load(task)?;
-            drain_feed(&feed, &mut offset, &mut out)?;
+            drain(&state, &mut out)?;
             if let Some(code) = terminal_code(&state) {
                 clear_watcher(&directory);
                 return if code == 6 {
@@ -500,7 +513,7 @@ impl Store {
                 clear_watcher(&directory);
                 // The old supervisor may have published its final state as it exited.
                 state = self.load(task)?;
-                drain_feed(&feed, &mut offset, &mut out)?;
+                drain(&state, &mut out)?;
                 return match terminal_code(&state) {
                     Some(code) if code != 6 => Ok(code),
                     _ => unexpected_exit(&mut out),
