@@ -12,10 +12,10 @@ use super::{
 use crate::codex_launch::{config_root, resolve_executable};
 use anyhow::{Context, Result, bail, ensure};
 use matou_native_core::dispatch_model_catalog::{DispatchModelCatalog, dsh};
-use matou_native_core::dispatch_roles::DSH_PROVIDER_EFFORTS;
+use matou_native_core::dispatch_roles::{CODEX_NATIVE_EFFORTS, DSH_PROVIDER_EFFORTS};
 use matou_native_core::dispatch_roles::{
     CODEX_SPEEDS as CODEX_TIERS, DispatchDocument, DispatchRolesConfig, agy_effort_suffix,
-    effort_is_fixed, effort_label_zh, normalize_codex_speed as normalize_codex_tier, speed_options,
+    effort_is_fixed, normalize_codex_speed as normalize_codex_tier, speed_options,
 };
 use matou_native_core::git_repo::git_command;
 use regex::Regex;
@@ -321,12 +321,12 @@ fn role_options(
             }
             let efforts: &[&str] = if agent == "dsh" {
                 &DSH_PROVIDER_EFFORTS
+            } else if agent == "codex" {
+                &CODEX_NATIVE_EFFORTS
             } else {
                 &["low", "medium", "high", "xhigh"]
             };
-            if efforts.contains(&role.effort.as_str())
-                || agent == "codex" && role.effort == "minimal"
-            {
+            if efforts.contains(&role.effort.as_str()) {
                 options.insert("effort".into(), json!(role.effort));
             }
         }
@@ -622,7 +622,7 @@ pub(super) fn launch_turn_locked(
                 .filter(|_| agent == "agy")
                 .or_else(|| options["effort"].as_str())
                 .unwrap_or_default();
-            specs.push(format!("推理 {}", effort_label_zh(effort)));
+            specs.push(format!("推理 {effort}"));
         }
         if ignored_role_flags.contains(&"--speed") && agent == "codex" {
             let tier = codex_tier(options);
@@ -1258,7 +1258,7 @@ fn configure_codex(
     let options = &mut state["options"];
     let effort = required_str(options, "effort")?.to_owned();
     ensure!(
-        ["minimal", "low", "medium", "high", "xhigh"].contains(&effort.as_str()),
+        CODEX_NATIVE_EFFORTS.contains(&effort.as_str()),
         "无效的 Codex --effort"
     );
     let request = options["modelRequest"]
@@ -2457,12 +2457,7 @@ fn publish_status(state: &Value) {
     } else {
         options["effort"].as_str()
     };
-    let effort = effort.map(|effort| {
-        format!(
-            "{}推理",
-            matou_native_core::dispatch_roles::effort_label_zh(effort)
-        )
-    });
+    let effort = effort.map(|effort| format!("推理 {effort}"));
     let tier = (agent_id(state) == "codex").then(|| codex_tier(options));
     let tier_label = speed_options("codex")
         .iter()

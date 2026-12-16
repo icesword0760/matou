@@ -3,12 +3,15 @@ mod agy_catalog;
 mod agents;
 mod dsh_standard;
 pub use dsh_standard::{standard_summary,verify_standard_summary};
-pub use agents::{chat_fallback,verify_dsh_models,CODEX_SUBSCRIPTION,codex_subscription_catalog};
+pub use agents::{SearchService,CHAT_EFFORTS,DEEPSEEK_SEARCH,preset_efforts,preset_chat_endpoint,preset_limit,search_catalog,chat_fallback,verify_dsh_models,CODEX_SUBSCRIPTION,codex_subscription_catalog};
 pub(crate) use agents::project_claude;
 pub use agents::{claude_reference,dsh_summary_config,verify_dsh_summary_patch};
 pub use agents::{AgentChoice, AgentRoute, AgentTarget, CODEX_EFFORTS, antigravity_efforts, codex_compaction_endpoint};
 mod format;
 mod models;
+mod efforts;
+pub use efforts::{effort_options, declared_efforts, thinking_types, deepseek_model, canonical_effort};
+pub(crate) use efforts::options as model_effort_options;
 
 use std::{
     collections::BTreeMap,
@@ -1108,11 +1111,11 @@ fn validate_subscription_role(
         .context("Selected model is not available")?;
     if let Some(effort) = effort.filter(|effort| *effort != "follow") {
         let supported = model["supportedEfforts"].as_array().map_or_else(
-            || effort != "max" || subscription_max_effort(subscription, model),
+            || CHAT_EFFORTS.contains(&effort) && (effort != "max" || subscription_max_effort(subscription, model)),
             |values| values.iter().any(|value| value == effort),
         );
         ensure!(
-            supported && (effort != "max" || subscription["provider"] != "codex"),
+            supported && (subscription["provider"] != "codex" || CODEX_EFFORTS.contains(&effort)),
             "Selected model does not support this reasoning effort"
         );
     }
@@ -1277,7 +1280,7 @@ fn subscription_max_effort(subscription: &Value, model: &Value) -> bool {
 
 fn snapshot(state: &Value) -> Result<Value> {
     let mut available;
-    let state=if CLIS.iter().any(|cli|state["providers"][cli].as_array().is_some_and(|rows|rows.iter().any(|r|r["agentCatalogs"]["claude-code"].is_object() || chat_fallback(r,"claude-code").is_some()))) {
+    let state=if CLIS.iter().any(|cli|state["providers"][cli].as_array().is_some_and(|rows|rows.iter().any(|r|r["agentCatalogs"]["claude-code"].is_object() || chat_fallback(&agents::effective_provider(r),"claude-code").is_some()))) {
         available=state.clone();
         agents::project_claude_catalog(&mut available)?;
         &available
@@ -1324,7 +1327,12 @@ fn redact(value: &Value) -> Value {
 }
 
 fn view(row: &Value) -> Result<Value> {
+    let effective = agents::effective_provider(row);
+    let row = effective.as_ref();
     let mut public = Map::new();
+    if matches!(effective, std::borrow::Cow::Owned(_)) {
+        public.insert("automaticChat".into(), json!(true));
+    }
     copy_strings(
         &mut public,
         row,

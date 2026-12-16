@@ -33,6 +33,8 @@ use tokio::{
 use tower_service::Service;
 
 mod protocols;
+pub(crate) mod services;
+use matou_native_core::provider_config::SearchService;
 #[cfg(test)]
 use protocols::{citations, gemini_query};
 #[cfg(test)]
@@ -183,7 +185,7 @@ pub(crate) fn agy_chat(route: &AgentRoute, env: &mut Env) -> Result<Router> {
         worker: None,
     })
 }
-fn bypass_loopback(env: &mut Env) {
+pub(crate) fn bypass_loopback(env: &mut Env) {
     for key in ["NO_PROXY", "no_proxy"] {
         let mut value = env
             .get(OsStr::new(key))
@@ -432,24 +434,32 @@ impl State {
             _ => Err(StatusCode::NOT_FOUND),
         }
     }
+    async fn query(&self, path: &str, request: Value) -> Result<Value, SearchError> {
+        self.search.fetch(&self.proxy, path, request).await
+    }
+}
+impl Destination {
     async fn post(
         &self,
-        target: &Destination,
+        proxy_env: &ProxyEnvironment,
         path: &str,
         data: Bytes,
     ) -> Option<(Response<Incoming>, http_proxy::AbortOnDrop)> {
-        let uri: Uri = format!("{}{path}", target.base).parse().ok()?;
+        let uri: Uri = format!("{}{path}", self.base).parse().ok()?;
         let mut req = Request::post(uri.path_and_query()?.as_str())
             .header(header::HOST, uri.authority()?.as_str())
-            .header(header::AUTHORIZATION, format!("Bearer {}", target.key))
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.key))
             .header(header::CONTENT_TYPE, "application/json");
-        if matches!(self.protocol, Protocol::Dsh) {
+        if path.is_empty() && SearchService::at(&self.base) == Some(SearchService::MiniMax) {
+            req = req.header("MM-API-Source", "Minimax-MCP");
+        }
+        if path == "/messages" {
             req = req
-                .header("x-api-key", &target.key)
+                .header("x-api-key", &self.key)
                 .header("anthropic-version", "2023-06-01");
         }
         let mut req = req.body(Full::new(data)).ok()?;
-        let (mut sender, driver) = if let Some(proxy) = self.proxy.resolve(&uri, || None).ok()? {
+        let (mut sender, driver) = if let Some(proxy) = proxy_env.resolve(&uri, || None).ok()? {
             http_proxy::connect_proxy(&proxy, &uri, &mut req)
                 .await
                 .ok()?
@@ -465,10 +475,15 @@ impl State {
         let res = sender.send_request(req).await.ok()?;
         Some((res, driver))
     }
-    async fn query(&self, path: &str, request: Value) -> Result<Value, SearchError> {
+    async fn fetch(
+        &self,
+        proxy: &ProxyEnvironment,
+        path: &str,
+        request: Value,
+    ) -> Result<Value, SearchError> {
         timeout(Duration::from_secs(50), async {
             let (response, _guard) = self
-                .post(&self.search, path, request.to_string().into())
+                .post(proxy, path, request.to_string().into())
                 .await
                 .ok_or(SearchError::Network)?;
             match response.status().as_u16() {
@@ -487,9 +502,9 @@ impl State {
                 serde_json::from_slice(&data).map_err(|_| SearchError::Unverified)?;
             if !result["error"].is_null()
                 || data
-                    .windows(self.search.key.len())
-                    .any(|w| w == self.search.key.as_bytes())
-                || result.to_string().contains(&self.search.key)
+                    .windows(self.key.len())
+                    .any(|w| w == self.key.as_bytes())
+                || result.to_string().contains(&self.key)
             {
                 return Err(SearchError::Unverified);
             }

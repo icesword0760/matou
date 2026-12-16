@@ -1589,13 +1589,12 @@ fn catalog_model(model: &Value) -> Option<CatalogModel> {
         context_window: model["contextWindow"].as_u64(),
         max_context_window: model["maxContextWindow"].as_u64(),
         max_output_tokens: model["maxOutputTokens"].as_u64(),
-        supported_efforts: model["supportedEfforts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        supported_efforts: model["supportedEfforts"].as_array().map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        }),
     })
 }
 

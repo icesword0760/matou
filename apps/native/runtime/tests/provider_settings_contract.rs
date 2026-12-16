@@ -582,11 +582,12 @@ fn discovers_models_and_classifies_loopback_http_results() -> Result<()> {
             }, {"id": "MiniMax-Text-01"}, {
                 "id": "a", "displayName": "Discovery A", "contextWindow": 200000,
                 "maxContextWindow": 1000000, "maxOutputTokens": 4096,
-                "supportedEfforts": ["high", "low"]
+                "supportedEfforts": ["high", "bogus", "low"]
             }, {"id": "glm-5.3[1M]", "contextWindow": 900000}, {"id": "glm-5.4"},
             {"id": "kimi-k3"}, {"id": "kimi-k3[1m]", "contextWindow": 1000000}, {"id": "z"}]
         })
     );
+    assert_eq!(matou_native_core::provider_config::effort_options(&found["models"],"claude-code","a"),Some(vec!["low","high"]));
     let closed = TcpListener::bind(("127.0.0.1", 0))?;
     let changed = format!("http://{}/v1", closed.local_addr()?);
     runtime.send([fetch_models(

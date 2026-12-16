@@ -26,9 +26,9 @@ use matou_native_core::{
         DispatchModelCatalog, foreman::ForemanModelResolution, probe_local_cli_models,
     },
     dispatch_roles::{
-        AGY_EFFORTS, AgentRoleConfig, BUILTIN_AGENTS, CODEX_EFFORTS, DSH_EFFORTS, DispatchRoleMode,
+        AgentRoleConfig, BUILTIN_AGENTS, DispatchRoleMode,
         DispatchDocument, DispatchRolesConfig, DispatchRolesSnapshot, DispatchRolesStore, ROLE_MAX_CHARS,
-        agent_display_name, agy_effort_suffix, default_role_text, effort_is_fixed, effort_label_zh,
+        agent_display_name, agy_effort_suffix, default_role_text, effort_is_fixed,
         format_roles_markdown, speed_options,
     },
     sessions::InterfaceLocale,
@@ -635,21 +635,7 @@ impl DispatchRolesPanel {
     }
 
     fn effort_label(&self, effort: &str) -> String {
-        if self.locale == InterfaceLocale::Chinese {
-            return effort_label_zh(effort).to_owned();
-        }
-        match effort {
-            "off" => "Off",
-            "none" => "None",
-            "minimal" => "Minimal",
-            "low" => "Low",
-            "medium" => "Medium",
-            "high" => "High",
-            "xhigh" => "Extra high",
-            "max" => "Maximum",
-            other => other,
-        }
-        .to_owned()
+        crate::provider_settings::effort_label(effort,self.locale).into()
     }
 
     fn efforts(&self, agent: &AgentRoleConfig) -> Vec<String> {
@@ -669,12 +655,7 @@ impl DispatchRolesPanel {
         {
             return model.efforts.clone();
         }
-        let efforts: &[&str] = match agent.id.as_str() {
-            "codex" => &CODEX_EFFORTS,
-            "dsh" => &DSH_EFFORTS,
-            _ => &AGY_EFFORTS,
-        };
-        efforts.iter().map(|effort| (*effort).to_owned()).collect()
+        Vec::new()
     }
 
     fn selected(&self, choice: Choice) -> &str {
@@ -1098,7 +1079,7 @@ impl DispatchRolesPanel {
                 self.text("固定（无独立档位）", "Fixed (no separate level)")
                     .to_owned()
             } else if options.is_empty() {
-                self.text("无可选档位", "No available level").to_owned()
+                self.text("档位未确认", "Unverified levels").to_owned()
             } else {
                 self.effort_label(selected)
             }

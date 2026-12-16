@@ -100,7 +100,6 @@ impl SettingsShell {
     pub(super) fn search_row_for_agent(
         &mut self,
         agent: &str,
-        protocol: &str,
         plan: &Value,
         enabled: bool,
         levels: &impl Fn(&Value) -> Vec<(String, Value)>,
@@ -114,18 +113,19 @@ impl SettingsShell {
         let mut sources = vec![(follow.to_owned(), Value::Null)];
         let mut models = vec![];
         let mut source = Value::Null;
+        let mut messages_search = false;
+        let mut dedicated = None;
         for p in &self.providers.shared {
-            let cat = &p["agentCatalogs"][agent];
-            if cat["protocol"] != protocol {
-                continue;
-            }
-            let Some(items) = cat["searchModels"].as_array().filter(|ms| !ms.is_empty()) else {
+            let Some(cat) = matou_native_core::provider_config::search_catalog(p, agent) else {continue};
+            let Some(items) = cat["models"].as_array().filter(|ms| !ms.is_empty()) else {
                 continue;
             };
             let target =
                 |m: &Value| json!({"source":p["cli"],"providerId":p["id"],"model":m["id"]});
             sources.push((channel_name(p, &self.providers.shared), target(&items[0])));
             if selected["source"] == p["cli"] && selected["providerId"] == p["id"] {
+                dedicated = cat["endpoint"].as_str().and_then(matou_native_core::provider_config::SearchService::at);
+                messages_search = cat["endpoint"] == matou_native_core::provider_config::DEEPSEEK_SEARCH;
                 source = target(&items[0]);
                 models.extend(
                     items
@@ -143,13 +143,16 @@ impl SettingsShell {
         } else {
             self.inactive_field(st, follow)
         };
-        let model = if !models.is_empty() {
+        let selected_available = models.iter().any(|(_, value)| value == selected);
+        let model = if dedicated.is_some() && selected_available {
+            self.inactive_field(mt,l.text("无需选择模型","No model required"))
+        } else if !models.is_empty() {
             self.agent_picker(Field::SearchModel, mt, models, selected.clone(), window, cx)
         } else {
             self.inactive_field(mt, selected["model"].as_str().unwrap_or(empty))
         };
-        let opts = levels(&selected["model"]);
-        let effort = if agent == "dsh" {
+        let opts = levels(selected);
+        let effort = if agent == "dsh" || messages_search || dedicated.is_some() {
             self.inactive_field(et, l.text("不支持调整", "Not adjustable"))
         } else if selected.is_object() && opts.len() > 1 {
             self.agent_picker(
@@ -170,7 +173,15 @@ impl SettingsShell {
                 },
             )
         };
-        let hint = if selected.is_object() {
+        let hint = if selected.is_object() && !selected_available {
+            l.text("当前搜索模型不可用，请重新选择或沿用原生搜索。", "Search model unavailable. Choose another model or native search.")
+        } else if dedicated == Some(matou_native_core::provider_config::SearchService::MiniMax) {
+            l.text("只发送搜索词。需要 MiniMax 搜索权限，可能产生费用。","Only the query is sent. MiniMax search access required. Charges may apply.")
+        } else if dedicated.is_some() {
+            l.text("使用供应商的独立搜索服务，只发送搜索词，可能产生费用。","Only the query is sent to this provider’s search service. Charges may apply.")
+        } else if messages_search {
+            l.text("DeepSeek 搜索使用独立接口，不调整推理强度。搜索内容会发送给 DeepSeek，可能产生费用。","DeepSeek search uses a separate API without adjustable reasoning. Queries go to DeepSeek and may incur charges.")
+        } else if selected.is_object() {
             l.text("仅搜索时使用，切换主模型不改变此配置。搜索内容会发送给指定供应商，可能产生费用。","Only for search. The selected provider receives search content and may charge fees.")
         } else if !enabled {
             l.text(
@@ -178,7 +189,7 @@ impl SettingsShell {
                 "Choose a managed default to configure independent search.",
             )
         } else if !available {
-            l.text("请在供应商中配置兼容的搜索型号，无需添加到底栏。","Add a compatible search model in the provider editor. No footer entry is required.")
+            l.text("暂未发现支持网页搜索的兼容模型，将沿用原生搜索。可在供应商中点「获取模型」刷新。","No compatible search models found. Using native search. Refresh the provider model list.")
         } else {
             l.text(
                 "未指定时沿用原生搜索，搜索型号不必加入底栏。",
@@ -307,7 +318,7 @@ impl SettingsShell {
         let first = prefer
             .and_then(|p| {
                 free.iter().find(|r| {
-                    r["target"]["source"] == p["cli"] && r["target"]["providerId"] == p["id"]
+                    r["target"]["source"] == p["cli"] && r["target"]["providerId"] == p["id"] && r["target"]["model"] == p["model"]
                 })
             })
             .or_else(|| free.first());
@@ -438,7 +449,7 @@ impl SettingsShell {
                             cx,
                         )
                     } else {
-                        self.inactive_field(et, l.text("模型默认", "Model default"))
+                        self.inactive_field(et, &opts[0].0)
                     };
                     let wt = l.text("上下文窗口", "Context window");
                     let mut options = window_options(agent, n, None, l);
@@ -559,7 +570,7 @@ impl SettingsShell {
             ] {
                 if f != Field::AddSource && source_of(r).is_null()
                     || f == Field::AddEffort
-                        && effort_levels(agent, &r["target"]["model"], self.locale).len() == 1
+                        && targeted_efforts(agent, &r["target"], &main_sources(agent, &self.providers), self.locale).len() == 1
                     || f == Field::AddWindow && agent == "antigravity" && !matou_native_core::provider_config::ProviderConfigStore::AGY_MANAGED
                 {
                     continue;

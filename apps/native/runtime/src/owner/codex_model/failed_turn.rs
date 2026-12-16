@@ -69,7 +69,7 @@ pub(super) fn budget(log: &[u8], id: &str, model: &str, provider: &str) -> Optio
         if index == 0 {
             if kind != ("session_meta", "")
                 || p["id"] != id
-                || p["cli_version"] != "0.169.1"
+                || !super::compatible_version(p["cli_version"].as_str()?)
                 || p["model_provider"] != provider
                 || text(&p["base_instructions"]["text"]).is_none()
             {

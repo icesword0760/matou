@@ -68,6 +68,7 @@ fn search_route(
     native_source(agent)?;
     let mut route = resolve_catalog(state, agent, target, true)?;
     if let Some(level) = effort {
+        ensure!(route.endpoint != DEEPSEEK_SEARCH && SearchService::at(&route.endpoint).is_none(), "Search service has no reasoning level");
         ensure!(
             match agent {
                 "antigravity" => antigravity_efforts(&target.model).contains(&level),

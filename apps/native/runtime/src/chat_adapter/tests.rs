@@ -6,6 +6,7 @@ fn fixture() -> (AgentRoute, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     (
         AgentRoute {
+            thinking_switch: false,
             via_chat: true,
             target: AgentTarget {
                 source: "codex".into(),
@@ -44,6 +45,9 @@ fn refuses_unknown_tools_and_modalities() {
 }
 
 fn mock(listener: TcpListener, reply: String) -> thread::JoinHandle<Value> {
+    mock_model(listener,reply,"deepseek-chat".into())
+}
+fn mock_model(listener: TcpListener, reply: String,expected_model:String) -> thread::JoinHandle<Value> {
     thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -71,7 +75,7 @@ fn mock(listener: TcpListener, reply: String) -> thread::JoinHandle<Value> {
                 ];
                 reader.read_exact(&mut data).unwrap();
                 let body: Value = serde_json::from_slice(&data).unwrap();
-                assert_eq!(body["model"], "deepseek-chat");
+                assert_eq!(body["model"], expected_model);
                 assert!(body["messages"].to_string().contains("MARKER"));
                 assert!(!headers.contains("private-header"));
                 assert!(!body.to_string().contains("private-metadata"));
@@ -260,10 +264,43 @@ fn non_streaming_and_incomplete_tool_rejection() {
 }
 
 fn stock(agent: &str, bin: &str) {
+    stock_level(agent, bin, None)
+}
+
+fn stock_level(agent: &str, bin: &str, level: Option<&str>) {
     let root = tempfile::tempdir().unwrap();
-    let (route, listener) = fixture();
+    let (mut route, listener) = fixture();
+    if let Some(level) = level {
+        use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+        let store = ProviderConfigStore::new(root.path(), ProviderConfigLocale::En);
+        let provider=store.upsert(&json!({"cli":"claude-code","name":"fixture","model":"deepseek-flash","apiKey":route.api_key,"endpoint":"https://api.deepseek.com/anthropic",
+            "modelMetadata":[{"id":"deepseek-flash","contextWindow":1048576,"supportedEfforts":["low","high","max"]}]})).unwrap();
+        let plan = json!({"rows":[{"target":{"source":"claude-code","providerId":provider["id"],"model":"deepseek-flash"},"effort":"none"}],"defaultIndex":0});
+        store
+            .edit_agent_allocation(
+                agent,
+                false,
+                store.snapshot().unwrap()["revision"].as_u64().unwrap(),
+                Some(&plan),
+            )
+            .unwrap();
+        let mut card = store.agent_default(agent).unwrap().unwrap().binding();
+        assert!(
+            store
+                .session_efforts(agent, &card)
+                .unwrap()
+                .iter()
+                .any(|v| v == level)
+        );
+        card["agentEffort"] = json!(level);
+        let local = route.endpoint;
+        route = store.agent_launch(agent, Some(&card)).unwrap().unwrap();
+        assert!(route.thinking_switch);
+        // The sole network destination in this test is the loopback fixture.
+        route.endpoint = local;
+    }
     let adapter = ChatAdapter::start(agent, &route, &Default::default()).unwrap();
-    let server = mock(listener,"data: {\"choices\":[{\"delta\":{\"content\":\"FIXTURE_OK\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into());
+    let server = mock_model(listener,"data: {\"choices\":[{\"delta\":{\"content\":\"FIXTURE_OK\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into(),route.target.model.clone());
     let mut cmd = std::process::Command::new(std::env::var_os(bin).unwrap());
     cmd.env_clear()
         .env("HOME", root.path())
@@ -286,6 +323,22 @@ fn stock(agent: &str, bin: &str) {
                 "10s",
                 "-p",
             ]),
+        "dsh" => {
+            let patch = root.path().join("fixture.yml");
+            let dump = "- id: llm-pi-ai\n- id: agent-default-model\n";
+            let content = crate::dsh_launch::model_patch_at(
+                dump,
+                &route,
+                &format!("{}/v1", adapter.base_url),
+            )
+            .unwrap();
+            assert!(!content.contains("reasoningEffort"));
+            std::fs::write(&patch, content).unwrap();
+            cmd.env("DSH_HOME", root.path().join("dsh"))
+                .env("MATOU_DSH_ROUTE_KEY", &adapter.token)
+                .args(["headless", "--patch"])
+                .arg(patch)
+        }
         "codex" => cmd
             .env("CODEX_HOME", root.path())
             .env("DEMO_KEY", &adapter.token)
@@ -300,7 +353,7 @@ fn stock(agent: &str, bin: &str) {
                 "-c",
                 "model_provider=\"fixture\"",
                 "-c",
-                "model=\"deepseek-chat\"",
+                &format!("model={}", json!(route.target.model)),
                 "-c",
                 "model_providers.fixture.name=\"fixture\"",
                 "-c",
@@ -323,13 +376,49 @@ fn stock(agent: &str, bin: &str) {
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .args(["--bare", "--model", "deepseek-chat", "-p"]),
     };
+    if agent == "codex"
+        && let Some(value) =
+            level.filter(|v| matou_native_core::provider_config::CODEX_EFFORTS.contains(v))
+    {
+        cmd.arg("-c")
+            .arg(format!("model_reasoning_effort={}", json!(value)));
+    }
     let out = cmd.arg("MARKER").output().unwrap();
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("FIXTURE_OK"),
         "{out:?}"
     );
-    server.join().unwrap();
+    let body = server.join().unwrap();
+    if let Some(level) = level {
+        assert_eq!(
+            body["thinking"]["type"],
+            if level == "none" {
+                "disabled"
+            } else {
+                "enabled"
+            }
+        );
+        if level == "none" {
+            assert!(body.get("reasoning_effort").is_none())
+        } else {
+            assert_eq!(body["reasoning_effort"], level)
+        }
+        println!(
+            "{agent} {level}: thinking={} reasoning_effort={}",
+            body["thinking"], body["reasoning_effort"]
+        );
+    }
 }
+#[test]
+#[ignore = "requires loopback-only sandbox and isolated CLI executables"]
+fn stock_effort_matrix() {
+    for (agent, bin) in [("codex", "MATOU_TEST_CODEX"), ("dsh", "MATOU_TEST_DSH")] {
+        for level in ["none", "low", "high", "max"] {
+            stock_level(agent, bin, Some(level))
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires isolated HOME, loopback-only sandbox and MATOU_TEST_CODEX"]
 fn stock_codex() {
@@ -554,6 +643,7 @@ fn real_third_party_interop_across_client_protocols() {
     let key = std::env::var("MATOU_REAL_CHAT_KEY").unwrap();
     let model = std::env::var("MATOU_REAL_CHAT_MODEL").unwrap();
     let route = AgentRoute {
+        thinking_switch: false,
         via_chat: true,
         target: AgentTarget {
             source: "codex".into(),
@@ -629,4 +719,15 @@ fn real_third_party_interop_across_client_protocols() {
         res.starts_with("HTTP/1.1 200") && res.contains("tool_use") && res.contains("lookup_code"),
         "real tool call: {res}"
     );
+}
+
+#[test]
+fn agy_session_effort_reaches_chat_even_if_cli_omits_thinking() {
+    let (mut route, listener)=fixture();
+    route.effort=Some("max".into());
+    let adapter=ChatAdapter::start("antigravity", &route, &Default::default()).unwrap();
+    let server=mock(listener,json!({"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}).to_string());
+    let res=send(&adapter.base_url,"/v1beta/models/deepseek-chat:generateContent",&format!("Authorization: Bearer {}",adapter.token),json!({"contents":[{"role":"user","parts":[{"text":"MARKER"}]}]}));
+    assert!(res.contains("hello"),"{res}");
+    assert_eq!(server.join().unwrap()["reasoning_effort"],"max");
 }

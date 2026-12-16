@@ -890,11 +890,11 @@ fn make_draft(
 
 fn effort_supported(provider: SubscriptionProvider, model: &Value, effort: &str) -> bool {
     effort == "follow"
-        || (effort != "max" || provider == SubscriptionProvider::Antigravity)
+        || (provider == SubscriptionProvider::Antigravity || matou_native_core::provider_config::CODEX_EFFORTS.contains(&effort))
             && model["supportedEfforts"].as_array().map_or_else(
                 || {
                     matches!(effort, "low" | "medium" | "high" | "xhigh")
-                        || (effort == "max"
+                        || (effort == "max" && provider==SubscriptionProvider::Antigravity
                             && ["claude", "opus", "fable", "sonnet", "haiku"]
                                 .iter()
                                 .any(|part| model_label(model).contains(part)))

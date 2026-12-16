@@ -151,6 +151,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn effort_discovery_preserves_empty_and_unknown_levels() {
+        let data=discovery_result(&json!({"data":[
+            {"id":"a","supportedEfforts":[],"effort":{"supported_levels":["high"]}},
+            {"id":"b","capabilities":{"effort":{"supported_levels":["none","minimal","future"]}}},
+            {"id":"c","supported_reasoning_levels":[{"effort":"high"}]},
+            {"id":"d","capabilities":{"reasoning":true}}
+        ]})).unwrap();
+        let rows=&data["modelMetadata"];
+        assert_eq!(rows[0]["supportedEfforts"],json!([]));
+        assert_eq!(rows[1]["supportedEfforts"],json!(["none","minimal","future"]));
+        assert_eq!(rows[2]["supportedEfforts"],json!(["high"]));
+        assert!(rows[3].get("supportedEfforts").is_none());
+    }
+
+    #[test]
     fn reads_nested_catalog_limits_and_preserves_explicit_windows() {
         let result = discovery_result(&json!({"data": [
             {"id": "nested", "limit": {"context": 1_000_000, "output": 384_000}},
@@ -315,6 +330,8 @@ mod tests {
     fn search_declarations_are_not_verification() {
         let result=discovery_result(&json!({"data":[{"id":"search-chat","capabilities":{"tools":true}},{"id":"b","capabilities":{"web_search":true}},{"id":"c","capabilities":{"web_search":false}}]})).unwrap();
         assert!(result["modelCandidates"][0].get("webSearchHint").is_none());
+        assert_eq!(result["modelMetadata"][0]["webSearch"], true);
+        assert_eq!(result["modelMetadata"][1]["webSearch"], false);
         assert_eq!(result["modelCandidates"][1]["webSearchHint"], "declared");
         assert_eq!(result["modelCandidates"][2]["webSearchHint"], "unsupported");
     }
@@ -442,10 +459,12 @@ fn discovery_result(body: &Value) -> Result<Value, &'static str> {
             json!({
                 "id": row["id"],
                 "displayName": name.map_or_else(|| row["display_name"].clone(), |name| json!(name)),
+                "webSearch": row["capabilities"]["web_search"].as_bool(),
                 "contextWindow": context_window,
                 "maxContextWindow": row["max_context_window"],
                 "maxOutputTokens": max_output_tokens,
-                "supportedEfforts": row["effort"]["supported_levels"],
+                "thinkingTypes": matou_native_core::provider_config::thinking_types(row),
+                "supportedEfforts": matou_native_core::provider_config::declared_efforts(row),
             })
         })
         .collect();

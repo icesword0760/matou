@@ -472,6 +472,34 @@ pub(crate) fn system_path_alias(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// A new Claude process can name a transcript before creating it. Require
+/// absence at every known project alias, including the reported main path.
+pub(crate) fn unwritten_claude_session(root: &Path, cwd: &Path, id: &str, reported: &Path) -> bool {
+    reported.file_stem().is_some_and(|stem| stem == id)
+        && reported.extension().is_some_and(|ext| ext == "jsonl")
+        && reported.starts_with(root)
+        && reported
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && claude_session_absent(root, cwd, id)
+}
+pub(crate) fn claude_session_absent(root: &Path, cwd: &Path, id: &str) -> bool {
+    let Ok(workspace) = cwd.canonicalize() else {
+        return false;
+    };
+    if !valid_id(id) || !root.is_absolute() {
+        return false;
+    }
+    let paths = project_names(cwd, &workspace)
+        .into_iter()
+        .map(|name| root.join(name).join(format!("{id}.jsonl")))
+        .collect::<Vec<_>>();
+    paths.iter().all(|p| {
+        p.symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Verify a failed Fork source against its actual project and conversation ID.
 pub(crate) fn verify_fork_history(root: Option<&Path>, cwd: &Path, id: &str) -> anyhow::Result<()> {
     use matou_native_core::fork_source::ForkDisabledReason::{HistoryMissing, HistoryUnverified};

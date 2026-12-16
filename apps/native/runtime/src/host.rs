@@ -4,6 +4,7 @@
 //! vertical slice hosts the owner in a background thread; standalone runtime
 //! transport and additional windows remain separate migration work.
 mod agent_switch;
+mod claude_picker;
 mod agy_compact;
 mod project_session_catalog;
 use agent_switch::ModelSwitch;
@@ -783,6 +784,7 @@ pub enum Command {
         request_id: u64,
         interrupt_if_empty: bool,
     },
+    AgentSetupInput { session_id:String, request_id:u64, bytes:Vec<u8> },
     Input {
         session_id: String,
         bytes: Vec<u8>,
@@ -868,6 +870,15 @@ pub enum Command {
     StartFreshProviderSession {
         session_id: String,
     },
+    SwitchClaudeInPlace {
+        model: String,
+        effort: Option<String>,
+        request_id: u64,
+        session_id: String,
+        run_id: String,
+        binding_id: String,
+        revision: u64,
+    },
     InspectAgentModels {
         request_id: u64,
         session_id: String,
@@ -887,6 +898,16 @@ pub enum Command {
         binding_id: String,
         revision: u64,
         target: AgentTarget,
+    },
+    SetSessionEffort {
+        request_id: u64,
+        session_id: String,
+        run_id: String,
+        binding_id: String,
+        revision: u64,
+        target: AgentTarget,
+        role: Option<String>,
+        level: Option<String>,
     },
     ConfirmAgentModelSwitch {
         request_id: u64,
@@ -4210,7 +4231,13 @@ struct PendingShellSubmission {
 
 const WORKSPACE_PATH_INVALID: &str = "工作区目录不可用，请先在本地恢复原路径，或移出该工作区";
 const WORKSPACE_POLL_INTERVAL: Duration = Duration::from_secs(30);
-type WorkerOperation = (String, Receiver<Result<()>>, bool);
+enum WorkerOperationKind {
+    Input,
+    Refresh,
+    NoRefresh,
+}
+
+type WorkerOperation = (String, Receiver<Result<()>>, WorkerOperationKind);
 
 fn active_path_interval(invalid: bool) -> Duration {
     if invalid {
@@ -4337,8 +4364,10 @@ pub fn storage_command_rejected(command: Command, code: &str, message: &str) -> 
         | Command::CheckDshCompaction { request_id, .. }
         | Command::SaveAgentAllocation { request_id, .. }
         | Command::SaveAgentChoice { request_id, .. }
+        | Command::SwitchClaudeInPlace { request_id, .. }
         | Command::InspectAgentModels { request_id, .. }
         | Command::CompactAgentSession { request_id, .. }
+        | Command::SetSessionEffort { request_id, .. }
         | Command::ConfirmAgentModelSwitch { request_id, .. }
         | Command::SaveProvider { request_id, .. }
         | Command::FetchProviderModels { request_id, .. }
@@ -5240,6 +5269,7 @@ fn run_writable_domain(
     let mut quota_retry_results = HashMap::<String, (u64, String, Value)>::new();
     let mut quota_applies = HashSet::<String>::new();
     let mut scroll_requests = HashMap::<String, u64>::new();
+    let mut pickers = HashMap::<String, claude_picker::Picker>::new();
     let mut frame_delivery = HashMap::<String, FrameDelivery>::new();
     let mut operations = Vec::<WorkerOperation>::new();
     let mut shell_submissions = HashMap::<String, PendingShellSubmission>::new();
@@ -6583,6 +6613,15 @@ fn run_writable_domain(
                 send.send_blocking(with_graph_projection(reply, projection))?;
                 continue;
             }
+            if let Command::Input { session_id, .. } | Command::Resize { session_id, .. }
+                | Command::Scroll { session_id, .. } | Command::ScrollTo { session_id, .. }
+                | Command::CopySelection { session_id, .. } = &command
+                && let Some(picker) = pickers.get_mut(session_id) {
+                picker.interrupt();
+                // The UI normally locks input. Do not deliver already queued
+                // keystrokes to a hidden menu (especially Enter or a paste).
+                if matches!(command,Command::Input{..}|Command::CopySelection{..}) {continue;}
+            }
             if let Command::Input { session_id, .. } | Command::CopySelection { session_id, .. } =
                 &command
                 && let Some(pending) = shell_submissions.get_mut(session_id)
@@ -7317,6 +7356,16 @@ fn run_writable_domain(
                     ))?;
                     continue;
                 }
+                Command::AgentSetupInput {session_id,request_id,bytes} => {
+                    // A delayed setup key must never be interpreted as a chat submission.
+                    if let Some(change)=permission_changes.get(&session_id)
+                        && change.switch.as_ref().is_some_and(|s|s.request_id==request_id)
+                        && let PermissionPhase::AwaitingIdentity{run_id,consent_shown:true,..}=&change.phase
+                        && let Err(error)=owner.send_agy_setup_input(&session_id,run_id,bytes) {
+                        send.send_blocking(Event::Diagnostic(format!("{error:#}")))?;
+                    }
+                    continue;
+                }
                 Command::Input {
                     session_id,
                     bytes,
@@ -7337,7 +7386,12 @@ fn run_writable_domain(
                         pending.prompt.yield_to_user_input();
                     }
                     if let Some(change) = permission_changes.get(&session_id) {
-                        if change.switch.is_some() {
+                        if change.switch.is_some() || (change.fresh_route.is_some() && change.profile==LaunchProfile::Antigravity) {
+                            if let PermissionPhase::AwaitingIdentity { run_id, consent_shown: true, .. } = &change.phase
+                                && let Err(error) = owner.send_agy_setup_input(&session_id, run_id, bytes)
+                            {
+                                send.send_blocking(Event::Diagnostic(format!("{error:#}")))?;
+                            }
                             continue;
                         }
                         if let Err(error) = owner.send_permission_consent_input(&session_id, bytes)
@@ -7565,6 +7619,26 @@ fn run_writable_domain(
                         false,
                     )
                 }
+                Command::SwitchClaudeInPlace { request_id, session_id, run_id, binding_id, revision, model, effort } => {
+                    let result = (|| -> Result<()> {
+                        ensure!(sessions.contains(&session_id)
+                            && !pickers.contains_key(&session_id)
+                            && !permission_changes.contains_key(&session_id)
+                            && !environment_changes.contains_key(&session_id)
+                            && !recovering.contains_key(&session_id)
+                            && !pending_input.iter().any(|input| input.session_id == session_id),
+                            "会话正在变化，请稍后重试");
+                        let menu = agent_switch::inspect(owner, &options, &switch_store, &session_id)?;
+                        ensure!(menu["revision"] == revision, "配置已变化，请重新选择");
+                        let picker=claude_picker::Picker::start(owner,&session_id,&menu,request_id,run_id,binding_id,model,effort,sequence.get(&session_id).copied().unwrap_or(0))?;
+                        pickers.insert(session_id.clone(),picker);
+                        Ok(())
+                    })();
+                    if let Err(e)=result {
+                        model_results.push(json!({"requestId":request_id,"sessionId":session_id,"state":"blocked","error":e.to_string()}));
+                    }
+                    continue;
+                }
                 Command::InspectAgentModels {
                     request_id,
                     session_id,
@@ -7581,7 +7655,9 @@ fn run_writable_domain(
                 command @ (Command::SetProviderPermissionMode { .. }
                 | Command::AutoCompactAgentSession { .. }
                 | Command::CompactAgentSession { .. }
+                | Command::SetSessionEffort { .. }
                 | Command::ConfirmAgentModelSwitch { .. }) => {
+                    let mut effort_change = None;
                     let auto_turn = match &command {
                         Command::AutoCompactAgentSession { turn_id, .. } => Some(*turn_id),
                         _ => None,
@@ -7594,6 +7670,10 @@ fn run_writable_domain(
                         Command::AutoCompactAgentSession { session_id, run_id, binding_id, revision, target, .. } => (
                             session_id, "default".to_owned(), Some((0, run_id, binding_id, revision, target)),
                         ),
+                        Command::SetSessionEffort {request_id,session_id,run_id,binding_id,revision,target,role,level} => {
+                            effort_change = Some((role,level));
+                            (session_id,"default".into(),Some((request_id,run_id,binding_id,revision,target)))
+                        }
                         Command::CompactAgentSession {request_id,session_id,run_id,binding_id,revision,target}
                         | Command::ConfirmAgentModelSwitch {
                             request_id,
@@ -7626,6 +7706,7 @@ fn run_writable_domain(
                     {
                         continue;
                     }
+                    let changing_effort=effort_change.is_some();
                     let attempt = (|| -> Result<Option<PermissionChange>> {
                         ensure!(
                             !permission_changes.contains_key(&session_id)
@@ -7637,14 +7718,20 @@ fn run_writable_domain(
                             "AI Session is already stopping or recovering"
                         );
                         if let Some((request, run, binding, revision, target)) = model_request {
+                            // Do not retire a worker while it is still receiving input.
+                            ensure!(
+                                sessions.contains(&session_id)
+                                    && !environment_changes.contains_key(&session_id)
+                                    && !pending_input.iter().any(|input| input.session_id == session_id)
+                                    && !shell_submissions.contains_key(&session_id)
+                                    && !operations.iter().any(|(id, _, kind)| {
+                                        id == &session_id && matches!(kind, WorkerOperationKind::Input)
+                                    }),
+                                "请等待会话空闲"
+                            );
                             if let Some(turn) = auto_turn {
                                 ensure!(
-                                    sessions.contains(&session_id)
-                                        && focused_session.as_ref() == Some(&session_id)
-                                        && !environment_changes.contains_key(&session_id)
-                                        && !pending_input.iter().any(|input| input.session_id == session_id)
-                                        && !shell_submissions.contains_key(&session_id)
-                                        && !operations.iter().any(|(id, _, _)| id == &session_id)
+                                    focused_session.as_ref() == Some(&session_id)
                                         && !agy_auto_failed.contains(&binding)
                                         && owner.agy_auto_turn(&session_id, Some(turn)).is_some()
                                         && owner.antigravity_binding(&session_id)?.is_some_and(|b| {
@@ -7653,6 +7740,13 @@ fn run_writable_domain(
                                         && switch_store.agy_auto_compaction(&target)?,
                                     "Automatic compaction is no longer safe"
                                 );
+                            }
+                            if let Some((role,level)) = effort_change {
+                                return agent_switch::effort::change(owner,&options,&switch_store,&session_id,request,&run,&binding,revision,target,role,level);
+                            }
+                            if !compact && target.source=="claude-code" && owner.session(&session_id)?.is_some_and(|s|s.kind=="claude-code")
+                                && agent_switch::inspect(owner,&options,&switch_store,&session_id)?["liveModel"]==true {
+                                return agent_switch::direct::change(owner,&options,&switch_store,&session_id,&run,&binding,revision,&target,request,None).map(Some);
                             }
                             return ModelSwitch::begin(
                                 owner,
@@ -7697,8 +7791,16 @@ fn run_writable_domain(
                         }) {
                             return Ok(None);
                         }
+                        let fresh_route = if binding.is_none() && matches!(profile, LaunchProfile::Antigravity | LaunchProfile::Codex) {
+                            owner.route_for_permission_change(&session_id, &mode)?
+                        } else {None};
+                        let claude_carry = if profile==LaunchProfile::ClaudeCode {
+                            binding.as_ref().map(|b|owner.claude_permission_state(&session_id,b)).transpose()?
+                        } else {None};
                         let stopped = owner.stop_for_permission_change(&session_id)?;
                         Ok(Some(PermissionChange {
+                            claude_carry,
+                            fresh_route,
                             switch: None,
                             profile,
                             mode: mode.clone(),
@@ -7731,6 +7833,7 @@ fn run_writable_domain(
                                 history_gap: None,
                             })?;
                         }
+                        Ok(None) if model_id.is_some() => model_results.push(json!({"requestId":model_id,"sessionId":session_id,"state":if changing_effort {"effort-set"} else {"model-set"}})),
                         Ok(None) => {
                             permission_results.push(permission_result(&session_id, &mode, None))
                         }
@@ -8884,7 +8987,14 @@ fn run_writable_domain(
                     .viewport_dirty = true;
                 dirty.insert(session_id.clone());
             }
-            operations.push((session_id, result, refresh && !viewport_changed));
+            // A frame acknowledgement can arrive in the same batch as a model
+            // switch. Only queued input needs to finish before retiring the PTY.
+            let kind = if refresh && !viewport_changed {
+                WorkerOperationKind::Refresh
+            } else {
+                WorkerOperationKind::NoRefresh
+            };
+            operations.push((session_id, result, kind));
         }
         // Revalidate a selected card after the background read, after any queued
         // navigation/close commands have had a chance to change its authority.
@@ -9334,7 +9444,7 @@ fn run_writable_domain(
                     }
                     provider_identity_events.push(result);
                 }
-                OwnerEvent::RebuildClaudeFork {
+                OwnerEvent::ReopenProvider {
                     session_id,
                     rebuild,
                 } => {
@@ -9354,12 +9464,12 @@ fn run_writable_domain(
                         launch_retries.insert(
                             session_id,
                             LaunchRetry {
-                                activity: rebuild.activity,
+                                activity: rebuild.as_ref().map_or(LaunchActivity::Record, |r| r.activity),
                                 workspace_id,
                                 recovering: true,
                                 validated: false,
                                 fresh_codex: false,
-                                claude_rebuild: Some(rebuild),
+                                claude_rebuild: rebuild,
                             },
                         );
                     }
@@ -9537,6 +9647,10 @@ fn run_writable_domain(
                     graph_dirty = true;
                 }
                 Ok(PermissionProgress::ConsentPrompt) => {
+                    if change.profile == LaunchProfile::Antigravity && let Some(switch)=&change.switch {
+                        model_results.push(switch.result(id, "setup"));
+                        graph_dirty=true;
+                    }
                     // The terminal already knows how to accept keystrokes in Ready.
                     // The host continues to gate which bytes reach the replacement.
                     send.send_blocking(Event::Recovery {
@@ -9603,6 +9717,17 @@ fn run_writable_domain(
                         state,
                         history_gap: None,
                     })?;
+                    if change.profile == LaunchProfile::Codex
+                        && let Some(binding) = &change.binding
+                        && owner.codex_binding(&id)?.is_some_and(|b| b.id == binding.id
+                            && b.provider_session_id == binding.provider_session_id
+                            && b.restore_state == "restoring")
+                    {
+                        owner.change_codex_restore(&id, ClaudeRestore::Fail {
+                            binding_id: &binding.id,
+                            error: "Original model recovery unconfirmed",
+                        })?;
+                    }
                     if let Some(binding) = &change.binding
                         && owner
                             .antigravity_binding(&id)?
@@ -9950,9 +10075,9 @@ fn run_writable_domain(
                 }
             },
         );
-        operations.retain(|(session_id, result, refresh)| match result.try_recv() {
+        operations.retain(|(session_id, result, kind)| match result.try_recv() {
             Ok(Ok(())) => {
-                if *refresh {
+                if !matches!(kind, WorkerOperationKind::NoRefresh) {
                     dirty.insert(session_id.clone());
                 }
                 false
@@ -10245,8 +10370,49 @@ fn run_writable_domain(
             send_sidebar(owner, window_id, send)?;
             tasks_dirty = false;
         }
+        pickers.retain(|id, picker| {
+            let active = owner.claude_picker_ready(id,&picker.run);
+            let latest = sequence.get(id).copied().unwrap_or(0);
+            if active { picker.cancel_if_visible(owner,id,latest); }
+            let confirmed = active && picker.submitted && picker.clean_frame && owner.claude_binding(id).ok().flatten()
+                .filter(|b|b.id == picker.binding)
+                .is_some_and(|b| {
+                    if let Some(role) = picker.role.as_deref() {
+                        return owner.claude_live_role(id,&picker.run,&b.provider_session_id)
+                            .is_some_and(|(r,_,m)| r == role && m == picker.model)
+                            && picker.effort.as_deref().is_none_or(|level| owner.confirm_claude_role_effort(
+                                id, &picker.run, &b.provider_session_id, role, level,
+                            ));
+                    }
+                    owner.direct_claude_gateway(id,&picker.run,&b.provider_session_id)
+                        .is_some_and(|(gateway,selector,native,_)| native == picker.model && picker.effort.as_ref()
+                            .is_none_or(|level|gateway.direct_effort(selector).flatten().as_ref()==Some(level)))
+                });
+            if confirmed || !active || (picker.cancelled && picker.clean_frame) || Instant::now() >= picker.deadline {
+                if active && !confirmed {
+                    picker.abort(owner,id,latest);
+                    // A different dialog can temporarily hide the picker.
+                    // Never turn that into a restart on the next click.
+                }
+                // Discard a stale in-flight SelectedView. The next read fetches
+                // current contents without acknowledging an unseen sequence.
+                views.remove(id);
+                if sessions.contains(id) && owner.model_run(id)==Some(&picker.run) {
+                    dirty.insert(id.clone());
+                }
+                model_results.push(picker.result(id,confirmed));
+                return false;
+            }
+            true
+        });
         views.retain(|session_id, pending| match pending.receive.try_recv() {
             Ok(Ok((screen, modes, selection))) => {
+                if let Some(picker)=pickers.get_mut(session_id) {
+                    // Keep consuming PTY output on this card only. The desktop
+                    // keeps its last frame, so no synthetic Applied is necessary.
+                    picker.frame(owner,session_id,&screen,pending.sequence);
+                    return false;
+                }
                 if send
                     .send_blocking(Event::Frame {
                         session_id: session_id.clone(),
@@ -10668,6 +10834,10 @@ fn shell_promotion_failure_message(
 }
 
 struct PermissionChange {
+    claude_carry: Option<crate::owner::ClaudePermissionState>,
+    // An untouched card has no durable binding yet. Freeze its verified route
+    // before stopping the worker; permission changes must not select a default.
+    fresh_route: Option<Value>,
     switch: Option<ModelSwitch>,
     profile: LaunchProfile,
     mode: String,
@@ -10732,6 +10902,31 @@ impl PermissionChange {
                     }
                 }
                 if let Some(switch) = &mut self.switch {
+                    if let Some(original) = &switch.fresh_original {
+                        let agent = original["provider"].as_str().context("Unknown card")?;
+                        ensure!(
+                            owner
+                                .environment_provider_binding(session_id, agent)?
+                                .is_none(),
+                            "Conversation already started"
+                        );
+                        let settings = if switch.reverting {
+                            original
+                        } else {
+                            &switch.requested_settings
+                        };
+                        let (target, hash) = switch.selected();
+                        self.phase = PermissionPhase::Preparing(None);
+                        let intent = LaunchIntent::ModelRestart(target, hash, settings);
+                        self.phase = PermissionPhase::Preparing(Some(prepare_launch(
+                            owner,
+                            options,
+                            session_id,
+                            intent,
+                            role_requests,
+                        )?));
+                        return Ok(PermissionProgress::Pending);
+                    }
                     let binding = self.binding.as_ref().context("Missing original binding")?;
                     let dsh = self.profile == LaunchProfile::Dsh;
                     let current = if self.profile == LaunchProfile::Codex {
@@ -10803,6 +10998,13 @@ impl PermissionChange {
                 }
                 // Record that the metadata was written before scheduling fallible preparation.
                 self.phase = PermissionPhase::Preparing(None);
+                if let Some(settings) = &self.fresh_route {
+                    let target=agent_switch::bound_target(settings)?.context("Missing card model")?;
+                    let hash=settings["agentEndpointHash"].as_str().context("Missing card endpoint")?;
+                    self.phase=PermissionPhase::Preparing(Some(prepare_launch(owner,options,session_id,
+                        LaunchIntent::ModelRestart(&target,hash,settings),role_requests)?));
+                    return Ok(PermissionProgress::Pending);
+                }
                 let fresh_permission = self.binding.is_none().then_some(self.mode.as_str());
                 self.phase = PermissionPhase::Preparing(Some(prepare_launch(
                     owner,
@@ -10826,15 +11028,38 @@ impl PermissionChange {
                     }
                 };
                 if let PreparedLaunch::Dsh(launch) = launch {
-                    let binding = self.binding.as_ref().context("Missing DSH binding")?;
-                    ensure!(self.profile == LaunchProfile::Dsh && launch.switch
-                        && launch.plan.mode.expected_session_id() == Some(binding.provider_session_id.as_str())
-                        && owner.dsh_binding(session_id)?.is_some_and(|b| b.id == binding.id && b.resumable),
-                        "DSH binding changed");
-                    let run_id = owner.launch_dsh(session_id, terminal, &options.data_root,
-                        launch, false, LaunchActivity::Record)?;
+                    ensure!(self.profile == LaunchProfile::Dsh, "Unexpected DSH restart");
+                    if let Some(binding) = &self.binding {
+                        ensure!(
+                            launch.switch
+                                && launch.plan.mode.expected_session_id()
+                                    == Some(binding.provider_session_id.as_str())
+                                && owner
+                                    .dsh_binding(session_id)?
+                                    .is_some_and(|b| b.id == binding.id && b.resumable),
+                            "DSH binding changed"
+                        );
+                    } else {
+                        ensure!(
+                            !launch.switch
+                                && launch.plan.mode.expected_session_id().is_none()
+                                && owner.dsh_binding(session_id)?.is_none(),
+                            "DSH conversation already started"
+                        );
+                    }
+                    let run_id = owner.launch_dsh(
+                        session_id,
+                        terminal,
+                        &options.data_root,
+                        launch,
+                        false,
+                        LaunchActivity::Record,
+                    )?;
                     self.phase = PermissionPhase::AwaitingIdentity {
-                        run_id, startup_until: None, consent_shown: false, outcome: None,
+                        run_id,
+                        startup_until: self.binding.is_none().then(Instant::now),
+                        consent_shown: false,
+                        outcome: None,
                     };
                     return Ok(PermissionProgress::Launched);
                 }
@@ -10851,7 +11076,12 @@ impl PermissionChange {
                             }) && owner.codex_binding(session_id)?.is_some_and(|binding| {
                                 binding.id == resume.binding_id
                                     && binding.resumable
-                                    && binding.restore_state == "none"
+                                    // A target that exits before its first hook marks
+                                    // the binding failed. Retry moves that same thread
+                                    // to restoring before the original CLI is launched.
+                                    && (binding.restore_state == "none"
+                                        || (binding.restore_state == "restoring"
+                                            && self.switch.as_ref().is_some_and(|s| s.reverting)))
                             }),
                             "AI Session permission respawn lost its binding"
                         );
@@ -10870,8 +11100,12 @@ impl PermissionChange {
                         false,
                         LaunchActivity::Record,
                     )?;
-                    if self.switch.is_some() && self.profile == LaunchProfile::Codex {
-                        owner.require_codex_title(session_id)?;
+                    if self.binding.is_some() && self.profile == LaunchProfile::Codex {
+                        if self.switch.is_some() {
+                            owner.require_codex_title(session_id)?;
+                        } else {
+                            owner.expect_codex_permission(session_id,&self.mode)?;
+                        }
                     }
                     self.phase = PermissionPhase::AwaitingIdentity {
                         run_id,
@@ -10923,7 +11157,7 @@ impl PermissionChange {
                     return Ok(PermissionProgress::Launched);
                 }
                 let PreparedLaunch::ClaudeCode {
-                    launch: plan,
+                    launch: mut plan,
                     fork_source: None,
                     rebuild: None,
                     continuation: None,
@@ -10933,6 +11167,17 @@ impl PermissionChange {
                     bail!("AI Session permission respawn lost its binding");
                 };
                 let binding = self.claude_restart_binding(owner, session_id, &plan)?;
+                if let Some(state)=&self.claude_carry {
+                    if let Some(carry)=&state.overrides { carry.validate(plan.launch.gateway.as_ref())?; }
+                    if state.unwritten {
+                        let id=&binding.as_ref().context("Missing Claude identity")?.provider_session_id;
+                        let launch=&mut plan.launch.launch;
+                        let root=crate::owner::claude_projects_for(&launch.cwd,&owner.launch_environment()).context("Unknown Claude profile")?;
+                        ensure!(provider_catalog::claude_session_absent(&root,&launch.cwd,id),"Claude history appeared during restart");
+                        let flag=launch.argv.windows(2).position(|v|v[0]=="--resume" && v[1]==*id).context("Claude restart identity changed")?;
+                        launch.argv[flag]="--session-id".into();
+                    }
+                }
                 if let Some(binding) = &binding
                     && let Some(target) = claude_background::resume_target(&plan.launch.launch)
                     && binding.provider_session_id == target
@@ -11002,7 +11247,59 @@ impl PermissionChange {
                 if let Some(Err(error)) = outcome {
                     return Ok(PermissionProgress::RestoreFailed(std::mem::take(error)));
                 }
-                if self.switch.is_some() && self.profile != LaunchProfile::ClaudeCode {
+                if self.binding.is_none() && (self.switch.is_some() || self.fresh_route.is_some()) {
+                    if self.profile == LaunchProfile::Antigravity && owner.agy_setup_prompt(session_id, run_id).is_some() {
+                        *startup_until = Some(Instant::now());
+                        if !*consent_shown && owner.advance_authorized_agy_setup(session_id,run_id,&options.shell_home)? {
+                            return Ok(PermissionProgress::Pending);
+                        }
+                        return Ok(if std::mem::replace(consent_shown, true) {
+                            PermissionProgress::Pending
+                        } else {
+                            PermissionProgress::ConsentPrompt
+                        });
+                    }
+                }
+                if let Some(expected) = &self.fresh_route {
+                    owner.check_provider_startup(session_id,run_id)?;
+                    if *startup_until > Some(Instant::now()) {return Ok(PermissionProgress::Pending);}
+                    if let Some(meta)=owner.empty_launch(session_id,run_id) {
+                        ensure!(agent_switch::bound_target(&meta)?==agent_switch::bound_target(expected)?
+                            && meta["agentEndpointHash"]==expected["agentEndpointHash"]
+                            && meta["agentEffort"]==expected["agentEffort"],"切换权限后模型与原卡不一致");
+                        return Ok(PermissionProgress::Confirmed);
+                    }
+                    ensure!(startup_until.is_some_and(|until|Instant::now()<until+Duration::from_secs(15)),"未确认原卡模型");
+                    return Ok(PermissionProgress::Pending);
+                }
+                if self.binding.is_none()
+                    && let Some(switch) = &self.switch
+                {
+                    owner.check_provider_startup(session_id, run_id)?;
+                    let (target, hash) = switch.selected();
+                    let settings = if switch.reverting {
+                        switch
+                            .fresh_original
+                            .as_ref()
+                            .context("No original launch")?
+                    } else {
+                        &switch.requested_settings
+                    };
+                    if let Some(meta) = owner.empty_launch(session_id, run_id)
+                        && agent_switch::bound_target(&meta)?.as_ref() == Some(target)
+                        && meta["agentEndpointHash"] == hash
+                        && meta["agentEffort"] == settings["agentEffort"]
+                    {
+                        return Ok(PermissionProgress::Confirmed);
+                    }
+                    ensure!(
+                        startup_until
+                            .is_some_and(|until| Instant::now() < until + Duration::from_secs(15)),
+                        "目标模型尚未确认"
+                    );
+                    return Ok(PermissionProgress::Pending);
+                }
+                if self.switch.is_some() && self.binding.is_some() && self.profile != LaunchProfile::ClaudeCode {
                     owner.check_provider_startup(session_id, run_id)?;
                     if outcome.is_none() {
                         return Ok(PermissionProgress::Pending);
@@ -11074,10 +11371,11 @@ impl PermissionChange {
                     if let Some(switch) = &self.switch {
                         let target = switch.selected().0;
                         let metadata = &identity["metadata"];
-                        if !self
-                            .binding
-                            .as_ref()
-                            .is_some_and(|b| identity["providerSessionId"] == b.provider_session_id)
+                        let same_conversation = match &self.binding {
+                            Some(b) => identity["providerSessionId"] == b.provider_session_id,
+                            None => self.profile == LaunchProfile::Antigravity && identity["providerSessionId"].is_string(),
+                        };
+                        if !same_conversation
                             || metadata["model"] != target.model
                             || (self.profile != LaunchProfile::ClaudeCode
                                 && metadata["providerSource"] != target.source)
@@ -11150,6 +11448,9 @@ impl PermissionChange {
             binding.as_ref(),
             self.switch.is_some(),
         )?;
+        if let Some(carry)=self.claude_carry.take().and_then(|s|s.overrides) {
+            owner.restore_claude_overrides(session_id,carry)?;
+        }
         self.phase = PermissionPhase::AwaitingIdentity {
             run_id,
             startup_until: Some(Instant::now() + *PERMISSION_STARTUP_WINDOW),
@@ -11934,7 +12235,7 @@ fn send_input(
     if submits {
         owner.context_user_submitted(&session_id);
     }
-    operations.push((session_id.clone(), result, true));
+    operations.push((session_id.clone(), result, WorkerOperationKind::Input));
     if let Some(pending) = pending {
         shell_submissions.insert(session_id.clone(), pending);
     }
@@ -12634,6 +12935,11 @@ fn prepare_launch(
                 })?;
         }
         "claude-code" => {
+            let direct = match intent {
+                LaunchIntent::ModelRestart(_, _, settings) if settings["directModel"] == true => Some(settings["effort"].clone()),
+                _ => None,
+            };
+            let empty_role=matches!(intent,LaunchIntent::ModelRestart(_,_,settings) if settings["emptyRoleSession"]==true);
             let model_restart = match intent {
                 LaunchIntent::ModelRestart(target, stamp, settings) => Some((
                     target.clone(),
@@ -12760,7 +13066,11 @@ fn prepare_launch(
                     let cwd = Path::new(&session.cwd);
                     let result = (|| {
                         let preferences = role_preferences.recv()?;
-                        if let Some((target,_,role)) = &model_restart {
+                        if let (Some((target,_,_)),Some(effort)) = (&model_restart,&direct) {
+                            ensure!(metadata["providerConfigId"] == target.provider_id, "Claude provider changed");
+                            metadata = json!({"permissionMode":metadata["permissionMode"],"providerConfigId":target.provider_id,
+                                "modelSelection":"exact","model":target.model,"effort":effort});
+                        } else if let Some((target,_,role)) = &model_restart {
                             let role=role.as_str().context("Missing Claude role")?;
                             ensure!(agent_switch::matches_role(&preferences.assignments,role,target),"Claude assignment changed");
                             metadata = json!({"permissionMode":metadata["permissionMode"],"providerConfigId":matou_native_core::provider_config::claude_reference(&target.source,&target.provider_id),
@@ -12898,8 +13208,14 @@ fn prepare_launch(
                                 .as_ref()
                                 .map(|plan| plan.target_provider_session_id.as_str())
                                 .or(resume_id.as_deref());
-                            let target = if model_restart.is_some() {
+                            let target = if model_restart.is_some() && direct.is_none() {
+                                if empty_role {
+                                    let id=resume.context("Missing new Claude ID")?;
+                                    let projects=crate::owner::claude_projects_for(cwd,&environment).context("Unknown Claude profile")?;
+                                    ensure!(provider_catalog::claude_session_absent(&projects,cwd,id),"Claude history appeared during switch");
+                                }
                                 Some(ClaudeTarget::SwitchRole {
+                                    empty:empty_role,
                                     id: resume.context("Missing Claude conversation")?,
                                     preferences: &preferences,
                                     native_catalog: &native_role_catalog,
@@ -12941,6 +13257,17 @@ fn prepare_launch(
                                 let launch = &prepared.launch;
                                 let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
                                 let projection = launch.gateway.as_ref().context("Claude lost managed route")?;
+                                if direct.is_some() {
+                                    let route = store.resolve_agent("claude-code", requested)?;
+                                    let source = projection.source.as_ref().context("Missing direct Claude source")?;
+                                    ensure!(launch.provider_config_id == requested.provider_id
+                                        && launch.model_for_binding() == requested.model && launch.assigned_role.is_none()
+                                        && projection.role_assignments().is_empty()
+                                        && route.endpoint_hash() == *stamp
+                                        && source.endpoint.as_str().trim_end_matches('/') == route.endpoint.trim_end_matches('/')
+                                        && source.via_chat == route.via_chat && source.api_key == route.api_key,
+                                        "Claude direct destination changed");
+                                } else {
                                 let role = metadata["assignedRole"].as_str().context("Unknown role")?;
                                 let (actual, _) = agent_switch::claude_stamp(
                                     &store, None, projection, requested, role, 0,
@@ -12949,6 +13276,7 @@ fn prepare_launch(
                                     && launch.model_for_binding() == requested.model
                                     && launch.assigned_role == Some(role) && actual == *stamp,
                                     "Claude switch destination changed");
+                                }
                             }
                             prepared
                         };
@@ -12980,7 +13308,10 @@ fn prepare_launch(
                 .as_ref()
                 .map(|fork| owner.verify_fork_source(fork))
                 .transpose()?;
-            let (mode, metadata) = if let LaunchIntent::ShellPromotion(launch) = intent {
+            let (mode, metadata) = if let LaunchIntent::ModelRestart(_,_,settings)=intent && settings["freshPermission"].is_string() {
+                ensure!(fork.is_none() && owner.antigravity_binding(session_id)?.is_none(),"Conversation already started");
+                (AntigravityMode::Fresh,settings.clone())
+            } else if let LaunchIntent::ShellPromotion(launch) = intent {
                 (
                     AntigravityMode::Fresh,
                     json!({"permissionMode": launch.mode}),
@@ -13073,11 +13404,16 @@ fn prepare_launch(
                         if launch.route.is_none() {
                             launch.native_summary_profile(&shell_home)?;
                         }
-                        let windows = store.agy_catalog(&shell_home, false)?;
+                        let target = launch.route.as_ref().map(|(target, _, _)| target.clone());
+                        let catalog = |write| match &target {
+                            Some(target) => store.agy_catalog_for(&shell_home, target, write),
+                            None => store.agy_catalog(&shell_home, write),
+                        };
+                        let windows = catalog(false)?;
                         if launch.route.is_some() {
                             launch.use_shared_models(&shell_home, &windows, &metadata)?;
                         }
-                        ensure!(store.agy_catalog(&shell_home, true)? == windows, "Model catalog changed");
+                        ensure!(catalog(true)? == windows, "Model catalog changed");
                         if launch.preferences.is_null() {
                             launch.preferences = json!({});
                         }
@@ -13092,6 +13428,12 @@ fn prepare_launch(
                             launch.preferences["agentCompactionHash"] = json!(summary.endpoint_hash());
                             if summary.via_chat { launch.preferences["agentCompactionViaChat"] = json!(true); }
                             launch.preferences["agentCompactionEffort"] = json!(summary.effort);
+                        }
+                        if metadata["freshPermission"].is_string() && antigravity_launch::official_binding(&metadata).is_some() {
+                            launch.preferences["agentOfficial"]=metadata["agentOfficial"].clone();
+                            if metadata["providerSource"]!=antigravity_launch::OAUTH {
+                                launch.preferences["agentOAuthIdentity"]=metadata["agentOAuthIdentity"].clone();
+                            }
                         }
                         if launch
                             .route
@@ -13145,6 +13487,9 @@ fn prepare_launch(
                 .name("dsh-launch".into())
                 .spawn(move || {
                     let result = (|| {
+                        let empty=switch.as_ref().map(|(_,_,s)|s).filter(|s|s["freshPermission"].is_string());
+                        ensure!(empty.is_none() || binding.is_none(),"DSH conversation already started");
+                        let prior=binding.as_ref().map(|b|&b.metadata).or(empty);
                         let plan = crate::dsh_launch::prepare(crate::dsh_launch::DshLaunchInput {
                             cwd: Path::new(&session.cwd),
                             patch_path: None,
@@ -13156,19 +13501,18 @@ fn prepare_launch(
                         })?;
                         let plan = if explicit_tui { plan } else {
                             plan.select_profile(&crate::dsh_launch::profile_for_run(
-                                &data_root, binding.as_ref().map(|b| &b.metadata),
+                                &data_root, prior,
                             )?)?
                         };
                         let config_dump = dump_dsh_config(&plan, &data_root)?;
-                        crate::dsh_launch::check_profile(&config_dump, binding.as_ref().map(|b| &b.metadata))?;
+                        crate::dsh_launch::check_profile(&config_dump, prior)?;
                         let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
                         let route = if let Some((target, hash, settings)) = &switch {
                             ensure!(
-                                crate::dsh_launch::silent_resume(&plan.environment),
+                                empty.is_some() || crate::dsh_launch::silent_resume(&plan.environment),
                                 "DSH automatic recap cannot be excluded"
                             );
-                            let original = binding.as_ref().context("Missing DSH binding")?;
-                            let mut metadata = original.metadata.clone();
+                            let mut metadata=prior.context("Missing DSH launch")?.clone();
                             agent_switch::apply_main(&mut metadata, settings);
                             let route = store
                                 .agent_launch("dsh", Some(&metadata))?
@@ -13179,7 +13523,7 @@ fn prepare_launch(
                             );
                             Some(route)
                         } else {
-                            store.agent_launch("dsh", binding.as_ref().map(|b| &b.metadata))?
+                            store.agent_launch("dsh", prior)?
                         };
                         if let Some(route) = route.as_ref().filter(|r| r.compaction.is_some()) {
                             if switch.is_some() {
@@ -13193,11 +13537,11 @@ fn prepare_launch(
                             verify_dsh_summary(&plan, &data_root, &config_dump, route)?;
                         }
                         let search = if route.is_some() {
-                            store.agent_search("dsh", binding.as_ref().map(|b| &b.metadata))?
+                            store.agent_search("dsh", prior)?
                         } else { None };
                         Ok(PreparedLaunch::Dsh(DshLaunch {
                             search,
-                            switch: switch.is_some(),
+                            switch: switch.is_some() && empty.is_none(),
                             route,
                             plan,
                             config_dump,
@@ -13215,7 +13559,22 @@ fn prepare_launch(
             }
             let env = owner.launch_environment();
             let data_root = options.data_root.clone();
+            let empty = match intent {
+                LaunchIntent::ModelRestart(target, hash, settings)
+                    if settings["freshPermission"].is_string() =>
+                {
+                    ensure!(
+                        owner.codex_binding(session_id)?.is_none()
+                            && agent_switch::bound_target(settings)?.as_ref() == Some(target)
+                            && settings["agentEndpointHash"] == hash,
+                        "Codex card changed"
+                    );
+                    Some(settings.clone())
+                }
+                _ => None,
+            };
             let fresh_mode = match intent {
+                LaunchIntent::ModelRestart(_,_,settings) if empty.is_some()=>settings["freshPermission"].as_str(),
                 LaunchIntent::ShellPromotion(InteractiveLaunch {
                     profile: LaunchProfile::Codex,
                     mode,
@@ -13239,7 +13598,7 @@ fn prepare_launch(
             } else {
                 None
             };
-            if let LaunchIntent::ModelRestart(target, hash, settings) = intent {
+            if empty.is_none() && let LaunchIntent::ModelRestart(target, hash, settings) = intent {
                 let binding = binding.as_mut().context("Codex binding required")?;
                 let store = ProviderConfigStore::new(&data_root, ProviderConfigLocale::En);
                 let original =
@@ -13280,7 +13639,7 @@ fn prepare_launch(
                             env,
                             terminal.cols,
                             terminal.rows,
-                            None,
+                            empty.as_ref(),
                             access.as_ref(),
                         )
                         .map(|launch| (launch, None))
@@ -13586,6 +13945,12 @@ fn active_graph(
                     if profile=="antigravity" && resumable && let Some(model)=binding.as_ref().and_then(|b|b.metadata["agentCompaction"]["model"].as_str()) {
                         node["manualSummaryModel"]=json!(model);
                     }
+                    if owner.claude_checking_input(&session.id) {
+                        node["checkingInput"] = json!(true);
+                    }
+                    if let Some(run) = owner.model_run(&session.id) {
+                        node["modelRun"] = json!(run);
+                    }
                     let provider_session_id = binding
                         .filter(|binding| !binding.provider_session_id.is_empty())
                         .map(|binding| binding.provider_session_id);
@@ -13597,6 +13962,9 @@ fn active_graph(
                             && let Some(mode) = owner.fresh_provider_permission(&session.id)
                         {
                             node["permissionMode"] = json!(mode);
+                            if !codex && let Some(model)=owner.fresh_agy_label(&session.id) {
+                                node["model"]=json!(model);
+                            }
                         }
                     }
                     if codex && let Some(hud) = owner.codex_hud(&session.id) {
@@ -15227,6 +15595,8 @@ mod tests {
         );
         let (role_requests, requests) = mpsc::channel();
         let mut change = PermissionChange {
+            claude_carry: None,
+            fresh_route: None,
             switch: None,
             profile: LaunchProfile::ClaudeCode,
             mode: "plan".into(),
@@ -16206,6 +16576,7 @@ fn standard_overlay_fixture() -> Result<()> {
     let port = std::env::var("FIXTURE_PORT")?.parse::<u16>()?;
     let endpoint = format!("http://127.0.0.1:{port}/v1");
     let make = |id: &str, model: &str| AgentRoute {
+        thinking_switch: false,
         via_chat: false,
         target: AgentTarget {
             source: "claude-code".into(),

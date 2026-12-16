@@ -1,6 +1,9 @@
 //! A confirmed switch borrows the host's exclusive restart slot. It never
 //! changes permission settings, sends terminal input or creates a conversation.
 use super::*;
+mod fresh;
+pub(super) mod effort;
+pub(super) mod direct;
 use matou_native_core::{
     claude_role_budget::CLAUDE_ROLES,
     provider_config::{AgentRoute, claude_reference},
@@ -27,6 +30,23 @@ fn assigned(
         return Ok(None);
     }
     Ok(Some(store.assigned_route(agent, target)?))
+}
+
+fn card_route(
+    owner: &ShellOwner, store: &ProviderConfigStore, id: &str, agent: &str,
+    from: &AgentRoute, mut to: AgentRoute,
+) -> Result<AgentRoute> {
+    if from.target.source != antigravity_launch::OAUTH {
+        owner.remember_effort(id, agent, &from.target, from.effort.as_deref())?;
+    }
+    if to.target.source != antigravity_launch::OAUTH
+        && let Some(level) = owner.card_effort(id, agent, &to.target)?
+        && (level.is_none() || store.session_efforts(agent, &to.binding())?.iter()
+            .any(|v| Some(v) == level.as_ref()))
+    {
+        to.effort = level;
+    }
+    Ok(to)
 }
 
 fn filter_allocated(menu: &mut Value, a: &Value) {
@@ -191,6 +211,7 @@ pub(super) struct ModelSwitch {
     original_endpoint: String,
     // Public binding fields only, never a key. Freeze the confirmed row across stop/start.
     pub requested_settings: Value,
+    pub fresh_original: Option<Value>,
     requested_endpoint: String,
     pub reverting: bool,
     pub compact: Option<agy_compact::Job>,
@@ -235,6 +256,19 @@ impl ModelSwitch {
             !compact || session.kind == "antigravity",
             "Unsupported compaction"
         );
+        if !compact && expected_binding == format!("fresh:{expected_run}") {
+            return fresh::begin(
+                owner,
+                options,
+                store,
+                session_id,
+                request_id,
+                expected_run,
+                revision,
+                target,
+                None,
+            );
+        }
         if session.kind == "codex" {
             let binding = owner
                 .codex_binding(session_id)?
@@ -278,6 +312,7 @@ impl ModelSwitch {
                 .as_str()
                 .context("Permission unknown")?
                 .to_string();
+            let next = card_route(owner, store, session_id, "codex", &route, next)?;
             let switch = Self {
                 request_id,
                 original_endpoint: route.endpoint_hash(),
@@ -285,12 +320,15 @@ impl ModelSwitch {
                 original: route.target,
                 requested: target,
                 requested_settings: next.binding(),
+                fresh_original: None,
                 reverting: false,
                 compact: None,
                 checkpoint: None,
             };
             let stop = owner.stop_for_provider_relaunch(session_id)?;
             return Ok(PermissionChange {
+                claude_carry: None,
+                fresh_route: None,
                 profile: LaunchProfile::Codex,
                 binding: Some(binding),
                 mode,
@@ -299,7 +337,7 @@ impl ModelSwitch {
             });
         }
         if session.kind == "claude-code" {
-            let binding = owner
+            let mut binding = owner
                 .claude_binding(session_id)?
                 .context("Missing Claude binding")?;
             ensure!(binding.id == expected_binding, "Claude binding changed");
@@ -312,6 +350,11 @@ impl ModelSwitch {
                 Path::new(&session.cwd),
             )
             .context("Unsupported model switch")?;
+            let (live, status) = owner.model_card_status(session_id)?;
+            ensure!(live == expected_run && status == "idle", "Claude is busy");
+            if used == 0 {
+                binding.metadata["emptyRoleSession"] = json!(true);
+            }
             let roles = projection.role_assignments();
             let from_role = binding.metadata["assignedRole"]
                 .as_str()
@@ -355,7 +398,8 @@ impl ModelSwitch {
                 .context("Unconfirmed Claude role")?,
                 original: from,
                 requested: target,
-                requested_settings: json!({"assignedRole":role}),
+                requested_settings: json!({"assignedRole":role,"emptyRoleSession":used==0}),
+                fresh_original: None,
                 reverting: false,
                 compact: None,
                 checkpoint: None,
@@ -366,6 +410,8 @@ impl ModelSwitch {
                 .to_owned();
             let stop = owner.stop_for_provider_relaunch(session_id)?;
             return Ok(PermissionChange {
+                claude_carry: None,
+                fresh_route: None,
                 profile: LaunchProfile::ClaudeCode,
                 binding: Some(binding),
                 mode,
@@ -415,6 +461,7 @@ impl ModelSwitch {
                     && dsh_fits(used, requested.context_window.unwrap_or(to.capacity)),
                 "DSH destination or capacity changed"
             );
+            let requested = card_route(owner, store, session_id, "dsh", &from, requested)?;
             let switch = Self {
                 request_id,
                 original_endpoint: from.endpoint_hash(),
@@ -422,12 +469,15 @@ impl ModelSwitch {
                 original: from.target,
                 requested: target,
                 requested_settings: requested.binding(),
+                fresh_original: None,
                 reverting: false,
                 compact: None,
                 checkpoint: None,
             };
             let stop = owner.stop_for_provider_relaunch(session_id)?;
             return Ok(PermissionChange {
+                claude_carry: None,
+                fresh_route: None,
                 profile: LaunchProfile::Dsh,
                 binding: Some(binding),
                 mode: String::new(),
@@ -448,7 +498,7 @@ impl ModelSwitch {
         );
         let original =
             agy_original(&binding.metadata)?.context("Unverified source or subscription")?;
-        let windows = store.agy_catalog(&options.shell_home, false)?;
+        let windows = store.agy_catalog_for(&options.shell_home, &target, false)?;
         if let Some(n) = binding.metadata["agentSharedWindow"].as_u64() {
             let hash = binding.metadata["agentEndpointHash"]
                 .as_str()
@@ -507,7 +557,7 @@ impl ModelSwitch {
                 "Summary window too small"
             );
             ensure!(
-                store.agy_catalog(&options.shell_home, true)? == windows,
+                store.agy_catalog_for(&options.shell_home, &target, true)? == windows,
                 "Model catalog changed"
             );
             let home = options.shell_home.clone();
@@ -531,6 +581,7 @@ impl ModelSwitch {
                 requested: target,
                 requested_endpoint,
                 request_id,
+                fresh_original: None,
                 reverting: true,
                 compact: Some(agy_compact::Job {
                     plan,
@@ -546,6 +597,8 @@ impl ModelSwitch {
             );
             let stop = owner.stop_for_provider_relaunch(session_id)?;
             return Ok(PermissionChange {
+                claude_carry: None,
+                fresh_route: None,
                 profile: LaunchProfile::Antigravity,
                 binding: Some(binding),
                 mode: mode.as_str().into(),
@@ -610,11 +663,6 @@ impl ModelSwitch {
                 .as_str()
                 .unwrap_or_default(),
         );
-        if !official {
-            store
-                .agent_launch("antigravity", Some(&binding.metadata))?
-                .context("Missing original route")?;
-        }
         if let Some(row) = &allocated {
             ensure!(
                 row.endpoint == to.endpoint
@@ -624,7 +672,12 @@ impl ModelSwitch {
                 "Antigravity assignment changed"
             );
         }
-        let to = allocated.unwrap_or(to);
+        let active = if official {
+            from
+        } else {
+            store.agent_launch("antigravity", Some(&binding.metadata))?.context("Missing current route")?
+        };
+        let to = card_route(owner, store, session_id, "antigravity", &active, allocated.unwrap_or(to))?;
         let switch = Self {
             requested_settings: to.binding(),
             request_id,
@@ -632,16 +685,19 @@ impl ModelSwitch {
             requested: target,
             original_endpoint,
             requested_endpoint: antigravity_launch::endpoint_hash(&to.endpoint),
+            fresh_original: None,
             reverting: false,
             compact: None,
             checkpoint: None,
         };
         ensure!(
-            store.agy_catalog(&options.shell_home, true)? == windows,
+            store.agy_catalog_for(&options.shell_home, &switch.requested, true)? == windows,
             "Model catalog changed"
         );
         let stop = owner.stop_for_provider_relaunch(session_id)?;
         Ok(PermissionChange {
+            claude_carry: None,
+            fresh_route: None,
             profile: LaunchProfile::Antigravity,
             binding: Some(binding),
             mode: mode.as_str().into(),
@@ -684,7 +740,7 @@ pub(super) fn route_for_launch(
 ) -> Result<Option<AgentRoute>> {
     if let Some((target, hash, settings)) = switch {
         ensure!(
-            matches!(mode, AntigravityMode::Resume(_)),
+            matches!(mode, AntigravityMode::Resume(_)) || (matches!(mode,AntigravityMode::Fresh) && settings["freshPermission"].is_string()),
             "Switch requires original conversation"
         );
         if target.source == antigravity_launch::OAUTH {
@@ -699,7 +755,11 @@ pub(super) fn route_for_launch(
                 metadata["agentEndpointHash"] == hash,
                 "Original provider changed"
             );
-            return store.agent_launch("antigravity", Some(metadata));
+            let mut current = metadata.clone();
+            if settings.get("agentEffort").is_some() {
+                current["agentEffort"] = settings["agentEffort"].clone();
+            }
+            return store.agent_launch("antigravity", Some(&current));
         }
         let route = store.preview_agent_choice(
             "antigravity",
@@ -855,6 +915,7 @@ pub(super) fn inspect(
         result["allocated"] = json!(true);
         filter_allocated(&mut result, &a);
     }
+    effort::describe(owner, store, id, &mut result)?;
     Ok(result)
 }
 fn inspect_catalog(
@@ -926,6 +987,8 @@ fn inspect_catalog(
                 }
             }
         }
+        if preferences.assignments.is_empty() && let Some(binding)=&binding
+            && direct::describe(owner,store,id,binding,&snapshot,&mut result).is_some() {return Ok(result);}
         claude_groups(&mut result, &preferences.assignments, &snapshot);
         if let Some(binding) = &binding
             && let Some(revision) = result["revision"].as_u64()
@@ -939,8 +1002,16 @@ fn inspect_catalog(
                 .and_then(|i| projection.role_target(i))
             && claude_stamp(store, Some(revision), &projection, &from, role, used).is_some()
         {
+            // A role picker stays inside one already verified API connection.
+            // Changing account, endpoint or context budget still needs a restart.
+            let picker = owner.claude_picker_ready(id, &run)
+                && original.connection.subscription.is_none()
+                && original.connection.official_oauth.is_none();
+            let mut native = Vec::new();
             result["used"] = json!(used);
+            if used==0 {result["freshCard"]=json!(true);}
             result["currentEndpoint"] = json!(original.connection.endpoint.as_str());
+            let active_gateway = owner.effort_gateway(id, &run, &binding.provider_session_id, role);
             for group in result["groups"].as_array_mut().into_iter().flatten() {
                 let (Some(src), Some(provider)) =
                     (group["source"].as_str(), group["providerId"].as_str())
@@ -963,14 +1034,42 @@ fn inspect_catalog(
                         .and_then(|i| projection.role_target(i))
                     && (owner.subscriptions.is_some() || active.connection.subscription.is_none())
                 {
+                    let level = active_gateway.and_then(|gateway| gateway.effort_status(role))
+                        .map(|(_, level)| level)
+                        .unwrap_or_else(|| active.effort.clone());
                     group["models"][0]["fits"] = json!(used < window);
                     group["models"][0]["contextWindow"] = json!(window);
-                    group["models"][0]["effort"] = json!(active.effort);
+                    let same = picker && from.source == target.source && from.provider_id == target.provider_id
+                        && original.context_window == active.context_window && used < window;
+                    if same && !native.contains(&json!(target.model)) {
+                        native.push(json!(target.model));
+                        group["models"][0]["nativeRole"] = json!(true);
+                    }
+                    group["models"][0]["effort"] = json!(level);
                 }
             }
+            if picker && !native.is_empty() {
+                result["nativePicker"] = json!(true);
+                result["nativeModels"] = Value::Array(native);
+                result["nativeEffort"] = json!(owner.native_claude_effort(id));
+            }
+
         } else {
             result["reason"] = json!("unsupported");
         }
+        return Ok(result);
+    }
+    if binding.is_none() && matches!(agent, "codex" | "dsh" | "antigravity") {
+        fresh::describe(owner, store, id, agent, &run, &mut result)?;
+        if result["freshCard"] == true {
+            return Ok(result);
+        }
+    }
+    if agent == "codex" && let Some((model,effort))=owner.outside_codex_model(id) {
+        result["current"]=Value::Null;
+        result["model"]=json!(model);
+        result["currentEffort"]=json!(effort);
+        result["reason"]=json!("native-override");
         return Ok(result);
     }
     if agent == "codex"
@@ -1132,8 +1231,13 @@ fn inspect_catalog(
             };
             for group in result["groups"].as_array_mut().into_iter().flatten() {
                 for model in group["models"].as_array_mut().into_iter().flatten() {
-                    model["contextWindow"] =
-                        json!(model["id"].as_str().and_then(|id| windows.get(id)));
+                    // An unselected Chat model still has a provider capacity.
+                    // Apply shared limits only once a declaration exists.
+                    if let Some(n) = model["id"].as_str().and_then(|id| windows.get(id))
+                        && let Some(capacity) = model["contextWindow"].as_u64()
+                    {
+                        model["contextWindow"] = json!(capacity.min(*n));
+                    }
                 }
             }
             if metadata["agentCompaction"].is_object() {
@@ -1451,7 +1555,10 @@ fn claude_preferences_match(
     prefs: &ClaudeRoleLaunchPreferences,
 ) -> bool {
     use matou_native_core::provider_launch::ClaudeGatewayCompaction;
-    if p.role_assignments() != &prefs.assignments
+    // Default level edits do not replace a live card's receivers.
+    if p.role_assignments().len() != prefs.assignments.len()
+        || p.role_assignments().iter().any(|(role,old)| !prefs.assignments.get(role)
+            .is_some_and(|new| old.provider_id==new.provider_id && old.model==new.model))
         || p.web_search
             .as_ref()
             .map(|t| (t.provider_id(), t.catalog_model()))
@@ -1537,7 +1644,8 @@ fn claude_preflight(
     }
     let sid = &binding.provider_session_id;
     let (role, provider_id, model) = owner.claude_live_role(id, run, sid)?;
-    let (used, p) = owner.claude_switch_snapshot(id, run, sid)?;
+    let (used, p) =
+        owner.claude_switch_snapshot(id, run, sid, binding.metadata["permissionMode"].as_str()?)?;
     let active = p.role_target(p.request_role(&format!("matou-role/{role}"))?)?;
     let target =
         if active.connection.subscription.is_some() || active.connection.official_oauth.is_some() {
@@ -1563,7 +1671,9 @@ fn claude_preflight(
         return None;
     }
     let projects = crate::owner::claude_projects_for(cwd, &owner.launch_environment())?;
-    provider_catalog::verify_fork_history(Some(&projects), cwd, sid).ok()?;
+    if used > 0 {
+        provider_catalog::verify_fork_history(Some(&projects), cwd, sid).ok()?;
+    }
     Some((target, used, p))
 }
 
@@ -1711,6 +1821,7 @@ mod tests {
     #[test]
     fn codex_same_name_requires_stable_provider_and_native_stays_separate() {
         let route = AgentRoute {
+            thinking_switch: false,
             via_chat: false,
             target: AgentTarget {
                 source: "codex".into(),
@@ -1864,6 +1975,7 @@ fn official_route(target: AgentTarget, metadata: &Value) -> Result<AgentRoute> {
         "Subscription model changed"
     );
     Ok(AgentRoute {
+        thinking_switch: false,
         via_chat: false,
         target,
         endpoint: agy::OFFICIAL.into(),

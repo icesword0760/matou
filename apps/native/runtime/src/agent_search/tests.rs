@@ -74,6 +74,7 @@ fn fixture(model: &str) -> (AgentRoute, TcpListener) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     (
         AgentRoute {
+            thinking_switch: false,
             via_chat: false,
             target: serde_json::from_value(
                 json!({"source":"codex","providerId":"demo","model":model}),
@@ -127,10 +128,13 @@ fn respond(mut sock: TcpStream, status: u16, typ: &str, data: &str) {
     write!(sock,"HTTP/1.1 {status} test\r\nContent-Type: {typ}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
 }
 fn send(router: &Router, path: &str, body: &Value, token: &str) -> String {
+    send_with_timeout(router,path,body,token,5)
+}
+fn send_with_timeout(router: &Router, path: &str, body: &Value, token: &str, seconds:u64) -> String {
     let host = router.url.strip_prefix("http://").unwrap();
     let mut socket = TcpStream::connect(host).unwrap();
     socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(seconds)))
         .unwrap();
     let body = if body.is_null() {
         String::new()
@@ -419,4 +423,53 @@ fn agy_nonsearch_preserves_primary_and_rejects_ambiguous_history() {
     let host = router.url.trim_start_matches("http://").to_owned();
     drop(router);
     assert!(TcpStream::connect(host).is_err());
+}
+
+#[test]
+#[ignore = "requires an explicitly authorized DeepSeek key; three billed web queries"]
+fn live_deepseek_search_transports() {
+    let (mut route,_)=fixture("deepseek-flash");
+    route.endpoint=matou_native_core::provider_config::DEEPSEEK_SEARCH.into();
+    route.api_key=std::env::var("MATOU_TEST_DEEPSEEK_KEY").unwrap();
+    let q="Find the official Python downloads page at python.org using web search. Return one link.";
+    for (protocol,path,body,expected) in [
+        (Protocol::Gemini{main:Destination::new("http://127.0.0.1:1","unused","primary").unwrap()},"/v1beta/models/primary:generateContent",json!({"contents":[{"role":"user","parts":[{"text":q}]}],"tools":[{"googleSearch":{}}]}),"groundingChunks"),
+        (Protocol::Codex,"/mcp",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_web","arguments":{"query":q}}}),"Sources:"),
+        (Protocol::Dsh,"/messages",json!({"model":"deepseek-flash","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":q}]}],"thinking":{"type":"disabled"},"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1}]}),"web_search_tool_result"),
+    ] {
+        let router=Router::start(protocol,&route,&Env::new()).unwrap();
+        let response=send_with_timeout(&router,path,&body,&router.token,55);
+        assert!(response.contains(expected) && response.contains("python.org"),"Missing verified response for {path}: {}",response.lines().next().unwrap_or_default());
+        eprintln!("{path}: verified {expected} and python.org");
+    }
+}
+
+#[test]
+#[ignore = "requires authorized MiniMax search access; four billable queries"]
+fn live_minimax_search_transports() {
+    let (mut route,_)=fixture("web-search");
+    route.endpoint=SearchService::MiniMax.url().into();
+    route.api_key=std::env::var("MATOU_TEST_MINIMAX_SEARCH_KEY").unwrap();
+    let q="python.org downloads";
+    let msg=json!({"model":"web-search","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":q}]}],"thinking":{"type":"disabled"},"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1}]});
+    for (protocol,path,body,expected) in [
+        (Protocol::Gemini{main:Destination::new("http://127.0.0.1:1","unused","primary").unwrap()},"/v1beta/models/primary:generateContent",json!({"contents":[{"role":"user","parts":[{"text":q}]}],"tools":[{"googleSearch":{}}]}),"groundingChunks"),
+        (Protocol::Codex,"/mcp",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_web","arguments":{"query":q}}}),"\"isError\":false"),
+        (Protocol::Dsh,"/messages",msg.clone(),"web_search_tool_result"),
+    ] {
+        let router=Router::start(protocol,&route,&Env::new()).unwrap();
+        let response=send_with_timeout(&router,path,&body,&router.token,55);
+        assert!(response.contains(expected) && response.contains("https://"),"Missing verified response for {path}");
+        eprintln!("{path}: verified {expected} with sources");
+    }
+    let mut request=msg;
+    request["stream"]=json!(true);
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let reply=services::claude(SearchService::MiniMax,&route.api_key,&ProxyEnvironment::default(),&request).await;
+        assert_eq!(reply.status(),StatusCode::OK);
+        let raw=reply.into_body().collect().await.unwrap().to_bytes();
+        let text=std::str::from_utf8(&raw).unwrap();
+        assert!(text.contains("web_search_tool_result") && text.contains("https://") && text.contains("event: message_stop"));
+    });
 }

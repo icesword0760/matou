@@ -46,8 +46,11 @@ struct State {
     host: String,
     token: String,
     protocol: Protocol,
+    passthrough: bool,
+    thinking_switch: bool,
     model: String,
     capacity: u64,
+    effort: Option<String>,
     uri: Uri,
     key: String,
     proxy: ProxyEnvironment,
@@ -85,11 +88,11 @@ impl ChatAdapter {
         proxy: ProxyEnvironment,
     ) -> Result<Self> {
         ensure!(
-            route.via_chat,
+            route.via_chat || agent == "dsh",
             "Only a declared Chat provider can be converted"
         );
         let protocol = match agent {
-            "codex" => Protocol::Responses,
+            "codex" | "dsh" => Protocol::Responses,
             "antigravity" => Protocol::Gemini,
             "claude-code" => Protocol::Messages,
             _ => anyhow::bail!("Unsupported Chat client"),
@@ -124,8 +127,11 @@ impl ChatAdapter {
             host,
             token: token.clone(),
             protocol,
+            passthrough: agent == "dsh",
+            thinking_switch: route.thinking_switch,
             model: route.target.model.clone(),
             capacity: route.capacity,
+            effort: route.effort.clone(),
             uri,
             key: route.api_key.clone(),
             proxy,
@@ -235,7 +241,8 @@ impl State {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
         let stream = match self.protocol {
-            Protocol::Responses if path == "/v1/responses" => None,
+            Protocol::Responses if self.passthrough && path == "/v1/chat/completions" => None,
+            Protocol::Responses if !self.passthrough && path == "/v1/responses" => None,
             Protocol::Messages if path == "/v1/messages" => None,
             Protocol::Gemini
                 if path == format!("/v1beta/models/{}:streamGenerateContent", self.model) =>
@@ -254,10 +261,32 @@ impl State {
             .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
             .to_bytes();
-        let data: Value = serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut data: Value = serde_json::from_slice(&raw).map_err(|_| StatusCode::BAD_REQUEST)?;
         let stream = stream.unwrap_or(data["stream"] == true);
-        let chat = request::convert(self.protocol, &data, &self.model, stream)
+        // DSH already speaks Chat. Only change the confirmed model's reasoning fields.
+        if self.passthrough {
+            if data["model"] != self.model || !data["messages"].is_array() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            self.apply_effort(&mut data, None);
+            let (res, guard) =
+                timeout(Duration::from_secs(300), self.post(data.to_string().into()))
+                    .await
+                    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                    .ok_or(StatusCode::BAD_GATEWAY)?;
+            if !res.status().is_success() {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            return Ok(response::relay(res.into_body(), guard, stream));
+        }
+        let mut chat = request::convert(self.protocol, &data, &self.model, stream)
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let thinking = if self.protocol == Protocol::Messages {
+            data["thinking"]["type"].as_str()
+        } else {
+            None
+        };
+        self.apply_effort(&mut chat.body, thinking);
         let (res, guard) = timeout(
             Duration::from_secs(300),
             self.post(chat.body.to_string().into()),
@@ -286,6 +315,31 @@ impl State {
                 StatusCode::OK,
                 output.complete(data).map_err(|_| StatusCode::BAD_GATEWAY)?,
             ))
+        }
+    }
+    fn apply_effort(&self, body: &mut Value, thinking: Option<&str>) {
+        let Some(map) = body.as_object_mut() else {
+            return;
+        };
+        if let Some(level) = &self.effort {
+            map.remove("reasoning_effort");
+            if !matches!(level.as_str(), "none" | "enabled")
+                || !self.thinking_switch && level == "none"
+            {
+                map.insert("reasoning_effort".into(), json!(level));
+            }
+        }
+        let mode = match self.effort.as_deref() {
+            Some("none") if self.thinking_switch => Some("disabled"),
+            Some("enabled") => Some("enabled"),
+            Some(_) if self.thinking_switch => Some("enabled"),
+            _ => thinking.filter(|v| matches!(*v, "enabled" | "disabled")),
+        };
+        if let Some(mode) = mode {
+            if mode == "disabled" {
+                map.remove("reasoning_effort");
+            }
+            map.insert("thinking".into(), json!({"type":mode}));
         }
     }
     async fn post(&self, data: Bytes) -> Option<(Response<Incoming>, http_proxy::AbortOnDrop)> {

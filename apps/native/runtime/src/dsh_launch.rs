@@ -386,6 +386,32 @@ pub(crate) fn model_patch(
     dump: &str,
     route: &matou_native_core::provider_config::AgentRoute,
 ) -> Result<String> {
+    model_patch_at(dump, route, &route.endpoint)
+}
+
+pub(crate) fn needs_adapter(route: &matou_native_core::provider_config::AgentRoute) -> bool {
+    route
+        .effort
+        .as_deref()
+        .is_some_and(|v| route.thinking_switch || !matches!(v, "low" | "medium" | "high"))
+}
+
+pub(crate) fn model_patch_at(
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+    base: &str,
+) -> Result<String> {
+    model_patch_with_choices(dump, route, base, &[])
+}
+
+// DSH reads the last selection from history before it applies the run's
+// selection. Both must exist in that process's provider catalog.
+pub(crate) fn model_patch_with_choices(
+    dump: &str,
+    route: &matou_native_core::provider_config::AgentRoute,
+    base: &str,
+    choices: &[serde_json::Value],
+) -> Result<String> {
     for id in ["llm-pi-ai", "agent-default-model"] {
         // Cordis replaces the entire config mapping. Refuse custom entries
         // rather than dropping options or copying private provider settings.
@@ -429,19 +455,27 @@ pub(crate) fn model_patch(
     let mut model = json!({"id":route.target.model,"name":route.target.model,
         "contextWindow":route.context_window.unwrap_or(route.capacity)});
     let mut selection = json!({"provider":provider,"model":route.target.model});
-    if let Some(effort) = &route.effort {
+    if let Some(effort) = &route.effort
+        && !needs_adapter(route)
+    {
         model["reasoningEfforts"] = json!({effort:effort});
         selection["reasoningEffort"] = json!(effort);
     }
+    let models = if choices.is_empty() { vec![model] } else { choices.to_vec() };
     let mut providers = json!({(provider.clone()):{"api":"openai-completions","apiKeyEnv":"MATOU_DSH_ROUTE_KEY",
-        "baseURL":route.endpoint,"models":[model]}});
+        "baseURL":base,"models":models}});
+    if !choices.is_empty() && let Some(level)=route.effort.as_deref()
+        && choices.iter().all(|m|m["reasoningEfforts"][level].is_string()) && route.compaction.is_none() {
+        providers[&provider]["reasoning"] = json!(level);
+    }
     let mut summary_patch = String::new();
     if let Some(summary) = &route.compaction {
         let model = json!({"id":summary.target.model,"name":summary.target.model,"contextWindow":summary.capacity});
-        let same = summary.target.source == route.target.source
+        let same = !needs_adapter(route)
+            && summary.target.source == route.target.source
             && summary.target.provider_id == route.target.provider_id;
         let summary_provider = if same {
-            if summary.target.model != route.target.model {
+            if summary.target.model != route.target.model && !choices.iter().any(|m|m["id"]==summary.target.model) {
                 providers[&provider]["models"]
                     .as_array_mut()
                     .unwrap()
@@ -499,7 +533,7 @@ pub(crate) fn model_patch(
 // endpoint-derived adapter identifier used by model_patch, never a URL or key.
 pub(crate) fn require_standard(patch: &str, metadata: &serde_json::Value) -> Result<String> {
     let target = &metadata["agentCompaction"];
-    let same = target["source"] == metadata["providerSource"]
+    let same = metadata["dshEffortAdapter"]!=true && target["source"] == metadata["providerSource"]
         && target["providerId"] == metadata["providerConfigId"];
     let main = switch_selection(metadata).context("Missing DSH main selection")?;
     let hash = metadata["agentCompactionHash"]
@@ -524,7 +558,7 @@ fn switch_selection(metadata: &serde_json::Value) -> Option<serde_json::Value> {
     let hash = metadata["agentEndpointHash"].as_str()?.get(..16)?;
     let mut choice =
         json!({"provider":format!("matou-{hash}"),"model":metadata["model"].as_str()?});
-    if let Some(level) = metadata["agentEffort"].as_str() {
+    if let Some(level) = metadata["agentEffort"].as_str() && metadata["dshEffortAdapter"]!=true {
         choice["reasoningEffort"] = json!(level);
     }
     Some(choice)
@@ -536,6 +570,12 @@ pub(crate) fn matches_selection(metadata: &serde_json::Value, hud: &serde_json::
             && choice["model"] == hud["model"]
             && choice["reasoningEffort"] == hud["effort"]
     })
+}
+
+pub(crate) fn initial_selection_patch(patch: &str, metadata: &serde_json::Value) -> Result<String> {
+    let choice = switch_selection(metadata).context("Incomplete DSH selection")?;
+    let (observer, tui) = patch.split_once("- id: dsh-tui\n").context("Missing TUI patch")?;
+    Ok(format!("{observer}        initialChoice: {choice}\n- id: dsh-tui\n{tui}"))
 }
 
 pub(crate) fn switch_patch(patch: &str, id: &str, metadata: &serde_json::Value) -> Result<String> {
@@ -567,7 +607,7 @@ pub(crate) fn silent_resume(environment: &BTreeMap<OsString, OsString>) -> bool 
         values: Values,
     }
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase")]
     struct Values {
         recap_on_open: bool,
     }
@@ -771,6 +811,22 @@ pub fn choose_profile(
 #[cfg(test)]
 mod native_profiles {
     use super::*;
+    #[test]
+    fn silent_resume_checks_recap_not_other_tui_preferences() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let env = BTreeMap::from([("HOME".into(),home.as_os_str().to_owned())]);
+        let folder = home.join(".dsh-tui");
+        std::fs::create_dir(&folder)?;
+        for (values,expected) in [(json!({"scrollGutter":false,"recapOnOpen":false}),true),
+            (json!({"scrollGutter":true}),false), (json!({"recapOnOpen":true}),false),
+            (json!({"recapOnOpen":"false"}),false)] {
+            std::fs::write(folder.join("settings.json"),json!({"version":1,"values":values}).to_string())?;
+            assert_eq!(silent_resume(&env),expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn cold_restore_uses_bound_profile_even_after_default_changes() {
         let root = tempfile::tempdir().unwrap();

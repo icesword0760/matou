@@ -329,7 +329,7 @@ pub(crate) fn prepare_routed(
             route.target.provider_id.is_empty() && !route.target.model.trim().is_empty()
                 && route.endpoint == OFFICIAL
                 && route.api_key.is_empty()
-                && matches!(input.mode, LaunchMode::Resume(_)),
+                && matches!(input.mode, LaunchMode::Fresh | LaunchMode::Resume(_)),
             "Invalid official resume"
         );
         input.inherited_environment.retain(|k, _| !override_key(k));
@@ -362,7 +362,7 @@ pub(crate) fn prepare_routed(
         model: Some(&route.target.model),
         ..input
     })?;
-    if let Some(level) = &route.effort {
+    if !route.via_chat && let Some(level) = &route.effort {
         plan.argv.extend([OsString::from("--effort"), level.into()]);
     }
     plan.preferences = preferences;
@@ -755,6 +755,16 @@ mod tests {
     }
 
     #[test]
+    fn neon_title_is_only_an_alias_for_the_verified_gateway_model() {
+        let label = "Gemini 4 Neon (High)";
+        let neon = "gemini-4-neon";
+        assert_eq!(super::status_model(label, "1.5.32", Some(neon)), neon);
+        assert_eq!(super::status_model(label, "1.5.32", None), label);
+        assert_eq!(super::status_model(label, "1.5.33", Some(neon)), label);
+        assert_eq!(super::status_model(label, "1.5.32", Some("flash")), label);
+    }
+
+    #[test]
     fn gateway_matches_only_the_exact_declared_model_and_protocol() {
         let mut env = BTreeMap::from([("AGY_LLM_GATEWAY_MODELS".into(), "gateway-b".into())]);
         assert!(!gateway_matches(&env, "gateway-b"));
@@ -959,6 +969,16 @@ fn gateway_matches(env: &BTreeMap<OsString, OsString>, model: &str) -> bool {
         && env_value(env, "AGY_LLM_GATEWAY_WIRE_PROTOCOL").is_some_and(|v| v == "genai")
 }
 
+// 1.5.32 emits the built-in display label even when the gateway request
+// carries the literal Neon ID and an independent LOW/MEDIUM effort. Do not
+// infer the effort, provider or window from this text. Never map OAuth.
+pub(crate) fn status_model<'a>(reported: &'a str, version: &str, pinned: Option<&str>) -> &'a str {
+    match (version, pinned, reported) {
+        ("1.5.32", Some("gemini-4-neon"), "Gemini 4 Neon (High)") => "gemini-4-neon",
+        _ => reported,
+    }
+}
+
 // Called inside the statusline child. Only attest the effective transport,
 // never serialize the environment, an API key or account information.
 pub(crate) fn live_transport(model: &str) -> Option<String> {
@@ -974,7 +994,13 @@ pub(crate) fn live_transport(model: &str) -> Option<String> {
 #[cfg(windows)]
 mod windows_probe;
 
-pub(crate) const VERIFIED_AGY: &str = "1.5.30";
+pub(crate) fn verified_version(version: &str) -> bool {
+    // The CLI version is only a compatibility floor. The live payload must
+    // still attest the model, transport, working directory and capacity.
+    version.strip_prefix("1.5.")
+        .and_then(|patch| patch.parse::<u32>().ok().filter(|n| n.to_string()==patch))
+        .is_some_and(|patch| patch>=30)
+}
 
 impl LaunchPlan {
     pub(crate) fn native_summary_profile(&mut self, home: &Path) -> Result<()> {
@@ -1054,7 +1080,8 @@ impl LaunchPlan {
         } else if self.profile.is_some() {
             Duration::from_secs(3)
         } else {
-            Duration::from_millis(900)
+            // Cold local OAuth status regularly approaches one second on macOS.
+            Duration::from_millis(1500)
         };
         let operation = if args == ["--version"] {
             "version check"
@@ -1071,7 +1098,7 @@ impl LaunchPlan {
     // Match the version and exact status contract used by transport checks.
     // Never persist the account name or pass it to a gateway or the CLI.
     pub(crate) fn oauth_identity(&self) -> Option<String> {
-        if self.local_status(&["--version"], true).ok()? != VERIFIED_AGY {
+        if !verified_version(&self.local_status(&["--version"], true).ok()?) {
             return None;
         }
         let status = self.local_status(&["login", "--status"], true).ok()?;
@@ -1153,8 +1180,8 @@ impl LaunchPlan {
                 "Antigravity gateway model not confirmed"
             );
             ensure!(
-                self.local_status(&["--version"], false)? == VERIFIED_AGY,
-                "Antigravity 1.5.30 version not confirmed"
+                verified_version(&self.local_status(&["--version"], false)?),
+                "Antigravity version not confirmed"
             );
             let status = self
                 .local_status(&["login", "--status"], false)
@@ -1170,7 +1197,7 @@ impl LaunchPlan {
                     }
                 })
         };
-        ensure!(verified, "Antigravity 1.5.30 source unconfirmed");
+        ensure!(verified, "Antigravity source unconfirmed");
         self.verify_source = true;
         Ok(())
     }
@@ -1322,7 +1349,8 @@ mod status_tests {
             ("1.5.27", "Signed in as fixture (Google OAuth).", false),
             ("1.5.30", "Signed in as   (Google OAuth).", false),
             ("1.5.30", "Signed in as fixture\t (Google OAuth).", false),
-            ("1.5.31", "Signed in as fixture (Google OAuth).", false),
+            ("1.5.31", "Signed in as fixture (Google OAuth).", true),
+            ("1.6.0", "Signed in as fixture (Google OAuth).", false),
             (
                 "1.5.30",
                 "Signed in via Enterprise LLM Gateway (http://127.0.0.1).",
@@ -1338,6 +1366,23 @@ mod status_tests {
             )?;
             assert_eq!(plan.oauth_available(), ok);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn agy_compatible_patch_still_requires_the_status_contract() {
+        assert!(verified_version("1.5.32"));
+        for version in ["1.5.29", "1.5.31-beta", "1.6.0", "1.5.31.extra", "1.5.+33"] {
+            assert!(!verified_version(version));
+        }
+    }
+
+    #[test]
+    fn agy_status_accepts_cold_login_within_interactive_budget() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let plan=plan(root.path());
+        fs::write(root.path().join("agy"),"/bin/sleep 1; echo ready")?;
+        assert_eq!(plan.local_status(&["login","--status"],true)?,"ready");
         Ok(())
     }
 

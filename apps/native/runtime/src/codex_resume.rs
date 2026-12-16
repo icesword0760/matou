@@ -305,7 +305,11 @@ fn replace_effort(plan: &mut CodexLaunch, effort: &str) {
     plan.reasoning_effort = Some(effort)
         .filter(|effort| *effort != "follow" && EFFORTS.contains(effort))
         .map(str::to_owned);
-    if let Some(effort) = &plan.reasoning_effort {
+    if let Some(effort) = plan
+        .reasoning_effort
+        .as_deref()
+        .filter(|v| matou_native_core::dispatch_roles::CODEX_NATIVE_EFFORTS.contains(v))
+    {
         argv.splice(
             2..2,
             [

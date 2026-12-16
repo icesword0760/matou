@@ -4,13 +4,33 @@ use super::*;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-#[derive(Default)]
+mod permission;
+
 pub(super) struct Live {
+    started: i64,
+    permission: Option<permission::Expected>,
     tail: String,
     version: Option<bool>,
     title: Option<(String, String)>,
     pub(super) pending: bool,
+    pub(super) outside: Option<(String,Option<String>)>,
     next: Option<Instant>,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        // Constructed before the PTY worker is spawned.
+        Self {
+            started: now(),
+            permission: None,
+            tail: String::new(),
+            version: None,
+            title: None,
+            pending: false,
+            outside:None,
+            next: None,
+        }
+    }
 }
 
 // 0.169.1 shortens ASCII components exceeding 32 columns to 29 + "...".
@@ -21,11 +41,27 @@ fn title_matches(display: &str, model: &str) -> bool {
         && if model.len() > 32 {
             display.strip_suffix("...") == model.get(..29)
         } else {
-            display == model
+            // Built-in GPT entries use a display name in the title. The
+            // bound settings row below still requires the exact model slug.
+            display == model || (model.starts_with("gpt-") && display.starts_with("GPT-")
+                && display[4..] == model[4..])
         }
 }
 
+fn compatible_version(version: &str) -> bool {
+    version.strip_prefix("0.169.")
+        .and_then(|patch| patch.parse::<u32>().ok().filter(|n| n.to_string()==patch))
+        .is_some_and(|patch| patch>=1)
+}
+
 impl Live {
+    pub(super) fn current(&self, thread:&str, at:f64)->bool {
+        !self.pending && self.version==Some(true) && at>=self.started as f64
+            && self.title.as_ref().is_some_and(|(prefix,_)|thread.starts_with(prefix))
+    }
+    pub(super) fn empty_model(&self,model:&str)->bool {
+        self.version==Some(true) && self.title.as_ref().is_some_and(|(_,display)|title_matches(display,model))
+    }
     pub(super) fn ingest(&mut self, data: &str) {
         static TITLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\x1b\](?:0|2);([^\x07\x1b]*)(?:\x07|\x1b\\)").unwrap()
@@ -41,7 +77,10 @@ impl Live {
             static BANNER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
                 regex::Regex::new(r"\(v([0-9]+\.[0-9]+\.[^)]{1,24})\)").unwrap()
             });
-            self.version = BANNER.captures(&self.tail).map(|m| &m[1] == "0.169.1");
+            self.version = BANNER.captures(&self.tail).map(|m| compatible_version(&m[1]));
+            if self.version == Some(false) && self.permission.take().is_some() {
+                self.pending = false;
+            }
         }
         if let Some(cap) = TITLE.captures_iter(&self.tail).last() {
             self.title = PAIR
@@ -86,7 +125,7 @@ fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(Path
         format!("matou_{}", meta["agentEndpointHash"].as_str()?.get(..16)?)
     };
     if header["id"] != id
-        || header["cli_version"] != "0.169.1"
+        || !compatible_version(header["cli_version"].as_str()?)
         || header["model_provider"] != provider
         || Path::new(header["cwd"].as_str()?).canonicalize().ok()?
             != Path::new(&shell.cwd).canonicalize().ok()?
@@ -101,10 +140,16 @@ fn verify(shell: &RunningShell, id: &str, require_failure: bool) -> Option<(Path
     if tail.len() as u64 != len - start || file.metadata().ok()?.len() != len {
         return None;
     }
-    let used = verified_usage(&tail, start != 0, id, model, &provider, require_failure)?;
+    let used = verified_usage_with_settings(
+        &tail, start != 0, id, model, &provider, require_failure,
+        |row| live.permission.as_ref().is_none_or(|expected| {
+            expected.matches(row, live.started, &shell.cwd, &meta["reasoningEffort"])
+        }),
+    )?;
     Some((path, used))
 }
 
+#[cfg(test)]
 fn verified_usage(
     tail: &[u8],
     partial: bool,
@@ -112,6 +157,18 @@ fn verified_usage(
     model: &str,
     provider: &str,
     require_failure: bool,
+) -> Option<u64> {
+    verified_usage_with_settings(tail, partial, id, model, provider, require_failure, |_| true)
+}
+
+fn verified_usage_with_settings(
+    tail: &[u8],
+    partial: bool,
+    id: &str,
+    model: &str,
+    provider: &str,
+    require_failure: bool,
+    check: impl Fn(&Value) -> bool,
 ) -> Option<u64> {
     if !tail.ends_with(b"\n") {
         return None;
@@ -131,15 +188,23 @@ fn verified_usage(
             ("event_msg", "thread_settings_applied") => {
                 settings = p["thread_id"] == id
                     && p["thread_settings"]["model"] == model
-                    && p["thread_settings"]["model_provider_id"] == provider;
+                    && p["thread_settings"]["model_provider_id"] == provider
+                    && check(&row);
             }
             (
                 "event_msg",
-                "task_started" | "turn_aborted" | "user_message" | "context_compacted",
+                "task_started" | "user_message" | "context_compacted",
             )
             | ("turn_context" | "compacted", _) => {
                 used = None;
                 complete = false;
+            }
+            ("event_msg","turn_aborted") => {
+                // A rejected approval has no task_complete. Only accept a final
+                // count from this turn and never treat it as a provider failure.
+                complete = p["reason"] == "interrupted" && p["turn_id"].is_string()
+                    && p["turn_id"]==p["root_turn_id"] && used.is_some();
+                failed = false;
             }
             ("event_msg", "token_count") => {
                 used = p["info"]["last_token_usage"]["total_tokens"].as_u64()
@@ -232,8 +297,14 @@ impl ShellOwner {
             let Some(hook) = shell.hook.as_mut() else {
                 continue;
             };
+            // Cold resumes may not emit SessionStart until the next request.
+            // Use the same verified rollout as a switch while still accepting
+            // the normal hook if the title is absent or incompatible.
+            let cold = hook.codex_resume.is_some()
+                && hook.launch_metadata["agentCodexStable"] == true
+                && hook.last_submission.is_none();
             let Some(live) = hook.codex_model.as_mut().filter(|v| {
-                v.pending
+                (v.pending || cold)
                     && v.version == Some(true)
                     && v.title.is_some()
                     && v.next.is_none_or(|at| at <= now)
@@ -248,7 +319,9 @@ impl ShellOwner {
             let (prefix, display) = live.title.as_ref().unwrap();
             let model = hook.launch_metadata["model"].as_str().unwrap_or_default();
             if !id.starts_with(prefix) || !title_matches(display, model) {
-                hook.permission_identity_error = Some("Codex title changed".into());
+                if live.pending {
+                    hook.permission_identity_error = Some("Codex title changed".into());
+                }
                 continue;
             }
             let model = model.to_owned();
@@ -289,6 +362,7 @@ impl ShellOwner {
                 .and_then(|h| h.codex_model.as_mut())
             {
                 live.pending = false;
+                live.permission = None;
             }
             self.apply_hook_at(scope, obs, now, events);
         }
@@ -309,6 +383,9 @@ mod tests {
     use super::*;
     #[test]
     fn codex_title_matches_only_a_complete_safe_managed_slug() {
+        assert!(title_matches("GPT-5.5", "gpt-5.5"));
+        assert!(!title_matches("GPT-5.5", "gpt-5.4"));
+        assert!(!title_matches("Other", "other"));
         let mut live = Live::default();
         let prefix = "01a1ddc1-88fd-7fc1-8c66-ab8d3";
         for model in [
@@ -372,6 +449,16 @@ mod tests {
         assert!(crate::codex_launch::title_model(model));
         assert!(crate::codex_launch::title_model("glm-5.1"));
         assert!(!crate::codex_launch::title_model(&"a".repeat(257)));
+    }
+
+    #[test]
+    fn codex_compatible_patch_still_requires_the_live_title() {
+        let mut live=Live::default();
+        live.ingest("OpenAI Codex (v0.169.2)");
+        assert!(!live.empty_model("gpt-5.4"));
+        live.ingest("\x1b]2;01a1ddc1-88fd-7fc1-8c66-ab8d3... | gpt-5.4\x07");
+        assert!(live.empty_model("gpt-5.4"));
+        assert!(!live.empty_model("another-model"));
     }
 
     #[test]

@@ -362,3 +362,209 @@ fn separate_search_does_not_displace_translated_main_models() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn declared_search_follows_native_protocol_without_manual_registration() -> Result<()> {
+    let temp = TempDir::new()?;
+    let db = ProviderConfigStore::new(temp.path(), ProviderConfigLocale::En);
+    let row = db.upsert(&json!({"cli":"codex","name":"demo","apiKey":"fixture","model":"main",
+        "endpoint":"https://example.invalid/v1",
+        "modelMetadata":[{"id":"web","contextWindow":32000,"webSearch":true},{"id":"main","contextWindow":64000,"webSearch":false}],
+        "agentCatalogs":{"codex":{"protocol":"openai-responses","models":[{"id":"main","contextWindow":64000},{"id":"web","contextWindow":32000}]}}
+    }))?;
+    let mut plan = json!({"rows":[{"target":target(&row,"main")}],"defaultIndex":0,"webSearch":target(&row,"web")});
+    db.edit_agent_allocation("codex",false,revision(&db),Some(&plan))?;
+    let search = db.agent_search("codex",None)?.unwrap();
+    assert_eq!(search.endpoint,"https://example.invalid/v1");
+    assert_eq!(search.capacity,32000);
+    plan["webSearch"] = target(&row,"main");
+    assert!(db.edit_agent_allocation("codex",false,revision(&db),Some(&plan)).is_err());
+    Ok(())
+}
+
+#[test]
+fn dedicated_search_needs_only_a_shared_provider_and_never_changes_chat() -> Result<()> {
+    let dir=TempDir::new()?;
+    let db=ProviderConfigStore::new(dir.path(),ProviderConfigLocale::En);
+    let main=gateway(&db,"codex")?;
+    for (base,url) in [
+        ("https://api.moonshot.cn/anthropic","https://api.moonshot.cn/v1/tools/search"),
+        ("https://open.bigmodel.cn/api/anthropic","https://open.bigmodel.cn/api/paas/v4/web_search"),
+        ("https://api.minimax.cn/v1","https://api.minimax.cn/v1/coding_plan/search"),
+    ] {
+        let row=db.upsert(&json!({"cli":"claude-code","name":base,"endpoint":base,"apiKey":"fixture-only","model":"demo"}))?;
+        let search=json!({"providerId":row["id"],"model":"web-search","effort":"follow"});
+        let assignment=matou_native_core::provider_launch::validate_claude_web_search(dir.path(),&search,&Default::default(),&Vec::new)?;
+        assert_eq!(assignment.model,"web-search");
+        for agent in ["codex","antigravity","dsh"] {
+            let cat=matou_native_core::provider_config::search_catalog(&row,agent).unwrap();
+            assert_eq!(cat["endpoint"],url);
+            assert_eq!(cat["service"],true);
+        }
+        let mut plan=json!({"rows":[{"target":target(&main,"one")}],"defaultIndex":0,"webSearch":target(&row,"web-search")});
+        db.edit_agent_allocation("codex",false,revision(&db),Some(&plan))?;
+        assert_eq!(db.agent_search("codex",None)?.unwrap().endpoint,url);
+        assert_eq!(db.agent_default("codex")?.unwrap().target.model,"one");
+        plan["webSearchEffort"]=json!("high");
+        assert!(db.edit_agent_allocation("codex",false,revision(&db),Some(&plan)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn effort_selection_round_trips_without_touching_the_allocation() -> Result<()> {
+    use matou_native_core::provider_config::effort_options;
+    let temp = TempDir::new()?;
+    let db = ProviderConfigStore::new(temp.path(), ProviderConfigLocale::En);
+    let model = "deepseek-flash";
+    let row=db.upsert(&json!({"cli":"claude-code","name":"fixture","model":model,"apiKey":"fixture","endpoint":"https://api.deepseek.com/anthropic",
+        "modelMetadata":[{"id":model,"contextWindow":1048576,"supportedEfforts":["minimal","medium","high","xhigh","ultra"]}]}))?;
+    let expected = ["none", "low", "high", "max"];
+    assert_eq!(
+        effort_options(&row, "claude-code", model),
+        Some(expected.to_vec())
+    );
+    for agent in ["codex", "dsh", "antigravity"] {
+        let plan = json!({"rows":[{"target":target(&row,model),"effort":"none"}],"defaultIndex":0});
+        db.edit_agent_allocation(agent, false, revision(&db), Some(&plan))?;
+        let route = db.agent_default(agent)?.unwrap();
+        assert!(route.thinking_switch);
+        let mut card = route.binding();
+        assert_eq!(db.session_efforts(agent, &card)?, expected);
+        for value in expected {
+            card["agentEffort"] = json!(value);
+            assert_eq!(
+                db.agent_launch(agent, Some(&card))?
+                    .unwrap()
+                    .effort
+                    .as_deref(),
+                Some(value)
+            );
+        }
+        card["agentEffort"] = Value::Null;
+        assert!(
+            db.agent_launch(agent, Some(&card))?
+                .unwrap()
+                .effort
+                .is_none()
+        );
+        assert_eq!(
+            db.agent_default(agent)?.unwrap().effort.as_deref(),
+            Some("none")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_catalog_has_no_name_fallback_or_unknown_wire_values() {
+    use matou_native_core::provider_config::effort_options;
+    let model = "deepseek-flash";
+    let mut row =
+        json!({"endpoint":"https://api.deepseek.com/custom","modelMetadata":[{"id":model}]});
+    assert_eq!(effort_options(&row, "dsh", model), None);
+    row["modelMetadata"][0]["supportedEfforts"] = json!(["max", "medium", "future", "high"]);
+    assert_eq!(
+        effort_options(&row, "dsh", model),
+        Some(vec!["medium", "high", "max"])
+    );
+    assert_eq!(
+        effort_options(&row, "codex", model),
+        Some(vec!["medium", "high"])
+    );
+    assert_eq!(effort_options(&row, "antigravity", model), Some(vec![]));
+    row["endpoint"] = json!("https://api.deepseek.com/v1");
+    row["modelMetadata"][0]["supportedEfforts"] = json!([]);
+    assert_eq!(effort_options(&row, "dsh", model), Some(vec![]));
+}
+
+#[test]
+fn switches_do_not_reintroduce_unsupported_effort_levels() {
+    use matou_native_core::provider_config::effort_options;
+    let mut row = json!({"endpoint":"https://api.anthropic.com","modelMetadata":[
+        {"id":"claude-opus-4-6","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true},"max":{"supported":false}},"thinking":{"supported":true,"types":{"disabled":{"supported":false}}}}},
+        {"id":"other","capabilities":{"effort":{"supported":false},"thinking":{"supported":true,"types":{"disabled":{"supported":true},"enabled":{"supported":true}}}}}
+    ]});
+    assert_eq!(
+        effort_options(&row, "claude-code", "claude-opus-4-6"),
+        Some(vec!["low", "high"])
+    );
+    row["endpoint"] = json!("https://example.org/anthropic");
+    assert_eq!(
+        effort_options(&row, "claude-code", "other"),
+        Some(vec!["none", "enabled"])
+    );
+    for (endpoint, model, expected) in [
+        (
+            "https://open.bigmodel.cn/api/anthropic",
+            "glm-4.7",
+            vec!["none", "enabled"],
+        ),
+        (
+            "https://api.minimax.cn/anthropic",
+            "MiniMax-M3",
+            vec!["none", "enabled"],
+        ),
+        ("https://open.bigmodel.cn/api/anthropic", "glm-5.4", vec!["high"]),
+    ] {
+        let r =
+            json!({"endpoint":endpoint,"modelMetadata":[{"id":model,"supportedEfforts":["high"]}]});
+        assert_eq!(effort_options(&r, "claude-code", model), Some(expected));
+    }
+}
+
+#[test]
+fn manual_legacy_level_is_readable_but_not_evidence_for_a_menu() -> Result<()> {
+    let temp = TempDir::new()?;
+    let db = ProviderConfigStore::new(temp.path(), ProviderConfigLocale::En);
+    let provider = gateway(&db, "codex")?;
+    let plan =
+        json!({"rows":[{"target":target(&provider,"one"),"effort":"high"}],"defaultIndex":0});
+    db.edit_agent_allocation("codex", false, revision(&db), Some(&plan))?;
+    let route = db.agent_default("codex")?.unwrap();
+    assert_eq!(route.effort.as_deref(), Some("high"));
+    assert!(db.session_efforts("codex", &route.binding())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn chat_compaction_honors_the_same_declared_switch_as_primary() -> Result<()> {
+    let temp = TempDir::new()?;
+    let db = ProviderConfigStore::new(temp.path(), ProviderConfigLocale::En);
+    let model="deepseek-flash";
+    let provider=db.upsert(&json!({"cli":"claude-code","name":"sample","model":model,"apiKey":"fixture","endpoint":"https://api.deepseek.com/anthropic",
+        "modelMetadata":[{"id":model,"contextWindow":1048576,"supportedEfforts":["low","high","max"]}]}))?;
+    for agent in ["codex","antigravity"] {
+        if agent=="antigravity" && !ProviderConfigStore::AGY_MANAGED {continue;}
+        for level in ["none","low","high","max"] {
+            let row=target(&provider,model);
+            let plan=json!({"rows":[{"target":row,"effort":"high"}],"defaultIndex":0,"compaction":row,"compactionEffort":level});
+            db.edit_agent_allocation(agent,false,revision(&db),Some(&plan))?;
+            let route=db.agent_default(agent)?.unwrap();
+            assert_eq!(route.effort.as_deref(),Some("high"));
+            assert_eq!(route.compaction.unwrap().effort.as_deref(),Some(level));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn provider_specific_levels_and_forced_thinking_are_not_family_guesses() {
+    use matou_native_core::provider_config::effort_options;
+    for (url,id,levels) in [
+        ("https://platform.invalid","kimi-k3",None),
+        ("https://api.moonshot.cn/v1","kimi-k3",Some(vec!["low","high","max"])),
+        ("https://api.moonshot.cn/v1","kimi-k2.6",Some(vec!["none","enabled"])),
+        ("https://api.minimax.cn/v1","MiniMax-M3.1-Flash",Some(vec!["low","medium","high","xhigh","max"])),
+        ("https://api.openai.com/v1","gpt-5.5",Some(vec!["none","low","medium","high","xhigh"])),
+        ("https://api.openai.com/v1","gpt-5.3-codex",Some(vec!["low","medium","high","xhigh"])),
+        ("https://api.anthropic.com","claude-opus-5-5",Some(vec!["low","medium","high","xhigh","max"])),
+        ("https://api.anthropic.com","claude-haiku-5-5",Some(vec!["none","low","medium","high","xhigh","max"])),
+    ] {assert_eq!(effort_options(&json!({"endpoint":url}),"claude-code",id),levels,"{url} {id}");}
+    for (url,id) in [("https://open.bigmodel.cn/api/anthropic","glm-5.4"),("https://api.moonshot.cn/anthropic","kimi-k2.7-code")] {
+        let mut row=json!({"endpoint":url});
+        assert_eq!(effort_options(&row,"claude-code",id),Some(vec![]));
+        row["modelMetadata"]=json!([{"id":id,"supportedEfforts":["none","high","enabled"]}]);
+        assert_eq!(effort_options(&row,"claude-code",id),Some(vec!["high"]));
+    }
+}

@@ -3444,6 +3444,15 @@ fn web_search_settings_preserve_replace_clear_and_validate_atomically() -> Resul
 
 #[test]
 fn first_claude_start_and_recovery_without_binding_use_saved_opus_assignment() -> Result<()> {
+    saved_opus_assignment(true)
+}
+
+#[test]
+fn claude_permission_restart_keeps_direct_assignment_without_effort_controls() -> Result<()> {
+    saved_opus_assignment(false)
+}
+
+fn saved_opus_assignment(declared_controls: bool) -> Result<()> {
     use matou_native_core::sessions::{claude_binding, get_session, list_runs};
     use matou_native_runtime::host::RecoveryState;
     use serde_json::{Value, json};
@@ -3795,7 +3804,26 @@ exec /bin/sleep 60
     let mut edited_config: Value = serde_json::from_str(&stored_config)?;
     let target = &mut edited_config["providers"]["claude-code"][1];
     // The retained explicit effort survives changes to the provider's
-    // fallback. Keep this direct-launch fixture on follow for other models.
+    // fallback. An API provider with selectable effort still needs a
+    // local gateway on follow. Exercise the direct launch separately.
+    if !declared_controls {
+        target["modelMetadata"] = json!([{"id": "assigned-model"}]);
+    }
+    let check_permission_env = || -> Result<()> {
+        let actual = fs::read_to_string(stub.with_extension("env"))?;
+        if !declared_controls {
+            assert_eq!(actual, env);
+            return Ok(());
+        }
+        let mut lines = actual.lines();
+        assert!(lines.next().is_some_and(|url| url.starts_with("http://127.0.0.1:")));
+        assert_eq!(lines.collect::<Vec<_>>(), [
+            "matou-local-role-gateway", "", "matou-api/opus", "matou-api/sonnet",
+            "matou-api/haiku", "matou-api/fable", "unset", "unset",
+        ]);
+        assert!(!actual.contains("fixture-key"));
+        Ok(())
+    };
     target["effortMapping"] = json!({"opus": "follow"});
     target["reasoningEffort"] = json!("follow");
     fs::write(&config, edited_config.to_string())?;
@@ -3818,7 +3846,7 @@ exec /bin/sleep 60
             "plan"
         ]
     );
-    assert_eq!(fs::read_to_string(stub.with_extension("env"))?, env);
+    check_permission_env()?;
     assert!(claude_binding(&db, &next.session)?.is_none());
     let settings_path = || -> Result<_> {
         let argv = fs::read_to_string(stub.with_extension("argv"))?;
@@ -3859,7 +3887,7 @@ exec /bin/sleep 60
             "acceptEdits"
         ]
     );
-    assert_eq!(fs::read_to_string(stub.with_extension("env"))?, env);
+    check_permission_env()?;
     post_claude_identity(
         &settings_path()?,
         "assigned-id",

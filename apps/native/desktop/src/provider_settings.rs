@@ -11,8 +11,16 @@ use std::{
 use matou_native_core::{
     claude_role_budget::CLAUDE_ROLES as ROLES,
     model_windows::{catalog_model_metadata, known_context_window, without_context_suffix},
-    provider_launch::EFFORTS, sessions::InterfaceLocale,
+    sessions::InterfaceLocale,
 };
+/// Only the app's inheritance option is localized. Model levels are identifiers.
+pub(crate) fn effort_label(value: &str, locale: InterfaceLocale) -> &str {
+    match value {
+        "follow" | "" => locale.text("跟随会话", "Follow session"),
+        level => level,
+    }
+}
+
 use matou_native_runtime::{
     protocol::{
         ClaudeModelPreferencesReply, ProviderSettingsReply, ProviderSettingsResult,
@@ -235,11 +243,7 @@ impl ProviderDraft {
     }
 
     pub(crate) fn effort_metadata_known(&self, index: usize) -> bool {
-        self.folded_effort(index).is_some()
-            || (!self.ignore_model_efforts
-                && self
-                    .model_metadata(self.model_mapping[index].trim())
-                    .is_some_and(|row| row["supportedEfforts"].is_array()))
+        self.folded_effort(index).is_some() || self.resolved_efforts(index).is_some()
     }
 
     pub(crate) fn subscription_models_valid(&self) -> bool {
@@ -287,73 +291,32 @@ impl ProviderDraft {
         self.invalid_effort().or(error)
     }
 
-    fn invalid_effort(&self) -> Option<String> {
+    pub(crate) fn invalid_effort(&self) -> Option<String> {
         if self.is_codex() {
-            return (!self.effort_supported(0, &self.reasoning_effort))
+            return (self.effort_metadata_known(0) && !self.effort_supported(0, &self.reasoning_effort))
                 .then(|| "当前模型不支持所选推理强度，请重新选择。".into());
         }
         self.effort_mapping
             .iter()
             .enumerate()
-            .find(|(index, _)| !self.effort_supported(*index, self.selected_effort(*index)))
+            .find(|(index, _)| self.effort_metadata_known(*index) && !self.effort_supported(*index, self.selected_effort(*index)))
             .map(|(index, _)| format!("{} 的推理强度不受当前模型支持，请重新选择。", ROLES[index]))
     }
 
+    fn resolved_efforts(&self, index: usize) -> Option<Vec<&'static str>> {
+        let model = if self.is_codex() { &self.model } else { &self.model_mapping[index] }.trim();
+        let mut row = json!({"cli":self.cli(),"endpoint":self.endpoint.trim(),"builtIn":self.built_in});
+        if let Some(kind) = self.subscription_kind.as_deref() {
+            row["subscription"] = json!({"provider":kind});
+        }
+        if !self.ignore_model_efforts && let Some(m) = self.model_metadata(model) {
+            row["modelMetadata"] = json!([m]);
+        }
+        matou_native_core::provider_config::effort_options(&row, self.cli(), model)
+    }
+
     fn base_efforts(&self, index: usize) -> Vec<String> {
-        let model = if self.is_codex() {
-            &self.model
-        } else {
-            &self.model_mapping[index]
-        };
-        let selected = self.model_metadata(model.trim());
-        let mut choices = vec!["follow".into()];
-        if !self.ignore_model_efforts
-            && let Some(efforts) = selected.and_then(|row| row["supportedEfforts"].as_array())
-        {
-            choices.extend(
-                efforts
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|effort| {
-                        EFFORTS[1..].contains(effort)
-                            && (*effort != "max"
-                                || self.subscription_kind.as_deref() != Some("codex"))
-                    })
-                    .map(str::to_owned),
-            );
-            return choices;
-        }
-        choices.extend(["low", "medium", "high", "xhigh"].map(str::to_owned));
-        let label = format!(
-            "{model} {}",
-            selected
-                .and_then(|row| row["displayName"].as_str())
-                .unwrap_or_default()
-        )
-        .to_ascii_lowercase();
-        let gpt_family = |label: &str| {
-            label
-                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                .any(|word| {
-                    matches!(word, "gpt" | "codex")
-                        || matches!(word.as_bytes(), [b'o', b'1'..=b'9'])
-                })
-        };
-        let max = match self.subscription_kind.as_deref() {
-            Some("codex") => false,
-            Some(_) => {
-                !gpt_family(&label)
-                    && ROLES
-                        .into_iter()
-                        .chain(["claude"])
-                        .any(|part| label.contains(part))
-            }
-            None => !self.is_codex() && !gpt_family(&model.to_ascii_lowercase()),
-        };
-        if max {
-            choices.push("max".into());
-        }
-        choices
+        std::iter::once("follow").chain(self.resolved_efforts(index).unwrap_or_default()).map(str::to_owned).collect()
     }
 
     pub(crate) fn effort_choices(&self, index: usize) -> Vec<String> {
@@ -1633,6 +1596,15 @@ mod tests {
     }
 
     #[test]
+    fn effort_catalog_labels_keep_original_values_in_both_locales() {
+        for locale in [super::InterfaceLocale::Chinese, super::InterfaceLocale::English] {
+            for name in ["none", "off", "enabled", "minimal", "low", "medium", "high", "xhigh", "max", "vendor-new"] {
+                assert_eq!(super::effort_label(name, locale), name);
+            }
+        }
+    }
+
+    #[test]
     fn minimax_mapping_uses_catalog_efforts_when_present() {
         let mut draft = ProviderDraft::from_provider(&json!({
             "model": "MiniMax-M3[1M]",
@@ -1644,10 +1616,8 @@ mod tests {
             "MiniMax-M3"
         );
         assert!(!draft.effort_metadata_known(0));
-        assert_eq!(
-            draft.effort_choices(0),
-            ["follow", "low", "medium", "high", "xhigh", "max"]
-        );
+        assert_eq!(draft.effort_choices(0), ["follow"]);
+        assert!(!draft.effort_supported(0,"max"));
 
         draft.model_metadata[0]["supportedEfforts"] = json!(["high"]);
         assert!(draft.effort_metadata_known(0));

@@ -9,6 +9,7 @@ use std::{
 
 fn fixture(model: &str, endpoint: String) -> AgentRoute {
     AgentRoute {
+        thinking_switch: false,
         via_chat: false,
         target: AgentTarget {
             source: "codex".into(),

@@ -32,6 +32,7 @@ pub struct AgentChoice {
 pub struct AgentRoute {
     /// True only for an explicit shared Chat Completions catalog, never OAuth.
     pub via_chat: bool,
+    pub thinking_switch: bool,
     pub target: AgentTarget,
     pub endpoint: String,
     pub api_key: String,
@@ -136,7 +137,7 @@ pub(super) fn update_catalogs(
                         && model["contextWindow"]
                             .as_u64()
                             .is_some_and(|n| n > 0 && i64::try_from(n).is_ok())
-                        && model.as_object().is_some_and(|m| m.len() == 2),
+                        && model.as_object().is_some_and(|m| m.len()==2 || field=="models" && m.len()==3 && model["supportedEfforts"].is_array()),
                     "Invalid agent model"
                 );
                 let mut item = entry
@@ -147,6 +148,9 @@ pub(super) fn update_catalogs(
                     .unwrap_or_else(|| json!({}));
                 item["id"] = model["id"].clone();
                 item["contextWindow"] = model["contextWindow"].clone();
+                if let Some(levels)=declared_efforts(model) {
+                    item["supportedEfforts"]=json!(levels);
+                }
                 updated.push(item);
             }
             entry.insert(field.into(), Value::Array(updated));
@@ -244,6 +248,10 @@ pub fn chat_fallback<'a>(row: &'a Value, agent: &str) -> Option<&'a Value> {
     .then_some(cat)
 }
 
+mod automatic;
+pub use automatic::{SearchService,DEEPSEEK_SEARCH, preset_efforts, preset_chat_endpoint, preset_limit, search_catalog};
+pub(super) use automatic::effective_provider;
+
 pub const CODEX_SUBSCRIPTION: &str = "codex-subscription";
 
 /// Only the account's own directory can make a subscription model selectable.
@@ -284,7 +292,7 @@ pub fn codex_subscription_catalog(row: &Value) -> Option<Value> {
                 levels
                     .iter()
                     .filter_map(Value::as_str)
-                    .filter(|k| CODEX_EFFORTS.contains(k))
+                    .filter(|k| crate::dispatch_roles::CODEX_NATIVE_EFFORTS.contains(k))
                     .collect::<Vec<_>>()
             );
         }
@@ -330,6 +338,7 @@ fn subscription_route(state: &Value, target: &AgentTarget) -> Result<AgentRoute>
         endpoint: format!("matou-subscription://codex/{pin:x}"),
         api_key: String::new(),
         capacity,
+        thinking_switch: false,
         via_chat: false,
         compaction: None,
         effort: None,
@@ -352,8 +361,7 @@ fn claude_metadata<'a>(row: &'a Value, agent: &str, source: &str) -> Option<&'a 
         .then_some(&row["modelMetadata"])
 }
 
-// Search has its own explicit allowlist. Its wire format is fixed by the
-// adapter (Gemini / Responses / DSH Messages), never inferred from model IDs.
+// Search uses its own compatible directory, never the Chat conversion alone.
 fn resolve_catalog(
     state: &Value,
     agent: &str,
@@ -379,23 +387,34 @@ fn resolve_catalog(
             && row.get("subscription").is_none(),
         "Ambiguous or official provider"
     );
+    resolve_row(&effective_provider(row), agent, target, search)
+}
+
+fn resolve_row(row: &Value, agent: &str, target: &AgentTarget, search: bool) -> Result<AgentRoute> {
     let chat = chat_fallback(row, agent).filter(|_| !search);
     let catalog = chat.unwrap_or(&row["agentCatalogs"][agent]);
     let metadata = claude_metadata(row, agent, &target.source).filter(|_| !search);
     ensure!(
-        chat.is_some() || metadata.is_some() || catalog["protocol"] == protocol(agent)?,
+        search || chat.is_some() || metadata.is_some() || catalog["protocol"] == protocol(agent)?,
         "Provider protocol not confirmed"
     );
-    let models = metadata.unwrap_or(&catalog[if search { "searchModels" } else { "models" }]);
-    let capacity = models
+    let search_info = search.then(|| search_catalog(row, agent)).flatten();
+    let models = if search {
+        &search_info.as_ref().context("No compatible search model")?["models"]
+    } else {
+        metadata.unwrap_or(&catalog["models"])
+    };
+    let capacity = if search_info.as_ref().is_some_and(|info|info["service"]==true) {
+        ensure!(target.model=="web-search", "Invalid search service target");
+        8192 // query_text byte limit; not displayed as a model context window
+    } else {models
         .as_array()
         .and_then(|models| models.iter().find(|m| m["id"] == target.model))
         .and_then(|m| m["contextWindow"].as_u64())
         .filter(|n| *n > 0)
-        .context("Model or context limit not confirmed")?;
+        .context("Model or context limit not confirmed")?};
     let endpoint = row["endpoint"].as_str().context("No endpoint")?;
-    let field = if search { "searchEndpoint" } else { "endpoint" };
-    let selected = match catalog.get(field) {
+    let selected = match search_info.as_ref().unwrap_or(catalog).get("endpoint") {
         Some(value) => value.as_str().context("Invalid catalog endpoint")?,
         None => endpoint,
     };
@@ -409,6 +428,10 @@ fn resolve_catalog(
         .context("Missing provider API key")?;
     Ok(AgentRoute {
         via_chat: chat.is_some(),
+        thinking_switch: deepseek_model(selected,&target.model)
+            || effort_options(row,agent,&target.model).is_some_and(|v|v.contains(&"enabled"))
+            || row["modelMetadata"].as_array().and_then(|a|a.iter().find(|m|m["id"]==target.model))
+                .and_then(thinking_types).is_some_and(|t|t.contains(&"disabled")),
         target: target.clone(),
         endpoint: selected.to_owned(),
         api_key: key.to_owned(),
@@ -506,9 +529,12 @@ impl ProviderConfigStore {
                 }
                 let mut models = Vec::new();
                 let mut endpoint = None;
+                let effective = effective_provider(row);
+                let row = effective.as_ref();
                 let catalog = claude_metadata(row, agent, source)
                     .or_else(|| chat_fallback(row, agent).map(|cat| &cat["models"]))
                     .unwrap_or(&row["agentCatalogs"][agent]["models"]);
+                let unique = state["providers"][source].as_array().unwrap().iter().filter(|p| p["id"] == id).count() == 1;
                 for model in catalog.as_array().into_iter().flatten() {
                     let Some(model_id) = model["id"].as_str() else {
                         continue;
@@ -518,7 +544,8 @@ impl ProviderConfigStore {
                         provider_id: id.into(),
                         model: model_id.into(),
                     };
-                    let route = resolve(&state, agent, &target).ok();
+                    let route = (unique && !id.is_empty() && valid_model(model_id))
+                        .then(|| resolve_row(row, agent, &target, false).ok()).flatten();
                     if let Some(valid) = &route {
                         endpoint = Some(valid.endpoint.clone());
                     }
@@ -630,6 +657,15 @@ impl ProviderConfigStore {
 
     pub fn preview_agent_choice(&self, agent: &str, choice: &AgentChoice) -> Result<AgentRoute> {
         resolve_choice(&self.read()?, agent, choice)
+    }
+
+    // Keep menu capability checks on one snapshot, and reuse launch validation.
+    pub fn session_efforts(&self,agent:&str,saved:&Value) -> Result<Vec<String>> {
+        let state=self.read()?;
+        let Some(route) = agent_route(&state,agent,Some(saved))? else {return Ok(vec![])};
+        let source=if route.is_codex_subscription() {"claude-code"} else {&route.target.source};
+        let row=state["providers"][source].as_array().and_then(|rows|rows.iter().find(|r|r["id"]==route.target.provider_id)).context("Missing provider")?;
+        Ok(effort_options(row,agent,&route.target.model).unwrap_or_default().into_iter().map(str::to_owned).collect())
     }
 
     pub fn agent_default(&self, agent: &str) -> Result<Option<AgentRoute>> {
@@ -744,7 +780,7 @@ impl ProviderConfigStore {
                             && choice.compact_at.is_none_or(|n| (1..=100).contains(&n))
                             && choice.effort.as_deref().is_none_or(|s| matches!(
                                 s,
-                                "low" | "medium" | "high" | "xhigh" | "max" | "minimal" | "none"
+                                "low" | "medium" | "high" | "xhigh" | "max" | "minimal" | "none" | "enabled"
                             )),
                         "Invalid agent preferences"
                     );
@@ -880,7 +916,11 @@ pub(super) fn public_catalogs(catalogs: &Value) -> Value {
         result[agent] = json!({"protocol":catalog["protocol"].as_str()});
         for field in ["models", "searchModels"] {
             if let Some(models) = catalog[field].as_array() {
-                result[agent][field]=Value::Array(models.iter().map(|m|json!({"id":m["id"].as_str(),"contextWindow":m["contextWindow"].as_u64()})).collect());
+                result[agent][field]=Value::Array(models.iter().map(|m|{
+                    let mut item=json!({"id":m["id"].as_str(),"contextWindow":m["contextWindow"].as_u64()});
+                    if let Some(levels)=declared_efforts(m) {item["supportedEfforts"]=json!(levels);}
+                    item
+                }).collect());
             }
         }
         for field in ["endpoint", "searchEndpoint"] {
@@ -907,7 +947,7 @@ pub(super) fn validate_references(
             .context("Missing shared Claude provider")?;
         ensure!(
             same_endpoint
-                && (chat_fallback(active, "claude-code").is_some()
+                && (chat_fallback(&effective_provider(active), "claude-code").is_some()
                     || active["agentCatalogs"]["claude-code"]["models"]
                         .as_array()
                         .is_some_and(|m| !m.is_empty())),
@@ -968,9 +1008,10 @@ pub fn antigravity_efforts(model: &str) -> &'static [&'static str] {
     }
 }
 
+pub const CHAT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const CODEX_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
-fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64) -> Result<()> {
+fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64, via_chat: bool) -> Result<()> {
     ensure!(
         choice.compact_at.is_none(),
         "A compression threshold cannot select a compression model"
@@ -992,11 +1033,10 @@ fn validate_launch(agent: &str, choice: &AgentChoice, capacity: u64) -> Result<(
     }
     if let Some(level) = choice.effort.as_deref() {
         let supported = match agent {
-            "claude-code" => EFFORTS.contains(&level) && level != "follow",
-            "codex" => CODEX_EFFORTS.contains(&level),
-            "antigravity" => antigravity_efforts(&choice.target.model).contains(&level),
-            "dsh" => matches!(level, "low" | "medium" | "high"),
-            _ => false,
+            "codex" if !via_chat => crate::dispatch_roles::CODEX_NATIVE_EFFORTS.contains(&level),
+            "antigravity" if !via_chat => antigravity_efforts(&choice.target.model).contains(&level),
+            "claude-code"|"codex"|"antigravity"|"dsh"=> EFFORTS.contains(&level) && level!="follow",
+            _=>false,
         };
         ensure!(supported, "Unsupported agent reasoning effort");
     }
@@ -1108,36 +1148,33 @@ pub fn codex_compaction_endpoint(endpoint: &str) -> bool {
             .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
+// Main and summary can use different transports and model declarations.
+// A saved legacy choice is readable; it is never used to populate a menu.
+fn resolved_effort(state: &Value, agent: &str, route: &AgentRoute, level: &str) -> Result<String> {
+    let target=&route.target;
+    let storage = if route.is_codex_subscription() { "claude-code" } else { &target.source };
+    let row=state["providers"][storage].as_array()
+        .and_then(|rows|rows.iter().find(|r|r["id"]==target.provider_id))
+        .context("Missing provider for reasoning level")?;
+    let canonical=canonical_effort(&route.endpoint,&target.model,level);
+    let allowed=match effort_options(row,agent,&target.model) {
+        Some(options)=>options.contains(&canonical),
+        None=>match agent {
+            "antigravity"=>antigravity_efforts(&target.model).contains(&level),
+            "dsh"=>matches!(level,"low"|"medium"|"high"),
+            "codex"=>CODEX_EFFORTS.contains(&level),
+            _=>CHAT_EFFORTS.contains(&level),
+        },
+    };
+    ensure!(allowed,"Unsupported reasoning effort for the selected model");
+    Ok(canonical.to_owned())
+}
+
 fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<AgentRoute> {
     let mut route = resolve(state, agent, &choice.target)?;
-    validate_launch(agent, choice, route.capacity)?;
-    if let Some(level) = choice.effort.as_deref() {
-        let storage = if route.is_codex_subscription() {
-            "claude-code"
-        } else {
-            &choice.target.source
-        };
-        if let Some(row) = state["providers"][storage]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|r| r["id"] == choice.target.provider_id))
-        {
-            let metadata = if route.is_codex_subscription() {
-                &row["subscription"]["modelMetadata"]
-            } else {
-                &row["modelMetadata"]
-            };
-            if let Some(levels) = metadata
-                .as_array()
-                .and_then(|items| items.iter().find(|m| m["id"] == choice.target.model))
-                .and_then(|m| m["supportedEfforts"].as_array())
-            {
-                ensure!(
-                    levels.iter().any(|v| v == level),
-                    "Unsupported reasoning effort for the selected model"
-                );
-            }
-        }
-    }
+    validate_launch(agent, choice, route.capacity, route.via_chat)?;
+    route.effort = choice.effort.as_deref()
+        .map(|level|resolved_effort(state,agent,&route,level)).transpose()?;
     if let Some(target) = &choice.compaction {
         ensure!(
             matches!(agent, "dsh" | "antigravity" | "codex"),
@@ -1153,15 +1190,8 @@ fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<Ag
             );
         }
         if let Some(level) = &choice.compaction_effort {
-            ensure!(
-                match agent {
-                    "antigravity" => antigravity_efforts(&target.model).contains(&level.as_str()),
-                    "codex" => CODEX_EFFORTS.contains(&level.as_str()),
-                    _ => false,
-                },
-                "Unsupported compaction effort"
-            );
-            summary.effort = Some(level.clone());
+            ensure!(agent!="dsh", "Unsupported compaction effort");
+            summary.effort=Some(resolved_effort(state,agent,&summary,level)?);
         }
         route.compaction = Some(Box::new(summary));
     } else {
@@ -1170,13 +1200,13 @@ fn resolve_choice(state: &Value, agent: &str, choice: &AgentChoice) -> Result<Ag
             "Choose a compaction model first"
         );
     }
-    route.effort = choice.effort.clone();
     route.context_window = choice.context_window;
     Ok(route)
 }
 
 // Claude's existing role/search/compaction selectors accept a single provider
 // identifier. Project a stable, group-qualified reference in memory only.
+
 pub fn claude_reference(source: &str, id: &str) -> String {
     if source == "claude-code" {
         return id.to_owned();
@@ -1225,6 +1255,8 @@ pub(crate) fn project_claude(state: &mut Value) -> Result<()> {
 pub(super) fn project_claude_catalog(state: &mut Value) -> Result<()> {
     let mut additions = Vec::new();
     for row in state["providers"]["codex"].as_array().into_iter().flatten() {
+        let effective = effective_provider(row);
+        let row = effective.as_ref();
         let catalog =
             chat_fallback(row, "claude-code").unwrap_or(&row["agentCatalogs"]["claude-code"]);
         let Some(models) = catalog["models"].as_array().filter(|m| !m.is_empty()) else {
@@ -1242,9 +1274,19 @@ pub(super) fn project_claude_catalog(state: &mut Value) -> Result<()> {
             continue;
         };
         let reference = claude_reference("codex", id);
-        let models = public_catalogs(&row["agentCatalogs"])
+        let mut models = public_catalogs(&row["agentCatalogs"])
             [if route.via_chat { "dsh" } else { "claude-code" }]["models"]
             .clone();
+        // The Claude projection otherwise loses model-specific declarations
+        // when a shared Chat catalog only contains IDs and context windows.
+        for model in models.as_array_mut().into_iter().flatten() {
+            if let Some(raw)=row["modelMetadata"].as_array().and_then(|list|list.iter().find(|item|item["id"]==model["id"])) {
+                if model.get("supportedEfforts").is_none() && let Some(levels)=declared_efforts(raw) {
+                    model["supportedEfforts"]=json!(levels);
+                }
+                if let Some(types)=thinking_types(raw) {model["thinkingTypes"]=json!(types);}
+            }
+        }
         additions.push(json!({"cli":"claude-code","id":reference,"sharedProviderId":id,"name":row["name"],
             "endpoint":route.endpoint,"apiKey":route.api_key,"model":route.target.model,"modelMetadata":models,"viaChat":route.via_chat}));
     }
@@ -1272,6 +1314,7 @@ pub(super) fn project_claude_catalog(state: &mut Value) -> Result<()> {
                 .context("Invalid Claude model catalog")?;
             if let Some(existing) = list.iter_mut().find(|m| m["id"] == model["id"]) {
                 existing["contextWindow"] = model["contextWindow"].clone();
+                if let Some(levels)=model.get("supportedEfforts"){existing["supportedEfforts"]=levels.clone();}
             } else {
                 list.push(model.clone());
             }
@@ -1423,14 +1466,9 @@ fn validate_native(state: &Value, c: &AgentChoice) -> Result<()> {
         "Invalid native assignment"
     );
     if let Some(target) = &c.compaction {
-        resolve(state, "antigravity", target)?;
-        ensure!(
-            ProviderConfigStore::AGY_MANAGED
-                && c.compaction_effort
-                    .as_deref()
-                    .is_none_or(|e| antigravity_efforts(&target.model).contains(&e)),
-            "Unsupported summary effort"
-        );
+        let summary=resolve(state,"antigravity",target)?;
+        ensure!(ProviderConfigStore::AGY_MANAGED,"Unsupported summary model");
+        if let Some(level)=&c.compaction_effort { resolved_effort(state,"antigravity",&summary,level)?; }
     } else {
         ensure!(c.compaction_effort.is_none(), "Missing summary model");
     }
@@ -1469,11 +1507,7 @@ impl ProviderConfigStore {
         }
         if !level.is_null() {
             let e = level.as_str().context("Invalid summary effort")?;
-            ensure!(
-                antigravity_efforts(&route.target.model).contains(&e),
-                "Unsupported summary effort"
-            );
-            route.effort = Some(e.into());
+            route.effort=Some(resolved_effort(&state,"antigravity",&route,e)?);
         }
         Ok(Some(route))
     }

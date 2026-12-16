@@ -174,7 +174,9 @@ impl Router {
             Ok(Destination {
                 receiver: Receiver::Api(uri, auth),
                 model: target.target.model.clone(),
-                effort: target.effort.clone(),
+                // The Chat bridge owns the summary's actual effort, including
+                // toggle-only values that are invalid Responses parameters.
+                effort: None,
             })
         };
         let primary = destination(route)?;

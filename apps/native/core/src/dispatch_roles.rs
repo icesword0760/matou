@@ -51,6 +51,8 @@ pub const ROLE_MAX_CHARS: usize = 2000;
 
 pub const CODEX_MODELS: [&str; 5] = ["sol", "best", "astra", "terra", "luna"];
 pub const CODEX_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+pub const CODEX_NATIVE_EFFORTS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const CODEX_SPEEDS: [&str; 3] = ["default", "fast", "ultrafast"];
 
 pub const DSH_PROVIDER_EFFORTS: [&str; 8] = [
@@ -206,19 +208,6 @@ pub fn model_options(id: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-pub fn effort_options(id: &str) -> &'static [(&'static str, &'static str)] {
-    match id {
-        "dsh" => &[("off", "关闭"), ("low", "低"), ("high", "高"), ("max", "最高")],
-        "codex" | "agy" => &[
-            ("low", "低"),
-            ("medium", "中"),
-            ("high", "高"),
-            ("xhigh", "超高"),
-        ],
-        _ => &[],
-    }
-}
-
 pub fn speed_options(id: &str) -> &'static [(&'static str, &'static str)] {
     match id {
         "codex" => &[("default", "标准"), ("fast", "快速"), ("ultrafast", "超快")],
@@ -237,7 +226,7 @@ fn valid_model(value: &str) -> bool {
 
 fn valid_effort(id: &str, value: &str) -> bool {
     match id {
-        "codex" => CODEX_EFFORTS.contains(&value) || ["none", "minimal", "max"].contains(&value),
+        "codex" => CODEX_NATIVE_EFFORTS.contains(&value),
         "dsh" => DSH_PROVIDER_EFFORTS.contains(&value),
         "agy" => AGY_EFFORTS.contains(&value),
         _ => !value.is_empty(),
@@ -331,20 +320,6 @@ impl DispatchRolesConfig {
     }
 }
 
-pub fn effort_label_zh(effort: &str) -> &str {
-    match effort {
-        "off" => "关闭",
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "超高",
-        "max" => "最高",
-        "none" => "无",
-        "minimal" => "极低",
-        other => other,
-    }
-}
-
 pub fn agy_effort_suffix(model: &str) -> Option<&str> {
     model
         .rsplit_once('-')
@@ -373,7 +348,7 @@ pub fn format_roles_markdown(config: &DispatchRolesConfig) -> String {
             } else {
                 &agent.effort
             };
-            specs.push(format!("推理: {}", effort_label_zh(effort)));
+            specs.push(format!("推理: {effort}"));
         }
         if agent.id == "codex" {
             let speed = agent.speed.as_deref().and_then(normalize_codex_speed);
@@ -787,8 +762,8 @@ mod tests {
             format_roles_markdown(&config),
             concat!(
                 "## 用户自定义 Agent 生态位与默认配置（以本节为准）\n\n",
-                "- **Codex**（按职责自动派 | 模型: sol · 推理: 高 · 速度: 超快）：编码\n",
-                "- **Antigravity（反重力）**（默认兜底主力 | 模型: gemini-4-neon-xhigh · 推理: 超高）：执行\n",
+                "- **Codex**（按职责自动派 | 模型: sol · 推理: high · 速度: 超快）：编码\n",
+                "- **Antigravity（反重力）**（默认兜底主力 | 模型: gemini-4-neon-xhigh · 推理: xhigh）：执行\n",
                 "- **已停用（禁止派活）**：DSH\n",
                 "- **二次转包策略**：已关闭（所有执行者禁止二次转包，只允许顶层监工派活；Orchestrator 模型内部自带的并行子代理不受影响）\n",
                 "- 派活时不要显式传 `--speed`、`--model` 或 `--effort`。这些默认值由 `mt-foreman` 在派活时从本设置读取，改设置后对新派活立即生效。",
@@ -814,7 +789,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             codex,
-            "- **Codex**（默认兜底主力 | 模型: sol · 推理: 高）：阅读源码\n  验证行为\n  \n  记录结果"
+            "- **Codex**（默认兜底主力 | 模型: sol · 推理: high）：阅读源码\n  验证行为\n  \n  记录结果"
         );
     }
 

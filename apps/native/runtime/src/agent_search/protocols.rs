@@ -1,17 +1,17 @@
 use super::*;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const FAILED: StatusCode = StatusCode::BAD_GATEWAY;
-fn single(v: &Value) -> Option<&Value> {
+pub(super) fn single(v: &Value) -> Option<&Value> {
     match v.as_array()?.as_slice() {
         [one] => Some(one),
         _ => None,
     }
 }
-fn query_text(v: &Value) -> Option<&str> {
+pub(super) fn query_text(v: &Value) -> Option<&str> {
     v.as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 8192)
 }
-fn source(v: &Value) -> Option<&str> {
+pub(super) fn source(v: &Value) -> Option<&str> {
     let raw = v.as_str()?;
     let url = url::Url::parse(raw).ok()?;
     let public_host = match url.host()? {
@@ -55,7 +55,7 @@ fn source(v: &Value) -> Option<&str> {
         && !raw.chars().any(char::is_control))
     .then_some(raw)
 }
-fn user_text<'a>(array: &'a Value, parts: &str) -> Option<&'a str> {
+pub(super) fn user_text<'a>(array: &'a Value, parts: &str) -> Option<&'a str> {
     let turn = single(array)?;
     if turn["role"] != "user" {
         return None;
@@ -121,7 +121,7 @@ pub(super) fn citations(result: &Value) -> Option<String> {
     }
     (!links.is_empty()).then(|| format!("{}\n\nSources:\n{}", texts.join("\n"), links.join("\n")))
 }
-fn verified_gemini(result: &Value) -> bool {
+pub(super) fn verified_gemini(result: &Value) -> bool {
     let Some(c) = single(&result["candidates"]) else {
         return false;
     };
@@ -143,7 +143,7 @@ fn verified_gemini(result: &Value) -> bool {
                 !chunks.is_empty() && chunks.iter().all(|c| source(&c["web"]["uri"]).is_some())
             })
 }
-fn verified_messages(result: &Value) -> bool {
+pub(super) fn verified_messages(result: &Value) -> bool {
     let Some(parts) = result["content"].as_array() else {
         return false;
     };
@@ -179,7 +179,43 @@ fn verified_messages(result: &Value) -> bool {
     }
     found && pending.is_empty()
 }
+// Only forward the query, not the card history or the original tool definitions.
+fn messages_request(model: &str, query: &str) -> Value {
+    json!({"model":model,"max_tokens":2048,"messages":[{"role":"user","content":format!("Use web_search for this query and cite sources: {query}")}],
+        "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1}],"thinking":{"type":"disabled"}})
+}
+
+fn messages_answer(result: &Value, query: &str) -> Option<Value> {
+    if !verified_messages(result) {
+        return None;
+    }
+    let parts = result["content"].as_array()?;
+    let text = parts
+        .iter()
+        .filter(|p| p["type"] == "text")
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        return None;
+    }
+    let chunks = parts.iter().filter(|p| p["type"] == "web_search_tool_result").flat_map(|p|p["content"].as_array().into_iter().flatten()).map(|item| {
+        json!({"web":{"uri":item["url"],"title":item["title"].as_str().unwrap_or_default()}})
+    }).collect::<Vec<_>>();
+    Some(
+        json!({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":text}]},
+        "groundingMetadata":{"webSearchQueries":[query],"groundingChunks":chunks}}]}),
+    )
+}
+
 impl State {
+    async fn search_messages(&self, query: &str) -> Result<Value, SearchError> {
+        let result = self
+            .query("/messages", messages_request(&self.search.model, query))
+            .await?;
+        messages_answer(&result, query).ok_or(SearchError::Unverified)
+    }
+
     pub(super) async fn gemini(
         &self,
         main: &Destination,
@@ -204,14 +240,25 @@ impl State {
             if path != generate {
                 return Err(BAD);
             }
+            if SearchService::at(&self.search.base).is_some() && data["tools"][0]["googleSearch"].as_object().is_some_and(|v| v.contains_key("excludeDomains") || v.contains_key("allowedDomains")) {return Err(BAD);}
             let request = gemini_query(&data, self.effort.as_deref()).ok_or(BAD)?;
-            let result = match self
-                .query(
+            let result = if SearchService::at(&self.search.base).is_some() {
+                let q = user_text(&request["contents"], "parts").ok_or(BAD)?;
+                self.search
+                    .documents(&self.proxy, q)
+                    .await
+                    .map(|hits| hits.gemini(q))
+            } else if self.search.base == matou_native_core::provider_config::DEEPSEEK_SEARCH {
+                self.search_messages(user_text(&request["contents"], "parts").ok_or(BAD)?)
+                    .await
+            } else {
+                self.query(
                     &self.search.gemini_path("generateContent").ok_or(BAD)?,
                     request,
                 )
                 .await
-            {
+            };
+            let result = match result {
                 Ok(v) => v,
                 Err(e) => return Ok(e.reply()),
             };
@@ -222,7 +269,7 @@ impl State {
         }
         // Main and compaction requests stream back unchanged. A failed search never
         // enters this branch, even when the search server rejects the requested level.
-        let (body, driver) = timeout(Duration::from_secs(300), self.post(main, path, raw))
+        let (body, driver) = timeout(Duration::from_secs(300), main.post(&self.proxy, path, raw))
             .await
             .ok()
             .flatten()
@@ -261,6 +308,18 @@ impl State {
             || data["thinking"]["type"] != "disabled"
         {
             return Err(BAD);
+        }
+        if SearchService::at(&self.search.base).is_some() {
+            if tool["max_uses"].as_u64().unwrap_or(0) == 0
+                || tool.get("blocked_domains").is_some()
+                || tool.get("allowed_domains").is_some()
+            {
+                return Err(BAD);
+            }
+            return Ok(match self.search.documents(&self.proxy, q).await {
+                Ok(hits) => reply(StatusCode::OK, hits.messages(q, &self.search.model)),
+                Err(e) => e.reply(),
+            });
         }
         let request = json!({"model":self.search.model,"max_tokens":data["max_tokens"].as_u64().ok_or(BAD)?,"messages":[{"role":"user","content":[{"type":"text","text":q}]}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":tool["max_uses"].as_u64().ok_or(BAD)?}],"thinking":{"type":"disabled"}});
         let result = match self.query("/messages", request).await {
@@ -301,11 +360,34 @@ impl State {
                 if let Some(level) = &self.effort {
                     request["reasoning"] = json!({"effort":level});
                 }
-                match self
-                    .query("/responses", request)
-                    .await
-                    .and_then(|v| citations(&v).ok_or(SearchError::Unverified))
-                {
+                let answer = if SearchService::at(&self.search.base).is_some() {
+                    self.search
+                        .documents(&self.proxy, q)
+                        .await
+                        .map(|hits| hits.text())
+                } else if self.search.base == matou_native_core::provider_config::DEEPSEEK_SEARCH {
+                    self.search_messages(q).await.map(|v| {
+                        let c = &v["candidates"][0];
+                        let links = c["groundingMetadata"]["groundingChunks"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|item| item["web"]["uri"].as_str())
+                            .collect::<Vec<_>>();
+                        format!(
+                            "{}\n\nSources:\n{}",
+                            c["content"]["parts"][0]["text"]
+                                .as_str()
+                                .unwrap_or_default(),
+                            links.join("\n")
+                        )
+                    })
+                } else {
+                    self.query("/responses", request)
+                        .await
+                        .and_then(|v| citations(&v).ok_or(SearchError::Unverified))
+                };
+                match answer {
                     Ok(answer) => {
                         json!({"isError":false,"content":[{"type":"text","text":answer}]})
                     }
@@ -327,4 +409,17 @@ impl State {
             json!({"jsonrpc":"2.0","id":id,"result":result}),
         ))
     }
+}
+
+#[test]
+fn messages_search_requires_linked_results_and_real_sources() {
+    let mut result = json!({"stop_reason":"end_turn","content":[{"type":"server_tool_use","name":"web_search","id":"s"},{"type":"web_search_tool_result","tool_use_id":"s","content":[{"type":"web_search_result","url":"https://python.org/"}]},{"type":"text","text":"answer"}]});
+    let answer = messages_answer(&result, "python").unwrap();
+    assert!(verified_gemini(&answer));
+    assert_eq!(
+        answer["candidates"][0]["groundingMetadata"]["groundingChunks"][0]["web"]["uri"],
+        "https://python.org/"
+    );
+    result["content"][1]["tool_use_id"] = json!("bad");
+    assert!(messages_answer(&result, "python").is_none());
 }

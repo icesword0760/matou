@@ -2915,3 +2915,17 @@ fn shared_chat_requires_gateway_for_claude() -> Result<()> {
     assert!(launch.gateway.is_some(),"Messages must never go directly to Chat Completions");
     Ok(())
 }
+
+#[test]
+fn declared_controls_can_be_changed_after_launching_with_follow() -> Result<()> {
+    let root=tempfile::tempdir()?;
+    let mut p=json!({"id":"new","cli":"claude-code","model":"new-model","endpoint":"https://example.invalid/anthropic","apiKey":"fixture","modelMetadata":[{"id":"new-model","contextWindow":128000,"supportedEfforts":["low","high"]}]});
+    let launch=|provider:&Value|->Result<bool>{
+        std::fs::write(root.path().join("provider-config.json"),config(json!([provider]),"new").to_string())?;
+        Ok(prepare_new(root.path(),&json!({}))?.gateway.is_some())
+    };
+    assert!(launch(&p)?,"a declared model needs a route to change effort before turn one");
+    p["modelMetadata"][0]["supportedEfforts"]=json!([]);
+    assert!(!launch(&p)?);
+    Ok(())
+}

@@ -196,6 +196,12 @@ pub(crate) fn prepare_for_card(
         }
         None => None,
     };
+    // Codex 0.169 offers to replace GPT-5.5 on startup. On a managed
+    // connection the proposed successor may not even be allocated. Keep
+    // the explicit selection for this launch only, including cold resumes.
+    if stable && model == "gpt-5.5" {
+        argv.extend(["-c".into(), r#"notice.model_migrations={"gpt-5.5"="gpt-6-sol"}"#.into()]);
+    }
     if route.is_some() && title_model(model) && default_title(&cwd, &environment) {
         argv.extend(["-c".into(), MODEL_TITLE.into()]);
     }
@@ -204,6 +210,21 @@ pub(crate) fn prepare_for_card(
     }
     let reasoning_effort = Some(field("reasoningEffort")).filter(|effort| {
         !effort.is_empty() && *effort != "follow" && (route.is_some() || EFFORTS.contains(effort))
+    });
+    // Persist only CLI-visible effort here. The bridge's actual choice lives in
+    // agentEffort; permission restarts compare reasoningEffort with CLI events.
+    let reasoning_effort = reasoning_effort.filter(|v| {
+        matou_native_core::provider_config::CODEX_EFFORTS.contains(v)
+            || *v == "max"
+                && route.as_ref().map_or_else(
+                    || {
+                        matou_native_core::provider_config::effort_options(
+                            &provider, "codex", model,
+                        )
+                        .is_some_and(|levels| levels.contains(v))
+                    },
+                    |r| !r.via_chat,
+                )
     });
     if let Some(effort) = reasoning_effort {
         argv.extend([

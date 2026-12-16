@@ -126,11 +126,14 @@ pub(super) fn probe(env: &BTreeMap<OsString, OsString>) -> Option<ProbedModels> 
         }
         let label = format!("{group} · {}", row.name);
         let mut entry = model(group, &value, &label, &[]);
-        entry.efforts = if row.efforts.is_empty() {
-            vec!["none".into()]
-        } else {
-            row.efforts
-        };
+        for value in &row.efforts {
+            let level = native_level(&row.provider, &entry.value, value);
+            if crate::dispatch_roles::DSH_PROVIDER_EFFORTS.contains(&level)
+                && !entry.efforts.iter().any(|v| v == level)
+            {
+                entry.efforts.push(level.to_owned());
+            }
+        }
         models.push(entry);
     }
     (!models.is_empty()).then_some((models, cli))
@@ -153,8 +156,34 @@ pub fn task_patch(selection: &str, effort: &str) -> Result<String> {
         json!(provider),
         json!(id)
     ));
+    let effort = native_level(provider, id, effort);
     if effort != "none" {
         patch.push_str(&format!("    reasoningEffort: {}\n", json!(effort)));
     }
     Ok(patch)
+}
+
+fn native_level<'a>(provider: &str, id: &str, level: &'a str) -> &'a str {
+    if provider == OFFICIAL && matches!(id, "deepseek-flash" | "deepseek-v4-pro") {
+        return match level {
+            "none" => "off",
+            other => {
+                crate::provider_config::canonical_effort("https://api.deepseek.com", id, other)
+            }
+        };
+    }
+    level
+}
+
+#[test]
+fn native_off_is_distinct_from_an_absent_effort() {
+    for (selection, expected) in [
+        ("none", "off"),
+        ("off", "off"),
+        ("medium", "high"),
+        ("max", "max"),
+    ] {
+        let patch = task_patch("deepseek-flash", selection).unwrap();
+        assert!(patch.contains(&format!("reasoningEffort: {}", json!(expected))));
+    }
 }

@@ -9,7 +9,7 @@ use crate::provider_settings::antigravity_model_groups::{
 };
 use crate::provider_settings::configured_long_context_models;
 use matou_native_core::model_windows::catalog_model_metadata;
-use matou_native_core::provider_launch::EFFORTS;
+pub(crate) use crate::provider_settings::effort_label;
 use matou_native_core::sessions::InterfaceLocale;
 use serde_json::{Map, Value, json};
 
@@ -314,41 +314,8 @@ pub(crate) fn model_name(provider: &Value, id: &str) -> String {
         .to_owned()
 }
 
-fn metadata_efforts(provider: &Value, model: &str) -> Option<Vec<String>> {
-    catalog_model_metadata(model_rows(provider)?, model)?
-        .get("supportedEfforts")
-        .and_then(Value::as_array)
-        .map(|levels| {
-            EFFORTS[1..]
-                .iter()
-                .filter(|effort| levels.iter().any(|level| level.as_str() == Some(**effort)))
-                .map(|effort| (*effort).to_owned())
-                .collect()
-        })
-}
-
-/// Metadata wins. Before it arrives, the model family supplies the candidate
-/// range exactly as the frozen `defaultEfforts`.
-fn fallback_efforts(provider: &Value, model: &str) -> Vec<String> {
-    let label = format!(
-        "{} {} {model}",
-        provider["id"].as_str().unwrap_or_default(),
-        provider_name(provider)
-    )
-    .to_ascii_lowercase();
-    let gpt_family = label
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .any(|word| {
-            matches!(word, "gpt" | "codex") || matches!(word.as_bytes(), [b'o', b'1'..=b'9'])
-        });
-    let claude_family = ["claude", "opus", "fable", "sonnet", "haiku"]
-        .iter()
-        .any(|part| label.contains(part));
-    EFFORTS[1..5]
-        .iter()
-        .map(|effort| (*effort).to_owned())
-        .chain((!gpt_family && claude_family).then(|| "max".to_owned()))
-        .collect()
+fn metadata_efforts(provider: &Value, model: &str) -> Option<Vec<&'static str>> {
+    matou_native_core::provider_config::effort_options(provider, "claude-code", model)
 }
 
 pub(crate) fn effort_values(provider: &Value, model: &str, current: &str) -> Vec<String> {
@@ -359,7 +326,7 @@ pub(crate) fn effort_values(provider: &Value, model: &str, current: &str) -> Vec
     }
     let mut choices = vec!["follow".to_owned()];
     choices.extend(
-        metadata_efforts(provider, model).unwrap_or_else(|| fallback_efforts(provider, model)),
+        metadata_efforts(provider, model).unwrap_or_default().into_iter().map(str::to_owned),
     );
     if current != "follow" && !choices.iter().any(|effort| effort == current) {
         choices.push(current.to_owned());
@@ -367,8 +334,7 @@ pub(crate) fn effort_values(provider: &Value, model: &str, current: &str) -> Vec
     choices
 }
 
-/// True when the selected model has no explicit supported-effort metadata, so
-/// the picker is showing candidate levels from the model family.
+/// No declaration or verified model-specific rule is available.
 pub(crate) fn effort_fallback(provider: &Value, model: &str) -> bool {
     !model.trim().is_empty()
         && antigravity_effort(provider, model).is_none()
@@ -383,9 +349,7 @@ pub(crate) fn effort_supported(provider: &Value, model: &str, effort: &str) -> b
     }
     effort == "follow"
         || metadata_efforts(provider, model)
-            .unwrap_or_else(|| fallback_efforts(provider, model))
-            .iter()
-            .any(|candidate| candidate == effort)
+            .is_some_and(|levels|levels.contains(&effort))
 }
 
 pub(crate) fn selected_provider<'a>(
@@ -452,18 +416,6 @@ pub(crate) fn validation(
         ));
     }
     None
-}
-
-pub(crate) fn effort_label(effort: &str, locale: InterfaceLocale) -> &'static str {
-    match effort {
-        "follow" => locale.text("跟随会话", "Follow session"),
-        "low" => locale.text("低", "Low"),
-        "medium" => locale.text("中", "Medium"),
-        "high" => locale.text("高", "High"),
-        "xhigh" => locale.text("极高", "XHigh"),
-        "max" => locale.text("最大", "Max"),
-        _ => "—",
-    }
 }
 
 #[cfg(test)]
@@ -635,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn efforts_use_metadata_then_family_fallbacks() {
+    fn efforts_use_metadata_without_guessing_from_unknown_model_names() {
         assert_eq!(
             effort_values(&codex_ready(), "gpt-5", "follow"),
             ["follow", "low", "high"]
@@ -646,14 +598,11 @@ mod tests {
             ["follow", "medium"]
         );
         let unknown = json!({"id": "api", "name": "API", "hasApiKey": true});
-        assert_eq!(
-            effort_values(&unknown, "claude-opus", "follow"),
-            ["follow", "low", "medium", "high", "xhigh", "max"]
-        );
-        assert_eq!(
-            effort_values(&unknown, "gpt-5", "follow"),
-            ["follow", "low", "medium", "high", "xhigh"]
-        );
+        for model in ["claude-opus","gpt-5"] {
+            assert_eq!(effort_values(&unknown, model, "follow"), ["follow"]);
+            assert!(effort_fallback(&unknown,model));
+            assert!(!effort_supported(&unknown,model,"high"));
+        }
         // A saved unsupported effort stays visible and fails validation.
         assert_eq!(
             effort_values(&api, "claude-sonnet", "max"),
@@ -697,6 +646,6 @@ mod tests {
         assert_eq!(validation(&draft, &providers, Chinese), None);
         draft.mode = "follow".into();
         assert_eq!(validation(&draft, &providers, Chinese), None);
-        assert_eq!(effort_label("xhigh", English), "XHigh");
+        assert_eq!(effort_label("xhigh", English), "xhigh");
     }
 }

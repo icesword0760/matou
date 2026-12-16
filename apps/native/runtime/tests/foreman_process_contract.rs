@@ -435,7 +435,7 @@ fn codex_dispatch_uses_current_roles_over_start_flags_and_environment() {
             assert_eq!(launch["options"]["model"], "sol");
             assert_eq!(notices.len(), 1, "{watch}");
             assert!(notices[0].contains(
-                "已忽略 --model/--effort/--speed：以码头派活设置为准（模型 sol · 推理 高 · 速度 标准）"
+                "已忽略 --model/--effort/--speed：以码头派活设置为准（模型 sol · 推理 high · 速度 标准）"
             ));
         } else {
             assert!(notices.is_empty(), "{watch}");

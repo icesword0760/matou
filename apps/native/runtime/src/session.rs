@@ -45,6 +45,10 @@ pub enum InputOrigin {
     User,
     Agent,
     System,
+    /// A recognized startup prompt, never a submitted chat turn.
+    StartupConfirmation,
+    /// Navigation inside a verified Claude picker, never chat input.
+    PickerControl,
 }
 
 #[derive(Debug, Serialize)]
@@ -630,9 +634,18 @@ impl Session {
             .process
             .as_mut()
             .context("Shell process not available")?;
+        // Do not mutate the user's selection, line decoder, submission clock or
+        // draft reliability for menu navigation (including a failed write).
+        if origin == InputOrigin::PickerControl {
+            ensure!(matches!(bytes, b"\x1bp" | b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"s" | b"\x1b"),
+                "Invalid model picker input");
+            return process.write(bytes);
+        }
         self.display_terminal
             .selection_action(SelectionAction::Clear)?;
-        if bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+        if origin != InputOrigin::StartupConfirmation
+            && bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+        {
             self.events
                 .push(SessionEvent::InputSubmitted(Instant::now()));
         }

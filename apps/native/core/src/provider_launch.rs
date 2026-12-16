@@ -213,7 +213,7 @@ pub fn official_time_zone_endpoint(endpoint: Option<&OsStr>, official_host: &str
     })
 }
 
-pub const EFFORTS: [&str; 6] = ["follow", "low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: [&str; 9] = ["follow", "low", "medium", "high", "xhigh", "max", "none", "enabled", "minimal"];
 pub const CLAUDE_PERMISSION_MODES: [&str; 6] = [
     "default",
     "manual",
@@ -380,8 +380,8 @@ pub fn validate_claude_web_search(
     let config = read_provider_config(data_root)?;
     let native_catalog = std::cell::OnceCell::new();
     let catalog = || native_catalog.get_or_init(load_native_catalog).as_slice();
-    let (_, metadata) = exact_api_provider(&config, &assignment, &catalog)?;
-    validate_assignment_effort(metadata, &assignment).context("当前模型不支持所选推理强度")?;
+    let (provider, metadata) = exact_search_provider(&config, &assignment, &catalog)?;
+    validate_assignment_effort(&provider, metadata, &assignment).context("当前模型不支持所选推理强度")?;
     if !assignments.is_empty() {
         let source = read_provider(data_root, &config, &Value::Null)?;
         snapshot_api_roles(&config, &source, assignments, &catalog, None)?;
@@ -405,7 +405,7 @@ pub fn validate_claude_compaction(
             gateway_connection(&provider).is_some() || keyless_official(&config, &provider),
             "Compaction provider endpoint is unavailable"
         );
-        validate_assignment_effort(metadata, &assignment).context("当前模型不支持所选推理强度")?;
+        validate_assignment_effort(&provider, metadata, &assignment).context("当前模型不支持所选推理强度")?;
     }
     Ok(compaction)
 }
@@ -435,6 +435,13 @@ pub struct ClaudeModelSelection {
 }
 
 impl ClaudeModelSelection {
+    /// A confirmed edit of the active card, independent of the configured default.
+    pub fn set_direct_effort(&mut self, level: &str) {
+        if self.role.is_none() && EFFORTS.contains(&level) && level != "follow" {
+            self.effort = Some(level.to_owned());
+        }
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -754,6 +761,7 @@ pub struct ClaudeGatewayProjection {
     exact_source_model: Option<String>,
     source_efforts: [Option<String>; ROLES.len()],
     source_effort: Option<String>,
+    source_has_effort_controls: bool,
     has_role_assignments: bool,
     role_assignments: ClaudeRoleAssignments,
     allocation_fallback: Option<String>,
@@ -974,13 +982,22 @@ impl ClaudeGatewayRole {
     // Internal only. Bind the confirmation to the actual wire receiver, not
     // just a display name. OAuth tokens may rotate under the same identity.
     pub fn receiver_digest(&self) -> String {
+        self.digest_with_effort(self.effort.as_deref())
+    }
+
+    // Changing a default cannot invalidate an explicit choice on a running card.
+    pub fn effort_receiver_digest(&self) -> String {
+        self.digest_with_effort(None)
+    }
+
+    fn digest_with_effort(&self, effort: Option<&str>) -> String {
         use sha2::{Digest, Sha256};
         let c = &self.connection;
         let receiver = (
             &self.provider_id,
             &self.catalog_model,
             &self.model,
-            &self.effort,
+            effort,
             self.context_window,
             self.max_output_tokens,
             c.endpoint.as_str(),
@@ -1250,6 +1267,9 @@ impl ClaudeGatewayProjection {
                 })
             })
             .and_then(|index| self.source_efforts[index].as_deref())
+            // A literal model can also be mapped to a role. Its initial level
+            // comes from the provider when that role simply follows the session.
+            .filter(|level| *level != "follow" || literal_role_index(model).is_some())
             .or(self.source_effort.as_deref())
     }
 
@@ -1282,7 +1302,7 @@ impl ClaudeGatewayProjection {
     }
 
     fn direct_gateway_required(&self) -> bool {
-        self.stream_keep_alive
+        self.stream_keep_alive || self.source_has_effort_controls
             || self.source.as_ref().is_some_and(|source| {
                 source.via_chat || source.subscription.is_some()
                     || (source.endpoint.host_str() == Some("api.deepseek.com")
@@ -1443,9 +1463,28 @@ impl ClaudeGatewayProjection {
         serde_json::json!(projected)
     }
 
+    // Only advertise literal models on this API connection. Native changes
+    // cannot update the process's context budget or replace its endpoint.
+    pub fn direct_picker(&self) -> Option<Value> {
+        let source = self.source.as_ref()?;
+        if self.has_role_assignments || source.subscription.is_some()
+            || source.official_oauth.is_some() || self.unknown_compaction_context
+        {
+            return None;
+        }
+        let limit = self.source_context_windows.get(&self.source_model).copied()?;
+        let options: Vec<_> = self.source_context_windows.iter()
+            .filter(|(id, size)| **size == limit && !is_claude_gateway_selector(id)
+                && self.literal_model_override(id).is_none()
+                && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b)))
+            .map(|(id, _)| json!({"model":id,"label":id,"description":"Matou"}))
+            .collect();
+        (options.len() > 1).then(|| json!({"replaceBuiltInOptions":false,"options":options}))
+    }
+
     pub fn model_picker(&self, locale: InterfaceLocale) -> Option<Value> {
         if !self.has_role_assignments {
-            return None;
+            return self.direct_picker();
         }
         let options: [Value; ROLES.len()] = std::array::from_fn(|index| {
             let role = ROLES[index];
@@ -2072,6 +2111,7 @@ pub fn prepare_claude_fork(
 #[derive(Clone, Copy)]
 pub enum ClaudeTarget<'a> {
     SwitchRole {
+        empty: bool,
         id: &'a str,
         preferences: &'a ClaudeRoleLaunchPreferences,
         native_catalog: &'a dyn Fn() -> Vec<Value>,
@@ -2228,8 +2268,10 @@ fn prepare_claude(
     validate_cwd(cwd)?;
     let config = read_provider_config(data_root)?;
     let switching = matches!(target, Some(ClaudeTarget::SwitchRole { .. }));
+    let empty_switch = target.filter(|t| matches!(t, ClaudeTarget::SwitchRole { empty: true, .. }));
     let (managed_restart, target) = match target {
         Some(ClaudeTarget::SwitchRole {
+            empty: _,
             id,
             preferences,
             native_catalog,
@@ -2646,7 +2688,7 @@ fn prepare_claude(
     let argv = claude_argv(
         model,
         effort,
-        argv_target,
+        empty_switch.or(argv_target),
         binding["permissionMode"].as_str(),
     );
     let restart_environment = managed_restart_environment.or_else(|| {
@@ -2863,6 +2905,15 @@ fn api_projection(config: &Value, source: &Provider) -> ClaudeGatewayProjection 
                 .cloned()
         }),
         source_effort: source.reasoning_effort.clone(),
+        // Following the CLI on launch must still allow changing a declared
+        // level in this run. Do not infer controls from a provider's name.
+        source_has_effort_controls: !source.is_subscription() && provider_entry(config,&source.id)
+            .and_then(|row| row["modelMetadata"].as_array())
+            .is_some_and(|rows| rows.iter().any(|row| {
+                row["id"].as_str().is_some_and(|id| {
+                    claude_options(source,id,Some(row)).is_some_and(|options|!options.is_empty())
+                })
+            })),
         has_role_assignments: false,
         role_assignments: ClaudeRoleAssignments::new(),
         allocation_fallback: None,
@@ -2993,7 +3044,7 @@ fn gateway_target(
         .or_else(|| role.and_then(|role| provider.effort_mapping.get(role).map(String::as_str)))
         .or(provider.reasoning_effort.as_deref())
         .filter(|level| EFFORTS.contains(level) && *level != "follow")
-        .map(str::to_owned);
+        .map(|v|crate::provider_config::canonical_effort(&provider.endpoint,catalog_model,v).to_owned());
     Some(ClaudeGatewayRole {
         stream_keep_alive: is_gemini_model(catalog_model) || is_gemini_model(&model),
         connection,
@@ -3011,15 +3062,7 @@ fn gateway_target(
         provider_id: provider.id.clone(),
         provider_name: provider_name.into(),
         effort,
-        supported_efforts: metadata
-            .and_then(|item| item["supportedEfforts"].as_array())
-            .map(|levels| {
-                levels
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            }),
+        supported_efforts: claude_options(provider,catalog_model,metadata).map(|levels|levels.into_iter().map(str::to_owned).collect()),
         max_output_tokens: metadata
             .and_then(|item| item["maxOutputTokens"].as_u64())
             .filter(|tokens| *tokens > 0),
@@ -3119,7 +3162,7 @@ fn independent_gateway_projection(
             &assignment.provider_id,
         );
         let unavailable = || format!("网页搜索 · {name}: model target is unavailable");
-        let (provider, metadata) = exact_api_provider(config, assignment, &catalog)
+        let (provider, metadata) = exact_search_provider(config, assignment, &catalog)
             .map_err(|_| anyhow::anyhow!(unavailable()))?;
         let connection = official
             .connection(&provider, name)
@@ -3241,7 +3284,7 @@ fn compaction_target<'a>(
     if assignment.effort.as_deref() == Some("follow") {
         assignment.effort = None;
     }
-    validate_assignment_effort(metadata, &assignment).context(format!(
+    validate_assignment_effort(&provider, metadata, &assignment).context(format!(
         "compaction · {name}: model target or reasoning effort is unavailable"
     ))?;
     let connection = official
@@ -3294,6 +3337,20 @@ fn uses_native_catalog(entry: &Value) -> bool {
         && entry["endpoint"].as_str().is_some_and(|endpoint| {
             endpoint.strip_suffix('/').unwrap_or(endpoint) == OFFICIAL_ENDPOINT
         })
+}
+
+// Only the dedicated search slot can use this service ID without a chat model.
+fn exact_search_provider<'a>(config:&'a Value, assignment:&ClaudeRoleAssignment, native_catalog:&impl Fn()->&'a [Value]) -> Result<(Provider,Option<&'a Value>)> {
+    if assignment.model == "web-search"
+        && let Some(entry) = routing_provider_entry(config,&assignment.provider_id)
+        && entry["builtIn"] != true && entry["kind"] != "subscription" && entry.get("subscription").is_none()
+        && entry["endpoint"].as_str().and_then(crate::provider_config::SearchService::for_provider).is_some() {
+        ensure!(valid_api_key(entry["apiKey"].as_str()).is_some(), "API Key 未配置");
+        ensure!(assignment.effort.as_deref().is_none_or(|v|v=="follow"),"搜索服务不支持推理强度");
+        let provider:Provider=serde_json::from_value(entry.clone()).map_err(|_|anyhow::anyhow!("供应商已不存在"))?;
+        return Ok((provider,None));
+    }
+    exact_api_provider(config,assignment,native_catalog)
 }
 
 fn exact_api_provider<'a>(
@@ -3386,7 +3443,7 @@ fn snapshot_api_roles<'a>(
         let metadata = exact_model_metadata(entry, model, native_catalog)
             .with_context(|| format!("{role} · {name}"))?;
         if let Some(assignment) = assignment {
-            validate_assignment_effort(metadata, assignment)
+            validate_assignment_effort(provider, metadata, assignment)
                 .with_context(|| format!("{role} · {name}: 当前模型不支持所选推理强度"))?;
         }
         let unavailable = || format!("{role} · {name}: model target is unavailable");
@@ -3714,25 +3771,45 @@ fn validate_assignment_model(
         })?;
     let model = catalog_model_metadata(models, &assignment.model)
         .context("Assignment model is unavailable")?;
-    validate_assignment_effort(Some(model), assignment)
+    validate_assignment_effort(provider, Some(model), assignment)
+}
+
+fn claude_options(
+    provider: &Provider,
+    model: &str,
+    metadata: Option<&Value>,
+) -> Option<Vec<&'static str>> {
+    let agent = if provider
+        .subscription
+        .as_ref()
+        .is_some_and(|sub| sub["provider"] == "codex")
+    {
+        "codex"
+    } else {
+        "claude-code"
+    };
+    crate::provider_config::model_effort_options(
+        &provider.endpoint,
+        without_context_suffix(model),
+        metadata.unwrap_or(&Value::Null),
+        agent,
+        provider.via_chat,
+    )
 }
 
 fn validate_assignment_effort(
+    provider: &Provider,
     metadata: Option<&Value>,
     assignment: &ClaudeRoleAssignment,
 ) -> Result<()> {
-    if let Some(effort) = assignment
-        .effort
-        .as_deref()
-        .filter(|effort| *effort != "follow")
-        && let Some(levels) = metadata
-            .and_then(|model| model.get("supportedEfforts"))
-            .filter(|levels| !levels.is_null())
-    {
+    if let Some(level) = assignment.effort.as_deref().filter(|v| *v != "follow") {
+        let level =
+            crate::provider_config::canonical_effort(&provider.endpoint, &assignment.model, level);
         ensure!(
-            levels.as_array().is_some_and(|levels| {
-                levels.iter().any(|level| level.as_str() == Some(effort))
-            }),
+            claude_options(provider, &assignment.model, metadata).map_or_else(
+                || crate::provider_config::CHAT_EFFORTS.contains(&level),
+                |options| options.contains(&level)
+            ),
             "Unsupported reasoning effort for assignment model"
         );
     }
@@ -4020,10 +4097,13 @@ fn claude_argv(
     if !model.trim().is_empty() {
         argv.extend(["--model".into(), model.trim().into()]);
     }
-    if let Some(effort) = effort {
+    if let Some(effort) = effort.filter(|v|crate::provider_config::CHAT_EFFORTS.contains(v)) {
         argv.extend(["--effort".into(), effort.into()]);
     }
     match target {
+        Some(ClaudeTarget::SwitchRole { id, empty: true, .. }) => {
+            argv.extend(["--session-id".into(), id.into()]);
+        }
         Some(ClaudeTarget::Resume(id)) => argv.extend(["--resume".into(), id.into()]),
         Some(ClaudeTarget::Fork(id)) => {
             argv.extend(["--resume".into(), id.into(), "--fork-session".into()]);
@@ -4126,6 +4206,7 @@ fn reasoning_effort<'a>(
             .get(provider_mapping_role(provider, role))
     })
     .map(String::as_str)
+    .filter(|level| *level != "follow" || role.is_some() || startup_role_alias(model).is_some())
     .or(provider.reasoning_effort.as_deref())
 }
 

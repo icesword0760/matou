@@ -9343,7 +9343,12 @@ impl Workspace {
                     cx,
                 );
             }
-            SurfaceEventKind::Input(_) if self.model_pending(&session_id) => return,
+            SurfaceEventKind::Input(bytes) if self.model_pending(&session_id) => {
+                if let Some(request_id)=self.setup_request(&session_id)
+                    && matches!(bytes.as_slice(), b"\r" | b"\n" | b"\x1b" | [0x1b,b'[' | b'O', b'A' | b'B']) {
+                    self.send(Command::AgentSetupInput{session_id,request_id,bytes:bytes.clone()},cx);
+                }
+            }
             SurfaceEventKind::Input(bytes) => self.send(
                 Command::Input {
                     session_id: session_id.clone(),
@@ -10872,7 +10877,7 @@ impl Workspace {
         for (id, terminal) in &self.terminals {
             let blocked = self.recovery_blocked(id);
             let blocked =
-                blocked || self.recovery_water_covers_terminal(id) || self.model_pending(id);
+                blocked || self.recovery_water_covers_terminal(id) || (self.model_pending(id) && self.setup_request(id).is_none());
             let restore_hidden = self.provider_restore_hides_terminal(id);
             if restore_hidden && terminal.read(cx).focus.is_focused(window) {
                 window.blur();
@@ -14237,6 +14242,7 @@ impl Workspace {
             object.remove("forkSessionResult")
         });
         self.receive_model_results(&mut graph, window, cx);
+        self.refresh_model_menu(&graph, window, cx);
         let permission_results = graph
             .as_object_mut()
             .and_then(|object| object.remove("providerPermissionModeResults"));
@@ -22095,6 +22101,7 @@ impl Workspace {
                         label.to_owned().into()
                     },
                     full_label,
+                    footer_menu.is_none() && model_card.is_none_or(|id| self.model_pending_label(id).is_none()),
                     locale,
                     FOOTER_NAME_MAX_WIDTH,
                     rgba(if fields.is_shell {

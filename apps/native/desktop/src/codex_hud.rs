@@ -202,6 +202,7 @@ fn model_suffix<'a>(name: &'a str, prefixes: &[&str]) -> Option<&'a str> {
 pub(super) fn model_slot(
     label: SharedString,
     full_label: SharedString,
+    show_tooltip: bool,
     locale: InterfaceLocale,
     max_width: f32,
     color: Rgba,
@@ -213,7 +214,7 @@ pub(super) fn model_slot(
     ));
     div()
         .children(footer_bounds_probe("name"))
-        .id("footer-name")
+        .id(SharedString::from(format!("footer-name-{full_label}")))
         .flex_shrink()
         .min_w_0()
         .max_w(px(max_width))
@@ -222,7 +223,7 @@ pub(super) fn model_slot(
         .text_ellipsis()
         .text_color(color)
         .child(footer_text("name", label))
-        .tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.clone())).into())
+        .when(show_tooltip, |slot| slot.tooltip(move |_, cx| cx.new(|_| CardTooltip(tooltip.clone())).into()))
 }
 
 /// Match the footer mockup's 11pt ring and 4pt gap to the percentage label.

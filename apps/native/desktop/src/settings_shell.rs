@@ -1288,11 +1288,11 @@ const PRESETS: [ProviderPreset; 4] = [
 
 const CODEX_PRESETS: [ProviderPreset; 4] = [
     ProviderPreset {
-        endpoint: "https://api.deepseek.com",
+        endpoint: "https://api.deepseek.com/v1",
         ..PRESETS[0]
     },
     ProviderPreset {
-        endpoint: "https://open.bigmodel.cn/api/v1",
+        endpoint: "https://open.bigmodel.cn/api/paas/v4",
         ..PRESETS[1]
     },
     ProviderPreset {
@@ -1308,7 +1308,13 @@ const CODEX_PRESETS: [ProviderPreset; 4] = [
 fn provider_preset_for_endpoint(codex: bool, endpoint: &str) -> Option<&'static ProviderPreset> {
     let presets = if codex { &CODEX_PRESETS } else { &PRESETS };
     let endpoint = endpoint.trim().strip_suffix('/').unwrap_or(endpoint.trim());
-    presets.iter().find(|preset| preset.endpoint == endpoint)
+    presets.iter().find(|preset| preset.endpoint == endpoint).or_else(|| {
+        match (codex, endpoint) {
+            (true, "https://api.deepseek.com") => Some(&CODEX_PRESETS[0]),
+            (true, "https://open.bigmodel.cn/api/v1") => Some(&CODEX_PRESETS[1]),
+            _ => None,
+        }
+    })
 }
 
 fn preset_by_id(id: &str) -> Option<&'static ProviderPreset> {
@@ -2763,30 +2769,7 @@ pub(super) fn preset_draft(preset_id: Option<&'static str>) -> ProviderDraft {
     }
 }
 
-pub(super) fn effort_name(effort: &str) -> &'static str {
-    match effort {
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "极高",
-        "max" => "最大",
-        _ => "跟随会话",
-    }
-}
-
-fn editor_effort_name(effort: &str, locale: InterfaceLocale) -> &'static str {
-    if locale == InterfaceLocale::Chinese {
-        return effort_name(effort);
-    }
-    match effort {
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "XHigh",
-        "max" => "Max",
-        _ => "Follow session",
-    }
-}
+use crate::provider_settings::effort_label as editor_effort_name;
 
 fn displayed_model_id<'a>(catalog_id: &'a str, configured: &'a str) -> &'a str {
     if suffix_context_window(configured).is_some() && without_context_suffix(configured) == catalog_id {
@@ -3693,7 +3676,7 @@ impl SettingsShell {
         }
         if !selected.is_empty() && selected != "__manual__" {
             if select == CompactionSelect::Effort {
-                return compaction_effort_label(&selected, self.locale).into();
+                return compaction_effort_label(&selected, self.locale).to_owned().into();
             }
             if select == CompactionSelect::Model
                 && let Some(draft) = &self.compaction.draft
@@ -4334,8 +4317,8 @@ impl SettingsShell {
                         .line_height(relative(1.5))
                         .text_color(rgba(colors.muted))
                         .child(self.locale.text(
-                            "推理强度选项为候选，实际可用性以供应商支持为准。",
-                            "Reasoning effort options are candidates; actual availability depends on provider support.",
+                            "未确认推理档位时，沿用会话设置。",
+                            "Unverified effort levels follow the session setting.",
                         )),
                 );
             }
@@ -5727,14 +5710,10 @@ impl SettingsShell {
         let agent = agent_settings::TABS[self.agents.tab].0;
         if agent != "claude-code" {
             editor.draft.cli = "codex".into();
-            // The original presets are Messages URLs. A provider name alone
-            // does not establish support for Gemini or Responses.
             if let Some(id) = preset_id {
-                let endpoint = match (agent, id) {
-                    ("dsh", "deepseek") => "https://api.deepseek.com/v1",
-                    ("dsh", _) => CODEX_PRESETS.iter().find(|p| p.id == id).map_or("", |p| p.endpoint),
-                    _ => "",
-                };
+                let endpoint = preset_by_id(id)
+                    .and_then(|p| matou_native_core::provider_config::preset_chat_endpoint(p.endpoint))
+                    .unwrap_or_default();
                 editor.draft.endpoint = endpoint.into();
                 editor.endpoint.update(cx, |field,cx| field.replace_document(endpoint,cx));
             }
@@ -9325,9 +9304,6 @@ impl SettingsShell {
                 }
                 let work = editor.working_draft(cx);
                 let subscription = work.subscription_kind.is_some();
-                if self.agents.tab != 0 && work.id.is_some() {
-                    self.append_catalog_focus(&mut order, &work, cx);
-                }
                 if !subscription {
                     if provider_preset_for_endpoint(work.is_codex(), &work.original_endpoint)
                         .is_some()
@@ -9368,7 +9344,7 @@ impl SettingsShell {
                     }
                     order.extend(editor.focus.context_modes.iter().cloned());
                 }
-                if self.agents.tab == 0 || work.id.is_none() {
+                if !subscription {
                     self.append_catalog_focus(&mut order, &work, cx);
                 }
                 if editor.confirm.is_some() {
@@ -10748,10 +10724,6 @@ impl SettingsShell {
         let native = self.native_editor_models(work);
         let models = editor_models(work, native);
         let mut body = div().flex().flex_col().w_full();
-        let mut catalog = catalog;
-        if self.agents.tab != 0 && editing {
-            body = body.children(catalog.take());
-        }
         if !subscription {
             body = body.child(self.render_api_fields(editor, work, &models, window, &colors, cx));
         }
@@ -10901,7 +10873,7 @@ impl SettingsShell {
                             index,
                             &colors,
                         ));
-                    } else if !work.effort_supported(index, work.selected_effort(index)) {
+                    } else if work.effort_metadata_known(index) && !work.effort_supported(index, work.selected_effort(index)) {
                         column = column.child(self.provider_effort_error(
                             self.locale.text(
                                 "该模型不支持当前推理强度。",
@@ -10919,8 +10891,8 @@ impl SettingsShell {
                 if known_efforts < ROLES.len() {
                     let hint = if known_efforts > 0 && !subscription {
                         self.locale.text(
-                            "已获取模型的推理强度来自接口返回范围；其余模型仍为候选，待服务确认。",
-                            "Fetched models use their returned effort ranges; other models remain candidates pending service confirmation.",
+                            "只列出已确认的推理档位，其他模型沿用会话设置。",
+                            "Only confirmed levels are listed. Other models follow the session.",
                         )
                     } else {
                         self.effort_fallback()
@@ -10934,7 +10906,7 @@ impl SettingsShell {
         if !subscription {
             body = body.child(help_text(
                 if self.agents.tab != 0 {
-                    self.locale.text("连接四端共享，型号与路径按本端配置。", "Shared connection, agent-specific models and paths.")
+                    self.locale.text("四个 Agent 共享此连接。请在模型分配中选择要使用的模型。", "Shared across agents. Choose models in Model allocation.")
                 } else if editing {
                     self.locale.text(
                         "ⓘ 保存修改不会重新连接运行中的会话。",
@@ -11082,6 +11054,8 @@ impl SettingsShell {
                 p.name
             });
         let protocol = match self.agents.tab {
+            tab if (tab != 0 || work.is_codex()) && matou_native_core::provider_config::preset_chat_endpoint(&work.endpoint).is_some()
+                && (work.id.is_none() || self.providers.shared.iter().any(|row| row["cli"] == work.cli && row["id"] == work.id.as_deref().unwrap_or_default() && agent_settings::automatic_main(row, agent_settings::TABS[tab].0))) => self.locale.text("自动适配", "Automatic"),
             0 if work.is_codex() => "OpenAI Responses",
             tab => agent_settings::PROTOCOL_LABELS[tab],
         };
@@ -11189,10 +11163,11 @@ impl SettingsShell {
             ));
         let endpoint_field = field_label(self.locale.text("API 地址", "API URL"), colors)
             .child(rename_field(editor.endpoint.clone(), 44., 13., window, colors, cx))
-            .child(help_text(self.locale.text(
-                "填写基础地址，不含 /messages 或 /responses；需支持上方协议。",
-                "Use a base URL without /messages or /responses, supporting the protocol above.",
-            ), colors));
+            .child(help_text(if matou_native_core::provider_config::preset_chat_endpoint(&work.endpoint).is_some() {
+                self.locale.text("已识别供应商，码头会自动适配各 Agent 的连接地址。", "Recognized provider. Matou adapts the API URL for each agent.")
+            } else {
+                self.locale.text("填写基础地址，不含 /messages 或 /responses。", "Enter a base URL without /messages or /responses.")
+            }, colors));
 
         let fetching = self.providers.fetching();
         let fetch_text = if fetching {
@@ -11290,12 +11265,11 @@ impl SettingsShell {
         }
         if work.is_codex() {
             let title = self.locale.text("推理强度", "Reasoning effort");
-            let explanation = if !work.ignore_model_efforts
-                && metadata.is_some_and(|row| row["supportedEfforts"].is_array())
+            let explanation = if work.effort_metadata_known(0)
             {
                 self.locale.text(
-                    "推理强度选项来自接口返回的模型信息。",
-                    "Reasoning effort options come from the fetched model information.",
+                    "推理强度按所选模型和连接方式显示。",
+                    "Levels depend on the selected model and connection.",
                 )
             } else {
                 self.effort_fallback()
@@ -11314,7 +11288,7 @@ impl SettingsShell {
                     cx,
                 ))
                 .child(help_text(explanation, colors));
-            if !work.effort_supported(0, &work.reasoning_effort) {
+            if work.effort_metadata_known(0) && !work.effort_supported(0, &work.reasoning_effort) {
                 section = section.child(self.provider_effort_error(
                     self.locale.text(
                         "当前模型不支持所选推理强度。",
@@ -11711,8 +11685,8 @@ impl SettingsShell {
 
     fn effort_fallback(&self) -> &'static str {
         self.locale.text(
-            "推理强度选项为候选，实际可用性以供应商支持为准。",
-            "Reasoning effort options are candidates; actual availability depends on provider support.",
+            "未确认推理档位时，沿用会话设置。",
+            "Unverified effort levels follow the session setting.",
         )
     }
 
@@ -12015,7 +11989,7 @@ impl SettingsShell {
             }
             ProviderSelect::Effort(index) => {
                 let current = work.selected_effort(index);
-                let valid = work.effort_supported(index, current);
+                let valid = work.effort_supported(index, current) || !work.effort_metadata_known(index);
                 let label = editor_effort_name(current, self.locale);
                 let label = if valid {
                     label.into()
@@ -13186,16 +13160,7 @@ mod provider_row_layout_tests {
 }
 
 fn provider_editor_can_save(draft: &ProviderDraft) -> bool {
-    let efforts_valid = if draft.is_codex() {
-        draft.effort_supported(0, &draft.reasoning_effort)
-    } else {
-        draft
-            .effort_mapping
-            .iter()
-            .enumerate()
-            .all(|(index, _)| draft.effort_supported(index, draft.selected_effort(index)))
-    };
-    efforts_valid && draft.subscription_models_valid()
+    draft.invalid_effort().is_none() && draft.subscription_models_valid()
 }
 
 #[cfg(any(test, debug_assertions))]

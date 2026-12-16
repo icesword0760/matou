@@ -2317,12 +2317,12 @@ pub fn record_claude_model_selection(
     };
     let selected = input.selected;
     let exact = !selected.follows_role;
-    // Effort can vary independently. Only a change of target or tier owns
-    // a model-selection commit and its accompanying effort.
+    // A native effort edit is also a card change, even for the same model.
     if current.metadata["providerConfigId"] == selected.provider_id
         && current.metadata["model"] == selected.model
         && current.metadata["assignedRole"].as_str() == selected.role
         && (current.metadata["modelSelection"] == "exact") == exact
+        && current.metadata["effort"].as_str() == selected.effort.as_deref()
     {
         return Ok(None);
     }
@@ -2377,6 +2377,73 @@ pub fn record_claude_model_selection(
     })
     .map(Some)
 }
+
+/// Native editors may change the primary model and level, never the
+/// provider, credentials, permission policy or auxiliary destinations.
+pub fn record_card_selection(
+    db: &mut Connection,
+    command: &CommandMetadata,
+    session_id: &str,
+    run: &str,
+    generation: &str,
+    binding: &ProviderBinding,
+    model: &str,
+    effort: Option<&str>,
+    now: i64,
+) -> Result<DomainCommit> {
+    execute(db, command, now, |tx, events| {
+        let session = require_session(tx, session_id)?;
+        let current = match session.kind.as_str() {
+            "codex" => codex_binding(tx, session_id)?,
+            "dsh" => dsh_binding(tx, session_id)?,
+            "antigravity" => antigravity_binding(tx, session_id)?,
+            _ => None,
+        }
+        .context("Missing managed card")?;
+        ensure!(
+            current.id == binding.id
+                && current.metadata == binding.metadata
+                && current.resumable
+                && current.restore_state == "none"
+                && session.archived_at.is_none()
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_runs WHERE id=? AND runtime_generation=?
+                 AND profile=? AND status='running' AND id=(SELECT id FROM session_runs
+                 WHERE session_id=? ORDER BY ordinal DESC LIMIT 1))",
+                    params![run, generation, session.kind, session_id],
+                    |row| row.get::<_, bool>(0)
+                )?,
+            "Native selection no longer owns the card"
+        );
+        let mut metadata = current.metadata;
+        metadata["model"] = json!(model);
+        metadata["agentEffort"] = json!(effort);
+        if session.kind == "codex" {
+            metadata["reasoningEffort"] = json!(effort);
+        }
+        if session.kind == "antigravity" {
+            metadata["agentWindows"][model] = metadata["agentSharedWindow"].clone();
+        }
+        tx.execute(
+            "UPDATE provider_bindings SET metadata_json=?,updated_at=? WHERE id=?",
+            params![serde_json::to_string(&metadata)?, now, current.id],
+        )?;
+        let fields = json!({"model":model,"agentEffort":effort});
+        let payload = json!({"sessionId":session_id,"runId":run,"provider":session.kind,
+            "providerSessionId":current.provider_session_id,"bindingId":current.id,
+            "metadata":fields,"restoreState":"none","restoreError":null});
+        events.push(session_event(
+            command,
+            "provider-binding.recorded",
+            &session,
+            now,
+            payload.clone(),
+        ));
+        Ok(payload)
+    })
+}
+
+
 
 pub fn record_claude_identity(
     db: &mut Connection,

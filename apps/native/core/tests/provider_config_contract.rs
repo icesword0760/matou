@@ -1547,3 +1547,120 @@ fn codex_subscription_uses_the_confirmed_account_without_an_api_key() -> Result<
     assert!(db.agent_launch(CODEX,Some(&binding)).is_err());
     Ok(())
 }
+
+#[test]
+fn known_preset_models_are_shared_automatically_across_agents() -> Result<()> {
+    use matou_native_core::provider_config::AgentTarget;
+    let dir = temp();
+    let data_root = root(&dir);
+    let provider = json!({
+        "id": "deepseek",
+        "cli": "claude-code",
+        "name": "DeepSeek",
+        "endpoint": "https://api.deepseek.com/anthropic",
+        "apiKey": KEY,
+        "model": "deepseek-flash",
+        "modelMetadata": [{"id": "deepseek-flash", "contextWindow": 1048576}]
+    });
+    edit_disk(&data_root, &json!({
+        "version": 1,
+        "revision": 1,
+        "activeProviderIds": {"claude-code": "deepseek", "codex": "openai-official"},
+        "providers": {
+            "claude-code": [
+                {"id": "anthropic-official", "cli": "claude-code", "name": "Anthropic", "endpoint": "https://api.anthropic.com", "model": "", "builtIn": true},
+                provider
+            ],
+            "codex": [
+                {"id": "openai-official", "cli": "codex", "name": "OpenAI", "endpoint": "https://api.openai.com/v1", "model": "", "builtIn": true}
+            ]
+        }
+    }))?;
+    let db = store(&data_root);
+    let snapshot = db.snapshot()?;
+    let public = snapshot["providers"]["claude-code"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "deepseek")
+        .unwrap();
+    assert_eq!(public["agentCatalogs"]["dsh"]["protocol"], "openai-completions");
+    assert_eq!(public["agentCatalogs"]["dsh"]["endpoint"], "https://api.deepseek.com/v1");
+    assert_eq!(
+        public["agentCatalogs"]["dsh"]["models"],
+        json!([{"id": "deepseek-flash", "contextWindow": 1048576}])
+    );
+    assert_public(&snapshot);
+
+    let target = AgentTarget {
+        source: "claude-code".into(),
+        provider_id: "deepseek".into(),
+        model: "deepseek-flash".into(),
+    };
+    for agent in ["antigravity", "codex", "dsh"] {
+        let menu = db.agent_model_menu(agent, &Value::Null)?;
+        let group = menu["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["providerId"] == "deepseek" && group["name"] == "DeepSeek")
+            .unwrap_or_else(|| panic!("missing automatic model in {agent} menu: {menu}"));
+        assert_eq!(group["models"][0]["id"], "deepseek-flash", "{agent}");
+        assert_eq!(group["models"][0]["contextWindow"], 1048576, "{agent}");
+        let route = db.resolve_agent(agent, &target)?;
+        assert_eq!(route.endpoint, "https://api.deepseek.com/v1", "{agent}");
+        assert_eq!(route.via_chat, agent != "dsh", "{agent}");
+        assert_eq!(route.capacity, 1048576, "{agent}");
+    }
+    let claude = db.resolve_agent("claude-code", &target)?;
+    assert_eq!(claude.endpoint, "https://api.deepseek.com/anthropic");
+    assert!(!claude.via_chat);
+
+    // A rename must not freeze the derived directory. Refreshing a model must
+    // update the displayed and the launched capacity without another edit.
+    let mut edit = json!({"id":"deepseek","cli":CLAUDE,"name":"Renamed","model":"deepseek-flash",
+        "endpoint":"https://api.deepseek.com/anthropic"});
+    db.upsert(&edit)?;
+    assert!(state(&data_root)["providers"][CLAUDE][1].get("agentCatalogs").is_none());
+    edit["modelMetadata"] = json!([{"id":"deepseek-flash","contextWindow":256000,"supportedEfforts":["low","high","max"]}]);
+    let updated = db.upsert(&edit)?;
+    assert_eq!(db.resolve_agent("codex", &target)?.capacity, 256000);
+    let search = matou_native_core::provider_config::search_catalog;
+    assert_eq!(search(&updated, "dsh").unwrap()["endpoint"], "https://api.deepseek.com/anthropic/v1");
+    for agent in ["codex", "antigravity"] {
+        assert_eq!(search(&updated, agent).unwrap()["endpoint"], "https://api.deepseek.com/anthropic/v1");
+        let plan = json!({"rows":[{"target":target,"effort":"high"}],"defaultIndex":0,"webSearch":target});
+        db.edit_agent_allocation(agent,false,db.snapshot()?["revision"].as_u64().unwrap(),Some(&plan))?;
+        assert_eq!(db.agent_search(agent,None)?.unwrap().endpoint,"https://api.deepseek.com/anthropic/v1");
+        assert_eq!(db.agent_default(agent)?.unwrap().effort.as_deref(),Some("high"));
+    }
+    for endpoint in ["https://api.deepseek.com/private", "https://api.deepseek.com.example.invalid/v1", "http://api.deepseek.com/v1"] {
+        assert!(matou_native_core::provider_config::preset_chat_endpoint(endpoint).is_none());
+    }
+
+    // Unknown custom endpoints are not guessed; they still need confirmation.
+    let custom_dir = temp();
+    let custom_root = root(&custom_dir);
+    edit_disk(&custom_root, &json!({
+        "version": 1,
+        "revision": 1,
+        "activeProviderIds": {"claude-code": "custom", "codex": "openai-official"},
+        "providers": {
+            "claude-code": [
+                {"id": "anthropic-official", "cli": "claude-code", "name": "Anthropic", "endpoint": "https://api.anthropic.com", "model": "", "builtIn": true},
+                {"id": "custom", "cli": "claude-code", "name": "Custom", "endpoint": "https://example.invalid/anthropic", "apiKey": KEY, "model": "demo", "modelMetadata": [{"id": "demo", "contextWindow": 128000}]}
+            ],
+            "codex": [
+                {"id": "openai-official", "cli": "codex", "name": "OpenAI", "endpoint": "https://api.openai.com/v1", "model": "", "builtIn": true}
+            ]
+        }
+    }))?;
+    let custom = store(&custom_root);
+    assert!(custom.snapshot()?["providers"]["claude-code"][1]["agentCatalogs"].is_null());
+    assert!(custom.resolve_agent("antigravity", &AgentTarget {
+        source: "claude-code".into(),
+        provider_id: "custom".into(),
+        model: "demo".into(),
+    }).is_err());
+    Ok(())
+}

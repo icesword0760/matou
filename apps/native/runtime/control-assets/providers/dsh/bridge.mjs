@@ -173,6 +173,18 @@ export function apply(ctx, config) {
     if (!agent) return
     const saved = persisted(agent, process.env)
     const selectable = typeof agent.model?.select === 'function' && typeof agent.model?.current === 'function'
+    // The TUI can pick its own preferred effort from a multi-level profile.
+    // Apply the new-card default once, before the first persisted turn.
+    if (config.initialChoice && !switchAttempted && !saved && selectable &&
+        agent.status === 'idle' && foregroundId() === current) {
+      switchAttempted = true
+      const initial = config.initialChoice
+      try {
+        const choice = agent.model.current()
+        if (choice.provider === initial.provider && choice.model === initial.model &&
+            choice.reasoningEffort !== initial.reasoningEffort) agent.model.select(initial)
+      } catch { /* Only the observed selection can confirm readiness. */ }
+    }
     if (config.switchId && !switchAttempted && saved) {
       switchAttempted = true
       if (selectable && current === config.switchId && agent.status === 'idle' && foregroundId() === current

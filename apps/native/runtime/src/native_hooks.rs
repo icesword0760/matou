@@ -186,8 +186,21 @@ fn antigravity_hook(event: &str) -> Option<Vec<u8>> {
     };
     let payload = if event == "statusline" {
         let mut data: Value = serde_json::from_slice(&payload).ok()?;
-        let model = data.get("data").unwrap_or(&data)["model"]["id"].as_str().unwrap_or_default();
-        let transport = crate::antigravity_launch::live_transport(model);
+        let status = if data["data"].is_object() { &mut data["data"] } else { &mut data };
+        let model = status["model"]["id"].as_str().unwrap_or_default();
+        let resolved = crate::antigravity_launch::status_model(
+            model, status["version"].as_str().unwrap_or_default(),
+            std::env::var("MATOU_AGY_WINDOW_MODEL").ok().as_deref(),
+        );
+        let transport = crate::antigravity_launch::live_transport(resolved);
+        if model != resolved && transport.is_some() {
+            let resolved = resolved.to_owned();
+            status["model"]["id"] = json!(resolved);
+            status["model"]["display_name"] = json!(resolved);
+        }
+        let pinned = std::env::var("MATOU_AGY_WINDOW_MODEL").ok()
+            .and_then(|id|crate::antigravity_launch::live_transport(&id));
+        data.as_object_mut()?.insert("matouAgyPinnedTransport".into(),json!(pinned));
         data.as_object_mut()?.insert("matouAgyTransport".into(), json!(transport));
         serde_json::to_vec(&data).ok()?
     } else {
