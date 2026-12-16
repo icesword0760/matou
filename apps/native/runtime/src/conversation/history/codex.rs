@@ -155,6 +155,12 @@ fn visible(item: &Value, gap: &mut Option<Gap>, row: &str, photos: &mut Photos) 
             if parts.len() > 128 {
                 gap.get_or_insert(Gap::TruncatedBackfill);
             }
+            if let Some(pairs) = super::super::codex::async_questions::history_reply(&text)
+                && pairs.iter().all(|pair| std::iter::once(pair.prompt.as_str())
+                    .chain(pair.answer.as_deref()).all(|s| super::visible_text(s) && !internal(s)))
+            {
+                return Some((Kind::User, json!({"questionReply": pairs})));
+            }
             (!text.is_empty()).then_some((Kind::User, Value::String(text)))
         }
         "agentMessage" | "plan" => {

@@ -128,8 +128,12 @@ impl Run {
         let home = crate::codex_launch::config_root(|key| {
             get_var(&launch.env, key).or_else(|| get_var(&launch.inherited_env, key))
         });
+        Self::from_home(home.map(|home| launch.cwd.join(home)))
+    }
+
+    pub(crate) fn from_home(home: Option<PathBuf>) -> Self {
         Self {
-            home: home.map(|home| launch.cwd.join(home)),
+            home,
             rollout: None,
             next_rollout_poll: Instant::now(),
             hud: Hud::default(),
@@ -139,6 +143,19 @@ impl Run {
             ended: false,
             interruption: CodexInterruption::default(),
         }
+    }
+
+    /// The app-server may reserve a rollout name before the first write.
+    /// Bind only this thread's file. Never search for the most recent session.
+    pub(crate) fn attach_conversation(&mut self, path: &Path, identity: &str) -> bool {
+        let Ok(uuid) = identity.parse::<Uuid>() else { return false };
+        if rollout_identity(path) != Some(uuid) { return false; }
+        let Ok(Some((resolved, file))) = self.open_transcript(path, uuid, true) else {
+            return false;
+        };
+        if rollout_identity(&resolved) != Some(uuid) { return false; }
+        self.rollout = Some((resolved, Arc::new(file)));
+        true
     }
 
     pub fn home(&self) -> Option<&Path> {
@@ -1825,6 +1842,30 @@ mod hud_tests {
             more: false,
             updates,
         });
+    }
+
+    #[test]
+    fn conversation_footer_waits_for_its_own_rollout_inside_the_launch_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex");
+        fs::create_dir(&home).unwrap();
+        let mut run = Run::from_home(Some(home.clone()));
+        let id = Uuid::new_v4().to_string();
+        let filename = format!("rollout-{id}.jsonl");
+        let pending = home.join(&filename);
+        let unrelated = home.join(format!("rollout-{}.jsonl", Uuid::new_v4()));
+        let outside = root.path().join(&filename);
+        fs::write(&unrelated, b"").unwrap();
+        fs::write(&outside, b"").unwrap();
+        assert!(!run.attach_conversation(&pending, &id));
+        assert!(!run.attach_conversation(&unrelated, &id));
+        assert!(!run.attach_conversation(&outside, &id));
+        assert!(run.read_hud("card".into(), "run".into()).is_none());
+
+        fs::write(&pending, b"").unwrap();
+        assert!(run.attach_conversation(&pending, &id));
+        let read = run.read_hud("card".into(), "run".into()).unwrap();
+        assert_eq!(read.path, pending.canonicalize().unwrap());
     }
 
     #[test]

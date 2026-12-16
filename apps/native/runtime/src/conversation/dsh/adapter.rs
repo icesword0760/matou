@@ -45,6 +45,70 @@ enum PendingDshKind {
     },
 }
 
+// DSH's question RPC has a different ID from its tool call. Only a result
+// from the same call with the exact answer batch confirms delivery. Never
+// infer success from the next assistant message or the end of the turn.
+#[derive(Default)]
+struct QuestionCalls(HashMap<String, QuestionCall>);
+
+struct QuestionCall {
+    ids: Vec<String>,
+    sent: Option<(String, Value)>,
+}
+
+impl QuestionCalls {
+    fn start(&mut self, call_id: &str, input: &Value) {
+        let Some(questions) = input["questions"].as_array() else { return };
+        let Some(ids) = questions.iter().map(|q| q["id"].as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>() else { return };
+        if !ids.is_empty() && !call_id.is_empty() {
+            self.0.insert(call_id.into(), QuestionCall { ids, sent: None });
+        }
+    }
+
+    fn sent(&mut self, request_id: &str, batch: Value) {
+        let Some(answers) = batch["answers"].as_array() else { return };
+        let mut matches = self.0.values_mut().filter(|call| {
+            call.ids.iter().map(String::as_str).eq(answers.iter().filter_map(|a| a["id"].as_str()))
+        });
+        if let Some(call) = matches.next() && matches.next().is_none() && call.sent.is_none() {
+            call.sent = Some((request_id.into(), batch));
+        }
+    }
+
+    fn finish(&mut self, call_id: &str, success: bool, output: &str) -> Option<String> {
+        let (request, expected) = self.0.remove(call_id)?.sent?;
+        (success && serde_json::from_str::<Value>(output).ok().as_ref() == Some(&expected))
+            .then_some(request)
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_matching_question_result_acknowledges_a_sent_batch() {
+        let mut calls = QuestionCalls::default();
+        let question = json!({"questions":[{"id":"q"}]});
+        let answer = json!({"answers":[{"id":"q","selected":["海边"]}]});
+        let echo = answer.to_string();
+        calls.start("one", &question);
+        calls.sent("r1", answer.clone());
+        assert_eq!(calls.finish("unrelated", true, &echo), None);
+        assert_eq!(calls.finish("one", true, &echo).as_deref(), Some("r1"));
+        assert_eq!(calls.finish("one", true, &echo), None);
+        calls.start("two", &question);
+        calls.sent("r2", answer.clone());
+        assert_eq!(calls.finish("two", true, &echo.replace("海边", "书店")), None);
+        calls.start("three", &question);
+        calls.start("four", &question);
+        calls.sent("ambiguous", answer);
+        assert_eq!(calls.finish("three", true, &echo), None);
+        assert_eq!(calls.finish("four", true, &echo), None);
+    }
+}
+
 pub struct DshAdapter {
     launch: DshLaunch,
     spec: StartSpec,
@@ -68,6 +132,7 @@ pub struct DshAdapter {
     goal_record: Option<Value>,
     source_seq: u64,
     pending: HashMap<String, PendingDshRequest>,
+    question_calls: QuestionCalls,
 }
 
 impl DshAdapter {
@@ -107,6 +172,7 @@ impl DshAdapter {
             goal_record: None,
             source_seq: 0,
             pending: HashMap::new(),
+            question_calls: QuestionCalls::default(),
         }
     }
 
@@ -160,6 +226,7 @@ impl DshAdapter {
         self.active_turn = None;
         self.goal_record = None;
         self.pending.clear();
+        self.question_calls.0.clear();
         if expected.is_none() {
             self.source_seq = 0;
         }
@@ -557,6 +624,7 @@ impl DshAdapter {
             // Private native feedback is neither a message nor a diagnostic.
             "feedback/record" => {}
             "turn/start" => {
+                self.question_calls.0.clear();
                 let turn_id = turn_id(data, source_seq);
                 self.active_turn = Some(turn_id.clone());
                 self.emit(ConversationEvent::TurnStarted { turn_id });
@@ -583,6 +651,7 @@ impl DshAdapter {
                 };
                 if self.active_turn.as_deref() == Some(&turn_id) {
                     self.active_turn = None;
+                    self.question_calls.0.clear();
                 }
                 self.emit(ConversationEvent::TurnEnded {
                     detail,
@@ -623,6 +692,9 @@ impl DshAdapter {
                     .as_str()
                     .and_then(|raw| serde_json::from_str(raw).ok())
                     .unwrap_or_else(|| data["arguments"].clone());
+                if data["name"] == "ask_user_question" && data["callId"].is_string() {
+                    self.question_calls.start(&call_id, &input);
+                }
                 self.emit(ConversationEvent::ToolStarted {
                     activity: None,
                     tool_id: call_id.clone(),
@@ -639,6 +711,13 @@ impl DshAdapter {
                     .unwrap_or_default()
                     .to_owned();
                 let output = content_text(&message["content"]);
+                let failed = data["error"].is_object() || message["isError"] == true;
+                if let Some(request_id) = self.question_calls.finish(&tool_id, !failed, &output) {
+                    self.emit(ConversationEvent::RequestResolved {
+                        request_id,
+                        outcome: RequestOutcome::Answered,
+                    });
+                }
                 if !output.is_empty() {
                     self.emit(ConversationEvent::ToolOutput {
                         tool_id: tool_id.clone(),
@@ -647,7 +726,7 @@ impl DshAdapter {
                 }
                 self.emit(ConversationEvent::ToolEnded {
                     tool_id,
-                    status: if data["error"].is_object() || message["isError"] == true {
+                    status: if failed {
                         crate::conversation::ToolStatus::Failed
                     } else {
                         crate::conversation::ToolStatus::Succeeded
@@ -1152,10 +1231,12 @@ impl Adapter for DshAdapter {
             }
             wire_answers.push(value);
         }
+        let batch = json!({"answers": wire_answers});
         self.write(&DshOutbound::Response {
             id: pending.wire_id,
-            result: json!({"answers": wire_answers}),
+            result: batch.clone(),
         })?;
+        self.question_calls.sent(request_id, batch);
         self.emit(ConversationEvent::RequestResolved {
             request_id: request_id.into(),
             outcome: RequestOutcome::DeliveryUnknown,

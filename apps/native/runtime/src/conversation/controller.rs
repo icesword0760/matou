@@ -304,6 +304,10 @@ impl SessionController {
         self.adapter.as_mut()?.preflight_detach()
     }
 
+    pub(super) fn codex_rollout(&self) -> Option<std::path::PathBuf> {
+        self.adapter.as_ref()?.codex_rollout().map(std::path::Path::to_path_buf)
+    }
+
     pub(super) fn restore_facts(&self) -> Option<super::restore::RestoreFacts> {
         self.adapter.as_ref()?.restore_facts()
     }

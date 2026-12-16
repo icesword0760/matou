@@ -165,7 +165,14 @@ pub(crate) struct Launch {
 }
 impl Launch {
     pub fn capture(plan: &ConversationLaunchPlan, cwd: &Path) -> Self {
-        let env = plan.environment();
+        let mut env = plan.environment();
+        if let ConversationLaunchPlan::Claude { subscriptions: Some(route), .. } = plan {
+            // The request gateway chooses a fresh listener for each run. Pin
+            // the configured provider instead of fingerprinting that listener.
+            matou_native_core::pty::set_var(
+                &mut env, "ANTHROPIC_BASE_URL".into(), format!("subscription/{}", route.provider_id).into(),
+            );
+        }
         let mut capture = Self::from_environment(plan.provider(), cwd, &env);
         if plan.provider() == ProviderId::Antigravity && plan.args() == [std::ffi::OsString::from("acp")] {
             capture.ag_client = super::antigravity::handoff::Client::capture(plan.executable());

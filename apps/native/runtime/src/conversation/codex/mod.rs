@@ -1,4 +1,5 @@
 mod adapter;
+pub(super) mod async_questions;
 mod approval;
 mod process;
 pub mod protocol;

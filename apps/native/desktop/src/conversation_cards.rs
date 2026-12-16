@@ -74,7 +74,7 @@ impl QuestionReply {
             }).collect();
             values.extend(answer.free_text.as_deref());
             AnsweredQuestion {
-                header: question.header.clone().filter(|s| s != &question.prompt && !s.trim().is_empty()),
+                header: distinct_header(question).cloned(),
                 prompt: question.prompt.clone(),
                 answer: (!values.is_empty()).then(|| values.join(", ")),
             }
@@ -88,6 +88,7 @@ impl QuestionReply {
 #[derive(Default)]
 pub(super) struct RequestControls {
     blocked_skip: bool,
+    focus_choice: Option<usize>,
     page: usize,
     minimized: bool,
     expanded: bool,
@@ -555,13 +556,62 @@ fn question_marker(style: &ConversationStyle, multiple: bool, selected: bool, nu
             .when(selected, |square| square.bg(rgba(style.text))
                 .child(Icon::new(IconName::Check).size(px(13.)).text_color(rgba(style.input_bg)))))
     } else {
-        mark.bg(rgba(style.question_badge))
-            .text_color(rgba(style.secondary))
+        mark.bg(rgba(if selected { style.text } else { style.question_badge }))
+            .text_color(rgba(if selected { style.input_bg } else { style.secondary }))
             .text_size(px(12.)).line_height(px(16.))
             .when_some(number, |badge, n| badge.child(n.to_string()))
             .when(number.is_none(), |badge| badge.child(
                 svg().path("icons/pencil.svg").size(px(13.)).text_color(rgba(style.secondary))))
     }
+}
+
+// Only a focused option accepts shortcuts. The answer editor keeps its
+// digits, cursor movement and IME events. Choosing never submits a form.
+fn choice_key(
+    view: &mut ConversationView,
+    id: &TimelineItemId,
+    choice: &str,
+    first_row: usize,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<ConversationView>,
+) {
+    let modifiers = event.keystroke.modifiers;
+    if modifiers.shift || modifiers.control || modifiers.alt || modifiers.platform { return; }
+    let Some(request) = view.timeline.request(id) else { return };
+    let RequestKind::Question { questions } = &request.kind else { return };
+    let Some(controls) = view.request_controls.get_mut(id) else { return };
+    let Some(question) = questions.get(controls.page) else { return };
+    let Some(index) = question.options.iter().position(|o| o.id == choice) else { return };
+    let key = event.keystroke.key.as_str();
+    let target = match key {
+        "up" => index.saturating_sub(1),
+        "down" => (index + 1).min(question.options.len() - 1),
+        digit if !question.multiple && matches!(digit.as_bytes(), [b'1'..=b'9']) =>
+            usize::from(digit.as_bytes()[0] - b'1'),
+        _ => return,
+    };
+    let Some(option) = question.options.get(target) else { return };
+    cx.stop_propagation();
+    if event.is_held { return; }
+    let select = !matches!(key, "up" | "down");
+    if !select || controls.page + 1 == questions.len() {
+        controls.focus_choice = Some(target);
+        view.request_scroll.scroll_to_item(first_row + target);
+        cx.notify();
+    }
+    if select {
+        let command = RequestAction::Select { question: question.id.clone(), option: option.id.clone() };
+        act(view, id, command, window, cx);
+    }
+}
+
+fn distinct_header(question: &Question) -> Option<&String> {
+    let prompt = question.prompt.trim().trim_end_matches(['?', '？']).trim_end();
+    question.header.as_ref().filter(|label| {
+        let category = label.trim().trim_end_matches(['?', '？']).trim_end();
+        !category.is_empty() && category != prompt
+    })
 }
 
 pub(super) fn render_question(
@@ -597,6 +647,8 @@ pub(super) fn render_question(
     if controls.blocked_skip && controls.answered(question, cx) {
         controls.blocked_skip = false;
     }
+    let focus_choice = controls.focus_choice.take().or_else(|| focus_requested.then_some(0));
+    let first_row = usize::from(!short || controls.expanded);
     let last = page + 1 == questions.len();
     let answered = controls.answered(question, cx);
     let progress = if last { RequestAction::Answer } else { RequestAction::Page(page + 1) };
@@ -616,22 +668,24 @@ pub(super) fn render_question(
         }
         let focus = window.use_keyed_state(name, cx, |_, cx| cx.focus_handle().tab_stop(true))
             .read(cx).clone();
-        if focus_requested && ((minimized && suffix == "minimize")
-            || (!minimized && suffix == format!("question-{page}-0"))) {
+        if (focus_requested && minimized && suffix == "minimize")
+            || (!minimized && focus_choice.is_some_and(|i| suffix == format!("question-{page}-{i}"))) {
             window.focus(&focus);
         }
+        // An opaque shadow behind a transparent row paints over the whole row.
+        // Reserve the ring even when focus moves, so labels and hit targets stay put.
         button.track_focus(&focus).cursor_pointer()
+            .border_1().border_color(rgba(0))
             .hover(|s| s.bg(rgba(if suffix == "answer" { style.secondary } else { style.question_hover })))
-            .focus(|s| s.shadow(vec![BoxShadow {
-                color: rgba(style.secondary).into(), offset: point(px(0.), px(0.)),
-                blur_radius: px(0.), spread_radius: px(1.),
-            }]))
+            .focus(|s| s.border_color(rgba(style.secondary)))
             .on_key_down(cx.listener(move |view, e: &KeyDownEvent, window, cx| {
                 if activation_key(&e.keystroke.key) {
                     cx.stop_propagation();
                     if !e.is_held {
                         act(view, &key_target, key_command.clone(), window, cx);
                     }
+                } else if let RequestAction::Select { option, .. } = &key_command {
+                    choice_key(view, &key_target, option, first_row, e, window, cx);
                 }
             }))
             // Keyboard activation is handled on key-down. GPUI also synthesizes a
@@ -650,7 +704,7 @@ pub(super) fn render_question(
         .pt(px(if short { 6. } else if narrow { 10. } else { 20. }))
         .pl(px(if narrow { 18. } else { 24. })).pr(px(if narrow { 12. } else { 16. }))
         .child(div().flex_1().min_w_0()
-            .when(!short && !minimized, |block| block.when_some(question.header.as_ref(), |block, label| {
+            .when(!short && !minimized, |block| block.when_some(distinct_header(question), |block, label| {
                 block.child(div().debug_selector(|| "conversation-question-category".into())
                     .truncate().text_size(px(11.)).line_height(px(16.))
                     .text_color(rgba(style.tertiary)).child(label.replace(['\n', '\r'], " ")))
@@ -717,8 +771,10 @@ pub(super) fn render_question(
             .when(overflow, |row| row.child(action("prompt", RequestAction::TogglePrompt, enabled)
                 .size(px(24.)).flex_none().child(chevron(controls.expanded)))));
     }
-    let mut options = div().flex().flex_col().gap(px(1.)).pt(px(if short { 2. } else { 12. }))
-        .pb(px(4.)).px(px(if narrow { 8. } else { 12. }));
+    // Direct children allow the scroll handle to reveal only the focused row.
+    let option_row = |index| div().flex().w_full().flex_none().items_start()
+        .px(px(if narrow { 8. } else { 12. }))
+        .pt(px(if index != 0 { 1. } else if short { 2. } else { 12. }));
     let available = width - if narrow { 58. } else { 74. };
     for (index, option) in question.options.iter().enumerate() {
         let selected = controls.answers.get(&question.id).is_some_and(|ids| ids.contains(&option.id));
@@ -746,10 +802,9 @@ pub(super) fn render_question(
             .flex_1().min_w_0().rounded(px(12.)).min_h(px(42.)).py(px(9.))
             .pl(px(if narrow { 7. } else { 9. })).pr(px(if narrow { 7. } else { 13. }))
             .justify_start().items_start().gap(px(8.)).text_size(px(14.)).line_height(px(24.))
-            .when(selected && !question.multiple, |row| row.bg(rgba(style.question_hover))
-                .border(px(0.5)).border_color(rgba(style.border_l2)))
+            .when(selected && !question.multiple, |row| row.bg(rgba(style.question_hover)))
             .child(question_marker(&style, question.multiple, selected, Some(index + 1))).child(copy);
-        options = options.child(div().flex().w_full().flex_none().items_start()
+        body = body.child(option_row(index)
             .child(choice)
             .when(overflow, |row| row.child(
                 action(&format!("description-{page}-{index}"), RequestAction::ToggleDescription { page, index }, enabled)
@@ -800,9 +855,9 @@ pub(super) fn render_question(
         let active = field.focus.is_focused(window);
         let target = id.clone();
         let field_focus = field.focus.clone();
-        options = options.child(div().id("question-custom-row")
+        body = body.child(option_row(question.options.len()).child(div().id("question-custom-row").flex_1().min_w_0()
             .debug_selector(|| "conversation-question-editor".into()).relative()
-            .flex_none().flex().items_start().gap(px(8.)).pt(px(9.)).pb(px(1.)).min_h(px(42.))
+            .flex().items_start().gap(px(8.)).pt(px(9.)).pb(px(1.)).min_h(px(42.))
             .pl(px(if narrow { 7. } else { 9. })).pr(px(if narrow { 7. } else { 13. }))
             .text_size(px(14.)).line_height(px(24.)).rounded(px(12.))
             .when(active || (filled && !question.multiple), |row| row.bg(rgba(style.question_hover))
@@ -823,9 +878,9 @@ pub(super) fn render_question(
                     div().absolute().top_0().left_0().text_color(rgba(style.caption))
                         .child(locale.text("输入你的答案", "Type your answer"))))
                 .when(enabled, |container| container.child(editor.clone()))
-                .when_some(frozen, |container, text| container.child(conversation_text(&text)))));
+                .when_some(frozen, |container, text| container.child(conversation_text(&text))))));
     }
-    body = body.child(options);
+    body = body.pb(px(4.));
     if focus_requested && enabled && question.options.is_empty() && let Some(editor) = editor {
         window.focus(&editor.read(cx).focus);
     }
@@ -1739,7 +1794,21 @@ mod tests {
             assert_eq!(answer.free_text.as_deref(), Some("另一种格式\n补充一行"));
         }).unwrap();
         click(&mut visual, "conversation-request-prev");
-        click(&mut visual, "conversation-request-question-0-0");
+        visual.simulate_keystrokes("2");
+        visual.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            let controls = &view.request_controls[&view.timeline.items()[0].id];
+            assert_eq!(controls.answers["0"], ["HTML"]);
+            assert_eq!(controls.page, 1);
+            assert!(commands.lock().unwrap().is_empty());
+        }).unwrap();
+        click(&mut visual, "conversation-request-prev");
+        visual.simulate_keystrokes("down");
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("up");
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_keystrokes("enter");
+        visual.update(|window, cx| window.draw(cx).clear());
         click(&mut visual, "conversation-request-question-1-0");
         click(&mut visual, "conversation-request-question-1-1");
         host.update(&mut cx, |view, window, cx| {

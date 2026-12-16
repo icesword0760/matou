@@ -43,7 +43,7 @@ pub enum WorkerCommand {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerEvent {
-    Facts(super::restore::RestoreFacts),
+    Facts(super::restore::RestoreFacts, Option<std::path::PathBuf>),
     SentImages(EventMeta, crate::protocol::SentImages),
     Envelope(EventEnvelope),
     State(EngineState),
@@ -899,7 +899,7 @@ impl ConversationWorker {
                     if matches!(envelope.event, ConversationEvent::Ready) {
                         self.timed_out = None;
                         if let Some(facts) = self.controller.restore_facts() {
-                            self.publish(WorkerEvent::Facts(facts));
+                            self.publish(WorkerEvent::Facts(facts, self.controller.codex_rollout()));
                         }
                     }
                     self.publish(WorkerEvent::Envelope(envelope));

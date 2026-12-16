@@ -36,7 +36,7 @@ struct Pending {
 
 enum Interaction {
     Permission(Vec<ApprovalOption>),
-    Form(Vec<Field>),
+    Form(Vec<FormQuestion>),
 }
 
 impl Interactions {
@@ -126,19 +126,16 @@ impl Interactions {
         for answer in answers {
             let field = fields
                 .iter()
-                .find(|field| field.question.id == answer.question_id)
+                .find(|field| field.main.question.id == answer.question_id)
                 .ok_or_else(|| invalid_answer("Unknown ACP form field"))?;
-            if !supplied.insert(&field.question.id) {
+            if !supplied.insert(&field.main.question.id) {
                 return Err(invalid_answer("An ACP form field was answered twice"));
             }
-            if let Some(value) = field.value(answer)? {
-                content.insert(field.question.id.clone(), value);
-            }
+            field.encode(answer, &mut content)?;
         }
-        if fields
-            .iter()
-            .any(|field| field.question.required && !content.contains_key(&field.question.id))
-        {
+        if fields.iter().any(|field| {
+            field.main.question.required && !content.contains_key(&field.main.question.id)
+        }) {
             return Err(invalid_answer("Fill in the required ACP form fields"));
         }
         self.respond(
@@ -317,18 +314,92 @@ fn parse(
     {
         return Err(unsupported_form());
     }
-    let fields = schema
-        .properties
-        .into_iter()
-        .map(|(id, schema)| Field::new(id, schema, &required, &request.message))
-        .collect::<Result<Vec<_>, _>>()?;
+    let fields = form_questions(
+        schema
+            .properties
+            .into_iter()
+            .map(|(id, schema)| Field::new(id, schema, &required))
+            .collect::<Result<Vec<_>, _>>()?,
+        &request.message,
+    );
     let event = Event::QuestionRequested {
         tool_id: None,
         request_id: id.into(),
-        questions: fields.iter().map(|field| field.question.clone()).collect(),
+        questions: fields.iter().map(FormQuestion::display).collect(),
         cancel_supported: true,
     };
     Ok((Interaction::Form(fields), event))
+}
+
+// The native picker represents a choice and its optional text as separate
+// ACP properties. Preserve both validators and IDs when showing them together.
+struct FormQuestion {
+    main: Field,
+    other: Option<Field>,
+}
+
+fn form_questions(fields: Vec<Field>, message: &str) -> Vec<FormQuestion> {
+    let mut fields = fields.into_iter().peekable();
+    let mut questions = Vec::new();
+    while let Some(main) = fields.next() {
+        let q = &main.question;
+        let other = fields.next_if(|field| {
+            let other = &field.question;
+            !q.required
+                && !q.options.is_empty()
+                && !other.required
+                && other.allow_free_text
+                && other.id.strip_suffix("_other") == Some(q.id.as_str())
+                && other
+                    .prompt
+                    .strip_prefix("Other\nOptional free-form answer to: ")
+                    == Some(q.prompt.as_str())
+        });
+        questions.push(FormQuestion { main, other });
+    }
+    let generic = message == "The agent has a question."
+        || message == format!("The agent has {} questions.", questions.len());
+    if !generic && !message.is_empty() {
+        for field in &mut questions {
+            let prompt = &mut field.main.question.prompt;
+            *prompt = format!("{message}\n{prompt}");
+        }
+    }
+    questions
+}
+
+impl FormQuestion {
+    fn display(&self) -> Question {
+        let mut question = self.main.question.clone();
+        question.allow_free_text |= self.other.is_some();
+        question
+    }
+
+    fn encode(
+        &self,
+        mut answer: QuestionAnswer,
+        content: &mut BTreeMap<String, ElicitationContentValue>,
+    ) -> Result<(), AdapterError> {
+        if let Some(other) = &self.other
+            && let Some(text) = answer.free_text.take()
+        {
+            if !self.main.question.multiple && !answer.selected_option_ids.is_empty() {
+                return Err(invalid_answer("Select one value or enter an alternative"));
+            }
+            let input = QuestionAnswer {
+                question_id: other.question.id.clone(),
+                selected_option_ids: Vec::new(),
+                free_text: Some(text),
+            };
+            if let Some(value) = other.value(input)? {
+                content.insert(other.question.id.clone(), value);
+            }
+        }
+        if let Some(value) = self.main.value(answer)? {
+            content.insert(self.main.question.id.clone(), value);
+        }
+        Ok(())
+    }
 }
 
 struct Field {
@@ -342,7 +413,6 @@ impl Field {
         id: String,
         schema: ElicitationPropertySchema,
         required: &[String],
-        message: &str,
     ) -> Result<Self, AdapterError> {
         let (title, description, options, multiple, allow_free_text, min, max) = match schema {
             ElicitationPropertySchema::String(s) if s.pattern.is_none() && s.format.is_none() => {
@@ -392,9 +462,6 @@ impl Field {
         if let Some(description) = description {
             prompt.push_str("\n");
             prompt.push_str(&description);
-        }
-        if !message.is_empty() {
-            prompt = format!("{message}\n{prompt}");
         }
         Ok(Self {
             question: Question {
@@ -509,4 +576,85 @@ pub(in crate::conversation) fn answer_was_not_written(error: &AdapterError) -> b
         error.code.as_str(),
         "invalid_answer" | "request_not_pending" | "stale_generation" | "wrong_identity"
     )
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    fn field(id: &str, schema: Value) -> Field {
+        Field::new(id.into(), serde_json::from_value(schema).unwrap(), &[]).unwrap()
+    }
+
+    #[test]
+    fn native_other_input_shares_one_page_but_keeps_wire_ids_and_validation() {
+        let questions = form_questions(
+            vec![
+                field(
+                    "q1",
+                    json!({"type":"array","title":"带什么","items":{"type":"string","enum":["水","帽子"]}}),
+                ),
+                field(
+                    "q1_other",
+                    json!({"type":"string","title":"Other","description":"Optional free-form answer to: 带什么","maxLength":2}),
+                ),
+                field(
+                    "q2",
+                    json!({"type":"string","title":"去哪","enum":["书店","公园"]}),
+                ),
+                field(
+                    "q2_other",
+                    json!({"type":"string","title":"Other","description":"Optional free-form answer to: 去哪"}),
+                ),
+            ],
+            "The agent has 2 questions.",
+        );
+        assert_eq!(questions.len(), 2);
+        let first = questions[0].display();
+        assert_eq!(first.prompt, "带什么");
+        assert!(first.multiple && first.allow_free_text);
+        let answer = |id: &str, options: &[&str], text: &str| QuestionAnswer {
+            question_id: id.into(),
+            selected_option_ids: options.iter().map(|v| v.to_string()).collect(),
+            free_text: Some(text.into()),
+        };
+        let mut content = BTreeMap::new();
+        assert!(
+            questions[0]
+                .encode(answer("q1", &[], "超出长度"), &mut content)
+                .is_err()
+        );
+        assert!(
+            questions[1]
+                .encode(answer("q2", &["书店"], "其他"), &mut content)
+                .is_err()
+        );
+        questions[0]
+            .encode(answer("q1", &["水", "帽子"], "帐篷"), &mut content)
+            .unwrap();
+        questions[1]
+            .encode(answer("q2", &[], "蓝湾码头"), &mut content)
+            .unwrap();
+        assert_eq!(
+            json!(content),
+            json!({"q1":["水","帽子"],"q1_other":"帐篷","q2_other":"蓝湾码头"})
+        );
+    }
+
+    #[test]
+    fn unrelated_text_even_with_other_suffix_keeps_its_own_page() {
+        let questions = form_questions(
+            vec![
+                field(
+                    "q1",
+                    json!({"type":"string","title":"地点","enum":["书店","公园"]}),
+                ),
+                field("q1_other", json!({"type":"string","title":"集合时间"})),
+            ],
+            "出游",
+        );
+        assert_eq!(questions.len(), 2);
+        assert!(!questions[0].display().allow_free_text);
+        assert_eq!(questions[1].display().prompt, "出游\n集合时间");
+    }
 }

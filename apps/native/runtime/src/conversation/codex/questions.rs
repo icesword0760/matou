@@ -392,7 +392,7 @@ fn select_options(schema: &Value, titled: &str) -> Result<Vec<QuestionOption>, A
     Ok(options)
 }
 
-fn checked_values<'a>(
+pub(super) fn checked_values<'a>(
     question: &Question,
     answer: &'a QuestionAnswer,
 ) -> Result<Vec<&'a str>, AdapterError> {

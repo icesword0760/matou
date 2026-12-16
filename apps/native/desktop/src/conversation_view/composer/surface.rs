@@ -458,6 +458,45 @@ impl ConversationView {
                     .child(Icon::new(IconName::ChevronDown).with_size(px(12.)).text_color(rgba(style.caption)))));
         Some(content)
     }
+    pub(crate) fn hud_permission(
+        &self, hud: &serde_json::Value,
+    ) -> Option<(String, String)> {
+        let control = self.composer.catalog.as_ref().map(|catalog| &catalog.control);
+        if let Some(control) = control && let Some(value) = &control.permission {
+            return Some((self.permission_caption(value).to_owned(),
+                control.permission_detail.clone().unwrap_or_else(|| value.clone())));
+        }
+        let provider = self.provider?.id();
+        if let Ok(fact) = serde_json::from_value(hud["conversationPermission"].clone()) {
+            return permission_labels(provider, fact, self.strip_locale);
+        }
+        let (label, detail) = permission_labels(provider,
+            serde_json::from_value(hud["startupPermission"].clone()).ok()?, self.strip_locale)?;
+        let prefix = self.strip_locale.text("启动时", "At launch");
+        Some((format!("{prefix} · {label}"), format!("{prefix} · {detail}")))
+    }
+
+    // Resolve on click, so an old HUD cannot act on a new menu generation.
+    pub(crate) fn hud_setting_available(&self, permission: bool) -> bool {
+        self.hud_setting(permission).is_some()
+    }
+
+    fn hud_setting(&self, permission: bool) -> Option<Key> {
+        let catalog = self.composer.catalog.as_ref()?;
+        let kind = if permission { Kind::Permission } else { Kind::Model };
+        if self.locked() || self.question_pinned() || self.history_open
+            || catalog.status != Status::Ready { return None; }
+        let i = catalog.entries.iter()
+            .position(|e| e.kind == kind && !e.exact_only && e.disabled.is_none())?;
+        Some(self.composer.key(i))
+    }
+
+    pub(crate) fn open_hud_setting(&mut self, permission: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.hud_setting(permission) {
+            self.choose(key, false, window, cx);
+        }
+    }
+
     pub fn confirmed_model(&self) -> Option<&str> {
         self.composer.catalog.as_ref()?.control.confirmed_model.as_deref()
     }

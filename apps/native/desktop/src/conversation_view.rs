@@ -577,7 +577,7 @@ impl ConversationView {
 
     pub(super) fn handle_worker_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
         match event {
-            WorkerEvent::Facts(_) | WorkerEvent::SentImages(..) => {}
+            WorkerEvent::Facts(..) | WorkerEvent::SentImages(..) => {}
             WorkerEvent::Envelope(envelope) => self.apply(envelope, cx),
             WorkerEvent::State(state) => self.set_engine(state, cx),
             WorkerEvent::Receipt(receipt) => {
@@ -1445,10 +1445,15 @@ impl ConversationView {
             TimelineKind::Question { state, .. } => {
                 let Some(reply) = self.request_controls.get(&item.id)
                     .and_then(|controls| controls.reply.as_ref())
-                    .filter(|_| *state == RequestState::Acknowledged) else {
+                    .filter(|_| matches!(state, RequestState::Acknowledged | RequestState::DeliveryUnknown)) else {
                     return div().h_0();
                 };
+                // Some transports (including DSH) deliver the user's selection
+                // without an acknowledgement. Keep their local answer visible.
                 self.question_reply(column, style, item_key, reply, window, cx)
+                    .when(*state == RequestState::DeliveryUnknown, |row| row.child(
+                        div().text_size(px(11.)).text_color(rgba(style.tertiary))
+                            .child(self.strip_locale.text("送达未确认", "Delivery unconfirmed"))))
             }
             TimelineKind::Approval { .. } => column.children(
                 conversation_cards::render_approval(self, &item.id, window, cx),

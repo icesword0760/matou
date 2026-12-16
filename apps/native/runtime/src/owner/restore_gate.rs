@@ -252,7 +252,8 @@ impl ConversationCard {
                 continue;
             }
             match event {
-                Event::Facts(facts) => {
+                Event::Facts(facts, rollout) => {
+                    if let Some(hud) = &mut self.hud { hud.rollout = rollout; }
                     self.gate.current = Some(self.gate.launch.snapshot(&self.spec.cwd, facts))
                 }
                 Event::Envelope(ref envelope)

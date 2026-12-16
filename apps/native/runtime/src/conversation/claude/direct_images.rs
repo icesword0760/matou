@@ -57,7 +57,7 @@ impl ClaudeAdapter {
 
     pub(super) fn arm_images(&mut self, reply: &Value) {
         if self.launch.inherit_env
-            || self._subscriptions.as_ref().is_some_and(|lease| !lease.targets.is_empty())
+            || self._subscriptions.is_some()
             || Self::direct_token(&self.launch).is_none()
             || reply["account"]
                 != json!({"tokenSource":"ANTHROPIC_AUTH_TOKEN","apiProvider":"firstParty"})

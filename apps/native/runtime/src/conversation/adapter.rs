@@ -64,6 +64,8 @@ pub trait Adapter: Send {
         Err(AdapterError::unsupported("refresh_model_options"))
     }
     fn restore_facts(&self) -> Option<super::restore::RestoreFacts> { None }
+    /// Runtime-only path from the owning thread handshake. Never sent to the desktop.
+    fn codex_rollout(&self) -> Option<&std::path::Path> { None }
     fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
         None
     }

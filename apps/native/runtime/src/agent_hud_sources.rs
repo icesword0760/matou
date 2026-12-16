@@ -55,10 +55,10 @@ fn add_json_hooks(hooks: &mut BTreeSet<String>, config: &Value) {
     }
 }
 
-pub(crate) fn codex_config(root: Option<&Path>) -> (ConfigCounts, Vec<String>, Vec<String>) {
+pub(crate) fn codex_config(root: Option<&Path>, terminal_hooks: bool) -> (ConfigCounts, Vec<String>, Vec<String>) {
     let mut mcp = BTreeSet::new();
     let mut hooks: BTreeSet<_> = codex_events::EVENTS
-        .into_iter()
+        .into_iter().filter(|_| terminal_hooks)
         .map(|(name, _)| name.to_owned())
         .collect();
     if let Some(root) = root {
@@ -430,7 +430,7 @@ skip = true
             root.path().join("hooks.json"),
             r#"{"hooks":{"PostToolUse":[],"SubagentStop":[]}}"#,
         )?;
-        let (counts, events, mcp_names) = codex_config(Some(root.path()));
+        let (counts, events, mcp_names) = codex_config(Some(root.path()), true);
         assert_eq!(counts.mcps, 2);
         assert_eq!(mcp_names, ["one.with.dots", "second"]);
         assert_eq!(counts.hooks, codex_events::EVENTS.len() + 2);

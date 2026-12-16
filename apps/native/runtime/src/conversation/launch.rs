@@ -21,7 +21,7 @@ use crate::{
     conversation::{AdapterError, ProviderId},
     dsh_launch::{self, DshLaunchInput},
     host,
-    subscription_service::SessionSubscriptions,
+    claude_request_gateway::{Gateway, ProxyEnvironment},
 };
 
 use super::{
@@ -41,21 +41,15 @@ pub struct ConversationLaunchInput {
     pub identity: Option<String>,
     pub environment: BTreeMap<OsString, OsString>,
     pub(crate) subscriptions: Option<Arc<crate::subscription_service::SubscriptionService>>,
+    pub(crate) blocked_gateway_families: Arc<std::sync::atomic::AtomicU8>,
     pub antigravity_home: Option<PathBuf>,
     pub dsh_session_root: Option<PathBuf>,
 }
 
 /// Opaque holder for the managed Claude account-router lease.
-pub struct ClaudeSubscriptionLease(SessionSubscriptions);
-
-impl ClaudeSubscriptionLease {
-    fn new(subscriptions: SessionSubscriptions) -> Self {
-        Self(subscriptions)
-    }
-
-    fn into_inner(self) -> SessionSubscriptions {
-        self.0
-    }
+pub struct ClaudeSubscriptionLease {
+    pub(crate) gateway: Arc<Gateway>,
+    pub(crate) provider_id: String,
 }
 
 impl ConversationLaunchInput {
@@ -72,6 +66,7 @@ impl ConversationLaunchInput {
             identity: None,
             environment: std::env::vars_os().collect(),
             subscriptions: None,
+            blocked_gateway_families: Arc::default(),
             antigravity_home: None,
             dsh_session_root: None,
         }
@@ -312,17 +307,42 @@ fn prepare_claude(
         24,
     )
     .map_err(|error| classify_provider_error("Claude", error))?;
-    let prepared = match input.subscriptions {
+    let mut prepared = match input.subscriptions {
         Some(service) => service
             .prepare_session(launch, &preferences)
             .map_err(|error| classify_provider_error("Claude", error))?,
         None => launch.into(),
     };
+    // Keep the same per-run transport and account binding as terminal Claude.
+    // A subscription launch on its own contains no usable upstream endpoint.
+    let subscriptions = if let Some(routes) = prepared.subscriptions.filter(|s| !s.targets.is_empty()) {
+        let plan = &mut prepared.launch;
+        let projection = Arc::new(plan.gateway.take().ok_or_else(||
+            error("provider_unavailable", "订阅会话缺少服务配置", false))?);
+        let locale = matou_native_core::sessions::current_interface_locale(
+            matou_native_core::sessions::read_locale_preference(&input.data_root),
+        );
+        let listener = Gateway::start_with_context(
+            projection.clone(),
+            plan.gateway_refresh.take().map(|refresh| (refresh, input.data_root.clone())),
+            None, Some(routes), input.blocked_gateway_families, locale,
+            ProxyEnvironment::capture(&plan.launch.inherited_env, &plan.launch.env),
+        ).map_err(|source| classify_provider_error("Claude", source))?;
+        projection.project_environment(&mut plan.launch, listener.base_url());
+        // Only process-local environment carries the private endpoint.
+        if let Some(mut settings) = plan.subscription_settings.take() {
+            if let Some(obj) = settings.as_object_mut() { obj.remove("env"); }
+            plan.launch.argv.extend(["--settings".into(), settings.to_string()]);
+        }
+        Some(ClaudeSubscriptionLease {
+            gateway: Arc::new(listener), provider_id: plan.provider_config_id.clone(),
+        })
+    } else {
+        None
+    };
     let mut args = prepared.launch.launch.argv;
     remove_resume_args(&mut args);
-    // The host attaches an empty lease even on direct, non-subscription cards.
-    let direct = !inherited_endpoint
-        && prepared.subscriptions.as_ref().is_none_or(|lease| lease.targets.is_empty())
+    let direct = !inherited_endpoint && subscriptions.is_none()
         && prepared.launch.gateway.is_none() && prepared.launch.subscription_settings.is_none()
         && prepared.launch.model == crate::host::provider_model_discovery::FLASH;
     let mut launch = ClaudeLaunch {
@@ -338,7 +358,7 @@ fn prepare_claude(
     }
     Ok(ConversationLaunchPlan::Claude {
         launch,
-        subscriptions: prepared.subscriptions.map(ClaudeSubscriptionLease::new),
+        subscriptions,
         resume_id,
         reserved_id: None,
     })
@@ -577,7 +597,7 @@ pub fn adapter(
         } => Box::new(ClaudeAdapter::new_with_subscriptions(
             launch,
             spec,
-            subscriptions.map(ClaudeSubscriptionLease::into_inner),
+            subscriptions,
         ).with_reservation(reserved_id)),
         ConversationLaunchPlan::Codex { launch, .. } => Box::new(CodexAdapter::new(launch, spec)),
         ConversationLaunchPlan::Antigravity { agent, environment, .. } => {

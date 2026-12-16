@@ -21874,7 +21874,9 @@ impl Workspace {
             if show_count { count_width } else { 0. },
             compact,
         );
-        let chip = session.and_then(|id| self.permission_chip_for(id));
+        let conversation_id = session.filter(|id| self.conversation.mode(id) == ConversationMode::Conversation);
+        let conversation = conversation_id.and_then(|id| self.conversation.visible_view(id));
+        let chip = session.filter(|_| conversation_id.is_none()).and_then(|id| self.permission_chip_for(id));
         let menu_open =
             self.permission_menu_open(window) && chip.as_ref().is_some_and(|chip| !chip.disabled);
         let font_size = px(if compact { 10. } else { 10.5 });
@@ -22186,7 +22188,25 @@ impl Workspace {
             );
         }
         if let Some(fields) = fields.as_ref() {
-            if chip.is_none() && !fields.is_shell {
+            if let Some(view) = conversation
+                && let Some((label, detail)) = view.read(cx).hud_permission(live)
+            {
+                let title: SharedString = format!("{label} · {detail}").into();
+                let enabled = view.read(cx).hud_setting_available(true);
+                let view = view.clone();
+                primary.set(
+                    FooterSlot::Permission,
+                    div().id("footer-conversation-permission")
+                        .flex_none().px(px(6.)).font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(palette.model))
+                        .children(footer_bounds_probe("permission"))
+                        .child(footer_text("permission", label))
+                        .tooltip(move |_, cx| cx.new(|_| CardTooltip(title.clone())).into())
+                        .when(enabled, |button| button.cursor_pointer().on_click(move |_, window, cx| {
+                            view.update(cx, |view, cx| view.open_hud_setting(true, window, cx));
+                        })),
+                );
+            } else if conversation_id.is_none() && chip.is_none() && !fields.is_shell {
                 let permission = if fields.mode == "dsh" {
                     trimmed_graph_text(&live["providerPermissionLabel"])
                         .or_else(|| trimmed_graph_text(&fields.node["providerPermissionLabel"]))
@@ -22229,14 +22249,16 @@ impl Workspace {
                     );
                 }
             }
-            let confirmed = session
-                .filter(|id| self.conversation.mode(id) == ConversationMode::Conversation)
-                .and_then(|id| self.conversation.visible_view(id))
+            let confirmed = conversation
                 .and_then(|view| view.read(cx).confirmed_model())
                 .filter(|name| !name.is_empty());
-            if let Some(name) = confirmed.or(fields.name.as_deref()).filter(|name| !name.is_empty()) {
-                let full_label = confirmed.map(|s| SharedString::from(s.to_owned()))
-                    .or_else(|| fields.live_hud.as_ref().and_then(|hud| hud.full_model_label()))
+            // The live HUD resolves subscription and model aliases. The menu
+            // reports a wire ID and is only a fallback before the first poll.
+            let name = fields.live_hud.as_ref().and(fields.name.as_deref())
+                .or(confirmed).or(fields.name.as_deref());
+            if let Some(name) = name.filter(|name| !name.is_empty()) {
+                let full_label = fields.live_hud.as_ref().and_then(|hud| hud.full_model_label())
+                    .or_else(|| confirmed.map(|s| SharedString::from(s.to_owned())))
                     .or_else(|| fields.codex.as_ref().and_then(|hud| hud.full_model_label()))
                     .or_else(|| {
                         (!fields.is_shell)
@@ -22257,7 +22279,10 @@ impl Workspace {
                         } else {
                             palette.model
                         }),
-                    ),
+                    ).when_some(conversation.filter(|v| v.read(cx).hud_setting_available(false)).cloned(),
+                        |button, view| button.cursor_pointer().on_click(move |_, window, cx| {
+                            view.update(cx, |view, cx| view.open_hud_setting(false, window, cx));
+                        })),
                 );
             }
             let context = fields

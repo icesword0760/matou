@@ -312,7 +312,7 @@ impl CodexHud {
 }
 
 pub(super) fn supports_details(mode: &str) -> bool {
-    matches!(mode, "claude-code" | "antigravity" | "codex")
+    matches!(mode, "claude-code" | "antigravity" | "codex" | "dsh")
 }
 
 fn strip_trailing_effort_label(model: &str) -> &str {

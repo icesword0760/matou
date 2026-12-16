@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 default = ["conversation-fake"]
 conversation-fake = []
+# Opt in only for an independent, signed conversation acceptance build.
+composer-preview = []
 
 [dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }

@@ -13,6 +13,7 @@ use std::{
 use crate::conversation::restore;
 use crate::protocol::{RestoreReason, RestoreStatus};
 mod restore_gate;
+mod conversation_hud;
 mod dsh_switch;
 mod antigravity_switch;
 use crate::conversation::antigravity::handoff as ag_handoff;
@@ -1093,6 +1094,7 @@ fn conversation_failure_kind(error: &anyhow::Error) -> &'static str {
 }
 
 struct ConversationCard {
+    hud: Option<conversation_hud::ConversationHud>,
     worker: ConversationWorkerHandle,
     events: mpsc::Receiver<ConversationWorkerEvent>,
     spec: ConversationStartSpec,
@@ -1429,6 +1431,7 @@ impl ConversationCard {
             materials: materials::Tray::restored(record.reattach_materials),
             pending: None,
             deliveries: VecDeque::new(),
+            hud: None,
             history_path: Some(history_path),
             demo_sender,
             demo_calls,
@@ -1488,6 +1491,7 @@ impl ConversationCard {
             None
         };
         let replay_expected = resume.clone();
+        let hud = Some(conversation_hud::ConversationHud::new(&spec, &plan));
         let launch = restore::Launch::capture(&plan, &spec.cwd);
         let (mut adapter, managed_codex) = match (plan, managed_root) {
             (conversation::launch::ConversationLaunchPlan::Codex { .. }, None) if listener.is_some() => {
@@ -1534,6 +1538,7 @@ impl ConversationCard {
                 .filter(|binding| binding.resumable)
                 .map(|binding| binding.provider_session_id.clone()),
             launch_metadata,
+            hud,
             gate: RestoreGate { managed_codex, launch, ..Default::default() },
             conversation_run_id: None,
             binding_recorded: false,
@@ -1768,7 +1773,8 @@ impl ConversationCard {
                         }));
                     }
                 }
-                ConversationWorkerEvent::Facts(facts) => {
+                ConversationWorkerEvent::Facts(facts, rollout) => {
+                    if let Some(hud) = &mut self.hud { hud.rollout = rollout; }
                     self.gate.current = Some(self.gate.launch.snapshot(&self.spec.cwd, facts));
                 }
                 ConversationWorkerEvent::Envelope(envelope) => {
@@ -1779,6 +1785,15 @@ impl ConversationCard {
                         | conversation::ConversationEvent::QuestionRequested { .. })
                     {
                         self.submitted = true;
+                    }
+                    if let Some(hud) = &mut self.hud
+                        && self.spec.card_id == envelope.meta.card_id
+                        && self.spec.provider == envelope.meta.provider
+                        && (matches!(envelope.event, conversation::ConversationEvent::Ready)
+                            || (self.identity.as_ref() == Some(&envelope.meta.session_id)
+                                && self.worker_generation == envelope.meta.generation))
+                    {
+                        hud.observe(&envelope.event, &envelope.meta.session_id);
                     }
                     self.composer.observe(&envelope);
                     if matches!(envelope.event, conversation::ConversationEvent::Ready) {
@@ -3080,6 +3095,7 @@ impl ShellOwner {
                         binding: binding.as_ref().map(copy_binding),
                         environment: self.launch_environment(),
                         subscriptions: self.subscriptions.clone(),
+                        blocked_gateway_families: Arc::clone(&self.blocked_gateway_families),
                         antigravity_home: self.antigravity_home.clone(),
                         dsh_session_root: self.dsh_session_root.clone(),
                     })?,
@@ -4521,6 +4537,9 @@ impl ShellOwner {
     }
 
     pub(crate) fn agent_hud(&mut self, session_id: &str, data_root: &Path) -> Result<Value> {
+        if let Some(card) = self.conversation_cards.get_mut(session_id) {
+            return Ok(card.conversation_hud(data_root).unwrap_or(Value::Null));
+        }
         let saved_noise_bytes = self
             .hook_server
             .as_ref()
@@ -4553,82 +4572,11 @@ impl ShellOwner {
                 .filter(|cwd| Path::new(cwd).is_absolute())
                 .unwrap_or(&shell.cwd),
         );
-        let head = git_cwd.as_deref().and_then(git_repo::current_head);
-        let mut dirty = false;
-        if let Some(cwd) = git_cwd.as_ref().filter(|_| head.is_some()) {
-            let previous = hook.git_status.as_ref().filter(|(path, _, _)| path == cwd);
-            if let Some((_, _, cached)) =
-                previous.filter(|(_, at, _)| at.elapsed() < Duration::from_secs(2))
-            {
-                dirty = *cached;
-            } else {
-                dirty =
-                    git_repo::is_dirty(cwd).unwrap_or(previous.is_some_and(|(_, _, dirty)| *dirty));
-                hook.git_status = Some((cwd.clone(), Instant::now(), dirty));
-            }
-        } else {
-            hook.git_status = None;
-        }
-        if hook
-            .hud_config
-            .as_ref()
-            .is_none_or(|(path, at, _)| path != &cwd || at.elapsed() >= Duration::from_secs(2))
-        {
-            let legacy = match hook.profile {
-                LaunchProfile::ClaudeCode => {
-                    let config = hook
-                        .claude_projects
-                        .as_deref()
-                        .and_then(Path::parent)
-                        .map(|config| crate::provider_hook::claude_config_counts(&cwd, config));
-                    if let Some(config) = &config {
-                        let count = |key: &str| config[key].as_u64().unwrap_or_default() as usize;
-                        let hook_names = config["hookNames"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect();
-                        let mcp_names = config["mcpServerNames"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .map(str::to_owned)
-                            .collect();
-                        hook.hud.set_config(
-                            ConfigCounts {
-                                mcps: count("mcps"),
-                                hooks: count("hooks"),
-                                claude_md: count("claudeMd"),
-                                rules: count("rules"),
-                            },
-                            hook_names,
-                            mcp_names,
-                        );
-                    }
-                    config.unwrap_or_default()
-                }
-                LaunchProfile::Codex => {
-                    let (counts, events, mcp_names) = agent_hud_sources::codex_config(
-                        hook.codex.as_ref().and_then(|codex| codex.home()),
-                    );
-                    hook.hud.set_config(counts, events, mcp_names);
-                    Value::Null
-                }
-                LaunchProfile::Antigravity => {
-                    let (counts, events, mcp_names) =
-                        agent_hud_sources::antigravity_config(&hook.antigravity_config);
-                    hook.hud.set_config(counts, events, mcp_names);
-                    Value::Null
-                }
-                _ => Value::Null,
-            };
-            hook.hud_config = Some((cwd, Instant::now(), legacy));
-        }
+        refresh_hud_config(
+            &mut hook.hud, &mut hook.hud_config, hook.profile, cwd,
+            hook.claude_projects.as_deref(), hook.codex.as_ref().and_then(|c| c.home()),
+            &hook.antigravity_config, true,
+        );
         if let Some((root, reader)) = &mut hook.external_agents {
             hook.hud.set_external_agents(reader.read(root, time));
         }
@@ -4675,21 +4623,8 @@ impl ShellOwner {
                         .as_ref()
                         .is_some_and(|resume| resume.binding_id.is_some()))
         );
-        let (branch, detached_head) = match head {
-            Some(Head::Branch(branch)) => (Some(branch), None),
-            Some(Head::Detached(revision)) => (None, Some(revision)),
-            None => (None, None),
-        };
-        hud["gitCwd"] = json!(git_cwd);
-        hud["gitBranch"] = json!(branch);
-        hud["gitDetachedHead"] = json!(detached_head);
-        hud["gitDirty"] = json!(dirty);
-        if let Some((_, _, config)) = &hook.hud_config
-            && let Some(config) = config.as_object()
-        {
-            hud["hookNames"] = config.get("hookNames").cloned().unwrap_or_default();
-            hud["configCounts"] = json!(config);
-        }
+        project_hud_git(&mut hud, git_cwd, &mut hook.git_status);
+        project_hud_config(&mut hud, &hook.hud_config);
         if let Some(codex) = &hook.codex {
             let transcript =
                 codex.hud_projection(|value| safe_hook_text(value, &hook.secrets).is_some());
@@ -4815,9 +4750,13 @@ impl ShellOwner {
 
     pub(crate) fn warm_session_cache(
         &mut self,
+        data_root: &Path,
         session_id: &str,
         complete: impl FnOnce(String, Result<WarmCacheOutcome>) + Send + 'static,
     ) -> Result<()> {
+        if let Some(card) = self.conversation_cards.get_mut(session_id) {
+            return card.warm_conversation_cache(data_root, complete);
+        }
         let shell = self
             .shells
             .get_mut(session_id)
@@ -4848,6 +4787,9 @@ impl ShellOwner {
     }
 
     pub(crate) fn finish_session_cache_warm(&mut self, session_id: &str, run_id: &str) -> bool {
+        if let Some(card) = self.conversation_cards.get(session_id) {
+            return card.conversation_run_id.as_deref() == Some(run_id) && card.hud_ready();
+        }
         let Some(shell) = self.shells.get_mut(session_id).filter(|shell| {
             shell.run_id == run_id && !shell.ended && !shell.retiring && !shell.worker.is_finished()
         }) else {
@@ -10431,16 +10373,17 @@ impl ShellOwner {
         if self.closing {
             return false;
         }
-        if let Some(reply) = self.codex_hud.poll()
-            && let Some(shell) = self.shells.get_mut(&reply.session).filter(|shell| {
-                !shell.ended
-                    && !shell.retiring
-                    && shell.run_id == reply.run
-                    && !shell.worker.is_finished()
-            })
-            && let Some(codex) = shell.hook.as_mut().and_then(|hook| hook.codex.as_mut())
-        {
-            codex.accept_hud(reply);
+        if let Some(reply) = self.codex_hud.poll() {
+            if let Some(codex) = self.conversation_cards.get_mut(&reply.session)
+                .filter(|card| card.conversation_run_id.as_ref() == Some(&reply.run))
+                .and_then(|card| card.hud.as_mut()?.codex.as_mut())
+            {
+                codex.accept_hud(reply);
+            } else if let Some(shell) = self.shells.get_mut(&reply.session).filter(|shell| {
+                !shell.ended && !shell.retiring && shell.run_id == reply.run && !shell.worker.is_finished()
+            }) && let Some(codex) = shell.hook.as_mut().and_then(|hook| hook.codex.as_mut()) {
+                codex.accept_hud(reply);
+            }
         }
         let now = Instant::now();
         let mut changed = false;
@@ -10489,6 +10432,17 @@ impl ShellOwner {
                         .is_none_or(|(earliest, _, _, _)| due < *earliest)
                 {
                     next = Some((due, session, &shell.run_id, codex));
+                }
+            }
+        }
+        if self.codex_hud.idle() {
+            for (session, card) in &mut self.conversation_cards {
+                if let Some(run) = card.conversation_run_id.as_ref()
+                    && let Some(codex) = card.hud.as_mut().and_then(|hud| hud.codex.as_mut())
+                    && let Some(due) = codex.hud_due().filter(|due| *due <= now)
+                    && next.as_ref().is_none_or(|(earliest, _, _, _)| due < *earliest)
+                {
+                    next = Some((due, session, run, codex));
                 }
             }
         }
@@ -11907,6 +11861,110 @@ fn os_arguments(argv: Vec<std::ffi::OsString>) -> Result<Vec<String>> {
                 .map_err(|_| anyhow::anyhow!("DSH argument is not UTF-8"))
         })
         .collect()
+}
+
+fn project_hud_git(hud: &mut Value, git_cwd: Option<PathBuf>, cache: &mut Option<(PathBuf, Instant, bool)>) {
+    let head = git_cwd.as_deref().and_then(git_repo::current_head);
+    let mut dirty = false;
+    if let Some(cwd) = git_cwd.as_ref().filter(|_| head.is_some()) {
+        let previous = cache.as_ref().filter(|(path, _, _)| path == cwd);
+        if let Some((_, _, cached)) =
+            previous.filter(|(_, at, _)| at.elapsed() < Duration::from_secs(2))
+        {
+            dirty = *cached;
+        } else {
+            dirty =
+                git_repo::is_dirty(cwd).unwrap_or(previous.is_some_and(|(_, _, dirty)| *dirty));
+            *cache = Some((cwd.clone(), Instant::now(), dirty));
+        }
+    } else {
+        *cache = None;
+    }
+    let (branch, detached_head) = match head {
+        Some(Head::Branch(branch)) => (Some(branch), None),
+        Some(Head::Detached(revision)) => (None, Some(revision)),
+        None => (None, None),
+    };
+    hud["gitCwd"] = json!(git_cwd);
+    hud["gitBranch"] = json!(branch);
+    hud["gitDetachedHead"] = json!(detached_head);
+    hud["gitDirty"] = json!(dirty);
+}
+
+fn project_hud_config(hud: &mut Value, cache: &Option<(PathBuf, Instant, Value)>) {
+    if let Some((_, _, config)) = cache && let Some(config) = config.as_object() {
+        hud["hookNames"] = config.get("hookNames").cloned().unwrap_or_default();
+        hud["configCounts"] = json!(config);
+    }
+}
+
+fn refresh_hud_config(
+    projection: &mut AgentHudProjection,
+    cache: &mut Option<(PathBuf, Instant, Value)>,
+    profile: LaunchProfile,
+    cwd: PathBuf,
+    claude_projects: Option<&Path>,
+    codex_home: Option<&Path>,
+    antigravity_config: &[PathBuf],
+    include_terminal_hooks: bool,
+) {
+    if cache
+        .as_ref()
+        .is_none_or(|(path, at, _)| path != &cwd || at.elapsed() >= Duration::from_secs(2))
+    {
+        let legacy = match profile {
+            LaunchProfile::ClaudeCode => {
+                let config = claude_projects
+                    .and_then(Path::parent)
+                    .map(|config| crate::provider_hook::claude_config_counts(&cwd, config));
+                if let Some(config) = &config {
+                    let count = |key: &str| config[key].as_u64().unwrap_or_default() as usize;
+                    let hook_names = config["hookNames"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    let mcp_names = config["mcpServerNames"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    projection.set_config(
+                        ConfigCounts {
+                            mcps: count("mcps"),
+                            hooks: count("hooks"),
+                            claude_md: count("claudeMd"),
+                            rules: count("rules"),
+                        },
+                        hook_names,
+                        mcp_names,
+                    );
+                }
+                config.unwrap_or_default()
+            }
+            LaunchProfile::Codex => {
+                let (counts, events, mcp_names) = agent_hud_sources::codex_config(
+                    codex_home, include_terminal_hooks,
+                );
+                projection.set_config(counts, events, mcp_names);
+                Value::Null
+            }
+            LaunchProfile::Antigravity => {
+                let (counts, events, mcp_names) =
+                    agent_hud_sources::antigravity_config(antigravity_config);
+                projection.set_config(counts, events, mcp_names);
+                Value::Null
+            }
+            _ => Value::Null,
+        };
+        *cache = Some((cwd, Instant::now(), legacy));
+    }
 }
 
 fn read_hud_transcript(root: &Path, transcript: &Path) -> Option<Vec<Value>> {

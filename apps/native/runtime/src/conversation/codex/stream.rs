@@ -349,6 +349,9 @@ impl Stream {
                     });
                 }
             }
+            "agentMessage" if completed && let Some(event) = super::async_questions::event(item) => {
+                events.push(event);
+            }
             "userMessage" | "agentMessage" | "plan" => {
                 if completed {
                     let (role, text) = if kind != "userMessage" {

@@ -6226,7 +6226,7 @@ fn run_writable_domain(
                 let request = *request_id;
                 let session = session_id.clone();
                 let completed = warm_completed.clone();
-                if let Err(error) = owner.warm_session_cache(session_id, move |run, result| {
+                if let Err(error) = owner.warm_session_cache(&data_root, session_id, move |run, result| {
                     let _ = completed.send((request, session, run, result));
                 }) {
                     let reply = wiring_result("warmSessionCacheResult", request, Err(error));

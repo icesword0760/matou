@@ -20,7 +20,7 @@ use super::{
     protocol::{ClaudeInbound, ClaudeOutbound, decode_line},
     turn::{ClaudeStream, tool_results},
 };
-use crate::subscription_service::SessionSubscriptions;
+use crate::conversation::launch::ClaudeSubscriptionLease;
 use super::super::history::{ReplaySource, ResumeHistory};
 
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
@@ -53,7 +53,7 @@ pub struct ClaudeAdapter {
     launch: ClaudeLaunch,
     // A managed Claude launch may hold account-router leases. Keep them alive
     // for the complete adapter lifetime instead of dropping them after spawn.
-    _subscriptions: Option<SessionSubscriptions>,
+    _subscriptions: Option<ClaudeSubscriptionLease>,
     spec: StartSpec,
     shutdown_signal: crate::conversation::ShutdownSignal,
     startup_timeout: Duration,
@@ -113,7 +113,7 @@ impl ClaudeAdapter {
     pub(crate) fn new_with_subscriptions(
         launch: ClaudeLaunch,
         spec: StartSpec,
-        subscriptions: Option<SessionSubscriptions>,
+        subscriptions: Option<ClaudeSubscriptionLease>,
     ) -> Self {
         Self {
             launch,

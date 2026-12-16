@@ -62,6 +62,7 @@ pub struct CodexAdapter {
     process: Option<AppServer>,
     next_rpc: i64,
     session_id: Option<String>,
+    rollout: Option<std::path::PathBuf>,
     generation: Option<u64>,
     start_unconfirmed: bool,
     sandbox_probe: Option<RequestId>,
@@ -94,6 +95,7 @@ pub struct CodexAdapter {
     events: Vec<EventEnvelope>,
     stream: Stream,
     requests: Requests,
+    forms: super::async_questions::Forms,
     unmapped: VecDeque<CodexInbound>,
     terminal_error: Option<AdapterError>,
 }
@@ -124,6 +126,7 @@ impl CodexAdapter {
             process: None,
             next_rpc: 0,
             session_id: None,
+            rollout: None,
             generation: None,
             start_unconfirmed: false,
             sandbox_probe: None,
@@ -156,6 +159,7 @@ impl CodexAdapter {
             events: Vec::new(),
             stream: Stream::default(),
             requests: Requests::default(),
+            forms: Default::default(),
             unmapped: VecDeque::new(),
             terminal_error: None,
         }
@@ -272,7 +276,11 @@ impl CodexAdapter {
         self.write(&CodexOutbound::Notification {
             method: "initialized".into(),
         })?;
-        let params = self.thread_params(expected)?;
+        let mut params = self.thread_params(expected)?;
+        // A chat can answer native questions in default mode too. Scope this
+        // to our thread. Do not change the user's CLI config or switch to Plan.
+        params["config"]["features.default_mode_request_user_input"] = json!(true);
+        params["config"]["features.send_message_to_user_async"] = json!(true);
         let method = if expected.is_some() { "thread/resume" } else { "thread/start" };
         let mut reply = self.rpc(method, params, self.startup_timeout, "thread_timeout")?;
         let id = reply["thread"]["id"]
@@ -287,6 +295,7 @@ impl CodexAdapter {
             ));
         }
         self.observe_handshake(id, &reply)?;
+        self.rollout = reply["thread"]["path"].as_str().map(Into::into);
         self.permission = super::settings::permission_fact(&reply, "sandbox");
         self.facts = Some(crate::conversation::restore::RestoreFacts::codex(id.to_owned(), &reply, self.permission));
         self.settings.thread_model = reply["model"].as_str().map(str::to_owned);
@@ -947,6 +956,9 @@ impl CodexAdapter {
     fn emit(&mut self, event: ConversationEvent) -> Option<EventMeta> {
         self.sequence += 1;
         let meta = self.live_meta()?;
+        if self.forms.observe(&meta, &event) {
+            return None;
+        }
         self.events.push(EventEnvelope {
             meta: meta.clone(),
             event,
@@ -977,6 +989,10 @@ impl Adapter for CodexAdapter {
     }
     fn set_shutdown_signal(&mut self, signal: crate::conversation::ShutdownSignal) {
         self.shutdown_signal = signal;
+    }
+
+    fn codex_rollout(&self) -> Option<&std::path::Path> {
+        self.rollout.as_deref()
     }
 
     fn restore_facts(&self) -> Option<crate::conversation::restore::RestoreFacts> {
@@ -1302,6 +1318,28 @@ impl Adapter for CodexAdapter {
         request_id: &str,
         answers: Vec<QuestionAnswer>,
     ) -> Result<(), AdapterError> {
+        if super::async_questions::Forms::owns(request_id) {
+            // Prefer steering a still-running turn, otherwise start the follow-up.
+            // Never retry an ambiguous write, which could submit the answer twice.
+            self.drain_available()?;
+            let thread = self.thread()?.to_owned();
+            let text = self.forms.prepare(meta, request_id, &answers)?;
+            let input = json!([{"type":"text", "text":text, "text_elements":[]}]);
+            self.forms.expect_echo(&text);
+            let result = if self.stream.root.is_some() {
+                self.steer_turn(&thread, input).map(|_| ())
+            } else {
+                self.start_turn(&thread, input).map(|_| ())
+            };
+            if let Err(error) = &result
+                && matches!(error.code.as_str(), "rpc_rejected" | "unsupported" | "no_active_turn")
+            {
+                self.forms.reject(&text);
+                return Err(invalid_answer("Codex 暂时无法接收答案，请重试"));
+            }
+            self.forms.finish(meta, request_id)?;
+            return result;
+        }
         self.answer_request(meta, request_id, |prompt| match prompt {
             Prompt::Question(questions) => {
                 Ok((questions.answer(&answers)?, RequestOutcome::Answered))
@@ -1311,6 +1349,9 @@ impl Adapter for CodexAdapter {
     }
 
     fn cancel_question(&mut self, meta: &EventMeta, request_id: &str) -> Result<(), AdapterError> {
+        if super::async_questions::Forms::owns(request_id) {
+            return self.forms.finish(meta, request_id);
+        }
         self.answer_request(meta, request_id, |prompt| match prompt {
             Prompt::Question(questions) => Ok((questions.cancel()?, RequestOutcome::Cancelled)),
             _ => Err(invalid_answer("This Codex request is an approval")),
@@ -1467,6 +1508,7 @@ impl Adapter for CodexAdapter {
         self.skill_lease = None;
         self.stream = Stream::default();
         self.requests = Requests::default();
+        self.forms = Default::default();
         self.unmapped.clear();
         self.terminal_error = None;
         Ok(())
