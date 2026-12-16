@@ -22,10 +22,22 @@ pub struct ControlRequest {
     pub payload: Value,
 }
 
+pub(super) const PROMPT_GUARD: &str = "matou-check-prompt";
+pub(super) const EXPANSION_GUARD: &str = "matou-check-expansion";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClaudeOutbound {
     Initialize {
         request_id: String,
+    },
+    Command {
+        session_id: String,
+        uuid: String,
+        text: String,
+    },
+    UserBlocks {
+        session_id: String,
+        content: Value,
     },
     User {
         session_id: String,
@@ -104,8 +116,18 @@ pub fn decode_line(line: &[u8]) -> Result<Option<ClaudeInbound>, ProtocolError> 
 pub fn encode_line(frame: &ClaudeOutbound) -> Result<String, ProtocolError> {
     let value = match frame {
         ClaudeOutbound::Initialize { request_id } => {
-            request_frame(request_id, &json!({"subtype":"initialize","hooks":null}))
+            request_frame(request_id, &json!({
+                "subtype":"initialize",
+                "hooks":{
+                    "UserPromptSubmit":[{"hookCallbackIds":[PROMPT_GUARD],"onFailure":"block"}],
+                    "UserPromptExpansion":[{"hookCallbackIds":[EXPANSION_GUARD],"onFailure":"block"}]
+                }
+            }))
         }
+        ClaudeOutbound::Command { session_id, uuid, text } => json!({
+            "type":"user","uuid":uuid,"session_id":session_id,"parent_tool_use_id":null,
+            "message":{"role":"user","content":text}
+        }),
         ClaudeOutbound::Interrupt { request_id } => {
             request_frame(request_id, &json!({"subtype":"interrupt"}))
         }
@@ -113,6 +135,13 @@ pub fn encode_line(frame: &ClaudeOutbound) -> Result<String, ProtocolError> {
             request_id,
             request,
         } => request_frame(request_id, request),
+        ClaudeOutbound::UserBlocks {
+            session_id,
+            content,
+        } => json!({
+            "type":"user","message":{"role":"user","content":content},
+            "parent_tool_use_id":null,"session_id":session_id
+        }),
         ClaudeOutbound::User {
             session_id,
             content,

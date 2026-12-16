@@ -67,3 +67,50 @@ impl PermissionSettings {
         }
     }
 }
+
+pub(super) fn permission_fact(
+    settings: &Value,
+    field: &str,
+) -> Option<crate::protocol::PermissionFact> {
+    use crate::protocol::{ApprovalPolicy, PermissionFact, Reviewer, SandboxScope};
+    let policy = &settings[field];
+    let sandbox = match policy["type"].as_str()? {
+        "readOnly" => SandboxScope::ReadOnly,
+        "workspaceWrite" => {
+            let roots = policy["writableRoots"].as_array()?;
+            if roots.iter().any(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+                return None;
+            }
+            let exclude_env = policy["excludeTmpdirEnvVar"].as_bool()?;
+            let exclude_tmp = policy["excludeSlashTmp"].as_bool()?;
+            SandboxScope::Workspace {
+                extra_roots: !roots.is_empty(),
+                temp: !exclude_env || !exclude_tmp,
+            }
+        }
+        "dangerFullAccess" => SandboxScope::Unrestricted,
+        "externalSandbox" => SandboxScope::External,
+        _ => return None,
+    };
+    let approval = match settings["approvalPolicy"].as_str()? {
+        "on-request" => ApprovalPolicy::OnRequest,
+        "untrusted" => ApprovalPolicy::Untrusted,
+        "never" => ApprovalPolicy::Never,
+        _ => return None,
+    };
+    let reviewer = match settings["approvalsReviewer"].as_str()? {
+        "user" => Reviewer::User,
+        "auto_review" => Reviewer::AutoReview,
+        "guardian_subagent" => Reviewer::Guardian,
+        _ => return None,
+    };
+    let plan = match settings.get("collaborationMode") {
+        None | Some(Value::Null) => false,
+        Some(mode) => match mode["mode"].as_str()? {
+            "plan" => true,
+            "default" => false,
+            _ => return None,
+        },
+    };
+    Some(PermissionFact::Codex { sandbox, approval, reviewer, plan })
+}

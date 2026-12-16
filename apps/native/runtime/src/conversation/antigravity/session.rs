@@ -11,12 +11,32 @@ use crate::conversation::{
     MessageRole, StartSpec, ToolActivityMetadata, ToolStatus, TurnEndReason,
 };
 
-use super::protocol::{OpenKind, OpenedSession};
+use super::{journal, protocol::{OpenKind, OpenedSession}};
+
+// The CLI publishes executor and network failures as assistant chunks followed by
+// end_turn. A model can quote the same text. Only its journal distinguishes
+// these two cases, so never stream the unconfirmed diagnostic to the UI.
+fn executor_warning(chunk: &ContentChunk) -> bool {
+    let ContentBlock::Text(c) = &chunk.content else { return false };
+    c.text.starts_with("\n⚠ agent executor error:")
+        || c.text.trim().strip_prefix('⚠').is_some_and(|s| {
+            s.trim_start_matches('\u{fe0f}').trim_start()
+                == "There was a network issue connecting to the server, please try again."
+        })
+}
 
 pub(super) struct Session {
-    meta: EventMeta,
+    pub meta: EventMeta,
+    pub mode_selectable: bool,
+    pub settings: Option<super::config::Settings>,
+    pub source: String,
+    pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub config: Option<super::adapter::ConfigAttempt>,
     opening: Option<OpenKind>,
     turn: Option<String>,
+    prompt_started: u64,
+    retry_watch: Option<journal::RetryWatch>,
+    context_usage: Option<(u64, u64)>,
     next_turn: u64,
     next_item: u64,
     message: Option<Message>,
@@ -24,7 +44,13 @@ pub(super) struct Session {
     history: History,
     replay_prefix: Option<usize>,
     pub commands: Vec<CommandDescriptor>,
+    pub discovery: std::sync::Arc<crate::protocol::Discovery>,
     pub prompt_pending: bool,
+    pub(super) usage_query: Option<super::adapter::usage::Query>,
+    pub(super) skills: super::adapter::skills::Skills,
+    pub(super) compaction: Option<super::adapter::compact::Attempt>,
+    deferred_warning: Option<ContentChunk>,
+    pub prompt_images: Option<crate::protocol::SentImages>,
 }
 
 #[derive(Default)]
@@ -69,8 +95,16 @@ impl Session {
                 generation: spec.generation,
                 sequence: 0,
             },
+            mode_selectable: opened.mode_selectable,
+            settings: opened.settings,
+            source: format!("acp:open:{}", uuid::Uuid::new_v4()),
+            revoked: opened.revoked,
+            config: None,
             opening: Some(opened.kind),
             turn: None,
+            prompt_started: 0,
+            retry_watch: None,
+            context_usage: None,
             next_turn: 0,
             next_item: 0,
             message: None,
@@ -78,7 +112,13 @@ impl Session {
             history,
             replay_prefix: Some(0),
             commands: Vec::new(),
+            discovery: std::sync::Arc::new(crate::protocol::Discovery::Unsupported),
             prompt_pending: false,
+            usage_query: None,
+            skills: Default::default(),
+            compaction: None,
+            deferred_warning: None,
+            prompt_images: None,
         }
     }
 
@@ -92,6 +132,11 @@ impl Session {
 
     pub fn has_active_operations(&self) -> bool {
         self.prompt_pending || self.tools.values().any(|tool| tool.background)
+    }
+
+    pub(super) fn can_cancel_prompt(&self, turn: &str) -> bool {
+        self.prompt_pending && self.turn.as_deref() == Some(turn)
+            && !self.tools.values().any(|tool| tool.background)
     }
 
     pub fn into_history(self) -> History {
@@ -113,27 +158,115 @@ impl Session {
         }
     }
 
-    pub fn begin_prompt(&mut self, text: String, events: &mut Vec<Event>) {
+    pub fn begin_prompt(
+        &mut self,
+        text: String,
+        positions: Option<Vec<(String, usize)>>,
+        events: &mut Vec<Event>,
+    ) {
+        if let Some(q) = self.usage_query.as_mut().filter(|q| q.pending()) {
+            q.begin(&text);
+            return;
+        }
         self.flush_message(events);
+        self.context_usage = None;
         self.next_turn += 1;
+        self.prompt_started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(u64::MAX, |t| t.as_secs());
         let turn_id = format!("acp-turn-{}", self.next_turn);
         self.turn = Some(turn_id.clone());
         events.push(Event::TurnStarted { turn_id });
         let mut message = self.new_message(MessageRole::User, None);
         message.text = text;
+        if self.compaction.as_ref().is_some_and(|a| a.pending()) {
+            // Preserve the native spelling for reconciliation on session/load.
+            // The visible timeline uses a confirmed checkpoint and task.
+            self.history.messages.push(message);
+            return;
+        }
+        // ACP does not echo a user ID. Bind only the original block positions
+        // to this locally allocated message, never to a matching text string.
+        self.prompt_images = positions.map(|positions| crate::protocol::SentImages {
+            generation: self.meta.generation,
+            message: message.item_id.clone(),
+            positions,
+        });
         self.emit_message(message, events);
+        self.retry_watch = Some(journal::RetryWatch::new());
+    }
+
+    pub(super) fn retry_notice(
+        &mut self, journal: impl FnOnce(&str) -> Option<std::fs::File>,
+    ) -> Option<EventEnvelope> {
+        let watch = self.retry_watch.as_mut()?;
+        let prompt = self.history.messages.last().filter(|m| m.role == MessageRole::User)?;
+        let retry = watch.check(std::time::Instant::now(), || journal(&self.meta.session_id),
+            &prompt.text, self.prompt_started);
+        if retry == Some(false) { return None; }
+        self.retry_watch = None;
+        retry?;
+        let turn_id = self.turn.clone()?;
+        Some(self.envelope(Event::ResponseRetry { turn_id, partial_item_id: None }))
+    }
+
+    fn compact_marker(&mut self, marker: super::adapter::compact::Marker, events: &mut Vec<Event>) {
+        events.push(Event::CompactionBoundary);
+        if let Some(task) = marker.task && let Some(turn) = &self.turn {
+            events.push(Event::MessageDone {
+                turn_id: turn.clone(), item_id: format!("{turn}-follow-up"),
+                role: MessageRole::User, text: task,
+            });
+        }
     }
 
     pub fn finish_prompt(
         &mut self,
-        result: Result<StopReason, AdapterError>,
+        result: Result<super::adapter::PromptResult, AdapterError>,
         events: &mut Vec<Event>,
+        journal: impl FnOnce(&str) -> Option<std::fs::File>,
     ) {
         self.prompt_pending = false;
+        self.retry_watch = None;
+        if let Some(q) = self.usage_query.as_mut().filter(|q| q.pending()) {
+            q.finish(&result);
+            return;
+        }
+        let mut delivered = self.compaction.as_ref().is_none_or(|a| !a.pending());
+        if let Some(marker) = self.compaction.as_mut().and_then(|a| a.finish(&result)) {
+            delivered = marker.task.is_some();
+            self.compact_marker(marker, events);
+        }
+        let mut rejected = false;
+        if let Some(warning) = self.deferred_warning.take() {
+            if executor_warning(&warning) && let ContentBlock::Text(c) = &warning.content {
+                let prompt = self.history.messages.iter().rev()
+                    .find(|m| m.role == MessageRole::User).map_or("", |m| m.text.as_str());
+                rejected = !journal(self.id()).is_some_and(|file| {
+                    journal::confirms_reply(file,
+                        warning.message_id.as_ref().map(|id| id.0.as_ref()),
+                        &c.text, prompt, self.prompt_started)
+                });
+            }
+            if delivered && !rejected {
+                self.append(warning, MessageRole::Assistant, events);
+            }
+        }
         self.flush_message(events);
         let Some(turn_id) = self.turn.take() else {
             return;
         };
+        let context = self.context_usage.take();
+        let result = result.map(|response| {
+            if let Some((input_tokens, output_tokens)) = response.usage {
+                events.push(Event::UsageUpdated {
+                    input_tokens,
+                    output_tokens,
+                });
+            } else if let Some((used, size)) = context {
+                events.push(Event::ContextUsageUpdated { used, size });
+            }
+            response.reason
+        });
         if matches!(result, Ok(StopReason::Cancelled)) {
             for (tool_id, tool) in self.tools.extract_if(.., |_, tool| !tool.background) {
                 self.history.tools.insert(tool_id.clone());
@@ -159,7 +292,7 @@ impl Session {
             }
         }
         let (reason, detail) = match result {
-            Ok(StopReason::EndTurn) => (TurnEndReason::Completed, None),
+            Ok(StopReason::EndTurn) if !rejected => (TurnEndReason::Completed, None),
             Ok(StopReason::Cancelled) => (TurnEndReason::Interrupted, None),
             Ok(_) => (TurnEndReason::Failed, None),
             Err(error) => {
@@ -178,10 +311,12 @@ impl Session {
         });
     }
 
-    pub fn update_commands(&mut self, update: &Value) -> bool {
+    pub fn update_commands(&mut self, update: &Value, builtins: Option<(super::adapter::ServerBuild, u64)>) -> bool {
         // ACP's typed decoder treats malformed or unknown command input as absent.
         // Read the original entries so a structured command never becomes clickable.
         let Some(entries) = update["availableCommands"].as_array() else {
+            self.commands.clear();
+            self.discovery = std::sync::Arc::new(crate::protocol::Discovery::Unsupported);
             return false;
         };
         let mut names = HashSet::new();
@@ -190,7 +325,10 @@ impl Session {
             .filter_map(|command| {
                 let name = command["name"].as_str()?;
                 let description = command["description"].as_str()?;
-                if name.is_empty()
+                if command.get("hidden").is_some_and(|v| v != false)
+                    || command.get("userInvocable").is_some_and(|v| v != true)
+                    || command.get("enabled").is_some_and(|v| v != true)
+                    || name.is_empty()
                     || name
                         .chars()
                         .any(|c| c == '/' || c.is_whitespace() || c.is_control())
@@ -214,14 +352,56 @@ impl Session {
                 })
             })
             .collect();
+        self.discovery = super::super::composer::catalog::announced(self.commands.iter().map(|cmd| {
+            let source = builtins.map_or(crate::protocol::CommandSource::Session,
+                |(b, revision)| b.source(&cmd.name, entries, revision));
+            (cmd.name.as_str(), source)
+        }));
         true
     }
 
     pub fn update(&mut self, update: SessionUpdate, events: &mut Vec<Event>) -> bool {
+        if let Some(q) = self.usage_query.as_mut().filter(|q| q.pending())
+            && let SessionUpdate::AgentMessageChunk(chunk) = &update
+            && chunk.message_id.is_none()
+        {
+            q.chunk(&chunk.content);
+            return true;
+        }
         let replay = self.opening == Some(OpenKind::Load);
+        if matches!(update, SessionUpdate::AgentMessageChunk(_) | SessionUpdate::ToolCall(_)) {
+            self.retry_watch = None;
+        }
         if matches!(self.opening, Some(OpenKind::New | OpenKind::Resume)) {
             // No historical activity belongs to a newly opened or resumed run.
             return false;
+        }
+        if !replay && self.turn.is_some() && let SessionUpdate::AgentMessageChunk(ref chunk) = update
+            && let ContentBlock::Text(content) = &chunk.content
+        {
+            if let Some(held) = &mut self.deferred_warning
+                && held.message_id == chunk.message_id
+                && let ContentBlock::Text(previous) = &mut held.content
+            {
+                previous.text.push_str(&content.text);
+                return true;
+            }
+            if executor_warning(chunk) || (self.deferred_warning.is_none()
+                && self.compaction.as_ref().is_some_and(|a| a.awaiting_first_chunk())
+                && content.text.trim_start().starts_with('⚠'))
+            {
+                self.deferred_warning = Some(chunk.clone());
+                return true;
+            }
+        }
+        if !replay && matches!(update, SessionUpdate::AgentMessageChunk(_) | SessionUpdate::ToolCall(_))
+            && !self.deferred_warning.as_ref().is_some_and(executor_warning)
+            && let Some(marker) = self.compaction.as_mut().and_then(|a| a.before_answer())
+        {
+            self.compact_marker(marker, events);
+            if let Some(warning) = self.deferred_warning.take() {
+                self.append(warning, MessageRole::Assistant, events);
+            }
         }
         match update {
             SessionUpdate::UserMessageChunk(chunk) if replay => {
@@ -233,9 +413,13 @@ impl Session {
             }
             SessionUpdate::ToolCall(call) => self.add_tool(call, replay, events),
             SessionUpdate::ToolCallUpdate(update) => self.update_tool(update, replay, events),
-            SessionUpdate::UsageUpdate(_) if self.turn.is_none() && !replay => {
-                // Antigravity can send a background reply with no prompt response.
-                self.flush_message(events);
+            SessionUpdate::UsageUpdate(update) => {
+                if !replay && self.turn.is_none() {
+                    // Background replies can end without a prompt response.
+                    self.flush_message(events);
+                } else if !replay && update.used > 0 && update.used <= update.size {
+                    self.context_usage = Some((update.used, update.size));
+                }
                 true
             }
             _ => false,

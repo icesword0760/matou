@@ -1,0 +1,4 @@
+[
+  {"id":"sdk-jsonrpc-server","disabled":true},
+  {"insert":[{"id":"local","name":"./entry.mjs","inject":["sdkAppStartup","loader"]}]}
+]

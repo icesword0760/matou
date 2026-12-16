@@ -184,10 +184,17 @@ mod view {
         title: impl Into<SharedString>,
         locale: InterfaceLocale,
         light: bool,
+        conversation: bool,
         on_action: impl Fn(DetachedWindowAction, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
         let title: SharedString = title.into();
-        let copy = detached_placeholder_copy(locale);
+        let mut copy = detached_placeholder_copy(locale);
+        if conversation {
+            copy.body = locale.text(
+                "会话已移到独立窗口。点击这里继续。",
+                "This conversation is in a separate window. Click here to continue.",
+            );
+        }
         let handler: DetachedActionHandler = Rc::new(on_action);
         let focus_handler = handler.clone();
         let return_handler = handler;
@@ -266,7 +273,7 @@ mod view {
         on_action: impl Fn(DetachedWindowAction, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
         detached_window_header_with_notification(
-            title, locale, status, light, None, None, None, None, on_action,
+            title, locale, status, light, None, None, None, None, false, on_action,
         )
     }
 
@@ -289,6 +296,7 @@ mod view {
             None,
             None,
             None,
+            false,
             on_action,
         )
     }
@@ -302,12 +310,17 @@ mod view {
         skin: Option<&crate::skin_engine::ResolvedSkin>,
         notification_badge: Option<gpui::AnyElement>,
         status_menu: Option<gpui::AnyElement>,
+        compact: bool,
         on_action: impl Fn(DetachedWindowAction, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
         let title: SharedString = title.into();
         let copy = detached_placeholder_copy(locale);
-        let status = detached_header_status(locale, status);
-        let notified = notification_badge.is_some();
+        let status = match (compact, status) {
+            (true, DetachedHeaderStatus::Running) => None,
+            (true, DetachedHeaderStatus::ReadOnly) => Some(locale.text("只读", "Read-only")),
+            (true, DetachedHeaderStatus::TeamMember) => Some(locale.text("队友", "Teammate")),
+            (false, status) => Some(detached_header_status(locale, status)),
+        };
         // Caption controls only replace the right inset on Windows. Keeping the
         // old function signature means its existing callers and probes still
         // measure the original 12pt edge.
@@ -429,17 +442,17 @@ mod view {
                             .child(ui_text(title)),
                     )
                     .children(notification_badge)
-                    .child(
+                    .children(status.map(|status|
                         div()
-                            .when(!notified, |status| status.flex_none())
-                            .when(notified, |status| {
-                                status.min_w_0().overflow_hidden().text_ellipsis()
-                            })
+                            .min_w_0()
+                            .max_w(relative(0.65))
+                            .overflow_hidden()
+                            .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(10.))
                             .text_color(status_color)
-                            .child(ui_text(status)),
-                    ),
+                            .child(ui_text(status))
+                    )),
             )
             .children(status_menu)
             .child(
@@ -468,7 +481,7 @@ mod view {
                         cx.stop_propagation();
                         on_action(DetachedWindowAction::ReturnToMain, window, cx);
                     })
-                    .child(ui_text(copy.return_to_tab)),
+                    .child(ui_text(if compact { locale.text("归还", "Return") } else { copy.return_to_tab })),
             );
         #[cfg(target_os = "windows")]
         let header = if let Some(maximized) = maximized {

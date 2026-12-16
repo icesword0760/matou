@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::super::{
-    Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, MessageRole, ProviderId, QuestionAnswer, RequestOutcome, SendDestination, SendInput,
-    SendIntent, SendReceipt, StartSpec, TurnEndReason,
+    Adapter, AdapterError, ApprovalDecision, CheckedAction, CheckedOperation, CommandDescriptor,
+    ConversationEvent, DispatchAck, EventEnvelope, EventMeta, MessageRole, ProviderId,
+    QuestionAnswer, RequestOutcome, SendDestination, SendInput, SendIntent, SendReceipt, StartSpec,
+    TurnEndReason,
 };
 use super::{
     ClaudeLaunch,
@@ -20,16 +21,41 @@ use super::{
     turn::{ClaudeStream, tool_results},
 };
 use crate::subscription_service::SessionSubscriptions;
+use super::super::history::{ReplaySource, ResumeHistory};
 
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 128;
+const PERMISSION_FIELDS: [&str; 3] = ["permissionMode", "permission_mode", "current_permission_mode"];
+
+#[path = "models.rs"]
+mod models;
+#[path = "compact.rs"]
+mod compact;
+#[path = "skills.rs"]
+mod skills;
+#[path = "direct_images.rs"]
+mod direct_images;
+use direct_images::Images;
 
 pub struct ClaudeAdapter {
+    reserved_id: Option<Uuid>,
+    compaction: compact::Compaction,
+    skills: skills::Skills,
+    replay: Option<std::sync::mpsc::SyncSender<ResumeHistory>>,
+    images: Images,
+    menu: Option<models::Menu>,
+    outcome: Option<(
+        String,
+        String,
+        CheckedAction,
+        crate::protocol::OperationOutcome,
+    )>,
     launch: ClaudeLaunch,
     // A managed Claude launch may hold account-router leases. Keep them alive
     // for the complete adapter lifetime instead of dropping them after spawn.
     _subscriptions: Option<SessionSubscriptions>,
     spec: StartSpec,
+    shutdown_signal: crate::conversation::ShutdownSignal,
     startup_timeout: Duration,
     control_timeout: Duration,
     process: Option<ClaudeProcess>,
@@ -37,6 +63,13 @@ pub struct ClaudeAdapter {
     generation: u64,
     sequence: u64,
     initialization: Option<Value>,
+    facts: Option<crate::conversation::restore::RestoreFacts>,
+    permission: Option<crate::protocol::PermissionFact>,
+    discovery: Option<std::sync::Arc<crate::protocol::Discovery>>,
+    model_source: Option<String>,
+    grant_revision: u64,
+    permission_status_revision: Option<u64>,
+    writes_revoked: bool,
     capabilities: Vec<String>,
     events: Vec<EventEnvelope>,
     terminal_error: Option<AdapterError>,
@@ -44,7 +77,10 @@ pub struct ClaudeAdapter {
     stream: ClaudeStream,
     permissions: Permissions,
     sources: HashSet<String>,
+    sent_materials: HashSet<String>,
     background: BackgroundTasks,
+    // Only a fresh session with no attempted work or uncertain writes qualifies.
+    settings_only: bool,
     session_busy: Option<bool>,
     last_turn_id: Option<String>,
     completed_turns: Vec<String>,
@@ -69,6 +105,11 @@ impl ClaudeAdapter {
         Self::new_with_subscriptions(launch, spec, None)
     }
 
+    pub(crate) fn with_reservation(mut self, id: Option<Uuid>) -> Self {
+        self.reserved_id = id;
+        self
+    }
+
     pub(crate) fn new_with_subscriptions(
         launch: ClaudeLaunch,
         spec: StartSpec,
@@ -76,8 +117,13 @@ impl ClaudeAdapter {
     ) -> Self {
         Self {
             launch,
+            reserved_id: None,
+            compaction: Default::default(),
+            skills: Default::default(),
+            replay: None,
             _subscriptions: subscriptions,
             spec,
+            shutdown_signal: Default::default(),
             startup_timeout: Duration::from_secs(60),
             control_timeout: Duration::from_secs(2),
             process: None,
@@ -85,6 +131,16 @@ impl ClaudeAdapter {
             generation: 0,
             sequence: 0,
             initialization: None,
+            facts: None,
+            permission: None,
+            discovery: None,
+            model_source: None,
+            grant_revision: 0,
+            permission_status_revision: None,
+            writes_revoked: false,
+            images: Images::Off,
+            menu: None,
+            outcome: None,
             capabilities: Vec::new(),
             events: Vec::new(),
             terminal_error: None,
@@ -92,7 +148,9 @@ impl ClaudeAdapter {
             stream: ClaudeStream::default(),
             permissions: Permissions::default(),
             sources: HashSet::new(),
+            sent_materials: HashSet::new(),
             background: BackgroundTasks::default(),
+            settings_only: false,
             session_busy: None,
             last_turn_id: None,
             completed_turns: Vec::new(),
@@ -107,8 +165,18 @@ impl ClaudeAdapter {
         self
     }
 
+    #[cfg(test)]
+    pub(super) fn test_process(&mut self) -> &mut ClaudeProcess {
+        self.process.as_mut().unwrap()
+    }
+
     pub fn initialization(&self) -> Option<&Value> {
         self.initialization.as_ref()
+    }
+
+    // Only this connection's matched initialize response can grant model choices.
+    pub(crate) fn model_source(&self) -> Option<&str> {
+        self.model_source.as_deref()
     }
 
     pub fn capabilities(&self) -> &[String] {
@@ -132,13 +200,24 @@ impl ClaudeAdapter {
         }
         self.events.clear();
         self.capabilities.clear();
+        self.writes_revoked = false;
+        self.permission = None;
         self.initialization = None;
+        self.compaction = Default::default();
+        self.skills = Default::default();
+        self.discovery = None;
+        self.model_source = None;
+        self.images = Images::Off;
+        self.menu = None;
+        self.outcome = None;
         self.terminal_error = None;
         self.turn_id = None;
         self.stream = ClaudeStream::default();
         self.permissions = Permissions::default();
         self.sources.clear();
+        self.sent_materials.clear();
         self.background = BackgroundTasks::default();
+        self.settings_only = flag == "--session-id";
         self.session_busy = None;
         self.last_turn_id = None;
         self.completed_turns.clear();
@@ -147,6 +226,14 @@ impl ClaudeAdapter {
         self.generation = self.spec.generation;
         self.sequence = 0;
         self.session_id = id.clone();
+        // Read only on the provider worker, before the resumed process can
+        // append live rows. Release the snapshot only with the matching Ready.
+        let history = self.replay.take().filter(|_| flag == "--resume").map(|sender| {
+            let root = crate::owner::claude_projects_for(&self.spec.cwd, &self.launch.env);
+            let (source, compacted) = ReplaySource::claude(root.as_deref(), &self.spec.cwd, &id);
+            self.compaction.just_compacted = compacted;
+            (sender, source)
+        });
         self.process = Some(ClaudeProcess::spawn(
             &self.launch,
             &self.spec.cwd,
@@ -158,8 +245,12 @@ impl ClaudeAdapter {
             .write(&ClaudeOutbound::Initialize {
                 request_id: request_id.clone(),
             })
-            .and_then(|()| self.wait_for_control(&request_id, self.startup_timeout, None))
-            .and_then(|reply| {
+            .and_then(|()| self.wait_for_control_response(&request_id, self.startup_timeout, None))
+            .and_then(|(response, early)| {
+                let reply = control_result(&response)?;
+                if response["subtype"] != "success" {
+                    return Err(adapter_error("invalid_initialization", "Claude initialization unconfirmed", false));
+                }
                 if !reply["commands"].is_array() {
                     return Err(adapter_error(
                         "invalid_initialization",
@@ -167,26 +258,71 @@ impl ClaudeAdapter {
                         false,
                     ));
                 }
-                Ok(reply)
-            });
-        match outcome {
-            Ok(reply) => {
+                if reply["models"].is_array() {
+                    self.model_source = Some(format!("claude:initialize:{request_id}"));
+                }
+                let has_initialize_mode = reply.get("current_permission_mode").is_some();
+                self.permission = claude_permission(&reply, "current_permission_mode");
+                self.facts = Some(crate::conversation::restore::RestoreFacts::claude(
+                    id.clone(), &reply, &self.launch.args, self.permission,
+                ));
+                if flag == "--session-id" { self.arm_images(&reply); }
+                self.compaction.initialize(&reply);
+                self.skills.initialize(&reply);
+                self.update_commands(&reply["commands"]);
                 self.initialization = Some(reply);
-                self.emit(ConversationEvent::Ready);
-                Ok(id)
-            }
-            Err(error) => {
-                self.shutdown()?;
-                Err(error)
-            }
+                let ready = self.emit(ConversationEvent::Ready);
+                if let Some((sender, source)) = history {
+                    let _ = sender.try_send((ready, source));
+                }
+                for frame in early {
+                    // A resumed session can replay an older init snapshot before
+                    // the matched initialize response. Preserve its capabilities,
+                    // but never let it replace the later permission readback.
+                    let older_init = flag == "--resume" && has_initialize_mode && matches!(&frame,
+                        ClaudeInbound::System(system) if system["subtype"] == "init"
+                            && system.get("account").is_none());
+                    let permission = self.permission;
+                    let revoked = self.writes_revoked;
+                    self.route(frame)?;
+                    if older_init {
+                        self.permission = permission;
+                        self.writes_revoked = revoked;
+                    }
+                }
+                Ok(())
+            });
+        if let Err(error) = outcome {
+            self.shutdown()?;
+            self.events.clear();
+            return Err(error);
         }
+        Ok(id)
+    }
+
+    fn quarantine(&mut self) -> AdapterError {
+        let error = adapter_error(
+            "session_mismatch",
+            "Claude reported a different session ID",
+            false,
+        );
+        self.model_source = None;
+        self.images = Images::Off;
+        self.menu = None;
+        self.outcome = None;
+        self.terminal_error = Some(error.clone());
+        error
     }
 
     fn write(&mut self, frame: &ClaudeOutbound) -> Result<(), AdapterError> {
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
         self.process
             .as_mut()
             .ok_or_else(|| adapter_error("not_connected", "Claude process is unavailable", true))?
             .write(frame)
+            .inspect_err(|_| self.settings_only = false)
     }
 
     fn read(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, AdapterError> {
@@ -194,6 +330,7 @@ impl ClaudeAdapter {
             .as_mut()
             .ok_or_else(|| adapter_error("not_connected", "Claude process is unavailable", true))?
             .read(timeout)
+            .inspect_err(|_| self.permission = None)
     }
 
     fn wait_for_control(
@@ -201,27 +338,84 @@ impl ClaudeAdapter {
         id: &str,
         timeout: Duration,
         ending_turn: Option<&str>,
-    ) -> Result<Value, AdapterError> {
+    ) -> Result<(Value, Vec<ClaudeInbound>), AdapterError> {
+        let (response, early) = self.wait_for_control_response(id, timeout, ending_turn)?;
+        Ok((control_result(&response)?, early))
+    }
+
+    // Keep a matched response separate from errors routing unrelated frames.
+    fn wait_for_control_response(
+        &mut self,
+        id: &str,
+        timeout: Duration,
+        ending_turn: Option<&str>,
+    ) -> Result<(Value, Vec<ClaudeInbound>), AdapterError> {
+        self.receive_control_response(id, timeout, ending_turn)
+            .inspect_err(|_| self.settings_only = false)
+    }
+
+    fn receive_control_response(
+        &mut self,
+        id: &str,
+        timeout: Duration,
+        ending_turn: Option<&str>,
+    ) -> Result<(Value, Vec<ClaudeInbound>), AdapterError> {
+        let mut early = Vec::new();
+        let mut early_bytes = 0;
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let Some(line) = self.read(remaining)? else {
-                break;
+            let wait = if self.initialization.is_none() {
+                self.shutdown_signal.wait_slice(remaining)?
+            } else {
+                remaining
+            };
+            let Some(line) = self.read(wait)? else {
+                continue;
             };
             let Some(frame) = self.decode(&line) else {
                 continue;
             };
-            if let ClaudeInbound::ControlResponse(reply) = &frame {
+            if let ClaudeInbound::ControlResponse(mut reply) = frame {
                 if reply["response"]["request_id"] == id {
-                    return control_result(&reply["response"]);
+                    if !self.matches_session(&reply["session_id"]) {
+                        return Err(self.quarantine());
+                    }
+                    return Ok((reply["response"].take(), early));
                 }
+                self.skill_catalog_reply(&reply);
+                continue;
+            }
+            if self.initialization.is_none() {
+                // Validate identity immediately, but publish Ready before any
+                // requests and preserve the order of requests and cancellations.
+                if let ClaudeInbound::System(system) = &frame {
+                    if system["subtype"] == "init" && system["session_id"] != self.session_id {
+                        return Err(self.quarantine());
+                    }
+                }
+                // Replayed history has no live turn to finish after Ready.
+                if matches!(&frame, ClaudeInbound::Assistant(message) if message["isReplay"] == true)
+                {
+                    continue;
+                }
+                early_bytes += line.len();
+                if early.len() >= MAX_POLL_FRAMES || early_bytes > 1024 * 1024 {
+                    return Err(adapter_error(
+                        "invalid_initialization",
+                        "Too much input before Claude initialization",
+                        false,
+                    ));
+                }
+                early.push(frame);
+                continue;
             }
             self.route(frame)?;
             if ending_turn.is_some_and(|turn| self.turn_id.as_deref() != Some(turn)) {
-                return Ok(Value::Null);
+                return Ok((Value::Null, early));
             }
         }
         Err(adapter_error(
@@ -231,10 +425,24 @@ impl ClaudeAdapter {
         ))
     }
 
+    fn matches_session(&self, session: &Value) -> bool {
+        session.is_null() || session.as_str() == Some(self.session_id.as_str())
+    }
+
     fn decode(&mut self, line: &[u8]) -> Option<ClaudeInbound> {
         match decode_line(line) {
+            // The public decoder strips the optional envelope on these two
+            // variants. Check it before accepting a request or its cancellation.
+            Ok(Some(
+                frame @ (ClaudeInbound::ControlRequest(_) | ClaudeInbound::ControlCancel(_)),
+            )) => {
+                let envelope: Value = serde_json::from_slice(line).ok()?;
+                self.matches_session(&envelope["session_id"])
+                    .then_some(frame)
+            }
             Ok(frame) => frame,
             Err(error) => {
+                self.settings_only = false;
                 if self.initialization.is_some() {
                     self.emit(ConversationEvent::Error {
                         code: "invalid_frame".into(),
@@ -251,16 +459,51 @@ impl ClaudeAdapter {
         if let ClaudeInbound::System(frame) = &frame {
             if frame["subtype"] == "init" {
                 self.observe_system(frame)?;
+            } else if frame["subtype"] == "status"
+                && frame["parent_tool_use_id"].is_null()
+                && frame["isReplay"] != true
+                && frame["session_id"] != self.session_id
+            {
+                // Never import a foreign mode or any other foreign settings.
+                if self.permission.take().is_some() {
+                    self.writes_revoked = true;
+                    self.invalidate_grants(false);
+                }
+                return Ok(());
             }
         }
-        if self.initialization.is_none() {
-            return Ok(());
-        }
-        if !self.accept_source(&frame) {
+        if !self.accept_source(&frame) || self.observe_prompt(&frame) {
             return Ok(());
         }
         match frame {
-            ClaudeInbound::System(frame) => self.observe_activity(&frame),
+            ClaudeInbound::ControlResponse(frame) => self.skill_catalog_reply(&frame),
+            ClaudeInbound::System(frame) => {
+                if frame["session_id"] == self.session_id && frame["isReplay"] != true
+                    && frame["parent_tool_use_id"].is_null()
+                {
+                    self.compaction.system(&frame);
+                    if frame["subtype"] == "api_retry"
+                        && let Some(turn) = self.turn_id.clone()
+                    {
+                        let retry = self.stream.retry(turn);
+                        self.emit(retry);
+                    }
+                    if frame["subtype"] == "commands_changed" {
+                        self.update_commands(&frame["commands"]);
+                    }
+                }
+                self.observe_activity(&frame);
+            }
+            ClaudeInbound::Unknown(frame) if frame["type"] == "command_lifecycle"
+                && frame["session_id"] == self.session_id && frame["isReplay"] != true
+                && frame["parent_tool_use_id"].is_null() => {
+                    self.compaction.lifecycle(&frame);
+                    self.skills.lifecycle(&frame);
+                }
+            // Local command notices are reported by the operation, never as
+            // assistant replies that could also become the last copied answer.
+            ClaudeInbound::Assistant(frame) if self.compaction.running()
+                && frame.get("local_command_source").is_some() => {}
             ClaudeInbound::Assistant(frame) => {
                 let turn_id = self.message_turn(&frame);
                 for event in self.stream.assistant(&frame, &turn_id) {
@@ -289,6 +532,8 @@ impl ClaudeAdapter {
             ClaudeInbound::ControlRequest(request) => {
                 let id = request.request_id.clone();
                 if self.permissions.remember(&id) {
+                    if self.skill_guard(&request)? { return Ok(()); }
+                    if self.guard_prompt(&request)? { return Ok(()); }
                     match ToolRequest::parse(request) {
                         Ok(request) => {
                             let meta = self.emit(request.event());
@@ -320,10 +565,7 @@ impl ClaudeAdapter {
             | ClaudeInbound::StreamEvent(frame) => frame,
             _ => return true,
         };
-        if raw["session_id"]
-            .as_str()
-            .is_some_and(|id| id != self.session_id)
-        {
+        if !self.matches_session(&raw["session_id"]) {
             return false;
         }
         raw["uuid"]
@@ -332,6 +574,44 @@ impl ClaudeAdapter {
     }
 
     fn observe_activity(&mut self, frame: &Value) {
+        let has_mode = PERMISSION_FIELDS.iter().any(|key| frame.get(*key).is_some());
+        let previous_permission = self.permission;
+        if frame["session_id"] == self.session_id
+            && frame["parent_tool_use_id"].is_null()
+            && frame["isReplay"] != true
+        {
+            // SDKSystemMessage is a snapshot. SDKStatusMessage is a delta:
+            // an omitted permissionMode carries no change, including status: null.
+            if frame.get("account").is_some() {
+                self.permission = None;
+            } else if frame["subtype"] == "init"
+                || (frame["subtype"] == "status" && has_mode)
+            {
+                self.permission = if self.writes_revoked {
+                    None
+                } else {
+                    claude_permission(frame, "permissionMode")
+                };
+                if frame["subtype"] == "status" && self.permission.is_some() {
+                    self.permission_status_revision = Some(self.grant_revision + 1);
+                }
+            }
+            // A later status is evidence, not consent. In particular a mode
+            // echo cannot undo account replacement or an unreadable snapshot.
+            if frame.get("account").is_some()
+                || (has_mode && self.permission.is_none())
+                || previous_permission.is_some() && previous_permission != self.permission
+            {
+                self.writes_revoked = true;
+            }
+        }
+        let models_changed = frame.get("models").is_some();
+        if models_changed || previous_permission != self.permission
+            || has_mode || frame.get("account").is_some()
+        {
+            self.invalidate_grants(models_changed);
+        }
+        self.observe_images(frame, crate::host::provider_model_discovery::direct_flash_images);
         if frame["subtype"] == "session_state_changed" {
             match frame["state"].as_str() {
                 Some("idle") => {
@@ -340,7 +620,7 @@ impl ClaudeAdapter {
                     self.expire_completed_turns();
                 }
                 Some("running" | "requires_action") => self.session_busy = Some(true),
-                _ => {}
+                _ => self.settings_only = false,
             }
         } else if let Some(event) = self.background.observe(frame, self.last_turn_id.as_deref()) {
             self.emit(event);
@@ -348,6 +628,101 @@ impl ClaudeAdapter {
                 self.release_deferred_end();
             }
             self.expire_completed_turns();
+        }
+    }
+
+    fn change_permission(
+        &mut self,
+        op: &CheckedOperation,
+        target: &str,
+    ) -> Result<DispatchAck, AdapterError> {
+        use crate::protocol::OperationOutcome;
+        let id = request_id();
+        self.invalidate_grants(false);
+        let revision = self.grant_revision;
+        let result = self.permission_exchange(&id, target, revision);
+        self.writes_revoked = result.is_err();
+        if result.is_err() {
+            // A missing/malformed receipt is not evidence the previous mode survived.
+            self.permission = None;
+            self.settings_only = false;
+        }
+        if let Some(facts) = &mut self.facts {
+            facts.permission = self.permission;
+        }
+        result?;
+        self.outcome = Some((
+            op.op_id().into(),
+            op.source().into(),
+            op.action().clone(),
+            OperationOutcome::Applied,
+        ));
+        Ok(op.ack(true, Some(id)))
+    }
+
+    fn permission_exchange(
+        &mut self,
+        id: &str,
+        target: &str,
+        revision: u64,
+    ) -> Result<(), AdapterError> {
+        let unknown = || {
+            adapter_error(
+                "delivery_unknown",
+                "Claude permission change unconfirmed",
+                false,
+            )
+        };
+        self.write(&ClaudeOutbound::ControlRequest {
+            request_id: id.to_owned(),
+            request: json!({"subtype":"set_permission_mode","mode":target}),
+        })
+        .map_err(|_| unknown())?;
+        let (reply, _) = self
+            .wait_for_control_response(id, self.control_timeout, None)
+            .map_err(|_| unknown())?;
+        if reply["subtype"] != "success" || reply["response"]["mode"] != target {
+            return Err(unknown());
+        }
+        // Status may precede the matching response. Require one authoritative
+        // delta and no intervening revocation, account or catalog replacement.
+        let deadline = Instant::now() + self.control_timeout.min(Duration::from_secs(2));
+        while self.grant_revision == revision && self.idle() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(unknown());
+            }
+            if let Some(line) = self.read(remaining)?
+                && let Some(frame) = self.decode(&line)
+            {
+                self.route(frame)?;
+            }
+        }
+        if !self.pump_frames(Duration::ZERO)?
+            || !self.idle()
+            || self.grant_revision != revision + 1
+            || self.permission_status_revision != Some(self.grant_revision)
+            || self
+                .permission
+                .and_then(|p| p.plan_change(ProviderId::Claude))
+                .map(|(mode, _)| mode)
+                != Some(target)
+        {
+            return Err(unknown());
+        }
+        Ok(())
+    }
+
+    fn invalidate_grants(&mut self, models_changed: bool) {
+        self.grant_revision += 1;
+        self.outcome = None;
+        if models_changed {
+            self.model_source = None;
+            self.menu = None;
+        } else if let Some(menu) = &mut self.menu {
+            // Status frames are not a model catalog. Keep the last readback
+            // for display only until a fresh idle query grants new sources.
+            menu.refresh_on_idle = true;
         }
     }
 
@@ -369,11 +744,21 @@ impl ClaudeAdapter {
 
     fn observe_system(&mut self, frame: &Value) -> Result<(), AdapterError> {
         if frame["session_id"] != self.session_id {
-            return Err(adapter_error(
-                "session_mismatch",
-                "Claude reported a different session ID",
-                false,
+            return Err(self.quarantine());
+        }
+        if let Some(commands) = frame.get("slash_commands") {
+            if self.turn_id.is_some() && frame["parent_tool_use_id"].is_null()
+                && frame["isReplay"] != true && frame["isSidechain"] != true
+                && frame["cwd"].as_str().is_some_and(|s|
+                    crate::conversation::skill_file::same_path(&self.spec.cwd, s))
+            {
+                self.skills.loaded(&frame["plugins"]);
+            }
+            self.discovery = Some(super::super::composer::catalog::announced(
+                commands.as_array().into_iter().flatten().filter_map(Value::as_str)
+                    .map(|name| (name, crate::protocol::CommandSource::Session))
             ));
+            self.skills.reapply(&mut self.discovery);
         }
         if let Some(capabilities) = frame["capabilities"].as_array() {
             self.capabilities = capabilities
@@ -412,6 +797,9 @@ impl ClaudeAdapter {
         };
         self.stream = ClaudeStream::default();
         let interrupted = self.interrupting_turn.take().as_deref() == Some(&turn_id);
+        if self.compaction.finish(frame, &self.session_id, interrupted) {
+            self.emit(ConversationEvent::CompactionBoundary);
+        }
         let reason = if interrupted {
             TurnEndReason::Interrupted
         } else if frame["is_error"] == true {
@@ -458,18 +846,22 @@ impl ClaudeAdapter {
 
     fn emit(&mut self, event: ConversationEvent) -> EventMeta {
         self.sequence += 1;
-        let meta = EventMeta {
-            provider: ProviderId::Claude,
-            card_id: self.spec.card_id.clone(),
-            session_id: self.session_id.clone(),
-            generation: self.generation,
-            sequence: self.sequence,
-        };
+        let meta = self.live_meta();
         self.events.push(EventEnvelope {
             meta: meta.clone(),
             event,
         });
         meta
+    }
+
+    pub(super) fn live_meta(&self) -> EventMeta {
+        EventMeta {
+            provider: ProviderId::Claude,
+            card_id: self.spec.card_id.clone(),
+            session_id: self.session_id.clone(),
+            generation: self.generation,
+            sequence: self.sequence,
+        }
     }
 
     fn reject_control_request(
@@ -487,6 +879,32 @@ impl ClaudeAdapter {
                 response: Err(message.into()),
             })
             .map(drop)
+    }
+
+    // False means a backlog or terminal error may hide a pending request.
+    fn pump_frames(&mut self, timeout: Duration) -> Result<bool, AdapterError> {
+        let deadline = Instant::now() + timeout.min(MAX_POLL_WAIT);
+        for _ in 0..MAX_POLL_FRAMES {
+            let remaining = if self.events.is_empty() {
+                deadline.saturating_duration_since(Instant::now())
+            } else {
+                Duration::ZERO
+            };
+            match self.read(remaining) {
+                Ok(Some(line)) => {
+                    if let Some(frame) = self.decode(&line) {
+                        self.route(frame)?;
+                    }
+                }
+                Ok(None) => return Ok(true),
+                Err(error) if self.events.is_empty() => return Err(error),
+                Err(error) => {
+                    self.terminal_error = Some(error);
+                    break;
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn drain_before_answer(&mut self) -> Result<(), AdapterError> {
@@ -515,17 +933,54 @@ impl ClaudeAdapter {
     }
 
     fn control(&mut self, request: Value) -> Result<(), AdapterError> {
-        let request_id = request_id();
+        let id = request_id();
         self.write(&ClaudeOutbound::ControlRequest {
-            request_id: request_id.clone(),
+            request_id: id.clone(),
             request,
         })?;
-        self.wait_for_control(&request_id, self.control_timeout, None)
+        self.wait_for_control(&id, self.control_timeout, None)
             .map(drop)
     }
 }
 
+fn claude_permission(frame: &Value, field: &str) -> Option<crate::protocol::PermissionFact> {
+    use crate::protocol::{ClaudeMode, PermissionFact};
+    let mode = frame.get(field)?;
+    // Hook fields are not authoritative on system messages.
+    if PERMISSION_FIELDS
+        .iter().any(|key| frame.get(*key).is_some_and(|value| value != mode))
+    {
+        return None;
+    }
+    Some(PermissionFact::Claude(match mode.as_str()? {
+        "default" | "manual" => ClaudeMode::Default,
+        "acceptEdits" => ClaudeMode::AcceptEdits,
+        "plan" => ClaudeMode::Plan,
+        "dontAsk" => ClaudeMode::DontAsk,
+        "bypassPermissions" => ClaudeMode::BypassPermissions,
+        "auto" => ClaudeMode::Auto,
+        _ => return None,
+    }))
+}
+
 impl Adapter for ClaudeAdapter {
+    fn subscribe_resume_history(&mut self) -> Option<std::sync::mpsc::Receiver<ResumeHistory>> {
+        let (sender, inbox) = std::sync::mpsc::sync_channel(1);
+        self.replay = Some(sender);
+        Some(inbox)
+    }
+    fn set_shutdown_signal(&mut self, signal: crate::conversation::ShutdownSignal) {
+        self.shutdown_signal = signal;
+    }
+
+    fn restore_facts(&self) -> Option<crate::conversation::restore::RestoreFacts> {
+        let mut facts = self.facts.clone()?;
+        if self.writes_revoked || facts.permission != self.permission_fact() {
+            facts.permission = None;
+        }
+        Some(facts)
+    }
+
     fn set_generation(&mut self, generation: u64) {
         self.spec.generation = generation;
     }
@@ -539,7 +994,8 @@ impl Adapter for ClaudeAdapter {
             ));
         }
         self.spec = spec;
-        self.connect("--session-id", Uuid::new_v4().to_string())
+        let id = self.reserved_id.take().unwrap_or_else(Uuid::new_v4);
+        self.connect("--session-id", id.to_string())
     }
 
     fn resume(&mut self, session_id: String) -> Result<String, AdapterError> {
@@ -569,15 +1025,21 @@ impl Adapter for ClaudeAdapter {
         if !input.attachments.is_empty() {
             return Err(AdapterError::unsupported("attachments"));
         }
+        if !self.pump_frames(Duration::ZERO)? || self.writes_revoked {
+            return Err(AdapterError::unsupported("Claude permission unconfirmed"));
+        }
         if input.intent != SendIntent::NewTurn || self.turn_id.is_some() {
             return Err(AdapterError::unsupported(
                 "sending while a Claude turn is active",
             ));
         }
+        self.settings_only = false;
         self.write(&ClaudeOutbound::User {
             session_id: self.session_id.clone(),
             content: input.text.clone(),
         })?;
+        self.compaction.just_compacted = false;
+        if matches!(self.images, Images::AwaitUser) { self.images = Images::AwaitInit; }
         let turn_id = self.begin_turn();
         self.emit(ConversationEvent::MessageDone {
             turn_id: turn_id.clone(),
@@ -619,6 +1081,23 @@ impl Adapter for ClaudeAdapter {
         self.respond(id, reply, RequestOutcome::Cancelled)
     }
 
+    fn interrupt_before_close(&mut self) -> Result<(), AdapterError> {
+        // A session-state notification is optional before the first turn.
+        // Drain queued work before trusting the worker's idle snapshot.
+        if self.initialization.is_some()
+            && self.settings_only
+            && self.idle()
+            && matches!(self.pump_frames(Duration::ZERO), Ok(true))
+            && self.settings_only
+            && self.last_turn_id.is_none()
+            && self.events.is_empty()
+            && self.idle()
+        {
+            return Ok(());
+        }
+        self.interrupt()
+    }
+
     fn interrupt(&mut self) -> Result<(), AdapterError> {
         if self.process.is_none() {
             return Ok(());
@@ -647,11 +1126,23 @@ impl Adapter for ClaudeAdapter {
         })
     }
 
+    fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
+        if self.process.is_none() || self.terminal_error.is_some() {
+            return None;
+        }
+        self.permission
+    }
+
+    fn discovery(&mut self, _: bool) -> Option<std::sync::Arc<crate::protocol::Discovery>> {
+        self.terminal_error.is_none().then(|| self.discovery.clone()).flatten()
+    }
+
     fn list_commands(&self) -> Vec<CommandDescriptor> {
         self.initialization
             .iter()
             .filter_map(|info| info["commands"].as_array())
             .flatten()
+            .filter(|cmd| compact::visible(cmd))
             .filter_map(|command| {
                 Some(CommandDescriptor {
                     name: command["name"].as_str()?.into(),
@@ -661,21 +1152,270 @@ impl Adapter for ClaudeAdapter {
             .collect()
     }
 
+    fn refresh_model_options(&mut self) -> Result<(), AdapterError> {
+        self.query_model()?;
+        self.menu
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| AdapterError::unsupported("claude_model"))
+    }
+    fn model_options(&self) -> Option<crate::protocol::ModelOptions> {
+        if self.process.is_none() || self.terminal_error.is_some() {
+            return None;
+        }
+        Some(self.menu.as_ref()?.model.clone())
+    }
+    fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
+        if self.process.is_none() || self.terminal_error.is_some() {
+            return None;
+        }
+        self.menu.as_ref()?.effort.clone()
+    }
+    fn model_result(&self, op: &CheckedOperation) -> Option<crate::protocol::OperationOutcome> {
+        if matches!(op.action(), CheckedAction::Skill { .. }) && op.source() == "mcp" {
+            return if op.check_connection(&self.live_meta()).is_ok() {
+                self.prompt_result(op)
+            } else {
+                Some(crate::protocol::OperationOutcome::Unknown)
+            };
+        }
+        if matches!(op.action(), CheckedAction::ClaudeCompact { .. }) {
+            return if op.check_connection(&self.live_meta()).is_ok() {
+                self.compaction.outcome(op)
+            } else {
+                Some(crate::protocol::OperationOutcome::Unknown)
+            };
+        }
+        Some(self.checked_result(op))
+    }
+    fn supports_compact(&self) -> bool {
+        self.compaction.available() && !self.writes_revoked && self.permission.is_some()
+            && self.process.is_some() && self.terminal_error.is_none()
+    }
+    fn supports_interrupt(&self) -> bool { true }
+    fn material_scope(&self) -> String {
+        match &self.images {
+            Images::Granted(ticket) => format!("claude-flash-images:{ticket}:{}", self.grant_revision),
+            _ => self.grant_revision.to_string(),
+        }
+    }
+    fn supports_materials(&self) -> bool {
+        !self.writes_revoked
+    }
+    fn workspace_input(&self) -> Option<crate::conversation::WorkspaceInput> {
+        let facts = self.facts.as_ref()?;
+        if self.writes_revoked || self.process.is_none() || self.terminal_error.is_some()
+            || self.permission.is_none() || self.model_source.is_none()
+            || facts.route.is_none() || facts.token_source.is_none()
+            || facts.id != self.session_id || self.shutdown_signal.requested()
+        {
+            return None;
+        }
+        let images = matches!(self.images, Images::Granted(_));
+        let model = self.menu.as_ref().map(|m| m.model.current.clone())
+            .or_else(|| images.then(|| crate::host::provider_model_discovery::FLASH.to_owned()))?;
+        Some(crate::conversation::WorkspaceInput {
+            session: self.session_id.clone(), label: model, images,
+        })
+    }
+
+    fn execute_checked(&mut self, op: &CheckedOperation) -> Result<DispatchAck, AdapterError> {
+        let unsupported = || AdapterError::unsupported("claude_model");
+        op.check_connection(&self.live_meta())?;
+        if self.process.is_none() || self.terminal_error.is_some() {
+            return Err(unsupported());
+        }
+        if !self.pump_frames(Duration::ZERO)? { return Err(unsupported()); }
+        if let CheckedAction::Turn { turn, guidance: None } = op.action() {
+            op.check_connection(&self.live_meta())?;
+            if op.source() != "turn" || self.turn_id.as_ref() != Some(turn)
+                || self.permissions.has_pending() || !self.background.is_empty()
+                || self.interrupting_turn.is_some()
+            {
+                return Err(AdapterError::unsupported("claude_turn"));
+            }
+            self.interrupt()?;
+            // The control reply means the interrupt was received, not that
+            // the worker has actually finished this turn.
+            let deadline = Instant::now() + self.control_timeout;
+            while self.turn_id.as_ref() == Some(turn) || self.deferred_end.is_some() {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() || self.permissions.has_pending() {
+                    return Err(adapter_error("stop_unconfirmed", "Claude turn end unconfirmed", true));
+                }
+                if let Some(line) = self.read(wait)? && let Some(frame) = self.decode(&line) {
+                    self.route(frame)?;
+                }
+            }
+            return Ok(op.ack(true, Some(turn.clone())));
+        }
+        if self.writes_revoked
+            || self.turn_id.is_some()
+            || self.session_busy == Some(true)
+            || self.permissions.has_pending()
+            || !self.background.is_empty()
+        {
+            return Err(unsupported());
+        }
+        if matches!(op.action(), CheckedAction::ClaudeReloadPlugins) {
+            return self.reload_plugins(op);
+        }
+        if let CheckedAction::ClaudeCompact { summary } = op.action() {
+            return self.start_compact(op, summary);
+        }
+        if let CheckedAction::Skill { name, version, text } = op.action() {
+            return self.start_skill(op, name, version, text);
+        }
+        if let CheckedAction::Permission { from } = op.action() {
+            let previous = self.permission_fact().ok_or_else(unsupported)?;
+            op.check_target(&self.live_meta(), &self.material_scope(),
+                &CheckedAction::Permission { from: previous })?;
+            let (_, target) = from.plan_change(ProviderId::Claude).ok_or_else(unsupported)?;
+            return self.change_permission(op, target);
+        }
+        if matches!(op.action(), CheckedAction::NativeMaterials) {
+            if self.sent_materials.contains(op.op_id()) {
+                return Err(unsupported());
+            }
+            op.check_material_scope(&self.material_scope())?;
+            let grant = op.material_grant_check()?;
+            let content = op.material_blocks(&self.live_meta())?;
+            let positions = op.image_positions(&content);
+            // Preserve insertion order without putting binary payloads into the timeline.
+            let mut display = String::new();
+            for block in content.as_array().ok_or_else(unsupported)? {
+                display.push_str(match block["type"].as_str() {
+                    Some("text") => block["text"].as_str().ok_or_else(unsupported)?,
+                    Some("image") => "[图片]",
+                    Some("document") => "[文档]",
+                    _ => return Err(unsupported()),
+                });
+            }
+            // Loading attachments can take longer than the initial grant check.
+            if !self.pump_frames(Duration::ZERO)? || self.writes_revoked || !self.idle() {
+                return Err(unsupported());
+            }
+            op.check_material_scope(&self.material_scope())?;
+            if !grant() { return Err(unsupported()); }
+            let closing = self.shutdown_signal.clone();
+            let receipt = self.process.as_mut().ok_or_else(unsupported)?.queue_guarded(
+                &ClaudeOutbound::UserBlocks {
+                    session_id: self.session_id.clone(),
+                    content,
+                },
+                Some(Box::new(move || !closing.requested() && grant())),
+            )?;
+            self.settings_only = false;
+            self.sent_materials.insert(op.op_id().into());
+            ClaudeProcess::wait_for_write(receipt).map_err(|_| {
+                adapter_error(
+                    "delivery_unknown",
+                    "Claude message delivery unconfirmed",
+                    false,
+                )
+            })?;
+            let turn_id = self.begin_turn();
+            self.compaction.just_compacted = false;
+            let item_id = format!("{turn_id}:user");
+            self.emit(ConversationEvent::MessageDone {
+                item_id: item_id.clone(),
+                turn_id,
+                role: MessageRole::User,
+                text: display,
+            });
+            // The local turn id is not a native receipt.
+            return Ok(op.ack(true, None).with_images(op.meta().generation, item_id, positions));
+        }
+        let readback = self.catalog_supported();
+        let (request, expected_model) = self.setting_request(op)?;
+        if matches!(op.action(), CheckedAction::ClaudeSetModel { .. }) { self.images = Images::Off; }
+        self.grant_revision += 1;
+        let revision = self.grant_revision;
+        let previous = self.menu.take();
+        self.outcome = None;
+        let id = request_id();
+        // Only failure to enqueue this frame proves that it was never sent.
+        let receipt = self.process.as_mut().ok_or_else(unsupported)?.queue_write(
+            &ClaudeOutbound::ControlRequest {
+                request_id: id.clone(),
+                request,
+            },
+        )?;
+        let unknown = || {
+            adapter_error(
+                "delivery_unknown",
+                "Claude model control was not confirmed",
+                false,
+            )
+        };
+        ClaudeProcess::wait_for_write(receipt).map_err(|_| {
+            self.settings_only = false;
+            unknown()
+        })?;
+        let (response, _) = self
+            .wait_for_control_response(&id, self.control_timeout, None)
+            .map_err(|_| unknown())?;
+        if self.grant_revision != revision {
+            self.settings_only = false;
+            return Err(unknown());
+        }
+        match response["subtype"].as_str() {
+            Some(kind @ ("success" | "error")) => {
+                let accepted = kind == "success";
+                if readback {
+                    // A definitive refusal preserves the previous verified values.
+                    // Rotate both sources so the rejected operation cannot be replayed.
+                    if !accepted && let Some(mut menu) = previous {
+                        menu.model.source = format!("claude:settings:{id}");
+                        if let Some(effort) = &mut menu.effort {
+                            effort.source = format!("claude:effort:{id}");
+                        }
+                        self.menu = Some(menu);
+                    }
+                    self.record_setting(op, &expected_model, accepted);
+                    if self.checked_result(op) == crate::protocol::OperationOutcome::Unknown {
+                        self.settings_only = false;
+                    }
+                }
+                Ok(op.ack(accepted, Some(id)))
+            }
+            _ => {
+                self.settings_only = false;
+                Err(unknown())
+            }
+        }
+    }
+
     fn set_model(&mut self, model: &str) -> Result<(), AdapterError> {
+        self.images = Images::Off;
+        self.grant_revision += 1;
+        self.menu = None;
+        self.outcome = None;
         self.control(json!({"subtype":"set_model","model":model}))
     }
 
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), AdapterError> {
+        self.grant_revision += 1;
+        self.menu = None;
+        self.outcome = None;
+        self.permission = None;
         self.control(json!({"subtype":"set_permission_mode","mode":mode}))
     }
 
     fn shutdown(&mut self) -> Result<(), AdapterError> {
+        self.facts = None;
         if let Some(process) = &mut self.process {
             process.shutdown()?;
             self.process = None;
         }
         self.events = self.permissions.expire_all();
+        self.permission = None;
         self.initialization = None;
+        self.discovery = None;
+        self.model_source = None;
+        self.images = Images::Off;
+        self.menu = None;
+        self.outcome = None;
         self.terminal_error = None;
         Ok(())
     }
@@ -687,26 +1427,13 @@ impl Adapter for ClaudeAdapter {
         if let Some(error) = &self.terminal_error {
             return Err(error.clone());
         }
-        let deadline = Instant::now() + timeout.min(MAX_POLL_WAIT);
-        for _ in 0..MAX_POLL_FRAMES {
-            let remaining = if self.events.is_empty() {
-                deadline.saturating_duration_since(Instant::now())
-            } else {
-                Duration::ZERO
-            };
-            match self.read(remaining) {
-                Ok(Some(line)) => {
-                    if let Some(frame) = self.decode(&line) {
-                        self.route(frame)?;
-                    }
-                }
-                Ok(None) => break,
-                Err(error) if self.events.is_empty() => return Err(error),
-                Err(error) => {
-                    self.terminal_error = Some(error);
-                    break;
-                }
-            }
+        self.pump_frames(timeout)?;
+        self.poll_images();
+        self.poll_skills()?;
+        if self.idle() && self.menu.as_ref().is_some_and(|m| m.refresh_on_idle) {
+            // Coalesce repeated permission updates. A failed query withdraws
+            // the menu without losing the queued turn completion.
+            let _ = self.query_model();
         }
         Ok(std::mem::take(&mut self.events))
     }

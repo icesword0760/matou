@@ -17,7 +17,7 @@ use crate::{
 
 const PAGE_ROWS: usize = 100;
 const PAGE_BYTES: usize = 128 * 1024;
-const ROW_BYTES: usize = 32 * 1024;
+pub(super) const ROW_BYTES: usize = 32 * 1024;
 const PAGE_SCAN_ROWS: usize = 256;
 const PAGE_SCAN_BYTES: usize = 8 * 1024 * 1024;
 
@@ -26,6 +26,8 @@ pub struct HistoryRow {
     pub id: String,
     pub kind: HistoryItemKind,
     pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +85,14 @@ pub struct ReplayRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayPage {
     pub snapshot: String,
+    /// Only the most recent timeline page can identify a copyable answer.
+    /// Disk-backed transcripts acquire this proof during their lazy read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_reply: Option<String>,
     pub rows: Vec<HistoryRow>,
+    /// Private timeline only. Never part of a text row, export or search result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<super::ReplayImage>,
     pub earlier: Option<ReplayCursor>,
     pub later: Option<ReplayCursor>,
     pub oldest: Option<ReplayCursor>,
@@ -102,17 +111,51 @@ pub enum HistoryResult {
 
 enum Source {
     Dsh(FrozenTranscript),
+    Rows(super::projection::Projection),
     Empty,
     Unavailable(HistoryGapKind),
 }
 
-pub(crate) struct ReplaySource {
+pub struct ReplaySource {
     id: String,
     provider: ProviderId,
     source: Source,
 }
 
 impl ReplaySource {
+    pub(crate) fn unwritten_acp(&self) -> bool {
+        self.provider == ProviderId::Antigravity
+            && matches!(self.source, Source::Unavailable(HistoryGapKind::MissingTranscript))
+    }
+
+    pub(crate) fn antigravity(root: &Path, cwd: &Path, session: &str) -> Arc<Self> {
+        let source = match super::antigravity::project(root, cwd, session) {
+            Ok(projection) => Source::Rows(projection),
+            Err(error) => Source::Unavailable(error),
+        };
+        Arc::new(Self { id: Uuid::new_v4().to_string(), provider: ProviderId::Antigravity, source })
+    }
+
+    pub(crate) fn codex(turns: &Value) -> Arc<Self> {
+        Arc::new(Self {
+            id: Uuid::new_v4().to_string(),
+            provider: ProviderId::Codex,
+            source: Source::Rows(super::codex::project(turns)),
+        })
+    }
+
+    pub(crate) fn claude(root: Option<&Path>, cwd: &Path, session: &str) -> (Arc<Self>, bool) {
+        let mut just_compacted = false;
+        let source = match super::claude::project(root, cwd, session) {
+            Ok(projection) => {
+                just_compacted = projection.rows.last().is_some_and(|r| r.kind == HistoryItemKind::Compaction);
+                Source::Rows(projection)
+            }
+            Err(error) => Source::Unavailable(error),
+        };
+        (Arc::new(Self { id: Uuid::new_v4().to_string(), provider: ProviderId::Claude, source }), just_compacted)
+    }
+
     pub(crate) fn dsh(root: Option<&Path>, cwd: &Path, saved: Option<&str>) -> Arc<Self> {
         let source = match (root, saved) {
             (_, None) => Source::Empty,
@@ -215,6 +258,7 @@ struct Job {
 
 pub(crate) struct ReplayReply {
     pub card: String,
+    pub bound_snapshot: Option<String>,
     pub request: ReplayRequest,
     pub result: HistoryResult,
 }
@@ -268,7 +312,10 @@ impl ReplayReads {
                     None
                 }
             }
-            ReplayScope::Panel => self.panels.get(card).cloned(),
+            ReplayScope::Panel => self.panels.get(card).cloned().filter(|cached| {
+                cached.source.provider != ProviderId::Codex
+                    || source().is_some_and(|(current, _, _)| Arc::ptr_eq(&cached.source, &current))
+            }),
         };
         let snapshot = snapshot
             .filter(|snapshot| snapshot.matches(&request.position))
@@ -290,6 +337,8 @@ impl ReplayReads {
                         if outgoing
                             .send(ReplayReply {
                                 card,
+                                bound_snapshot: snapshot.source.provider.uses_resume_snapshot()
+                                    .then(|| snapshot.source.id.clone()),
                                 request,
                                 result,
                             })
@@ -329,6 +378,7 @@ fn read_page(
 ) -> HistoryResult {
     let (mut disk, mut source_gap) = match &snapshot.source.source {
         Source::Empty => (None, None),
+        Source::Rows(projection) => (None, projection.gap),
         Source::Unavailable(gap) => (None, Some(*gap)),
         Source::Dsh(file) => {
             let id = &snapshot.source.id;
@@ -365,7 +415,17 @@ fn read_page(
         return HistoryResult::Failed(gap);
     }
     let disk_len = disk.as_ref().map_or(0, |index| index.len());
-    let total = disk_len + snapshot.live.len();
+    let mut final_reply = match (&snapshot.scope, position, &snapshot.source.source) {
+        (CursorSource::Transcript, ReplayPosition::Latest, Source::Rows(p)) => p.final_reply.clone(),
+        (CursorSource::Transcript, ReplayPosition::Latest, Source::Dsh(_)) =>
+            disk.as_deref().and_then(FrozenIndex::final_reply),
+        _ => None,
+    };
+    let frozen = match &snapshot.source.source {
+        Source::Rows(projection) => projection.rows.as_slice(),
+        _ => &[],
+    };
+    let total = disk_len + frozen.len() + snapshot.live.len();
     let backwards = matches!(position, ReplayPosition::Latest | ReplayPosition::Before(_));
     let mut boundary = position
         .cursor()
@@ -394,11 +454,15 @@ fn read_page(
             read_bytes += cost;
             index.read(at)
         } else {
-            Ok(Some(snapshot.live[at - disk_len].clone()))
+            let offset = at - disk_len;
+            Ok(Some(frozen.get(offset).unwrap_or_else(|| &snapshot.live[offset - frozen.len()]).clone()))
         };
         match result {
             Ok(Some(mut row)) => {
                 if bound_row(&mut row) {
+                    if final_reply.as_ref() == Some(&row.id) {
+                        final_reply = None;
+                    }
                     gap.get_or_insert(HistoryGapKind::OversizedRecord);
                 }
                 let row_size = |row: &HistoryRow| {
@@ -453,6 +517,13 @@ fn read_page(
     };
     HistoryResult::Page(ReplayPage {
         snapshot: snapshot.id.clone(),
+        final_reply: final_reply.filter(|id| rows.last().is_some_and(|row|
+            row.id == *id && row.kind == HistoryItemKind::Assistant)),
+        images: match &snapshot.source.source {
+            Source::Rows(projection) if snapshot.scope == CursorSource::Transcript => projection.images
+                .iter().filter(|image| rows.iter().any(|row| row.id == image.row)).cloned().collect(),
+            _ => vec![],
+        },
         rows,
         earlier: (start > 0 && start < end).then(|| snapshot.cursor(start)),
         later: (end < total && start < end).then(|| snapshot.cursor(end)),
@@ -551,6 +622,154 @@ mod tests {
     }
 
     #[test]
+    fn managed_codex_replay_bounds_recent_rows_and_freezes_paging() {
+        let items: Vec<_> = (0..520).map(|i| json!({"type":"agentMessage","text":i.to_string()})).collect();
+        let source = ReplaySource::codex(&json!([{"status":"completed","items":items}]));
+        let snapshot = source.timeline(&source.id).unwrap();
+        let read = |position| into_page(read_page(&snapshot, &position, &mut VecDeque::new()));
+        let latest = read(ReplayPosition::Latest);
+        assert_eq!(latest.gap, Some(HistoryGapKind::TruncatedBackfill));
+        assert_eq!(latest.rows.last().unwrap().payload, "519");
+        let earlier = read(ReplayPosition::Before(latest.earlier.unwrap()));
+        assert_eq!(earlier.rows.last().unwrap().payload, "419");
+        assert_eq!(read(ReplayPosition::From(latest.oldest.unwrap())).rows[0].payload, "20");
+        assert!(ReplaySource::codex(&json!([])).timeline(&source.id).is_none());
+    }
+
+    #[test]
+    fn codex_compact_history_only_marks_success_and_never_displays_native_payload() {
+        let source = ReplaySource::codex(&json!([
+            {"status":"completed","items":[{"type":"contextCompaction","summary":"private"}]},
+            {"status":"interrupted","items":[{"type":"contextCompaction"}]}
+        ]));
+        let snapshot = source.timeline(&source.id).unwrap();
+        let page = into_page(read_page(&snapshot, &ReplayPosition::Latest, &mut VecDeque::new()));
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].kind, HistoryItemKind::Compaction);
+        assert!(!page.rows[0].payload.to_string().contains("private"));
+        assert!(page.gap.is_none());
+    }
+
+    #[test]
+    fn managed_codex_only_offers_the_last_unclipped_successful_reply() {
+        for (status, text, expected) in [
+            ("completed", "answer".to_owned(), true),
+            ("interrupted", "interrupted".to_owned(), false),
+            ("failed", "error".to_owned(), false),
+            ("completed", "文".repeat(32_000), false),
+        ] {
+            let source = ReplaySource::codex(&json!([
+                {"status":"completed","items":[{"type":"agentMessage","text":"earlier"}]},
+                {"status":status,"items":[
+                    {"type":"enteredReviewMode","review":"current changes"},
+                    {"type":"exitedReviewMode","review":"not a second report"},
+                    {"type":"agentMessage","text":text}
+                ]}
+            ]));
+            let snapshot = source.timeline(&source.id).unwrap();
+            let page = into_page(read_page(&snapshot, &ReplayPosition::Latest, &mut VecDeque::new()));
+            assert_eq!(page.rows.len(), 2);
+            assert_eq!(page.final_reply.is_some(), expected);
+            if expected {
+                assert_eq!(page.final_reply.as_ref(), Some(&page.rows[1].id));
+                assert_eq!(page.rows[1].payload, text);
+                assert!(page.gap.is_none());
+            } else if status != "completed" {
+                assert_eq!(page.rows[1].kind, HistoryItemKind::ToolResult);
+                assert_eq!(page.rows[1].payload["name"], "review");
+                assert!(page.gap.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn replay_photos_are_bounded_private_and_only_ride_their_own_timeline_page() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 2).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let encoded = STANDARD.encode(bytes.into_inner());
+        let photo = json!({"type":"image","url":format!("data:image/png;base64,{encoded}")});
+        let mut items = vec![json!({"type":"userMessage","content":[photo]})];
+        items.extend((0..100).map(|_| json!({"type":"agentMessage","text":"answer"})));
+        items.push(json!({"type":"userMessage","content":[
+            {"type":"text","text":"字[图片]"}, photo, {"type":"image","url":"https://example.invalid/"},
+            {"type":"image","url":format!("data:image/jpeg;base64,{}", "a".repeat(1024*1024))},
+            {"type":"localImage","path":"private"}
+        ]}));
+        let source = ReplaySource::codex(&json!([{"status":"completed","items":items}]));
+        let mut snapshot = source.timeline(&source.id).unwrap();
+        let page = into_page(read_page(&snapshot, &ReplayPosition::Latest, &mut VecDeque::new()));
+        assert_eq!(page.images.len(), 1);
+        assert_eq!(page.images[0].row, page.rows.last().unwrap().id);
+        assert_eq!(page.images[0].offset, "字[图片]".len());
+        assert!(!format!("{page:?}").contains(&encoded));
+        assert!(!serde_json::to_string(&page.rows).unwrap().contains(&encoded));
+        let restored: ReplayPage = serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
+        assert_eq!(restored.images[0].preview().unwrap().1.dimensions(), (3, 2));
+        let older = into_page(read_page(&snapshot, &ReplayPosition::Before(page.earlier.unwrap()), &mut VecDeque::new()));
+        assert_eq!(older.images.len(), 1);
+        assert_eq!(older.images[0].row, older.rows[0].id);
+        snapshot.scope = CursorSource::Panel;
+        assert!(into_page(read_page(&snapshot,&ReplayPosition::Latest,&mut VecDeque::new())).images.is_empty());
+    }
+
+    #[test]
+    fn managed_codex_replay_displays_image_only_and_mixed_messages_without_reading_locations() {
+        let source = ReplaySource::codex(&json!([{"status":"completed","items":[
+            {"type":"userMessage","content":[{"type":"localImage","path":"private"}]},
+            {"type":"userMessage","content":[{"type":"text","text":"[图片] "},
+                {"type":"image","url":"https://example.invalid/private"},{"type":"text","text":"乙"}]},
+            {"type":"agentMessage","text":"reply"}
+        ]}]));
+        let snapshot = source.timeline(&source.id).unwrap();
+        let page = into_page(read_page(&snapshot, &ReplayPosition::Latest, &mut VecDeque::new()));
+        assert_eq!(page.rows[0].payload, "[图片]");
+        assert_eq!(page.rows[1].payload, "[图片] [图片]乙");
+        assert_eq!(page.gap, None);
+        assert!(!serde_json::to_string(&page).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn managed_codex_replay_excludes_private_reasoning_without_reporting_missing_messages() {
+        for (kind, answer, expected_gap) in [("reasoning", "agentMessage", None), ("reasoning", "plan", None),
+            ("unknown", "agentMessage", Some(HistoryGapKind::TruncatedBackfill))] {
+            let source = ReplaySource::codex(&json!([{"status":"completed","items":[
+                {"type":"userMessage","content":[{"type":"text","text":"question"}]},
+                {"type":kind,"text":"not for display"},
+                {"type":answer,"text":"reply"}
+            ]}]));
+            let snapshot = source.timeline(&source.id).unwrap();
+            let page = into_page(read_page(&snapshot, &ReplayPosition::Latest, &mut VecDeque::new()));
+            assert_eq!(page.rows.len(), 2);
+            assert_eq!(page.rows[0].payload, "question");
+            assert_eq!(page.rows[1].payload, "reply");
+            assert_eq!(page.final_reply.as_ref(), Some(&page.rows[1].id));
+            assert_eq!(page.gap, expected_gap);
+        }
+    }
+
+    #[test]
+    fn managed_codex_replay_does_not_infer_success_or_show_native_context() {
+        let source = ReplaySource::codex(&json!([{"status":"completed","items":[
+            {"type":"commandExecution","status":"inProgress","exitCode":0},
+            {"type":"fileChange","changes":[{"path":"hidden"}]},
+            {"type":"userMessage","content":[{"type":"text","text":"文件选段：hidden"},
+                {"type":"text","text":"仅引用路径：hidden"},{"type":"text","text":"<system-reminder>hidden"},
+                {"type":"text","text":"<environment_context>hidden"},
+                {"type":"text","text":"<user_instructions>hidden"}]},
+            {"type":"mcpToolCall","status":"completed","result":"hidden"},
+            {"type":"agentMessage","text":"字".repeat(32000)}
+        ]}]));
+        let snapshot = source.timeline(&source.id).unwrap();
+        let page = into_page(read_page(&snapshot, &ReplayPosition::Latest, &mut VecDeque::new()));
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].payload["status"], "Succeeded");
+        assert!(!serde_json::to_string(&page).unwrap().contains("hidden"));
+        assert!(page.rows[1].payload.as_str().unwrap().len() <= 32 * 1024);
+        assert_eq!(page.gap, Some(HistoryGapKind::OversizedRecord));
+    }
+
+    #[test]
     fn replay_shows_only_visible_assistant_text() {
         let fixture = Transcript::new(false, false);
         let mut message = record("assistant/message", 1, "");
@@ -607,6 +826,33 @@ mod tests {
         );
         assert!(page.gap.is_none());
         assert_eq!(page.rows[2].payload, json!({"name":null,"content":"done"}));
+    }
+
+    #[test]
+    fn dsh_copy_requires_a_matching_completed_turn_at_the_visible_tail() {
+        for compressed in [false, true] {
+            for (end, turn, after, offered) in [
+                ("completed", 3, false, true),
+                ("aborted", 3, false, false),
+                ("completed", 4, false, false),
+                ("completed", 3, true, false),
+            ] {
+                let fixture = Transcript::new(compressed, false);
+                fixture.append(&json!({"type":"turn/start","seq":1,"data":{"turn":3}}));
+                let mut answer = record("assistant/message", 2, "visible reply");
+                answer["data"]["turn"] = json!(3);
+                fixture.append(&answer);
+                fixture.append(&json!({"type":"turn/end","seq":3,"data":{"turn":turn,"reason":{"kind":end}}}));
+                if after {
+                    fixture.append(&json!({"type":"turn/start","seq":4,"data":{"turn":4}}));
+                }
+                let source = fixture.source(Some("saved"));
+                let snapshot = source.timeline(&source.id).unwrap();
+                let page = into_page(read_page(&snapshot, &ReplayPosition::Latest, &mut VecDeque::new()));
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(page.final_reply.as_ref(), offered.then_some(&page.rows[0].id));
+            }
+        }
     }
 
     #[test]

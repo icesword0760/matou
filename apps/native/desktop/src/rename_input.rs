@@ -2,6 +2,133 @@
 //! GPUI's EntityInputHandler supplies platform text composition and selection.
 use gpui::{prelude::*, *};
 use std::ops::Range;
+use matou_native_runtime::protocol::DraftEdit;
+
+#[derive(Default)]
+pub(super) struct DraftJournal {
+    pub pending: std::collections::VecDeque<(DraftEdit, String)>,
+    pub overflow: bool,
+    // Local editor marker only. Never serialized or replayed as a draft operation.
+    token: Option<ComposerToken>,
+    group: u64,
+    restore_through: u64,
+    // Only an Undo queued on this base gives the owner a matching Redo.
+    redo_depth: usize,
+    bytes: usize,
+    composition: Option<Range<usize>>,
+}
+
+struct ComposerToken {
+    range: Range<usize>,
+    spelling: String,
+    intact: bool,
+    skill: bool,
+    inserted_space: bool,
+}
+
+impl DraftJournal {
+    // Follow committed replacements, even when the journal later coalesces
+    // them. An edit through the token permanently revokes deletion by identity.
+    fn track_token(&mut self, edit: Range<usize>, inserted: usize) {
+        let Some(token) = &mut self.token else { return };
+        let r = &mut token.range;
+        if edit.start <= r.end && edit.end >= r.end { token.inserted_space = false; }
+        if edit.end <= r.start {
+            *r = r.start - edit.len() + inserted..r.end - edit.len() + inserted;
+        } else if edit.start < r.end {
+            token.intact = false;
+            *r = r.start.min(edit.start)..r.end.max(edit.end) - edit.len() + inserted;
+            if r.start == r.end { self.token = None; }
+        }
+    }
+
+    pub fn take(&mut self, count: usize) -> Vec<(DraftEdit, String)> {
+        let batch: Vec<_> = self.pending.drain(..count).collect();
+        self.bytes -= batch.iter().map(|(_, text)| text.len()).sum::<usize>();
+        batch
+    }
+
+    pub fn retry(&mut self, batch: Vec<(DraftEdit, String)>) {
+        self.bytes += batch.iter().map(|(_, text)| text.len()).sum::<usize>();
+        if self.bytes > 256 * 1024 || self.pending.len() + batch.len() > DraftEdit::LIMIT * 2 {
+            self.overflow = true;
+            return;
+        }
+        for entry in batch.into_iter().rev() {
+            self.pending.push_front(entry);
+        }
+    }
+
+    fn cancel_insertion(&mut self, group: u64, range: Range<usize>, source: &str) -> bool {
+        let Some((DraftEdit::Replace { start, end, insert, group: queued, .. }, body)) =
+            self.pending.back() else { return false };
+        if *queued != group || start != end || *insert == 0 || *start != range.start
+            || *insert != range.len() || source.get(range) != Some(body.as_str())
+        {
+            return false;
+        }
+        self.bytes -= body.len();
+        self.pending.pop_back();
+        true
+    }
+
+    fn restore(&mut self, text: &str) {
+        self.restore_through = self.group;
+        self.record(DraftEdit::Restore, text);
+    }
+
+    // Both a fresh deletion and a replayed deletion may undo the exact
+    // unsent tail. Only that deletion needs to remember how to put it back.
+    fn replace(&mut self, group: u64, range: Range<usize>, body: &str, before: &str,
+        prior: Option<u64>, grouped: bool) -> Option<u64> {
+        if body.is_empty() && let Some(added) = prior
+            && self.cancel_insertion(added, range.clone(), before)
+        {
+            return Some(added);
+        }
+        if !range.is_empty() || !body.is_empty() {
+            self.record(DraftEdit::Replace {
+                start: range.start, end: range.end, insert: body.len(), group, grouped,
+            }, body);
+        }
+        None
+    }
+
+    fn replay(&mut self, group: u64, edit: HistoryRange, before: &str, after: &str,
+        prior: Option<u64>) -> Option<u64> {
+        if let Some(body) = edit.replacement(before, after) {
+            self.replace(group, edit.start..edit.old_end, body, before, prior, before == after)
+        } else {
+            self.restore(after);
+            None
+        }
+    }
+
+    fn record(&mut self, op: DraftEdit, value: &str) {
+        if self.overflow { return; }
+        if self.bytes + value.len() > 256 * 1024 || self.pending.len() >= DraftEdit::LIMIT * 2 {
+            self.overflow = true;
+            return;
+        }
+        self.redo_depth = match op {
+            DraftEdit::Undo { .. } => self.redo_depth + 1,
+            DraftEdit::Redo { .. } => self.redo_depth - 1,
+            _ => 0,
+        };
+        self.bytes += value.len();
+        if let DraftEdit::Replace { start, end, group, .. } = &op
+            && start == end
+            && let Some((DraftEdit::Replace { start: prev, end: old_end, insert, group: last, grouped }, body)) = self.pending.back_mut()
+            && last == group && *prev + *insert == *start
+        {
+            *grouped |= *prev != *old_end;
+            body.push_str(value);
+            *insert += value.len();
+            return;
+        }
+        self.pending.push_back((op, value.into()));
+    }
+}
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::terminal_input::read_clipboard_text;
@@ -16,7 +143,32 @@ pub enum RenameInputEvent {
     Cancel,
 }
 
+#[derive(Clone, Copy)]
+struct HistoryRange {
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+}
+
+impl HistoryRange {
+    // Verify the recorded operation against both native states. Never infer
+    // an interval from the text or a length difference.
+    fn replacement<'a>(self, before: &str, after: &'a str) -> Option<&'a str> {
+        let Self { start, old_end, new_end } = self;
+        before.get(start..old_end)?;
+        let body = after.get(start..new_end)?;
+        (before[..start] == after[..start] && before[old_end..] == after[new_end..])
+            .then_some(body)
+    }
+}
+
 struct EditState {
+    group: u64,
+    // Original byte interval and the end of its replacement, independent
+    // of how many outbound batches shared this typing group.
+    edit: Option<HistoryRange>,
+    // Only the deletion that cancelled a queued insertion carries this.
+    resume_group: Option<u64>,
     text: String,
     selection: Range<usize>,
     reversed: bool,
@@ -101,6 +253,7 @@ pub struct RenameInput {
     undo: Vec<EditState>,
     redo: Vec<EditState>,
     typing: bool,
+    pub(super) journal: Option<DraftJournal>,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
     scroll: Pixels,
@@ -128,6 +281,7 @@ impl RenameInput {
             undo: Vec::new(),
             redo: Vec::new(),
             typing: false,
+            journal: None,
             layout: None,
             bounds: None,
             scroll: px(0.),
@@ -196,6 +350,14 @@ impl RenameInput {
     }
 
     pub fn set_composer_skin(&mut self, skin: &crate::skin_engine::ResolvedSkin) {
+        if self.session_loader_search_style {
+            // Composer searches sit on the conversation surface. The standalone
+            // session picker uses a dark search field even in the light theme.
+            let style = crate::conversation_style::ConversationStyle::resolve(skin);
+            self.text_color = Some(rgba(style.text));
+            self.placeholder_color = Some(rgba(style.secondary));
+            return;
+        }
         self.set_popover_skin(skin);
         if let Some(document) = &mut self.document {
             document.composer_cursor = Some(if skin.settings_is_dark() {
@@ -262,6 +424,83 @@ impl RenameInput {
     pub fn composing(&self) -> bool {
         self.marked.is_some()
     }
+    pub(super) fn mark_composer_token(&mut self, range: Range<usize>, skill: bool) {
+        if let Some(j) = &mut self.journal {
+            j.token = self.text.get(range.clone()).map(|s| ComposerToken {
+                range, spelling: s.into(), intact: true, skill, inserted_space: false,
+            });
+        }
+    }
+
+    // None means deleted or replaced with prose. Err means changed: never remove by
+    // coordinates alone, even if another token now has the same spelling.
+    pub(super) fn composer_token(&self) -> Option<Result<Range<usize>, ()>> {
+        let t = self.journal.as_ref()?.token.as_ref()?;
+        let r = t.range.clone();
+        let current = self.text.get(r.clone());
+        if !t.intact && current.is_some_and(|s| !s.contains(['/', '$'])) {
+            return None;
+        }
+        let exact = t.intact && current == Some(t.spelling.as_str())
+            && self.text[..r.start].chars().next_back().is_none_or(char::is_whitespace)
+            && self.text[r.end..].chars().next().is_none_or(char::is_whitespace);
+        Some(if exact { Ok(r) } else { Err(()) })
+    }
+
+    pub(super) fn remove_composer_token(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.composing() || self.document_read_only() { return false; }
+        let Some(Ok(mut range)) = self.composer_token() else { return false };
+        if self.journal.as_ref().and_then(|j| j.token.as_ref()).is_some_and(|t| t.inserted_space)
+            && self.text.as_bytes().get(range.end) == Some(&b' ')
+        {
+            range.end += 1;
+        }
+        self.replace(range, "", false, cx);
+        true
+    }
+
+    pub(super) fn composer_typing(&self) -> bool {
+        self.typing
+    }
+
+    pub(super) fn composer_cursor(&self) -> Option<usize> {
+        (self.selection.is_empty() && self.marked.is_none()).then(|| self.cursor())
+    }
+
+    pub(super) fn restore_composer_caret(&mut self, at: usize) {
+        if self.marked.is_none() && self.text.is_char_boundary(at) {
+            self.selection = at..at;
+            self.reversed = false;
+            self.follow_document_cursor();
+        }
+    }
+
+    /// A tray edit rotates the undo journal, but the text may be identical
+    /// or only lose an @query. Never carry a selection across unrelated text.
+    pub(super) fn position_composer(&mut self, previous: Option<&Self>) {
+        let end = self.text.len();
+        self.selection = end..end;
+        let Some(old) = previous.filter(|e| !e.composing()) else { return };
+        if self.text == old.text {
+            self.selection = old.selection.clone();
+            self.reversed = old.reversed;
+        } else if let Some(cursor) = old.composer_cursor()
+            && let Some(removed) = old.text.len().checked_sub(end)
+            && let Some(start) = cursor.checked_sub(removed)
+            && old.text.get(start..cursor).is_some_and(|word| word.starts_with('@'))
+            && self.text.get(..start) == old.text.get(..start)
+            && self.text.get(start..) == old.text.get(cursor..)
+        {
+            self.selection = start..start;
+        }
+    }
+
+    pub(super) fn complete_word(&mut self, range: Range<usize>, word: &str, cx: &mut Context<Self>) {
+        if self.composer_cursor() == Some(range.end) && self.text.get(range.clone()).is_some() {
+            self.replace(range, word, false, cx);
+        }
+    }
+
     fn cursor(&self) -> usize {
         if self.reversed {
             self.selection.start
@@ -290,6 +529,9 @@ impl RenameInput {
 
     fn edit_state(&self) -> EditState {
         EditState {
+            group: 0,
+            edit: None,
+            resume_group: None,
             text: self.text.clone(),
             selection: self.selection.clone(),
             reversed: self.reversed,
@@ -297,6 +539,9 @@ impl RenameInput {
     }
 
     fn restore_edit_state(&mut self, state: EditState, cx: &mut Context<Self>) {
+        if let Some(j) = &mut self.journal {
+            j.composition = None;
+        }
         self.text = state.text;
         self.selection = state.selection;
         self.reversed = state.reversed;
@@ -306,7 +551,19 @@ impl RenameInput {
         cx.notify();
     }
 
-    fn restore_history(&mut self, redo: bool, cx: &mut Context<Self>) {
+    pub(super) fn keep_local_draft(&mut self) {
+        let j = self.journal.as_mut().unwrap();
+        j.pending.clear();
+        j.bytes = 0;
+        j.overflow = false;
+        self.typing = false;
+        // Keep the marked span and original selection intact. Only committed
+        // text belongs to the recovery frame.
+        let committed = self.before_composition.as_ref().map_or(&self.text, |s| &s.text);
+        j.restore(committed);
+    }
+
+    pub(super) fn restore_history(&mut self, redo: bool, cx: &mut Context<Self>) {
         if self.document_read_only() {
             return;
         }
@@ -317,7 +574,58 @@ impl RenameInput {
             self.undo.pop()
         };
         if let Some(state) = state {
-            let current = self.edit_state();
+            let mut current = self.edit_state();
+            current.group = state.group;
+            if let Some(j) = &mut self.journal {
+                if j.token.is_some() {
+                    let edit = state.edit.map(|e| if redo { e } else {
+                        HistoryRange { start: e.start, old_end: e.new_end, new_end: e.old_end }
+                    });
+                    if let Some(e) = edit.filter(|e| e.replacement(&self.text, &state.text).is_some()) {
+                        j.track_token(e.start..e.old_end, e.new_end - e.start);
+                    } else if let Some(t) = &mut j.token {
+                        t.intact = false;
+                        t.range = 0..state.text.len();
+                    }
+                }
+                let group = state.group;
+                current.edit = state.edit;
+                if group <= j.restore_through {
+                    j.record(DraftEdit::Restore, &state.text);
+                } else if let (Some(resume), Some(edit)) = (state.resume_group, state.edit) {
+                    // Undo the deletion by completing the original insertion
+                    // group, including any prefix already sent to the owner.
+                    let inverse = HistoryRange {
+                        start: edit.start, old_end: edit.new_end, new_end: edit.old_end,
+                    };
+                    j.replay(resume, inverse, &self.text, &state.text, None);
+                } else if redo {
+                    if j.redo_depth > 0 {
+                        j.record(DraftEdit::Redo { group }, &state.text);
+                    } else if let Some(edit) = state.edit {
+                        current.resume_group = j.replay(group, edit, &self.text, &state.text,
+                            self.undo.last().map(|head| head.group));
+                    } else {
+                        j.restore(&state.text);
+                    }
+                } else {
+                    // A pending tail can be shorter than this undo group.
+                    // Suppress only that insertion. Undo the already-sent
+                    // prefix separately and replay the full operation on redo.
+                    let cancelled = state.edit.and_then(|edit| {
+                        let (DraftEdit::Replace { start, .. }, _) = j.pending.back()? else { return None };
+                        let start = *start;
+                        if start < edit.start || start >= edit.new_end { return None; }
+                        edit.replacement(&state.text, &self.text)?;
+                        j.cancel_insertion(group, start..edit.new_end, &self.text)
+                            .then_some(start == edit.start && edit.old_end == edit.start)
+                    });
+                    if cancelled != Some(true) {
+                        j.record(DraftEdit::Undo { group }, &state.text);
+                        if cancelled.is_some() { j.redo_depth = 0; }
+                    }
+                }
+            }
             if redo {
                 self.undo.push(current);
             } else {
@@ -331,7 +639,7 @@ impl RenameInput {
         if self.document_read_only() {
             return;
         }
-        let insert: String = if self.document.is_some() {
+        let mut insert: String = if self.document.is_some() {
             let available = INSTRUCTIONS_MAX_BYTES.saturating_sub(self.text.len() - range.len());
             let mut end = text.len().min(available);
             while !text.is_char_boundary(end) {
@@ -357,19 +665,54 @@ impl RenameInput {
                 })
                 .collect()
         };
+        // Separate a selected skill from its first committed argument. Never
+        // edit on selection, during IME preedit or when replacing the name.
+        let separate = range.end == self.text.len()
+            && insert.chars().next().is_some_and(|ch| !ch.is_whitespace())
+            && self.journal.as_ref().is_some_and(|j| {
+                let original = j.composition.as_ref().unwrap_or(&range);
+                original.is_empty() && j.token.as_ref().is_some_and(|token| {
+                    token.skill && token.intact && token.range.end == original.start
+                })
+            });
+        if separate { insert.insert(0, ' '); }
         let composition = self.before_composition.take();
         let typing = typing
             && composition.is_none()
             && !text.is_empty()
             && text.graphemes(true).nth(1).is_none();
-        let previous = composition.unwrap_or_else(|| self.edit_state());
+        // A continuous typing group already owns its undo snapshot.
+        let continuing = typing && self.typing;
+        let changed = self.text[range.clone()] != insert;
+        let mut previous = composition.or_else(|| (!continuing).then(|| self.edit_state()));
+        if let Some(j) = &mut self.journal {
+            let original = j.composition.take().unwrap_or_else(|| range.clone());
+            j.track_token(original.clone(), insert.len());
+            if separate && let Some(token) = &mut j.token { token.inserted_space = true; }
+            if let Some(state) = &mut previous {
+                j.group += 1;
+                state.group = j.group;
+                state.edit = Some(HistoryRange {
+                    start: original.start, old_end: original.end, new_end: original.start + insert.len(),
+                });
+            } else if let Some(head) = self.undo.last_mut() {
+                head.edit = head.edit.filter(|edit| original.is_empty() && edit.new_end == original.start)
+                    .map(|edit| HistoryRange { new_end: edit.new_end + insert.len(), ..edit });
+            }
+            let before = previous.as_ref().map_or(&self.text, |state| &state.text);
+            let resume = j.replace(j.group, original, &insert, before,
+                self.undo.last().map(|head| head.group), false);
+            if let Some(state) = &mut previous {
+                state.resume_group = resume;
+            }
+        }
         self.text.replace_range(range.clone(), &insert);
         let end = range.start + insert.len();
         self.selection = end..end;
         self.reversed = false;
         self.marked = None;
-        if self.text != previous.text {
-            if !(typing && self.typing) {
+        if previous.as_ref().map_or(changed, |state| self.text != state.text) {
+            if let Some(previous) = previous {
                 self.undo.push(previous);
             }
             self.redo.clear();
@@ -447,7 +790,11 @@ impl RenameInput {
         };
         self.text.floor_char_boundary(index)
     }
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace(self.selection.clone(), text, false, cx);
+    }
+
+    pub(super) fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = &e.keystroke.key;
         let m = &e.keystroke.modifiers;
         let shortcut = if cfg!(target_os = "macos") {
@@ -526,7 +873,7 @@ impl RenameInput {
             "v" if shortcut => {
                 self.typing = false;
                 if let Some(text) = read_clipboard_text(cx) {
-                    self.replace(self.selection.clone(), &text, false, cx);
+                    self.paste_text(&text, cx);
                 }
             }
             "left" | "right" | "home" | "end" => {
@@ -957,6 +1304,9 @@ impl EntityInputHandler for RenameInput {
             && self.text.len() - range.len() + text.len() > INSTRUCTIONS_MAX_BYTES
         {
             return;
+        }
+        if let Some(j) = &mut self.journal {
+            j.composition.get_or_insert_with(|| range.clone());
         }
         self.text.replace_range(range.clone(), text);
         self.follow_document_cursor();

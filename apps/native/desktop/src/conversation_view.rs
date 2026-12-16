@@ -31,12 +31,13 @@ use crate::{
     conversation_input::{self, ConversationInput},
     conversation_skin,
     conversation_states,
-    conversation_style::{ConversationStyle, RADIUS_LG},
+    conversation_style::{ConversationStyle, RADIUS_LG, RADIUS_XL},
     skin_engine::{ResolvedSkin, SurfaceRole, SurfaceRolePalette},
 };
 
 pub use crate::card_status_strip::{ConversationStateView, HostStatus, StatusAction};
 
+pub mod composer;
 mod history_panel;
 use history_panel::HistoryPanel;
 mod history_process_group;
@@ -56,6 +57,7 @@ pub(super) enum RequestSpace {
     OneMessageLine,
     CompactHeader,
     ScrollCard,
+    RequestOnly,
 }
 
 impl RequestSpace {
@@ -66,18 +68,29 @@ impl RequestSpace {
             Self::OneMessageLine
         } else if height >= px(323.) {
             Self::CompactHeader
-        } else {
+        } else if height >= px(176.) {
             Self::ScrollCard
+        } else {
+            // A two-row approval needs about 150pt, plus the usual 24pt of history.
+            Self::RequestOnly
         }
     }
 
+    pub(super) fn body_top_padding(self) -> f32 {
+        if self == Self::RequestOnly { 4. } else { 12. }
+    }
+
     pub(super) fn body_minimum(self) -> f32 {
-        // In a short card the viewport includes the body's 12pt top padding.
-        if self == Self::Normal { 24. } else { 36. }
+        // The minimum includes the padding above the first line in short cards.
+        if self == Self::Normal { 24. } else { self.body_top_padding() + 24. }
     }
 
     pub(super) fn compact_header(self) -> bool {
-        matches!(self, Self::CompactHeader | Self::ScrollCard)
+        self == Self::CompactHeader || self.scroll_card()
+    }
+
+    pub(super) fn scroll_card(self) -> bool {
+        matches!(self, Self::ScrollCard | Self::RequestOnly)
     }
 }
 
@@ -111,12 +124,15 @@ fn flow_gap(previous: Option<FlowKind>, next: FlowKind) -> f32 {
 
 pub struct ConversationView {
     pub(super) timeline: Timeline,
+    copied_message: Option<(SharedString, Task<()>)>,
     live_rows: LiveRows,
     pub(super) provider: Option<ProviderProfile>,
     command_menu_open: bool,
+    pub(crate) composer: composer::Composer,
     pub(super) skin: Arc<ResolvedSkin>,
     follow_tail: bool,
     scroll_anchor: Option<RowAnchor>,
+    anchor_offset: Pixels,
     replay: ReplayTimeline,
     list: ListState,
     scrollbar_hovered: bool,
@@ -125,11 +141,11 @@ pub struct ConversationView {
     pub(super) send_command: Option<Arc<dyn Fn(WorkerCommand) -> bool>>,
     pub(super) request_controls: HashMap<TimelineItemId, RequestControls>,
     pub(super) request_in_flight: Option<TimelineItemId>,
-    pinned_request: Option<TimelineItemId>,
+    pub(super) pinned_request: Option<TimelineItemId>,
     request_space: Option<RequestSpace>,
     pub(super) request_scroll: ScrollHandle,
     pub(super) request_focus: Option<TimelineItemId>,
-    pub(super) usage: Option<(u64, u64)>,
+    pub(super) usage: Option<conversation_input::Usage>,
     pub(super) input: ConversationInput,
     pub(super) engine: EngineState,
     pub history_open: bool,
@@ -145,6 +161,7 @@ pub struct ConversationView {
     pub history_return: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) retry: Option<Arc<dyn Fn() -> bool>>,
     pub(super) retrying: bool,
+    pub(super) response_retry: Option<String>,
     latest_worker_event: Option<(u64, u64)>,
     pub open_settings: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     pub(super) strip: conversation_states::StripControls,
@@ -154,6 +171,7 @@ pub struct ConversationView {
     pub(super) strip_read_only: bool,
     pub(super) strip_blocked: bool,
     pub(super) backfill_failed: bool,
+    pub(super) restore_status: Option<matou_native_runtime::protocol::RestoreStatus>,
     pub(super) state_surface: Option<ConversationStateView>,
 }
 
@@ -184,6 +202,7 @@ impl ConversationView {
             history_return: None,
             retry: None,
             retrying: false,
+            response_retry: None,
             latest_worker_event: None,
             open_settings: None,
             strip: conversation_states::StripControls::new(cx),
@@ -193,14 +212,18 @@ impl ConversationView {
             strip_read_only: false,
             strip_blocked: false,
             backfill_failed: false,
+            restore_status: None,
             state_surface: None,
             timeline: Timeline::default(),
+            copied_message: None,
             live_rows: LiveRows::default(),
             provider: None,
             command_menu_open: false,
+            composer: Default::default(),
             skin,
             follow_tail: true,
             scroll_anchor: None,
+            anchor_offset: px(0.),
             replay: ReplayTimeline::default(),
             list,
             scrollbar_hovered: false,
@@ -247,6 +270,7 @@ impl ConversationView {
         self.displayed_state().is_some()
     }
     pub fn open_status_menu(&mut self, p: Point<Pixels>, w: &mut Window, c: &mut Context<Self>) {
+        self.composer.close();
         self.strip.open(p, true, w, c);
         c.notify();
     }
@@ -268,14 +292,39 @@ impl ConversationView {
         &self.timeline
     }
 
+    pub fn waiting_for_decision(&self) -> bool {
+        matches!(self.engine, EngineState::Ready { waiting: true, .. })
+    }
+
     pub(super) fn configure_provider(&mut self, profile: Option<ProviderProfile>) {
+        // A shell card has no provider profile. Match the isolated settings
+        // fixture so its catalog passes the same owner check as a provider card.
+        #[cfg(all(debug_assertions, feature = "conversation-fake"))]
+        let profile = profile.or_else(|| {
+            use matou_native_runtime::conversation::{ProviderId, provider::fixtures_enabled};
+            if fixtures_enabled()
+                && matou_native_runtime::protocol::Features::local().composer_v1
+                && std::env::var("MATOU_DISABLE_LIVE_EGRESS").as_deref() == Ok("1")
+                && std::env::var("MATOU_TEST_COMPOSER_CLI").as_deref() == Ok("1")
+                && std::env::var("MATOU_TEST_PRIMARY_MODEL").as_deref() == Ok("codex")
+            {
+                return ProviderProfile::for_provider(ProviderId::Codex).ok();
+            }
+            None
+        });
         if self.provider != profile {
+            self.composer.disconnect();
             self.provider = profile;
             self.command_menu_open = false;
         }
     }
 
     pub fn apply(&mut self, envelope: EventEnvelope, cx: &mut Context<Self>) {
+        use matou_native_runtime::conversation::{ProviderId, TurnEndReason};
+        if self.composer.card.as_ref().is_some_and(|id| *id != envelope.meta.card_id) {
+            return;
+        }
+        self.expire_resume_history(&envelope);
         if !self.replay.accepts(&envelope) {
             return;
         }
@@ -289,8 +338,48 @@ impl ConversationView {
             .latest_worker_event
             .is_none_or(|latest| sequence > latest)
         {
+            self.observe_setting_turn(&envelope);
+            self.observe_reply(&envelope);
+            if envelope.meta.provider == ProviderId::Antigravity
+                && matches!(envelope.event, ConversationEvent::TurnEnded {
+                    reason: TurnEndReason::Failed, detail: None, ..
+                })
+            {
+                self.composer.feedback = Some(self.strip_locale.text(
+                    "未收到完整回复，请检查模型服务后重试",
+                    "No complete reply. Check the model service and try again.",
+                ).into());
+            }
             self.live_rows.observe_identity(&envelope.meta);
+            match &envelope.event {
+                ConversationEvent::ResponseRetry { turn_id, .. } => self.response_retry = Some(turn_id.clone()),
+                ConversationEvent::MessageDelta { turn_id, .. } | ConversationEvent::MessageDone { turn_id, .. }
+                | ConversationEvent::TurnEnded { turn_id, .. }
+                    if self.response_retry.as_ref() == Some(turn_id) => self.response_retry = None,
+                ConversationEvent::Ready | ConversationEvent::Error { .. } | ConversationEvent::ToolStarted { .. }
+                | ConversationEvent::TurnStarted { .. } => self.response_retry = None,
+                ConversationEvent::UsageUpdated {
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    self.usage = Some(conversation_input::Usage::Tokens(
+                        *input_tokens,
+                        *output_tokens,
+                    ));
+                }
+                ConversationEvent::ContextUsageUpdated { used, size } => {
+                    self.usage = Some(conversation_input::Usage::Context(*used, *size));
+                }
+                _ => {}
+            }
             self.latest_worker_event = Some(sequence);
+            if matches!(envelope.event, ConversationEvent::Ready)
+                && self.input.observe_ready(&envelope.meta)
+            {
+                // The last Draft may already have arrived. The editor still
+                // checks snapshot, conflict, IME and pending edit ownership.
+                conversation_input::sync_editor(self, cx);
+            }
             if matches!(&envelope.event, ConversationEvent::Error { .. }) {
                 self.state_surface = Some(if self.retrying {
                     ConversationStateView::RecoveryFailed
@@ -313,12 +402,8 @@ impl ConversationView {
             } else {
                 None
             };
-        if let ConversationEvent::UsageUpdated {
-            input_tokens,
-            output_tokens,
-        } = &envelope.event
-        {
-            self.usage = Some((*input_tokens, *output_tokens));
+        if matches!(envelope.event, ConversationEvent::TurnStoppedLocally { .. }) {
+            self.observe_reply(&envelope);
         }
         self.timeline.apply(envelope);
         if let Some(meta) = incoming_request
@@ -331,11 +416,13 @@ impl ConversationView {
         {
             self.request_controls
                 .entry(item.id.clone())
-                .or_insert_with(|| RequestControls::new(request, &self.skin, cx));
+                .or_insert_with(|| RequestControls::new(&item.id, request, &self.skin, cx));
             if self
                 .pinned_request
                 .as_ref()
                 .is_none_or(|id| self.request_is_closed(id))
+                || (matches!(item.kind, TimelineKind::Question { state: RequestState::Pending, .. })
+                    && !self.question_pinned())
             {
                 self.open_request(item.id.clone(), cx);
             }
@@ -354,7 +441,8 @@ impl ConversationView {
                 .pinned_request
                 .as_ref()
                 .filter(|id| matches_request(id) && self.request_is_closed(id))
-                .and_then(|id| self.pending_requests_after(id).next())
+                .and_then(|id| self.pending_requests_after(id)
+                    .min_by_key(|item| !matches!(item.kind, TimelineKind::Question { .. })))
                 .map(|item| item.id.clone());
             if let Some(next) = next {
                 self.open_request(next, cx);
@@ -381,6 +469,7 @@ impl ConversationView {
         }
         self.skin = skin;
         self.input.set_skin(&self.skin, cx);
+        self.refresh_composer_editors(cx);
         for controls in self.request_controls.values() {
             controls.set_skin(&self.skin, cx);
         }
@@ -395,6 +484,9 @@ impl ConversationView {
             && matches!(host.state, ConversationStateView::ProviderRestoring | ConversationStateView::PathUnavailable | ConversationStateView::EgressPaused)
         {
             return Some(host.state);
+        }
+        if self.restore_status.is_some() {
+            return Some(ConversationStateView::RestoreUnverified);
         }
         if self.retrying || self.switch_in_progress {
             return Some(ConversationStateView::LoadingHistory);
@@ -428,7 +520,10 @@ impl ConversationView {
                 .state_surface
                 .or(Some(ConversationStateView::LoadingHistory)),
             EngineState::StopUnconfirmed => Some(ConversationStateView::StopUnconfirmed),
-            EngineState::RecoveryFailed => Some(ConversationStateView::RecoveryFailed),
+            EngineState::RecoveryFailed => match self.state_surface {
+                Some(ConversationStateView::RestoreUnverified | ConversationStateView::NetworkInterrupted) => self.state_surface,
+                _ => Some(ConversationStateView::RecoveryFailed),
+            },
             _ => self.state_surface,
         }
     }
@@ -447,6 +542,9 @@ impl ConversationView {
         ) {
             self.retrying = false;
         }
+        if self.engine != state {
+            self.composer.engine_changed(state);
+        }
         self.engine = state;
         self.show_saved_draft = self.switch_failure.is_some()
             && matches!(
@@ -459,6 +557,7 @@ impl ConversationView {
                 Some(
                     ConversationStateView::NetworkInterrupted
                         | ConversationStateView::RecoveryFailed
+                        | ConversationStateView::RestoreUnverified
                         | ConversationStateView::UnsupportedTarget
                 )
             )
@@ -472,11 +571,13 @@ impl ConversationView {
             self.retrying = false;
         }
         self.input.sync_engine(state);
+        self.reconcile_next_setting();
         cx.notify();
     }
 
     pub(super) fn handle_worker_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
         match event {
+            WorkerEvent::Facts(_) | WorkerEvent::SentImages(..) => {}
             WorkerEvent::Envelope(envelope) => self.apply(envelope, cx),
             WorkerEvent::State(state) => self.set_engine(state, cx),
             WorkerEvent::Receipt(receipt) => {
@@ -499,17 +600,20 @@ impl ConversationView {
                     };
                     if !self.input.fail_send(self.engine, notice) {
                         let retrying = std::mem::take(&mut self.retrying);
-                        self.state_surface =
-                            Some(if matches!(error, ControllerError::UnsupportedMode(_)) || matches!(&error, ControllerError::Adapter(e) if e.code == "unsupported") {
+                        self.state_surface = Some(match &error {
+                            ControllerError::UnsupportedMode(_) => ConversationStateView::UnsupportedTarget,
+                            ControllerError::Adapter(e) if e.code == "unsupported" => {
                                 ConversationStateView::UnsupportedTarget
-                            } else if retrying || matches!(
-                                self.engine,
-                                EngineState::Starting | EngineState::Recovering
-                            ) {
-                                ConversationStateView::RecoveryFailed
-                            } else {
+                            }
+                            ControllerError::Adapter(e) if e.code == "NETWORK_INTERRUPTED" => {
                                 ConversationStateView::NetworkInterrupted
-                            });
+                            }
+                            _ if retrying || matches!(
+                                self.engine,
+                                EngineState::Starting | EngineState::Recovering | EngineState::RecoveryFailed
+                            ) => ConversationStateView::RecoveryFailed,
+                            _ => ConversationStateView::NetworkInterrupted,
+                        });
                     }
                 }
                 cx.notify();
@@ -523,6 +627,27 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         match update {
+            ConversationUpdate::Restore(status) => {
+                use matou_native_runtime::protocol::RestoreStatus::*;
+                self.retrying = false;
+                self.state_surface = None;
+                self.restore_status = match status {
+                    Restored => {
+                        self.permission_reverified();
+                        None
+                    }
+                    Blocked(_) => {
+                        self.set_engine(EngineState::RecoveryFailed, cx);
+                        Some(status)
+                    }
+                    Checking | Confirm { .. } => {
+                        self.set_engine(EngineState::Recovering, cx);
+                        Some(status)
+                    }
+                };
+                cx.notify();
+            }
+            ConversationUpdate::Composer(event) => self.receive_composer(event,cx),
             ConversationUpdate::Mode(_)
             | ConversationUpdate::SwitchConfirmation { .. }
             => {}
@@ -554,13 +679,25 @@ impl ConversationView {
                 self.handle_worker_event(WorkerEvent::Receipt(receipt), cx)
             }
             ConversationUpdate::Draft(draft) => {
+                // The GPUI editor observer may still be queued behind this frame.
+                if self.input.awaiting_receipt() && self.input.authority.as_ref().is_some_and(|base|
+                    base.generation == draft.generation && base.version.checked_add(1) == Some(draft.version))
+                {
+                    conversation_input::sync_editor(self, cx);
+                }
+                let previous = self.input.authority.as_ref().map(|base| base.generation.clone());
                 self.input.accept_draft(draft, None, &self.skin, cx);
+                if self.input.authority.as_ref().is_some_and(|current| previous.as_ref() != Some(&current.generation)) {
+                    self.restore_draft_view(cx);
+                }
                 conversation_input::sync_editor(self, cx);
+                self.sync_composer_draft(cx);
             }
-            ConversationUpdate::DraftEdited { draft, accepted } => {
+            ConversationUpdate::DraftEdited { draft, accepted, request_id } => {
                 self.input
-                    .accept_draft(draft, Some(accepted), &self.skin, cx);
+                    .accept_draft(draft, Some((accepted, request_id)), &self.skin, cx);
                 conversation_input::sync_editor(self, cx);
+                self.sync_composer_draft(cx);
             }
             ConversationUpdate::History { page, tail } => {
                 self.history_pending = false;
@@ -572,8 +709,23 @@ impl ConversationView {
             ConversationUpdate::HistoryResult { request, result } => {
                 self.receive_history(request, result, cx)
             }
+            // Inspect sends State then Error. Retry can return only Error.
+            // Keep the local refusal out of request errors and their raw text.
+            ConversationUpdate::Error { code, message }
+                if matches!(code.as_str(), "CONVERSATION_RESTORE_FAILED" | "CONVERSATION_REQUEST_FAILED")
+                    && message == matou_native_runtime::owner::UNVERIFIED_RESTORE_MESSAGE =>
+            {
+                self.state_surface = Some(ConversationStateView::RestoreUnverified);
+                self.set_engine(EngineState::RecoveryFailed, cx);
+            }
+            ConversationUpdate::Error { code, .. }
+                if code == "CONVERSATION_RESTORE_FAILED"
+                    || (self.retrying && code == "CONVERSATION_REQUEST_FAILED") =>
+            {
+                self.retrying = false;
+                self.state_surface = Some(ConversationStateView::RecoveryFailed);
+            }
             ConversationUpdate::Error { code, message } => {
-
                 if !matches!(code.as_str(), "DRAFT_VERSION_MISMATCH" | "STALE_GENERATION" | "STALE_WORKER") {
                     self.handle_worker_event(
                         WorkerEvent::Error(ControllerError::Adapter(
@@ -621,6 +773,11 @@ impl ConversationView {
         true
     }
 
+    fn question_pinned(&self) -> bool {
+        self.pinned_request.as_ref().and_then(|id| self.timeline.item(id))
+            .is_some_and(|item| matches!(item.kind, TimelineKind::Question { .. }))
+    }
+
     fn open_request(&mut self, id: TimelineItemId, cx: &mut Context<Self>) {
         self.pinned_request = Some(id);
         self.request_focus = self
@@ -646,6 +803,14 @@ impl ConversationView {
     #[cfg(test)]
     pub(super) fn timeline_viewport(&self) -> Bounds<Pixels> {
         self.list.viewport_bounds()
+    }
+
+    /// Rendering a pending request can happen inside the list's own layout.
+    /// Use the size measured by the enclosing canvas, never reborrow the list.
+    pub(super) fn request_panel_width(&self) -> f32 {
+        let width = f32::from(self.live_rows.viewport.get().width);
+        (width - 2. * crate::conversation_style::SCROLL_GUTTER)
+            .min(crate::conversation_style::CONTENT_WIDTH)
     }
 
     fn request_state(&self, id: &TimelineItemId) -> Option<RequestState> {
@@ -704,20 +869,37 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let current = self.pinned_request.clone()?;
-        let colors = self.colors();
-        let panel = conversation_cards::render(self, &current, colors, window, cx)?;
+        if matches!(self.timeline.item(&current)?.kind, TimelineKind::Question { .. }) {
+            let panel = conversation_cards::render_question(self, &current, window, cx)?;
+            let short = self.request_space(window).scroll_card();
+            return Some(div().debug_selector(|| format!("conversation-pinned-{}", current.native_id))
+                .flex().flex_col().items_center().min_h_0()
+                .px(px(crate::conversation_style::SCROLL_GUTTER))
+                .when(short, |area| area.py(px(4.)).relative()
+                    .child(nested_scroll_capture(self.request_scroll.clone(), Vec::new(), true)))
+                .when(!short, |area| area.pt(px(6.)).pb(px(10.)).on_scroll_wheel(stop_vertical_scroll))
+                .child(panel));
+        }
+        let panel = conversation_cards::render_approval(self, &current, window, cx)?;
+        self.request_focus = None;
         let current_pending = self.request_is_pending(&current);
+        let space = self.request_space(window);
+        let scroll_card = space.scroll_card();
         Some(
             div()
                 .debug_selector(|| format!("conversation-pinned-{}", current.native_id))
                 .px(px(crate::conversation_style::SCROLL_GUTTER))
-                .pt(px(8.))
-                .pb(px(12.))
+                .pt(px(if scroll_card { 4. } else { 8. }))
+                .pb(px(if scroll_card { 4. } else { 12. }))
                 // Reserve the request header, one line of its scrollable body and
                 // one action row before the multiline composer takes more space.
                 .min_h_0()
-                .when(current_pending, |area| {
-                    let header = if self.request_space(window).compact_header() {
+                // When the whole card scrolls, reserve the actual height of
+                // wrapped actions instead of clipping them to one row.
+                .when(scroll_card, |area| area.flex_none().relative()
+                    .child(nested_scroll_capture(self.request_scroll.clone(), Vec::new(), true)))
+                .when(current_pending && !scroll_card, |area| {
+                    let header = if space.compact_header() {
                         18.
                     } else {
                         38.
@@ -726,14 +908,14 @@ impl ConversationView {
                         + 12.
                         + 2.
                         + header
-                        + self.request_space(window).body_minimum()
+                        + space.body_minimum()
                         + 64.))
                 })
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(3.))
-                .on_scroll_wheel(stop_vertical_scroll)
+                .when(!scroll_card, |area| area.on_scroll_wheel(stop_vertical_scroll))
                 .child(panel)
                 .when_some(self.other_pending_request().cloned(), |area, id| {
                     area.child(
@@ -741,7 +923,7 @@ impl ConversationView {
                             .debug_selector(|| "conversation-other-requests".into())
                             .small()
                             .ghost()
-                            .child(conversation_skin::label("其他待答请求", self.colors().text))
+                            .child(conversation_skin::label(self.strip_locale.text("下一个审批", "Next approval"), self.colors().text))
                             .on_click(
                                 cx.listener(move |view, _, _, cx| {
                                     view.open_request(id.clone(), cx)
@@ -755,7 +937,7 @@ impl ConversationView {
                             .debug_selector(|| "conversation-request-close".into())
                             .small()
                             .ghost()
-                            .child(conversation_skin::label("收起请求", self.colors().text))
+                            .child(conversation_skin::label(self.strip_locale.text("收起请求", "Collapse request"), self.colors().text))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.pinned_request = None;
                                 cx.notify();
@@ -779,6 +961,7 @@ impl ConversationView {
         } else {
             let offset = self.list.logical_scroll_top();
             self.scroll_anchor = self.anchor_at(offset.item_ix);
+            self.anchor_offset = offset.offset_in_item;
         }
     }
 
@@ -814,11 +997,11 @@ impl ConversationView {
         name: &str,
         status: Option<ToolStatus>,
         summary: &str,
-        body: &str,
+        body: &conversation_cards::ToolDetails,
         expanded: bool,
         button_key: SharedString,
         details_selector: Option<String>,
-        details_scroll: Option<ScrollHandle>,
+        details_scroll: Option<[ScrollHandle; 2]>,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_toggle: F,
@@ -827,6 +1010,12 @@ impl ConversationView {
         F: Fn(&mut ConversationView, &mut Window, &mut Context<ConversationView>) + 'static,
     {
         let (glyph, glyph_color) = self.tool_glyph(style, status);
+        let summary = summary.trim_end();
+        let (summary, suffix) = summary.rsplit_once(char::is_whitespace)
+            .filter(|(_, last)| last.strip_prefix('+').is_some_and(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+            }))
+            .map_or((summary, None), |(text, count)| (text, Some(count)));
         let on_toggle = std::rc::Rc::new(on_toggle);
         let arrow_toggle = on_toggle.clone();
         let row_key = SharedString::from(format!("{button_key}:row"));
@@ -860,7 +1049,10 @@ impl ConversationView {
                 div()
                     .id(row_key)
                     .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, window, cx| on_toggle(view, window, cx)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        on_toggle(view, window, cx)
+                    }))
                     .h(px(style.tool_row_height))
                     .flex()
                     .items_center()
@@ -887,8 +1079,9 @@ impl ConversationView {
                     .child(
                         div()
                             .debug_selector(|| "conversation-tool-title".into())
-                            .flex_none()
-                            .child(conversation_text(name)),
+                            .max_w(relative(0.45))
+                            .truncate()
+                            .child(SharedString::from(name.to_owned())),
                     )
                     .child(
                         div()
@@ -904,44 +1097,76 @@ impl ConversationView {
                             .debug_selector(|| "conversation-tool-summary".into())
                             .flex_1()
                             .min_w_0()
-                            .mr(px(6.))
                             .truncate()
                             .child(SharedString::from(summary.lines().collect::<Vec<_>>().join(" "))),
                     )
-                    .child(toggle),
+                    .when_some(suffix, |row, count| row.child(
+                        div().debug_selector(|| "conversation-tool-count".into())
+                            .flex_none().whitespace_nowrap().ml(px(4.))
+                            .child(SharedString::from(count.to_owned())),
+                    ))
+                    .child(div().ml(px(6.)).flex_none().debug_selector(|| "conversation-tool-arrow".into()).child(toggle)),
             )
             .when(expanded, |panel| {
-                let detail = div()
+                let standalone = details_scroll.is_none();
+                let scrolls = details_scroll.unwrap_or_else(|| {
+                    window.use_keyed_state(body_key.clone(), cx, |_, _| {
+                        [ScrollHandle::new(), ScrollHandle::new()]
+                    }).read(cx).clone()
+                });
+                let mut card = div()
                     .debug_selector(|| "conversation-tool-detail-card".into())
-                    .ml(px(22.))
-                    .mt(px(4.))
-                    .mb(px(2.))
-                    .max_h(px(260.))
+                    .relative()
+                    .ml(px(4.))
+                    .my(px(4.))
                     .border(px(0.5))
                     .border_color(rgba(style.border_l1))
                     .rounded(px(RADIUS_LG))
                     .bg(rgba(style.code_bg))
-                    .px(px(16.))
-                    .py(px(12.))
+                    .overflow_hidden()
                     .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
                     .text_size(px(style.tool_detail_font))
                     .line_height(px(style.tool_detail_line))
-                    .text_color(rgba(style.secondary))
-                    .whitespace_normal();
-                let content = replay::selectable_text(body_key.clone(), body, window, cx);
-                if let Some(scroll) = details_scroll {
-                    panel.child(
-                        detail
-                            .id(body_key)
-                            .relative()
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .child(content)
-                            .vertical_scrollbar(&scroll),
-                    )
-                } else {
-                    panel.child(detail.overflow_y_scrollbar().child(content))
+                    .text_color(rgba(style.secondary));
+                for (index, (label, text)) in [
+                    ("IN", body.input.as_deref()),
+                    ("OUT", body.output.as_deref()),
+                ].into_iter().enumerate() {
+                    let Some(text) = text else { continue };
+                    if index == 1 && body.input.is_some() {
+                        card = card.child(div().h(px(0.5)).bg(rgba(style.border_l2)));
+                    }
+                    let key = SharedString::from(format!("{body_key}:{label}"));
+                    let scroll = &scrolls[index];
+                    let content = replay::selectable_text(key.clone(), text, window, cx);
+                    let section = div()
+                        .relative()
+                        .debug_selector(move || format!("conversation-tool-{label}"))
+                        .flex()
+                        .px(px(16.))
+                        .gap(px(14.))
+                        .child(div().flex_none().pt(px(12.)).text_color(rgba(style.caption)).child(label))
+                        .child(
+                            div().id(key)
+                                .flex_1().min_w_0().max_h(px(150.))
+                                .py(px(12.))
+                                .overflow_y_scroll().track_scroll(scroll)
+                                .when(index == 1 && status == Some(ToolStatus::Failed), |out| {
+                                    out.text_color(rgba(self.colors().danger))
+                                })
+                                .child(div()
+                                    .debug_selector(move || format!("conversation-tool-{label}-text"))
+                                    .whitespace_normal()
+                                    .child(content)),
+                        )
+                        .vertical_scrollbar(scroll);
+                    card = card.child(section);
                 }
+                panel.child(card.when(standalone, |card| {
+                    card.child(nested_scroll_capture(
+                        ScrollHandle::new(), scrolls.into_iter().collect(), false,
+                    ))
+                }))
             })
     }
 
@@ -949,7 +1174,7 @@ impl ConversationView {
         &self,
         item: &TimelineItem,
         style: &ConversationStyle,
-        details_scroll: Option<ScrollHandle>,
+        details_scroll: Option<[ScrollHandle; 2]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -965,15 +1190,15 @@ impl ConversationView {
         };
         let expanded = !collapsed || self.expanded_tools.contains(&item.id);
         let id = item.id.clone();
-        let summary = conversation_cards::describe_arguments(&detail.input);
+        let summary = conversation_cards::visible_arguments(&detail.input, self.strip_locale);
         let body = if expanded {
             conversation_cards::format_tool_details(
-                &detail.input,
+                Some(&detail.input),
                 &detail.stream,
                 detail.output.as_ref(),
             )
         } else {
-            String::new()
+            conversation_cards::ToolDetails::default()
         };
         let button_key = SharedString::from(format!("{:?}:{:?}", cx.entity_id(), item.id));
         div().child(
@@ -1000,6 +1225,177 @@ impl ConversationView {
         )
     }
 
+    fn photo_row(
+        column: Div,
+        style: ConversationStyle,
+        item_key: SharedString,
+        images: Vec<crate::conversation_materials::PreviewImage>,
+        body: Option<impl IntoElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tiles = images.len() > 1;
+        let gallery = div().w_full().min_w_0().flex().flex_wrap().justify_end().gap(px(10.))
+            .children(images.into_iter().enumerate().map(|(index, image)| {
+                let size = image.thumb.size(0);
+                let w = u32::from(size.width) as f32;
+                let h = u32::from(size.height) as f32;
+                let (w, h) = if tiles { (64., 64.) } else { (w.min(h * 4.), h.min(w * 4.)) };
+                div()
+                    .id(SharedString::from(format!("{item_key}:image:{index}")))
+                    .cursor_pointer().flex_none()
+                    .debug_selector(|| "conversation-sent-image".into())
+                    .w(px(w.max(44.))).max_w_full().h(px(h.max(44.)))
+                    .rounded(px(RADIUS_XL)).border(px(0.5)).border_color(rgba(style.border_l2))
+                    .overflow_hidden().child(img(image.thumb.clone()).size_full()
+                        .rounded(px(RADIUS_XL)).object_fit(ObjectFit::Cover))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.inspect_image(image.clone(), window, cx);
+                    }))
+            }));
+        column.flex().flex_col().items_end().gap(px(8.)).child(gallery)
+            .when_some(body, |col, text| col.child(user_row(div().w_full(), style, text)))
+    }
+
+    fn compaction_marker(&self, style: &ConversationStyle, unconfirmed_task: bool) -> Div {
+        div()
+            .border_t_1()
+            .border_color(rgba(style.border_l1))
+            .pt(px(8.))
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .text_color(rgba(style.tertiary))
+            .child(if unconfirmed_task {
+                self.strip_locale.text("会话上下文已压缩 · 任务送达未确认", "Context compacted · Follow-up unconfirmed")
+            } else {
+                self.strip_locale.text("会话上下文已压缩", "Context compacted")
+            })
+    }
+
+    fn missing_reply_note(&self, style: &ConversationStyle) -> Div {
+        div().text_size(px(12.)).text_color(rgba(style.secondary))
+            .child(self.strip_locale.text("未记录回复", "No recorded reply"))
+    }
+
+    fn message_actions(
+        &self,
+        key: SharedString,
+        timestamp_ms: Option<u64>,
+        missing_reply: bool,
+        text: String,
+        style: ConversationStyle,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let copied = self.copied_message.as_ref().is_some_and(|(id, _)| id == &key);
+        let tip = if copied {
+            self.strip_locale.text("已复制", "Copied")
+        } else {
+            self.strip_locale.text("复制", "Copy")
+        };
+        let time = timestamp_ms.and_then(|ms| message_time(ms, self.strip_locale));
+        div().flex().items_center().justify_end().gap(px(8.))
+            .text_color(rgba(style.tertiary)).text_size(px(13.)).line_height(px(24.))
+            .when(missing_reply, |row| row.child(self.missing_reply_note(&style)))
+            .children(time)
+            .when(!text.is_empty(), |row| row.child(
+                Button::new(SharedString::from(format!("{key}:copy")))
+                    .debug_selector(|| "conversation-message-copy".into())
+                    .ghost().with_size(px(28.)).size(px(28.)).rounded(px(8.)).p_0()
+                    .tooltip(tip)
+                    .child(svg().size(px(15.)).text_color(rgba(style.tertiary)).path(
+                        if copied { "icons/check.svg" } else { "icons/copy.svg" }
+                    ))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        // A second copy replaces the old timer, including when
+                        // the previous row has scrolled out of the viewport.
+                        let task = cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.copied_message = None;
+                                cx.notify();
+                            });
+                        });
+                        view.copied_message = Some((key.clone(), task));
+                        cx.notify();
+                    }))
+            ))
+    }
+
+    fn user_message(
+        &self,
+        style: ConversationStyle,
+        key: SharedString,
+        body: &str,
+        images: Vec<crate::conversation_materials::PreviewImage>,
+        timestamp_ms: Option<u64>,
+        missing_reply: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let column = message_column(&style).flex().flex_col().items_end().gap(px(6.));
+        let text = (!body.is_empty()).then(||
+            replay::selectable_text(key.clone(), body, window, cx).into_any_element()
+        );
+        let column = if images.is_empty() {
+            column.when_some(text, |col, text| col.child(user_row(div().w_full(), style, text)))
+        } else {
+            Self::photo_row(column, style, key.clone(), images, text, cx)
+        };
+        column.child(self.message_actions(key, timestamp_ms, missing_reply, body.to_owned(), style, cx))
+    }
+
+    fn question_reply(
+        &self,
+        column: Div,
+        style: ConversationStyle,
+        key: SharedString,
+        reply: &conversation_cards::QuestionReply,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut content = div().flex().flex_col().gap(px(12.));
+        for (index, line) in reply.pairs.iter().enumerate() {
+            content = content.child(div().flex().flex_col().gap(px(4.))
+                .child(div().flex().flex_col().gap(px(3.)).text_color(rgba(style.secondary))
+                    .when_some(line.header.as_deref(), |row, header| row.child(
+                        conversation_text(header).text_size(px(13.))
+                            .debug_selector(move || format!("conversation-reply-header-{index}"))
+                    ))
+                    .child(conversation_text(&line.prompt)
+                        .debug_selector(move || format!("conversation-reply-prompt-{index}"))))
+                .child(conversation_text(line.answer.as_deref().unwrap_or(self.strip_locale.text("已跳过", "Skipped")))
+                    .debug_selector(move || format!("conversation-reply-answer-{index}"))));
+        }
+        let text = reply.text(self.strip_locale);
+        // A nested flex column has no intrinsic width in the list's first pass.
+        // Size to the longest line, then let the same user bubble cap wrap it.
+        let font = window.text_style().font();
+        let mut width = px(0.);
+        for line in text.lines() {
+            if line.chars().take(96).count() == 96 {
+                width = px(style.user_max_width);
+                break;
+            }
+            let run = TextRun {
+                len: line.len(), font: font.clone(), color: rgba(style.text).into(),
+                background_color: None, underline: None, strikethrough: None,
+            };
+            let measured = window.text_system()
+                .shape_line(line.to_owned().into(), px(style.user_text_size), &[run], None);
+            width = width.max(measured.width);
+        }
+        let width = (width + px(2. * style.user_padding_x + 1.)).min(px(style.user_max_width));
+        column.debug_selector(|| "conversation-question-reply".into())
+            .flex().flex_col().items_end().gap(px(6.))
+            // Resolve the card's share before measuring the wrapped rows.
+            // A percentage max-width applied after a fixed width leaves
+            // the height measured at the wider, unwrapped size.
+            .child(div().w(relative(style.user_max_ratio)).max_w(width)
+                .child(user_bubble(style).w_full().child(content)))
+            .child(self.message_actions(key, reply.timestamp_ms, false, reply.clipboard_text(self.strip_locale), style, cx))
+    }
+
     fn render_row(&self, item: &TimelineItem, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let style = ConversationStyle::resolve(&self.skin);
         let row = message_row(&style);
@@ -1014,8 +1410,10 @@ impl ConversationView {
         let column = message_column(&style);
         let row = row.debug_selector(|| format!("conversation-timeline-row-{}", item.sequence));
         row.child(match &item.kind {
-            TimelineKind::UserText { text } => {
-                user_row(column, style, conversation_text(text))
+            TimelineKind::UserText { text, unanswered, .. } => {
+                let (body, images) = self.sent_content(item.id.generation, &item.id.native_id, text)
+                    .unwrap_or_else(|| (text.clone(), Vec::new()));
+                self.user_message(style, item_key, &body, images, item.observed_at_ms, *unanswered, window, cx)
             }
             TimelineKind::AssistantText { text, .. } => assistant_row(
                 column,
@@ -1043,55 +1441,18 @@ impl ConversationView {
                         tool_status(*status)
                     ))),
             ),
-            TimelineKind::CompactionBoundary => column.child(
-                div()
-                    .border_t_1()
-                    .border_color(rgba(style.border_l1))
-                    .pt(px(8.))
-                    .text_size(px(12.))
-                    .line_height(px(20.))
-                    .text_color(rgba(style.tertiary))
-                    .child("会话上下文已整理"),
-            ),
-            TimelineKind::Approval { state, .. } | TimelineKind::Question { state, .. } => {
-                let id = item.id.clone();
-                let title = if matches!(item.kind, TimelineKind::Approval { .. }) {
-                    "审批"
-                } else {
-                    "问题"
+            TimelineKind::CompactionBoundary => column.child(self.compaction_marker(&style, false)),
+            TimelineKind::Question { state, .. } => {
+                let Some(reply) = self.request_controls.get(&item.id)
+                    .and_then(|controls| controls.reply.as_ref())
+                    .filter(|_| *state == RequestState::Acknowledged) else {
+                    return div().h_0();
                 };
-                column.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .line_height(px(20.))
-                                .text_color(rgba(style.tertiary))
-                                .child(format!(
-                                    "{title} · {}",
-                                    conversation_cards::request_status_for(
-                                        *state,
-                                        self.request_controls.get(&item.id),
-                                    )
-                                )),
-                        )
-                        .child(
-                            Button::new(item_key)
-                                .small()
-                                .ghost()
-                                .text_color(rgba(style.text))
-                                .child(conversation_skin::label("打开", style.text))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.open_request(id.clone(), cx)
-                                })),
-                        ),
-                )
+                self.question_reply(column, style, item_key, reply, window, cx)
             }
+            TimelineKind::Approval { .. } => column.children(
+                conversation_cards::render_approval(self, &item.id, window, cx),
+            ),
         })
     }
 }
@@ -1110,6 +1471,9 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let profile = self.provider?;
+        if self.shows_composer_tools() {
+            return None;
+        }
         let commands = profile.fixture_commands();
         let ready = self.can_run_fixture_command();
         let open = self.command_menu_open && ready;
@@ -1183,6 +1547,7 @@ impl Render for ConversationView {
         } else {
             self.latest_worker_event.map(|(generation, _)| generation)
         };
+        self.sync_composer_focus(window,cx);
         self.strip.sync(current, attempt, window);
         let mut statuses: Vec<_> = self.host_statuses.iter().map(|s| s.state).collect();
         for state in self.engine_status().into_iter().chain(
@@ -1211,15 +1576,20 @@ impl Render for ConversationView {
             .is_some_and(|id| self.request_is_pending(id));
         let space = self.request_space(window);
         let measured = cx.weak_entity();
-        let request = self.render_pinned_request(window, cx);
+        let question = self.question_pinned();
+        let mut request = self.render_pinned_request(window, cx);
+        let takeover = question && request.is_some();
         let scrollbar_list = self.list.clone();
         let live_viewport = self.live_rows.viewport.clone();
+        let card_id = cx.entity_id();
+        let resize_target = self.scroll_target(self.anchor_offset);
+        let resize_list = self.list.clone();
         let thumb_color = conversation_skin::ComponentTheme::global(cx).scrollbar_thumb;
         let style = ConversationStyle::resolve(&self.skin);
         conversation_surface(&self.skin, style.background)
             .relative()
             .id(("conversation-body", cx.entity_id()))
-            .when(pending && space == RequestSpace::ScrollCard, |card| {
+            .when(pending && space.scroll_card(), |card| {
                 card.overflow_y_scroll()
             })
             .child(
@@ -1283,7 +1653,9 @@ impl Render for ConversationView {
                     // Let the column stretch the viewport across the card. A percentage
                     // width can resolve to zero while measuring a wrapped composer.
                     .flex_1()
-                    .min_h(px(if pending && space != RequestSpace::Normal {
+                    .min_h(px(if pending && space == RequestSpace::RequestOnly {
+                        4.
+                    } else if space.scroll_card() || (pending && space != RequestSpace::Normal) {
                         24.
                     } else {
                         48.
@@ -1294,7 +1666,22 @@ impl Render for ConversationView {
                     .on_scroll_wheel(stop_vertical_scroll)
                     .child(
                         canvas(
-                            move |bounds, _, _| live_viewport.set(bounds.size),
+                            move |bounds, _, cx| {
+                                let previous = live_viewport.replace(bounds.size);
+                                // Buttons and menus were built with the previous list width.
+                                // Refresh after layout even when no stream or mouse event follows.
+                                if previous.width != bounds.size.width {
+                                    cx.defer(move |cx| cx.notify(card_id));
+                                }
+                                // Enlarging the window can temporarily fit every
+                                // message. Keep the user's original reading position
+                                // when it shrinks again, or the tail if following.
+                                if previous != bounds.size
+                                    && let Some(target) = resize_target
+                                {
+                                    resize_list.scroll_to(target);
+                                }
+                            },
                             |_, _, _, _| {},
                         )
                         .absolute()
@@ -1348,11 +1735,70 @@ impl Render for ConversationView {
                             ),
                     ),
             )
-            .children(request)
+            .when(!takeover, |area| area.children(request.take()))
             .children(state)
-            .child(conversation_input::render(self, cx))
+            .children(request)
+            .when(!takeover, |area| area.child(conversation_input::render(self, window, cx)))
+            .children(self.image_viewer(cx))
+            .children(self.feedback_dialog(window, cx))
             .into_any_element()
     }
+}
+
+fn nested_scroll_capture(
+    scroll: ScrollHandle,
+    details: Vec<ScrollHandle>,
+    pinned_request: bool,
+) -> impl IntoElement {
+    // GPUI's outer scrollable can receive bubbling wheels before its row's
+    // children. At a tool's edge release the wheel to the list. At the edge
+    // of an approval or question keep the decision buttons under the cursor.
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(px(20.));
+                if delta.y.is_zero() || delta.x.abs() > delta.y.abs() {
+                    return;
+                }
+                let inside = scroll.bounds().contains(&event.position);
+                // Only pinned decisions need a line of overlap between
+                // notches. Tool lists must preserve a full trackpad fling.
+                let distance = if pinned_request {
+                    let step = (scroll.bounds().size.height - px(24.)).max(px(8.));
+                    delta.y.clamp(-step, step)
+                } else {
+                    delta.y
+                };
+                if details
+                    .iter()
+                    .find(|detail| detail.bounds().contains(&event.position))
+                    .is_some_and(|detail| move_nested_scroll(detail, delta.y))
+                    || (inside && move_nested_scroll(&scroll, distance))
+                {
+                    window.refresh();
+                    cx.stop_propagation();
+                } else if pinned_request && inside && scroll.max_offset().height > px(0.) {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn move_nested_scroll(scroll: &ScrollHandle, delta: Pixels) -> bool {
+    let offset = scroll.offset();
+    let next = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
+    if next == offset.y {
+        return false;
+    }
+    scroll.set_offset(point(offset.x, next));
+    true
 }
 
 // The inner scrollable has already handled the event in the bubble phase.
@@ -1412,6 +1858,56 @@ pub(super) fn message_column(style: &ConversationStyle) -> Div {
         .overflow_hidden()
 }
 
+/// A literal marker in typed text stays put. Only remove the exact ranges
+/// identified by real image blocks whose previews are available.
+fn photo_body(text: &str, offsets: impl Iterator<Item = usize>) -> Option<String> {
+    let mut body = String::new();
+    let mut start = 0;
+    for offset in offsets {
+        body.push_str(text.get(start..offset)?);
+        text.get(offset..)?.strip_prefix("[图片]")?;
+        start = offset + "[图片]".len();
+    }
+    body.push_str(text.get(start..)?);
+    Some(body)
+}
+
+fn message_time(ms: u64, locale: matou_native_core::sessions::InterfaceLocale) -> Option<String> {
+    use crate::terminal_surface::session_history_seam::local_time::local_date_time_with_year;
+    use matou_native_core::sessions::InterfaceLocale;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let (year, date, time) = local_date_time_with_year(ms);
+    let year = year?;
+    let (current, today, _) = local_date_time_with_year(now.as_millis() as u64);
+    if current == Some(year) && today == date {
+        return Some(time);
+    }
+    let (month, day) = date.split_once('/')?;
+    let month = month.trim_start_matches('0');
+    let day = day.trim_start_matches('0');
+    Some(match (locale, current == Some(year)) {
+        (InterfaceLocale::Chinese, true) => format!("{month}月{day}日 {time}"),
+        (InterfaceLocale::Chinese, false) => format!("{year}年{month}月{day}日 {time}"),
+        (InterfaceLocale::English, true) => format!("{month}/{day} {time}"),
+        (InterfaceLocale::English, false) => format!("{year}-{month}-{day} {time}"),
+    })
+}
+
+fn user_bubble(style: ConversationStyle) -> Div {
+    div()
+        .debug_selector(|| "conversation-user-bubble".into())
+        .max_w(px(style.user_max_width))
+        .min_w_0()
+        .rounded(px(style.user_bubble_radius))
+        .bg(rgba(style.user_bubble))
+        .px(px(style.user_padding_x))
+        .py(px(style.user_padding_y))
+        .text_size(px(style.user_text_size))
+        .line_height(px(style.user_line_height))
+        .text_color(rgba(style.text))
+        .whitespace_normal()
+}
+
 fn user_row(row: Div, style: ConversationStyle, text: impl IntoElement) -> Div {
     row.flex().justify_end().child(
         div()
@@ -1420,19 +1916,7 @@ fn user_row(row: Div, style: ConversationStyle, text: impl IntoElement) -> Div {
             .flex()
             .justify_end()
             .child(
-                div()
-                    .debug_selector(|| "conversation-user-bubble".into())
-                    .max_w(px(style.user_max_width))
-                    .min_w_0()
-                    .rounded(px(style.user_bubble_radius))
-                    .bg(rgba(style.user_bubble))
-                    .px(px(style.user_padding_x))
-                    .py(px(style.user_padding_y))
-                    .text_size(px(style.user_text_size))
-                    .line_height(px(style.user_line_height))
-                    .text_color(rgba(style.text))
-                    .whitespace_normal()
-                    .child(text),
+                user_bubble(style).child(text),
             ),
     )
 }
@@ -1616,6 +2100,54 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn unverified_restore_requires_exact_error_pair_and_stays_on_its_card() {
+        use ConversationStateView::{NetworkInterrupted, RecoveryFailed, RestoreUnverified};
+        use matou_native_runtime::owner::UNVERIFIED_RESTORE_MESSAGE as refusal;
+        let mut app = TestAppContext::single();
+        let mut card = || {
+            app.add_window(|_, cx| ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx))
+        };
+        let first = card();
+        let other = card();
+        let error = |code: &str, message: &str| ConversationUpdate::Error {
+            code: code.into(),
+            message: message.into(),
+        };
+        first
+            .update(&mut app, |view, _, cx| {
+                view.handle_runtime_update(ConversationUpdate::State(EngineState::RecoveryFailed), cx);
+                view.handle_runtime_update(error("CONVERSATION_RESTORE_FAILED", refusal), cx);
+                assert_eq!(view.displayed_state(), Some(RestoreUnverified));
+            })
+            .unwrap();
+        other
+            .update(&mut app, |view, _, cx| {
+                view.handle_runtime_update(error("NETWORK_INTERRUPTED", refusal), cx);
+                assert_eq!(view.displayed_state(), Some(NetworkInterrupted));
+            })
+            .unwrap();
+        first
+            .update(&mut app, |view, _, cx| {
+                assert_eq!(view.displayed_state(), Some(RestoreUnverified));
+                view.handle_runtime_update(
+                    error("CONVERSATION_RESTORE_FAILED", &format!("{refusal} private")),
+                    cx,
+                );
+                assert_eq!(view.displayed_state(), Some(RecoveryFailed));
+                view.retrying = true;
+                view.handle_runtime_update(error("CONVERSATION_REQUEST_FAILED", refusal), cx);
+                assert_eq!(view.displayed_state(), Some(RestoreUnverified));
+                view.retrying = true;
+                view.handle_runtime_update(error("NETWORK_INTERRUPTED", "offline"), cx);
+                assert_eq!(view.displayed_state(), Some(NetworkInterrupted));
+                view.handle_runtime_update(error("CONVERSATION_REQUEST_FAILED", refusal), cx);
+                view.handle_runtime_update(ConversationUpdate::State(READY), cx);
+                assert_eq!(view.displayed_state(), None);
+            })
+            .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn network_error_surface_is_cleared_by_a_following_ready_state() {
         let mut cx = TestAppContext::single();
         let host = cx.add_window(|_, cx| {
@@ -1677,6 +2209,7 @@ mod tests {
             wiring.apply(
                 card,
                 ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
                     text: "切换完成后的草稿".into(),
                     version: 1,
                     generation: "generation-1".into(),
@@ -1781,6 +2314,13 @@ mod tests {
         }).unwrap();
 
         window.update(|window, cx| window.draw(cx).clear());
+        window.simulate_resize(size(px(320.), px(228.)));
+        window.update(|window, cx| window.draw(cx).clear());
+        host.update(&mut cx, |view, _, _| {
+            assert!(view.distance_from_tail() < px(1.), "a smaller window hid the latest answer");
+        }).unwrap();
+        window.simulate_resize(size(px(320.), px(300.)));
+        window.update(|window, cx| window.draw(cx).clear());
         let scroll = |y| ScrollWheelEvent {
             position: point(px(140.), px(120.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(y))),
@@ -1811,6 +2351,16 @@ mod tests {
                 anchor
             })
             .unwrap();
+
+        for height in [2600., 300.] {
+            window.simulate_resize(size(px(320.), px(height)));
+            window.update(|window, cx| window.draw(cx).clear());
+        }
+        host.update(&mut cx, |view, _, _| {
+            let top = view.list.logical_scroll_top();
+            assert_eq!(view.anchor_at(top.item_ix).as_ref(), Some(&anchor));
+            assert!((top.offset_in_item - view.anchor_offset).abs() < px(1.));
+        }).unwrap();
 
         host.update(&mut cx, |view, _, cx| {
             use matou_native_runtime::conversation::{ApprovalOption, ApprovalOptionKind};
@@ -2158,6 +2708,7 @@ mod tests {
             );
             view.handle_runtime_update(
                 ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
                     text: "历史页测试草稿".into(),
                     version: 1,
                     generation: "generation".into(),
@@ -2482,6 +3033,7 @@ mod tests {
             };
             view.handle_runtime_update(
                 ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
                     text: "短窗口草稿".into(),
                     version: 1,
                     generation: "generation".into(),
@@ -2497,6 +3049,12 @@ mod tests {
         let send = visual.debug_bounds("conversation-send").unwrap();
         assert!(input.size.height > px(0.) && send.size.height > px(0.));
         assert!(input.origin.y >= px(0.) && send.bottom() <= input.bottom());
+
+        // The smallest detached window has 160pt available below its header.
+        visual.simulate_resize(size(px(360.), px(160.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let hint = visual.debug_bounds("conversation-input-hint").unwrap();
+        assert!(hint.bottom() <= px(160.) && hint.size.height >= px(14.), "{hint:?}");
 
         // A very small viewport is a no-panic/layout smoke check. The normal
         // short-window contract is asserted at 360px above.

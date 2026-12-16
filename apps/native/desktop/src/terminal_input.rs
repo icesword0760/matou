@@ -143,6 +143,8 @@ pub(crate) fn terminal_key(
         "tab" if shift => b"\x1b[Z",
         "tab" => b"\t",
         "escape" => b"\x1b",
+        // Pass the unmodified function key through to the focused terminal.
+        "f2" if !shift && !control && !alt => b"\x1bOQ",
         "up" if application => b"\x1bOA",
         "down" if application => b"\x1bOB",
         "right" if application => b"\x1bOC",

@@ -24,13 +24,29 @@ const INSTALL_PROMPT: &str = r#"
             Stage = $reportPath + '.stage'
             Utf8 = [Text.UTF8Encoding]::new($false)
             Last = $null
+            Ready = $false
         }
 
         function global:prompt {
-            # Let the original prompt observe the last command's status first.
+            # A default parameter captures $? without changing the status
+            # seen by the user's prompt. Another statement here would reset it.
+            param([bool]$MatouSucceeded = $?)
             try {
                 & $global:__MatouPowerShellCwd.Prompt
             } finally {
+                # Only a return to the top-level prompt finishes submitted
+                # work. Use the same completion signal as the other shells.
+                try {
+                    if ($NestedPromptLevel -eq 0) {
+                        if ($global:__MatouPowerShellCwd.Ready) {
+                            $code = if ($MatouSucceeded) { 0 }
+                                elseif ((Microsoft.PowerShell.Core\Get-History -Count 1).ExecutionStatus -eq 'Stopped') { 130 }
+                                else { 1 }
+                            [Console]::Write(([string][char]27 + "]133;D;" + $code + [char]7))
+                        }
+                        $global:__MatouPowerShellCwd.Ready = $true
+                    }
+                } catch {}
                 try {
                     $report = $global:__MatouPowerShellCwd
                     $cwd = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath

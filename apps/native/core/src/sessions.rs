@@ -929,6 +929,230 @@ pub fn fail_claude_fork(
     })
 }
 
+/// A permission exchange is owned by one Ready binding and one live run.
+/// The ticket survives client/runtime failure; only its own reply may finish it.
+pub struct ConversationPermissionWrite<'a> {
+    pub provider: &'a str,
+    pub card: &'a str,
+    pub native: &'a str,
+    pub binding: &'a str,
+    pub run: &'a str,
+    pub generation: &'a str,
+    pub cwd: &'a Path,
+    pub ticket: &'a str,
+    pub codex_target: Option<&'a str>,
+}
+
+fn codex_approval_pair(facts: &Value) -> Result<(&'static str, &'static str, &'static str)> {
+    let policy = &facts["permission"]["Codex"];
+    ensure!(facts["provider"] == "Codex" && facts["network"] == false
+        && facts["confirmed"] == true && facts["source"] == "Reply"
+        && facts["read_scope"].as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && policy["sandbox"] == "ReadOnly" && policy["reviewer"] == "User", "Unverified Codex sandbox");
+    match policy["approval"].as_str() {
+        Some("OnRequest") => Ok(("on-request", "untrusted", "Untrusted")),
+        Some("Untrusted") => Ok(("untrusted", "on-request", "OnRequest")),
+        _ => bail!("Unsupported Codex approval"),
+    }
+}
+
+pub fn write_conversation_permission(
+    db: &Connection,
+    write: ConversationPermissionWrite<'_>,
+    verified: Option<&str>,
+) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let (provider, pending, binding) = match write.provider {
+        "claude-code" => (
+            "Claude",
+            "claudePermissionPending",
+            claude_binding(&tx, write.card)?,
+        ),
+        "antigravity" => (
+            "Antigravity",
+            "acpPermissionPending",
+            antigravity_binding(&tx, write.card)?,
+        ),
+        "codex" => ("Codex", "codexPermissionPending", codex_binding(&tx, write.card)?),
+        "dsh" => ("Dsh", "dshPermissionPending", dsh_binding(&tx, write.card)?),
+        _ => bail!("Unsupported conversation permission provider"),
+    };
+    let mut binding = binding
+        .filter(|b| b.resumable && b.id == write.binding && b.provider_session_id == write.native)
+        .context("Conversation permission binding changed")?;
+    let metadata = &mut binding.metadata;
+    let baseline = &metadata["restore_baseline"];
+    let cwd = write
+        .cwd
+        .to_str()
+        .context("Invalid conversation directory")?;
+    ensure!(
+        metadata["provider"]
+            .as_str()
+            .is_none_or(|provider| provider == write.provider)
+            && metadata["cwd"] == cwd
+            && baseline["cwd"] == cwd
+            && baseline["version"] == 1
+            && baseline["facts"]["id"] == write.native
+            && baseline["facts"]["provider"] == provider
+            && metadata.get("catalogRollback").is_none(),
+        "Conversation permission baseline changed"
+    );
+    if provider == "Codex" {
+        let facts = &baseline["facts"];
+        let approval = codex_approval_pair(facts)?;
+        let plan = matches!(write.codex_target, Some("plan-on" | "plan-off"));
+        let (original, mode, target) = if plan {
+            match facts["permission"]["Codex"]["plan"].as_bool() {
+                Some(true) => ("plan-on", "plan-off", "PlanOff"),
+                Some(false) => ("plan-off", "plan-on", "PlanOn"),
+                None => bail!("Missing Codex plan baseline"),
+            }
+        } else { approval };
+        ensure!(write.codex_target == Some(mode), "Codex policy baseline changed");
+        let ticket = json!({"id":write.ticket,"target":target});
+        if let Some(actual) = verified {
+            ensure!(metadata[pending] == ticket && (actual == mode || actual == original), "Codex session settings changed");
+            if actual == mode && plan {
+                metadata["restore_baseline"]["facts"]["permission"]["Codex"]["plan"] = json!(mode == "plan-on");
+            } else if actual == mode {
+                metadata["restore_baseline"]["facts"]["permission"]["Codex"]["approval"] = json!(target);
+            }
+            if !plan {
+                metadata["codexApprovalVerified"] = json!(true);
+            }
+            metadata.as_object_mut().unwrap().remove(pending);
+        } else {
+            ensure!(metadata[pending].is_null(), "Codex approval unresolved");
+            metadata[pending] = ticket;
+        }
+    } else if let Some(mode) = verified {
+        ensure!(
+            metadata[pending] == write.ticket,
+            "Conversation permission ticket changed"
+        );
+        if write.provider == "dsh" {
+            let permission = &mut metadata["restore_baseline"]["facts"]["permission"]["Dsh"];
+            ensure!(permission["workspace_write"].is_boolean() && permission["plan"].is_boolean(),
+                "DSH permission baseline changed");
+            match mode {
+                "read-only" | "workspace-write" => permission["workspace_write"] = json!(mode == "workspace-write"),
+                "plan-on" | "plan-off" => permission["plan"] = json!(mode == "plan-on"),
+                _ => bail!("Unsupported DSH policy"),
+            }
+        } else {
+            let fact = match mode {
+                "plan" => "Plan",
+                "default" => "Default",
+                _ => bail!("Unsupported conversation permission"),
+            };
+            metadata["restore_baseline"]["facts"]["permission"] = json!({(provider):fact});
+        }
+        if write.provider == "claude-code" {
+            metadata["permissionMode"] = json!(mode);
+        }
+        metadata
+            .as_object_mut()
+            .context("Invalid conversation metadata")?
+            .remove(pending);
+    } else {
+        ensure!(
+            metadata[pending].is_null(),
+            "Conversation permission unresolved"
+        );
+        metadata[pending] = json!(write.ticket);
+    }
+    let changed = tx.execute(
+        "UPDATE provider_bindings SET metadata_json=?1 WHERE id=?2 AND session_id=?3
+         AND EXISTS (SELECT 1 FROM sessions WHERE id=?3 AND cwd=?4 AND archived_at IS NULL
+                     AND kind=?7)
+         AND EXISTS (SELECT 1 FROM session_runs WHERE id=?5 AND runtime_generation=?6
+                     AND status='running' AND profile=?7 AND id=(SELECT id FROM
+                     session_runs WHERE session_id=?3 ORDER BY ordinal DESC LIMIT 1))",
+        params![
+            serde_json::to_string(metadata)?,
+            write.binding,
+            write.card,
+            cwd,
+            write.run,
+            write.generation,
+            write.provider
+        ],
+    )?;
+    ensure!(changed == 1, "Conversation permission run changed");
+    tx.commit()?;
+    Ok(())
+}
+
+pub enum SelectionProvider {
+    Dsh { created: u64 },
+    Codex,
+    Antigravity,
+}
+
+pub struct ConversationSelection<'a> {
+    pub card: &'a str,
+    pub native: &'a str,
+    pub provider: SelectionProvider,
+    pub binding: &'a str,
+    pub run: &'a str,
+    pub generation: &'a str,
+    pub cwd: &'a Path,
+    pub model: &'a str,
+    pub effort: &'a str,
+}
+
+/// Remember exactly what the running root read back. A late result must
+/// not modify a new run, a rebound card, or a pending permission decision.
+pub fn write_conversation_selection(db: &Connection, choice: ConversationSelection<'_>) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let (kind, current) = match choice.provider {
+        SelectionProvider::Dsh { .. } => ("dsh", dsh_binding(&tx, choice.card)?),
+        SelectionProvider::Codex => ("codex", codex_binding(&tx, choice.card)?),
+        SelectionProvider::Antigravity => ("antigravity", antigravity_binding(&tx, choice.card)?),
+    };
+    let mut binding = current
+        .filter(|b| b.resumable && b.id == choice.binding && b.provider_session_id == choice.native)
+        .context("Conversation selection binding changed")?;
+    let cwd = choice.cwd.to_str().context("Invalid conversation directory")?;
+    let meta = &mut binding.metadata;
+    let baseline = &meta["restore_baseline"];
+    let facts = &baseline["facts"];
+    ensure!(meta["provider"] == kind && meta["cwd"] == cwd
+        && meta.get("catalogRollback").is_none() && baseline["cwd"] == cwd && baseline["version"] == 1
+        && facts["id"] == choice.native && facts["confirmed"] == true
+        && !choice.model.is_empty() && !choice.effort.is_empty(), "Conversation selection baseline changed");
+    match choice.provider {
+        SelectionProvider::Dsh { created } => {
+            ensure!(meta["dshPermissionPending"].is_null() && facts["provider"] == "Dsh"
+                && facts["dsh_created"] == created && created > 0, "DSH selection baseline changed");
+            meta["model"] = json!(choice.model);
+        }
+        SelectionProvider::Codex => {
+            ensure!(meta["codexPermissionPending"].is_null(), "Codex permissions unconfirmed");
+            codex_approval_pair(facts)?;
+        }
+        SelectionProvider::Antigravity => {
+            ensure!(meta["acpPermissionPending"].is_null() && facts["provider"] == "Antigravity"
+                && facts["source"] == "Reply" && facts["permission"]["Antigravity"].is_string(),
+                "Antigravity selection baseline changed");
+        }
+    }
+    meta["restore_baseline"]["facts"]["model"] = json!(choice.model);
+    meta["restore_baseline"]["facts"]["effort"] = json!(choice.effort);
+    let changed = tx.execute(
+        "UPDATE provider_bindings SET metadata_json=?1 WHERE id=?2 AND session_id=?3
+         AND EXISTS (SELECT 1 FROM sessions WHERE id=?3 AND cwd=?4 AND archived_at IS NULL AND kind=?7)
+         AND EXISTS (SELECT 1 FROM session_runs WHERE id=?5 AND runtime_generation=?6
+                     AND status='running' AND profile=?7 AND id=(SELECT id FROM
+                     session_runs WHERE session_id=?3 ORDER BY ordinal DESC LIMIT 1))",
+        params![serde_json::to_string(meta)?, choice.binding, choice.card, cwd, choice.run, choice.generation, kind],
+    )?;
+    ensure!(changed == 1, "Conversation selection run changed");
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn claude_binding(db: &Connection, session_id: &str) -> Result<Option<ClaudeBinding>> {
     Ok(db
         .query_row(
@@ -2832,6 +3056,56 @@ fn record_provider_identity(
             .as_ref()
             .and_then(|(_, metadata)| serde_json::from_str(metadata).ok())
             .unwrap_or_default();
+        if provider == "codex"
+            && let Some(ticket) = metadata.get("codexPermissionPending").filter(|v| !v.is_null())
+        {
+            let facts = &input.observed_metadata["restore_baseline"]["facts"];
+            let previous = &metadata.get("restore_baseline").context("Missing Codex baseline")?["facts"];
+            let (_, _, target) = codex_approval_pair(previous)?;
+            codex_approval_pair(facts)?;
+            ensure!(input.launch_metadata.get("codexPermissionPending") == Some(ticket)
+                && ticket["id"].as_str().is_some_and(|id| !id.is_empty()) && ticket["target"] == target
+                && input.expected_id == Some(provider_session_id)
+                && input.observed_metadata.get("codexPermissionPending") == Some(&Value::Null)
+                && facts["id"] == provider_session_id && previous["id"] == provider_session_id
+                && facts["read_scope"] == previous["read_scope"], "Unverified Codex approval recovery");
+            metadata.insert("codexApprovalVerified".into(), json!(true));
+        }
+        if provider == "dsh"
+            && let Some(ticket) = metadata.get("dshPermissionPending").filter(|v| !v.is_null())
+        {
+            let old = &metadata.get("restore_baseline").context("Missing DSH baseline")?["facts"];
+            let now = &input.observed_metadata["restore_baseline"]["facts"];
+            let before = &old["permission"]["Dsh"];
+            let after = &now["permission"]["Dsh"];
+            ensure!(input.launch_metadata.get("dshPermissionPending") == Some(ticket)
+                && input.expected_id == Some(provider_session_id)
+                && input.observed_metadata.get("dshPermissionPending") == Some(&Value::Null)
+                && now["id"] == provider_session_id && old["id"] == provider_session_id
+                && now["dsh_created"].is_u64() && old["dsh_created"] == now["dsh_created"]
+                && after["workspace_write"].is_boolean() && after["plan"].is_boolean()
+                && (after["workspace_write"] == false || before["workspace_write"] == true)
+                && (after["plan"] == true || before["plan"] == false),
+                "Unverified DSH permission recovery");
+        }
+        if provider == "antigravity"
+            && let Some(ticket) = metadata.get("acpPermissionPending").filter(|v| !v.is_null())
+        {
+            ensure!(input.launch_metadata.get("acpPermissionPending") == Some(ticket)
+                && input.expected_id.is_some()
+                && input.observed_metadata.get("acpPermissionPending") == Some(&Value::Null)
+                && input.observed_metadata["restore_baseline"]["facts"]["permission"] == json!({"Antigravity":"Plan"}),
+                "Unverified ACP permission recovery");
+        }
+        if provider == "claude-code" && input.observed_metadata.get("restore_baseline").is_some()
+            && let Some(ticket) = metadata.get("claudePermissionPending").filter(|v| !v.is_null())
+        {
+            ensure!(input.launch_metadata.get("claudePermissionPending") == Some(ticket)
+                && input.expected_id.is_some()
+                && input.observed_metadata.get("claudePermissionPending") == Some(&Value::Null)
+                && input.observed_metadata["permissionMode"] == "plan",
+                "Unverified Claude permission recovery");
+        }
         if input.expected_id.is_some()
             && let Some(rollback) = metadata.remove("catalogRollback")
         {
@@ -3673,6 +3947,53 @@ mod tests {
             2,
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn codex_permission_ticket_changes_only_the_confirmed_setting() -> Result<()> {
+        let mut db = shell_session_fixture(Connection::open_in_memory()?)?;
+        promote_shell_to_agent(&mut db, &command("promote"), "session", LaunchProfile::Codex, 3)?;
+        start_run(&mut db, &command("start"), &StartRunInput {
+            id: "run".into(), session_id: "session".into(), runtime_generation: "generation".into(),
+            pid: None, cols: 80, rows: 24, now: 4,
+        }, 4)?;
+        let cwd = get_session(&db, "session")?.unwrap().cwd;
+        let meta = json!({"cwd":cwd,"permissionMode":"readOnly","restore_baseline":{"cwd":cwd,"version":1,
+            "facts":{"id":"thread","provider":"Codex","network":false,"confirmed":true,"source":"Reply","read_scope":"a".repeat(64),"permission":{"Codex":{
+                "sandbox":"ReadOnly","reviewer":"User","approval":"OnRequest","plan":false}}}}});
+        db.execute("INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+            resume_state, metadata_json, created_at, updated_at, validated_at)
+            VALUES ('binding','session','codex','thread','available',?,10,10,10)", [meta.to_string()])?;
+        let update = |ticket, generation, target, value| write_conversation_permission(&db, ConversationPermissionWrite {
+            provider:"codex", card:"session", native:"thread", binding:"binding", run:"run", generation,
+            cwd:Path::new(&cwd), ticket, codex_target: Some(target),
+        }, value);
+        let write = |ticket, generation, value| update(ticket, generation, "untrusted", value);
+        write("rejected", "generation", None)?;
+        write("rejected", "generation", Some("on-request"))?;
+        let unchanged = codex_binding(&db, "session")?.unwrap().metadata;
+        assert!(unchanged["codexPermissionPending"].is_null());
+        assert_eq!(unchanged["restore_baseline"], meta["restore_baseline"]);
+        write("ticket", "generation", None)?;
+        let pending = codex_binding(&db, "session")?.unwrap().metadata;
+        assert_eq!(pending["restore_baseline"], meta["restore_baseline"]);
+        assert!(!pending["codexPermissionPending"].is_null());
+        assert!(write("ticket", "generation", Some("never")).is_err());
+        assert!(write("other", "generation", Some("untrusted")).is_err());
+        assert!(write("ticket", "stale", Some("untrusted")).is_err());
+        write("ticket", "generation", Some("untrusted"))?;
+        let saved = codex_binding(&db, "session")?.unwrap().metadata;
+        assert_eq!(saved["permissionMode"], "readOnly");
+        assert_eq!(saved["restore_baseline"]["facts"]["permission"]["Codex"]["approval"], "Untrusted");
+        assert!(saved["codexPermissionPending"].is_null());
+        assert!(write("stale", "generation", None).is_err());
+        update("plan", "generation", "plan-on", None)?;
+        assert!(update("plan", "generation", "on-request", Some("on-request")).is_err());
+        update("plan", "generation", "plan-on", Some("plan-on"))?;
+        let mut expected = saved;
+        expected["restore_baseline"]["facts"]["permission"]["Codex"]["plan"] = json!(true);
+        assert_eq!(codex_binding(&db, "session")?.unwrap().metadata, expected);
+        Ok(())
     }
 
     fn claude_session_db() -> Result<Connection> {

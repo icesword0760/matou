@@ -659,18 +659,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn codex_version_probe_uses_launch_path_and_command_override() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir()?;
-        for (command, version) in [("codex", "0.198.0"), ("fixture-codex", "0.201.0")] {
-            let executable = directory.path().join(command);
-            fs::write(
-                &executable,
-                format!(
-                    "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf 'codex-cli {version}\\n'\n"
-                ),
-            )?;
-            fs::set_permissions(executable, fs::Permissions::from_mode(0o700))?;
+        for command in ["codex", "fixture-codex"] {
+            super::super::link_probe_fixture(&directory.path().join(command))?;
         }
         let mut environment = BTreeMap::from([("PATH".into(), directory.path().into())]);
         assert_eq!(CodexClientIdentity::detect(&environment).version, "0.198.0");
@@ -678,11 +669,7 @@ mod tests {
         assert_eq!(CodexClientIdentity::detect(&environment).version, "0.201.0");
 
         let shell = directory.path().join("fixture-shell");
-        fs::write(
-            &shell,
-            "#!/bin/sh\n[ \"$1\" = -ilc ] || exit 1\nprintf 'startup output\\n__MATOU_LOGIN_PATH__=%s\\n' \"$HOME\"\n",
-        )?;
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700))?;
+        super::super::link_probe_fixture(&shell)?;
         environment.insert("PATH".into(), "/usr/bin:/bin".into());
         environment.insert("HOME".into(), directory.path().into());
         environment.insert("SHELL".into(), shell.into());

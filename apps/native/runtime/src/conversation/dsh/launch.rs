@@ -1,9 +1,10 @@
+use super::super::session_process::SessionProcess;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread,
     time::Duration,
@@ -16,6 +17,34 @@ const MAX_FRAME_BYTES: u64 = 32 * 1024 * 1024;
 const QUEUE_SIZE: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+// The SDK profile does not honor the TUI's session-root override. Point the
+// native persistence plugin at the same store the history reader will use.
+fn composer_patch(launch: &DshLaunch, resume: bool) -> io::Result<Vec<u8>> {
+    use serde_json::json;
+    let mut entries = Vec::new();
+    let mut inject = vec!["sdkAppStartup", "loader"];
+    let root = crate::owner::dsh_history_root(Some(&launch.env));
+    if resume || root.is_some() {
+        let root = root.as_deref().filter(|path| path.is_absolute()).and_then(Path::to_str).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "DSH requires an absolute Unicode session root")
+        })?;
+        if resume {
+            entries.push(json!({"id":"session-persistence-jsonl","disabled":true}));
+            entries.push(json!({"insert":[{
+                "id":"matou-resume","name":"./resume.mjs","config":{"root":root}
+            }]}));
+            inject.push("matouResume");
+        } else {
+            entries.push(json!({"id":"session-persistence-jsonl","config":{"root":root}}));
+        }
+    }
+    entries.push(json!({"id":"sdk-jsonrpc-server","disabled":true}));
+    entries.push(json!({"insert":[{
+        "id":"matou-composer", "name":"./composer.mjs", "inject":inject
+    }]}));
+    Ok(serde_json::to_vec(&entries)?)
+}
+
 #[derive(Clone)]
 pub struct DshLaunch {
     pub executable: PathBuf,
@@ -24,6 +53,10 @@ pub struct DshLaunch {
     pub inherit_env: bool,
     pub provider: String,
     pub model: String,
+    // The original text client also starts the native SDK with --profile sdk.
+    // Only a negotiated composer may install the additional control channel.
+    pub(crate) composer_v1: bool,
+    pub(crate) expected_created: Option<u64>,
 }
 
 impl DshLaunch {
@@ -66,39 +99,69 @@ impl Default for DshLaunch {
             inherit_env: true,
             provider: std::env::var("MATOU_DSH_PROVIDER")
                 .unwrap_or_else(|_| "deepseek-official".into()),
-            model: std::env::var("MATOU_DSH_MODEL").unwrap_or_else(|_| "deepseek-chat".into()),
+            model: std::env::var("MATOU_DSH_MODEL")
+                .unwrap_or_else(|_| matou_native_core::dispatch_roles::DSH_MODELS[0].into()),
+            composer_v1: false,
+            expected_created: None,
         }
     }
 }
 
 struct WriteJob {
     line: String,
+    guard: Option<Box<dyn Fn() -> bool + Send>>,
     reply: SyncSender<io::Result<()>>,
 }
 
 pub(super) struct DshProcess {
-    child: Child,
+    process: SessionProcess,
     input: SyncSender<WriteJob>,
     output: Receiver<Result<DshInbound, AdapterError>>,
+    _assets: Option<tempfile::TempDir>,
 }
 
 impl DshProcess {
-    pub(super) fn spawn(launch: &DshLaunch, cwd: &Path) -> Result<Self, AdapterError> {
+    pub(super) fn spawn(launch: &DshLaunch, cwd: &Path, resume: bool) -> Result<Self, AdapterError> {
         let mut command = Command::new(&launch.executable);
         if !launch.inherit_env {
             command.env_clear();
         }
-        let mut child = command
-            .args(&launch.args)
+        command.args(&launch.args);
+        let assets = if launch.composer_v1 {
+            let prepare = || -> io::Result<_> {
+                let dir = tempfile::Builder::new().prefix("matou-sdk-").tempdir()?;
+                std::fs::write(dir.path().join("composer.mjs"),
+                    include_str!("../../../control-assets/providers/dsh/composer.mjs"))?;
+                std::fs::write(dir.path().join("writer.mjs"),
+                    include_str!("../../../control-assets/providers/dsh/writer.mjs"))?;
+                std::fs::write(dir.path().join("skills.mjs"),
+                    include_str!("../../../control-assets/providers/dsh/skills.mjs"))?;
+                std::fs::write(dir.path().join("goals.mjs"),
+                    include_str!("../../../control-assets/providers/dsh/goals.mjs"))?;
+                std::fs::write(dir.path().join("archive.mjs"),
+                    include_str!("../../../control-assets/providers/dsh/archive.mjs"))?;
+                if resume {
+                    std::fs::write(dir.path().join("resume.mjs"),
+                        include_str!("../../../control-assets/providers/dsh/resume.mjs"))?;
+                }
+                let patch = dir.path().join("composer.patch.yml");
+                std::fs::write(&patch, composer_patch(launch, resume)?)?;
+                Ok((dir, patch))
+            };
+            let (dir, patch) = prepare().map_err(|e| failure("composer_unavailable", e, true))?;
+            command.arg("--patch").arg(patch);
+            Some(dir)
+        } else { None };
+        command
             .current_dir(cwd)
             .envs(&launch.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        let mut process = SessionProcess::spawn(&mut command)
             .map_err(|error| failure("spawn_failed", error, true))?;
-        let Some((mut stdin, stdout)) = child.stdin.take().zip(child.stdout.take()) else {
-            let _ = terminate(&mut child);
+        let Some((mut stdin, stdout)) = process.child.stdin.take().zip(process.child.stdout.take())
+        else {
             return Err(failure(
                 "pipe_open_failed",
                 "DSH SDK stdio unavailable",
@@ -115,6 +178,10 @@ impl DshProcess {
                     .name("matou-dsh-stdin".into())
                     .spawn(move || {
                         for job in jobs {
+                            if job.guard.is_some_and(|current| !current()) {
+                                let _ = job.reply.send(Err(io::ErrorKind::PermissionDenied.into()));
+                                continue;
+                            }
                             let result = stdin
                                 .write_all(job.line.as_bytes())
                                 .and_then(|_| stdin.flush());
@@ -127,22 +194,28 @@ impl DshProcess {
                     })
             });
         if let Err(error) = threads {
-            let _ = terminate(&mut child);
             return Err(failure("pipe_open_failed", error, true));
         }
         Ok(Self {
-            child,
+            _assets: assets,
+            process,
             input,
             output,
         })
     }
 
     pub(super) fn write(&self, frame: &DshOutbound) -> Result<(), AdapterError> {
+        self.write_checked(frame, None)
+    }
+
+    pub(super) fn write_checked(
+        &self, frame: &DshOutbound, guard: Option<Box<dyn Fn() -> bool + Send>>,
+    ) -> Result<(), AdapterError> {
         let line =
             encode_outbound(frame).map_err(|error| failure("invalid_frame", error, false))?;
         let (reply, receipt) = mpsc::sync_channel(1);
         self.input
-            .try_send(WriteJob { line, reply })
+            .try_send(WriteJob { line, guard, reply })
             .map_err(|error| failure("pipe_write_failed", error, true))?;
         receipt
             .recv_timeout(WRITE_TIMEOUT)
@@ -156,6 +229,7 @@ impl DshProcess {
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 let status = self
+                    .process
                     .child
                     .try_wait()
                     .map_err(|error| failure("pipe_read_failed", error, true))?;
@@ -169,13 +243,9 @@ impl DshProcess {
     }
 
     pub(super) fn shutdown(&mut self) -> Result<(), AdapterError> {
-        terminate(&mut self.child).map_err(|error| failure("stop_unconfirmed", error, true))
-    }
-}
-
-impl Drop for DshProcess {
-    fn drop(&mut self) {
-        let _ = terminate(&mut self.child);
+        self.process
+            .terminate()
+            .map_err(|error| failure("stop_unconfirmed", error, true))
     }
 }
 
@@ -207,18 +277,6 @@ fn read_stdout(stdout: ChildStdout, frames: SyncSender<Result<DshInbound, Adapte
             return;
         }
     }
-}
-
-fn terminate(child: &mut Child) -> io::Result<()> {
-    if child.try_wait()?.is_none() {
-        if let Err(error) = child.kill()
-            && child.try_wait()?.is_none()
-        {
-            return Err(error);
-        }
-        child.wait()?;
-    }
-    Ok(())
 }
 
 pub(super) fn failure(code: &str, error: impl std::fmt::Display, retryable: bool) -> AdapterError {

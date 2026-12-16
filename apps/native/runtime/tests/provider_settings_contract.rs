@@ -90,7 +90,10 @@ impl RuntimeChild {
         };
         write_message(
             &mut runtime.input,
-            &ClientMessage::Hello { version: VERSION },
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Default::default(),
+            },
         )?;
         assert_eq!(
             runtime.messages.recv_timeout(TIMEOUT)?,

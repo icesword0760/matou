@@ -1,0 +1,28 @@
+"resume" {} [{"provider":"P","model":"A","reasoningEffort":"high"}] 0
+"off" "NO_PROVIDER" "next" 0
+"resume" {} [{"provider":"P","model":"A","reasoningEffort":"low"}] 0
+"off" "NO_PROVIDER" "next" 0
+"resume" {} [{"provider":"P","model":"B"}] 0
+"root" {"answers":[{"id":"q","selected":["a"],"custom":"x"}]} "child" "DELEGATED_CALLER" "stale" "CALLER_NOT_LIVE" 1
+"approval" "allowed-once" "allowed-once" [["user-question/ask","R"],["approval/request","R"],["approval/request","C"]]
+"dismiss" "ASK_CANCELLED"
+"empty" "BAD_ANSWER"
+"busy+question" {"messageId":"msg"} ["next"] 0
+"abort" "ASK_ABORTED"
+"notice" "user-question.cancelled" true 0
+"timed" {"pending":true,"callId":"T"}
+"approval abort" "revoked" 0
+"query" "/compact" "command" {"kind":"success","text":"No compactable history yet."} 1 1 ["session.event","session.event","completed"]
+"query" "/compact extra" "prompt" undefined 1 2 []
+"prompt" "/compact" {"messageId":"msg"} undefined 1 3 []
+"query" "/压缩" "command" {"kind":"success","text":"No compactable history yet."} 2 3 ["session.event","session.event","completed"]
+"guard-live" {"kind":"success","text":"No compactable history yet."} 3 3
+"guard-withdrawn" "blocked"
+"withdrawn" {"kind":"prompt","messageId":"msg"} 3 4
+"execute withdrawn" true 4
+"guard-same-id" "blocked"
+"same id" {"kind":"success","text":"replacement"} 3 4
+"session/cancel" -32603
+"commands/execute" -32603
+"user-question/answer" -32603
+"shutdown" {} "ASK_ABORTED" "user-question.cancelled"

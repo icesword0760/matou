@@ -7,6 +7,7 @@ impl AssetSource for NativeAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         let bytes: &'static [u8] = match path {
             "icons/square-pen.svg" => include_bytes!("../assets/icons/square-pen.svg"),
+            "icons/arrow-up.svg" => include_bytes!("../assets/icons/arrow-up.svg"),
             "icons/plus.svg" => include_bytes!("../assets/icons/plus.svg"),
             "icons/graph-ring.svg" => include_bytes!("../assets/icons/graph-ring.svg"),
             "icons/history.svg" => include_bytes!("../assets/icons/history.svg"),
@@ -22,6 +23,7 @@ impl AssetSource for NativeAssets {
             "icons/layers.svg" => include_bytes!("../assets/icons/layers.svg"),
             "icons/layers-plus.svg" => include_bytes!("../assets/icons/layers-plus.svg"),
             "icons/copy-plus.svg" => include_bytes!("../assets/icons/copy-plus.svg"),
+            "icons/copy.svg" => include_bytes!("../assets/icons/copy.svg"),
             "icons/circle-minus.svg" => include_bytes!("../assets/icons/circle-minus.svg"),
             "icons/ellipsis.svg" => include_bytes!("../assets/icons/ellipsis.svg"),
             "icons/x.svg" => include_bytes!("../assets/icons/x.svg"),
@@ -43,9 +45,18 @@ impl AssetSource for NativeAssets {
             "icons/chevron-right.svg" => include_bytes!("../assets/icons/chevron-right.svg"),
             "icons/trash-2.svg" => include_bytes!("../assets/icons/trash-2.svg"),
             "icons/pencil.svg" => include_bytes!("../assets/icons/pencil.svg"),
+            "icons/goal.svg" => include_bytes!("../assets/icons/goal.svg"),
+            "icons/plan.svg" => include_bytes!("../assets/icons/plan.svg"),
+            "icons/target.svg" => include_bytes!("../assets/icons/target.svg"),
+            "icons/send.svg" => include_bytes!("../assets/icons/send.svg"),
+            "icons/compact.svg" => include_bytes!("../assets/icons/compact.svg"),
+            "icons/document.svg" => include_bytes!("../assets/icons/document.svg"),
+            "icons/photo.svg" => include_bytes!("../assets/icons/photo.svg"),
+            "icons/check.svg" => include_bytes!("../assets/icons/check.svg"),
+            "icons/play.svg" => include_bytes!("../assets/icons/play.svg"),
+            "icons/pause.svg" => include_bytes!("../assets/icons/pause.svg"),
             "icons/task.svg" => include_bytes!("../assets/icons/task.svg"),
             "icons/download.svg" => include_bytes!("../assets/icons/download.svg"),
-            #[cfg(any(target_os = "windows", test))]
             "icons/window-minimize.svg" => {
                 include_bytes!("../assets/icons/window-minimize.svg")
             }
@@ -57,7 +68,6 @@ impl AssetSource for NativeAssets {
             "icons/window-restore.svg" => {
                 include_bytes!("../assets/icons/window-restore.svg")
             }
-            #[cfg(any(target_os = "windows", test))]
             "icons/window-close.svg" => include_bytes!("../assets/icons/window-close.svg"),
             _ => return Ok(None),
         };

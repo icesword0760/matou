@@ -77,11 +77,17 @@ impl Runtime {
         };
         write_message(
             &mut runtime.input,
-            &ClientMessage::Hello { version: VERSION },
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Default::default(),
+            },
         )?;
         assert!(matches!(
             runtime.messages.recv_timeout(READY_WAIT)??,
-            ServerMessage::Hello { version: VERSION }
+            ServerMessage::Hello {
+                version: VERSION,
+                ..
+            }
         ));
         runtime.session_id = runtime.wait(READY_WAIT, |event| match event {
             Event::Ready { hierarchy, .. } => hierarchy.session.map(|session| session.id),

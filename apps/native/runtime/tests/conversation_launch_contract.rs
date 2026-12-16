@@ -24,7 +24,7 @@ fn command(root: &Path, name: &str) -> PathBuf {
 }
 
 fn environment(root: &Path) -> BTreeMap<OsString, OsString> {
-    let command = command(root, "provider-cli");
+    let command = command(root, if cfg!(windows) { "provider-cli.cmd" } else { "provider-cli" });
     BTreeMap::from([
         ("PATH".into(), root.into()),
         ("HOME".into(), root.join("home").into_os_string()),
@@ -80,6 +80,19 @@ fn input(
     input.environment = environment(root);
     input.dsh_session_root = Some(root.join("dsh-sessions"));
     input
+}
+
+#[test]
+fn dsh_uses_flash_for_fresh_cards_and_keeps_the_bound_pro_model() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path();
+    let fresh = prepare(input(cwd, cwd, ProviderId::Dsh, None)).unwrap();
+    assert_eq!(fresh.binding_metadata(cwd)["model"], "deepseek-flash");
+    let mut saved = binding("dsh", "original", true, cwd);
+    saved.metadata["model"] = json!("deepseek-v4-pro");
+    let resumed = prepare(input(cwd, cwd, ProviderId::Dsh, Some(saved))).unwrap();
+    assert_eq!(resumed.resume_id(), Some("original"));
+    assert_eq!(resumed.binding_metadata(cwd)["model"], "deepseek-v4-pro");
 }
 
 fn strings(plan: &ConversationLaunchPlan) -> Vec<String> {

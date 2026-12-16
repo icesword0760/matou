@@ -1,0 +1,23 @@
+running 1 test
+test conversation_view::composer::tests::ux_tests::initial_cancel_and_tab ... 952 default cancel active=2 child=3 y=306.5px..338.5px panel=177.5px..339.5px full=true
+952 Tab send active=0 child=1 y=242.5px..274.5px panel=177.5px..339.5px full=true
+952 Tab compact only active=1 child=2 y=274.5px..306.5px panel=177.5px..339.5px full=true
+952 Tab cancel active=2 child=3 y=306.5px..338.5px panel=177.5px..339.5px full=true
+height=952 Tab cancel Enter: no request, draft retained
+480 default cancel active=2 child=4 y=147.5px..179.5px panel=-5.5px..146.5px full=false
+480 Tab send active=0 child=2 y=83.5px..115.5px panel=-5.5px..146.5px full=true
+480 Tab compact only active=1 child=3 y=115.5px..147.5px panel=-5.5px..146.5px full=false
+480 Tab cancel active=2 child=4 y=147.5px..179.5px panel=-5.5px..146.5px full=false
+height=480 Tab cancel Enter: no request, draft retained
+
+thread 'conversation_view::composer::tests::ux_tests::initial_cancel_and_tab' (146722158) panicked at desktop/src/conversation_view/composer/ux_tests.rs:1117:5:
+[(480.0, "default cancel"), (480.0, "Tab compact only"), (480.0, "Tab cancel")]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    conversation_view::composer::tests::ux_tests::initial_cancel_and_tab
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 674 filtered out; finished in 0.08s

@@ -1,0 +1,3604 @@
+use super::*;
+
+#[::core::prelude::v1::test]
+fn localized_path_source_keeps_the_wire_identity() {
+    let row = entry("report.txt", "path", Kind::Reference);
+    assert_eq!(row.source_label(InterfaceLocale::Chinese), "路径");
+    assert_eq!(row.source_label(InterfaceLocale::English), "Path");
+    assert_eq!(row.source, "path");
+}
+
+#[::core::prelude::v1::test]
+fn typing_is_not_a_command_inside_paths_code_or_mail() {
+    for s in [
+        "a@b",
+        "$PATH", "echo $PATH", "$HOME/src",
+        "https://x",
+        "/usr/bin",
+        "./src",
+        "C:\\abc",
+        "```\n@a",
+        "`$a",
+        "hello /c",
+    ] {
+        assert_eq!(trigger(s, s.len()), None, "{s}");
+    }
+    assert_eq!(trigger("中文 $a", 9), Some(7..9));
+    assert_eq!(trigger("  /c", 4), Some(2..4));
+}
+
+#[::core::prelude::v1::test]
+fn short_window_reserves_approval() {
+    assert_eq!(placement(66., true), Placement::Blocked);
+    assert_eq!(placement(66., false), Placement::Page);
+    assert_eq!(placement(500., false), Placement::Popup(400.));
+}
+
+fn entry(name: &str, source: &str, kind: Kind) -> Entry {
+    Entry {
+        id: name.into(),
+        source: source.into(),
+        version: "1".into(),
+        label: name.into(),
+        native: name.into(),
+        aliases: vec![],
+        detail: String::new(),
+        kind,
+        disabled: None,
+        exact_only: false,
+    }
+}
+
+fn snapshot(provider: ProviderId, revision: u64) -> ComposerSnapshot {
+    ComposerSnapshot {
+        connection: 1,
+        provider,
+        scope: 7,
+        revision,
+        status: Status::Ready,
+        entries: vec![
+            entry("compact", "a", Kind::Command(Args::None)),
+            entry("model", "a", Kind::Model),
+            entry("review", "a", Kind::Command(Args::Required)),
+        ],
+        dollar: provider == ProviderId::Codex,
+        references: false,
+        control: Default::default(),
+    }
+}
+
+#[::core::prelude::v1::test]
+fn four_providers_reject_retired_or_reordered_choices() {
+    for provider in [
+        ProviderId::Claude,
+        ProviderId::Codex,
+        ProviderId::Dsh,
+        ProviderId::Antigravity,
+    ] {
+        let mut c = Composer::default();
+        c.connection = 1;
+        let mut snap = snapshot(provider, 2);
+        snap.entries
+            .extend(["x", "y"].map(|s| entry("check", s, Kind::Skill)));
+        c.install(snap.clone());
+        assert!(c.exact("check").is_none());
+        let chosen = c.key(4);
+        assert_eq!(c.lookup(&chosen).unwrap().source, "y");
+        c.install(snapshot(provider, 3));
+        c.install(snap);
+        assert!(c.lookup(&chosen).is_none());
+        assert_eq!(c.catalog.as_ref().unwrap().revision, 3);
+        c.disconnect();
+        c.install(snapshot(provider, 4));
+        assert!(c.catalog.is_none());
+    }
+}
+
+#[::core::prelude::v1::test]
+fn acp_compact_uses_the_current_announcement_for_both_menu_and_typed_tasks() {
+    use matou_native_runtime::protocol::{CommandSource, DiscoveredCommand, Discovery};
+    let locale = InterfaceLocale::Chinese;
+    let mut c = Composer::default();
+    c.connection = 1;
+    let mut s = snapshot(ProviderId::Antigravity, 1);
+    s.entries.clear();
+    s.control.permission = Some("默认".into());
+    c.install(s);
+    let entry = DiscoveredCommand {
+        name: "compact".into(), source: CommandSource::AntigravityCompact { revision: 4 }, skill_ticket: None,
+    };
+    c.discovery = Some((7, Discovery::Ready(vec![entry.clone()])));
+    c.project_discovery(locale);
+    let Plan::Bind(bare) = c.plan(locale, "/compact").unwrap() else { panic!() };
+    assert!(!bare.follow_up);
+    let Plan::Bind(task) = c.plan(locale, "/compact 用中文继续").unwrap() else { panic!() };
+    assert!(task.follow_up);
+    assert_eq!(&"/compact 用中文继续"[task.args.clone()], "用中文继续");
+    for command in ["/compact /plan", "/compact next\ncontinue"] {
+        assert!(c.plan(locale, command).is_err());
+    }
+    c.selected = Some(Choice { native: "compact".into(), key: bare.key.clone(), token: None, use_body: true });
+    assert!(c.plan(locale, "").is_err());
+    let Plan::Bind(selected) = c.plan(locale, "继续").unwrap() else { panic!() };
+    assert!(selected.follow_up);
+    assert_eq!(selected.args, 0.."继续".len());
+    c.discovery = Some((8, Discovery::Ready(vec![entry])));
+    c.project_discovery(locale);
+    assert!(c.plan(locale, "继续").is_err());
+    assert!(c.lookup(&bare.key).is_none());
+}
+
+#[::core::prelude::v1::test]
+fn tail_cannot_be_promoted_to_a_second_task() {
+    for provider in [
+        ProviderId::Claude,
+        ProviderId::Codex,
+        ProviderId::Dsh,
+        ProviderId::Antigravity,
+    ] {
+        let mut c = Composer::default();
+        c.connection = 1;
+        c.install(snapshot(provider, 1));
+        assert!(c.plan(InterfaceLocale::Chinese, "/compact extra").is_err());
+        assert!(c.plan(InterfaceLocale::Chinese, "/unknown").is_err());
+        assert!(c.plan(InterfaceLocale::Chinese, "/review").is_err());
+        assert!(matches!(
+            c.plan(InterfaceLocale::Chinese, "/usr/bin"),
+            Ok(Plan::Text)
+        ));
+        let Plan::Bind(typed) = c.plan(InterfaceLocale::Chinese, "/review target").unwrap() else {
+            panic!()
+        };
+        c.selected = Some(Choice {
+            native: "review".into(),
+            key: c.key(2),
+            token: Some(0..7),
+            use_body: false,
+        });
+        let Plan::Bind(selected) = c.plan(InterfaceLocale::Chinese, "/review target").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(typed, selected);
+        c.selected = Some(Choice {
+            native: "compact".into(),
+            key: c.key(0),
+            token: None,
+            use_body: false,
+        });
+        let Plan::Bind(compact) = c.plan(InterfaceLocale::Chinese, "do not send").unwrap() else {
+            panic!()
+        };
+        assert!(compact.args.is_empty() && compact.consume.is_empty());
+    }
+}
+
+use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+use matou_native_runtime::{
+    conversation::provider::ProviderProfile,
+    protocol::{ConversationAction, ConversationDraft, ConversationUpdate},
+};
+use std::sync::Mutex;
+
+#[::core::prelude::v1::test]
+fn native_menu_keeps_layout_and_binds_before_sending_once() {
+    for (width, theme) in [
+        (300., AppTheme::Light),
+        (360., AppTheme::Dark),
+        (952., AppTheme::Light),
+    ] {
+        let mut cx = TestAppContext::single();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let host = cx.add_window(|_, cx| {
+            let skin = if width == 952. {
+                crate::skin_engine::test_warm_popover_skin()
+            } else {
+                resolve_builtin_skin(theme, 0)
+            };
+            let mut v = ConversationView::new(skin, cx);
+            if width == 360. {
+                v.strip_locale = matou_native_core::sessions::InterfaceLocale::English
+            }
+            v.configure_provider(Some(
+                ProviderProfile::for_provider(ProviderId::Codex).unwrap(),
+            ));
+            v.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    waiting: false,
+                    root_running: false,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            let log = requests.clone();
+            v.composer.connection = 1;
+            v.composer.request = Some(Arc::new(move |r| {
+                log.lock().unwrap().push(r);
+                true
+            }));
+            let log = actions.clone();
+            v.send_action = Some(Arc::new(move |a| {
+                if matches!(a, ConversationAction::SetDraftView { .. }) { return true; }
+                log.lock().unwrap().push(a);
+                true
+            }));
+            v.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
+                    generation: "test".into(),
+                    version: 9,
+                    text: "keep".into(),
+                }),
+                cx,
+            );
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(width), px(480.)));
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(visual.debug_bounds("composer-plus").is_none());
+        #[cfg(feature = "conversation-fake")]
+        assert!(visual.debug_bounds("conversation-command-menu").is_some());
+        assert!(visual.debug_bounds("conversation-usage-pill").is_none());
+        host.update(&mut cx, |v, _, cx| {
+            let mut s = snapshot(ProviderId::Codex, 1);
+            v.usage = Some(crate::conversation_input::Usage::Tokens(100, 20));
+            s.control.model = Some("model long value".into());
+            s.entries.push(entry("permission", "a", Kind::Permission));
+            s.control.permission = Some("workspace write".into());
+            v.install_composer(s, cx);
+        })
+        .unwrap();
+        visual.update(|w, cx| w.draw(cx).clear());
+        let card = visual.debug_bounds("conversation-input-card").unwrap();
+        // GPUI retains prior selector bounds across draws of the same window.
+        #[cfg(feature = "conversation-fake")]
+        host.update(&mut cx, |v, _, cx| {
+            let colors = v.skin.surface(crate::skin_engine::SurfaceRole::Document);
+            assert!(v.render_fixture_commands(colors, cx).is_none());
+        }).unwrap();
+        assert!(visual.debug_bounds("conversation-usage-pill").is_some());
+        let plus = visual.debug_bounds("composer-plus").unwrap();
+        visual.simulate_click(plus.center(), Modifiers::none());
+        visual.update(|w, cx| w.draw(cx).clear());
+        let menu = visual.debug_bounds("composer-menu").unwrap();
+        assert_eq!(
+            card,
+            visual.debug_bounds("conversation-input-card").unwrap()
+        );
+        assert!(
+            (card.top() - menu.bottom() - px(6.)).abs() <= px(1.),
+            "{menu:?} {card:?}"
+        );
+        assert!((menu.size.width - card.size.width).abs() <= px(2.));
+        visual.simulate_keystrokes("escape");
+        visual.update(|w, cx| w.draw(cx).clear());
+        // GPUI 0.2.2 retains debug_bounds across frame reuse. Check the actual
+        // element returned after Esc as well as the live focus and menu state.
+        host.update(&mut cx, |v, w, cx| {
+            assert!(v.input.focus.is_focused(w));
+            assert!(v.composer.menu.is_none() && v.composer_menu(w, 1, cx).is_none());
+        })
+        .unwrap();
+        visual.simulate_click(plus.center(), Modifiers::none());
+        visual.update(|w, cx| w.draw(cx).clear());
+        let first = visual.debug_bounds("composer-row-0").unwrap();
+        visual.simulate_click(first.center(), Modifiers::none());
+        visual.update(|w, cx| w.draw(cx).clear());
+        assert!(requests.lock().unwrap().is_empty());
+        let send = visual.debug_bounds("conversation-send").unwrap();
+        assert!(send.right() <= card.right(), "{send:?} outside {card:?}");
+        visual.simulate_click(send.center(), Modifiers::none());
+        let Some(ComposerRequest::Submit(op)) = requests.lock().unwrap().pop() else {
+            panic!("no binding")
+        };
+        assert!(op.binding.consume.is_empty());
+        assert!(actions.lock().unwrap().is_empty());
+        host.update(&mut cx, |v, _, cx| {
+            assert_eq!(v.input.draft.read(cx).text, "keep");
+            v.composer_bound(op.op_id, true, cx);
+            v.composer_bound(op.op_id, true, cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            actions.lock().unwrap().as_slice(),
+            [ConversationAction::SubmitDraft { version: 9, .. }]
+        ));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn typed_menu_escape_ime_and_late_confirmation_do_not_submit_new_text() {
+    let mut cx = TestAppContext::single();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let host = cx.add_window(|w, cx| {
+        let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+        v.configure_provider(Some(
+            ProviderProfile::for_provider(ProviderId::Claude).unwrap(),
+        ));
+        v.set_engine(
+            EngineState::Ready {
+                idle: true,
+                waiting: false,
+                root_running: false,
+                background_tasks: 0,
+            },
+            cx,
+        );
+        let log = requests.clone();
+        v.composer.connection = 1;
+        v.composer.request = Some(Arc::new(move |r| {
+            log.lock().unwrap().push(r);
+            true
+        }));
+        let log = actions.clone();
+        v.send_action = Some(Arc::new(move |a| {
+            log.lock().unwrap().push(a);
+            true
+        }));
+        v.install_composer(snapshot(ProviderId::Claude, 1), cx);
+        v.handle_runtime_update(
+            ConversationUpdate::Draft(ConversationDraft {
+                view: Default::default(),
+                generation: "draft".into(),
+                version: 3,
+                text: "/compac".into(),
+            }),
+            cx,
+        );
+        w.focus(&v.input.focus);
+        v
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(360.), px(480.)));
+    host.update(&mut cx, |v, w, cx| {
+        v.input
+            .draft
+            .update(cx, |e, cx| e.replace_text_in_range(Some(7..7), "t", w, cx));
+    })
+    .unwrap();
+    visual.update(|w, cx| w.draw(cx).clear());
+    assert!(visual.debug_bounds("composer-menu").is_some());
+    let Some(ConversationAction::EditDraft {
+        request_id, text, ..
+    }) = actions.lock().unwrap().pop()
+    else {
+        panic!()
+    };
+    host.update(&mut cx, |v, _, cx| {
+        v.handle_runtime_update(
+            ConversationUpdate::DraftEdited {
+                accepted: true,
+                request_id,
+                draft: ConversationDraft {
+                    view: Default::default(),
+                    generation: "draft".into(),
+                    version: 4,
+                    text,
+                },
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    visual.simulate_keystrokes("escape enter");
+    let Some(ComposerRequest::Submit(op)) = requests.lock().unwrap().pop() else {
+        panic!("missing submit")
+    };
+    assert_eq!(op.binding.key.id, "compact");
+    host.update(&mut cx, |v, w, cx| {
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_and_mark_text_in_range(None, "zhong", None, w, cx)
+        });
+    })
+    .unwrap();
+    visual.simulate_keystrokes("enter");
+    host.update(&mut cx, |v, _, cx| v.composer_bound(op.op_id, true, cx))
+        .unwrap();
+    assert!(
+        !actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| matches!(a, ConversationAction::SubmitDraft { .. }))
+    );
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn slow_reference_result_cannot_reopen_deleted_query_or_cross_approval() {
+    let mut cx = TestAppContext::single();
+    let req = Arc::new(Mutex::new(Vec::new()));
+    let host = cx.add_window(|w, cx| {
+        let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+        v.configure_provider(Some(
+            ProviderProfile::for_provider(ProviderId::Codex).unwrap(),
+        ));
+        v.set_engine(
+            EngineState::Ready {
+                idle: true,
+                waiting: false,
+                root_running: false,
+                background_tasks: 0,
+            },
+            cx,
+        );
+        let log = req.clone();
+        v.composer.connection = 1;
+        v.composer.request = Some(Arc::new(move |r| {
+            log.lock().unwrap().push(r);
+            true
+        }));
+        let mut snap = snapshot(ProviderId::Codex, 1);
+        snap.references = true;
+        v.install_composer(snap, cx);
+        v.handle_runtime_update(
+            ConversationUpdate::Draft(ConversationDraft {
+                view: Default::default(),
+                generation: "g".into(),
+                version: 1,
+                text: "@a".into(),
+            }),
+            cx,
+        );
+        w.focus(&v.input.focus);
+        v
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.update(|w, cx| w.draw(cx).clear());
+    visual.simulate_keystrokes("right right");
+    host.update(&mut cx, |v, w, cx| {
+        assert_eq!(v.input.draft.read(cx).composer_cursor(), Some(2));
+        v.composer.menu = Some(Menu::Token(0..2));
+        v.sync_composer_draft(cx);
+        let Some(ComposerRequest::Material(Material::Search(s))) = req.lock().unwrap().pop() else {
+            panic!()
+        };
+        use matou_native_runtime::protocol::{ComposerUpdate, Reference};
+        v.receive_composer(ComposerUpdate::References(s.clone(), ["quote", "other-group", "path"]
+            .into_iter().map(|source| Reference { id: source.into(), label: "a".into(), source: source.into(), directory: false })
+            .collect(), Default::default()), cx);
+        assert_eq!(v.composer.results.len(), 1);
+        assert_eq!(v.composer.results[0].source, "path");
+        assert!(!v.composer_placeholder().contains("对话"));
+        v.input
+            .draft
+            .update(cx, |e, cx| e.paste_text("\n/compact\n@b", cx));
+        v.composer_edited(cx);
+        v.composer_results(
+            s,
+            Status::Ready,
+            vec![entry("a", "workspace", Kind::Reference)],
+            Default::default(),
+            cx,
+        );
+        assert!(v.composer.results.is_empty() && v.composer.menu.is_none());
+        v.set_engine(
+            EngineState::Ready {
+                idle: false,
+                waiting: true,
+                root_running: true,
+                background_tasks: 0,
+            },
+            cx,
+        );
+        v.browse(w, cx);
+        assert!(v.composer.menu.is_none());
+        assert!(!v.composer_can_send() && !v.composer_can_stop());
+        assert!(v.input.draft.read(cx).text.ends_with("@b"));
+    })
+    .unwrap();
+    assert!(req.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn slash_and_dollar_homonyms_cannot_trade_places() {
+    let mut c = Composer::default();
+    c.connection = 1;
+    let mut catalog = snapshot(ProviderId::Codex, 1);
+    catalog
+        .entries
+        .push(entry("review", "project", Kind::Skill));
+    c.install(catalog);
+    let Ok(Plan::Bind(command)) = c.plan(InterfaceLocale::Chinese, "/review tests") else {
+        panic!("command was shadowed")
+    };
+    let Ok(Plan::Bind(skill)) = c.plan(InterfaceLocale::Chinese, "$review tests") else {
+        panic!("skill fell through")
+    };
+    assert_eq!(command.key.source, "a");
+    assert_eq!(skill.key.source, "project");
+    assert_eq!(skill.args, 8..13);
+    assert!(matches!(
+        c.plan(InterfaceLocale::Chinese, "mail@example.com"),
+        Ok(Plan::Text)
+    ));
+}
+
+#[::core::prelude::v1::test]
+fn ime_safe_completion_never_reopens_or_submits_a_fuzzy_match() {
+    let mut cx = TestAppContext::single();
+    let host = cx.add_window(|w, cx| {
+        let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+        v.configure_provider(Some(
+            ProviderProfile::for_provider(ProviderId::Codex).unwrap(),
+        ));
+        v.set_engine(
+            EngineState::Ready {
+                idle: true,
+                waiting: false,
+                root_running: false,
+                background_tasks: 0,
+            },
+            cx,
+        );
+        v.composer.connection = 1;
+        v.composer.request = Some(Arc::new(|_| panic!("unexpected request")));
+        v.install_composer(snapshot(ProviderId::Codex, 1), cx);
+        w.focus(&v.input.focus);
+        v
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(360.), px(480.)));
+    visual.update(|w, cx| w.draw(cx).clear());
+    visual.simulate_keystrokes("/ c o");
+    host.update(&mut cx, |v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "/co");
+        assert!(v.composer.menu.is_some(), "token menu missing");
+    })
+    .unwrap();
+    visual.simulate_keystrokes("enter");
+    host.update(&mut cx, |v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "/co");
+        assert!(v.composer.menu.is_some(), "menu closed by fuzzy enter");
+    })
+    .unwrap();
+    visual.simulate_keystrokes("tab");
+    host.update(&mut cx, |v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "/compact");
+        assert!(v.composer.has_selection() && v.composer.menu.is_none());
+    })
+    .unwrap();
+}
+
+#[::core::prelude::v1::test]
+fn explicit_tail_decision_never_auto_sends_on_enter_or_cancel() {
+    let mut cx = TestAppContext::single();
+    let req = Arc::new(Mutex::new(Vec::new()));
+    let host = cx.add_window(|w, cx| {
+        let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+        v.configure_provider(Some(
+            ProviderProfile::for_provider(ProviderId::Antigravity).unwrap(),
+        ));
+        v.set_engine(
+            EngineState::Ready {
+                idle: true,
+                waiting: false,
+                root_running: false,
+                background_tasks: 0,
+            },
+            cx,
+        );
+        v.composer.connection = 1;
+        let log = req.clone();
+        v.composer.request = Some(Arc::new(move |r| {
+            log.lock().unwrap().push(r);
+            true
+        }));
+        v.send_action = Some(Arc::new(|_| panic!("must bind first")));
+        let mut s = snapshot(ProviderId::Antigravity, 1);
+        s.entries[0].kind = Kind::Command(Args::FollowUp);
+        v.install_composer(s, cx);
+        v.handle_runtime_update(
+            ConversationUpdate::Draft(ConversationDraft {
+                view: Default::default(),
+                generation: "test".into(),
+                version: 7,
+                text: "/compact next".into(),
+            }),
+            cx,
+        );
+        w.focus(&v.input.focus);
+        v
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(360.), px(480.)));
+    visual.update(|w, cx| w.draw(cx).clear());
+    visual.simulate_keystrokes("enter escape enter enter");
+    assert!(req.lock().unwrap().is_empty());
+    visual.simulate_keystrokes("enter up enter");
+    let Some(ComposerRequest::Submit(op)) = req.lock().unwrap().pop() else {
+        panic!()
+    };
+    assert_eq!(op.binding.consume, 0..8);
+    assert!(!op.binding.follow_up);
+    assert!(op.binding.args.is_empty());
+    host.update(&mut cx, |v, _, cx| {
+        v.composer_bound(op.op_id, false, cx);
+        assert_eq!(v.input.draft.read(cx).text, "/compact next");
+        crate::conversation_input::send(v, cx);
+        assert!(matches!(v.composer.menu, Some(Menu::Confirm(_))));
+        v.handle_runtime_update(
+            ConversationUpdate::Draft(ConversationDraft {
+                view: Default::default(),
+                generation: "test".into(),
+                version: 8,
+                text: "/compact changed".into(),
+            }),
+            cx,
+        );
+        assert!(v.composer.menu.is_none());
+    })
+    .unwrap();
+}
+
+#[::core::prelude::v1::test]
+fn unresolved_reference_or_skill_cannot_fall_through_to_text() {
+    let mut c = Composer::default();
+    c.connection = 1;
+    let mut snap = snapshot(ProviderId::Codex, 1);
+    snap.references = true;
+    c.install(snap);
+    for text in ["引用 @src", "@src", "请用 $review"] {
+        assert!(c.plan(InterfaceLocale::Chinese, text).is_err(), "{text}");
+    }
+    for text in [
+        "test@example.org",
+        "看 `@src`",
+        "https://x/@abc",
+        "C:\\src",
+        "```\n@a $b\n```",
+    ] {
+        assert!(
+            matches!(c.plan(InterfaceLocale::Chinese, text), Ok(Plan::Text)),
+            "{text}"
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn large_catalog_browse_search_and_back_keep_the_draft() {
+    let mut cx = TestAppContext::single();
+    let host = cx.add_window(|w, cx| {
+        let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+        v.configure_provider(Some(
+            ProviderProfile::for_provider(ProviderId::Codex).unwrap(),
+        ));
+        v.set_engine(
+            EngineState::Ready {
+                idle: true,
+                waiting: false,
+                root_running: false,
+                background_tasks: 0,
+            },
+            cx,
+        );
+        v.composer.connection = 1;
+        v.composer.request = Some(Arc::new(|_| panic!("search must stay local")));
+        let mut snap = snapshot(ProviderId::Codex, 1);
+        snap.entries
+            .extend((0..40).map(|i| entry(&format!("skill{i}"), "project", Kind::Skill)));
+        v.install_composer(snap, cx);
+        v.handle_runtime_update(
+            ConversationUpdate::Draft(ConversationDraft {
+                view: Default::default(),
+                generation: "g".into(),
+                version: 1,
+                text: "keep".into(),
+            }),
+            cx,
+        );
+        v.browse(w, cx);
+        v
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(360.), px(480.)));
+    visual.update(|w, cx| w.draw(cx).clear());
+    let all = visual.debug_bounds("composer-all-skills").unwrap();
+    visual.simulate_click(all.center(), Modifiers::none());
+    visual.update(|w, cx| w.draw(cx).clear());
+    visual.simulate_keystrokes("escape");
+    host.update(&mut cx, |v, w, _| {
+        assert!(matches!(v.composer.menu, Some(Menu::Browse)));
+        assert!(v.input.focus.is_focused(w));
+    })
+    .unwrap();
+    visual.update(|w, cx| w.draw(cx).clear());
+    visual.simulate_click(all.center(), Modifiers::none());
+    visual.update(|w, cx| w.draw(cx).clear());
+    visual.simulate_keystrokes("3 9 enter");
+    host.update(&mut cx, |v, w, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "keep");
+        assert_eq!(v.composer.selected.as_ref().unwrap().key.id, "skill39");
+        assert!(v.input.focus.is_focused(w));
+    })
+    .unwrap();
+}
+
+struct Harness {
+    host: WindowHandle<ConversationView>,
+    visual: VisualTestContext,
+    cx: TestAppContext,
+    actions: Arc<Mutex<Vec<ConversationAction>>>,
+    saved_view: Arc<Mutex<matou_native_runtime::protocol::DraftView>>,
+    requests: Arc<Mutex<Vec<ComposerRequest>>>,
+}
+impl Harness {
+    fn new(text: &str) -> Self {
+        Self::for_provider(text, ProviderId::Codex)
+    }
+    fn for_provider(text: &str, provider: ProviderId) -> Self {
+        let mut cx = TestAppContext::single();
+        let requests = Arc::new(Mutex::new(vec![]));
+        let actions = Arc::new(Mutex::new(vec![]));
+        let saved_view = Arc::new(Mutex::new(Default::default()));
+        let host = cx.add_window(|w, cx| {
+            let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            v.strip_locale = matou_native_core::sessions::InterfaceLocale::English;
+            v.configure_provider(Some(
+                ProviderProfile::for_provider(provider).unwrap(),
+            ));
+            v.set_engine(
+                EngineState::Ready {
+                    idle: true,
+                    waiting: false,
+                    root_running: false,
+                    background_tasks: 0,
+                },
+                cx,
+            );
+            let log = requests.clone();
+            v.composer.connection = 1;
+            v.composer.request = Some(Arc::new(move |r| {
+                log.lock().unwrap().push(r);
+                true
+            }));
+            let log = actions.clone();
+            let saved = saved_view.clone();
+            v.send_action = Some(Arc::new(move |a| {
+                if let ConversationAction::SetDraftView { view, .. } = a {
+                    *saved.lock().unwrap() = view;
+                    return true;
+                }
+                log.lock().unwrap().push(a);
+                true
+            }));
+            let mut s = snapshot(provider, 1);
+            s.entries
+                .extend(["one", "two"].map(|source| entry("check", source, Kind::Skill)));
+            v.install_composer(s, cx);
+            v.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
+                    generation: "g".into(),
+                    version: 1,
+                    text: text.into(),
+                }),
+                cx,
+            );
+            w.focus(&v.input.focus);
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(500.), px(540.)));
+        visual.update(|w, cx| w.draw(cx).clear());
+        Self {
+            host,
+            visual,
+            cx,
+            actions,
+            saved_view,
+            requests,
+        }
+    }
+    fn update(
+        &mut self,
+        f: impl FnOnce(&mut ConversationView, &mut Window, &mut Context<ConversationView>),
+    ) {
+        self.host.update(&mut self.cx, f).unwrap();
+    }
+    fn click(&mut self, id: &'static str) {
+        self.visual.update(|w, cx| w.draw(cx).clear());
+        let point = self
+            .visual
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .center();
+        self.visual.simulate_click(point, Modifiers::none());
+    }
+    fn ack(&mut self) {
+        loop {
+            let next = self.actions.lock().unwrap().pop();
+            let Some(action) = next else { break };
+            let ConversationAction::EditDraft {
+                view,
+                generation,
+                version,
+                request_id,
+                text,
+                edits,
+                ..
+            } = action
+            else {
+                panic!("unexpected submit")
+            };
+            *self.saved_view.lock().unwrap() = view.clone();
+            self.update(|v, _, cx| {
+                v.handle_runtime_update(
+                    ConversationUpdate::DraftEdited {
+                        accepted: true,
+                        request_id,
+                        draft: ConversationDraft {
+                            view,
+                            generation,
+                            version: version + u64::from(edits.is_none_or(|ops| !ops.is_empty())),
+                            text,
+                        },
+                    },
+                    cx,
+                )
+            });
+        }
+    }
+    fn send_text(&mut self, expected: &str) {
+        self.ack();
+        self.update(|v, _, cx| {
+            assert_eq!(v.input.draft.read(cx).text, expected);
+            assert!(v.composer.selected.is_none());
+            crate::conversation_input::send(v, cx);
+        });
+        assert!(self.requests.lock().unwrap().is_empty());
+        assert!(matches!(
+            self.actions.lock().unwrap().as_slice(),
+            [ConversationAction::SubmitDraft { .. }]
+        ));
+    }
+    fn bound(&mut self) -> u64 {
+        self.visual.simulate_keystrokes("enter");
+        let Some(ComposerRequest::Submit(op)) = self.requests.lock().unwrap().pop() else {
+            panic!()
+        };
+        self.update(|v, _, cx| v.composer_bound(op.op_id, true, cx));
+        assert!(matches!(
+            self.actions.lock().unwrap().pop(),
+            Some(ConversationAction::SubmitDraft { .. })
+        ));
+        op.op_id
+    }
+}
+
+#[::core::prelude::v1::test]
+fn ac05_cancel_shifted_token_keeps_tail_and_undo() {
+    let mut h = Harness::new("");
+    h.visual.simulate_keystrokes("/ c o tab");
+    h.ack();
+    h.update(|v, w, cx| {
+        v.input.draft.update(cx, |e, cx| {
+            e.paste_text(" keep", cx);
+            e.replace_text_in_range(Some(0..0), "中文 ", w, cx);
+        })
+    });
+    h.ack();
+    h.click("composer-remove");
+    h.send_text("中文  keep");
+    h.update(|v, _, cx| {
+        v.input.draft.update(cx, |e, cx| {
+            e.restore_history(false, cx);
+            assert_eq!(e.text, "中文 /compact keep");
+        })
+    });
+}
+
+#[::core::prelude::v1::test]
+fn ac05_backspace_and_plus_cancel() {
+    let mut h = Harness::new("");
+    h.visual.simulate_keystrokes("/ c o tab");
+    h.ack();
+    h.visual.simulate_keystrokes(
+        "backspace backspace backspace backspace backspace backspace backspace backspace h i",
+    );
+    h.send_text("hi");
+    let mut h = Harness::new("original");
+    h.click("composer-plus");
+    h.click("composer-row-0");
+    h.click("composer-remove");
+    h.send_text("original");
+}
+
+#[::core::prelude::v1::test]
+fn ac05_correct_a_selected_command_without_deleting_the_whole_token() {
+    let mut h = Harness::new("");
+    h.visual.simulate_keystrokes("/ c o tab");
+    h.ack();
+    h.visual.simulate_keystrokes("backspace tab");
+    h.ack();
+    h.update(|v, _, cx| {
+        let input = v.input.draft.read(cx);
+        assert_eq!(input.text, "/compact");
+        assert_eq!(input.composer_token(), Some(Ok(0..8)));
+        assert_eq!(v.composer.selected.as_ref().unwrap().native, "compact");
+    });
+    assert!(h.requests.lock().unwrap().is_empty() && h.actions.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn ac05_same_name_never_deletes_a_later_replacement() {
+    let mut h = Harness::new("");
+    h.visual.simulate_keystrokes("$ c h down enter");
+    h.ack();
+    h.update(|v, w, cx| {
+        assert_eq!(v.composer.selected.as_ref().unwrap().key.source, "two");
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_text_in_range(Some(0..6), "/model", w, cx)
+        });
+    });
+    h.ack();
+    h.click("composer-remove");
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "/model");
+        crate::conversation_input::send(v, cx);
+    });
+    assert!(h.requests.lock().unwrap().is_empty() && h.actions.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn ac06_disconnect_no_replay_then_new_draft_can_send() {
+    let mut h = Harness::new("/compact");
+    let id = h.bound();
+    h.update(|v, _, cx| {
+        let request = v.composer.request.clone();
+        v.composer.disconnect();
+        v.handle_runtime_update(crate::conversation_input::reconnect_order_tests::ready("original", 1), cx);
+        v.input.disconnected(cx);
+        v.composer.connection = 2;
+        v.composer.request = request;
+        let mut s = snapshot(ProviderId::Codex, 1);
+        assert_eq!(v.unconfirmed_operations()[0].op_id, id);
+        s.connection = 2;
+        v.install_composer(s, cx);
+        v.handle_runtime_update(
+            ConversationUpdate::Draft(ConversationDraft {
+                view: Default::default(),
+                generation: "g".into(),
+                version: 1,
+                text: "/compact".into(),
+            }),
+            cx,
+        );
+        v.handle_runtime_update(crate::conversation_input::reconnect_order_tests::ready("original", 2), cx);
+        crate::conversation_input::send(v, cx);
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    h.ack();
+    h.update(|v, w, cx| {
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_text_in_range(Some(0..8), "new", w, cx)
+        })
+    });
+    h.send_text("new");
+    h.update(|v, _, cx| {
+        v.composer_result(id, true, "stale".into(), cx);
+        assert_ne!(v.composer.feedback.as_deref(), Some("stale"));
+    });
+}
+
+#[::core::prelude::v1::test]
+fn ac06_scope_change_isolates_old_result() {
+    let mut h = Harness::new("/compact");
+    let op = h.bound();
+    h.update(|v, _, cx| {
+        let mut s = snapshot(ProviderId::Codex, 2);
+        s.scope = 100;
+        v.install_composer(s, cx);
+        v.handle_runtime_update(
+            ConversationUpdate::Draft(ConversationDraft {
+                view: Default::default(),
+                generation: "next".into(),
+                version: 1,
+                text: "next".into(),
+            }),
+            cx,
+        );
+        v.composer_result(op, true, "stale".into(), cx);
+        assert_ne!(v.composer.feedback.as_deref(), Some("stale"));
+    });
+    h.send_text("next");
+}
+
+#[::core::prelude::v1::test]
+fn ac07_english_feedback() {
+    let mut h = Harness::new("/unknown");
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, _, _| {
+        assert!(
+            v.composer
+                .feedback
+                .as_ref()
+                .unwrap()
+                .contains("Command not found")
+        )
+    });
+    let mut h = Harness::new("/compact");
+    h.update(|v, _, _| v.composer.request = Some(Arc::new(|_| false)));
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, _, _| assert!(v.composer.feedback.as_ref().unwrap().contains("Draft kept")));
+    let mut h = Harness::new("/compact");
+    h.bound();
+    h.visual.simulate_keystrokes("space n e x t");
+    h.update(|v, _, _| {
+        assert!(v.composer_turn_blocked());
+        assert!(v.composer_message(None, true).unwrap().contains("Compacting context"));
+    });
+    let mut h = Harness::new("/compact task");
+    h.update(|v, _, cx| {
+        let mut s = snapshot(ProviderId::Codex, 2);
+        s.entries[0].kind = Kind::Command(Args::FollowUp);
+        v.install_composer(s, cx);
+    });
+    h.visual.simulate_keystrokes("enter");
+    h.update(|v, w, cx| {
+        assert!(matches!(v.composer.menu, Some(Menu::Confirm(_))) && v.composer_menu(w, 1, cx).is_some());
+        let (warning, choices) = v.tail_confirmation();
+        assert!(warning.contains("new task") && warning.contains("usage"));
+        assert_eq!(
+            choices,
+            ["Compact and send", "Compact only, keep text", "Cancel"]
+        );
+    });
+}
+
+#[::core::prelude::v1::test]
+fn skill_argument_separator_waits_for_ime_commit_and_leaves_with_the_skill() {
+    let mut h = Harness::new("");
+    h.visual.simulate_keystrokes("$ c h down enter");
+    h.ack();
+    h.update(|v, w, cx| {
+        v.input.draft.update(cx, |e, cx| {
+            assert_eq!(e.text, "$check");
+            e.replace_and_mark_text_in_range(None, "zhong", None, w, cx);
+            assert_eq!(e.text, "$checkzhong");
+            e.replace_text_in_range(None, "中文", w, cx);
+            assert_eq!(e.text, "$check 中文");
+        });
+    });
+    h.ack();
+    h.click("composer-remove");
+    h.send_text("中文");
+}
+
+#[::core::prelude::v1::test]
+fn ac05_cancel_skill_preserves_same_name_in_code() {
+    let mut h = Harness::new("");
+    h.visual.simulate_keystrokes("$ c h down enter");
+    h.ack();
+    h.update(|v, _, cx| {
+        assert_eq!(v.composer.selected.as_ref().unwrap().key.source, "two");
+        v.input
+            .draft
+            .update(cx, |e, cx| e.paste_text(" keep `$check`", cx));
+    });
+    h.ack();
+    h.click("composer-remove");
+    h.send_text(" keep `$check`");
+}
+
+#[::core::prelude::v1::test]
+fn ac05_replace_plain_releases_old_action() {
+    let mut h = Harness::new("");
+    h.visual.simulate_keystrokes("/ c o tab");
+    h.ack();
+    h.update(|v, w, cx| {
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_text_in_range(Some(0..8), "新正文", w, cx)
+        })
+    });
+    h.send_text("新正文");
+}
+
+#[::core::prelude::v1::test]
+fn image_preview_owns_zoom_keys_until_escape_without_sending_the_draft() {
+    use crate::conversation_materials::{Intent, MaterialTray};
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    ::image::DynamicImage::new_rgb8(400, 180)
+        .write_to(&mut bytes, ::image::ImageFormat::Png).unwrap();
+    let selected = Image::from_bytes(ImageFormat::Png, bytes.into_inner());
+    let image = MaterialTray::prepare(Intent::Images(vec![selected]), 1)
+        .unwrap().1.pop().unwrap();
+    let mut h = Harness::new("not submitted");
+    h.update(|v, w, cx| v.inspect_image(image, w, cx));
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    h.visual.simulate_keystrokes("enter right");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert!(h.visual.debug_bounds("conversation-image-viewer").is_some());
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, cx| {
+        assert!(v.composer.viewer.is_none());
+        assert!(v.input.focus.is_focused(w));
+        assert_eq!(v.input.draft.read(cx).text, "not submitted");
+    });
+    assert!(h.actions.lock().unwrap().is_empty());
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn retired_conversation_material_cannot_be_submitted_or_fall_back_to_text() {
+    use matou_native_runtime::protocol::{ComposerUpdate, MaterialRow, MaterialView};
+    let mut h = Harness::new("my draft");
+    h.update(|v, _, cx| {
+        v.composer.material_pending = Some(42);
+        v.receive_composer(ComposerUpdate::Materials(MaterialView {
+            request_id: 42, older: false, newer: false, choices: vec![], scope: 7,
+            generation: "g".into(), version: 1, destination: "old destination".into(),
+            rows: vec![MaterialRow { id: "legacy".into(), image_id: None, name: "old card".into(),
+                kind: "对话选段".into(), bytes: 9, count: 1, text: Some("old reply".into()) }],
+            preview: false, blocked: false,
+        }), cx);
+        assert!(!v.composer.rich && !v.composer_can_send());
+        assert_eq!(v.input.draft.read(cx).text, "my draft");
+    });
+    h.click("conversation-send");
+    assert!(h.actions.lock().unwrap().is_empty());
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn material_preview_blocks_plain_submit_then_pure_image_binds() {
+    use matou_native_runtime::protocol::{ComposerUpdate, MaterialRow, MaterialView};
+    let mut h = Harness::new("");
+    for preview in [true, false] {
+        h.update(|v, _, cx| {
+            v.composer.material_pending = Some(42);
+            v.receive_composer(
+                ComposerUpdate::Materials(MaterialView {
+                    request_id: 42,
+                    older: false,
+                    newer: false,
+                    choices: vec![],
+                    scope: 7,
+                    generation: "g".into(),
+                    version: 1,
+                    destination: "Codex · test · card".into(),
+                    rows: vec![MaterialRow {
+                        id: "image".into(),
+                        image_id: Some("image".into()),
+                        name: "example.png".into(),
+                        kind: "image/png".into(),
+                        bytes: 68,
+                        count: 1,
+                        text: None,
+                    }],
+                    preview,
+                    blocked: false,
+                }),
+                cx,
+            );
+        });
+        h.click("conversation-send");
+        assert!(h.actions.lock().unwrap().is_empty());
+        if preview {
+            assert!(h.requests.lock().unwrap().is_empty());
+        }
+    }
+    let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+        panic!("image without text was lost")
+    };
+    assert_eq!(op.binding.key.id, "materials");
+    h.update(|v, _, cx| v.composer_bound(op.op_id, true, cx));
+    assert!(matches!(h.actions.lock().unwrap().as_slice(),
+        [ConversationAction::SubmitDraft{operation:Some(actual),..}] if *actual==op));
+}
+
+#[::core::prelude::v1::test]
+fn material_refused_dispatch_does_not_latch_input() {
+    let mut h = Harness::new("keep");
+    h.update(|v, _, cx| {
+        v.composer.request = Some(Arc::new(|_| false));
+        v.material_request(matou_native_runtime::protocol::MaterialEdit::Recheck, cx);
+        assert!(v.composer_can_send(), "dispatch refused but input locked");
+        assert_eq!(v.input.draft.read(cx).text.as_str(), "keep");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn material_requests_match_replies_and_recover_without_plain_fallback() {
+    use matou_native_runtime::protocol::{ComposerUpdate, MaterialEdit, MaterialView};
+    let mut h = Harness::new("keep");
+    h.update(|v, _, cx| {
+        let response = |request_id, version| {
+            ComposerUpdate::Materials(MaterialView {
+                request_id,
+                scope: 7,
+                version,
+                generation: "g".into(),
+                older: false,
+                newer: false,
+                choices: vec![],
+                rows: vec![],
+                preview: false,
+                blocked: false,
+                destination: String::new(),
+            })
+        };
+        v.material_request(MaterialEdit::Recheck, cx);
+        let first = v.composer.material_pending.unwrap();
+        v.receive_composer(
+            ComposerUpdate::MaterialRejected {
+                scope: 7,
+                request_id: first,
+            },
+            cx,
+        );
+        assert!(v.composer_can_send());
+        v.composer.material_wait = true;
+        v.material_request(MaterialEdit::Confirm("ticket".into()), cx);
+        let second = v.composer.material_pending.unwrap();
+        v.material_request(MaterialEdit::Cancel("ticket".into()), cx);
+        assert_eq!(v.composer.material_pending, Some(second));
+        v.receive_composer(response(first, 1), cx);
+        v.receive_composer(
+            ComposerUpdate::MaterialRejected {
+                scope: 7,
+                request_id: first,
+            },
+            cx,
+        );
+        assert_eq!(v.composer.material_pending, Some(second));
+        assert!(!v.composer_can_send());
+        v.receive_composer(response(second, 0), cx);
+        assert!(
+            v.composer.material_recover
+                && v.composer.material_pending.is_none()
+                && !v.composer_can_send()
+        );
+    });
+    assert_eq!(h.requests.lock().unwrap().len(), 2);
+    h.click("material-refresh");
+    h.update(|v, _, cx| {
+        assert!(v.composer.material_pending.is_some());
+        v.composer.disconnect();
+        assert!(v.composer.material_pending.is_none() && !v.composer_can_send());
+        assert_eq!(v.input.draft.read(cx).text.as_str(), "keep");
+    });
+}
+
+#[::core::prelude::v1::test]
+fn verified_unset_effort_is_display_only_and_old_effort_expires() {
+    use matou_native_core::sessions::InterfaceLocale::{Chinese, English};
+    use matou_native_runtime::protocol::{ComposerUpdate, ModelOptions};
+    for (locale, label) in [(English, "Not set"), (Chinese, "未指定")] {
+        let mut h = Harness::new("draft");
+        h.update(|v, w, cx| {
+            v.strip_locale = locale;
+            let catalog = |revision, model: &str, effort: &str| ComposerUpdate::Catalog {
+                permission: None,
+                codex_approval_change: false,
+                codex_plan_change: false,
+                review_scope: None,
+                codex_goal: None,
+                provider: ProviderId::Codex,
+                scope: 7,
+                revision,
+                models: Some(ModelOptions {
+                    source: format!("m-{revision}"),
+                    option: "model".into(),
+                    current: model.into(),
+                    values: vec!["a".into(), "b".into()],
+                }),
+                reasoning: Some(ModelOptions {
+                    source: format!("r-{revision}"),
+                    option: "effort".into(),
+                    current: effort.into(),
+                    values: vec!["low".into(), "high".into()],
+                }),
+                compact: false,
+                steer: false,
+                interrupt: false,
+                files: false,
+                references: false,
+                turn: None,
+            };
+            v.receive_composer(catalog(2, "a", ""), cx);
+            let c = v.composer.catalog.as_ref().unwrap();
+            assert_eq!(v.model_label(), Some("a"));
+            assert_eq!(c.entries.iter().find(|e| e.id == "model").unwrap().detail,
+                       format!("a · {label}"));
+            assert_eq!(
+                c.entries
+                    .iter()
+                    .filter(|e| e.id == "effort-value"
+                        && e.disabled.is_none()
+                        && !e.version.is_empty()
+                        && !e.label.contains('✓'))
+                    .count(),
+                2
+            );
+            assert!(v.composer.exact("high").is_none());
+            let old = v.composer.key(4);
+            v.receive_composer(catalog(3, "b", "low"), cx);
+            v.receive_composer(catalog(2, "a", ""), cx);
+            assert_eq!(
+                v.composer
+                    .catalog
+                    .as_ref()
+                    .unwrap()
+                    .control
+                    .model
+                    .as_deref(),
+                Some("b · low")
+            );
+            v.composer.menu = Some(Menu::ModelList(None));
+            v.choose(old, false, w, cx);
+            assert!(v.input.focus.is_focused(w));
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[path = "ux_tests.rs"]
+mod ux_tests;
+
+#[::core::prelude::v1::test]
+fn late_material_receipt_settles_once_and_leaves_replaced_tray_alone() {
+    use matou_native_runtime::protocol::{ComposerUpdate, OperationOutcome};
+    for (replaced, disconnected) in [(false, false), (true, false), (false, true)] {
+        let mut h = Harness::new("new");
+        h.update(|v, _, cx| {
+            let request = v.composer.request.clone();
+            v.configure_provider(Some(
+                ProviderProfile::for_provider(ProviderId::Antigravity).unwrap(),
+            ));
+            v.composer.connection = 1;
+            v.composer.request = request;
+            v.install_composer(snapshot(ProviderId::Antigravity, 2), cx);
+            let mut key = v.composer.key(0);
+            key.id = "materials".into();
+            let op = Submit {
+                selected_skill_token: false,
+                feedback: None,
+                goal: None,
+                op_id: 901,
+                generation: "g".into(),
+                version: 1,
+                expected_turn: None,
+                binding: Binding {
+                    key,
+                    token: None,
+                    args: 0..0,
+                    consume: 0..0,
+                    follow_up: false,
+                },
+            };
+            v.composer_submitted(Some(op));
+            v.composer.material_wait = true;
+            v.composer.material_view = 42;
+            let result = |op_id, outcome| ComposerUpdate::Result { op_id, outcome };
+            v.receive_composer(result(901, OperationOutcome::Unknown), cx);
+            if disconnected {
+                v.composer.disconnect();
+                v.receive_composer(result(901, OperationOutcome::Accepted), cx);
+                assert_eq!(v.unconfirmed_operations().len(), 1);
+                assert!(v.composer.feedback.is_none());
+                return;
+            }
+            if replaced {
+                v.composer.material_view = 43;
+                v.composer.rich = true;
+                v.composer.material_wait = false;
+            }
+            v.receive_composer(result(902, OperationOutcome::Accepted), cx);
+            assert_eq!(v.unconfirmed_operations().len(), 1);
+            v.receive_composer(result(901, OperationOutcome::Accepted), cx);
+            assert!(v.unconfirmed_operations().is_empty());
+            assert!(
+                v.composer
+                    .feedback
+                    .as_deref()
+                    .unwrap()
+                    .contains("delivered")
+            );
+            assert_eq!(v.composer.rich, replaced);
+            assert!(!v.composer.material_wait);
+            v.composer.feedback = Some("later".into());
+            v.receive_composer(result(901, OperationOutcome::Accepted), cx);
+            assert_eq!(v.composer.feedback.as_deref(), Some("later"));
+            assert_eq!(v.input.draft.read(cx).text.as_str(), "new");
+        });
+    }
+}
+
+#[::core::prelude::v1::test]
+fn editing_body_and_repainting_cannot_unlock_the_same_setting_source() {
+    use matou_native_runtime::protocol::{ComposerUpdate, OperationOutcome};
+    for setting in ["model-value", "effort-value"] {
+        let mut h = Harness::new("draft");
+        h.update(|v, w, cx| {
+            let menu = |revision, source| {
+                let mut s = snapshot(ProviderId::Codex, revision);
+                s.entries.push(entry(setting, source, Kind::Model));
+                s
+            };
+            v.install_composer(menu(2, "read-a"), cx);
+            let op = Submit {
+                selected_skill_token: false,
+                feedback: None,
+                goal: None,
+                op_id: 501,
+                generation: "g".into(),
+                version: 1,
+                expected_turn: None,
+                binding: Binding {
+                    key: v.composer.key(3),
+                    token: None,
+                    args: 0..0,
+                    consume: 0..0,
+                    follow_up: false,
+                },
+            };
+            v.composer_submitted(Some(op));
+            v.receive_composer(
+                ComposerUpdate::Result {
+                    op_id: 501,
+                    outcome: OperationOutcome::Unknown,
+                },
+                cx,
+            );
+            v.handle_runtime_update(
+                ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
+                    generation: "g".into(),
+                    version: 2,
+                    text: "edited".into(),
+                }),
+                cx,
+            );
+            v.install_composer(menu(3, "read-a"), cx);
+            let pane = if setting == "model-value" { Menu::ModelList(None) } else { Menu::Efforts };
+            v.composer.menu = Some(pane.clone());
+            v.choose(v.composer.key(3), false, w, cx);
+            assert!(v.composer.pending.is_none());
+            v.install_composer(menu(4, "read-b"), cx);
+            v.composer.menu = Some(pane);
+            v.choose(v.composer.key(3), false, w, cx);
+            assert!(v.composer.pending.is_some());
+        });
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[::core::prelude::v1::test]
+fn live_catalog_shell_and_known_are_distinct() {
+    let mut c = Composer::default();
+    c.connection = 1;
+    let mut snap = snapshot(ProviderId::Codex, 1);
+    let mut skill = entry("inspect", "repo", Kind::Skill);
+    skill.disabled = Some("当前版本未接入".into());
+    skill.exact_only = true;
+    snap.entries.push(skill);
+    c.install(snap);
+    for text in ["$PATH", "echo $PATH", "$HOME/src", "`echo $review`"] {
+        assert!(
+            matches!(c.plan(InterfaceLocale::Chinese, text), Ok(Plan::Text)),
+            "{text}"
+        );
+    }
+    assert!(matches!(
+        c.plan(InterfaceLocale::Chinese, "$inspect"),
+        Err("当前版本未接入")
+    ));
+    assert!(
+        matches!(c.plan(InterfaceLocale::Chinese, "/inspect"),Err(reason) if reason.contains("没有找到"))
+    );
+}
+
+fn live_wire(
+    v: &mut ConversationView,
+    cx: &mut Context<ConversationView>,
+    scope: u64,
+    revision: u64,
+) {
+    catalog_wire(v, cx, scope, revision, ProviderId::Codex);
+}
+
+fn catalog_wire(
+    v: &mut ConversationView,
+    cx: &mut Context<ConversationView>,
+    scope: u64,
+    revision: u64,
+    provider: ProviderId,
+) {
+    v.receive_composer(
+        matou_native_runtime::protocol::ComposerUpdate::Catalog {
+            permission: None,
+            codex_approval_change: false,
+            codex_plan_change: false,
+            review_scope: None,
+            codex_goal: None,
+            scope,
+            revision,
+            provider,
+            models: None,
+            reasoning: None,
+            compact: false,
+            steer: false,
+            interrupt: false,
+            files: false,
+            references: false,
+            turn: None,
+        },
+        cx,
+    );
+}
+
+#[::core::prelude::v1::test]
+fn tray_changes_preserve_the_insert_point_and_selection_between_multibyte_characters() {
+    let mut h = Harness::new("看 @中文 末尾");
+    let updated = |version| ConversationUpdate::Draft(ConversationDraft {
+        view: Default::default(),
+        generation: "g".into(), version, text: "看  末尾".into(),
+    });
+    h.visual.simulate_keystrokes("left left left");
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).composer_cursor(), Some("看 @中文".len()));
+        v.handle_runtime_update(updated(2), cx);
+        assert_eq!(v.input.draft.read(cx).composer_cursor(), Some("看 ".len()));
+        v.handle_runtime_update(updated(3), cx);
+        assert_eq!(v.input.draft.read(cx).composer_cursor(), Some("看 ".len()));
+    });
+    h.visual.simulate_keystrokes("shift-right");
+    h.update(|v, _, cx| v.handle_runtime_update(updated(4), cx));
+    h.visual.simulate_keystrokes("z");
+    h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "看 z末尾"));
+}
+
+#[::core::prelude::v1::test]
+fn local_git_preview_preserves_text_and_rejects_late_and_cross_card_results() {
+    use matou_native_runtime::protocol::{ComposerUpdate, GitChanges, GitPatch};
+    let mut h = Harness::new("draft, not a review");
+    h.update(|v, _, cx| {
+        live_wire(v, cx, 7, 2);
+        assert!(matches!(v.composer.plan(v.strip_locale, "/diff"), Ok(Plan::Open(_))));
+        assert!(v.composer.plan(v.strip_locale, "/diff ../other").is_err());
+    });
+    h.click("composer-plus");
+    h.click("composer-row-2");
+    let Some(ComposerRequest::ViewDiff { request_id, .. }) = h.requests.lock().unwrap().pop()
+        else { panic!("missing read-only request") };
+    let reply = |scope, request_id| ComposerUpdate::Diff {
+        scope, request_id,
+        changes: GitChanges::Patch {
+            unstaged: GitPatch { text: String::new(), partial: false },
+            staged: GitPatch { text: "diff --git a/test b/test\n@@ -1 +1 @@\n-a\n+b\n".repeat(50), partial: false },
+        },
+    };
+    h.update(|v, _, cx| {
+        v.receive_composer(reply(8, request_id), cx);
+        v.receive_composer(reply(7, request_id + 1), cx);
+        assert!(v.composer.diff.is_none());
+        v.receive_composer(reply(7, request_id), cx);
+        assert!(matches!(v.composer.diff, Some(diff::Preview::Patches { active: 1, .. })));
+    });
+    h.visual.simulate_keystrokes("down enter tab");
+    h.update(|v, _, _| assert!(matches!(v.composer.diff, Some(diff::Preview::Patches { active: 0, .. }))));
+    h.click("git-tab-1");
+    h.visual.simulate_keystrokes("escape");
+    h.update(|v, w, cx| {
+        v.receive_composer(reply(7, request_id), cx);
+        assert!(v.composer.diff.is_none() && v.composer.menu.is_none());
+        assert!(v.input.focus.is_focused(w));
+        assert_eq!(v.input.draft.read(cx).text, "draft, not a review");
+        let c = v.composer.catalog.as_mut().unwrap();
+        for word in ["diff", "export"] {
+            c.entries.push(entry(word, "another", Kind::Command(Args::None)));
+        }
+        assert!(v.composer.plan(v.strip_locale, "/diff").is_err());
+        assert!(v.composer.plan(v.strip_locale, "/export").is_err());
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    assert!(h.actions.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn local_export_uses_visible_text_at_confirmation_and_preserves_the_draft() {
+    use matou_native_runtime::conversation::{
+        ConversationEvent as E, EventEnvelope, EventMeta, MessageRole, TurnEndReason,
+    };
+    let mut h = Harness::new("my private draft");
+    let event = |sequence, event| EventEnvelope {
+        meta: EventMeta {
+            provider: ProviderId::Codex, card_id: "here".into(), session_id: "s".into(),
+            generation: 1, sequence,
+        },
+        event,
+    };
+    let message = |role, id: &str, text: &str| E::MessageDone {
+        item_id: id.into(), turn_id: "t".into(), role, text: text.into(),
+    };
+    h.update(|v, _, cx| {
+        v.composer.card = Some("here".into());
+        live_wire(v, cx, 7, 2);
+        assert!(v.composer.plan(v.strip_locale, "/export").is_err());
+        for (n, e) in [
+            E::TurnStarted { turn_id: "t".into() },
+            message(MessageRole::User, "u", "请求"),
+            message(MessageRole::System, "s", "internal"),
+            E::ToolStarted { tool_id: "call".into(), item_id: "tool".into(), name: "Read".into(),
+                input: serde_json::json!({"file":"private"}), activity: None },
+            message(MessageRole::Assistant, "a", "A **reply**"),
+            E::TurnEnded { turn_id: "t".into(), reason: TurnEndReason::Completed, detail: None },
+        ].into_iter().enumerate() {
+            v.apply(event(n as u64 + 1, e), cx);
+        }
+        assert!(matches!(v.composer.plan(v.strip_locale, "/export"), Ok(Plan::Open(_))));
+        assert!(v.composer.plan(v.strip_locale, "/export /review").is_err());
+    });
+    h.click("composer-plus");
+    // Without model or permission commands Export precedes the local tools.
+    h.click("composer-row-0");
+    h.visual.simulate_keystrokes("enter");
+    assert!(!h.cx.did_prompt_for_new_path());
+    h.click("composer-plus");
+    h.click("composer-row-0");
+    h.visual.simulate_keystrokes("down enter");
+    assert!(h.cx.did_prompt_for_new_path());
+    h.update(|v, _, cx| {
+        v.apply(event(7, message(MessageRole::User, "late", "not approved")), cx);
+        live_wire(v, cx, 7, 3);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("会话.md");
+    h.cx.simulate_new_path_selection(|_| Some(path.clone()));
+    h.cx.run_until_parked();
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(saved.contains("## You\n\n请求\n\n## Assistant\n\nA **reply**"), "{saved}");
+    assert!(!["internal", "private", "not approved"].iter().any(|word| saved.contains(word)));
+    h.click("composer-plus");
+    h.click("composer-row-0");
+    h.visual.simulate_keystrokes("down enter");
+    assert!(h.cx.did_prompt_for_new_path());
+    h.update(|v, _, cx| live_wire(v, cx, 8, 4));
+    let other = temp.path().join("wrong-card.md");
+    h.cx.simulate_new_path_selection(|_| Some(other.clone()));
+    h.cx.run_until_parked();
+    assert!(!other.exists());
+    h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "my private draft"));
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn live_catalog_copy_needs_a_complete_reply() {
+    let mut h = Harness::new("keep my draft");
+    h.update(|v, _, cx| {
+        live_wire(v, cx, 7, 2);
+        let entries = &v.composer.catalog.as_ref().unwrap().entries;
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.id == "local-copy" && e.disabled.is_some())
+        );
+    });
+}
+
+#[::core::prelude::v1::test]
+fn restored_copy_uses_the_bound_body_and_expires_before_the_next_answer() {
+    for provider in [ProviderId::Codex, ProviderId::Claude, ProviderId::Antigravity, ProviderId::Dsh] {
+        check_restored_copy(provider);
+    }
+}
+
+fn check_restored_copy(provider: ProviderId) {
+    use matou_native_runtime::conversation::{
+        ConversationEvent, EventEnvelope, EventMeta,
+        history::{HistoryItemKind, HistoryResult, HistoryRow, ReplayBinding, ReplayPage},
+    };
+    let mut h = Harness::for_provider("unsent draft", provider);
+    let copy_key = |v: &ConversationView| {
+        let catalog = v.composer.catalog.as_ref().unwrap();
+        v.composer.key(catalog.entries.iter().position(|e| e.kind == Kind::CopyReply).unwrap())
+    };
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let sink = writes.clone();
+    h.update(|v, _, cx| {
+        v.composer.card = Some("here".into());
+        v.composer.clipboard = Some(Box::new(move |body| {
+            sink.lock().unwrap().push(body.to_owned());
+            true
+        }));
+        catalog_wire(v, cx, 7, 2, provider);
+        v.bind_history(ReplayBinding {
+            provider,
+            session_id: "s".into(),
+            generation: 5,
+            snapshot: "bound".into(),
+            read_on_mount: true,
+        }, cx);
+        assert!(v.composer.lookup(&copy_key(v)).is_none());
+    });
+    let Some(ConversationAction::ReadHistory { request: Some(request), .. }) =
+        h.actions.lock().unwrap().pop() else { panic!("expected history read") };
+    h.update(|v, _, cx| {
+        v.handle_runtime_update(ConversationUpdate::HistoryResult {
+            request,
+            result: HistoryResult::Page(ReplayPage {
+                final_reply: Some("saved".into()),
+                snapshot: "bound".into(),
+                images: vec![],
+                rows: vec![HistoryRow {
+                    timestamp_ms: None,
+                    id: "answered".into(),
+                    kind: HistoryItemKind::User,
+                    payload: serde_json::json!({"questionReply":[
+                        {"prompt":"格式？","answer":"PDF"},{"prompt":"附加？","answer":"已跳过"}]}),
+                }, HistoryRow {
+                    timestamp_ms: None,
+                    id: "saved".into(),
+                    kind: HistoryItemKind::Assistant,
+                    payload: serde_json::json!("entire\n正文"),
+                }],
+                earlier: None, later: None, oldest: None, gap: None,
+            }),
+        }, cx);
+        assert_eq!(v.loaded_chat_text().next().unwrap().1, "格式？\nPDF\n\n附加？\n已跳过");
+    });
+    h.click("composer-plus");
+    h.update(|v, w, cx| {
+        let before = copy_key(v);
+        assert!(v.composer.rows("unsent draft", cx).iter().any(|i| v.composer.row_key(*i) == before));
+        v.choose(before.clone(), false, w, cx);
+        assert_eq!(v.input.draft.read(cx).text, "unsent draft");
+        let other = if provider == ProviderId::Dsh { ProviderId::Codex } else { ProviderId::Dsh };
+        assert!(v.replay.final_reply(other).is_none());
+        v.browse(w, cx);
+        let event = |card: &str| EventEnvelope {
+            meta: EventMeta {
+                provider, card_id: card.into(), session_id: "s".into(),
+                generation: 5, sequence: 2,
+            },
+            event: ConversationEvent::MessageDelta {
+                turn_id: "next".into(), item_id: "new".into(), text: "partial".into(),
+            },
+        };
+        v.apply(event("other"), cx);
+        assert!(v.composer.lookup(&before).is_some());
+        v.apply(event("here"), cx);
+        assert!(v.composer.lookup(&copy_key(v)).is_none());
+        v.choose(before, false, w, cx);
+    });
+    assert_eq!(*writes.lock().unwrap(), ["entire\n正文"]);
+}
+
+#[::core::prelude::v1::test]
+fn live_catalog_copy_uses_only_the_visible_completed_reply() {
+    use matou_native_runtime::conversation::{
+        ConversationEvent as E, EventEnvelope, EventMeta, MessageRole, TurnEndReason,
+    };
+    let mut h = Harness::new("draft and attachments");
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let sink = writes.clone();
+    let event = |sequence, event| EventEnvelope {
+        meta: EventMeta {
+            provider: ProviderId::Codex,
+            card_id: "here".into(),
+            session_id: "s".into(),
+            generation: 1,
+            sequence,
+        },
+        event,
+    };
+    let start = || E::TurnStarted {
+        turn_id: "t".into(),
+    };
+    let done = |id: &str, text: &str| E::MessageDone {
+        item_id: id.into(),
+        turn_id: "t".into(),
+        role: MessageRole::Assistant,
+        text: text.into(),
+    };
+    let end = || E::TurnEnded {
+        turn_id: "t".into(),
+        reason: TurnEndReason::Completed,
+        detail: None,
+    };
+    h.update(|v, _, cx| {
+        v.composer.card = Some("here".into());
+        v.composer.clipboard = Some(Box::new(move |body| {
+            sink.lock().unwrap().push(body.to_owned());
+            true
+        }));
+        live_wire(v, cx, 7, 2);
+        v.composer.rich = true;
+        for (n, e) in [
+            start(),
+            E::MessageDone {
+                item_id: "injected".into(),
+                turn_id: "t".into(),
+                role: MessageRole::System,
+                text: "private context".into(),
+            },
+            done("before", "process"),
+            E::ToolStarted {
+                tool_id: "a".into(),
+                item_id: "tool".into(),
+                name: "read".into(),
+                input: serde_json::json!({"text":"secret"}),
+                activity: None,
+            },
+            E::ToolOutput {
+                tool_id: "a".into(),
+                chunk: "hidden".into(),
+            },
+            E::MessageDelta {
+                turn_id: "t".into(),
+                item_id: "reply".into(),
+                text: "partial".into(),
+            },
+            done("reply", "complete\n正文"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            v.apply(event(n as u64 + 1, e), cx);
+        }
+        assert!(v.composer.lookup(&v.composer.key(0)).is_none());
+        v.apply(event(8, end()), cx);
+        assert!(v.composer.lookup(&v.composer.key(0)).is_some());
+    });
+    h.click("composer-plus");
+    h.visual.simulate_keystrokes("escape");
+    assert!(writes.lock().unwrap().is_empty());
+    h.click("composer-plus");
+    h.click("composer-row-1");
+    assert_eq!(*writes.lock().unwrap(), ["complete\n正文"]);
+    h.update(|v, w, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "draft and attachments");
+        assert!(v.composer.rich && v.input.focus.is_focused(w));
+        assert!(
+            v.composer
+                .feedback
+                .as_deref()
+                .unwrap()
+                .contains("requested")
+        );
+        v.composer.clipboard = Some(Box::new(|_| false));
+        v.browse(w, cx);
+        let old = v.composer.key(0);
+        v.choose(old.clone(), false, w, cx);
+        assert_eq!(v.composer.feedback.as_deref(), Some("Copy failed"));
+        v.composer.clipboard = Some(Box::new(|_| panic!("stale copy")));
+        v.browse(w, cx);
+        v.apply(event(9, start()), cx);
+        v.apply(
+            event(
+                10,
+                E::MessageDelta {
+                    turn_id: "t".into(),
+                    item_id: "unfinished".into(),
+                    text: "partial".into(),
+                },
+            ),
+            cx,
+        );
+        v.apply(event(11, end()), cx);
+        v.choose(old.clone(), false, w, cx);
+        assert!(v.composer.lookup(&v.composer.key(0)).is_none());
+        live_wire(v, cx, 8, 3);
+        v.choose(old, false, w, cx);
+        assert!(v.composer.lookup(&v.composer.key(0)).is_none());
+    });
+    assert!(h.actions.lock().unwrap().is_empty());
+    assert!(h.requests.lock().unwrap().is_empty());
+    assert_eq!(writes.lock().unwrap().len(), 1);
+}
+
+#[::core::prelude::v1::test]
+fn live_catalog_exact_only_revoke_reconnect_and_same_number_late() {
+    use matou_native_runtime::protocol::{
+        CommandSource, ComposerUpdate, DiscoveredCommand, Discovery,
+    };
+    let mut h = Harness::new("");
+    let update = |scope, sequence, names: Vec<String>| ComposerUpdate::Discovery {
+        scope,
+        sequence,
+        snapshot: Discovery::Ready(
+            names
+                .into_iter()
+                .map(|name| DiscoveredCommand {
+                    skill_ticket: None,
+                    name,
+                    source: CommandSource::Project,
+                })
+                .collect(),
+        ),
+    };
+    h.update(|v, _, cx| {
+        live_wire(v, cx, 7, 2);
+        let mut names: Vec<_> = (0..1002).map(|i| format!("skill{i}")).collect();
+        names.extend(["审查".into(), "review".into()]);
+        v.receive_composer(update(7, 1, names), cx);
+        for (text, expected) in [
+            ("$skill1001", 1),
+            ("$审查", 1),
+            ("$review", 1),
+            ("/review", 1),
+            ("$sk", 0),
+            ("/复制上一条回复", 1),
+            ("/Copy last reply", 1),
+            ("/copy", 0),
+        ] {
+            let r = trigger(text, text.len()).unwrap();
+            v.composer.menu = Some(Menu::Token(r));
+            let rows = v.composer.rows(text, cx);
+            assert_eq!(rows.len(), expected, "{text}");
+            assert!(rows.iter().all(|&i| v.composer.entry(i).disabled.is_some()));
+        }
+        v.receive_composer(update(7, 2, vec![]), cx);
+        v.receive_composer(update(7, 1, vec!["late".into()]), cx);
+        live_wire(v, cx, 8, 3);
+        v.receive_composer(update(8, 1, vec!["current".into()]), cx);
+        v.receive_composer(update(7, 1, vec!["old".into()]), cx);
+        v.receive_composer(update(7, 99, vec!["late".into()]), cx);
+        let c = v.composer.catalog.as_ref().unwrap();
+        assert_eq!(
+            c.entries
+                .iter()
+                .filter(|e| e.id == "discovered")
+                .map(|e| e.native.as_str())
+                .collect::<Vec<_>>(),
+            ["current"]
+        );
+        v.composer.disconnect();
+        v.receive_composer(update(8, 2, vec!["lost".into()]), cx);
+        assert!(v.composer.discovery.is_none());
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn live_catalog_slash_search_keeps_dollar_read_only_and_native_first() {
+    use matou_native_runtime::protocol::{
+        CommandSource, ComposerUpdate, DiscoveredCommand, Discovery,
+    };
+    for (name, native) in [("review", false), ("review", true), ("model", true)] {
+        let draft = format!("/{name}");
+        let mut h = Harness::new(&draft);
+        h.visual.simulate_keystrokes("end");
+        let update = |sequence, enabled| ComposerUpdate::Discovery {
+            scope: 7,
+            sequence,
+            snapshot: Discovery::Ready(if enabled {
+                vec![DiscoveredCommand {
+                    skill_ticket: None,
+                    name: name.into(),
+                    source: CommandSource::Personal,
+                }]
+            } else {
+                vec![]
+            }),
+        };
+        h.update(|v, w, cx| {
+            let mut s = snapshot(ProviderId::Codex, 2);
+            if !native {
+                s.entries.retain(|e| e.native != name);
+            }
+            if name == "model" {
+                s.control.model = Some("a".into());
+                s.entries
+                    .push(entry("model-value", "settings", Kind::Model));
+            }
+            v.install_composer(s, cx);
+            v.receive_composer(update(1, true), cx);
+            v.composer.menu = Some(Menu::Token(0..draft.len()));
+            let rows = v.composer.rows(&draft, cx);
+            assert_eq!(rows.len(), 1 + usize::from(native));
+            let skill = v.composer.entry(*rows.last().unwrap());
+            assert_eq!(skill.label, format!("${name}"));
+            assert_eq!(skill.source, "Personal");
+            assert!(skill.disabled.is_some());
+            assert_eq!(v.composer.entry(rows[0]).kind == Kind::Skill, !native);
+            assert_eq!(
+                v.composer.plan(InterfaceLocale::English, &draft).is_ok(),
+                name == "model"
+            );
+            assert!(
+                v.composer
+                    .plan(InterfaceLocale::English, &format!("${name}"))
+                    .is_err()
+            );
+            w.focus(&v.input.focus);
+            cx.notify();
+        });
+        if native {
+            h.visual.simulate_keystrokes("down");
+        }
+        h.visual.simulate_keystrokes("tab enter");
+        h.click(if native {
+            "composer-row-1"
+        } else {
+            "composer-row-0"
+        });
+        h.update(|v, w, cx| {
+            assert_eq!(v.input.draft.read(cx).text, draft);
+            assert!(v.composer.selected.is_none() && v.composer.submitted.is_none());
+            assert!(v.input.focus.is_focused(w));
+            assert_eq!(
+                v.input.draft.read(cx).composer_cursor(),
+                Some(draft.len()),
+                "cursor {name}"
+            );
+            assert!(v.composer.menu.is_some(), "closed {name}");
+            v.composer.activate(0);
+            v.composer.navigated = false;
+            cx.notify();
+        });
+        h.visual.simulate_keystrokes("enter");
+        h.update(|v, _, cx| {
+            if name == "model" {
+                assert!(matches!(v.composer.menu, Some(Menu::Models)));
+            } else {
+                assert_eq!(
+                    v.composer.selected.is_some(),
+                    native,
+                    "{name} {:?} menu={} active={}",
+                    v.composer.feedback,
+                    v.composer.menu.is_some(),
+                    v.composer.active
+                );
+            }
+            v.receive_composer(update(2, false), cx);
+            v.composer.menu = Some(Menu::Token(0..draft.len()));
+            assert_eq!(v.composer.rows(&draft, cx).len(), usize::from(native));
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+        assert!(h.actions.lock().unwrap().is_empty());
+    }
+}
+
+fn codex_menu(revision: u64, running: bool, model: &str, effort: &str) -> matou_native_runtime::protocol::ComposerUpdate {
+    setting_menu(ProviderId::Codex, revision, running, model, effort)
+}
+
+fn setting_menu(provider: ProviderId, revision: u64, running: bool, model: &str, effort: &str) -> matou_native_runtime::protocol::ComposerUpdate {
+    use matou_native_runtime::protocol::{ComposerUpdate, ModelOptions};
+    ComposerUpdate::Catalog {
+        permission: None,
+        codex_approval_change: false,
+        codex_plan_change: false,
+        review_scope: None,
+        codex_goal: None,
+        provider,
+        scope: 7,
+        revision,
+        models: Some(ModelOptions {
+            source: "verified:model".into(),
+            option: "model".into(),
+            current: model.into(),
+            values: vec!["a".into(), "b".into()],
+        }),
+        reasoning: Some(ModelOptions {
+            source: "verified:effort".into(),
+            option: "effort".into(),
+            current: effort.into(),
+            values: vec!["low".into(), "high".into()],
+        }),
+        compact: false,
+        steer: running && provider == ProviderId::Codex,
+        interrupt: running,
+        files: false,
+        references: false,
+        turn: running.then(|| "turn".into()),
+    }
+}
+
+#[::core::prelude::v1::test]
+fn model_search_drill_back_and_replaced_menu_leave_the_chat_draft_alone() {
+    use matou_native_runtime::protocol::ComposerUpdate;
+    let mut h = Harness::new("unfinished");
+    let menu = |revision| {
+        let mut update = codex_menu(revision, false, "flash", "high");
+        if let ComposerUpdate::Catalog { models: Some(m), .. } = &mut update {
+            m.values = ["a-pro", "plus-ro", "flash", "Pro 2", "extended-name-for-very-long-internal-testing-model-2026-12-16"].map(String::from).to_vec();
+            if revision == 3 { m.values.reverse(); }
+        }
+        update
+    };
+    h.update(|v, _, cx| v.receive_composer(menu(2), cx));
+    h.click("composer-current-model");
+    h.visual.simulate_keystrokes("down enter");
+    h.update(|v, _, _| {
+        assert!(matches!(v.composer.menu, Some(Menu::Efforts)));
+        assert_eq!(v.composer.active, 1);
+    });
+    h.visual.simulate_keystrokes("shift-tab up enter");
+    h.update(|v, w, cx| {
+        assert!(v.composer.menu.as_ref().unwrap().search().unwrap().read(cx).focus.is_focused(w));
+        assert_eq!(v.composer.active, 2);
+    });
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    let width = h.visual.debug_bounds("composer-menu").unwrap().size.width;
+    assert!(width > px(240.) && width <= px(420.));
+    h.visual.simulate_keystrokes("z z enter");
+    h.visual.update(|w, cx| w.draw(cx).clear());
+    assert_eq!(h.visual.debug_bounds("composer-menu").unwrap().size.width, width);
+    h.update(|v, _, cx| assert!(v.composer.rows("", cx).is_empty()));
+    h.click("composer-model-clear");
+    h.visual.simulate_keystrokes("p r o");
+    h.update(|v, _, cx| {
+        let rows = v.composer.rows("", cx);
+        assert_eq!(v.composer.entry(rows[0]).native, "Pro 2");
+        assert_eq!(v.composer.entry(rows[1]).native, "a-pro");
+        assert_eq!(v.input.draft.read(cx).text, "unfinished");
+    });
+    h.visual.simulate_keystrokes("escape escape");
+    h.update(|v, w, _| assert!(v.input.focus.is_focused(w) && v.composer.menu.is_none()));
+    h.click("composer-current-model");
+    h.visual.simulate_keystrokes("enter down");
+    h.update(|v, _, cx| v.receive_composer(menu(3), cx));
+    h.visual.simulate_keystrokes("enter");
+    assert!(h.actions.lock().unwrap().is_empty() && h.requests.lock().unwrap().is_empty());
+    h.visual.simulate_keystrokes("p r o tab");
+    h.update(|v, w, cx| {
+        assert!(v.input.focus.is_focused(w) && v.composer.menu.is_none());
+        assert_eq!(v.input.draft.read(cx).text, "unfinished");
+    });
+    let requests = h.requests.lock().unwrap();
+    assert!(matches!(&requests[..], [ComposerRequest::Submit(op)]
+        if op.binding.key.version == "Pro 2" && op.binding.key.revision == 3));
+    assert!(h.actions.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn native_review_confirms_the_exact_range_and_never_sends_a_canceled_or_malformed_command() {
+    use matou_native_runtime::protocol::{ComposerUpdate, ReviewTarget};
+    let review = |text: &str| {
+        let mut h = Harness::new(text);
+        h.update(|v, _, cx| {
+            let mut menu = codex_menu(2, false, "a", "low");
+            if let ComposerUpdate::Catalog { review_scope, .. } = &mut menu {
+                *review_scope = Some(matou_native_runtime::protocol::ReviewAccess::Ready("codex-approval:1:2".into()));
+            }
+            v.receive_composer(menu, cx);
+        });
+        h
+    };
+    let draft = "/review --base release/next";
+    let mut disabled = review("/review");
+    disabled.update(|v, _, cx| {
+        let mut menu = codex_menu(3, false, "a", "low");
+        if let ComposerUpdate::Catalog { review_scope, .. } = &mut menu {
+            *review_scope = Some(matou_native_runtime::protocol::ReviewAccess::SandboxUnavailable);
+        }
+        v.receive_composer(menu, cx);
+    });
+    disabled.click("conversation-send");
+    disabled.update(|v, _, cx| {
+        assert!(v.composer.feedback.as_deref().is_some_and(|s| s.contains("sandbox")));
+        assert_eq!(v.input.draft.read(cx).text, "/review");
+    });
+    assert!(disabled.requests.lock().unwrap().is_empty() && disabled.actions.lock().unwrap().is_empty());
+    let mut h = review(draft);
+    h.visual.simulate_keystrokes("enter enter");
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, draft);
+        assert!(v.composer.menu.is_none());
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    h.visual.simulate_keystrokes("enter down enter");
+    let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("review") };
+    assert_eq!(op.binding.review_target(draft), Some(ReviewTarget::BaseBranch { branch: "release/next".into() }));
+    assert!(h.actions.lock().unwrap().is_empty());
+    for invalid in ["/review --base", "/review --commit HEAD", "/review --base main --commit 0123456", "/review\nordinary message"] {
+        let mut h = review(invalid);
+        h.visual.simulate_keystrokes("enter");
+        h.update(|v, _, cx| {
+            assert_eq!(v.input.draft.read(cx).text, invalid);
+            assert!(v.composer.menu.is_none() && v.composer.feedback.is_some());
+        });
+        assert!(h.actions.lock().unwrap().is_empty() && h.requests.lock().unwrap().is_empty());
+    }
+}
+
+fn running_codex() -> Harness {
+    let mut h = Harness::new("keep this draft");
+    h.update(|v, _, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        v.set_engine(EngineState::Ready {
+            idle: false, root_running: true, waiting: false, background_tasks: 0,
+        }, cx);
+        v.receive_composer(codex_menu(2, true, "a", "low"), cx);
+    });
+    h.click("composer-current-model");
+    h.click("composer-row-0");
+    h.click("composer-row-1");
+    h.update(|v, _, _| {
+        assert_eq!(v.model_label(), Some("下轮生效 · b"));
+        assert_eq!(v.composer.catalog.as_ref().unwrap().control.model.as_deref(), Some("a · low"));
+        assert!(v.composer_can_send() && v.composer_can_stop());
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    h
+}
+
+#[::core::prelude::v1::test]
+fn codex_next_setting_last_choice_waits_for_completion_and_verified_readback() {
+    use matou_native_runtime::conversation::{ConversationEvent, EventEnvelope, EventMeta, TurnEndReason};
+    use matou_native_runtime::protocol::{ComposerUpdate, OperationOutcome};
+
+    for reason in [TurnEndReason::Completed, TurnEndReason::Interrupted, TurnEndReason::Failed] {
+        let mut h = running_codex();
+        h.click("composer-current-model");
+        h.click("composer-row-1");
+        h.click("composer-row-1");
+        h.update(|v, _, cx| {
+            assert_eq!(v.model_label(), Some("下轮生效 · high"));
+            v.apply(EventEnvelope {
+                meta: EventMeta {
+                    provider: ProviderId::Codex, card_id: "card".into(),
+                    session_id: "s".into(), generation: 1, sequence: 10,
+                },
+                event: ConversationEvent::TurnEnded { turn_id: "turn".into(), reason, detail: None },
+            }, cx);
+            v.set_engine(EngineState::Ready {
+                idle: true, root_running: false, waiting: false, background_tasks: 0,
+            }, cx);
+            v.receive_composer(codex_menu(3, false, "a", "low"), cx);
+        });
+        let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+            panic!("missing setting bind")
+        };
+        assert_eq!(op.binding.key.id, "effort-value");
+        assert_eq!(op.binding.key.version, "high");
+        assert_eq!(op.binding.key.revision, 3);
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.update(|v, _, cx| {
+            v.composer_bound(op.op_id, true, cx);
+            assert_eq!(v.model_label(), Some("下轮生效 · high"));
+            v.receive_composer(codex_menu(4, false, "a", "high"), cx);
+            v.receive_composer(ComposerUpdate::Result { op_id: op.op_id, outcome: OperationOutcome::Applied }, cx);
+            assert_eq!(v.model_label(), Some("a · high"));
+            assert_eq!(v.input.draft.read(cx).text.as_str(), "keep this draft");
+        });
+        assert!(matches!(h.actions.lock().unwrap().as_slice(),
+            [ConversationAction::SubmitDraft { operation: Some(sent), .. }] if sent == &op));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn codex_next_setting_expires_without_matching_completion_or_owner() {
+    use matou_native_runtime::protocol::ComposerUpdate;
+    for case in ["disconnect", "scope", "removed", "missing-end"] {
+        let mut h = running_codex();
+        h.update(|v, _, cx| {
+            let mut update = codex_menu(3, false, "a", "low");
+            if let ComposerUpdate::Catalog { scope, models, .. } = &mut update {
+                match case {
+                    "disconnect" => v.composer.disconnect(),
+                    "scope" => *scope += 1,
+                    "removed" => models.as_mut().unwrap().values.truncate(1),
+                    _ => {}
+                }
+            }
+            v.set_engine(EngineState::Ready {
+                idle: true, root_running: false, waiting: false, background_tasks: 0,
+            }, cx);
+            v.receive_composer(update, cx);
+            assert!(v.composer.next_setting.is_none(), "{case}");
+            if case != "disconnect" {
+                assert_eq!(v.model_label(), Some("a · low"));
+                assert!(v.composer.feedback.is_some());
+            }
+        });
+        assert!(h.actions.lock().unwrap().is_empty());
+        assert!(h.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[::core::prelude::v1::test]
+fn codex_next_setting_waits_through_approval_and_reverts_on_rejection() {
+    use matou_native_runtime::conversation::{ConversationEvent, EventEnvelope, EventMeta, TurnEndReason};
+    use matou_native_runtime::protocol::{ComposerUpdate, OperationOutcome};
+
+    let mut h = running_codex();
+    h.update(|v, _, cx| {
+        v.set_engine(EngineState::Ready {
+            idle: false, root_running: true, waiting: true, background_tasks: 0,
+        }, cx);
+        v.receive_composer(codex_menu(3, false, "a", "low"), cx);
+        assert_eq!(v.model_label(), Some("下轮生效 · b"));
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+    h.update(|v, _, cx| {
+        v.apply(EventEnvelope {
+            meta: EventMeta {
+                provider: ProviderId::Codex, card_id: "card".into(),
+                session_id: "s".into(), generation: 1, sequence: 10,
+            },
+            event: ConversationEvent::TurnEnded {
+                turn_id: "turn".into(), reason: TurnEndReason::Completed, detail: None,
+            },
+        }, cx);
+        v.set_engine(EngineState::Ready {
+            idle: true, root_running: false, waiting: false, background_tasks: 0,
+        }, cx);
+    });
+    let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+        panic!("missing setting bind")
+    };
+    h.update(|v, _, cx| {
+        v.composer_bound(op.op_id, true, cx);
+        v.receive_composer(ComposerUpdate::Result {
+            op_id: op.op_id, outcome: OperationOutcome::Rejected,
+        }, cx);
+        assert_eq!(v.model_label(), Some("a · low"));
+        assert!(v.composer.feedback.as_ref().unwrap().contains("被拒绝"));
+    });
+    assert_eq!(h.actions.lock().unwrap().len(), 1);
+}
+
+#[::core::prelude::v1::test]
+fn claude_next_setting_waits_for_matching_turn_and_verified_readback() {
+    use matou_native_runtime::conversation::{ConversationEvent, EventEnvelope, EventMeta, TurnEndReason};
+    use matou_native_runtime::protocol::{ComposerUpdate, OperationOutcome};
+
+    let provider = ProviderId::Claude;
+    for case in ["completed", "disconnect", "wrong-turn", "wrong-provider", "removed"] {
+        let mut h = Harness::for_provider("keep this draft", provider);
+        h.update(|v, _, cx| {
+            v.strip_locale = InterfaceLocale::Chinese;
+            v.apply(EventEnvelope {
+                meta: EventMeta {
+                    provider, card_id: "card".into(), session_id: "s".into(),
+                    generation: 1, sequence: 9,
+                },
+                event: ConversationEvent::TurnStarted { turn_id: "turn".into() },
+            }, cx);
+            v.set_engine(EngineState::Ready {
+                idle: false, root_running: true, waiting: false, background_tasks: 0,
+            }, cx);
+            v.receive_composer(setting_menu(provider, 2, true, "a", "low"), cx);
+        });
+        h.click("composer-current-model");
+        h.click("composer-row-0");
+        h.click("composer-row-1");
+        h.update(|v, _, cx| {
+            assert_eq!(v.model_label(), Some("下轮生效 · b"));
+            v.set_engine(EngineState::Ready {
+                idle: false, root_running: true, waiting: true, background_tasks: 0,
+            }, cx);
+            v.receive_composer(setting_menu(provider, 3, false, "a", "low"), cx);
+            assert_eq!(v.model_label(), Some("下轮生效 · b"));
+        });
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        assert!(h.visual.debug_bounds("composer-current-model").is_some());
+        h.click("composer-current-model");
+        h.update(|v, w, cx| {
+            assert!(v.composer.menu.is_none() && v.composer_menu(w, 1, cx).is_none());
+            assert_eq!(v.composer.feedback.as_deref(), Some("先处理上方请求"));
+            assert_eq!(v.model_label(), Some("下轮生效 · b"));
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.update(|v, _, cx| {
+            if case == "disconnect" {
+                v.composer.disconnect();
+            }
+            v.apply(EventEnvelope {
+                meta: EventMeta {
+                    provider: if case == "wrong-provider" { ProviderId::Codex } else { provider },
+                    card_id: "card".into(), session_id: "s".into(), generation: 1, sequence: 10,
+                },
+                event: ConversationEvent::TurnEnded {
+                    turn_id: if case == "wrong-turn" { "other" } else { "turn" }.into(),
+                    reason: TurnEndReason::Completed, detail: None,
+                },
+            }, cx);
+            v.set_engine(EngineState::Ready {
+                idle: false, root_running: false, waiting: false, background_tasks: 1,
+            }, cx);
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.update(|v, _, cx| {
+            v.set_engine(EngineState::Ready {
+                idle: true, root_running: false, waiting: false, background_tasks: 0,
+            }, cx);
+            let mut refreshed = setting_menu(provider, 4, false, "a", "low");
+            if let ComposerUpdate::Catalog { models: Some(m), .. } = &mut refreshed {
+                m.source = "fresh:model".into();
+                if case == "removed" {
+                    m.values.truncate(1);
+                }
+            }
+            v.receive_composer(refreshed, cx);
+            assert!(v.composer.next_setting.is_none());
+        });
+        if case != "completed" {
+            assert!(h.requests.lock().unwrap().is_empty(), "{case}");
+            assert!(h.actions.lock().unwrap().is_empty());
+            continue;
+        }
+        let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+            panic!("missing model bind")
+        };
+        assert!(h.requests.lock().unwrap().is_empty());
+        assert_eq!(op.binding.key.id, "model-value");
+        assert_eq!(op.binding.key.version, "b");
+        assert_eq!(op.binding.key.source, "fresh:model");
+        h.update(|v, _, cx| {
+            v.composer_bound(op.op_id, true, cx);
+            assert_eq!(v.model_label(), Some("下轮生效 · b"));
+            v.receive_composer(setting_menu(provider, 5, false, "b", "low"), cx);
+            v.receive_composer(ComposerUpdate::Result {
+                op_id: op.op_id, outcome: OperationOutcome::Applied,
+            }, cx);
+            assert_eq!(v.model_label(), Some("b · low"));
+            assert_eq!(v.input.draft.read(cx).text.as_str(), "keep this draft");
+        });
+        assert!(matches!(h.actions.lock().unwrap().as_slice(),
+            [ConversationAction::SubmitDraft { operation: Some(sent), .. }] if sent == &op));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn permission_fact_is_read_only_scoped_and_optional_on_the_wire() {
+    use matou_native_runtime::protocol::{
+        ApprovalPolicy, ClaudeMode, ComposerUpdate, PermissionFact, Reviewer, SandboxScope,
+    };
+    let codex = PermissionFact::Codex {
+        plan: false,
+        sandbox: SandboxScope::Workspace { extra_roots: false, temp: true },
+        approval: ApprovalPolicy::OnRequest,
+        reviewer: Reviewer::User,
+    };
+    let claude = PermissionFact::Claude(ClaudeMode::Plan);
+    let catalog = |provider, revision, fact| {
+        let mut update = setting_menu(provider, revision, false, "a", "low");
+        if let ComposerUpdate::Catalog { permission, .. } = &mut update {
+            *permission = fact;
+        }
+        let wire = serde_json::to_string(&update).unwrap();
+        if fact.is_none() {
+            assert!(!wire.contains("permission"));
+        }
+        serde_json::from_str::<ComposerUpdate>(&wire).unwrap()
+    };
+    let mut a = Harness::new("draft");
+    let mut b = Harness::for_provider("other", ProviderId::Claude);
+    a.update(|v, _, cx| {
+        v.receive_composer(catalog(ProviderId::Codex, 2, Some(codex)), cx);
+        let c = v.composer.catalog.as_ref().unwrap();
+        assert!(c.entries.iter().all(|e| e.kind != Kind::Permission));
+        assert_eq!(c.control.permission.as_deref(), Some("Workspace write"));
+        let detail = c.control.permission_detail.as_deref().unwrap();
+        for part in ["Temp folders", "Approval on request", "Reviewer: you", "cannot be verified"] {
+            assert!(detail.contains(part), "{detail}");
+        }
+    });
+    a.click("composer-current-permission");
+    assert!(a.visual.debug_bounds("composer-permission-caret").is_none());
+    b.update(|v, _, cx| {
+        v.strip_locale = InterfaceLocale::Chinese;
+        v.receive_composer(catalog(ProviderId::Claude, 2, Some(claude)), cx);
+        v.receive_composer(catalog(ProviderId::Codex, 3, Some(codex)), cx);
+        let c = v.composer.catalog.as_ref().unwrap();
+        assert_eq!(c.control.permission.as_deref(), Some("计划模式"));
+        assert!(c.control.permission_detail.as_ref().unwrap().contains("无法核实"));
+        v.set_engine(EngineState::Recovering, cx);
+        if let Some(c) = &v.composer.catalog {
+            assert!(c.control.permission.is_none() && c.control.permission_detail.is_none());
+        }
+    });
+    a.update(|v, _, cx| {
+        assert_eq!(v.composer.catalog.as_ref().unwrap().control.permission.as_deref(), Some("Workspace write"));
+        v.receive_composer(catalog(ProviderId::Codex, 3, None), cx);
+        v.receive_composer(catalog(ProviderId::Codex, 2, Some(codex)), cx);
+        let c = v.composer.catalog.as_ref().unwrap();
+        assert!(c.control.permission.is_none() && c.control.permission_detail.is_none());
+        v.receive_composer(catalog(ProviderId::Codex, 4, Some(claude)), cx);
+        assert!(v.composer.catalog.as_ref().unwrap().control.permission.is_none());
+        v.composer.disconnect();
+        v.receive_composer(catalog(ProviderId::Codex, 5, Some(codex)), cx);
+        assert!(v.composer.catalog.is_none());
+    });
+    for h in [&a, &b] {
+        assert!(h.requests.lock().unwrap().is_empty());
+        assert!(h.actions.lock().unwrap().is_empty());
+    }
+}
+
+#[::core::prelude::v1::test]
+fn local_skill_ticket_selects_source_without_slash_aliasing() {
+    use matou_native_runtime::protocol::{CommandSource, DiscoveredCommand, Discovery};
+    let mut c = Composer {
+        connection: 1,
+        ..Default::default()
+    };
+    c.install(snapshot(ProviderId::Codex, 2));
+    let locale = InterfaceLocale::Chinese;
+    let item = |source, ticket: &str| DiscoveredCommand {
+        name: "review".into(),
+        source,
+        skill_ticket: Some(ticket.into()),
+    };
+    let repo = item(CommandSource::Project, "one");
+    c.discovery = Some((3, Discovery::Ready(vec![repo.clone()])));
+    c.project_discovery(locale);
+    let Ok(Plan::Bind(unique)) = c.plan(locale, "$review body") else {
+        panic!("missing verified skill")
+    };
+    assert_eq!(unique.key.version, "3:one");
+    assert_eq!(unique.key.source, "repo");
+    let Ok(Plan::Bind(slash)) = c.plan(locale, "/review body") else {
+        panic!()
+    };
+    assert_eq!(slash.key.id, "review");
+    c.discovery = Some((
+        4,
+        Discovery::Ready(vec![repo, item(CommandSource::Personal, "two")]),
+    ));
+    c.project_discovery(locale);
+    assert!(c.plan(locale, "$review body").is_err());
+    assert!(c.lookup(&unique.key).is_none());
+    let key = c.key(c.catalog.as_ref().unwrap().entries.len() - 1);
+    c.selected = Some(Choice {
+        native: "review".into(),
+        key,
+        token: Some(0..7),
+        use_body: false,
+    });
+    let Ok(Plan::Bind(clicked)) = c.plan(locale, "$review body") else {
+        panic!()
+    };
+    assert_eq!(clicked.key.version, "4:two");
+    assert_eq!(clicked.key.source, "user");
+    c.discovery = Some((5, Discovery::Ready(vec![])));
+    c.project_discovery(locale);
+    assert!(c.plan(locale, "$review body").is_err());
+}
+
+fn refresh_review(h: &mut Harness, scope: u64, sequence: u64, sources: &[&str]) {
+    use matou_native_runtime::protocol::{CommandSource, ComposerUpdate, DiscoveredCommand, Discovery};
+    let items = sources.iter().map(|&source| DiscoveredCommand {
+        name: "review".into(),
+        source: match source {
+            "repo" => CommandSource::Project,
+            "user" => CommandSource::Personal,
+            _ => unreachable!(),
+        },
+        skill_ticket: Some(source.into()),
+    }).collect();
+    h.update(|v, _, cx| v.receive_composer(ComposerUpdate::Discovery {
+        scope, sequence, snapshot: Discovery::Ready(items),
+    }, cx));
+}
+
+#[::core::prelude::v1::test]
+fn slash_token_selection_does_not_survive_reopen_as_consent() {
+    use matou_native_runtime::protocol::{DraftChoice, DraftView};
+    let saved = DraftChoice {
+        name: "review".into(), source: "repo".into(), token: Some(0..7), use_body: false,
+    };
+    for restored in [false, true] {
+        let mut h = Harness::for_provider("/review args", ProviderId::Antigravity);
+        h.update(|v, _, cx| {
+            let mut catalog = snapshot(ProviderId::Antigravity, 2);
+            catalog.entries.clear();
+            catalog.control.permission = Some("default".into());
+            v.install_composer(catalog, cx);
+        });
+        refresh_review(&mut h, 7, 4, &["repo"]);
+        if restored {
+            h.update(|v, w, cx| {
+                v.handle_runtime_update(ConversationUpdate::Draft(ConversationDraft {
+                    view: DraftView { choice: Some(Box::new(saved.clone())), caret: Some(8) },
+                    generation: "reopen".into(), version: 3, text: "/review args".into(),
+                }), cx);
+                crate::conversation_input::send(v, cx);
+                v.reselect_skill(&saved, w, cx);
+                assert_eq!(v.input.draft.read(cx).composer_cursor(), Some(8));
+            });
+            assert!(h.requests.lock().unwrap().is_empty() && h.actions.lock().unwrap().is_empty());
+        }
+        h.update(|v, _, cx| crate::conversation_input::send(v, cx));
+        let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else {
+            panic!("no skill submission, restored={restored}")
+        };
+        assert_eq!(op.selected_skill_token, restored);
+        assert_eq!(op.binding.token, Some(0..7));
+        assert_eq!(op.binding.args, 8..12);
+    }
+}
+
+#[::core::prelude::v1::test]
+fn saved_skill_keeps_body_and_source_but_requires_a_current_ticket() {
+    let mut first = Harness::new("正文 body");
+    refresh_review(&mut first, 7, 3, &["user"]);
+    first.update(|v, w, cx| {
+        let key = v.composer.exact_token("review", true).unwrap();
+        v.browse(w, cx);
+        v.choose(key, false, w, cx);
+    });
+    first.click("composer-use");
+    first.visual.simulate_keystrokes("left");
+    let view = first.saved_view.lock().unwrap().clone();
+    let saved = view.choice.as_deref().unwrap();
+    assert_eq!((&*saved.name, &*saved.source, saved.use_body), ("review", "user", true));
+    assert_eq!(view.caret, Some("正文 bod".len()));
+    assert!(first.requests.lock().unwrap().is_empty());
+    drop(first);
+
+    let mut reopened = Harness::new("");
+    refresh_review(&mut reopened, 7, 4, &["repo"]);
+    reopened.update(|v, w, cx| {
+        // Initial inspection and the provider's Ready event each issue a
+        // generation, rebuilding the editor even when its text is unchanged.
+        for generation in ["inspect", "ready"] {
+            v.handle_runtime_update(ConversationUpdate::Draft(ConversationDraft {
+                view: view.clone(), generation: generation.into(), version: 3, text: "正文 body".into(),
+            }), cx);
+        }
+        assert_eq!(v.input.draft.read(cx).composer_cursor(), view.caret);
+        v.reselect_skill(saved, w, cx);
+        crate::conversation_input::send(v, cx);
+        assert!(v.composer.selected.is_none());
+    });
+    assert!(reopened.actions.lock().unwrap().is_empty() && reopened.requests.lock().unwrap().is_empty());
+    refresh_review(&mut reopened, 7, 5, &["repo", "user"]);
+    reopened.update(|v, w, cx| {
+        v.reselect_skill(saved, w, cx);
+        let Ok(Plan::Bind(b)) = v.composer.plan(v.strip_locale, "正文 body") else { panic!() };
+        assert_eq!((&*b.key.version, &*b.key.source, b.args), ("5:user", "user", 0.."正文 body".len()));
+    });
+    assert!(reopened.actions.lock().unwrap().is_empty() && reopened.requests.lock().unwrap().is_empty());
+}
+
+fn review_menu() -> Harness {
+    let mut h = Harness::new("$review");
+    h.visual.simulate_keystrokes("end");
+    refresh_review(&mut h, 7, 3, &["repo", "user"]);
+    h.update(|v, _, cx| {
+        v.composer.menu = Some(Menu::Token(0..7));
+        cx.notify();
+    });
+    h
+}
+
+#[::core::prelude::v1::test]
+fn discovery_refresh_never_confirms_a_replacement_row() {
+    for (navigate, sources) in [
+        (true, &["user", "repo"][..]),
+        (true, &["repo"][..]),
+        (false, &["user"][..]),
+        (false, &["repo"][..]),
+    ] {
+        for key in ["enter", "tab"] {
+            let mut h = review_menu();
+            if navigate {
+                h.visual.simulate_keystrokes("down");
+            }
+            let mut old_click = None;
+            h.update(|v, _, cx| {
+                let rows = v.composer.rows("$review", cx);
+                old_click = Some(v.composer.row_key(rows[v.composer.active]));
+            });
+            refresh_review(&mut h, 7, 4, sources);
+            h.update(|v, w, cx| v.choose(old_click.unwrap(), false, w, cx));
+            h.visual.simulate_keystrokes(key);
+            h.update(|v, w, cx| {
+                assert!(v.composer.selected.is_none(), "{sources:?} {key}");
+                assert!(v.composer.menu.is_some() && v.input.focus.is_focused(w));
+                assert_eq!(v.input.draft.read(cx).text, "$review");
+            });
+            if key == "enter" {
+                h.visual.simulate_keystrokes("down enter");
+            } else {
+                h.click("composer-row-0");
+            }
+            h.update(|v, _, _| {
+                let selected = &v.composer.selected.as_ref().unwrap().key;
+                assert_eq!(selected.source, sources[0]);
+                assert_eq!(selected.version, format!("4:{}", sources[0]));
+            });
+            refresh_review(&mut h, 7, 5, &["repo"]);
+            h.visual.simulate_keystrokes("enter");
+            h.update(|v, _, cx| {
+                assert_eq!(v.composer.selected.as_ref().unwrap().key.version, format!("4:{}", sources[0]));
+                assert_eq!(v.input.draft.read(cx).text, "$review");
+            });
+            assert!(h.requests.lock().unwrap().is_empty());
+            assert!(h.actions.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn discovery_refresh_leaves_unrelated_input_and_navigation_alone() {
+    let mut h = review_menu();
+    h.visual.simulate_keystrokes("down");
+    refresh_review(&mut h, 8, 4, &["repo"]);
+    refresh_review(&mut h, 7, 2, &["repo"]);
+    h.visual.simulate_keystrokes("tab");
+    h.update(|v, _, _| assert_eq!(v.composer.selected.as_ref().unwrap().key.version, "3:user"));
+
+    let mut h = Harness::new("ordinary draft");
+    h.update(|v, w, cx| v.browse(w, cx));
+    h.visual.simulate_keystrokes("down");
+    refresh_review(&mut h, 7, 4, &["user"]);
+    h.update(|v, w, _| {
+        assert!(v.input.focus.is_focused(w));
+        assert!(v.composer.navigated && v.composer.active == 1);
+    });
+    h.visual.simulate_keystrokes("escape");
+    h.send_text("ordinary draft");
+}
+
+#[::core::prelude::v1::test]
+fn local_skill_slash_click_and_plus_do_not_submit_on_selection() {
+    use matou_native_runtime::protocol::{
+        CommandSource, ComposerUpdate, DiscoveredCommand, Discovery,
+    };
+    for draft in ["/review", "body"] {
+        let mut h = Harness::new(draft);
+        h.visual.simulate_keystrokes("end");
+        h.update(|v, w, cx| {
+            v.install_composer(snapshot(ProviderId::Codex, 2), cx);
+            let items = [CommandSource::Project, CommandSource::Personal]
+                .into_iter()
+                .enumerate()
+                .map(|(i, source)| DiscoveredCommand {
+                    name: "review".into(),
+                    source,
+                    skill_ticket: Some(i.to_string()),
+                })
+                .collect();
+            v.receive_composer(
+                ComposerUpdate::Discovery {
+                    scope: 7,
+                    sequence: 3,
+                    snapshot: Discovery::Ready(items),
+                },
+                cx,
+            );
+            if draft == "body" {
+                v.browse(w, cx);
+            } else {
+                v.composer.menu = Some(Menu::Token(0..draft.len()));
+            }
+            let rows = v.composer.rows(draft, cx);
+            assert_eq!(rows.len(), if draft == "body" { 5 } else { 3 });
+            assert_eq!(v.composer.entry(*rows.last().unwrap()).source, "user");
+            cx.notify();
+        });
+        h.click(if draft == "body" {
+            "composer-row-4"
+        } else {
+            "composer-row-2"
+        });
+        h.ack();
+        h.update(|v, _, cx| {
+            assert_eq!(v.composer.selected.as_ref().unwrap().key.source, "user");
+            assert_eq!(
+                v.input.draft.read(cx).text,
+                if draft == "body" { "body" } else { "$review" }
+            );
+            if draft == "body" {
+                crate::conversation_input::send(v, cx);
+            }
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+        if draft == "body" {
+            h.click("composer-use");
+        }
+        h.bound();
+    }
+}
+
+#[::core::prelude::v1::test]
+fn slash_skills_bind_only_the_current_source_and_drop_retired_tickets() {
+    use matou_native_runtime::protocol::{CommandSource, DiscoveredCommand, Discovery};
+    for (provider, expected_id) in [(ProviderId::Dsh, "dsh-skill"), (ProviderId::Claude, "claude-skill"),
+        (ProviderId::Antigravity, "acp-skill")] {
+        let mut c = Composer { connection: 1, ..Default::default() };
+        let mut catalog = snapshot(provider, 1);
+        catalog.control.permission = Some("default".into());
+        c.install(catalog);
+        let locale = InterfaceLocale::Chinese;
+        for (seq, source, ticket) in [(1, CommandSource::Project, "a"), (2, CommandSource::Personal, "b")] {
+            c.discovery = Some((seq, Discovery::Ready(vec![DiscoveredCommand {
+                name: "inspect".into(), source, skill_ticket: Some(ticket.into()),
+            }])));
+            c.project_discovery(locale);
+            let Ok(Plan::Bind(skill)) = c.plan(locale, "/inspect 项目") else { panic!("lost skill") };
+            assert_eq!(skill.key.id, expected_id);
+            assert_eq!(skill.key.source, if seq == 1 { "repo" } else { "user" });
+            assert_eq!(skill.args, 9..15);
+            assert_eq!(skill.key.version, format!("{seq}:{ticket}"));
+            if provider == ProviderId::Antigravity {
+                for text in ["/inspect /usage", "/inspect\nnext", "/inspect @file"] {
+                    assert!(c.plan(locale, text).is_err(), "{text}");
+                }
+            }
+            if seq == 1 {
+                c.selected = Some(Choice { native: "inspect".into(), key: skill.key, token: Some(0..8), use_body: false });
+                c.discovery = Some((2, Discovery::Ready(vec![])));
+                c.project_discovery(locale);
+                assert!(c.plan(locale, "/inspect 项目").is_err());
+                c.selected = None;
+            }
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn goal_completion_between_pause_and_enter_never_sends_an_unrelated_draft() {
+    use matou_native_runtime::protocol::{CommandSource, ComposerUpdate, Discovery, DiscoveredCommand,
+        GoalDecision, GoalChoice, GoalPhase, GoalView, PermissionFact};
+    for completed in [true, false] {
+        let mut h = Harness::for_provider("do not send", ProviderId::Dsh);
+        let set = |v: &mut ConversationView, cx: &mut Context<ConversationView>, revision, finished: bool| {
+            let mut menu = setting_menu(ProviderId::Dsh, revision, false, "a", "low");
+            let ComposerUpdate::Catalog { permission, scope, turn, .. } = &mut menu else { unreachable!() };
+            *permission = Some(PermissionFact::Dsh { workspace_write: false, plan: false });
+            if !finished { *turn = Some(format!("t{revision}")); }
+            let scope = *scope;
+            v.receive_composer(menu, cx);
+            v.receive_composer(ComposerUpdate::Discovery { scope, sequence: revision,
+                snapshot: Discovery::Ready(vec![DiscoveredCommand {
+                    name: "goal".into(), skill_ticket: None, source: CommandSource::DshGoal(GoalView {
+                        ticket: if finished { "new" } else { "unchanged" }.into(),
+                        phase: if finished { GoalPhase::Blocked } else { GoalPhase::Active },
+                        objective: "example".into(), usage: matou_native_runtime::protocol::GoalUsage::Rounds { rounds: revision as u32 - 1, limit: 3 },
+                    }),
+                }]),
+            }, cx);
+        };
+        h.update(|v, _, cx| set(v, cx, 2, false));
+        h.click("goal-pause");
+        h.update(|v, _, cx| set(v, cx, 3, completed));
+        h.visual.simulate_keystrokes("down enter");
+        assert!(h.actions.lock().unwrap().is_empty(), "the draft was sent");
+        let op = h.requests.lock().unwrap().pop();
+        if completed {
+            assert!(op.is_none());
+        } else {
+            let Some(ComposerRequest::Submit(op)) = op else { panic!("pause unavailable") };
+            assert_eq!(op.goal, Some(GoalDecision::Confirm(GoalChoice::Pause)));
+            assert!(!op.consumes_draft());
+            h.update(|v, _, cx| v.composer_bound(op.op_id, true, cx));
+            assert!(matches!(h.actions.lock().unwrap().as_slice(),
+                [ConversationAction::SubmitDraft { operation: Some(bound), .. }] if bound == &op));
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn codex_goal_chooses_tokens_only_and_keeps_pause_bound_to_one_goal() {
+    use matou_native_runtime::protocol::{ApprovalPolicy, ComposerUpdate, GoalChoice, GoalDecision,
+        GoalPhase, GoalUsage, GoalView, PermissionFact, Reviewer, SandboxScope};
+    let menu = |revision, phase, ticket: &str, used| {
+        let mut update = codex_menu(revision, phase == GoalPhase::Active, "a", "low");
+        let ComposerUpdate::Catalog { codex_goal, permission, codex_approval_change, .. } = &mut update else { unreachable!() };
+        *permission = Some(PermissionFact::Codex { plan: false, sandbox: SandboxScope::ReadOnly,
+            approval: ApprovalPolicy::OnRequest, reviewer: Reviewer::User });
+        *codex_approval_change = true;
+        *codex_goal = Some(GoalView {
+            ticket: ticket.into(), phase,
+            objective: if phase == GoalPhase::None { "".into() } else { "example".into() },
+            usage: GoalUsage::Tokens { used, budget: (phase != GoalPhase::None).then_some(2_000) },
+        });
+        update
+    };
+    let mut h = Harness::new("/goal say OK");
+    h.update(|v, _, cx| v.receive_composer(menu(2, GoalPhase::None, "first", 0), cx));
+    h.visual.simulate_keystrokes("enter enter");
+    assert!(h.requests.lock().unwrap().is_empty());
+    h.visual.simulate_keystrokes("enter down enter");
+    let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("goal not bound") };
+    assert_eq!(op.goal, Some(GoalDecision::Confirm(GoalChoice::StartTokens(2_000))));
+    assert!(h.actions.lock().unwrap().is_empty());
+    for changed in [false, true] {
+        let mut h = Harness::new("leave this text alone");
+        h.update(|v, _, cx| {
+            v.set_engine(EngineState::Ready { idle: false, root_running: true, waiting: false, background_tasks: 0 }, cx);
+            v.receive_composer(menu(2, GoalPhase::Active, "same", 85), cx);
+        });
+        h.click("goal-pause");
+        h.update(|v, _, cx| v.receive_composer(menu(3, GoalPhase::Active,
+            if changed { "replacement" } else { "same" }, 108), cx));
+        h.visual.simulate_keystrokes("down enter");
+        assert!(h.actions.lock().unwrap().is_empty());
+        let actual = h.requests.lock().unwrap().pop();
+        if changed { assert!(actual.is_none()); } else {
+            let Some(ComposerRequest::Submit(op)) = actual else { panic!("pause not bound") };
+            assert!(op.pauses_goal() && !op.consumes_draft());
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn feedback_needs_explicit_consent_to_the_current_history_and_never_sends_a_prompt() {
+    use matou_native_runtime::protocol::{CommandSource, ComposerUpdate, Discovery, DiscoveredCommand,
+        FeedbackPreview, PermissionFact};
+    for (history, changed, from_plus, keys, submit) in [
+        (true, false, false, "enter", false),
+        (true, false, false, "escape", false),
+        (true, false, false, "tab tab enter", false),
+        (true, true, false, "tab space tab enter", false),
+        (true, false, false, "tab space tab enter", true),
+        (false, false, false, "tab enter", true),
+        (false, false, true, "tab enter", false),
+        (false, false, true, "shift-tab enter tab tab enter", true),
+    ] {
+        let text = if from_plus { "Unsent chat draft" } else { "/feedback  搜索建议  " };
+        let mut h = Harness::for_provider(text, ProviderId::Dsh);
+        let preview = |offset| FeedbackPreview { include_history: history, offset };
+        let announce = |scope, sequence| ComposerUpdate::Discovery {
+            scope, sequence, snapshot: Discovery::Ready(vec![DiscoveredCommand {
+                name: "feedback".into(), source: CommandSource::DshFeedback(preview(sequence)), skill_ticket: None,
+            }]),
+        };
+        h.update(|v, _, cx| {
+            let mut menu = setting_menu(ProviderId::Dsh, 2, false, "a", "low");
+            let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
+            *permission = Some(PermissionFact::Dsh { workspace_write: false, plan: false });
+            let scope = *scope;
+            v.receive_composer(menu, cx);
+            v.receive_composer(announce(scope, 1), cx);
+        });
+        if from_plus {
+            h.update(|v, w, cx| {
+                let c = &v.composer;
+                let i = c.catalog.as_ref().unwrap().entries.iter().position(|e| e.id == "dsh-feedback").unwrap();
+                v.choose(c.key(i), false, w, cx);
+            });
+        } else {
+            h.visual.simulate_keystrokes("escape enter");
+        }
+        h.visual.update(|w, cx| w.draw(cx).clear());
+        h.update(|v, w, cx| {
+            let form = v.composer.feedback_form.as_ref().expect("feedback editor");
+            assert!(form.editor.read(cx).focus.is_focused(w));
+            assert!(v.menu_handles_tab(false, w, cx) && v.menu_handles_tab(true, w, cx));
+            assert_eq!(form.editor.read(cx).text, if from_plus { "" } else { "搜索建议" });
+            if changed {
+                v.receive_composer(announce(v.composer.catalog.as_ref().unwrap().scope, 2), cx);
+            }
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.visual.simulate_keystrokes(keys);
+        assert!(h.actions.lock().unwrap().is_empty());
+        let requests = h.requests.lock().unwrap();
+        if submit {
+            let [ComposerRequest::Submit(op)] = requests.as_slice() else { panic!("one explicit confirmation") };
+            assert_eq!(op.binding.key.version, preview(1).version());
+            let note = op.feedback.as_ref().unwrap();
+            assert_eq!(note.include_history, history);
+            assert_eq!(note.text, if from_plus { "" } else { "搜索建议" });
+            assert_eq!(note.category.is_some(), from_plus);
+            assert_eq!(op.consumes_draft(), !from_plus);
+        } else {
+            assert!(requests.is_empty());
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn dsh_goal_requires_explicit_rounds_and_fresh_state() {
+    use matou_native_runtime::protocol::{CommandSource, ComposerUpdate, Discovery, DiscoveredCommand,
+        GoalChoice, GoalPhase, GoalView, PermissionFact};
+    for (text, choose, expected) in [
+        ("/goal", "down enter", None),
+        ("/goal status", "down enter", None),
+        ("/goal pause now", "down enter", None),
+        ("/goal save this", "enter", None),
+        ("/goal save this", "down down enter", Some(GoalChoice::Start(3))),
+        ("/goal save this", "down enter", None),
+    ] {
+        let mut h = Harness::for_provider(text, ProviderId::Dsh);
+        let announce = |scope, sequence: u64| ComposerUpdate::Discovery {
+            scope, sequence, snapshot: Discovery::Ready(vec![DiscoveredCommand {
+                name: "goal".into(), source: CommandSource::DshGoal(GoalView {
+                    ticket: sequence.to_string(), phase: GoalPhase::None,
+                    objective: "".into(), usage: matou_native_runtime::protocol::GoalUsage::Rounds { rounds: 0, limit: 0 },
+                }), skill_ticket: None,
+            }]),
+        };
+        h.update(|v, _, cx| {
+            let mut menu = setting_menu(ProviderId::Dsh, 2, false, "a", "low");
+            let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
+            *permission = Some(PermissionFact::Dsh { workspace_write: false, plan: false });
+            let scope = *scope;
+            v.receive_composer(menu, cx);
+            v.receive_composer(announce(scope, 1), cx);
+        });
+        h.visual.simulate_keystrokes("escape enter");
+        h.update(|v, _, cx| {
+            assert!(matches!(v.composer.menu, Some(Menu::Confirm(_))), "{text}");
+            if text.ends_with("this") && choose == "down enter" {
+                v.receive_composer(announce(v.composer.catalog.as_ref().unwrap().scope, 2), cx);
+            }
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.visual.simulate_keystrokes(choose);
+        if text == "/goal" {
+            // Explicitly choosing "Write a new goal" appends a space locally.
+            // No round is authorized until a nonempty objective is confirmed.
+            assert!(matches!(h.actions.lock().unwrap().as_slice(),
+                [ConversationAction::EditDraft { text, .. }] if text == "/goal "));
+        } else {
+            assert!(h.actions.lock().unwrap().is_empty(), "{text}");
+        }
+        let op = h.requests.lock().unwrap().pop();
+        if let Some(choice) = expected {
+            let Some(ComposerRequest::Submit(op)) = op else { panic!("missing explicit choice") };
+            assert_eq!(op.goal.as_ref().map(|d| d.choice()), Some(choice));
+        } else {
+            assert!(op.is_none(), "{text}");
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn mcp_retry_keeps_the_selection_only_for_an_unchanged_endpoint() {
+    use matou_native_runtime::protocol::{CommandSource, DiscoveredCommand, Discovery};
+    let mut c = Composer { connection: 1, ..Default::default() };
+    let mut catalog = snapshot(ProviderId::Claude, 1);
+    catalog.control.permission = Some("default".into());
+    c.install(catalog);
+    let name = "mcp__garden__petal";
+    let announce = |c: &mut Composer, seq: u64, ticket: &str| {
+        c.discovery = Some((seq, Discovery::Ready(vec![DiscoveredCommand {
+            name: name.into(), source: CommandSource::McpPrompt, skill_ticket: Some(ticket.into()),
+        }])));
+        c.project_discovery(InterfaceLocale::Chinese);
+    };
+    announce(&mut c, 1, "first");
+    let key = c.exact_token(name, false).unwrap();
+    c.selected = Some(Choice { key, native: name.into(), token: Some(0..name.len()+1), use_body: false });
+    c.catalog.as_mut().unwrap().revision += 1;
+    announce(&mut c, 2, "first");
+    let text = format!("/{name} green");
+    assert!(matches!(c.plan(InterfaceLocale::Chinese, &text), Ok(Plan::Bind(b)) if b.key.version == "2:first"));
+    announce(&mut c, 3, "second");
+    assert!(c.plan(InterfaceLocale::Chinese, &text).is_err());
+}
+
+#[::core::prelude::v1::test]
+fn mcp_prompt_always_confirms_the_current_service_before_requesting() {
+    use matou_native_runtime::protocol::{
+        ClaudeMode, CommandSource, ComposerUpdate, Discovery, DiscoveredCommand, PermissionFact,
+    };
+    let ready = |scope, sequence| ComposerUpdate::Discovery {
+        scope, sequence, snapshot: Discovery::Ready(vec![DiscoveredCommand {
+            name: "mcp__garden__petal".into(), skill_ticket: Some(format!("t{sequence}")),
+            source: CommandSource::McpPrompt,
+        }]),
+    };
+    for action in ["send", "expired", "cancel", "short", "empty"] {
+        let text = match action {
+            "short" => "/garden:petal green",
+            "empty" => "/mcp__garden__petal",
+            _ => "/mcp__garden__petal green",
+        };
+        let mut h = Harness::for_provider(text, ProviderId::Claude);
+        h.update(|v, _, cx| {
+            let mut menu = setting_menu(ProviderId::Claude, 2, false, "a", "low");
+            let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
+            *permission = Some(PermissionFact::Claude(ClaudeMode::Default));
+            let scope = *scope;
+            v.receive_composer(menu, cx);
+            v.receive_composer(ready(scope, 1), cx);
+        });
+        h.visual.simulate_keystrokes("escape enter");
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.update(|v, _, cx| {
+            assert_eq!(matches!(v.composer.menu, Some(Menu::Confirm(_))), action != "short", "{text}");
+            if action == "expired" {
+                v.receive_composer(ready(v.composer.catalog.as_ref().unwrap().scope, 2), cx);
+            }
+        });
+        if action != "short" {
+            h.visual.simulate_keystrokes(if action == "cancel" { "enter" } else { "down enter" });
+        }
+        assert!(h.actions.lock().unwrap().is_empty(), "{action}");
+        let requests = h.requests.lock().unwrap();
+        if matches!(action, "send" | "empty") {
+            let [ComposerRequest::Submit(op)] = requests.as_slice() else { panic!("{text}") };
+            assert_eq!(op.binding.key.source, "mcp");
+            assert_eq!(&text[op.binding.args.clone()], if action == "empty" { "" } else { "green" });
+        } else {
+            assert!(requests.is_empty(), "{action}");
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn claude_plugin_reload_requires_live_confirmation_and_leaves_a_menu_draft_unsent() {
+    use matou_native_runtime::protocol::{
+        ClaudeMode, CommandSource, ComposerUpdate, Discovery, DiscoveredCommand, PermissionFact,
+    };
+    for (text, decision) in [
+        ("draft", "cancel"), ("draft", "reload"), ("/reload-plugins", "reload"),
+        ("/reload-plugins", "expired"), ("/reload-plugins --force", "invalid"),
+        ("/reload-plugins\nfollow up", "invalid"),
+    ] {
+        let mut h = Harness::for_provider(text, ProviderId::Claude);
+        h.update(|v, w, cx| {
+            let mut menu = setting_menu(ProviderId::Claude, 2, false, "a", "low");
+            let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
+            *permission = Some(PermissionFact::Claude(ClaudeMode::Default));
+            let scope = *scope;
+            v.receive_composer(menu, cx);
+            v.receive_composer(ComposerUpdate::Discovery {
+                scope, sequence: 1, snapshot: Discovery::Ready(vec![DiscoveredCommand {
+                    name: "reload-plugins".into(), skill_ticket: None,
+                    source: CommandSource::ClaudePlugins { ticket: "first".into() },
+                }]),
+            }, cx);
+            if text == "draft" {
+                v.browse(w, cx);
+                let c = &v.composer;
+                let i = c.catalog.as_ref().unwrap().entries.iter().position(|e| e.id == "claude-plugins").unwrap();
+                v.choose(c.key(i), false, w, cx);
+            }
+        });
+        if text != "draft" { h.visual.simulate_keystrokes("escape enter"); }
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.update(|v, _, cx| {
+            assert_eq!(matches!(v.composer.menu, Some(Menu::Confirm(_))), decision != "invalid", "{text}");
+            if decision == "expired" {
+                v.receive_composer(ComposerUpdate::Discovery {
+                    scope: v.composer.catalog.as_ref().unwrap().scope,
+                    sequence: 2, snapshot: Discovery::Ready(vec![]),
+                }, cx);
+            }
+        });
+        match decision {
+            "invalid" => {}
+            "cancel" => h.visual.simulate_keystrokes("enter"),
+            _ => h.visual.simulate_keystrokes("down enter"),
+        }
+        assert!(h.actions.lock().unwrap().is_empty(), "{decision}");
+        let requests = h.requests.lock().unwrap();
+        if decision == "reload" {
+            let [ComposerRequest::Submit(op)] = requests.as_slice() else { panic!("{text}") };
+            assert_eq!(op.binding.key.version, "first");
+            assert_eq!(op.consumes_draft(), text != "draft");
+        } else {
+            assert!(requests.is_empty(), "{decision}");
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn acp_usage_is_a_query_and_dismissing_its_result_never_sends_the_draft() {
+    use matou_native_runtime::protocol::{
+        AgMode, CommandSource, ComposerUpdate, Discovery, DiscoveredCommand, PermissionFact,
+        OperationOutcome, SessionUsage,
+    };
+    let provider = ProviderId::Antigravity;
+    for text in ["draft", "/usage", "/usage other", "/usage\n/plan", "/usage\n"] {
+        let mut h = Harness::for_provider(text, provider);
+        h.update(|v, w, cx| {
+            let mut menu = setting_menu(provider, 2, false, "a", "low");
+            let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
+            *permission = Some(PermissionFact::Antigravity(AgMode::Default));
+            let scope = *scope;
+            v.receive_composer(menu, cx);
+            v.receive_composer(ComposerUpdate::Discovery {
+                scope, sequence: 1, snapshot: Discovery::Ready(vec![DiscoveredCommand {
+                    name: "usage".into(), source: CommandSource::AntigravityUsage { revision: 4 }, skill_ticket: None,
+                }]),
+            }, cx);
+            if text == "draft" {
+                v.browse(w, cx);
+                let c = &v.composer;
+                let i = c.catalog.as_ref().unwrap().entries.iter().position(|e| e.id == "acp-usage").unwrap();
+                v.choose(c.key(i), false, w, cx);
+            }
+        });
+        if text != "draft" { h.visual.simulate_keystrokes("escape enter"); }
+        assert!(h.actions.lock().unwrap().is_empty());
+        if !matches!(text, "draft" | "/usage") {
+            assert!(h.requests.lock().unwrap().is_empty(), "{text:?}");
+            continue;
+        }
+        let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("missing query: {text:?}") };
+        assert_eq!(op.consumes_draft(), text == "/usage");
+        assert!(op.binding.valid_standalone(text));
+        h.update(|v, _, cx| {
+            v.composer_bound(op.op_id, true, cx);
+            let usage = SessionUsage { context: Some((12, 64000)), tokens: 304 };
+            v.receive_composer(ComposerUpdate::Result {
+                op_id: op.op_id, outcome: OperationOutcome::Usage(usage),
+            }, cx);
+            assert!(matches!(v.composer.menu, Some(Menu::Usage(u)) if u == usage));
+            if text == "draft" { assert_eq!(v.input.draft.read(cx).text, text); }
+        });
+        h.visual.simulate_keystrokes(if text == "draft" { "enter" } else { "escape" });
+        h.update(|v, _, _| assert!(v.composer.menu.is_none()));
+        assert_eq!(h.actions.lock().unwrap().len(), 1);
+        assert!(h.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[::core::prelude::v1::test]
+fn acp_plan_is_one_confirmed_task_and_never_a_permission_switch() {
+    use matou_native_runtime::protocol::{
+        AgMode, CommandSource, ComposerUpdate, Discovery, DiscoveredCommand, PermissionFact,
+    };
+    let provider = ProviderId::Antigravity;
+    for (text, valid, revoke) in [
+        ("/plan 写一行摘要", true, false), ("/plan 继续", true, true),
+        ("/plan", false, false), ("/plan on", false, false), ("/plan off", false, false),
+        ("/plan more /goal test", false, false), ("/plan next\nstep", false, false),
+    ] {
+        let mut h = Harness::for_provider(text, provider);
+        h.update(|v, _, cx| {
+            let mut menu = setting_menu(provider, 2, false, "a", "low");
+            let ComposerUpdate::Catalog { permission, scope, .. } = &mut menu else { unreachable!() };
+            *permission = Some(PermissionFact::Antigravity(AgMode::Default));
+            let scope = *scope;
+            v.receive_composer(menu, cx);
+            v.receive_composer(ComposerUpdate::Discovery {
+                scope, sequence: 1, snapshot: Discovery::Ready(vec![DiscoveredCommand {
+                    name: "plan".into(), source: CommandSource::AntigravityPlan { revision: 4 }, skill_ticket: None,
+                }]),
+            }, cx);
+        });
+        h.visual.simulate_keystrokes("escape enter");
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.update(|v, _, cx| {
+            assert_eq!(matches!(v.composer.menu, Some(Menu::Confirm(_))), valid, "{text}");
+            if revoke {
+                v.receive_composer(ComposerUpdate::Discovery {
+                    scope: v.composer.catalog.as_ref().unwrap().scope,
+                    sequence: 2, snapshot: Discovery::Ready(vec![]),
+                }, cx);
+            }
+        });
+        if valid { h.visual.simulate_keystrokes("down enter"); }
+        assert!(h.actions.lock().unwrap().is_empty());
+        let requests = h.requests.lock().unwrap();
+        if valid && !revoke {
+            let [ComposerRequest::Submit(op)] = requests.as_slice() else { panic!("expected a single request") };
+            assert!(!op.changes_policy() && op.consumes_draft());
+            assert_eq!(op.binding.antigravity_plan_task(text), Some("写一行摘要"));
+        } else {
+            assert!(requests.is_empty(), "{text}");
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn plan_switch_and_explicit_dsh_task_require_separate_confirmation_from_plain_input() {
+    use matou_native_runtime::protocol::{ApprovalPolicy, CommandSource, ComposerUpdate, Discovery, DiscoveredCommand, PermissionFact, Reviewer, SandboxScope};
+    for provider in [ProviderId::Dsh, ProviderId::Codex] {
+        for (active, text, target) in [
+            (true, "draft", Some("plan-off")),
+            (false, "/plan", Some("plan-on")),
+            (true, "/plan off", Some("plan-off")),
+            (false, "/plan on", None),
+            (false, "/plan 制订测试计划", (provider == ProviderId::Dsh).then_some("plan-on")),
+            (false, "/plan off", None),
+            (false, "/plan /goal clear", None),
+            (false, "/plan task\n/goal clear", None),
+            (true, "/plan", None),
+            (true, "/plan off\n/goal task", None),
+        ] {
+            let mut h = Harness::for_provider(text, provider);
+            h.update(|v, _, cx| {
+                let mut menu = setting_menu(provider, 2, false, "a", "low");
+                let ComposerUpdate::Catalog { permission, codex_plan_change, codex_approval_change, scope, .. } = &mut menu else { unreachable!() };
+                *permission = Some(if provider == ProviderId::Codex {
+                    *codex_plan_change = true;
+                    *codex_approval_change = true;
+                    PermissionFact::Codex { plan: active, sandbox: SandboxScope::ReadOnly,
+                        approval: ApprovalPolicy::OnRequest, reviewer: Reviewer::User }
+                } else { PermissionFact::Dsh { workspace_write: false, plan: active } });
+                let scope = *scope;
+                v.receive_composer(menu, cx);
+                v.receive_composer(ComposerUpdate::Discovery {
+                    scope, sequence: 1,
+                    snapshot: Discovery::Ready(vec![DiscoveredCommand {
+                        name: "plan".into(), source: CommandSource::DshPlan { active }, skill_ticket: None,
+                    }]),
+                }, cx);
+            });
+            let choose = |h: &mut Harness| {
+                if text == "draft" {
+                    h.click("composer-plus");
+                    h.click("composer-row-0");
+                } else {
+                    h.visual.simulate_keystrokes("escape enter");
+                }
+            };
+            choose(&mut h);
+            assert!(h.requests.lock().unwrap().is_empty());
+            assert!(h.actions.lock().unwrap().is_empty(), "{text}");
+            h.update(|v, _, cx| {
+                assert_eq!(matches!(v.composer.menu, Some(Menu::Confirm(_))), target.is_some(), "{text}");
+                assert_eq!(v.input.draft.read(cx).text, text);
+            });
+            if let Some(target) = target {
+                h.visual.simulate_keystrokes("enter");
+                assert!(h.requests.lock().unwrap().is_empty());
+                choose(&mut h);
+                h.visual.simulate_keystrokes("down enter");
+                let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("{text}") };
+                assert_eq!(op.consumes_draft(), text != "draft");
+                assert_eq!(op.binding.key.version, target);
+                assert!(op.changes_policy() && op.binding.valid_plan_switch(text));
+                assert_eq!(op.binding.sends_plan_task(), text == "/plan 制订测试计划");
+                assert_eq!(op.binding.key.source == "codex-plan", provider == ProviderId::Codex);
+            }
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn permission_change_requires_a_separate_confirmation_and_keeps_draft() {
+    use matou_native_runtime::protocol::{AgMode, ClaudeMode, ComposerUpdate, PermissionFact};
+    use matou_native_runtime::protocol::{ApprovalPolicy, SandboxScope, Reviewer};
+    let codex = |approval| PermissionFact::Codex { plan: false,
+        sandbox: SandboxScope::ReadOnly, approval, reviewer: Reviewer::User,
+    };
+    for (provider, mode, target) in [
+        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Default), "plan"),
+        (ProviderId::Claude, PermissionFact::Claude(ClaudeMode::Plan), "default"),
+        (ProviderId::Antigravity, PermissionFact::Antigravity(AgMode::Plan), "default"),
+        (ProviderId::Dsh, PermissionFact::Dsh { workspace_write: true, plan: true }, "read-only"),
+        (ProviderId::Codex, codex(ApprovalPolicy::OnRequest), "untrusted"),
+        (ProviderId::Codex, codex(ApprovalPolicy::Untrusted), "on-request"),
+    ] {
+        let mut h = Harness::for_provider("unsent", provider);
+        h.update(|v, _, cx| {
+            if provider == ProviderId::Codex {
+                let mut display = setting_menu(provider, 2, false, "a", "low");
+                if let ComposerUpdate::Catalog { permission, .. } = &mut display { *permission = Some(mode); }
+                v.receive_composer(display, cx);
+                assert!(v.composer.catalog.as_ref().unwrap().entries.iter().all(|e| e.kind != Kind::Permission));
+            }
+            let mut update = setting_menu(provider, 3, false, "a", "low");
+            if let ComposerUpdate::Catalog { permission, codex_approval_change, .. } = &mut update {
+                *permission = Some(mode);
+                *codex_approval_change = provider == ProviderId::Codex;
+            }
+            v.receive_composer(update, cx);
+            let c = v.composer.catalog.as_ref().unwrap();
+            let label = c.control.permission.as_deref().unwrap();
+            let detail = c.control.permission_detail.as_deref().unwrap();
+            assert_eq!(detail.matches(label).count(), 1, "{detail}");
+            assert!(!detail.contains("unavailable") && !detail.contains("cannot be verified here"), "{detail}");
+            if provider == ProviderId::Codex {
+                assert!(label.contains("Read-only sandbox") && label.contains(if target == "untrusted" {
+                    "On request"
+                } else { "Untrusted" }), "{label}");
+            }
+        });
+        h.click("composer-current-permission");
+        h.click("composer-row-0");
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.update(|v, _, _| assert!(v.composer.menu.is_none(), "current mode does not change anything"));
+        h.click("composer-current-permission");
+        h.click("composer-row-1");
+        h.update(|v, _, cx| {
+            assert!(matches!(v.composer.menu, Some(Menu::Confirm(_))));
+            assert_eq!(v.input.draft.read(cx).text.as_str(), "unsent");
+        });
+        h.visual.simulate_keystrokes("enter"); // Cancel by default, even when leaving plan mode.
+        assert!(h.requests.lock().unwrap().is_empty());
+        h.click("composer-current-permission");
+        h.visual.simulate_keystrokes("down enter");
+        h.visual.simulate_keystrokes("down enter");
+        let Some(ComposerRequest::Submit(op)) = h.requests.lock().unwrap().pop() else { panic!("missing bind") };
+        assert_eq!(op.binding.key.id, "permission-value");
+        assert_eq!(op.binding.key.version, target);
+        assert!(!op.consumes_draft());
+        h.update(|v, _, cx| v.composer_bound(op.op_id, true, cx));
+        assert!(matches!(h.actions.lock().unwrap().as_slice(),
+            [ConversationAction::SubmitDraft { operation: Some(sent), .. }] if sent == &op));
+        h.update(|v, _, cx| {
+            v.receive_composer(ComposerUpdate::Result {
+                op_id: op.op_id,
+                outcome: matou_native_runtime::protocol::OperationOutcome::Unknown,
+            }, cx);
+            assert!(!v.composer_can_send());
+            assert_eq!(v.input.draft.read(cx).text.as_str(), "unsent");
+            v.handle_runtime_update(matou_native_runtime::protocol::ConversationUpdate::Restore(
+                matou_native_runtime::protocol::RestoreStatus::Restored,
+            ), cx);
+            assert!(v.unconfirmed_operations().is_empty());
+        });
+    }
+}
+
+#[::core::prelude::v1::test]
+fn image_picker_describes_workspace_scope_and_size_before_selection() {
+    use matou_native_runtime::protocol::ComposerUpdate;
+    let mut h = Harness::for_provider("", ProviderId::Claude);
+    h.update(|v, _, cx| {
+        let mut update = setting_menu(ProviderId::Claude, 3, false, "deepseek-flash", "high");
+        if let ComposerUpdate::Catalog { files, .. } = &mut update { *files = true; }
+        v.receive_composer(update, cx);
+        let item = v.composer.catalog.as_ref().unwrap().entries.iter().find(|e| e.kind == Kind::File).unwrap();
+        assert_eq!(item.label, "Add project images");
+        assert!(item.detail.contains("768 KiB"));
+    });
+}
+
+#[::core::prelude::v1::test]
+fn dropped_documents_use_explicit_paths_without_image_support_and_refusal_blocks_send() {
+    use crate::conversation_materials::MaterialTray;
+    use matou_native_runtime::protocol::{ComposerUpdate, MaterialEdit};
+    let mut h = Harness::for_provider("keep", ProviderId::Antigravity);
+    let file = std::path::PathBuf::from("项目 甲/文件.txt");
+    h.update(|v, _, cx| {
+        let mut update = setting_menu(ProviderId::Antigravity, 3, false, "deepseek-flash", "high");
+        if let ComposerUpdate::Catalog { references, files, .. } = &mut update {
+            *references = true;
+            *files = false;
+        }
+        v.receive_composer(update, cx);
+        let entry = v.composer.catalog.as_ref().unwrap().entries.iter().find(|e| e.kind == Kind::File).unwrap();
+        assert_eq!(entry.detail, "Paths only");
+        v.prepare_files(MaterialTray::drop_files(std::slice::from_ref(&file)).unwrap(), cx);
+    });
+    h.cx.run_until_parked();
+    let id = match h.requests.lock().unwrap().as_slice() {
+        [ComposerRequest::EditMaterial(r)] if matches!(&r.edit,
+            MaterialEdit::ReferenceFiles { revision: 3, paths } if paths.as_slice() == std::slice::from_ref(&file)) => r.request_id,
+        _ => panic!("expected one path-only preview request"),
+    };
+    h.update(|v, _, cx| {
+        v.receive_composer(ComposerUpdate::MaterialRejected { scope: 7, request_id: id }, cx);
+        assert!(v.composer_message(None, false).unwrap().contains("References not added"));
+        assert!(!v.composer_can_send());
+        crate::conversation_input::send(v, cx);
+        assert_eq!(v.input.draft.read(cx).text, "keep");
+    });
+    assert!(h.actions.lock().unwrap().is_empty());
+}
+
+fn start_image_selection(h: &mut Harness) {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, out.into_inner());
+    h.update(|v, w, cx| {
+        v.composer
+            .catalog
+            .as_mut()
+            .unwrap()
+            .entries
+            .push(entry("file", "local", Kind::File));
+        v.prepare_files(
+            crate::conversation_materials::Intent::Images(vec![image]),
+            cx,
+        );
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_text_in_range(Some(0..4), "new text", w, cx)
+        });
+    });
+}
+
+#[::core::prelude::v1::test]
+fn image_selection_waits_for_latest_confirmed_text() {
+    use matou_native_runtime::protocol::MaterialEdit;
+    for early_ack in [false, true] {
+        let mut h = Harness::new("keep");
+        start_image_selection(&mut h);
+        if early_ack {
+            h.ack();
+        }
+        h.cx.run_until_parked();
+        h.update(|v, _, _| assert!(!v.composer_can_send()));
+        if !early_ack {
+            assert!(h.requests.lock().unwrap().is_empty());
+            h.ack();
+        }
+        h.update(|v, _, cx| {
+            assert_eq!(v.input.draft.read(cx).text, "new text");
+            crate::conversation_input::send(v, cx);
+        });
+        assert!(h.actions.lock().unwrap().is_empty());
+        assert!(
+            matches!(h.requests.lock().unwrap().as_slice(), [ComposerRequest::EditMaterial(r)]
+            if r.version == 2 && matches!(&r.edit, MaterialEdit::Preview(items) if items.len() == 1))
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn image_selection_target_change_keeps_draft_and_blocks_plain_send() {
+    let mut h = Harness::new("keep");
+    start_image_selection(&mut h);
+    h.update(|v, _, _| v.composer.catalog.as_mut().unwrap().revision += 1);
+    h.cx.run_until_parked();
+    h.ack();
+    h.update(|v, _, cx| {
+        assert_eq!(v.input.draft.read(cx).text, "new text");
+        assert!(!v.composer_can_send());
+        assert!(
+            v.composer_message(None, false)
+                .unwrap()
+                .contains("Select again")
+        );
+    });
+    assert!(h.requests.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn image_selection_no_ack_can_be_removed_without_late_preview() {
+    let mut h = Harness::new("keep");
+    start_image_selection(&mut h);
+    h.cx.run_until_parked();
+    h.cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(6));
+    h.cx.run_until_parked();
+    h.update(|v, _, _| assert!(v.composer.file_retry.is_some() && !v.composer_can_send()));
+    h.click("composer-discard-selection");
+    h.send_text("new text");
+}
+
+#[::core::prelude::v1::test]
+fn image_selection_never_rebases_onto_another_tray_generation_or_card() {
+    for change in ["tray", "generation", "card", "scope"] {
+        let mut h = Harness::new("keep");
+        start_image_selection(&mut h);
+        h.cx.run_until_parked();
+        h.update(|v, _, _| match change {
+            "tray" => v.composer.material_view += 1,
+            "generation" => v.input.authority.as_mut().unwrap().generation = "other".into(),
+            "card" => v.composer.card = Some("other".into()),
+            _ => v.composer.catalog.as_mut().unwrap().scope += 1,
+        });
+        h.ack();
+        h.update(|v, _, _| {
+            assert!(v.composer.preparing_files.is_none());
+            assert_eq!(
+                v.composer.file_retry.is_some(),
+                matches!(change, "tray" | "generation")
+            );
+        });
+        assert!(h.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[::core::prelude::v1::test]
+fn image_selection_rejection_cannot_fall_back_to_text() {
+    let mut h = Harness::new("keep");
+    start_image_selection(&mut h);
+    h.cx.run_until_parked();
+    h.ack();
+    h.update(|v, _, cx| {
+        let request_id = v.composer.material_pending.unwrap();
+        v.receive_composer(
+            matou_native_runtime::protocol::ComposerUpdate::MaterialRejected {
+                scope: 7,
+                request_id,
+            },
+            cx,
+        );
+        assert!(!v.composer_can_send());
+        crate::conversation_input::send(v, cx);
+    });
+    assert!(h.actions.lock().unwrap().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn image_selection_multiple_typing_batches_only_preview_final_version() {
+    let mut h = Harness::new("keep");
+    start_image_selection(&mut h);
+    h.cx.run_until_parked();
+    h.update(|v, w, cx| {
+        v.input.draft.update(cx, |e, cx| {
+            e.replace_text_in_range(Some(0..8), "正文", w, cx)
+        });
+    });
+    h.ack();
+    assert!(
+        matches!(h.requests.lock().unwrap().as_slice(), [ComposerRequest::EditMaterial(r)] if r.version == 3)
+    );
+    h.update(|v, _, cx| assert_eq!(v.input.draft.read(cx).text, "正文"));
+}

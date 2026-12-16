@@ -33,7 +33,7 @@ pub(super) fn project_page(
     rows: impl IntoIterator<Item = Option<HistoryRow>>,
 ) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
-    let mut run = Vec::new();
+    let mut run: Vec<HistoryRow> = Vec::new();
     for row in rows {
         let Some(row) = row else {
             append_run(provider, &mut run, &mut entries);
@@ -47,6 +47,11 @@ pub(super) fn project_page(
             HistoryItemKind::ToolUse | HistoryItemKind::ToolResult
         ) && row.payload.get("taskId").is_none()
         {
+            if provider == ProviderId::Codex && run.last().is_some_and(|last|
+                row.payload["turnIndex"].is_null() || last.payload["turnIndex"] != row.payload["turnIndex"])
+            {
+                append_run(provider, &mut run, &mut entries);
+            }
             run.push(row);
         } else {
             append_run(provider, &mut run, &mut entries);
@@ -62,7 +67,9 @@ fn append_run(provider: ProviderId, run: &mut Vec<HistoryRow>, entries: &mut Vec
         .iter()
         .filter(|row| row.kind == HistoryItemKind::ToolUse || combined_call(provider, row))
         .collect();
-    if calls.is_empty() {
+    if calls.is_empty() || (provider == ProviderId::Claude && run.len() == 1
+        && run[0].payload["matchedCall"] == true)
+    {
         entries.extend(run.drain(..).map(HistoryEntry::Row));
         return;
     }
@@ -89,9 +96,12 @@ fn append_run(provider: ProviderId, run: &mut Vec<HistoryRow>, entries: &mut Vec
 
 fn combined_call(provider: ProviderId, row: &HistoryRow) -> bool {
     // The DSH replay reader attaches input only when it finds the original call.
-    provider == ProviderId::Dsh
-        && row.kind == HistoryItemKind::ToolResult
-        && !row.payload["input"].is_null()
+    row.kind == HistoryItemKind::ToolResult && match provider {
+        ProviderId::Dsh => !row.payload["input"].is_null(),
+        ProviderId::Codex => row.payload["turnIndex"].is_u64(),
+        ProviderId::Claude => row.payload["matchedCall"] == true,
+        _ => false,
+    }
 }
 
 fn call_id(row: &HistoryRow) -> Option<&str> {
@@ -163,6 +173,7 @@ mod tests {
 
     fn row(id: &str, kind: HistoryItemKind, payload: Value) -> Option<HistoryRow> {
         Some(HistoryRow {
+            timestamp_ms: None,
             id: id.into(),
             kind,
             payload,
@@ -196,6 +207,20 @@ mod tests {
     fn orphaned_results_stay_visible_without_making_a_group() {
         let page = project_page(ProviderId::Claude, [result("result", "absent", false)]);
         assert!(matches!(page.as_slice(), [HistoryEntry::Row(row)] if row.id == "result"));
+    }
+
+    #[test]
+    fn matched_claude_history_results_group_without_revealing_tool_arguments() {
+        let result = |id, status| row(id, HistoryItemKind::ToolResult, json!({
+            "name": "Read", "matchedCall": true, "status": status
+        }));
+        let page = project_page(ProviderId::Claude, [
+            result("one", "Succeeded"), result("two", "Failed"),
+            None, result("three", "Succeeded"),
+        ]);
+        assert_eq!(group(&page[0]).members.len(), 2);
+        assert_eq!(group(&page[0]).status, ProcessGroupStatus::Failed);
+        assert!(matches!(&page[1], HistoryEntry::Row(row) if row.id == "three"));
     }
 
     #[test]

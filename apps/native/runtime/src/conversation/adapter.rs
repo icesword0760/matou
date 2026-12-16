@@ -5,13 +5,113 @@ use serde_json::Value;
 
 use super::{EventEnvelope, EventMeta, ProviderId};
 
+mod checked;
+pub use checked::*;
+
+/// Read from the worker that owns the current local session. A path is a
+/// literal text block. An original image needs a separate capability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceInput {
+    pub(crate) session: String,
+    /// User-visible destination. The live grant is keyed separately by the connection and route.
+    pub(crate) label: String,
+    pub(crate) images: bool,
+}
+
+/// Per-worker cancellation only for startup and catalog reads. Accepted sends,
+/// provider acknowledgements and stop confirmation still use their own deadlines.
+#[derive(Clone, Default)]
+pub struct ShutdownSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ShutdownSignal {
+    pub(super) fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn wait_slice(&self, remaining: Duration) -> Result<Duration, AdapterError> {
+        if self.requested() {
+            return Err(AdapterError {
+                code: "worker_closing".into(),
+                message: "Conversation worker is closing".into(),
+                retryable: false,
+            });
+        }
+        Ok(remaining.min(Duration::from_millis(100)))
+    }
+}
+
 pub trait Adapter: Send {
+    fn set_shutdown_signal(&mut self, _signal: ShutdownSignal) {}
+
+    /// Private history is paired with the exact Ready event of this resume.
+    fn subscribe_resume_history(&mut self) -> Option<std::sync::mpsc::Receiver<super::history::ResumeHistory>> {
+        None
+    }
+
     /// Tags newly received source frames with the generation of their run.
     /// Frames already queued retain their original metadata.
     fn set_generation(&mut self, generation: u64);
     fn start(&mut self, spec: StartSpec) -> Result<String, AdapterError>;
     fn resume(&mut self, session_id: String) -> Result<String, AdapterError>;
     fn send(&mut self, input: SendInput) -> Result<SendReceipt, AdapterError>;
+    /// Overrides must verify the live connection and target before writing.
+    /// Never retry a rejected control as a message or a general query.
+    fn refresh_model_options(&mut self) -> Result<(), AdapterError> {
+        Err(AdapterError::unsupported("refresh_model_options"))
+    }
+    fn restore_facts(&self) -> Option<super::restore::RestoreFacts> { None }
+    fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
+        None
+    }
+    fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
+        None
+    }
+    fn model_options(&self) -> Option<crate::protocol::ModelOptions> {
+        None
+    }
+    fn model_result(&self, _op: &CheckedOperation) -> Option<crate::protocol::OperationOutcome> {
+        Some(crate::protocol::OperationOutcome::Rejected)
+    }
+    fn material_result(&self, _op: &CheckedOperation) -> Option<crate::protocol::OperationOutcome> {
+        None
+    }
+    /// Worker-only idle readback. A provider name or launch plan grants nothing.
+    fn path_destination(&mut self) -> Option<super::codex::PathDestination> { None }
+    fn workspace_input(&self) -> Option<WorkspaceInput> { None }
+    /// Changes when a previously authorized destination can no longer be used.
+    fn material_scope(&self) -> String { String::new() }
+    fn supports_materials(&self) -> bool {
+        false
+    }
+    fn supports_steer(&self) -> bool {
+        false
+    }
+    fn review_ready(&self) -> bool {
+        false
+    }
+    fn codex_plan_change(&self) -> bool {
+        false
+    }
+    fn codex_goal(&self) -> Option<&crate::protocol::GoalView> {
+        None
+    }
+    fn supports_interrupt(&self) -> bool {
+        false
+    }
+    fn supports_compact(&self) -> bool {
+        false
+    }
+    fn execute_checked(&mut self, _op: &CheckedOperation) -> Result<DispatchAck, AdapterError> {
+        Err(AdapterError::unsupported("execute_checked"))
+    }
+    /// Some providers allocate the message ID only after accepting the turn.
+    fn take_message_images(&mut self, _event: &EventEnvelope) -> Option<crate::protocol::SentImages> {
+        None
+    }
     fn answer_approval(
         &mut self,
         meta: &EventMeta,
@@ -32,9 +132,19 @@ pub trait Adapter: Send {
         Err(AdapterError::unsupported("cancel_question"))
     }
     fn interrupt(&mut self) -> Result<(), AdapterError>;
+    /// Only for an orderly, idle worker close. Resource shutdown still follows.
+    fn interrupt_before_close(&mut self) -> Result<(), AdapterError> {
+        self.interrupt()
+    }
+    /// Called on the owning worker only after subscription. Never wait for a reply here.
+    fn discovery(&mut self, _retry: bool) -> Option<std::sync::Arc<crate::protocol::Discovery>> {
+        None
+    }
     fn list_commands(&self) -> Vec<CommandDescriptor>;
     fn set_model(&mut self, model: &str) -> Result<(), AdapterError>;
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), AdapterError>;
+    /// Read-only source probe. Never grants permission to launch the target.
+    fn preflight_detach(&mut self) -> Option<super::restore::RestoreFacts> { None }
     /// Returns success once the engine and its resources have been released.
     fn shutdown(&mut self) -> Result<(), AdapterError>;
     /// Returns complete events within the timeout, even if a source frame is partial.

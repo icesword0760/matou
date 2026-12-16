@@ -1,0 +1,22 @@
+DSH 0.2.2-rc.1 Node v24.13.0 Cordis 4.1.0
+empty success server="No compactable history yet." maintenance/model/flush/other/queue=1/0/0/0/0 run=0 summary=- ref=- savedThrough=- done=1
+trailing blocked events=0 queue=0
+attachment error server="/compact does not accept attachments" maintenance/model/flush/other/queue=0/0/0/0/0 run=2 summary=- ref=- savedThrough=- done=3
+busy error server="Compaction is unavailable because this process has an active compaction, or the agent is not idle." maintenance/model/flush/other/queue=1/0/0/0/0 run=6 summary=- ref=- savedThrough=- done=7
+blank error server="Compaction could not produce a useful summary. The attempt is recorded in the session log." maintenance/model/flush/other/queue=1/1/1/0/0 run=8 summary=- ref=- savedThrough=10 done=11
+success success server="Compacted 1 history items (~500 tokens)." maintenance/model/flush/other/queue=1/1/1/0/0 run=12 summary=14 ref=14 savedThrough=16 done=17
+save-fail error server="Compaction finished, but the session could not be saved." maintenance/model/flush/other/queue=1/1/1/0/0 run=18 summary=20 ref=- savedThrough=16 done=23
+await-stale success server="other" maintenance/model/flush/other/queue=0/0/0/1/0 run=24 summary=- ref=- savedThrough=16 done=25
+await-recheck blocked events=0 queue=0
+during-summary success server="Compacted 1 history items (~500 tokens)." maintenance/model/flush/other/queue=1/1/1/0/0 run=26 summary=28 ref=28 savedThrough=30 done=31
+query-live success server="Compacted 1 history items (~500 tokens)." maintenance/model/flush/other/queue=1/1/1/0/0 run=32 summary=34 ref=34 savedThrough=36 done=37
+query trailing queue+1
+withdrawn blocked events=0 queue=0
+execute-miss blocked events=0 queue=0
+query withdrawn queue+1
+same-id blocked events=0 queue=0
+query-same-id success server="other" maintenance/model/flush/other/queue=0/0/0/1/0 run=38 summary=- ref=- savedThrough=36 done=39
+file-wait success server="original" maintenance/model/flush/other/queue=0/0/0/0/0 run=40 summary=- ref=- savedThrough=36 done=41
+old-selection blocked events=0 queue=0
+lost-ack unknown server="Compacted 1 history items (~500 tokens)." maintenance/model/flush/other/queue=1/1/1/0/0 run=42 summary=44 ref=44 savedThrough=46 done=47
+PASS client closed at checkpoint; no retry; queue=2 query controls only

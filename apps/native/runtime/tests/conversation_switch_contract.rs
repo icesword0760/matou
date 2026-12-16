@@ -31,10 +31,9 @@ struct Runtime {
 
 impl Runtime {
     fn new() -> Result<Self> {
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let root = tempfile::Builder::new()
             .prefix(".switch-")
-            .tempdir_in(repo.canonicalize()?)?;
+            .tempdir()?;
         let home = root.path().join("home");
         std::fs::create_dir(&home)?;
         let mut process = Command::new(env!("CARGO_BIN_EXE_matou-native-runtime"))
@@ -63,7 +62,13 @@ impl Runtime {
                 }
             }
         });
-        write_message(&mut input, &ClientMessage::Hello { version: VERSION })?;
+        write_message(
+            &mut input,
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Default::default(),
+            },
+        )?;
         let mut runtime = Self {
             process,
             input,
@@ -102,10 +107,7 @@ impl Runtime {
     }
 
     fn update<T>(&self, mut select: impl FnMut(ConversationUpdate) -> Option<T>) -> Result<T> {
-        self.event(|event| match event {
-            Event::Conversation { card_id, update } if card_id == self.card => select(update),
-            _ => None,
-        })
+        self.event(|event| select_update(&self.card, event, &mut select))?
     }
 
     fn confirmation(&self) -> Result<String> {
@@ -153,7 +155,6 @@ impl Runtime {
     fn wait_mode(&self, expected: ConversationMode) -> Result<()> {
         self.update(|update| match update {
             ConversationUpdate::Mode(mode) if mode == expected => Some(()),
-            ConversationUpdate::SwitchFailed(error) => panic!("switch failed: {error:?}"),
             _ => None,
         })
     }
@@ -169,6 +170,72 @@ impl Runtime {
             _ => None,
         })
     }
+}
+
+fn select_update<T>(
+    card: &str,
+    event: Event,
+    mut select: impl FnMut(ConversationUpdate) -> Option<T>,
+) -> Option<Result<T>> {
+    let Event::Conversation { card_id, update } = event else {
+        return None;
+    };
+    if card_id != card {
+        return None;
+    }
+    match update {
+        ConversationUpdate::Error { .. } => Some(Err(anyhow::anyhow!("REQUEST_FAILED"))),
+        ConversationUpdate::SwitchFailed(_) => Some(Err(anyhow::anyhow!("SWITCH_FAILED"))),
+        _ => select(update).map(Ok),
+    }
+}
+
+#[test]
+fn switch_selection_fails_on_current_card_errors() {
+    for (update, category) in [
+        (
+            ConversationUpdate::Error {
+                code: "private-code".into(),
+                message: "private-detail".into(),
+            },
+            "REQUEST_FAILED",
+        ),
+        (
+            ConversationUpdate::SwitchFailed(SwitchError::Unavailable("private-detail".into())),
+            "SWITCH_FAILED",
+        ),
+    ] {
+        let event = Event::Conversation {
+            card_id: "current".into(),
+            update,
+        };
+        let result = select_update("current", event, |_| None::<()>);
+        assert_eq!(result.unwrap().unwrap_err().to_string(), category);
+    }
+}
+
+#[test]
+fn switch_selection_ignores_other_cards_and_unrelated_updates() {
+    let pick = |id: &str, update| {
+        select_update(
+            "current",
+            Event::Conversation {
+                card_id: id.into(),
+                update,
+            },
+            |update| matches!(update, ConversationUpdate::Mode(Terminal)).then_some(()),
+        )
+    };
+    let error = ConversationUpdate::Error {
+        code: String::new(),
+        message: String::new(),
+    };
+    let failed = ConversationUpdate::SwitchFailed(SwitchError::StopUnconfirmed);
+    assert!(pick("other", error).is_none());
+    assert!(pick("other", failed).is_none());
+    assert!(pick("current", ConversationUpdate::Mode(Conversation)).is_none());
+    let target = pick("current", ConversationUpdate::Mode(Terminal));
+    assert!(matches!(target, Some(Ok(()))));
 }
 
 impl Drop for Runtime {
@@ -335,6 +402,9 @@ fn recovery_history_and_inspect_prefer_the_newer_live_draft_in_the_same_generati
         _ => None,
     })?;
     fixture.action(ConversationAction::EditDraft {
+        view: Default::default(),
+        request_id: None,
+        edits: None,
         generation: saved.generation.clone(),
         version: saved.version,
         text: "latest typing".into(),
@@ -344,6 +414,7 @@ fn recovery_history_and_inspect_prefer_the_newer_live_draft_in_the_same_generati
         ConversationUpdate::DraftEdited {
             accepted: true,
             draft,
+            ..
         } => Some(draft),
         _ => None,
     })?;
@@ -413,6 +484,9 @@ fn wrong_target_identity_with_clean_exit_and_failed_rollback_leaves_read_only_hi
         _ => None,
     })?;
     fixture.action(ConversationAction::EditDraft {
+        view: Default::default(),
+        request_id: None,
+        edits: None,
         generation: draft.generation,
         version: draft.version,
         text: "still unsent".into(),
@@ -724,6 +798,7 @@ fn a_question_without_a_root_turn_still_requires_approval_to_stop() -> Result<()
             cancel_supported: true,
             request_id: "which-report".into(),
             questions: vec![Question {
+                header: None,
                 id: "scope".into(),
                 prompt: "Which section?".into(),
                 options: vec![],
@@ -840,10 +915,9 @@ fn fake_provider_cli_round_trips_echo_one_continuation_with_the_same_id() -> Res
 #[test]
 fn restart_with_interrupted_switching_record_relaunches_terminal_ready_for_input() -> Result<()>
 {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let root = tempfile::Builder::new()
         .prefix(".switch-restart-")
-        .tempdir_in(repo.canonicalize()?)?;
+        .tempdir()?;
     let home = root.path().join("home");
     std::fs::create_dir(&home)?;
     let data_root = root.path().join("d");
@@ -876,7 +950,13 @@ fn restart_with_interrupted_switching_record_relaunches_terminal_ready_for_input
                 }
             }
         });
-        write_message(&mut input, &ClientMessage::Hello { version: VERSION })?;
+        write_message(
+            &mut input,
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Default::default(),
+            },
+        )?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let card = loop {
             if let ServerMessage::Event(Event::Ready { hierarchy, .. }) =

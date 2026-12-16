@@ -9,13 +9,39 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod antigravity;
+mod claude;
+mod codex;
+mod projection;
 mod replay;
 
+pub use projection::ReplayImage;
 pub use replay::{
     HistoryResult, HistoryRow, ReplayBinding, ReplayCursor, ReplayPage, ReplayPosition,
     ReplayRequest, ReplayScope,
 };
-pub(crate) use replay::{ReplayReads, ReplaySource, bound_row};
+pub(crate) use replay::{ReplayReads, bound_row};
+pub use replay::ReplaySource;
+
+pub type ResumeHistory = (super::EventMeta, std::sync::Arc<ReplaySource>);
+
+/// Visible answer only. No tool parameters, unselected options or provider IDs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnsweredQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub prompt: String,
+    /// An explicit skip is distinct from typing the word "Skipped".
+    pub answer: Option<String>,
+}
+
+/// The transcript formats use ISO dates or Unix milliseconds. Reject
+/// placeholders and seconds instead of accidentally displaying a 1970 date.
+pub(crate) fn journal_time_ms(value: &Value) -> Option<u64> {
+    crate::agent_hud_projection::timestamp_ms(value)
+        .filter(|ms| (1_000_000_000_000.0..253_402_300_800_000.0).contains(ms))
+        .map(|ms| ms as u64)
+}
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_SCAN: u64 = 4 * 1024 * 1024;

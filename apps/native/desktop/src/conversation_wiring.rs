@@ -11,7 +11,44 @@ use matou_native_runtime::{
 
 pub use matou_native_runtime::owner::ConversationMode;
 
+use crate::conversation_view::composer::{ComposerRequest, ComposerSnapshot};
+
 pub trait RuntimeSender {
+    fn composer_request(&self, generation: u64, card: &str, request: ComposerRequest) -> bool {
+        use crate::conversation_view::composer::Material;
+        use matou_native_runtime::protocol::ComposerAction;
+        let action = match request {
+            ComposerRequest::Stop {
+                op_id,
+                scope,
+                revision,
+                expected_turn,
+            } => ComposerAction::Stop {
+                op_id,
+                scope,
+                revision,
+                expected_turn,
+            },
+            ComposerRequest::Material(Material::Search(s)) => ComposerAction::Find(s),
+            ComposerRequest::Material(Material::Select(s, key)) if key.connection == generation => {
+                ComposerAction::Select(s, key)
+            }
+            ComposerRequest::EditMaterial(req) => ComposerAction::Material(req),
+            ComposerRequest::RetryDiscovery { scope, sequence } => ComposerAction::RetryDiscovery { scope, sequence },
+            ComposerRequest::Refresh(_) => ComposerAction::Refresh,
+            ComposerRequest::StageArchive { key, request_id, folder } if key.connection == generation => {
+                ComposerAction::StageArchive { key, request_id, folder }
+            }
+            ComposerRequest::ViewDiff { key, request_id } if key.connection == generation => {
+                ComposerAction::ViewDiff { scope: key.scope, revision: key.revision, request_id }
+            }
+            ComposerRequest::Submit(op) if op.binding.key.connection == generation => {
+                ComposerAction::Bind(op)
+            }
+            _ => return false,
+        };
+        self.send_conversation(generation, card, ConversationAction::Composer(action))
+    }
     fn send_conversation(&self, generation: u64, card: &str, action: ConversationAction) -> bool;
 }
 
@@ -71,6 +108,11 @@ impl ConversationWiring {
         self.pending_modes.remove(card).is_some()
     }
 
+    pub fn checking_mode(&self, card: &str) -> bool {
+        self.pending_modes.contains_key(card)
+            && !matches!(self.switch_status.get(card), Some(SwitchStatus::InProgress))
+    }
+
     pub fn change_mode(
         &mut self,
         runtime: &impl RuntimeSender,
@@ -95,7 +137,7 @@ impl ConversationWiring {
     }
 
     pub fn blocks_input(&self, card: &str) -> bool {
-        matches!(self.switch_status.get(card),
+        self.pending_modes.contains_key(card) || matches!(self.switch_status.get(card),
             Some(SwitchStatus::InProgress | SwitchStatus::Failed(
                 SwitchError::StopUnconfirmed | SwitchError::RecoveryFailed { .. }
             )))
@@ -105,6 +147,10 @@ impl ConversationWiring {
         (self.mode(card) == ConversationMode::Conversation || self.history_cards.contains(card))
             .then(|| self.views.get(card))
             .flatten()
+    }
+
+    pub fn menu_handles_tab(&self, reverse: bool, window: &gpui::Window, cx: &App) -> bool {
+        self.views.values().any(|view| view.read(cx).menu_handles_tab(reverse, window, cx))
     }
 
     pub fn open_history(&mut self, card: &str) {
@@ -140,9 +186,17 @@ impl ConversationWiring {
         self.terminal_frames_pending.clear();
         for view in self.views.values() {
             view.update(cx, |view, cx| {
+                view.composer.disconnect();
                 view.history_disconnected();
+                view.input.disconnected(cx);
                 view.set_engine(EngineState::Recovering, cx);
             });
+        }
+    }
+
+    pub fn update_composer(&self, card: &str, update: ComposerSnapshot, cx: &mut App) {
+        if let Some(view) = self.views.get(card) {
+            view.update(cx, |view, cx| view.install_composer(update, cx));
         }
     }
 
@@ -174,6 +228,16 @@ impl ConversationWiring {
         });
         view.update(cx, |view, _| {
             view.configure_provider(provider);
+            view.composer.card = Some(card.into());
+            if view.composer.connection != generation {
+                view.composer.disconnect();
+                view.composer.connection = generation;
+            }
+            view.composer.request = Some(Arc::new({
+                let runtime = runtime.clone();
+                let card = card.to_owned();
+                move |request| runtime.composer_request(generation, &card, request)
+            }));
             view.send_action = Some(bridge.clone());
             view.send_command = Some(Arc::new({
                 let bridge = bridge.clone();
@@ -276,5 +340,80 @@ mod tests {
         wiring.remove(card);
 
         assert!(!wiring.blocks_input(card));
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn disconnect_then_same_inspect_unblocks_draft_edits() {
+    use crate::{conversation_input, skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+    use gpui::{EntityInputHandler, TestAppContext};
+    use matou_native_runtime::protocol::ConversationDraft;
+    use std::sync::Mutex;
+    for composition in [false, true] {
+        let mut cx = TestAppContext::single();
+        let mut wiring = ConversationWiring::default();
+        let card = uuid::Uuid::new_v4().to_string();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let capture = actions.clone();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_action = Some(Arc::new(move |action| {
+                capture.lock().unwrap().push(action);
+                true
+            }));
+            view
+        });
+        let base = ConversationDraft { view: Default::default(), generation: "g".into(), version: 3, text: "A".into() };
+        let entity = host.update(&mut cx, |view, window, cx| {
+            view.handle_runtime_update(ConversationUpdate::Draft(base.clone()), cx);
+            view.input.draft.update(cx, |e, cx| {
+                if composition {
+                    e.replace_and_mark_text_in_range(Some(1..1), "x", None, window, cx);
+                } else {
+                    e.replace_text_in_range(Some(1..1), "B", window, cx);
+                }
+            });
+            conversation_input::sync_editor(view, cx);
+            cx.entity()
+        }).unwrap();
+        wiring.views.insert(card.clone(), entity);
+        let Some(ConversationAction::EditDraft { request_id: old, .. }) = actions.lock().unwrap().pop() else { panic!() };
+        cx.update(|cx| {
+            wiring.apply(&card, conversation_input::reconnect_order_tests::ready("original", 1), cx);
+            wiring.disconnect(cx);
+        });
+        host.update(&mut cx, |view, window, cx| {
+            view.input.draft.update(cx, |e, cx| {
+                if composition { e.replace_and_mark_text_in_range(None, "", None, window, cx); }
+                else { e.paste_text("C", cx); }
+            });
+        }).unwrap();
+        assert!(actions.lock().unwrap().is_empty());
+        cx.update(|cx| wiring.apply(&card, ConversationUpdate::Draft(base.clone()), cx));
+        assert!(actions.lock().unwrap().is_empty());
+        cx.update(|cx| wiring.apply(&card, conversation_input::reconnect_order_tests::ready("original", 1), cx));
+        let Some(ConversationAction::EditDraft { request_id, text, composing, .. }) =
+            actions.lock().unwrap().pop() else { panic!() };
+        assert_ne!(request_id, old);
+        assert!(!composing);
+        assert_eq!(text, if composition { "A" } else { "ABC" });
+        let version = if composition { 3 } else { 4 };
+        cx.update(|cx| {
+            wiring.apply(&card, ConversationUpdate::DraftEdited {
+                draft: base.clone(), request_id: old, accepted: false,
+            }, cx);
+            wiring.apply(&card, ConversationUpdate::DraftEdited {
+                draft: ConversationDraft { text, version, ..base }, request_id, accepted: true,
+            }, cx);
+        });
+        host.update(&mut cx, |view, _, cx| {
+            view.set_engine(EngineState::Ready {
+                idle: true, root_running: false, waiting: false, background_tasks: 0,
+            }, cx);
+            conversation_input::send(view, cx);
+        }).unwrap();
+        assert!(matches!(actions.lock().unwrap().as_slice(),
+            [ConversationAction::SubmitDraft { version: v, .. }] if *v == version));
     }
 }

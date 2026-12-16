@@ -348,6 +348,11 @@ mod tests {
 }
 
 async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str> {
+    let (_, body) = fetch_body(request).await?;
+    discovery_result(&body)
+}
+
+async fn fetch_body(request: Request<Empty<Bytes>>) -> Result<(StatusCode, Value), &'static str> {
     // No redirect handler, so credentials are never sent to another URL.
     let response = if request.uri().scheme_str() == Some("http") {
         Client::builder(TokioExecutor::new())
@@ -373,6 +378,7 @@ async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str>
         status if !status.is_success() => return Err("network"),
         _ => {}
     }
+    let status = response.status();
     let mut body = response.into_body();
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
@@ -385,7 +391,47 @@ async fn discover(request: Request<Empty<Bytes>>) -> Result<Value, &'static str>
     }
     let body: Value =
         serde_json::from_str(&String::from_utf8_lossy(&bytes)).map_err(|_| "unsupported")?;
-    discovery_result(&body)
+    Ok((status, body))
+}
+
+pub(crate) const DIRECT_ENDPOINT: &str = "https://api.deepseek.com/anthropic";
+pub(crate) const FLASH: &str = "deepseek-flash";
+
+// Dedicated background thread. No candidate fallback, proxy or redirect, and
+// neither the token nor a provider-supplied error crosses the result channel.
+pub(crate) fn direct_flash_images(token: &str) -> Option<bool> {
+    let urls = models_urls(DIRECT_ENDPOINT).ok()?;
+    let [url] = urls.as_slice() else { return None };
+    if url.as_str() != "https://api.deepseek.com/models" { return None; }
+    let mut auth = hyper::header::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+    auth.set_sensitive(true);
+    let request = Request::get(url.as_str()).header("authorization", auth)
+        .header("accept", "application/json").body(Empty::<Bytes>::new()).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let (status, body) = rt.block_on(async {
+        tokio::time::timeout(DEADLINE, fetch_body(request)).await
+    }).ok()?.ok()?;
+    Some(status == StatusCode::OK && declares_flash_images(&body))
+}
+
+fn declares_flash_images(body: &Value) -> bool {
+    if authentication_error(body) || body.get("error").is_some() { return false; }
+    let Some(rows) = body["data"].as_array() else { return false };
+    let mut matches = rows.iter().filter(|row| row["id"] == FLASH);
+    matches.next().is_some_and(|row| row["input_modalities"] == json!(["text", "image"]))
+        && matches.next().is_none()
+}
+
+#[test]
+fn direct_flash_requires_unique_explicit_modalities() {
+    let row = json!({"id":FLASH,"input_modalities":["text","image"]});
+    assert!(declares_flash_images(&json!({"data":[row,{"id":"deepseek-v4-pro","input_modalities":["text"]}]})));
+    for body in [json!({"data":[row,row]}), json!({"data":[row],"error":"unauthorized"}),
+        json!({"data":[{"id":FLASH,"input_modalities":["text"]}]}),
+        json!({"data":[{"id":FLASH,"supportsImages":true}]}),
+        json!({"data":[{"id":"other","input_modalities":["text","image"]}]})] {
+        assert!(!declares_flash_images(&body));
+    }
 }
 
 fn discovery_result(body: &Value) -> Result<Value, &'static str> {

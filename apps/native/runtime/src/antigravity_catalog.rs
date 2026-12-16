@@ -584,6 +584,14 @@ impl Catalog {
         Ok((cwd, entry))
     }
 
+    /// Use the same workspace membership and file checks as the native panel.
+    /// The chat only reads a bounded tail, so it does not need the full index.
+    pub(crate) fn resume_file(&mut self, cwd: &Path, id: &str) -> Option<File> {
+        self.selected(cwd, id).ok()?;
+        let path = transcript_path(id)?;
+        open_contained(&self.root, &path).ok()?.map(|(file, _)| file)
+    }
+
     fn metadata(&mut self) -> Result<&[Conversation]> {
         let legacy = open_contained(&self.root, Path::new(METADATA))?;
         let (legacy_file, legacy_version) = legacy.unzip();
@@ -812,6 +820,51 @@ fn open_contained(root: &Path, relative: &Path) -> io::Result<Option<(File, File
     Ok(Some((file, FileVersion::read(&metadata))))
 }
 
+/// Resolve only the CLI's own upload name under a verified session. An
+/// arbitrary attachment URI (including a workspace path) is never opened.
+pub(crate) fn uploaded_image(directory: &Path, uri: &str, mime: &str) -> Option<Vec<u8>> {
+    let name = Path::new(uri).file_name()?.to_str()?;
+    let (stamp, extension) = name.strip_prefix("uploaded_media_")?.split_once('.')?;
+    if !directory.is_absolute() || stamp.len() != 13 || !stamp.bytes().all(|c| c.is_ascii_digit())
+        || !matches!((extension, mime), ("png", "image/png") | ("jpg" | "jpeg", "image/jpeg") | ("webp", "image/webp"))
+    {
+        return None;
+    }
+    let path = directory.join(name);
+    if path != Path::new(uri) {
+        return None;
+    }
+    // The catalog joins multi-component suffixes with '/'. Rebuild the
+    // trusted path with native separators before comparing pinned NTFS names.
+    #[cfg(windows)]
+    let path = path.components().collect::<PathBuf>();
+    // Pin ordinary local files, rejecting junctions, links and special files.
+    #[cfg(windows)]
+    let (mut pinned, _) = crate::conversation::composer::materials::Grant::windows_selected_image(&path).ok()?;
+    #[cfg(windows)]
+    let file = pinned.pop()?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::MetadataExt;
+        if path.canonicalize().ok()? != path {
+            return None;
+        }
+        let (file, _) = open_contained(directory, Path::new(name)).ok()??;
+        if file.metadata().ok()?.nlink() != 1 {
+            return None;
+        }
+        file
+    };
+    let length = file.metadata().ok()?.len();
+    if length == 0 || length > crate::protocol::DesktopImage::MAX_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(length + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == length && image::guess_format(&bytes).ok()?.to_mime_type() == mime)
+        .then_some(bytes)
+}
+
 fn summaries_file(root: &Path) -> io::Result<Option<(PathBuf, SummariesVersion)>> {
     let Some(path) = safe_file_path(root, Path::new(SUMMARIES))? else {
         return Ok(None);
@@ -990,12 +1043,25 @@ fn read_event(
     }))
 }
 
+/// The native journal puts the user's text and its own settings and clock
+/// annotations in the same field. Keep literal tags inside the request.
+pub(crate) fn user_request(content: &str) -> Option<&str> {
+    let text = content.trim_matches(js_whitespace);
+    let text = if let Some(body) = text.strip_prefix("<USER_REQUEST>") {
+        let (request, _) = body.rsplit_once("</USER_REQUEST>")?;
+        request.trim_matches(['\n', '\r'])
+    } else {
+        text
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn event_text(row: &Value) -> Option<(EventKind, &'static str, String, Option<String>)> {
     if row["type"] == "USER_INPUT" || row["source"] == "USER_EXPLICIT" {
         return Some((
             EventKind::User,
             "user",
-            string(&row["content"])?.into(),
+            user_request(row["content"].as_str()?)?.into(),
             None,
         ));
     }

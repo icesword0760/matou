@@ -147,7 +147,15 @@ impl ProcessGroups {
             if previous <= meta.sequence {
                 return;
             }
-            let position = (meta.generation, previous);
+            self.remove_assistant_boundary(id);
+        }
+        self.assistant_boundaries.insert(id.clone(), meta.sequence);
+        self.cut(meta, Boundary::VisibleRow);
+    }
+
+    pub(super) fn remove_assistant_boundary(&mut self, id: &TimelineItemId) {
+        if let Some(previous) = self.assistant_boundaries.remove(id) {
+            let position = (id.generation, previous);
             if let Some(old) = self.segments.remove(&position) {
                 let preceding = self.segment_before(position);
                 let segment = self.segments.entry(preceding).or_default();
@@ -158,8 +166,6 @@ impl ProcessGroups {
                 segment.members.extend(old.members);
             }
         }
-        self.assistant_boundaries.insert(id.clone(), meta.sequence);
-        self.cut(meta, Boundary::VisibleRow);
     }
 
     pub(super) fn cut(&mut self, meta: &EventMeta, boundary: Boundary) {

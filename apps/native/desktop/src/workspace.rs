@@ -78,14 +78,14 @@ impl matou_native_desktop::conversation_wiring::RuntimeSender for crate::runtime
         card: &str,
         action: matou_native_runtime::protocol::ConversationAction,
     ) -> bool {
-        self.send_at(
-            generation,
-            Command::Conversation {
-                card_id: card.into(),
-                action,
-            },
-        )
-        .is_ok()
+        use matou_native_runtime::protocol::{ComposerAction, ConversationAction};
+        let inspect = matches!(action, ConversationAction::Inspect);
+        let send = |action| self.send_at(generation, Command::Conversation {card_id:card.into(),action}).is_ok();
+        let sent = send(action);
+        if sent && inspect {
+            send(ConversationAction::Composer(ComposerAction::Refresh));
+        }
+        sent
     }
 }
 use matou_native_terminal::{Screen, Theme};
@@ -1045,6 +1045,7 @@ struct ConversationSwitchConfirmation {
     card: String,
     nonce: String,
     body: String,
+    input_only: bool,
     cancel: FocusHandle,
     confirm: FocusHandle,
     return_focus: Option<FocusHandle>,
@@ -1411,14 +1412,44 @@ struct LoaderEvent {
 }
 
 impl LoaderEvent {
-    fn from_graph(value: &Value) -> Option<Self> {
+    fn from_graph(value: &Value, claude_history: bool) -> Option<Self> {
         if terminal_surface::session_history_seam::is_compaction(value) {
             return None;
         }
+        let mut kind = value["kind"].as_str()?;
+        let raw = value["text"].as_str()?;
+        let text = if claude_history {
+            use matou_native_runtime::{HistoryText, HistoryTextSource, history_text};
+            let source = match kind {
+                _ if value["isCompactSummary"] == true => {
+                    kind = "summary";
+                    HistoryTextSource::CompactSummary
+                }
+                "user" => HistoryTextSource::User,
+                "assistant" => HistoryTextSource::Assistant,
+                _ => HistoryTextSource::Envelope,
+            };
+            match history_text(raw, source) {
+                HistoryText::Plain(s) if s.trim().is_empty() => return None,
+                HistoryText::Plain(s) => SharedString::new(s.into_owned()),
+                HistoryText::Command { mut line, output } => {
+                    kind = "command";
+                    if !output.is_empty() {
+                        line.push('\n');
+                        line.push_str(&output);
+                    }
+                    SharedString::new(line)
+                }
+                HistoryText::CommandOutput(output) => {
+                    kind = "command-output";
+                    SharedString::new(output)
+                }
+            }
+        } else { SharedString::new(raw) };
         Some(Self {
             index: value["index"].as_u64()?.try_into().ok()?,
-            kind: value["kind"].as_str()?.into(),
-            text: SharedString::new(value["text"].as_str()?),
+            kind: kind.into(),
+            text,
             tool_name: value["toolName"].as_str().map(str::to_owned),
             local_match: Cell::new(None),
         })
@@ -5844,16 +5875,7 @@ impl Workspace {
             settings.configure_agent_readiness(self.agent_readiness.clone());
             settings.configure_data_root(self.data_root.clone());
             if let Some(id) = self.active_level_focus() {
-                let title = self
-                    .graph_node(id)
-                    .and_then(|node| node["title"].as_str())
-                    .unwrap_or(id);
-                settings.configure_conversation_mode(
-                    id.to_owned(),
-                    title.to_owned(),
-                    self.conversation.mode(id),
-                    self.conversation_provider(id).is_some(),
-                );
+                self.configure_card_setting(&mut settings, id, cx);
             }
             settings
         });
@@ -6431,6 +6453,7 @@ impl Workspace {
         self.sync_terminal_input(window, cx);
         let focus = self
             .active_level_focus()
+            .filter(|id| !self.wiring.is_detached(id))
             .and_then(|id| {
                 self.conversation_view(id)
                     .map(|view| view.read(cx).focus())
@@ -8750,9 +8773,9 @@ impl Workspace {
                                 self.present_conversation_mode(&card_id, mode, window, cx);
                             }
                         }
-                        ConversationUpdate::SwitchConfirmation { nonce, mode, reason: SwitchError::NeedsConfirmation { pending, .. } } => {
+                        ConversationUpdate::SwitchConfirmation { nonce, mode, reason: SwitchError::NeedsConfirmation { pending, running } } => {
                             self.conversation.switch_status.remove(&card_id);
-                            self.confirm_conversation_switch(card_id.clone(), nonce, mode, pending, window, cx);
+                            self.confirm_conversation_switch(card_id.clone(), nonce, mode, pending, running, window, cx);
                         }
                         ConversationUpdate::SwitchStarted => {
                             if self.conversation_switch_confirmation.as_ref().is_some_and(|prompt| prompt.card == card_id) {
@@ -8760,7 +8783,7 @@ impl Workspace {
                             }
                             self.conversation.switch_status.insert(card_id.clone(), SwitchStatus::InProgress);
                             self.conversation.apply(&card_id, ConversationUpdate::SwitchStarted, cx);
-                            if self.active_level_focus() == Some(card_id.as_str()) {
+                            if self.settings_for_card(&card_id, cx) {
                                 self.close_settings(window, cx);
                             }
                             self.sync_terminal_input(window, cx);
@@ -8777,7 +8800,7 @@ impl Workspace {
                         }
                         ConversationUpdate::SwitchFailed(error) => {
                             self.conversation.terminal_frames_pending.remove(&card_id);
-                            self.conversation.reject_mode_change(&card_id);
+                            self.cancel_mode_request(&card_id, cx);
                             let engine = match &error {
                                 SwitchError::StopUnconfirmed => Some(ConversationEngine::StopUnconfirmed),
                                 SwitchError::RecoveryFailed { .. } => Some(ConversationEngine::RecoveryFailed),
@@ -8795,7 +8818,8 @@ impl Workspace {
                             }
                             self.sync_terminal_input(window, cx);
                         }
-                        update @ ConversationUpdate::State(
+                        update @ ConversationUpdate::Restore(_)
+                        | update @ ConversationUpdate::State(
                             ConversationEngine::Ready { .. }
                             | ConversationEngine::RecoveryFailed
                             | ConversationEngine::StopUnconfirmed
@@ -8807,6 +8831,12 @@ impl Workspace {
                             self.restoring_sessions.remove(&card_id);
                             self.first_frame_content.remove(&card_id);
                             self.conversation.apply(&card_id, update, cx);
+                            if let Some((settings, _)) = &self.settings
+                                && self.settings_for_card(&card_id, cx)
+                            {
+                                let waiting = self.waiting_for_decision(&card_id, cx);
+                                settings.update(cx, |s, cx| s.update_pending_decision(&card_id, waiting, cx));
+                            }
                         }
                         ConversationUpdate::Error { code, message }
                             if code == "CONVERSATION_SWITCH_ROLLED_BACK" =>
@@ -8814,7 +8844,7 @@ impl Workspace {
                             self.show_error_toast(message, cx);
                         }
                         ConversationUpdate::Error { ref message, .. }
-                            if self.conversation.reject_mode_change(&card_id)
+                            if self.cancel_mode_request(&card_id, cx)
                                 || self.conversation.visible_view(&card_id).is_none() =>
                         {
                             self.show_error_toast(message.clone(), cx);
@@ -9162,22 +9192,58 @@ impl Workspace {
             Some(SwitchStatus::InProgress | SwitchStatus::BackfillFailed)
         );
         if (requested || finishing)
-            && self.active_level_focus() == Some(card)
+            && (self.active_level_focus() == Some(card) || self.wiring.is_detached(card))
             && self.dialog.is_none()
         {
-            self.close_settings(window, cx);
-            let focus = self.conversation_view(card)
-                .map(|view| view.read(cx).focus())
-                .or_else(|| self.terminals.get(card).map(|terminal| &terminal.read(cx).focus));
-            if let Some(focus) = focus {
-                window.focus(focus);
+            if self.settings_for_card(card, cx) {
+                self.close_settings(window, cx);
+            }
+            if self.wiring.is_detached(card) {
+                self.focus_detached_card(card, cx);
+            } else if let Some(focus) = self.card_content_focus(card, cx) {
+                window.focus(&focus);
             }
         }
         self.sync_terminal_input(window, cx);
     }
 
     fn conversation_provider(&self, id: &str) -> Option<ProviderProfile> {
-        ProviderProfile::for_card_kind(self.graph_node(id)?["currentMode"].as_str()?).ok()
+        ProviderProfile::for_card_kind(self.hud_node(id)?["currentMode"].as_str()?).ok()
+    }
+
+    fn waiting_for_decision(&self, id: &str, cx: &App) -> bool {
+        self.conversation_view(id).is_some_and(|view| view.read(cx).waiting_for_decision())
+    }
+
+    fn configure_card_setting(&self, settings: &mut SettingsShell, id: &str, cx: &App) {
+        let title = self.hud_node(id).and_then(|node| node["title"].as_str()).unwrap_or(id);
+        settings.configure_conversation_mode(
+            id.to_owned(),
+            title.to_owned(),
+            self.conversation.mode(id),
+            self.conversation_provider(id).is_some(),
+            self.conversation.checking_mode(id),
+            self.waiting_for_decision(id, cx),
+        );
+    }
+
+    fn settings_for_card(&self, id: &str, cx: &App) -> bool {
+        self.settings.as_ref().is_some_and(|(shell, _)| {
+            shell.read(cx).conversation_card() == Some(id)
+        })
+    }
+
+    fn open_card_settings(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            self.toggle_settings(window, cx);
+        }
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                self.configure_card_setting(settings, id, cx);
+                settings.select_page(SettingsPage::SessionCards, window, cx);
+                cx.notify();
+            });
+        }
     }
 
     fn mount_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -9192,6 +9258,7 @@ impl Workspace {
             cx,
         );
         let parent = cx.weak_entity();
+        let main = self.main_theme_window;
         surface.update(cx, |view, _| {
             let workspace = parent.clone();
             let card_id = id.to_owned();
@@ -9200,39 +9267,49 @@ impl Workspace {
                     this.dispatch_status_action(&card_id, action, window, cx)
                 });
             });
+            let target = id.to_owned();
             view.open_settings = Some(std::rc::Rc::new(move |window, cx| {
-                let _ = parent.update(cx, |this, cx| {
-                    if this.settings.is_none() {
-                        this.toggle_settings(window, cx);
-                    }
-                    if let Some((settings, _)) = &this.settings {
-                        settings.update(cx, |settings, cx| {
-                            settings.select_page(SettingsPage::SessionCards, window, cx);
+                // Settings and their event subscription live in the main window.
+                // A detached request must keep its own card as the mode target.
+                if window.window_handle() == main {
+                    let _ = parent.update(cx, |this, cx| this.open_card_settings(&target, window, cx));
+                    return;
+                }
+                let (parent, target) = (parent.clone(), target.clone());
+                cx.defer(move |cx| {
+                    let _ = main.update(cx, |_, window, cx| {
+                        let _ = parent.update(cx, |this, cx| {
+                            if this.wiring.is_detached(&target) {
+                                this.open_card_settings(&target, window, cx);
+                                window.activate_window();
+                            }
                         });
-                    }
+                    });
                 });
             }));
         });
+    }
+
+    fn cancel_mode_request(&mut self, card: &str, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.conversation.reject_mode_change(card);
+        if cancelled && let Some((settings, _)) = &self.settings {
+            settings.update(cx, |s, cx| s.checking_conversation_mode(card, false, cx));
+        }
+        cancelled
     }
 
     fn set_conversation_mode(
         &mut self,
         id: &str,
         mode: ConversationMode,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_read_only() || self.active_level_focus() != Some(id) || self.settings.is_none() {
-            return;
-        }
-        if mode == ConversationMode::Conversation && self.wiring.is_detached(id) {
-            self.show_error_toast(
-                self.locale.text(
-                    "会话界面目前只在主工作台中显示",
-                    "Conversation view is currently available in the main workspace only",
-                ),
-                cx,
-            );
+        if self.is_read_only()
+            || !self.settings_for_card(id, cx)
+            || (self.active_level_focus() != Some(id) && !self.wiring.is_detached(id))
+            || self.hud_node(id).is_none_or(|node| !node["archivedAt"].is_null())
+        {
             return;
         }
         if !self
@@ -9250,6 +9327,11 @@ impl Workspace {
             );
             return;
         }
+        if let Some((settings, _)) = &self.settings {
+            settings.update(cx, |s, cx| s.checking_conversation_mode(id, true, cx));
+        }
+        self.sync_terminal_input(window, cx);
+        cx.notify();
     }
 
     fn confirm_conversation_switch(
@@ -9258,20 +9340,30 @@ impl Workspace {
         nonce: String,
         mode: ConversationMode,
         pending: bool,
+        running: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let locale = self.locale;
-        let mut body = locale.text(
-            "切换会停止当前任务和子任务。已完成的对话会保留。",
-            "Switching stops the current task and its subtasks. Completed messages will be kept.",
-        ).to_owned();
-        if pending {
-            body.push_str(locale.text("正在等待的批准或回答会结束。", " Any pending approval or question will be closed."));
-        }
-        if mode == ConversationMode::Conversation {
-            body.push_str(locale.text("终端里未发送的文字不会保留。", " Unsent terminal input will be lost."));
-        }
+        let input_only = mode == ConversationMode::Conversation && !pending && !running;
+        let body = if input_only {
+            locale.text(
+                "切换会丢弃终端里未发送的文字。会话草稿会保留。",
+                "Any unsent text in the terminal will be lost. Your chat draft will be kept.",
+            ).to_owned()
+        } else {
+            let mut body = locale.text(
+                "切换会停止当前任务和子任务。已完成的对话会保留。",
+                "Switching stops the current task and its subtasks. Completed messages will be kept.",
+            ).to_owned();
+            if pending {
+                body.push_str(locale.text("正在等待的批准或回答会结束。", " Any pending approval or question will be closed."));
+            }
+            if mode == ConversationMode::Conversation {
+                body.push_str(locale.text("终端里未发送的文字不会保留。", " Unsent terminal input will be lost."));
+            }
+            body
+        };
         let cancel = cx.focus_handle().tab_stop(true);
         let confirm = cx.focus_handle().tab_stop(true);
         let return_focus = self.conversation_switch_confirmation.as_ref()
@@ -9279,7 +9371,7 @@ impl Workspace {
             .or_else(|| window.focused(cx));
         window.focus(&cancel);
         self.conversation_switch_confirmation = Some(ConversationSwitchConfirmation {
-            card, nonce, body, cancel, confirm, return_focus,
+            card, nonce, body, input_only, cancel, confirm, return_focus,
         });
     }
 
@@ -9291,11 +9383,14 @@ impl Workspace {
         let action = if confirm {
             ConversationAction::ConfirmSwitch { nonce: prompt.nonce }
         } else {
-            self.conversation.reject_mode_change(&prompt.card);
+            self.cancel_mode_request(&prompt.card, cx);
+            if prompt.input_only && self.settings_for_card(&prompt.card, cx) {
+                self.close_settings(window, cx);
+            }
             ConversationAction::CancelSwitch { nonce: prompt.nonce }
         };
         if !self.conversation.send_switch_action(&self.commands, self.runtime_generation, &prompt.card, action) {
-            self.conversation.reject_mode_change(&prompt.card);
+            self.cancel_mode_request(&prompt.card, cx);
             self.show_error_toast(self.locale.text(
                 "没能提交切换请求，请稍后重试。", "Couldn't request the switch. Try again.",
             ), cx);
@@ -9306,14 +9401,22 @@ impl Workspace {
     fn render_conversation_switch_confirmation(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let prompt = self.conversation_switch_confirmation.as_ref()?;
         let skin = self.skin().as_ref();
+        let (title, back, action) = if prompt.input_only {
+            (self.locale.text("放弃终端输入？", "Discard terminal input?"),
+             self.locale.text("返回终端", "Back to terminal"),
+             self.locale.text("放弃输入并切换", "Discard and switch"))
+        } else {
+            (self.locale.text("切换会话界面", "Switch conversation view"),
+             self.locale.text("取消", "Cancel"), self.locale.text("停止并切换", "Stop and switch"))
+        };
         let cancel = self.button(
-            tabs_ui::dialog_button("conversation-switch-cancel", self.locale.text("取消", "Cancel"), false, false, skin),
+            tabs_ui::dialog_button("conversation-switch-cancel", back, prompt.input_only, false, skin),
             &prompt.cancel,
             |this, window, cx| this.resolve_conversation_switch(false, window, cx),
             cx,
         );
         let confirm = self.button(
-            tabs_ui::dialog_button("conversation-switch-confirm", self.locale.text("停止并切换", "Stop and switch"), true, false, skin),
+            tabs_ui::dialog_button("conversation-switch-confirm", action, !prompt.input_only, false, skin),
             &prompt.confirm,
             |this, window, cx| this.resolve_conversation_switch(true, window, cx),
             cx,
@@ -9322,10 +9425,7 @@ impl Workspace {
             .occlude()
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(tabs_ui::dialog_panel(f32::from(window.viewport_size().width), skin)
-                .child(tabs_ui::dialog_header().child(tabs_ui::dialog_title(
-                    self.locale.text("切换会话界面", "Switch conversation view"),
-                    skin,
-                )))
+                .child(tabs_ui::dialog_header().child(tabs_ui::dialog_title(title, skin)))
                 .child(tabs_ui::dialog_body(skin).child(ui_text(prompt.body.clone()).pre_line()))
                 .child(tabs_ui::dialog_footer().child(cancel).child(confirm))))
     }
@@ -15562,7 +15662,8 @@ impl Workspace {
             state.first_event = page["startEventIndex"].as_i64();
             state.total_events = page["total"].as_u64().unwrap_or(0) as usize;
             state.has_earlier = page["hasEarlier"] == true;
-            let events = rows.iter().filter_map(LoaderEvent::from_graph);
+            let claude_history = state.history && state.provider == "claude-code";
+            let events = rows.iter().filter_map(|row| LoaderEvent::from_graph(row, claude_history));
             if request.start.is_some() && page["hasLater"] == true {
                 let first = previous_first.unwrap_or_default() as usize;
                 let mut previous: Vec<_> = events.filter(|event| event.index < first).collect();
@@ -15588,6 +15689,11 @@ impl Workspace {
                 }
             }
             if state.history {
+                if claude_history && !state.has_earlier {
+                    // Source indices stay intact for paging. Locally hidden
+                    // wrappers should not count as unread dialogue.
+                    state.total_events = state.events.len();
+                }
                 let had_match = !state.history_matches.is_empty();
                 state.rebuild_history_matches(true);
                 if state.history_matches.is_empty() && request.start.is_none() {
@@ -17213,6 +17319,9 @@ impl Workspace {
                 .terminals
                 .values()
                 .any(|terminal| terminal.read(cx).focus.is_focused(window))
+                // The window interceptor runs before the focused editor. Leave
+                // completion and folder navigation to its open menu.
+                || self.conversation.menu_handles_tab(m.shift, window, cx)
                 || matches!(&self.dialog, Some(TabDialog::Rename { input, .. } | TabDialog::RenameTask { input, .. } | TabDialog::RenameSession { input, .. }) if input.read(cx).focus.is_focused(window) && input.read(cx).composing()))
         {
             return;
@@ -22069,11 +22178,14 @@ impl Workspace {
                     );
                 }
             }
-            if let Some(name) = fields.name.as_deref().filter(|name| !name.is_empty()) {
-                let full_label = fields
-                    .live_hud
-                    .as_ref()
-                    .and_then(|hud| hud.full_model_label())
+            let confirmed = session
+                .filter(|id| self.conversation.mode(id) == ConversationMode::Conversation)
+                .and_then(|id| self.conversation.visible_view(id))
+                .and_then(|view| view.read(cx).confirmed_model())
+                .filter(|name| !name.is_empty());
+            if let Some(name) = confirmed.or(fields.name.as_deref()).filter(|name| !name.is_empty()) {
+                let full_label = confirmed.map(|s| SharedString::from(s.to_owned()))
+                    .or_else(|| fields.live_hud.as_ref().and_then(|hud| hud.full_model_label()))
                     .or_else(|| fields.codex.as_ref().and_then(|hud| hud.full_model_label()))
                     .or_else(|| {
                         (!fields.is_shell)
@@ -23969,26 +24081,9 @@ impl Render for Workspace {
                 (header_loading, body_loading)
             };
             if let Some(view) = &conversation {
-                let blocked = self.environment_unavailable(id)
-                    || self.storage_fault_feedback.contains_key(id);
-                let backfill = matches!(
-                    self.conversation.switch_status.get(id),
-                    Some(SwitchStatus::BackfillFailed)
+                self.configure_conversation_status(
+                    id, view, status, self.carousel_has_overlay(window), window, cx,
                 );
-                let covered = self.carousel_has_overlay(window);
-                view.update(cx, |view, cx| {
-                    view.configure_status_strip(
-                        self.locale,
-                        self.read_only.is_some(),
-                        blocked,
-                        backfill,
-                        status,
-                        cx,
-                    );
-                    if covered {
-                        view.dismiss_status_menu(window, cx);
-                    }
-                });
             }
             let card = if !compact
                 && !conversation_active
@@ -26993,6 +27088,9 @@ fn loader_event_label(
 ) -> SharedString {
     match kind {
         "user" => locale.text("你", "You").into(),
+        "summary" => locale.text("压缩摘要", "Compaction summary").into(),
+        "command" => locale.text("指令", "Command").into(),
+        "command-output" => locale.text("指令输出", "Command output").into(),
         "assistant" => assistant.into(),
         "tool" => tool_name.filter(|name| !name.is_empty()).map_or_else(
             || locale.text("工具", "Tool").into(),
@@ -27013,6 +27111,24 @@ fn workspace_file_manager_label(locale: InterfaceLocale, is_macos: bool) -> &'st
 #[cfg(test)]
 mod workspace_menu_tests {
     use super::{InterfaceLocale, workspace_file_manager_label};
+
+    #[test]
+    fn claude_history_labels_commands_and_searches_only_the_visible_summary() {
+        use super::LoaderEvent;
+        use serde_json::json;
+
+        let summary = "This session is being continued from a previous conversation.\nSummary:\n北京时间\n\nIf you need specific details from before compaction, read private.";
+        let row = json!({"index":17, "kind":"user", "text":summary, "isCompactSummary":true});
+        let parsed = LoaderEvent::from_graph(&row, true).unwrap();
+        assert_eq!((parsed.index, parsed.kind.as_str(), parsed.text.as_ref()), (17, "summary", "北京时间"));
+        assert!(!parsed.matches_preview_query("private", 1));
+        assert_eq!(LoaderEvent::from_graph(&row, false).unwrap().text.as_ref(), summary);
+        let command = json!({"index":19, "kind":"user", "text":"<command-name>/compact</command-name><command-args>保留时间</command-args>"});
+        let parsed = LoaderEvent::from_graph(&command, true).unwrap();
+        assert_eq!((parsed.kind.as_str(), parsed.text.as_ref()), ("command", "/compact 保留时间"));
+        let synthetic = json!({"index":18,"kind":"user","text":"<local-command-caveat>private</local-command-caveat>"});
+        assert!(LoaderEvent::from_graph(&synthetic, true).is_none());
+    }
 
     #[test]
     fn file_manager_label_matches_platform_and_locale() {
@@ -28669,7 +28785,7 @@ mod fork_surface_tests {
                 .into_iter()
                 .enumerate()
                 .map(|(index, (kind, text))| {
-                    LoaderEvent::from_graph(&json!({"index": index, "kind": kind, "text": text}))
+                    LoaderEvent::from_graph(&json!({"index": index, "kind": kind, "text": text}), false)
                         .unwrap()
                 })
                 .collect();
@@ -29538,29 +29654,132 @@ mod conversation_workspace_tests {
         let rows = [
             "conversation-timeline-row-1",
             "conversation-timeline-row-2",
-            "conversation-timeline-row-3",
+            "conversation-process-head-3",
         ];
-        let before = rows.map(|row| visual.debug_bounds(row));
+        let inspect = |app: &mut TestAppContext| {
+            use matou_native_runtime::conversation::TimelineKind;
+
+            host.update(app, |workspace, _, cx| {
+                let view = workspace.conversation_view(card).unwrap().read(cx);
+                let timeline = view.timeline();
+                let read = &timeline.items()[2];
+                assert!(matches!(&read.kind, TimelineKind::Tool { tool_id, .. } if tool_id == "read"));
+                let group = timeline.process_group_for(&read.id).expect("read process group");
+                assert_eq!(group.id.anchor_sequence, 3);
+                assert_eq!(group.members.len(), 1);
+                assert_eq!(group.members[0].item_id, read.id);
+                (timeline.items().len(), view.timeline_viewport())
+            })
+            .unwrap()
+        };
+        let (count, before_viewport) = inspect(&mut app);
+        assert_eq!(count, 3);
+        let before = rows.map(|key| {
+            let row = visual.debug_bounds(key).unwrap_or_else(|| panic!("missing {key} before approval"));
+            assert!(row.intersects(&before_viewport), "{key}: {row:?} outside {before_viewport:?}");
+            row
+        });
         deliver(&mut app, host, card, [(5, approval("one"))]);
         visual.update(|window, cx| window.draw(cx).clear());
-        let (count, viewport) = host
-            .update(&mut app, |workspace, _, cx| {
-                let view = workspace.conversation_view(card).unwrap().read(cx);
-                (view.timeline().items().len(), view.timeline_viewport())
-            })
-            .unwrap();
+        let (count, viewport) = inspect(&mut app);
         assert_eq!(count, 4);
         let pinned = visual
             .debug_bounds("conversation-pinned-one")
             .expect("pinned approval");
         for (key, before_approval) in rows.into_iter().zip(before) {
             let row = visual.debug_bounds(key);
+            eprintln!("{key} before={before_approval:?} after={row:?} before_viewport={before_viewport:?} viewport={viewport:?} approval={pinned:?}");
             assert!(
                 row.is_some_and(|row| row.intersects(&viewport) && row.bottom() <= pinned.top()),
                 "Timeline row {key} missing above the approval. Before={before_approval:?}, after={row:?}, viewport={viewport:?}, approval={pinned:?}"
             );
         }
         assert!(visual.debug_bounds("conversation-other-requests").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn conversation_detach_moves_the_editor_and_pending_request_without_restarting() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let card = "conversation-detach";
+        let mut app = TestAppContext::single();
+        let (host, drain) = open(&mut app, &root, card);
+        confirm_mode(&mut app, host, card, ConversationMode::Conversation);
+        deliver(&mut app, host, card, [(1, approval("preserve"))]);
+        let (editor, child) = host.update(&mut app, |workspace, window, cx| {
+            let project = HierarchyWorkspace {
+                id: "detached-test".into(), name: "测试".into(), root_directory: "/".into(),
+                path_identity: None, task_order: vec!["task".into()], is_default: false,
+                is_pinned: false, pin_sort_key: String::new(), last_opened_at: 0,
+                archived_at: None, created_at: 0, updated_at: 0, version: 1,
+            };
+            workspace.hierarchy.as_mut().unwrap().workspace = Some(project.clone());
+            workspace.apply_workspaces(vec![project], cx);
+            let editor = workspace.conversation_view(card).unwrap().clone();
+            editor.update(cx, |view, cx| {
+                view.input.draft.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "未提交", window, cx);
+                });
+            });
+            drain();
+            workspace.detach_card_for_probe(card, window, cx);
+            assert!(workspace.wiring.is_detached(card));
+            let child = cx.windows().into_iter()
+                .find(|handle| workspace.detached_session_for_window(*handle) == Some(card))
+                .expect("one child window for the same card");
+            (editor, child)
+        }).unwrap();
+        let mut secondary = VisualTestContext::from_window(child, &app);
+        secondary.update(|window, cx| {
+            window.draw(cx).clear();
+            assert!(editor.read(cx).focus().is_focused(window));
+        });
+        assert!(secondary.debug_bounds("conversation-pinned-preserve").is_some());
+        secondary.simulate_keystrokes("x");
+        // The main window no longer has this card selected. Its settings
+        // must be owned by the main window and still address the child.
+        host.update(&mut app, |workspace, window, cx| {
+            let mut other = workspace.graph["nodes"][0].clone();
+            other["sessionId"] = json!("main-card");
+            workspace.graph["nodes"].as_array_mut().unwrap().push(other);
+            workspace.focused = Some("main-card".into());
+            workspace.refresh_terminals(window, cx);
+            workspace.session_frames.insert("main-card".into());
+            workspace.first_frame_content.insert("main-card".into());
+            workspace.recovery.insert("main-card".into(), RecoveryState::Ready);
+            workspace.refresh_level(cx);
+            assert_eq!(workspace.active_level_focus(), Some("main-card"));
+        }).unwrap();
+        secondary.update(|window, cx| {
+            let open = editor.read(cx).open_settings.clone().unwrap();
+            open(window, cx);
+        });
+        host.update(&mut app, |workspace, window, cx| {
+            assert!(workspace.settings_for_card(card, cx));
+            assert_eq!(workspace.settings.as_ref().unwrap().0.read(cx).page(), SettingsPage::SessionCards);
+            workspace.set_conversation_mode("main-card", ConversationMode::Terminal, window, cx);
+            assert!(!drain().iter().any(|cmd| matches!(cmd,
+                Command::Conversation { action: ConversationAction::SetMode { .. }, .. }
+            )));
+            workspace.set_conversation_mode(card, ConversationMode::Terminal, window, cx);
+            assert!(drain().iter().any(|cmd| matches!(cmd,
+                Command::Conversation { card_id, action: ConversationAction::SetMode { mode: ConversationMode::Terminal } }
+                    if card_id == card
+            )));
+            workspace.cancel_mode_request(card, cx);
+            workspace.close_settings(window, cx);
+            workspace.focused = Some(card.to_owned());
+            workspace.return_detached_card(card, window, cx);
+            assert!(!workspace.wiring.is_detached(card));
+            assert_eq!(workspace.conversation_view(card), Some(&editor));
+            assert_eq!(editor.read(cx).input.draft.read(cx).text, "未提交x");
+            assert!(editor.read(cx).focus().is_focused(window));
+        }).unwrap();
+        let mut main = VisualTestContext::from_window(host.into(), &app);
+        main.update(|window, cx| window.draw(cx).clear());
+        assert!(main.debug_bounds("conversation-pinned-preserve").is_some());
+        assert!(!drain().iter().any(|cmd| matches!(cmd,
+            Command::Conversation { action: ConversationAction::SetMode { .. }, .. }
+        )));
     }
 
     #[::core::prelude::v1::test]
@@ -29730,10 +29949,7 @@ mod conversation_workspace_tests {
                 .iter()
                 .find(|item| item.action == crate::card_context_menu::CardMenuAction::OpenDetached)
                 .unwrap();
-            assert_eq!(
-                detach.disabled_reason.as_deref(),
-                view.conversation_detach_notice(&card)
-            );
+            assert_eq!(detach.disabled_reason, None);
             let conversation = view.conversation_view(&card).unwrap();
             assert!(conversation.read(cx).focus().is_focused(window));
             conversation.update(cx, |view, cx| {
@@ -29775,6 +29991,7 @@ mod conversation_workspace_tests {
         host.update(&mut app, |view, _, cx| {
             view.conversation.apply(&card, ConversationUpdate::Draft(
                 matou_native_runtime::protocol::ConversationDraft {
+                    view: Default::default(),
                     text: "还没有发送的草稿".into(),
                     generation: "restored".into(),
                     version: 1,

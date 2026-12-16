@@ -228,6 +228,7 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
         cancel_supported: true,
         request_id: "report-form".into(),
         questions: vec![Question {
+            header: None,
             id: "scope".into(),
             prompt: "报告写哪些内容？".into(),
             options: vec![],
@@ -408,6 +409,9 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
         _ => None,
     })?;
     fixture.action(ConversationAction::EditDraft {
+        view: Default::default(),
+        request_id: None,
+        edits: None,
         generation: draft.generation,
         version: draft.version,
         text: "继续生成报告".into(),
@@ -421,10 +425,11 @@ fn reports_retain_original_constraints_across_compaction_reconnect_and_two_mode_
         ConversationUpdate::DraftEdited {
             draft,
             accepted: true,
+            ..
         } => Some(draft),
         _ => None,
     })?;
-    fixture.action(ConversationAction::SubmitDraft {
+    fixture.action(ConversationAction::SubmitDraft { operation: None,
         generation,
         version,
     });
@@ -657,9 +662,12 @@ fn check_dsh_restore(cases: &[(bool, &[&str], Option<&str>)]) -> Result<()> {
 
         fixture.action(ConversationAction::Inspect);
         let binding = fixture.next(|update| match update {
-            ConversationUpdate::HistoryBinding(binding) => Some(binding),
+            ConversationUpdate::HistoryBinding(binding) => Some(Ok(binding)),
+            ConversationUpdate::Error { code, message } => {
+                Some(Err(anyhow::anyhow!("restore failed before history binding {code}: {message}")))
+            }
             _ => None,
-        })?;
+        })??;
         fixture.next(|update| match update {
             ConversationUpdate::State(EngineState::Ready { .. }) => Some(Ok(())),
             ConversationUpdate::Error { code, message } => {
@@ -724,6 +732,9 @@ fn check_dsh_restore(cases: &[(bool, &[&str], Option<&str>)]) -> Result<()> {
                 _ => None,
             })?;
             fixture.action(ConversationAction::EditDraft {
+                view: Default::default(),
+                request_id: None,
+                edits: None,
                 generation: draft.generation.clone(),
                 version: draft.version,
                 text: "continue after restore".into(),
@@ -733,10 +744,11 @@ fn check_dsh_restore(cases: &[(bool, &[&str], Option<&str>)]) -> Result<()> {
                 ConversationUpdate::DraftEdited {
                     draft,
                     accepted: true,
+                    ..
                 } => Some(draft),
                 _ => None,
             })?;
-            fixture.action(ConversationAction::SubmitDraft {
+            fixture.action(ConversationAction::SubmitDraft { operation: None,
                 generation: edited.generation,
                 version: edited.version,
             });

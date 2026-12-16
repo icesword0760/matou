@@ -1,9 +1,10 @@
+use super::super::session_process::SessionProcess;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread,
     time::Duration,
@@ -18,6 +19,7 @@ const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct WriteJob {
     line: String,
+    guard: Option<Box<dyn Fn() -> bool + Send>>,
     receipt: SyncSender<io::Result<()>>,
 }
 
@@ -30,7 +32,7 @@ pub struct ClaudeLaunch {
 }
 
 pub(super) struct ClaudeProcess {
-    child: Child,
+    process: SessionProcess,
     stdin: SyncSender<WriteJob>,
     stdout: Receiver<io::Result<Vec<u8>>>,
 }
@@ -48,7 +50,7 @@ impl ClaudeProcess {
         }
         // Opt into the same session state markers as the fixed SDK.
         command.env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
-        let mut child = command
+        command
             .args(&launch.args)
             .args([
                 "--input-format",
@@ -67,13 +69,12 @@ impl ClaudeProcess {
             .envs(&launch.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        let mut process = SessionProcess::spawn(&mut command)
             .map_err(|error| adapter_error("spawn_failed", error.to_string(), true))?;
 
-        let pipes = child.stdin.take().zip(child.stdout.take());
+        let pipes = process.child.stdin.take().zip(process.child.stdout.take());
         let Some((stdin, stdout)) = pipes else {
-            let _ = terminate(&mut child);
             return Err(adapter_error(
                 "pipe_open_failed",
                 "Claude stdio unavailable",
@@ -85,7 +86,6 @@ impl ClaudeProcess {
             .name("matou-claude-stdout".into())
             .spawn(move || read_stdout(stdout, tx))
         {
-            let _ = terminate(&mut child);
             return Err(adapter_error("pipe_open_failed", error.to_string(), true));
         }
         let (stdin_tx, jobs) = mpsc::sync_channel(PIPE_QUEUE);
@@ -93,18 +93,21 @@ impl ClaudeProcess {
             .name("matou-claude-stdin".into())
             .spawn(move || write_stdin(stdin, jobs))
         {
-            let _ = terminate(&mut child);
             return Err(adapter_error("pipe_open_failed", error.to_string(), true));
         }
         Ok(Self {
-            child,
+            process,
             stdin: stdin_tx,
             stdout: stdout_rx,
         })
     }
 
     pub(super) fn write(&mut self, frame: &ClaudeOutbound) -> Result<(), AdapterError> {
-        self.queue_write(frame)?
+        Self::wait_for_write(self.queue_write(frame)?)
+    }
+
+    pub(super) fn wait_for_write(receipt: Receiver<io::Result<()>>) -> Result<(), AdapterError> {
+        receipt
             .recv_timeout(PIPE_WRITE_TIMEOUT)
             .map_err(|error| adapter_error("pipe_write_failed", error.to_string(), true))?
             .map_err(|error| adapter_error("pipe_write_failed", error.to_string(), true))
@@ -114,12 +117,20 @@ impl ClaudeProcess {
         &mut self,
         frame: &ClaudeOutbound,
     ) -> Result<Receiver<io::Result<()>>, AdapterError> {
+        self.queue_guarded(frame, None)
+    }
+
+    pub(super) fn queue_guarded(
+        &mut self,
+        frame: &ClaudeOutbound,
+        guard: Option<Box<dyn Fn() -> bool + Send>>,
+    ) -> Result<Receiver<io::Result<()>>, AdapterError> {
         let line = encode_line(frame)
             .map_err(|error| adapter_error("invalid_frame", error.to_string(), false))?;
         let (receipt, response) = mpsc::sync_channel(1);
         self.stdin
-            .try_send(WriteJob { line, receipt })
-            .map_err(|error| adapter_error("pipe_write_failed", error.to_string(), true))?;
+            .try_send(WriteJob { line, guard, receipt })
+            .map_err(|_| adapter_error("write_not_queued", "Claude input was not queued", false))?;
         Ok(response)
     }
 
@@ -128,7 +139,7 @@ impl ClaudeProcess {
             Ok(Ok(line)) => Ok(Some(line)),
             Ok(Err(error)) => Err(adapter_error("pipe_read_failed", error.to_string(), true)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => match self.child.try_wait() {
+            Err(RecvTimeoutError::Disconnected) => match self.process.child.try_wait() {
                 Ok(Some(status)) => Err(adapter_error("process_exited", status.to_string(), true)),
                 Ok(None) => Err(adapter_error(
                     "process_exited",
@@ -141,31 +152,19 @@ impl ClaudeProcess {
     }
 
     pub(super) fn shutdown(&mut self) -> Result<(), AdapterError> {
-        terminate(&mut self.child)
+        self.process
+            .terminate()
             .map_err(|error| adapter_error("stop_unconfirmed", error.to_string(), true))
     }
 }
 
-impl Drop for ClaudeProcess {
-    fn drop(&mut self) {
-        let _ = terminate(&mut self.child);
-    }
-}
-
-fn terminate(child: &mut Child) -> io::Result<()> {
-    if child.try_wait()?.is_none() {
-        if let Err(error) = child.kill() {
-            if child.try_wait()?.is_none() {
-                return Err(error);
-            }
-        }
-        child.wait()?;
-    }
-    Ok(())
-}
-
-fn write_stdin(mut stdin: ChildStdin, jobs: Receiver<WriteJob>) {
+fn write_stdin(mut stdin: impl Write, jobs: Receiver<WriteJob>) {
     for job in jobs {
+        // Large image frames may outlive their grant while encoding or queued.
+        if job.guard.is_some_and(|valid| !valid()) {
+            let _ = job.receipt.send(Err(io::ErrorKind::PermissionDenied.into()));
+            continue;
+        }
         let result = stdin.write_all(job.line.as_bytes());
         let failed = result.is_err();
         let _ = job.receipt.send(result);
@@ -215,4 +214,23 @@ pub(super) fn adapter_error(
         message: message.into(),
         retryable,
     }
+}
+
+#[cfg(test)]
+#[path = "checked_tests.rs"]
+mod checked_tests;
+
+#[test]
+fn direct_flash_revoked_queue_never_reaches_stdin() {
+    let (tx, rx) = mpsc::sync_channel(2);
+    let (receipt, result) = mpsc::sync_channel(2);
+    for (line, valid) in [("image", false), ("next", true)] {
+        tx.send(WriteJob { line: line.into(), guard: Some(Box::new(move || valid)), receipt: receipt.clone() }).unwrap();
+    }
+    drop(tx);
+    let mut out = Vec::new();
+    write_stdin(&mut out, rx);
+    assert_eq!(out, b"next");
+    assert!(result.recv().unwrap().is_err());
+    assert!(result.recv().unwrap().is_ok());
 }

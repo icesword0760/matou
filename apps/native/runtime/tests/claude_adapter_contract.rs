@@ -123,6 +123,7 @@ fn start_waits_for_matching_initialize_then_exposes_catalog_and_identity() {
     let fixture = Fixture::new("normal");
     let mut adapter = fixture.adapter();
     let id = adapter.start(fixture.spec.clone()).unwrap();
+    assert_eq!(adapter.permission_fact(), None, "no mode in initialize");
     assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 4);
     let events = adapter.poll(Duration::ZERO).unwrap();
     assert_eq!(events.len(), 1);
@@ -146,6 +147,8 @@ fn start_waits_for_matching_initialize_then_exposes_catalog_and_identity() {
     });
     assert!(events.iter().any(|item| matches!(&item.event, ConversationEvent::MessageDelta { text, .. } if text == "第一行\n第二行")));
     assert!(events.iter().any(|item| matches!(&item.event, ConversationEvent::MessageDone { text, .. } if text == "第一行\n第二行")));
+    use matou_native_runtime::protocol::{ClaudeMode, PermissionFact};
+    assert_eq!(adapter.permission_fact(), Some(PermissionFact::Claude(ClaudeMode::Default)));
     assert_eq!(adapter.capabilities(), &["interrupt_receipt_v1"]);
     assert_eq!(
         fixture.received()[2]["message"]["content"],
@@ -161,6 +164,8 @@ fn resume_reads_the_same_provider_session_id() {
     let events = adapter.poll(Duration::ZERO).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].meta.session_id, RESUME_ID);
+    use matou_native_runtime::protocol::{ClaudeMode, PermissionFact};
+    assert_eq!(adapter.permission_fact(), Some(PermissionFact::Claude(ClaudeMode::Default)));
     assert_eq!(adapter.capabilities(), &["interrupt_receipt_v1"]);
     assert_eq!(fixture.received()[0]["args"][9], "--resume");
     assert_eq!(fixture.received()[0]["args"][10], RESUME_ID);
@@ -233,8 +238,10 @@ fn process_exit_is_an_adapter_error_before_or_after_ready() {
     let fixture = Fixture::new("exit-after-init");
     let mut adapter = fixture.adapter();
     adapter.start(fixture.spec.clone()).unwrap();
+    assert!(adapter.permission_fact().is_some());
     send(&mut adapter, "exit after input");
     assert_eq!(poll_error(&mut adapter), "process_exited");
+    assert_eq!(adapter.permission_fact(), None);
 }
 
 #[test]
@@ -325,6 +332,7 @@ fn permission_replies_preserve_the_request_and_selected_suggestion() {
         let fixture = Fixture::new("permissions");
         let mut adapter = fixture.adapter();
         let item = requested(&fixture, &mut adapter, case);
+        let mode = adapter.permission_fact().unwrap();
         let ConversationEvent::ApprovalRequested {
             request_id,
             options,
@@ -373,6 +381,7 @@ fn permission_replies_preserve_the_request_and_selected_suggestion() {
                 RequestOutcome::Answered
             },
         );
+        assert_eq!(adapter.permission_fact(), Some(mode));
         assert_eq!(
             replies(&fixture),
             [json!({"type":"control_response","response":{
@@ -949,4 +958,23 @@ fn stopping_expires_pending_responding_and_unconfirmed_but_preserves_answered_re
         registry.state("answered", 3),
         Some(RequestState::Acknowledged)
     );
+}
+
+#[test]
+fn restore_uses_control_reply_without_a_prompt_and_rejects_unknown_id() {
+    let fixture = Fixture::new("restore");
+    let mut adapter = fixture.adapter();
+    adapter.resume(RESUME_ID.into()).unwrap();
+    let facts = adapter.restore_facts().unwrap();
+    assert!(!facts.confirmed);
+    assert_eq!(facts.id, RESUME_ID);
+    assert_eq!(facts.route.as_deref(), Some("managed"));
+    assert_eq!(facts.token_source.as_deref(), Some("project"));
+    use matou_native_runtime::protocol::{ClaudeMode, PermissionFact};
+    assert_eq!(facts.permission, Some(PermissionFact::Claude(ClaudeMode::Plan)));
+    assert_eq!(fixture.received().len(),2);
+    let unknown = Fixture::new("unknown-resume");
+    let mut adapter = unknown.adapter();
+    assert!(adapter.resume(RESUME_ID.into()).is_err());
+    assert!(adapter.restore_facts().is_none());
 }

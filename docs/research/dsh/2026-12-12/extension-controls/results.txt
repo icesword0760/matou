@@ -1,0 +1,42 @@
+v24.13.0 seed B
+resume same root, one write handle; selection events 1 sessions path under isolated home
+native cancel/steer/select unknown; duplicate resume rejected; stale/invalid/idle stop no event
+request 1 1 A unset start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+stop aborted question + approval; idle with both queues retained, no wake
+request 4 1 B high saved
+new prompt woke saved + deferred together; wake still queued
+default stop cleared both queues
+request 5 1 B high idle-steer
+read-only + ask retained; idle approval rejected
+request 6 1 A high race
+request 7 1 A high after-abort
+steer during abort became next turn and woke driver
+route expired: receipt but no user message, turn error, no new stream
+unvalidated select accepts missing model without a request
+reply lost: one local selection A/low, last request A/high, no retry
+disposed; stale R denied
+v24.13.0 seed A
+resume same root, one write handle; selection events 0 sessions path under isolated home
+native cancel/steer/select unknown; duplicate resume rejected; stale/invalid/idle stop no event
+request 1 1 A high start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+stop aborted question + approval; idle with both queues retained, no wake
+request 4 1 B high saved
+new prompt woke saved + deferred together; wake still queued
+default stop cleared both queues
+request 5 1 B high idle-steer
+read-only + ask retained; idle approval rejected
+request 6 1 A high race
+request 7 1 A high after-abort
+steer during abort became next turn and woke driver
+route expired: receipt but no user message, turn error, no new stream
+unvalidated select accepts missing model without a request
+reply lost: one local selection A/low, last request A/high, no retry
+disposed; stale R denied

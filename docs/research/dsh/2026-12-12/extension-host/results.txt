@@ -1,0 +1,27 @@
+Node 24.13.0 DSH 0.2.2-rc.1 Cordis 4.1.0 | compose disabled+insert
+default epoch 1
+ready activation=ready readers=1
+default custom=unknown
+sameAgent=true question=a approval=allowed-once
+release readers=0 disposed=1 opens=1 closes=1 append=end-seed
+default shutdown ok
+local epoch 2
+ready activation=ready readers=1
+local badCard/badId/oldEpoch denied select=B
+sameAgent=true question=a approval=allowed-once
+compact=null promptRoute=B steer=queued stop=aborted idle retained=1
+release readers=0 disposed=1 opens=1 closes=1 append=end-seed
+local shutdown ok
+local epoch 3
+ready activation=ready readers=1
+local badCard/badId/oldEpoch denied select=B
+sameAgent=true question=a approval=allowed-once
+compact=null promptRoute=B steer=queued stop=aborted idle retained=1
+release readers=0 disposed=1 opens=1 closes=1 append=end-seed
+local shutdown ok
+child epoch 4
+ready activation=ready readers=1
+origin=subagent runtimeRoot=true
+child denied
+release readers=0 disposed=1 opens=1 closes=1 append=end-seed
+child shutdown ok

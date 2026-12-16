@@ -18,6 +18,7 @@ pub enum ConversationStateView {
     StopUnconfirmed,
     SwitchStopUnconfirmed,
     RecoveryFailed,
+    RestoreUnverified,
     SwitchRecoveryFailed,
     BackfillFailed,
     ProviderRestoring,
@@ -169,7 +170,13 @@ impl ConversationStateView {
             ),
             Self::RecoveryFailed => (
                 l.text("会话恢复失败", "Recovery failed"),
-                l.text("草稿和已收到的对话仍可查看。", "Your draft and received messages are still available."),
+                l.text("可重试恢复，或查看可用的历史记录。", "Retry recovery or check for available history."),
+                &[RetryRecovery, History],
+                Failure,
+            ),
+            Self::RestoreUnverified => (
+                l.text("账号或权限未核实", "Access unverified"),
+                l.text("恢复已暂停，草稿已保留。重试会重新核实原会话的账号、权限和模型。", "Recovery paused. Your draft was kept. Retry to verify the original account, permissions and model."),
                 &[RetryRecovery, History],
                 Failure,
             ),

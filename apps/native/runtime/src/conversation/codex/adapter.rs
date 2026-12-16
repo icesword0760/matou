@@ -5,10 +5,11 @@ use std::{
 
 use serde_json::{Value, json};
 
+use super::super::history::{ReplaySource, ResumeHistory};
 use super::super::{
-    Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, ProviderId, QuestionAnswer, RequestOutcome, SendDestination, SendInput, SendIntent,
-    SendReceipt, StartSpec,
+    Adapter, AdapterError, ApprovalDecision, CheckedAction, CheckedOperation, CommandDescriptor,
+    ConversationEvent, DispatchAck, EventEnvelope, EventMeta, ProviderId, QuestionAnswer,
+    RequestOutcome, SendDestination, SendInput, SendIntent, SendReceipt, StartSpec,
 };
 use super::{
     CodexLaunch, DELIVERY_UNKNOWN,
@@ -23,22 +24,72 @@ const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 64;
 const MAX_UNMAPPED_FRAMES: usize = 64;
 
+#[cfg(test)]
+#[path = "checked_tests.rs"]
+mod checked_tests;
+
+#[path = "models.rs"]
+mod models;
+pub use models::AccountCandidate;
+
+mod local_skill;
+mod skill_catalog;
+mod approval;
+mod goals;
+mod images;
+mod managed;
+pub use managed::PathDestination;
+pub(crate) use managed::{ManagedCodex, Terminal};
+
+struct Skill {
+    command: CommandDescriptor,
+    scope: String,
+    path: String,
+    fingerprint: Option<local_skill::Version>,
+    // Fresh opaque ticket per announcement. Never expose the fingerprint or path.
+    locked_version: Option<String>,
+}
+
 pub struct CodexAdapter {
+    managed: Option<managed::Connection>,
+    replay: Option<std::sync::mpsc::SyncSender<ResumeHistory>>,
     launch: CodexLaunch,
     spec: StartSpec,
+    shutdown_signal: crate::conversation::ShutdownSignal,
     startup_timeout: Duration,
     control_timeout: Duration,
+    path_deadline: Option<Instant>,
     process: Option<AppServer>,
     next_rpc: i64,
     session_id: Option<String>,
     generation: Option<u64>,
     start_unconfirmed: bool,
+    sandbox_probe: Option<RequestId>,
+    sandbox_ready: bool,
+    plan_probe: Option<RequestId>,
+    plan_presets: bool,
+    goals: goals::Goals,
+    image_echo: Option<images::Echo>,
     sequence: u64,
     initialization: Option<Value>,
     model: Option<String>,
+    reservation: Option<crate::conversation::restore::RestoreFacts>,
     permissions: PermissionSettings,
-    commands: Vec<CommandDescriptor>,
+    approval: approval::Exchange,
+    skill_session: bool,
+    verifier: skill_catalog::Verifier,
+    unknown_skill_deadline: Option<Instant>,
+    skills: Vec<Skill>,
+    skill_lease: Option<(Option<String>, local_skill::Lease)>,
+    skills_changed: bool,
+    facts: Option<crate::conversation::restore::RestoreFacts>,
+    permission: Option<crate::protocol::PermissionFact>,
+    discovery: Option<std::sync::Arc<crate::protocol::Discovery>>,
+    skill_request: Option<(RequestId, Instant)>,
+    dirty_skills: bool,
+    followed_change: bool,
     models: Vec<String>,
+    settings: models::Settings,
     buffered: VecDeque<CodexInbound>,
     events: Vec<EventEnvelope>,
     stream: Stream,
@@ -62,21 +113,45 @@ impl CodexAdapter {
 
     pub fn new(launch: CodexLaunch, spec: StartSpec) -> Self {
         Self {
+            managed: None,
+            replay: None,
             launch,
             spec,
+            shutdown_signal: Default::default(),
             startup_timeout: Duration::from_secs(10),
             control_timeout: Duration::from_secs(2),
+            path_deadline: None,
             process: None,
             next_rpc: 0,
             session_id: None,
             generation: None,
             start_unconfirmed: false,
+            sandbox_probe: None,
+            plan_probe: None,
+            plan_presets: false,
+            sandbox_ready: !cfg!(windows),
+            goals: goals::Goals::default(),
+            image_echo: None,
             sequence: 0,
             initialization: None,
             model: None,
+            reservation: None,
             permissions: PermissionSettings::default(),
-            commands: Vec::new(),
+            approval: Default::default(),
+            skill_session: false,
+            verifier: Default::default(),
+            unknown_skill_deadline: None,
+            skills: Vec::new(),
+            skill_lease: None,
+            skills_changed: false,
+            facts: None,
+            permission: None,
+            discovery: None,
+            skill_request: None,
+            dirty_skills: false,
+            followed_change: false,
             models: Vec::new(),
+            settings: models::Settings::default(),
             buffered: VecDeque::new(),
             events: Vec::new(),
             stream: Stream::default(),
@@ -129,14 +204,42 @@ impl CodexAdapter {
         };
         self.next_rpc = 0;
         self.sequence = 0;
-        self.process = Some(AppServer::spawn(&self.launch, &self.spec.cwd)?);
+        self.process = Some(self.open_client(expected)?);
         match self.handshake(expected) {
             Ok((thread_id, history)) => {
                 self.session_id = Some(thread_id.clone());
                 self.generation = Some(generation);
-                self.emit(ConversationEvent::Ready);
+                if let Some(facts) = self.reservation.take()
+                    && let Err(error) = self.restore_reserved_plan(facts)
+                {
+                    self.shutdown()?;
+                    return Err(error);
+                }
+                if expected.is_some() && let Err(error) = self.verify_attach() {
+                    self.shutdown()?;
+                    return Err(error);
+                }
+                let ready = self.emit(ConversationEvent::Ready);
+                // The existing worker delivers Ready only after connect returns.
+                // History never enters the live stream or consumes a sequence.
+                if self.managed.is_some() && expected.is_some()
+                    && let (Some(sender), Some(meta)) = (self.replay.take(), ready)
+                {
+                    let _ = sender.try_send((meta, ReplaySource::codex(&history)));
+                }
                 if let Some(event) = self.stream.restore(&history) {
                     self.emit(event);
+                }
+                // Do not hold up the first frame for an optional capability.
+                // A Windows review child cannot request setup interactively.
+                if cfg!(windows) && self.managed.is_some() && self.approval.available() {
+                    self.sandbox_probe = self.request("windowsSandbox/readiness", Value::Null).ok();
+                }
+                if self.managed.is_some() && self.approval.available() {
+                    self.probe_goal(&thread_id);
+                    if !self.plan_presets {
+                        self.plan_probe = self.request("collaborationMode/list", json!({})).ok();
+                    }
                 }
                 Ok(thread_id)
             }
@@ -169,17 +272,8 @@ impl CodexAdapter {
         self.write(&CodexOutbound::Notification {
             method: "initialized".into(),
         })?;
-        let mut params = json!({"cwd": self.cwd()?});
-        if let Some(model) = &self.model {
-            params["model"] = json!(model);
-        }
-        self.permissions.apply(&mut params, false);
-        let method = if let Some(id) = expected {
-            params["threadId"] = json!(id);
-            "thread/resume"
-        } else {
-            "thread/start"
-        };
+        let params = self.thread_params(expected)?;
+        let method = if expected.is_some() { "thread/resume" } else { "thread/start" };
         let mut reply = self.rpc(method, params, self.startup_timeout, "thread_timeout")?;
         let id = reply["thread"]["id"]
             .as_str()
@@ -192,6 +286,19 @@ impl CodexAdapter {
                 false,
             ));
         }
+        self.observe_handshake(id, &reply)?;
+        self.permission = super::settings::permission_fact(&reply, "sandbox");
+        self.facts = Some(crate::conversation::restore::RestoreFacts::codex(id.to_owned(), &reply, self.permission));
+        self.settings.thread_model = reply["model"].as_str().map(str::to_owned);
+        self.settings.provider = reply["modelProvider"]
+            .as_str()
+            .filter(|p| !p.trim().is_empty())
+            .map(str::to_owned);
+        // Explicit same-name path selection has only been demonstrated on this CLI.
+        self.skill_session = local_skill::supported_server(&initialization)
+            && reply["thread"]["cliVersion"] == "0.169.1"
+            && reply["thread"]["cwd"].as_str().is_some_and(|cwd| local_skill::same_path(&self.spec.cwd, cwd));
+        self.approval = approval::Exchange::start(&reply, self.skill_session);
         self.initialization = Some(initialization);
         let id = id.to_owned();
         Ok((id, reply["thread"]["turns"].take()))
@@ -225,14 +332,38 @@ impl CodexAdapter {
         timeout: Duration,
         timeout_code: &str,
     ) -> Result<Value, AdapterError> {
+        let timeout = if let Some(end) = self.path_deadline {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.shutdown_signal.requested() || self.requests.has_pending() {
+                return Err(AdapterError::unsupported("path probe expired"));
+            }
+            timeout.min(remaining)
+        } else { timeout };
         let id = self.request(method, params)?;
+        self.await_response(id, method, timeout, timeout_code)
+    }
+
+    fn await_response(
+        &mut self,
+        id: RequestId,
+        method: &str,
+        timeout: Duration,
+        timeout_code: &str,
+    ) -> Result<Value, AdapterError> {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(failure(timeout_code, method, true));
             }
-            match self.read(remaining)? {
+            let wait = match method {
+                _ if self.path_deadline.is_some() => self.shutdown_signal.wait_slice(remaining)?,
+                "initialize" | "thread/start" | "thread/resume" | "skills/list" | "model/list" => {
+                    self.shutdown_signal.wait_slice(remaining)?
+                }
+                _ => remaining,
+            };
+            match self.read(wait)? {
                 Some(CodexInbound::Response {
                     id: response_id,
                     result,
@@ -252,23 +383,146 @@ impl CodexAdapter {
                     }
                     self.buffered.push_back(frame);
                 }
-                None => return Err(failure(timeout_code, method, true)),
+                None => continue,
             }
         }
     }
 
+    /// A diagnostic notification may be evicted. Keep invalidation observable
+    /// until a fresh snapshot is installed or this connection is closed.
+    pub fn skills_need_refresh(&self) -> bool {
+        self.skills_changed
+    }
+
     pub fn refresh_catalogs(&mut self) -> Result<(), AdapterError> {
+        let result = self.load_catalogs();
+        self.skills_changed = result.is_err();
+        result
+    }
+
+    fn load_catalogs(&mut self) -> Result<(), AdapterError> {
+        self.verifier.cancel();
+        self.skill_request = None;
+        self.discovery = None;
+        self.skills.clear();
         self.thread()?;
         self.drain_available()?;
+        self.settings.invalidate();
+        self.models.clear();
+        let revision = self.settings.account_revision;
+        let ids = self
+            .fetch_models()?
+            .into_iter()
+            .filter(|m| m["hidden"] != true)
+            .map(|m| m["model"].as_str().unwrap().to_owned())
+            .collect();
+        // During this exclusive call, detect changes racing this specific request.
+        self.skills_changed = false;
+        let params = json!({"cwds":[self.cwd()?]});
+        let reply = self.rpc(
+            "skills/list",
+            params,
+            self.control_timeout,
+            "catalog_timeout",
+        )?;
+        if self.skills_changed || revision != self.settings.account_revision {
+            return Err(failure("invalid_catalog", "Catalog changed", false));
+        }
+        // Legacy list_commands only consumes descriptors, never submission tickets.
+        self.skills = self.parse_skills(&reply)?.skills;
+        self.models = ids;
+        Ok(())
+    }
+
+    fn parse_skills(&self, reply: &Value) -> Result<skill_catalog::Batch, AdapterError> {
+        let invalid = || {
+            failure(
+                "invalid_catalog",
+                "Expected current Codex skill catalog",
+                false,
+            )
+        };
+        let mut entries = catalog_entries(reply, "data")?
+            .iter()
+            .filter(|entry| entry["cwd"].as_str().is_some_and(|cwd| {
+                local_skill::same_path(&self.spec.cwd, cwd)
+            }));
+        let entry = entries.next().ok_or_else(invalid)?;
+        if entries.next().is_some() || !catalog_entries(entry, "errors")?.is_empty() {
+            return Err(invalid());
+        }
+        let mut skills = Vec::new();
+        let announced = catalog_entries(entry, "skills")?;
+        if announced.len() > 4096 { return Err(invalid()); }
+        let mut paths = std::collections::HashMap::new();
+        let mut names = std::collections::HashMap::new();
+        for row in announced {
+            *paths.entry(row["path"].as_str()).or_insert(0) += 1;
+            *names.entry((row["name"].as_str(), row["scope"].as_str())).or_insert(0) += 1;
+        }
+        let mut candidates = Vec::new();
+        for skill in announced {
+            if skill.get("userInvocable").is_some_and(|v| v != true)
+                || skill.get("hidden").is_some_and(|v| v != false)
+                || skill.get("user_invocable").is_some_and(|v| v != true) {
+                continue;
+            }
+            if !skill["enabled"].as_bool().ok_or_else(invalid)? {
+                continue;
+            }
+            let name = field(skill, "name")?;
+            let path = field(skill, "path")?;
+            let scope = field(skill, "scope")?;
+            if name.trim().is_empty()
+                || scope.trim().is_empty()
+                || !std::path::Path::new(path).is_absolute()
+            {
+                return Err(invalid());
+            }
+            if self.skill_session && skill["pluginId"].is_null() && matches!(scope, "repo" | "user")
+                && paths[&Some(path)] == 1 && names[&(Some(name), Some(scope))] == 1 {
+                candidates.push(skills.len());
+            }
+            skills.push(Skill {
+                command: CommandDescriptor {
+                    name: name.into(),
+                    description: field(skill, "description")?.into(),
+                },
+                path: path.into(),
+                scope: scope.into(),
+                locked_version: None,
+                fingerprint: None,
+            });
+        }
+        Ok(skill_catalog::Batch {
+            skills,
+            candidates,
+            cwd: self.spec.cwd.clone(),
+            personal: local_skill::personal_root(&self.launch),
+            #[cfg(test)]
+            before_return: None,
+        })
+    }
+
+    fn fetch_models(&mut self) -> Result<Vec<Value>, AdapterError> {
+        self.fetch_provider_models(None)
+    }
+
+    fn fetch_provider_models(&mut self, provider: Option<&str>) -> Result<Vec<Value>, AdapterError> {
         let mut ids = Vec::new();
         let mut cursors = HashSet::new();
         let mut cursor = Value::Null;
         loop {
-            let params = if cursor.is_null() {
+            let mut params = if cursor.is_null() {
                 json!({})
             } else {
                 json!({"cursor":cursor})
             };
+            if let Some(provider) = provider {
+                // The default catalog may be unrelated to the thread's provider.
+                params["modelProvider"] = json!(provider);
+                params["includeHidden"] = json!(true);
+            }
             let page = self.rpc(
                 "model/list",
                 params,
@@ -277,8 +531,10 @@ impl CodexAdapter {
             )?;
             for model in catalog_entries(&page, "data")? {
                 if model["hidden"] != true {
-                    ids.push(field(model, "model")?.to_owned());
+                    field(model, "model")?;
                 }
+                // Settings distinguish explicitly hidden models from absent ones.
+                ids.push(model.clone());
             }
             cursor = page["nextCursor"].clone();
             match cursor.as_str() {
@@ -293,27 +549,7 @@ impl CodexAdapter {
                 }
             }
         }
-        let params = json!({"cwds":[self.cwd()?]});
-        let reply = self.rpc(
-            "skills/list",
-            params,
-            self.control_timeout,
-            "catalog_timeout",
-        )?;
-        let mut commands = Vec::new();
-        for entry in catalog_entries(&reply, "data")? {
-            for skill in catalog_entries(entry, "skills")? {
-                if skill["enabled"] == true {
-                    commands.push(CommandDescriptor {
-                        name: field(skill, "name")?.into(),
-                        description: field(skill, "description")?.into(),
-                    });
-                }
-            }
-        }
-        self.models = ids;
-        self.commands = commands;
-        Ok(())
+        Ok(ids)
     }
 
     pub fn model_ids(&self) -> &[String] {
@@ -326,7 +562,15 @@ impl CodexAdapter {
             .ok_or_else(|| failure("not_running", "Codex thread is not ready", false))
     }
 
-    fn start_turn(&mut self, thread: &str, input: Value) -> Result<SendReceipt, AdapterError> {
+    fn verify_sandbox(&mut self) -> bool {
+        if cfg!(windows) && self.sandbox_ready {
+            self.sandbox_ready = self.rpc("windowsSandbox/readiness", Value::Null,
+                self.control_timeout, "sandbox_timeout").is_ok_and(|r| r["status"] == "ready");
+        }
+        self.sandbox_ready
+    }
+
+    fn start_turn(&mut self, thread: &str, input: Value) -> Result<String, AdapterError> {
         if self.start_unconfirmed {
             return Err(failure(
                 "turn_start_unconfirmed",
@@ -372,13 +616,13 @@ impl CodexAdapter {
         if let Some(event) = self.stream.begin(id) {
             self.emit(event);
         }
-        Ok(SendReceipt {
-            accepted: true,
-            destination: SendDestination::NewTurn,
-        })
+        Ok(id.to_owned())
     }
 
     fn steer_turn(&mut self, thread: &str, input: Value) -> Result<SendReceipt, AdapterError> {
+        if self.stream.reviewing() {
+            return Err(AdapterError::unsupported("steering a review"));
+        }
         let turn =
             self.stream.root.clone().ok_or_else(|| {
                 failure("no_active_turn", "There is no Codex turn to steer", false)
@@ -404,7 +648,22 @@ impl CodexAdapter {
     }
 
     fn interrupt_turn(&mut self, thread: &str, turn: &str) -> Result<(), AdapterError> {
-        let id = self.request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))?;
+        let execution = if self.stream.reviewing() {
+            let snapshot = self.rpc(
+                "thread/read", json!({"threadId":thread, "includeTurns":true}),
+                self.control_timeout, "stop_unconfirmed",
+            )?;
+            if self.stream.completed_turns.contains(turn) {
+                return Ok(());
+            }
+            let live = &snapshot["thread"];
+            let missed = || failure("stop_unconfirmed", "Cannot verify the running review", true);
+            if live["id"] != thread { return Err(missed()); }
+            self.stream.review_execution(turn, live).ok_or_else(missed)?
+        } else {
+            turn.to_owned()
+        };
+        let id = self.request("turn/interrupt", json!({"threadId":thread,"turnId":execution}))?;
         let deadline = Instant::now() + self.control_timeout;
         let mut reason = "Codex did not confirm that the turn ended".to_owned();
         while !self.stream.completed_turns.contains(turn) {
@@ -439,6 +698,71 @@ impl CodexAdapter {
             return Ok(());
         };
         match frame {
+            CodexInbound::Response { id, result, error } if self.plan_probe.as_ref() == Some(&id) => {
+                self.plan_probe = None;
+                self.plan_presets = error.is_none() && result.as_ref().is_some_and(approval::has_plan_presets);
+                return Ok(());
+            }
+            CodexInbound::Response { id, result, error } if self.goals.awaiting(&id) => {
+                self.goals.observe(thread, result.as_ref().filter(|_| error.is_none()).and_then(|v| v.get("goal")));
+                return Ok(());
+            }
+            CodexInbound::Notification { ref method, ref params }
+                if params["threadId"] == thread && self.managed.is_some() && self.approval.available()
+                    && matches!(method.as_str(), "thread/goal/updated" | "thread/goal/cleared") =>
+            {
+                self.goals.observe(thread, if method == "thread/goal/cleared" { Some(&Value::Null) } else { params.get("goal") });
+                return Ok(());
+            }
+            CodexInbound::Response { id, result, error } if self.sandbox_probe.as_ref() == Some(&id) => {
+                self.sandbox_probe = None;
+                self.sandbox_ready = error.is_none() && result.is_some_and(|r| r["status"] == "ready");
+                return Ok(());
+            }
+            CodexInbound::Response { id, result, error }
+                if self.skill_request.as_ref().is_some_and(|(want, _)| want == &id) => {
+                let (_, deadline) = self.skill_request.take().unwrap();
+                if self.verifier.account != Some(self.settings.account_revision) {
+                    self.revoke_skills();
+                }
+                if !self.dirty_skills {
+                    self.followed_change = false;
+                    if error.is_none() && Instant::now() < deadline
+                        && let Some(batch) = result.as_ref().and_then(|v| self.parse_skills(v).ok())
+                    {
+                        self.queue_skills(batch);
+                    } else {
+                        self.discovery = Some(std::sync::Arc::new(crate::protocol::Discovery::Failed));
+                    }
+                }
+                return Ok(());
+            }
+            CodexInbound::Response {
+                id: RequestId::Text(ref id),
+                ..
+            } if id.starts_with("account:") => return Ok(()),
+            CodexInbound::Notification { ref method, .. } if method == "account/updated" => {
+                self.permission = None;
+                self.approval = Default::default();
+                self.settings.account_changed();
+                self.models.clear();
+                self.revoke_skills();
+                return Ok(());
+            }
+            CodexInbound::Notification {
+                ref method,
+                ref params,
+            } if method == "thread/settings/updated" && params["threadId"] == thread => {
+                self.approval = Default::default();
+                self.permission = super::settings::permission_fact(&params["threadSettings"], "sandboxPolicy");
+                self.settings.grant_revision += 1;
+                self.settings.invalidate();
+                return Ok(());
+            }
+            CodexInbound::Notification { ref method, .. } if method == "skills/changed" => {
+                self.revoke_skills();
+                // The bounded queue below is for diagnostics only.
+            }
             CodexInbound::ServerRequest { id, method, params } => {
                 return self.reverse_request(id, method, params);
             }
@@ -455,6 +779,9 @@ impl CodexAdapter {
                     return Ok(());
                 }
                 let events = self.stream.notification(thread, method, params)?;
+                if method == "item/completed" && let Some(echo) = &mut self.image_echo {
+                    echo.observe(params);
+                }
                 let completed = events
                     .as_deref()
                     .unwrap_or_default()
@@ -463,6 +790,15 @@ impl CodexAdapter {
                         ConversationEvent::TurnEnded { turn_id, .. } => Some(turn_id.as_str()),
                         _ => None,
                     });
+                if let Some((id, _)) = &mut self.skill_lease {
+                    if id.is_none() { id.clone_from(&self.stream.root); }
+                    if id.is_some() {
+                        self.unknown_skill_deadline = None;
+                        if completed == id.as_deref() {
+                            self.skill_lease = None;
+                        }
+                    }
+                }
                 let resolutions = if let Some(turn) = completed {
                     self.requests.finish(turn, None)
                 } else if method == "item/completed" {
@@ -597,16 +933,20 @@ impl CodexAdapter {
             .write(frame)
     }
 
-    fn emit(&mut self, event: ConversationEvent) -> Option<EventMeta> {
+    fn live_meta(&self) -> Option<EventMeta> {
         let session_id = self.session_id.as_ref()?;
-        self.sequence += 1;
-        let meta = EventMeta {
+        Some(EventMeta {
             provider: ProviderId::Codex,
             card_id: self.spec.card_id.clone(),
             session_id: session_id.clone(),
             generation: self.generation.unwrap_or(self.spec.generation),
             sequence: self.sequence,
-        };
+        })
+    }
+
+    fn emit(&mut self, event: ConversationEvent) -> Option<EventMeta> {
+        self.sequence += 1;
+        let meta = self.live_meta()?;
         self.events.push(EventEnvelope {
             meta: meta.clone(),
             event,
@@ -614,22 +954,35 @@ impl CodexAdapter {
         Some(meta)
     }
 
-    fn drain_available(&mut self) -> Result<(), AdapterError> {
+    fn drain_available(&mut self) -> Result<bool, AdapterError> {
         for _ in 0..MAX_POLL_FRAMES {
             let frame = match self.buffered.pop_front() {
                 Some(frame) => Some(frame),
                 None => self.read(Duration::ZERO)?,
             };
             let Some(frame) = frame else {
-                break;
+                return Ok(true);
             };
             self.route(frame)?;
         }
-        Ok(())
+        Ok(false)
     }
 }
 
 impl Adapter for CodexAdapter {
+    fn subscribe_resume_history(&mut self) -> Option<std::sync::mpsc::Receiver<ResumeHistory>> {
+        let (sender, inbox) = std::sync::mpsc::sync_channel(1);
+        self.replay = Some(sender);
+        Some(inbox)
+    }
+    fn set_shutdown_signal(&mut self, signal: crate::conversation::ShutdownSignal) {
+        self.shutdown_signal = signal;
+    }
+
+    fn restore_facts(&self) -> Option<crate::conversation::restore::RestoreFacts> {
+        self.facts.clone()
+    }
+
     fn set_generation(&mut self, generation: u64) {
         self.spec.generation = generation;
     }
@@ -670,7 +1023,264 @@ impl Adapter for CodexAdapter {
         if input.intent == SendIntent::SteerCurrent {
             self.steer_turn(&thread, content)
         } else {
-            self.start_turn(&thread, content)
+            self.start_turn(&thread, content).map(|_| SendReceipt {
+                accepted: true,
+                destination: SendDestination::NewTurn,
+            })
+        }
+    }
+
+    fn refresh_model_options(&mut self) -> Result<(), AdapterError> {
+        self.refresh_settings()
+    }
+    fn model_options(&self) -> Option<crate::protocol::ModelOptions> {
+        self.options("model")
+    }
+    fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
+        self.options("effort")
+    }
+    fn model_result(&self, op: &CheckedOperation) -> Option<crate::protocol::OperationOutcome> {
+        if matches!(op.action(), CheckedAction::CodexCompact) {
+            return self.stream.compact_result(op.op_id());
+        }
+        if matches!(op.action(), CheckedAction::SessionGoal { .. }) {
+            return Some(self.goals.result(op));
+        }
+        if matches!(op.action(), CheckedAction::Permission { .. } | CheckedAction::SessionPlan { .. }) {
+            return Some(self.policy_result(op));
+        }
+        Some(self.setting_result(op))
+    }
+
+    fn path_destination(&mut self) -> Option<PathDestination> {
+        self.probe_path_destination()
+    }
+    fn material_scope(&self) -> String {
+        let scope = format!("{}:{}", self.settings.account_revision, self.settings.grant_revision);
+        if self.managed.is_some() && self.approval.available() {
+            format!("codex-approval:{scope}")
+        } else { scope }
+    }
+    fn supports_materials(&self) -> bool {
+        true
+    }
+    fn supports_steer(&self) -> bool {
+        !self.stream.reviewing()
+    }
+    fn review_ready(&self) -> bool {
+        self.sandbox_ready
+    }
+    fn codex_plan_change(&self) -> bool {
+        self.plan_presets && self.managed.is_some() && self.approval.available()
+    }
+    fn codex_goal(&self) -> Option<&crate::protocol::GoalView> {
+        self.goals.view().filter(|v| self.managed.is_some() && self.approval.available()
+            && (self.sandbox_ready || v.phase != crate::protocol::GoalPhase::None))
+    }
+    fn supports_interrupt(&self) -> bool {
+        true
+    }
+    fn supports_compact(&self) -> bool {
+        true
+    }
+    fn take_message_images(&mut self, event: &EventEnvelope) -> Option<crate::protocol::SentImages> {
+        images::take(&mut self.image_echo, event)
+    }
+
+    fn execute_checked(&mut self, op: &CheckedOperation) -> Result<DispatchAck, AdapterError> {
+        const COMPACT: &str = "thread/compact/start";
+        let unsupported = || AdapterError::unsupported("Codex checked target");
+        let live = self.live_meta().ok_or_else(unsupported)?;
+        op.check_connection(&live)?;
+        if self.terminal_error.is_some()
+            || !self.drain_available()?
+            || self.requests.has_pending()
+            || self.start_unconfirmed
+        {
+            return Err(unsupported());
+        }
+        if let CheckedAction::Turn { turn, guidance } = op.action() {
+            if self.stream.root.as_ref() != Some(turn) || op.source() != "turn" {
+                return Err(unsupported());
+            }
+            if let Some(text) = guidance {
+                if text.trim().is_empty() {
+                    return Err(unsupported());
+                }
+                self.steer_turn(
+                    &live.session_id,
+                    json!([{"type":"text","text":text,"text_elements":[]}]),
+                )?;
+            } else {
+                self.interrupt_turn(&live.session_id, turn)?;
+            }
+            return Ok(op.ack(true, Some(turn.clone())));
+        }
+        if let CheckedAction::SessionGoal { choice, objective } = op.action() {
+            return self.change_goal(op, &live, *choice, objective);
+        }
+        if self.stream.root.is_some() {
+            return Err(unsupported());
+        }
+        let unknown = || {
+            failure(
+                DELIVERY_UNKNOWN,
+                "Codex did not confirm the operation",
+                false,
+            )
+        };
+        match op.action() {
+            CheckedAction::Permission { .. } | CheckedAction::SessionPlan { .. } =>
+                self.change_policy(op, &live),
+            CheckedAction::CodexSetting { option, value } => {
+                self.apply_setting(op, &live, option, value)
+            }
+            CheckedAction::NativeMaterials => {
+                let current = op.material_grant_check()?;
+                if let Some(destination) = op.path_destination()
+                    && !destination.verify_before_write(self, op.has_image())
+                {
+                    return Err(unsupported());
+                }
+                op.check_material_scope(&self.material_scope())?;
+                let input = op.material_blocks(&live)?;
+                if op.path_destination().is_some() {
+                    // Local identity checks may have overlapped an account,
+                    // permission, approval or turn notification.
+                    if !self.drain_available()? || self.requests.has_pending()
+                        || self.shutdown_signal.requested() || self.terminal_error.is_some()
+                    {
+                        return Err(unsupported());
+                    }
+                    op.check_material_scope(&self.material_scope())?;
+                }
+                let echo = op.image_positions(&input)
+                    .and_then(|positions| images::Echo::new(live.generation, positions, &input));
+                if !current() { return Err(unsupported()); }
+                self.image_echo = echo;
+                let result = self.start_turn(&live.session_id, input);
+                if let Ok(turn) = &result {
+                    if let Some(echo) = &mut self.image_echo { echo.accept(turn); }
+                } else {
+                    self.image_echo = None;
+                }
+                match result {
+                    Ok(turn) => Ok(op.ack(true, Some(turn))),
+                    Err(e) if e.code == "rpc_rejected" => Err(e),
+                    _ => Err(unknown()),
+                }
+            }
+            CheckedAction::CodexReview(target) => {
+                if !self.verify_sandbox() || self.stream.root.is_some() || self.requests.has_pending()
+                    || self.managed.is_none() || !self.approval.available()
+                    || self.permission_fact().and_then(|p| p.plan_change(ProviderId::Codex)).is_none()
+                    || self.shutdown_signal.requested() || self.skill_lease.is_some()
+                    || self.terminal_error.is_some() || op.source() != self.material_scope()
+                {
+                    return Err(unsupported());
+                }
+                let before = self.stream.turns_started;
+                let reply = self.rpc("review/start", json!({
+                    "threadId":live.session_id, "target":target, "delivery":"inline",
+                }), self.control_timeout, DELIVERY_UNKNOWN);
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(e) if e.code == "rpc_rejected" => return Err(e),
+                    Err(_) => {
+                        self.start_unconfirmed = self.stream.turns_started == before;
+                        return Err(unknown());
+                    }
+                };
+                let Some(id) = reply["turn"]["id"].as_str().filter(|id| {
+                    !id.trim().is_empty() && reply["reviewThreadId"] == live.session_id
+                        && reply["turn"]["status"] == "inProgress"
+                        && (self.stream.turns_started == before && !self.stream.completed_turns.contains(*id)
+                            || self.stream.turns_started == before + 1
+                                && (self.stream.reviewing() && self.stream.root.as_deref() == Some(*id)
+                                    || self.stream.completed_turns.contains(*id)))
+                }) else {
+                    self.start_unconfirmed = self.stream.turns_started == before;
+                    return Err(unknown());
+                };
+                if let Some(event) = self.stream.begin_review(id) {
+                    self.emit(event);
+                }
+                Ok(op.ack(true, Some(id.into())))
+            }
+            CheckedAction::CodexCompact => {
+                op.check_target(&live, COMPACT, &CheckedAction::CodexCompact)?;
+                if !self.stream.has_compactable_history {
+                    return Err(failure("no_history", "No new context to compact", false));
+                }
+                let before = self.stream.turns_started;
+                let id = self
+                    .request(COMPACT, json!({"threadId":live.session_id}))
+                    .map_err(|_| unknown())?;
+                // Only the RPC is correlated. This reply contains no compaction turn ID.
+                let result = self.await_response(
+                    id.clone(),
+                    COMPACT,
+                    self.control_timeout,
+                    DELIVERY_UNKNOWN,
+                );
+                match (id, result) {
+                    (RequestId::Number(id), Ok(value)) if value == json!({}) => {
+                        self.stream.await_compaction(op.op_id(), before);
+                        Ok(op.ack(true, Some(id.to_string())))
+                    }
+                    (_, Err(e)) if e.code == "rpc_rejected" => Err(e),
+                    _ => Err(unknown()),
+                }
+            }
+            CheckedAction::Skill { version, text, .. } => {
+                if self.skill_lease.is_some() || self.verifier.account != Some(self.settings.account_revision) {
+                    return Err(unsupported());
+                }
+                let mut copies = self.skills.iter().filter(|s| s.locked_version.as_ref() == Some(version));
+                let skill = copies.next().ok_or_else(unsupported)?;
+                if copies.next().is_some() { return Err(unsupported()); }
+                let name = &skill.command.name;
+                let mut mentions = text.split_whitespace().filter(|w| crate::conversation::skill_word(w));
+                if mentions.next().and_then(|w| w.strip_prefix('$')) != Some(name.as_str())
+                    || mentions.next().is_some() { return Err(unsupported()); }
+                op.check_target(&live, &skill.scope, &CheckedAction::Skill {
+                    name: name.clone(), version: version.clone(), text: text.clone(),
+                })?;
+                let personal = local_skill::personal_root(&self.launch);
+                let lease = local_skill::verify(personal.as_deref(), &self.spec.cwd, &skill.scope, name, &skill.path)
+                    .filter(|lease| Some(&lease.version) == skill.fingerprint.as_ref()).ok_or_else(unsupported)?;
+                let input = json!([
+                    {"type":"text","text":text,"text_elements":[]},
+                    {"type":"skill","name":name,"path":skill.path}
+                ]);
+                // Opening the file may have raced an account/skills notification or
+                // approval. Drain it before publication, while the lease is held.
+                if !self.drain_available()? || self.requests.has_pending()
+                    || self.stream.root.is_some() || self.start_unconfirmed
+                    || !self.skills.iter().any(|s| s.locked_version.as_ref() == Some(version)) {
+                    return Err(unsupported());
+                }
+                // An assistant item can be progress commentary, not the end of a turn.
+                self.skill_lease = Some((None, lease));
+                match self.start_turn(&live.session_id, input) {
+                    Ok(turn) if !turn.trim().is_empty() => {
+                        if self.stream.completed_turns.contains(&turn) {
+                            self.skill_lease = None;
+                        } else if let Some((id, _)) = &mut self.skill_lease {
+                            *id = Some(turn.clone());
+                        }
+                        Ok(op.ack(true, Some(turn)))
+                    }
+                    Err(e) if e.code == "rpc_rejected" => { self.skill_lease = None; Err(e) }
+                    _ => {
+                        if matches!(self.skill_lease, Some((None, _))) {
+                            self.unknown_skill_deadline = Some(Instant::now() + self.control_timeout);
+                        }
+                        Err(unknown())
+                    }
+                }
+            }
+            _ => Err(unsupported()),
         }
     }
 
@@ -725,14 +1335,76 @@ impl Adapter for CodexAdapter {
         }
     }
 
+    fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
+        if self.process.is_none() || self.terminal_error.is_some() {
+            return None;
+        }
+        self.permission
+    }
+
+    fn discovery(&mut self, retry: bool) -> Option<std::sync::Arc<crate::protocol::Discovery>> {
+        use crate::protocol::Discovery;
+        use std::sync::Arc;
+        self.session_id.as_ref()?;
+        self.poll_skills();
+        // A notification revokes the old list immediately. Coalesce changes
+        // while its outstanding reply drains, then issue one fresh request.
+        if self
+            .skill_request
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+        {
+            self.skill_request = None;
+            if !self.dirty_skills {
+                self.discovery = Some(Arc::new(Discovery::Failed));
+            }
+        }
+        if self.skill_request.is_none()
+            && (self.discovery.is_none()
+                || self.dirty_skills
+                || retry && matches!(self.discovery.as_deref(), Some(Discovery::Failed)))
+        {
+            // A peer invalidating every request must not cause a refresh loop.
+            if self.dirty_skills && self.followed_change {
+                self.dirty_skills = false;
+                self.followed_change = false;
+                self.discovery = Some(Arc::new(Discovery::Failed));
+                return self.discovery.clone();
+            }
+            self.followed_change = self.dirty_skills;
+            self.verifier.cancel();
+            self.skills.clear();
+            self.dirty_skills = false;
+            let request = self
+                .cwd()
+                .map(|cwd| json!({"cwds":[cwd]}))
+                .and_then(|params| self.request("skills/list", params));
+            self.discovery = Some(Arc::new(match request {
+                Ok(id) => {
+                    self.verifier.account = Some(self.settings.account_revision);
+                    self.skill_request = Some((id, Instant::now() + self.control_timeout));
+                    Discovery::Loading
+                }
+                Err(_) => Discovery::Failed,
+            }));
+        }
+        Some(
+            self.discovery
+                .get_or_insert_with(|| Arc::new(Discovery::Loading))
+                .clone(),
+        )
+    }
+
     fn list_commands(&self) -> Vec<CommandDescriptor> {
-        self.commands.clone()
+        self.skills.iter().map(|s| s.command.clone()).collect()
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), AdapterError> {
         if model.trim().is_empty() {
             return Err(failure("invalid_model", "Expected a model id", false));
         }
+        self.settings.grant_revision += 1;
+        self.settings.invalidate();
         self.model = Some(model.into());
         Ok(())
     }
@@ -744,21 +1416,55 @@ impl Adapter for CodexAdapter {
             ));
         }
         self.permissions = PermissionSettings::parse(mode)?;
+        self.approval = Default::default();
+        self.permission = None;
+        self.settings.grant_revision += 1;
+        self.settings.invalidate();
         Ok(())
     }
 
+    fn preflight_detach(&mut self) -> Option<crate::conversation::restore::RestoreFacts> {
+        self.probe_detach()
+    }
+
     fn shutdown(&mut self) -> Result<(), AdapterError> {
+        // With a live skill lease a proxy-only detach would leave the reader
+        // running after the lock is dropped. Request full service cleanup.
+        if self.skill_lease.is_some() && self.managed.is_some() {
+            self.shutdown_signal.request();
+        }
+        self.verifier.cancel();
+        self.check_release();
+        self.facts = None;
         if let Some(process) = self.process.as_mut() {
             process.shutdown()?;
+            self.record_release()?;
         }
         self.process = None;
+        self.settings.account_changed();
+        self.settings.provider = None;
         self.session_id = None;
+        self.permission = None;
         self.initialization = None;
+        self.skill_session = false;
+        self.sandbox_probe = None;
+        self.plan_probe = None;
+        self.plan_presets = false;
+        self.sandbox_ready = !cfg!(windows);
+        self.goals = goals::Goals::default();
+        self.image_echo = None;
+        self.unknown_skill_deadline = None;
         self.start_unconfirmed = false;
         self.models.clear();
-        self.commands.clear();
+        self.skills.clear();
+        self.skills_changed = false;
+        self.discovery = None;
+        self.skill_request = None;
+        self.dirty_skills = false;
+        self.followed_change = false;
         self.buffered.clear();
         self.events.clear();
+        self.skill_lease = None;
         self.stream = Stream::default();
         self.requests = Requests::default();
         self.unmapped.clear();
@@ -767,11 +1473,14 @@ impl Adapter for CodexAdapter {
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
-        if !self.events.is_empty() || self.process.is_none() {
+        if !self.events.is_empty() {
             return Ok(std::mem::take(&mut self.events));
         }
         if let Some(error) = &self.terminal_error {
             return Err(error.clone());
+        }
+        if self.process.is_none() {
+            return Ok(Vec::new());
         }
         let deadline = Instant::now() + timeout.min(MAX_POLL_WAIT);
         for _ in 0..MAX_POLL_FRAMES {
@@ -789,6 +1498,12 @@ impl Adapter for CodexAdapter {
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
+                self.revoke_skills();
+                if self.skill_lease.is_some() {
+                    let events = std::mem::take(&mut self.events);
+                    self.shutdown()?;
+                    self.events = events;
+                }
                 self.terminal_error = Some(error.clone());
                 if self.events.is_empty() {
                     return Err(error);
@@ -796,6 +1511,13 @@ impl Adapter for CodexAdapter {
                 break;
             }
         }
+        // A lost ACK normally reconciles via turn/started. If the peer stays
+        // silent, stop it before unlocking; never infer completion from time.
+        if self.unknown_skill_deadline.is_some_and(|until| Instant::now() >= until) {
+            self.shutdown()?;
+            return Err(failure(DELIVERY_UNKNOWN, "Unconfirmed skill turn", false));
+        }
+        self.poll_skills();
         Ok(std::mem::take(&mut self.events))
     }
 }

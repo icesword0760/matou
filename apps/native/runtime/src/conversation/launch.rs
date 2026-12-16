@@ -85,10 +85,13 @@ pub enum ConversationLaunchPlan {
         launch: ClaudeLaunch,
         subscriptions: Option<ClaudeSubscriptionLease>,
         resume_id: Option<String>,
+        // A clean, unused session has an ID but no transcript to resume.
+        reserved_id: Option<uuid::Uuid>,
     },
     Codex {
         launch: CodexLaunch,
         resume_id: Option<String>,
+        reservation: Option<super::restore::RestoreFacts>,
     },
     Antigravity {
         agent: AcpAgentConfig,
@@ -247,6 +250,29 @@ fn validate_input(input: &ConversationLaunchInput) -> Result<(), AdapterError> {
     Ok(())
 }
 
+/// Only the verified original conversation may request plan. The managed
+/// launcher normally consumes permissionMode itself; the owner strips that
+/// legacy field before preparation so stale grants cannot become arguments.
+pub(crate) fn claude_restore_permission(
+    plan: &mut ConversationLaunchPlan,
+    old: &super::restore::Baseline,
+) -> Result<(), AdapterError> {
+    use crate::protocol::{ClaudeMode, PermissionFact};
+    let ConversationLaunchPlan::Claude { launch, resume_id: Some(id), .. } = plan else {
+        return Err(error("session_id_mismatch", "无法核实原会话", false));
+    };
+    if old.facts.id != *id || launch.args.iter().any(|arg| {
+        arg == "--dangerously-skip-permissions" || arg == "--permission-mode"
+            || arg.to_string_lossy().starts_with("--permission-mode=")
+    }) {
+        return Err(error("session_id_mismatch", "原会话身份或权限不符", false));
+    }
+    if old.facts.permission == Some(PermissionFact::Claude(ClaudeMode::Plan)) {
+        launch.args.extend(["--permission-mode".into(), "plan".into()]);
+    }
+    Ok(())
+}
+
 fn prepare_claude(
     input: ConversationLaunchInput,
     resume_id: Option<String>,
@@ -272,6 +298,10 @@ fn prepare_claude(
             infer_unmatched_role: true,
         })
     };
+    // A base URL merely inherited by an unconfigured provider is not a route grant.
+    let inherited_endpoint = input.environment.keys().any(|k| {
+        k.eq_ignore_ascii_case(std::ffi::OsStr::new("ANTHROPIC_BASE_URL"))
+    });
     let launch = matou_native_core::provider_launch::prepare_managed_claude_launch(
         &input.data_root,
         &input.cwd,
@@ -290,16 +320,27 @@ fn prepare_claude(
     };
     let mut args = prepared.launch.launch.argv;
     remove_resume_args(&mut args);
-    let launch = ClaudeLaunch {
+    // The host attaches an empty lease even on direct, non-subscription cards.
+    let direct = !inherited_endpoint
+        && prepared.subscriptions.as_ref().is_none_or(|lease| lease.targets.is_empty())
+        && prepared.launch.gateway.is_none() && prepared.launch.subscription_settings.is_none()
+        && prepared.launch.model == crate::host::provider_model_discovery::FLASH;
+    let mut launch = ClaudeLaunch {
         executable: prepared.launch.launch.executable,
         args: args.into_iter().map(OsString::from).collect(),
         env: prepared.launch.launch.env,
         inherit_env: true,
     };
+    // The environment already contains the launch snapshot. Do not let a
+    // second inherited credential appear between validation and spawn.
+    if direct && ClaudeAdapter::direct_token(&launch).is_some() {
+        launch.inherit_env = false;
+    }
     Ok(ConversationLaunchPlan::Claude {
         launch,
         subscriptions: prepared.subscriptions.map(ClaudeSubscriptionLease::new),
         resume_id,
+        reserved_id: None,
     })
 }
 
@@ -327,6 +368,7 @@ fn prepare_codex(
             inherit_env: true,
         },
         resume_id,
+        reservation: None,
     })
 }
 
@@ -412,9 +454,21 @@ fn prepare_dsh(
     input: ConversationLaunchInput,
     resume_id: Option<String>,
 ) -> Result<ConversationLaunchPlan, AdapterError> {
+    use matou_native_core::dispatch_roles::DSH_MODELS;
+    // A new default must not overwrite an existing thread's recorded model.
+    let model = match (&resume_id, &input.binding) {
+        (Some(id), Some(binding)) if binding.resumable && binding.provider_session_id == *id => {
+            binding.metadata["model"].as_str().filter(|v| !v.trim().is_empty())
+        }
+        _ => None,
+    }.unwrap_or(DSH_MODELS[0]).to_owned();
     let mut environment = input.environment;
     if let Some(root) = input.dsh_session_root.as_deref() {
-        environment.insert("DSH_TUI_SESSION_ROOT".into(), root.as_os_str().to_owned());
+        matou_native_core::pty::set_var(
+            &mut environment,
+            "DSH_TUI_SESSION_ROOT".into(),
+            root.as_os_str().to_owned(),
+        );
     }
     let plan = dsh_launch::prepare(DshLaunchInput {
         cwd: &input.cwd,
@@ -431,7 +485,9 @@ fn prepare_dsh(
             env: plan.environment,
             inherit_env: false,
             provider: "deepseek-official".into(),
-            model: "deepseek-chat".into(),
+            model,
+            composer_v1: true,
+            expected_created: None,
         },
         resume_id,
     })
@@ -516,16 +572,51 @@ pub fn adapter(
         ConversationLaunchPlan::Claude {
             launch,
             subscriptions,
+            reserved_id,
             ..
         } => Box::new(ClaudeAdapter::new_with_subscriptions(
             launch,
             spec,
             subscriptions.map(ClaudeSubscriptionLease::into_inner),
-        )),
+        ).with_reservation(reserved_id)),
         ConversationLaunchPlan::Codex { launch, .. } => Box::new(CodexAdapter::new(launch, spec)),
-        ConversationLaunchPlan::Antigravity { agent, .. } => {
-            Box::new(AntigravityAdapter::new(AcpAgent::new(agent), spec))
+        ConversationLaunchPlan::Antigravity { agent, environment, .. } => {
+            let root = antigravity_launch::env_value(&environment, "HOME")
+                .map(|home| crate::antigravity_catalog::catalog_root(Path::new(home), &environment))
+                .filter(|root| root.is_absolute());
+            Box::new(AntigravityAdapter::new(AcpAgent::new(agent), spec).with_catalog(root))
         }
         ConversationLaunchPlan::Dsh { launch, .. } => Box::new(DshAdapter::new(launch, spec)),
     })
+}
+
+#[test]
+fn direct_flash_freezes_only_the_configured_route() {
+    let root = tempfile::tempdir().unwrap();
+    use matou_native_core::provider_config::{ProviderConfigLocale, ProviderConfigStore};
+    let store = Arc::new(ProviderConfigStore::new(root.path(), ProviderConfigLocale::En));
+    let service = Arc::new(crate::subscription_service::SubscriptionService::new(
+        root.path().into(), store, BTreeMap::new(),
+    ).unwrap());
+    for (endpoint, direct, managed) in [
+        ("https://api.deepseek.com/anthropic", true, false),
+        ("https://api.deepseek.com/anthropic", true, true),
+        ("https://proxy.invalid/anthropic", false, true),
+    ] {
+        std::fs::write(root.path().join("provider-config.json"), serde_json::json!({
+            "version":1,"activeProviderIds":{"claude-code":"local"},
+            "providers":{"claude-code":[{"id":"local","endpoint":endpoint,"model":"deepseek-flash"}]}
+        }).to_string()).unwrap();
+        let mut input = ConversationLaunchInput::new(root.path(), root.path(), ProviderId::Claude);
+        input.subscriptions = managed.then(|| service.clone());
+        input.environment = [
+            ("MATOU_CLAUDE_COMMAND".into(), std::env::current_exe().unwrap().into_os_string()),
+            ("ANTHROPIC_AUTH_TOKEN".into(), "offline-only".into()),
+        ].into();
+        let ConversationLaunchPlan::Claude { launch, .. } = prepare(input).unwrap() else { panic!() };
+        assert!(launch.env.contains_key(std::ffi::OsStr::new("ANTHROPIC_AUTH_TOKEN")));
+        assert!(!launch.env.contains_key(std::ffi::OsStr::new("ANTHROPIC_API_KEY")));
+        assert_eq!(launch.args[1], "deepseek-flash");
+        assert_eq!(!launch.inherit_env, direct);
+    }
 }

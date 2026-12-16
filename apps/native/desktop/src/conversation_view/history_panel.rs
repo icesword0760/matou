@@ -228,6 +228,7 @@ impl HistoryPanel {
                 page_rows.push(None);
             }
             page_rows.push(Some(HistoryRow {
+                timestamp_ms: None,
                 id: item.id,
                 kind: item.kind,
                 payload: item.payload,
@@ -573,6 +574,7 @@ mod tests {
 
     fn row(id: &str, kind: HistoryItemKind, payload: serde_json::Value) -> HistoryRow {
         HistoryRow {
+            timestamp_ms: None,
             id: id.to_owned(),
             kind,
             payload,
@@ -581,7 +583,9 @@ mod tests {
 
     fn replay_page(rows: Vec<HistoryRow>, earlier: Option<ReplayCursor>) -> HistoryResult {
         HistoryResult::Page(ReplayPage {
+            final_reply: None,
             snapshot: "panel".into(),
+            images: vec![],
             rows,
             earlier,
             later: None,

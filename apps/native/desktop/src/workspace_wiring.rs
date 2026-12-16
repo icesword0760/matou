@@ -1427,14 +1427,6 @@ impl Workspace {
             },
             self.locale,
         );
-        if let Some(reason) = self.conversation_detach_notice(id)
-            && let Some(item) = menu
-                .items
-                .iter_mut()
-                .find(|item| item.action == CardMenuAction::OpenDetached)
-        {
-            item.disabled_reason = Some(reason.into());
-        }
         if let Some(index) = menu
             .items
             .iter()
@@ -1757,20 +1749,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn conversation_detach_notice(&self, id: &str) -> Option<&'static str> {
-        self.conversation_view(id).is_some().then(|| {
-            self.locale.text(
-                "会话界面目前只在主工作台中显示",
-                "Conversation view is currently available in the main workspace only",
-            )
-        })
-    }
-
     fn detach_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(reason) = self.conversation_detach_notice(id) {
-            self.show_error_toast(reason, cx);
-            return;
-        }
         let Some(hierarchy) = &self.hierarchy else {
             return;
         };
@@ -1792,6 +1771,9 @@ impl Workspace {
         };
         let title = node["title"].as_str().unwrap_or_default().to_owned();
         let detached_node = node.clone();
+        // Move the existing surface. Mounting another conversation here would
+        // duplicate the editor and could attach a second session writer.
+        let conversation = self.conversation_view(id).cloned();
         let mount = DetachedMount {
             main_window_id: hierarchy.navigation.window_id.clone(),
             scene_id: scene.id.clone(),
@@ -1832,6 +1814,8 @@ impl Workspace {
                 ..Default::default()
             },
             |window, cx| {
+                // The in-memory GPUI test window has no native window handle.
+                #[cfg(not(test))]
                 Workspace::apply_secondary_window_skin(&presentation.skin, window, true);
                 cx.new(|cx| {
                     let owner_updates = owner.upgrade().map(|owner| {
@@ -1846,6 +1830,7 @@ impl Workspace {
                                     }
                                     let presentation =
                                         owner.detached_presentation(card.title.clone());
+                                    #[cfg(not(test))]
                                     if !Arc::ptr_eq(&child.presentation.skin, &presentation.skin) {
                                         Workspace::apply_secondary_window_skin(
                                             &presentation.skin,
@@ -1854,6 +1839,14 @@ impl Workspace {
                                         );
                                     }
                                     child.presentation = presentation;
+                                    let current = owner.conversation_view(&child.session_id);
+                                    if current != child.conversation.as_ref() {
+                                        let restore = child.content_focus(cx).is_focused(window);
+                                        child.conversation = current.cloned();
+                                        if restore {
+                                            child.content_focus(cx).focus(window);
+                                        }
+                                    }
                                     cx.notify();
                                 }
                             },
@@ -1893,25 +1886,27 @@ impl Workspace {
                                 .update(cx, |owner, cx| owner.zoom_terminal_font(zoom, cx));
                         }
                     });
-                    window.focus(&terminal.read(cx).focus);
-                    DetachedCardView {
+                    let child = DetachedCardView {
                         owner,
                         main,
                         session_id,
                         terminal,
+                        conversation,
                         presentation,
                         hud_ready: false,
                         notification_focus: None,
                         _owner_updates: owner_updates,
                         _notification_activation: notification_activation,
                         _keyboard: keyboard,
-                    }
+                    };
+                    child.content_focus(cx).focus(window);
+                    child
                 })
             },
         );
         match opened {
             Ok(child) => {
-                if self.terminals[id].read(cx).focus.is_focused(window) {
+                if self.card_content_focus(id, cx).is_some_and(|focus| focus.is_focused(window)) {
                     window.focus(&self.card_controls[id]);
                 }
                 self.wiring.children.insert(
@@ -1978,7 +1973,7 @@ impl Workspace {
         if let Some(child) = self.wiring.children.get(session) {
             let _ = child.window.update(cx, |child, window, cx| {
                 child.notification_focus = Some(id);
-                child.terminal.read(cx).focus.focus(window);
+            child.content_focus(cx).focus(window);
                 if notification_window_active(window) {
                     child.finish_notification_focus(window, cx);
                 } else if self.wiring.visible {
@@ -2101,7 +2096,7 @@ impl Workspace {
             return;
         }
         let _ = child.window.update(cx, |view, window, cx| {
-            view.terminal.read(cx).focus.focus(window);
+            view.content_focus(cx).focus(window);
             if self.wiring.visible {
                 window.activate_window();
             }
@@ -2222,6 +2217,7 @@ impl Workspace {
             title.to_owned(),
             self.locale,
             !self.wiring_dark(),
+            self.conversation_view(id).is_some(),
             move |action, window, cx| {
                 let _ = owner.update(cx, |this, cx| match action {
                     DetachedWindowAction::Focus => {
@@ -4147,6 +4143,7 @@ struct DetachedCardView {
     main: AnyWindowHandle,
     session_id: String,
     terminal: Entity<TerminalSurface>,
+    conversation: Option<Entity<ConversationView>>,
     presentation: DetachedPresentation,
     hud_ready: bool,
     notification_focus: Option<u64>,
@@ -4156,13 +4153,20 @@ struct DetachedCardView {
 }
 
 impl DetachedCardView {
+    fn content_focus(&self, cx: &App) -> FocusHandle {
+        match &self.conversation {
+            Some(view) => view.read(cx).focus().clone(),
+            None => self.terminal.read(cx).focus.clone(),
+        }
+    }
+
     fn dismiss_notification_on_press(
         &mut self,
         event: &MouseDownEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.terminal.read(cx).scrollbar_hit(event.position) {
+        if self.conversation.is_some() || !self.terminal.read(cx).scrollbar_hit(event.position) {
             let _ = self.owner.update(cx, |owner, cx| {
                 owner.dismiss_session_notification(&self.session_id, cx);
             });
@@ -4171,7 +4175,7 @@ impl DetachedCardView {
 
     fn finish_notification_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
         if notification_window_active(window)
-            && self.terminal.read(cx).focus.is_focused(window)
+            && self.content_focus(cx).is_focused(window)
             && let Some(id) = self.notification_focus.take()
         {
             let owner = self.owner.clone();
@@ -4210,22 +4214,31 @@ impl Render for DetachedCardView {
                         let instructions = owner.project_instructions_overlay(window, cx);
                         let wiring = owner.render_wiring_overlay(window, cx);
 
-                        let environment = owner.hud_node(&self.session_id).and_then(|node| {
-                            owner.environment_card_overlay(&self.session_id, node, window, cx)
-                        });
                         let id = &self.session_id;
+                        let environment = owner.hud_node(id).and_then(|node| {
+                            owner.environment_card_overlay(id, node, window, cx)
+                        });
                         let status = owner
                             .hud_node(id)
-                            .map(|n| owner.host_statuses(id, n, true))
+                            .map(|n| owner.host_statuses(id, n, self.conversation.is_none()))
                             .unwrap_or_default();
-                        let strip = owner.terminal_strip(id, status, Some(self.main), window, cx);
-                        let header = owner.status_header(id, strip.clone(), None, window, cx);
+                        let (strip, fault) = if let Some(view) = &self.conversation {
+                            let covered = owner.wiring.overlay_window == Some(window.window_handle())
+                                || owner.project_instructions_open(window)
+                                || owner.permission_menu_open(window);
+                            owner.configure_conversation_status(id, view, status, covered, window, cx);
+                            (None, owner.render_storage_fault(id, &CardActionBounds::default(), window, cx))
+                        } else {
+                            (owner.terminal_strip(id, status, Some(self.main), window, cx), None)
+                        };
+                        let header = owner.status_header(id, strip.clone(), self.conversation.clone(), window, cx);
                         let egress = owner.render_card_egress(id, cx);
                         (
                             hud,
                             permissions,
                             instructions,
                             wiring,
+                            fault,
                             environment,
                             strip,
                             header,
@@ -4235,15 +4248,16 @@ impl Render for DetachedCardView {
                     .ok()
             })
             .flatten();
-        let (hud, environment, strip, header, egress) = match hud {
-            Some((hud, permissions, instructions, wiring, environment, strip, header, egress)) => (
+        let (hud, fault, environment, strip, header, egress) = match hud {
+            Some((hud, permissions, instructions, wiring, fault, environment, strip, header, egress)) => (
                 Some((hud, permissions, instructions, wiring)),
+                fault,
                 environment,
                 strip,
                 header,
                 egress,
             ),
-            None => (None, None, None, None, None),
+            None => (None, None, None, None, None, None),
         };
         let target = self.session_id.clone();
         let owner = self.owner.clone();
@@ -4288,6 +4302,7 @@ impl Render for DetachedCardView {
                             )
                         }),
                         header.map(|h| h.into_any_element()),
+                        window.viewport_size().width < px(560.),
                         move |action, _, cx| {
                             if action == DetachedWindowAction::ReturnToMain {
                                 let owner = owner.clone();
@@ -4322,7 +4337,11 @@ impl Render for DetachedCardView {
                         MouseButton::Left,
                         cx.listener(Self::dismiss_notification_on_press),
                     )
-                    .child(self.terminal.clone())
+                    .child(match &self.conversation {
+                        Some(view) => view.clone().into_any_element(),
+                        None => self.terminal.clone().into_any_element(),
+                    })
+                    .children(fault)
                     .children(environment),
             )
             .when_some(strip.clone(), |root, t| {

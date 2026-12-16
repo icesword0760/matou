@@ -575,6 +575,19 @@ pub fn run_watchdog(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+// A freshly written executable can spend the entire probe deadline starting on macOS.
+// Keep PATH and HOME private to each test, but share the immutable script.
+#[cfg(all(test, unix))]
+fn link_probe_fixture(path: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/router-probe.sh"
+        ),
+        path,
+    )
+}
+
 #[cfg(all(test, target_os = "macos", debug_assertions))]
 mod tests {
     use super::*;
@@ -745,11 +758,7 @@ mod tests {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let shell = root.path().join("fixture-login-shell");
         let probe_log = root.path().join("codex-probe.log");
-        fs::write(
-            &shell,
-            "#!/bin/sh\nprintf 'probe\\n' >> \"$PROBE_LOG\"\nprintf '__MATOU_LOGIN_PATH__=%s\\n' \"$PATH\"\n",
-        )?;
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700))?;
+        link_probe_fixture(&shell)?;
         let mut environment = fixture_environment(root.path(), "")?;
         environment.extend([
             ("PATH".into(), root.path().into()),

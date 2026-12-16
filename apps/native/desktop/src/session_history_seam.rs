@@ -563,6 +563,7 @@ impl Message {
         };
         let is_summary = value["isCompactSummary"] == true;
         let source = match (kind, is_summary) {
+            (_, true) => HistoryTextSource::CompactSummary,
             (MessageKind::Assistant, false) => HistoryTextSource::Assistant,
             (MessageKind::User, false) => HistoryTextSource::User,
             _ => HistoryTextSource::Envelope,

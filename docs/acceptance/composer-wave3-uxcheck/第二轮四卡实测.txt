@@ -1,0 +1,343 @@
+running 17 tests
+test conversation_view::composer::tests::ux_tests::approval_during_menu ... approval 300 pinned=Bounds { origin: Point { x: 0px, y: 48px }, size: Size { 300px × 201.5px } } deny=Bounds { origin: Point { x: 208px, y: 142.5px }, size: Size { 43px × 36px } }
+approval 360 pinned=Bounds { origin: Point { x: 0px, y: 48px }, size: Size { 360px × 192px } } deny=Bounds { origin: Point { x: 217px, y: 177px }, size: Size { 43px × 36px } }
+approval 952 pinned=Bounds { origin: Point { x: 0px, y: 48px }, size: Size { 952px × 161px } } deny=Bounds { origin: Point { x: 739px, y: 146px }, size: Size { 43px × 36px } }
+ok
+test conversation_view::composer::tests::ux_tests::command_routes ... route browse model Claude draft=""
+route browse model Codex draft=""
+route browse model Antigravity draft=""
+route browse model Dsh draft=""
+route browse compact Claude draft=""
+route browse compact Codex draft=""
+route browse compact Antigravity draft=""
+route browse compact Dsh draft=""
+route browse review Claude draft="target"
+route browse review Codex draft="target"
+route browse review Antigravity draft="target"
+route browse review Dsh draft="target"
+route typed model Claude draft="/model"
+route typed model Codex draft="/model"
+route typed model Antigravity draft="/model"
+route typed model Dsh draft="/model"
+route typed compact Claude draft="/compact"
+route typed compact Codex draft="/compact"
+route typed compact Antigravity draft="/compact"
+route typed compact Dsh draft="/compact"
+route typed review Claude draft="/review target"
+route typed review Codex draft="/review target"
+route typed review Antigravity draft="/review target"
+route typed review Dsh draft="/review target"
+route button model Claude draft="/model"
+route button model Codex draft="/model"
+route button model Antigravity draft="/model"
+route button model Dsh draft="/model"
+route button compact Claude draft="/compact"
+route button compact Codex draft="/compact"
+route button compact Antigravity draft="/compact"
+route button compact Dsh draft="/compact"
+route button review Claude draft="/review target"
+route button review Codex draft="/review target"
+route button review Antigravity draft="/review target"
+route button review Dsh draft="/review target"
+ok
+test conversation_view::composer::tests::ux_tests::confirmation_matrix ... 952 confirm active=0 child=1 y=242.5px..274.5px panel=177.5px..339.5px full=true
+952 confirm active=2 child=3 y=306.5px..338.5px panel=177.5px..339.5px full=true
+verified click height=952 choice=2
+952 confirm active=0 child=1 y=242.5px..274.5px panel=177.5px..339.5px full=true
+verified click height=952 choice=0
+952 confirm active=0 child=1 y=242.5px..274.5px panel=177.5px..339.5px full=true
+952 confirm active=2 child=3 y=306.5px..338.5px panel=177.5px..339.5px full=true
+952 confirm active=1 child=2 y=274.5px..306.5px panel=177.5px..339.5px full=true
+verified click height=952 choice=1
+480 confirm active=0 child=2 y=49.5px..81.5px panel=0.5px..146.5px full=true
+480 confirm active=2 child=4 y=113.5px..145.5px panel=0.5px..146.5px full=true
+verified click height=480 choice=2
+480 confirm active=0 child=2 y=49.5px..81.5px panel=0.5px..146.5px full=true
+verified click height=480 choice=0
+480 confirm active=0 child=2 y=49.5px..81.5px panel=0.5px..146.5px full=true
+480 confirm active=2 child=4 y=113.5px..145.5px panel=0.5px..146.5px full=true
+480 confirm active=1 child=3 y=81.5px..113.5px panel=0.5px..146.5px full=true
+verified click height=480 choice=1
+ok
+test conversation_view::composer::tests::ux_tests::delayed_catalog ... samples_us loading [2498, 2599, 2457, 2485, 2540, 2506, 2431, 2438, 2539, 2466, 2521, 2515, 2471, 2459, 2478, 2536, 2497, 2554, 2627, 2512, 2467, 2591, 2451, 2518, 2468, 2576, 2530, 2461, 3286, 2562]
+p95_us loading 2627
+ok
+test conversation_view::composer::tests::ux_tests::focus_undo_preedit_and_switch ... focus Claude paste undo preedit cursor=Some(1) switch
+focus Codex paste undo preedit cursor=Some(1) switch
+focus Antigravity paste undo preedit cursor=Some(1) switch
+focus Dsh paste undo preedit cursor=Some(1) switch
+ok
+test conversation_view::composer::tests::ux_tests::group_navigation ... 952 grouped active=0 child=1 y=38.5px..74.5px panel=13.5px..339.5px full=true
+952 grouped active=1 child=3 y=98.5px..134.5px panel=13.5px..339.5px full=true
+952 grouped active=2 child=4 y=134.5px..170.5px panel=13.5px..339.5px full=true
+952 grouped active=3 child=5 y=170.5px..206.5px panel=13.5px..339.5px full=true
+952 grouped active=4 child=6 y=206.5px..242.5px panel=13.5px..339.5px full=true
+952 grouped active=5 child=8 y=266.5px..302.5px panel=13.5px..339.5px full=true
+952 grouped active=6 child=9 y=302.5px..338.5px panel=13.5px..339.5px full=true
+952 grouped active=0 child=1 y=38.5px..74.5px panel=13.5px..339.5px full=true
+height=952 group keyboard verified personal
+480 grouped active=0 child=2 y=49.5px..85.5px panel=0.5px..146.5px full=true
+480 grouped active=1 child=4 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 grouped active=2 child=5 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 grouped active=3 child=6 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 grouped active=4 child=7 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 grouped active=5 child=9 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 grouped active=6 child=10 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 grouped active=0 child=2 y=1.5px..37.5px panel=0.5px..146.5px full=true
+height=480 group keyboard verified personal
+ok
+test conversation_view::composer::tests::ux_tests::homonyms_and_reference ... homonym Claude ambiguous blocked, chose personal
+homonym Codex ambiguous blocked, chose personal
+homonym Antigravity ambiguous blocked, chose personal
+homonym Dsh ambiguous blocked, chose personal
+ok
+test conversation_view::composer::tests::ux_tests::initial_cancel_and_tab ... 952 default cancel active=2 child=3 y=306.5px..338.5px panel=177.5px..339.5px full=true
+952 Tab send active=0 child=1 y=242.5px..274.5px panel=177.5px..339.5px full=true
+952 Tab compact only active=1 child=2 y=274.5px..306.5px panel=177.5px..339.5px full=true
+952 Tab cancel active=2 child=3 y=306.5px..338.5px panel=177.5px..339.5px full=true
+height=952 Tab cancel Enter: no request, draft retained
+480 default cancel active=2 child=4 y=113.5px..145.5px panel=0.5px..146.5px full=true
+480 Tab send active=0 child=2 y=49.5px..81.5px panel=0.5px..146.5px full=true
+480 Tab compact only active=1 child=3 y=81.5px..113.5px panel=0.5px..146.5px full=true
+480 Tab cancel active=2 child=4 y=113.5px..145.5px panel=0.5px..146.5px full=true
+height=480 Tab cancel Enter: no request, draft retained
+ok
+test conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap ... height=952 viewport=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 345px } }
+all-skills click Point { x: 1050px, y: 320.5px }, menu=Bounds { origin: Point { x: 916.5px, y: 133.5px }, size: Size { 267px × 206px } } link=Bounds { origin: Point { x: 917.5px, y: 302.5px }, size: Size { 265px × 36px } }
+skills=true draft_focus=false
+active=41 scroll=Point { x: 0px, y: -1237px }
+wrap menu=Bounds { origin: Point { x: 916.5px, y: 2.5px }, size: Size { 267px × 337px } } last=Bounds { origin: Point { x: 917.5px, y: 302.5px }, size: Size { 265px × 36px } }
+verified last click skill0039
+ok
+test conversation_view::composer::tests::ux_tests::layout_wheel_and_settings ... viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } }
+follow=false rows=60 top=57
+layout 300 Dark Chinese plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (155.5, 78.0), (241.5, 34.0)]
+all-skills click Point { x: 150px, y: 127.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 146px } } link=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 265px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 146px } } bottom=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 265px × 36px } } anchor=57
+hit skill0039 anchor after 57 offset 32px→32px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 300px × 333px } } input=Bounds { origin: Point { x: 916px, y: 333px }, size: Size { 268px × 99px } }
+follow=false rows=60 top=53
+layout 300 Dark English plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (155.5, 78.0), (241.5, 34.0)]
+all-skills click Point { x: 150px, y: 308.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 121.5px }, size: Size { 267px × 206px } } link=Bounds { origin: Point { x: 17.5px, y: 290.5px }, size: Size { 265px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 2.5px }, size: Size { 267px × 325px } } bottom=Bounds { origin: Point { x: 17.5px, y: 290.5px }, size: Size { 265px × 36px } } anchor=53
+hit skill0039 anchor after 53 offset 51px→51px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } }
+follow=false rows=60 top=57
+layout 300 Light Chinese plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (155.5, 78.0), (241.5, 34.0)]
+all-skills click Point { x: 150px, y: 127.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 146px } } link=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 265px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 146px } } bottom=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 265px × 36px } } anchor=57
+hit skill0039 anchor after 57 offset 32px→32px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 300px × 333px } } input=Bounds { origin: Point { x: 916px, y: 333px }, size: Size { 268px × 99px } }
+follow=false rows=60 top=53
+layout 300 Light English plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (155.5, 78.0), (241.5, 34.0)]
+all-skills click Point { x: 150px, y: 308.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 121.5px }, size: Size { 267px × 206px } } link=Bounds { origin: Point { x: 17.5px, y: 290.5px }, size: Size { 265px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 2.5px }, size: Size { 267px × 325px } } bottom=Bounds { origin: Point { x: 17.5px, y: 290.5px }, size: Size { 265px × 36px } } anchor=53
+hit skill0039 anchor after 53 offset 51px→51px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 360px × 48px } } input=Bounds { origin: Point { x: 1096px, y: 48px }, size: Size { 328px × 99px } }
+follow=false rows=60 top=57
+layout 360 Dark Chinese plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (215.5, 78.0), (301.5, 34.0)]
+all-skills click Point { x: 180px, y: 127.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } link=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } bottom=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } } anchor=57
+hit skill0039 anchor after 57 offset 32px→32px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 360px × 48px } } input=Bounds { origin: Point { x: 1096px, y: 48px }, size: Size { 328px × 99px } }
+follow=false rows=60 top=57
+layout 360 Dark English plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (215.5, 78.0), (301.5, 34.0)]
+all-skills click Point { x: 180px, y: 127.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } link=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } bottom=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } } anchor=57
+hit skill0039 anchor after 57 offset 32px→32px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 360px × 48px } } input=Bounds { origin: Point { x: 1096px, y: 48px }, size: Size { 328px × 99px } }
+follow=false rows=60 top=57
+layout 360 Light Chinese plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (215.5, 78.0), (301.5, 34.0)]
+all-skills click Point { x: 180px, y: 127.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } link=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } bottom=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } } anchor=57
+hit skill0039 anchor after 57 offset 32px→32px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 360px × 48px } } input=Bounds { origin: Point { x: 1096px, y: 48px }, size: Size { 328px × 99px } }
+follow=false rows=60 top=57
+layout 360 Light English plus/permission/model/send x,w=[(24.5, 23.0), (47.5, 32.0), (215.5, 78.0), (301.5, 34.0)]
+all-skills click Point { x: 180px, y: 127.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } link=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } }
+menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 146px } } bottom=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 325px × 36px } } anchor=57
+hit skill0039 anchor after 57 offset 32px→32px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 952px × 48px } } input=Bounds { origin: Point { x: 2942px, y: 48px }, size: Size { 780px × 99px } }
+follow=false rows=60 top=54
+layout 952 Dark Chinese plus/permission/model/send x,w=[(94.5, 23.0), (117.5, 152.0), (663.5, 152.0), (823.5, 34.0)]
+all-skills click Point { x: 476px, y: 127.5px }, menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } link=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } }
+menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } bottom=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } } anchor=54
+hit skill0039 anchor after 54 offset 44px→44px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 952px × 48px } } input=Bounds { origin: Point { x: 2942px, y: 48px }, size: Size { 780px × 99px } }
+follow=false rows=60 top=54
+layout 952 Dark English plus/permission/model/send x,w=[(94.5, 23.0), (117.5, 152.0), (663.5, 152.0), (823.5, 34.0)]
+all-skills click Point { x: 476px, y: 127.5px }, menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } link=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } }
+menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } bottom=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } } anchor=54
+hit skill0039 anchor after 54 offset 44px→44px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 952px × 48px } } input=Bounds { origin: Point { x: 2942px, y: 48px }, size: Size { 780px × 99px } }
+follow=false rows=60 top=54
+layout 952 Light Chinese plus/permission/model/send x,w=[(94.5, 23.0), (117.5, 152.0), (663.5, 152.0), (823.5, 34.0)]
+all-skills click Point { x: 476px, y: 127.5px }, menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } link=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } }
+menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } bottom=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } } anchor=54
+hit skill0039 anchor after 54 offset 44px→44px
+viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 952px × 48px } } input=Bounds { origin: Point { x: 2942px, y: 48px }, size: Size { 780px × 99px } }
+follow=false rows=60 top=54
+layout 952 Light English plus/permission/model/send x,w=[(94.5, 23.0), (117.5, 152.0), (663.5, 152.0), (823.5, 34.0)]
+all-skills click Point { x: 476px, y: 127.5px }, menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } link=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } }
+menu=Bounds { origin: Point { x: 86.5px, y: 0.5px }, size: Size { 779px × 146px } } bottom=Bounds { origin: Point { x: 87.5px, y: 109.5px }, size: Size { 777px × 36px } } anchor=54
+hit skill0039 anchor after 54 offset 44px→44px
+ok
+test conversation_view::composer::tests::ux_tests::loaded_frames ... load viewport=Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 360px × 48px } }
+samples_us browse [3121, 3042, 3033, 3213, 3158, 3258, 3471, 3160, 3037, 3141, 3227, 3434, 3009, 3073, 3135, 3767, 3194, 3937, 3690, 3381, 3539, 3248, 3392, 3114, 3332, 3390, 3546, 3333, 3322, 3211]
+p95_us browse 3767
+samples_us open [47437, 48000, 42687, 49821, 46863, 46833, 45591, 44891, 46154, 45448, 46942, 47127, 47862, 49101, 47484, 48225, 48102, 50416, 47888, 48367, 47281, 47603, 47743, 47312, 48053, 47867, 49505, 47571, 47038, 53001]
+p95_us open 50416
+samples_us filter [13095, 13272, 13695, 13365, 14450, 15245, 13745, 13053, 13208, 13201, 13791, 14783, 13048, 13777, 16983, 14296, 14698, 14900, 14837, 14714, 14089, 13131, 14422, 15244, 13878, 14562, 15915, 13635, 15894, 14801]
+p95_us filter 15915
+ok
+test conversation_view::composer::tests::ux_tests::loaded_popup ... load viewport=Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 360px × 345px } }
+samples_us browse [5220, 4969, 5665, 5313, 5403, 5706, 4813, 5099, 6018, 5388, 5372, 5556, 5039, 5576, 5517, 5168, 5337, 5654, 5679, 4867, 5565, 5610, 5053, 5463, 5695, 4780, 5392, 6218, 5960, 4957]
+p95_us browse 6018
+samples_us open [50346, 50069, 50748, 49781, 50107, 46968, 60635, 49013, 48091, 48458, 48214, 51178, 50704, 47246, 50191, 50198, 50269, 49751, 56214, 49552, 50857, 50910, 48521, 51437, 50088, 50773, 49732, 55587, 48640, 49217]
+p95_us open 56214
+samples_us filter [15549, 16036, 16902, 16473, 16286, 16125, 15622, 16257, 17547, 14813, 16108, 14743, 16070, 15929, 15725, 16549, 16283, 16506, 16122, 16020, 16547, 15323, 15765, 16167, 16866, 16826, 16425, 16859, 16321, 14794]
+p95_us filter 16902
+ok
+test conversation_view::composer::tests::ux_tests::measure_height ... height 200 wrapper=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 200px } } viewport=Size { 1200px × 200px } list=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 900px, y: 48px }, size: Size { 300px × 152px } } card=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } } draft=Bounds { origin: Point { x: 916.5px, y: 56.5px }, size: Size { 267px × 36px } }
+height 480 wrapper=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 480px } } viewport=Size { 1200px × 480px } list=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 900px, y: 48px }, size: Size { 300px × 432px } } card=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } } draft=Bounds { origin: Point { x: 916.5px, y: 56.5px }, size: Size { 267px × 36px } }
+height 720 wrapper=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 720px } } viewport=Size { 1200px × 720px } list=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 113px } } input=Bounds { origin: Point { x: 900px, y: 113px }, size: Size { 300px × 607px } } card=Bounds { origin: Point { x: 916px, y: 113px }, size: Size { 268px × 99px } } draft=Bounds { origin: Point { x: 916.5px, y: 121.5px }, size: Size { 267px × 36px } }
+height 952 wrapper=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 952px } } viewport=Size { 1200px × 952px } list=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 345px } } input=Bounds { origin: Point { x: 900px, y: 345px }, size: Size { 300px × 607px } } card=Bounds { origin: Point { x: 916px, y: 345px }, size: Size { 268px × 99px } } draft=Bounds { origin: Point { x: 916.5px, y: 353.5px }, size: Size { 267px × 36px } }
+ok
+test conversation_view::composer::tests::ux_tests::model_height_control ... width=300 model=Some("example-model-with-a-long-name") list=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 900px, y: 48px }, size: Size { 300px × 432px } } card=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } }
+width=300 model=Some("a") list=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 900px, y: 48px }, size: Size { 300px × 432px } } card=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } }
+width=300 model=None list=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 900px, y: 48px }, size: Size { 300px × 432px } } card=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } }
+width=360 model=Some("example-model-with-a-long-name") list=Bounds { origin: Point { x: 1080px, y: 0px }, size: Size { 360px × 48px } } input=Bounds { origin: Point { x: 1080px, y: 48px }, size: Size { 360px × 432px } } card=Bounds { origin: Point { x: 1096px, y: 48px }, size: Size { 328px × 99px } }
+width=360 model=Some("a") list=Bounds { origin: Point { x: 1080px, y: 0px }, size: Size { 360px × 48px } } input=Bounds { origin: Point { x: 1080px, y: 48px }, size: Size { 360px × 432px } } card=Bounds { origin: Point { x: 1096px, y: 48px }, size: Size { 328px × 99px } }
+width=360 model=None list=Bounds { origin: Point { x: 1080px, y: 0px }, size: Size { 360px × 48px } } input=Bounds { origin: Point { x: 1080px, y: 48px }, size: Size { 360px × 432px } } card=Bounds { origin: Point { x: 1096px, y: 48px }, size: Size { 328px × 99px } }
+width=952 model=Some("example-model-with-a-long-name") list=Bounds { origin: Point { x: 2856px, y: 0px }, size: Size { 952px × 48px } } input=Bounds { origin: Point { x: 2856px, y: 48px }, size: Size { 952px × 432px } } card=Bounds { origin: Point { x: 2942px, y: 48px }, size: Size { 780px × 99px } }
+width=952 model=Some("a") list=Bounds { origin: Point { x: 2856px, y: 0px }, size: Size { 952px × 48px } } input=Bounds { origin: Point { x: 2856px, y: 48px }, size: Size { 952px × 432px } } card=Bounds { origin: Point { x: 2942px, y: 48px }, size: Size { 780px × 99px } }
+width=952 model=None list=Bounds { origin: Point { x: 2856px, y: 0px }, size: Size { 952px × 48px } } input=Bounds { origin: Point { x: 2856px, y: 48px }, size: Size { 952px × 432px } } card=Bounds { origin: Point { x: 2942px, y: 48px }, size: Size { 780px × 99px } }
+ok
+test conversation_view::composer::tests::ux_tests::navigation_matrix ... 952 group heading active=0 child=0 y=134.5px..158.5px panel=133.5px..339.5px full=true
+952 browse active=4 child=5 y=302.5px..338.5px panel=133.5px..339.5px full=true
+952 browse active=0 child=1 y=158.5px..194.5px panel=133.5px..339.5px full=true
+952 browse active=1 child=2 y=194.5px..230.5px panel=133.5px..339.5px full=true
+952 browse active=0 child=1 y=158.5px..194.5px panel=133.5px..339.5px full=true
+952 browse active=4 child=5 y=302.5px..338.5px panel=133.5px..339.5px full=true
+all-skills click Point { x: 150px, y: 320.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 133.5px }, size: Size { 267px × 206px } } link=Bounds { origin: Point { x: 17.5px, y: 302.5px }, size: Size { 265px × 36px } }
+952 search field active=0 child=0 y=3.5px..39.5px panel=2.5px..339.5px full=true
+952 skills heading active=0 child=1 y=39.5px..63.5px panel=2.5px..339.5px full=true
+952 skills active=41 child=43 y=302.5px..338.5px panel=2.5px..339.5px full=true
+952 skills active=0 child=2 y=3.5px..39.5px panel=2.5px..339.5px full=true
+952 skills active=1 child=3 y=39.5px..75.5px panel=2.5px..339.5px full=true
+952 skills active=0 child=2 y=3.5px..39.5px panel=2.5px..339.5px full=true
+952 skills active=41 child=43 y=302.5px..338.5px panel=2.5px..339.5px full=true
+952 wheel active=41 child=43 y=302.5px..338.5px panel=2.5px..339.5px full=true
+952 wheel active=41 child=2 y=63.5px..99.5px panel=2.5px..339.5px full=true
+952 wheel active=41 child=43 y=302.5px..338.5px panel=2.5px..339.5px full=true
+952 search 39 active=0 child=2 y=302.5px..338.5px panel=241.5px..339.5px full=true
+480 back active=0 child=0 y=1.5px..25.5px panel=0.5px..146.5px full=true
+480 group heading active=0 child=1 y=25.5px..49.5px panel=0.5px..146.5px full=true
+480 browse active=4 child=6 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 browse active=0 child=2 y=1.5px..37.5px panel=0.5px..146.5px full=true
+480 browse active=1 child=3 y=37.5px..73.5px panel=0.5px..146.5px full=true
+480 browse active=0 child=2 y=1.5px..37.5px panel=0.5px..146.5px full=true
+480 browse active=4 child=6 y=109.5px..145.5px panel=0.5px..146.5px full=true
+all-skills click Point { x: 150px, y: 127.5px }, menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 146px } } link=Bounds { origin: Point { x: 17.5px, y: 109.5px }, size: Size { 265px × 36px } }
+480 search field active=0 child=1 y=25.5px..61.5px panel=0.5px..146.5px full=true
+480 skills heading active=0 child=2 y=61.5px..85.5px panel=0.5px..146.5px full=true
+480 skills active=41 child=44 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 skills active=0 child=3 y=1.5px..37.5px panel=0.5px..146.5px full=true
+480 skills active=1 child=4 y=37.5px..73.5px panel=0.5px..146.5px full=true
+480 skills active=0 child=3 y=1.5px..37.5px panel=0.5px..146.5px full=true
+480 skills active=41 child=44 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 wheel active=41 child=44 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 wheel active=41 child=3 y=85.5px..121.5px panel=0.5px..146.5px full=true
+480 wheel active=41 child=44 y=109.5px..145.5px panel=0.5px..146.5px full=true
+480 search 39 active=0 child=3 y=109.5px..145.5px panel=24.5px..146.5px full=true
+ok
+test conversation_view::composer::tests::ux_tests::page_popup_boundary ... boundary 300 Light Chinese available=103 menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 201px } }
+710 link cycle active=4 child=6 y=164.5px..200.5px panel=0.5px..201.5px full=true
+710 link cycle active=0 child=2 y=20.5px..56.5px panel=0.5px..201.5px full=true
+710 link cycle active=4 child=6 y=164.5px..200.5px panel=0.5px..201.5px full=true
+710 first skill active=0 child=3 y=85.5px..121.5px panel=0.5px..201.5px full=true
+710 last skill active=41 child=44 y=164.5px..200.5px panel=0.5px..201.5px full=true
+710 manual top active=41 child=3 y=85.5px..121.5px panel=0.5px..201.5px full=true
+710 manual end active=41 child=44 y=164.5px..200.5px panel=0.5px..201.5px full=true
+boundary 300 Light Chinese available=104 menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 202px } }
+711 link cycle active=4 child=6 y=165.5px..201.5px panel=0.5px..202.5px full=true
+711 link cycle active=0 child=2 y=21.5px..57.5px panel=0.5px..202.5px full=true
+711 link cycle active=4 child=6 y=165.5px..201.5px panel=0.5px..202.5px full=true
+711 first skill active=0 child=3 y=85.5px..121.5px panel=0.5px..202.5px full=true
+711 last skill active=41 child=44 y=165.5px..201.5px panel=0.5px..202.5px full=true
+711 manual top active=41 child=3 y=85.5px..121.5px panel=0.5px..202.5px full=true
+711 manual end active=41 child=44 y=165.5px..201.5px panel=0.5px..202.5px full=true
+boundary 300 Light Chinese available=105 menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 267px × 203px } }
+712 link cycle active=4 child=6 y=166.5px..202.5px panel=0.5px..203.5px full=true
+712 link cycle active=0 child=2 y=22.5px..58.5px panel=0.5px..203.5px full=true
+712 link cycle active=4 child=6 y=166.5px..202.5px panel=0.5px..203.5px full=true
+712 first skill active=0 child=3 y=85.5px..121.5px panel=0.5px..203.5px full=true
+712 last skill active=41 child=44 y=166.5px..202.5px panel=0.5px..203.5px full=true
+712 manual top active=41 child=3 y=85.5px..121.5px panel=0.5px..203.5px full=true
+712 manual end active=41 child=44 y=166.5px..202.5px panel=0.5px..203.5px full=true
+boundary 300 Light Chinese available=106 menu=Bounds { origin: Point { x: 16.5px, y: 2.5px }, size: Size { 267px × 98px } }
+713 link cycle active=4 child=5 y=63.5px..99.5px panel=2.5px..100.5px full=true
+713 link cycle active=0 child=1 y=3.5px..39.5px panel=2.5px..100.5px full=true
+713 link cycle active=4 child=5 y=63.5px..99.5px panel=2.5px..100.5px full=true
+713 first skill active=0 child=2 y=63.5px..99.5px panel=2.5px..100.5px full=true
+713 last skill active=41 child=43 y=63.5px..99.5px panel=2.5px..100.5px full=true
+713 manual top active=41 child=2 y=63.5px..99.5px panel=2.5px..100.5px full=true
+713 manual end active=41 child=43 y=63.5px..99.5px panel=2.5px..100.5px full=true
+boundary 300 Light Chinese available=107 menu=Bounds { origin: Point { x: 16.5px, y: 2.5px }, size: Size { 267px × 99px } }
+714 link cycle active=4 child=5 y=64.5px..100.5px panel=2.5px..101.5px full=true
+714 link cycle active=0 child=1 y=3.5px..39.5px panel=2.5px..101.5px full=true
+714 link cycle active=4 child=5 y=64.5px..100.5px panel=2.5px..101.5px full=true
+714 first skill active=0 child=2 y=63.5px..99.5px panel=2.5px..101.5px full=true
+714 last skill active=41 child=43 y=64.5px..100.5px panel=2.5px..101.5px full=true
+714 manual top active=41 child=2 y=63.5px..99.5px panel=2.5px..101.5px full=true
+714 manual end active=41 child=43 y=64.5px..100.5px panel=2.5px..101.5px full=true
+boundary 360 Dark English available=103 menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 201px } }
+1050 link cycle active=4 child=6 y=164.5px..200.5px panel=0.5px..201.5px full=true
+1050 link cycle active=0 child=2 y=20.5px..56.5px panel=0.5px..201.5px full=true
+1050 link cycle active=4 child=6 y=164.5px..200.5px panel=0.5px..201.5px full=true
+1050 first skill active=0 child=3 y=85.5px..121.5px panel=0.5px..201.5px full=true
+1050 last skill active=41 child=44 y=164.5px..200.5px panel=0.5px..201.5px full=true
+1050 manual top active=41 child=3 y=85.5px..121.5px panel=0.5px..201.5px full=true
+1050 manual end active=41 child=44 y=164.5px..200.5px panel=0.5px..201.5px full=true
+boundary 360 Dark English available=104 menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 202px } }
+1051 link cycle active=4 child=6 y=165.5px..201.5px panel=0.5px..202.5px full=true
+1051 link cycle active=0 child=2 y=21.5px..57.5px panel=0.5px..202.5px full=true
+1051 link cycle active=4 child=6 y=165.5px..201.5px panel=0.5px..202.5px full=true
+1051 first skill active=0 child=3 y=85.5px..121.5px panel=0.5px..202.5px full=true
+1051 last skill active=41 child=44 y=165.5px..201.5px panel=0.5px..202.5px full=true
+1051 manual top active=41 child=3 y=85.5px..121.5px panel=0.5px..202.5px full=true
+1051 manual end active=41 child=44 y=165.5px..201.5px panel=0.5px..202.5px full=true
+boundary 360 Dark English available=105 menu=Bounds { origin: Point { x: 16.5px, y: 0.5px }, size: Size { 327px × 203px } }
+1052 link cycle active=4 child=6 y=166.5px..202.5px panel=0.5px..203.5px full=true
+1052 link cycle active=0 child=2 y=22.5px..58.5px panel=0.5px..203.5px full=true
+1052 link cycle active=4 child=6 y=166.5px..202.5px panel=0.5px..203.5px full=true
+1052 first skill active=0 child=3 y=85.5px..121.5px panel=0.5px..203.5px full=true
+1052 last skill active=41 child=44 y=166.5px..202.5px panel=0.5px..203.5px full=true
+1052 manual top active=41 child=3 y=85.5px..121.5px panel=0.5px..203.5px full=true
+1052 manual end active=41 child=44 y=166.5px..202.5px panel=0.5px..203.5px full=true
+boundary 360 Dark English available=106 menu=Bounds { origin: Point { x: 16.5px, y: 2.5px }, size: Size { 327px × 98px } }
+1053 link cycle active=4 child=5 y=63.5px..99.5px panel=2.5px..100.5px full=true
+1053 link cycle active=0 child=1 y=3.5px..39.5px panel=2.5px..100.5px full=true
+1053 link cycle active=4 child=5 y=63.5px..99.5px panel=2.5px..100.5px full=true
+1053 first skill active=0 child=2 y=63.5px..99.5px panel=2.5px..100.5px full=true
+1053 last skill active=41 child=43 y=63.5px..99.5px panel=2.5px..100.5px full=true
+1053 manual top active=41 child=2 y=63.5px..99.5px panel=2.5px..100.5px full=true
+1053 manual end active=41 child=43 y=63.5px..99.5px panel=2.5px..100.5px full=true
+boundary 360 Dark English available=107 menu=Bounds { origin: Point { x: 16.5px, y: 2.5px }, size: Size { 327px × 99px } }
+1054 link cycle active=4 child=5 y=64.5px..100.5px panel=2.5px..101.5px full=true
+1054 link cycle active=0 child=1 y=3.5px..39.5px panel=2.5px..101.5px full=true
+1054 link cycle active=4 child=5 y=64.5px..100.5px panel=2.5px..101.5px full=true
+1054 first skill active=0 child=2 y=63.5px..99.5px panel=2.5px..101.5px full=true
+1054 last skill active=41 child=43 y=64.5px..100.5px panel=2.5px..101.5px full=true
+1054 manual top active=41 child=2 y=63.5px..99.5px panel=2.5px..101.5px full=true
+1054 manual end active=41 child=43 y=64.5px..100.5px panel=2.5px..101.5px full=true
+ok
+test conversation_view::composer::tests::ux_tests::short_page_wrap ... height=480 viewport=Bounds { origin: Point { x: 900px, y: 0px }, size: Size { 300px × 48px } }
+all-skills click Point { x: 1050px, y: 127.5px }, menu=Bounds { origin: Point { x: 916.5px, y: 0.5px }, size: Size { 267px × 146px } } link=Bounds { origin: Point { x: 917.5px, y: 109.5px }, size: Size { 265px × 36px } }
+skills=true draft_focus=false
+active=41 scroll=Point { x: 0px, y: -1452px }
+wrap menu=Bounds { origin: Point { x: 916.5px, y: 0.5px }, size: Size { 267px × 146px } } last=Bounds { origin: Point { x: 917.5px, y: 109.5px }, size: Size { 265px × 36px } }
+verified last click skill0039
+ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 659 filtered out; finished in 39.41s

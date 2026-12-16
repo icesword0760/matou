@@ -1,0 +1,10 @@
+88909a0915e4e3b2148c72a912987c3e29ba025b5dea589a0f4543040dc34750  dsh-commands/lib/index.js
+2829df71d76e08941457d4dd173eac60783e55354921137c8b75e8b5c0d2ecca  dsh-scope/lib/index.js
+17475b5675836c9c9c59f71f6f265f0d9fbddf6ae001e9e1a213e4cfa3784d9b  dsh-sdk-jsonrpc-server/lib/index.js
+5893cc3ae1972b5b5826d5847b72d67ed71b105af25ab9b2c50549af5ca0f214  dsh-acp/lib/index.js
+8673b5cfadfbb6e6ce0bcb341d0ea2877adc2986eab1c2b6c8baf32726534c92  dsh-agent/lib/index.js
+08f06dac668d2639e963753c127230ec8818b47be72e5aed7f5bf637c9f6c16e  dsh-permission-presets/lib/index.js
+ba117f69b62db6ae1d8e546515f1f3309ed4a5ce246223e70315475396f9e5c1  dsh-command-goal/lib/index.js
+5f9ee37cd7bc3922c05148504700ac25eb2179099d494c5721380cd71363ced0  dsh-plan-mode/lib/index.js
+ee8b2519449ad549db3c2d81d652b2b0827492b3ae1d809e8c01df3f79b6ad94  dsh-command-compact/lib/index.js
+b4edc7c4bb6ee763fbf95c233ff931567443547ff6f84c0669b52d05274007b5  dsh-commands/lib/types/builtin.js

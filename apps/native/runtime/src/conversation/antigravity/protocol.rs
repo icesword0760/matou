@@ -1,4 +1,8 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use agent_client_protocol::{
     Agent, JsonRpcMessage, UntypedMessage,
@@ -25,8 +29,12 @@ pub(super) enum OpenKind {
 }
 
 pub(super) struct OpenedSession {
+    pub facts: crate::conversation::restore::RestoreFacts,
     pub id: String,
     pub kind: OpenKind,
+    pub revoked: Arc<AtomicBool>,
+    pub mode_selectable: bool,
+    pub settings: Option<super::config::Settings>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +56,7 @@ pub(super) async fn open_session(
     cwd: PathBuf,
     session_id: Option<String>,
     timeout: Duration,
-    mark_opened: impl FnOnce() + Send + 'static,
+    mark_opened: impl FnOnce(&OpenedSession) + Send + 'static,
 ) -> Result<OpenedSession, AdapterError> {
     let (request, kind) = match &session_id {
         None => (
@@ -88,8 +96,8 @@ pub(super) async fn open_session(
             let opened = result
                 .map_err(|error| failure(error_code, error, false))
                 .and_then(|response| check_session_response(kind, session_id, response));
-            if opened.is_ok() {
-                mark_opened();
+            if let Ok(session) = &opened {
+                mark_opened(session);
             }
             let _ = send.send(opened);
             Ok(())
@@ -117,6 +125,9 @@ fn check_session_response(
     requested_id: Option<String>,
     response: Value,
 ) -> Result<OpenedSession, AdapterError> {
+    let facts = crate::conversation::restore::RestoreFacts::ag(&response);
+    let mode_selectable = super::config::mode_selectable(&response);
+    let settings = super::config::Settings::parse(&response);
     if let Some(id) = requested_id {
         // Standard ACP replies omit sessionId. Check it if a vendor includes it.
         if let Some(reported) = response.get("sessionId")
@@ -136,7 +147,14 @@ fn check_session_response(
             OpenKind::New => unreachable!("new does not carry a requested session ID"),
         }
         .map_err(|error| failure("recovery_failed", error, false))?;
-        return Ok(OpenedSession { id, kind });
+        return Ok(OpenedSession {
+            id,
+            facts,
+            kind,
+            mode_selectable,
+            settings,
+            revoked: Default::default(),
+        });
     }
     let response = serde_json::from_value::<NewSessionResponse>(response)
         .map_err(|error| failure("invalid_session_id", error, false))?;
@@ -148,7 +166,11 @@ fn check_session_response(
         ));
     }
     Ok(OpenedSession {
+        facts,
         id: response.session_id.0.to_string(),
         kind,
+        mode_selectable,
+        revoked: Default::default(),
+        settings,
     })
 }

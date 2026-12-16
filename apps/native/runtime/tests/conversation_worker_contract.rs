@@ -542,6 +542,7 @@ fn question_request() -> ConversationEvent {
         cancel_supported: true,
         request_id: "question".into(),
         questions: vec![Question {
+            header: None,
             id: "subject".into(),
             prompt: "请选择范围".into(),
             options: vec![],

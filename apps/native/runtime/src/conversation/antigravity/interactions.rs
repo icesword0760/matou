@@ -40,6 +40,10 @@ enum Interaction {
 }
 
 impl Interactions {
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn register(
         &mut self,
         session_id: Option<&str>,
@@ -394,6 +398,7 @@ impl Field {
         }
         Ok(Self {
             question: Question {
+                header: None,
                 required: required.contains(&id),
                 id,
                 prompt,
@@ -463,6 +468,7 @@ fn plain_options(values: Vec<String>) -> Vec<QuestionOption> {
     values
         .into_iter()
         .map(|id| QuestionOption {
+            description: None,
             label: id.clone(),
             id,
         })
@@ -473,6 +479,7 @@ fn titled_options(values: Vec<EnumOption>) -> Vec<QuestionOption> {
     values
         .into_iter()
         .map(|option| QuestionOption {
+            description: None,
             id: option.value,
             label: option.title,
         })

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -6,10 +7,11 @@ use std::{
 use matou_native_runtime::conversation::{
     ProviderId,
     history::{
-        HistoryResult, HistoryRow, ReplayBinding, ReplayCursor, ReplayPosition, ReplayRequest,
+        HistoryResult, HistoryRow, ReplayBinding, ReplayCursor, ReplayImage, ReplayPosition, ReplayRequest,
         ReplayScope,
     },
 };
+use crate::conversation_materials::{PreviewImage, render_pixels};
 
 use super::{
     history_process_group::{HistoryEntry, HistoryProcessGroup, project_page},
@@ -84,7 +86,7 @@ impl ReplayRows {
                 !self.positions_from_end.contains_key(&row.id) && seen.insert(row.id.clone())
             })
         });
-        if unlocated_gap || provider == ProviderId::Codex {
+        if unlocated_gap {
             // A page-level gap does not say which rows straddle it.
             rows.flatten()
                 .filter(|row| !super::history_process_group::blank_assistant(row))
@@ -153,9 +155,25 @@ impl ReplayRows {
     }
 }
 
+type Photos = HashMap<String, Vec<(usize, PreviewImage)>>;
+
+fn prepare_photos(images: Vec<ReplayImage>) -> Photos {
+    let mut photos = Photos::default();
+    for image in images.into_iter().take(ReplayImage::MAX_COUNT) {
+        if let Some((original, pixels)) = image.preview() {
+            let thumb = render_pixels(pixels);
+            photos.entry(image.row).or_default().push((image.offset, PreviewImage { original, thumb }));
+        }
+    }
+    photos
+}
+
 #[derive(Default)]
 pub(super) struct ReplayTimeline {
     binding: Option<ReplayBinding>,
+    final_reply: Option<String>,
+    photos: Photos,
+    pub(super) reply_expired: bool,
     entries: ReplayRows,
     expanded: HashSet<String>,
     earlier: Option<ReplayCursor>,
@@ -165,7 +183,41 @@ pub(super) struct ReplayTimeline {
     disconnected: bool,
 }
 
+fn replay_text(row: &HistoryRow) -> Option<&str> {
+    if row.kind == HistoryItemKind::User && row.payload["noRecordedReply"] == true {
+        row.payload["content"].as_str()
+    } else {
+        row.payload.as_str()
+    }
+}
+
 impl ReplayTimeline {
+    pub(super) fn loaded_messages(&self, locale: matou_native_core::sessions::InterfaceLocale) -> impl Iterator<Item = (HistoryItemKind, Cow<'_, str>)> {
+        self.entries.rows.iter().filter_map(move |entry| {
+            let ReplayRow::Plain(row) = entry else { return None };
+            if !matches!(row.kind, HistoryItemKind::User | HistoryItemKind::Assistant) {
+                return None;
+            }
+            let text = match replay_text(row) {
+                Some(text) => Cow::Borrowed(text),
+                None if row.kind == HistoryItemKind::User => {
+                    Cow::Owned(conversation_cards::QuestionReply::from_history(row)?.text(locale))
+                }
+                None => return None,
+            };
+            Some((row.kind, text))
+        })
+    }
+
+    pub(super) fn final_reply(&self, provider: ProviderId) -> Option<&str> {
+        let binding = self.binding.as_ref()?;
+        if self.disconnected || self.reply_expired || binding.provider != provider {
+            return None;
+        }
+        let ReplayRow::Plain(row) = self.entries.rows.back()? else { return None };
+        if row.kind != HistoryItemKind::Assistant || self.final_reply.as_ref()? != &row.id { return None; }
+        row.payload.as_str().filter(|s| !s.trim().is_empty())
+    }
     fn header(&self) -> bool {
         self.pending.is_some() || self.earlier.is_some() || self.gap || self.retry.is_some()
     }
@@ -192,34 +244,68 @@ impl ReplayTimeline {
 }
 
 impl ConversationView {
+    fn reset_history(&mut self) {
+        self.composer.clear_reply();
+        self.timeline = Timeline::default();
+        self.live_rows = LiveRows::default();
+        self.latest_worker_event = None;
+        self.replay = ReplayTimeline::default();
+        self.refresh_local_actions();
+        self.expanded_tools.clear();
+        self.request_controls.clear();
+        self.request_in_flight = None;
+        self.pinned_request = None;
+        self.request_focus = None;
+        self.usage = None;
+        self.follow_tail = true;
+        self.scroll_anchor = None;
+        self.list.reset(0);
+        self.history_panel = HistoryPanel::default();
+        self.panel_request = None;
+        self.history_detail = None;
+        self.history_pending = false;
+        self.history_starts.clear();
+    }
+
+    pub(super) fn expire_resume_history(&mut self, envelope: &EventEnvelope) {
+        if envelope.meta.provider.uses_resume_snapshot()
+            && matches!(envelope.event, ConversationEvent::Ready)
+            && self.replay.binding.as_ref().is_some_and(|old| {
+                // A newer Ready alone cannot replace the bound session. Only
+                // HistoryBinding may authorize a change of native identity.
+                old.provider == envelope.meta.provider
+                    && old.session_id == envelope.meta.session_id
+                    && (self.replay.disconnected || old.generation < envelope.meta.generation)
+            })
+        {
+            self.reset_history();
+        }
+    }
+
     pub(super) fn bind_history(&mut self, binding: ReplayBinding, cx: &mut Context<Self>) {
         let previous = self.replay.binding.as_ref();
-        if previous == Some(&binding) && !self.replay.disconnected {
+        // A checked DSH resume opens the original root and captures its whole
+        // transcript, including turns previously rendered as live events.
+        let replaces_history = binding.provider.uses_resume_snapshot()
+            || (binding.provider == ProviderId::Dsh && binding.read_on_mount);
+        if !self.replay.disconnected && (previous == Some(&binding)
+            || (replaces_history
+                && self.latest_worker_event.is_some_and(|(generation, _)| generation > binding.generation))
+            || previous.is_some_and(|old| replaces_history
+                && old.provider == binding.provider && old.generation > binding.generation))
+        {
             return;
         }
-        let different_history = self.replay.disconnected
+        let different_history = (replaces_history && previous.is_none()
+            && !self.timeline.items().is_empty())
+            || self.replay.disconnected
             || previous.is_some_and(|old| {
                 old.provider != binding.provider || old.session_id != binding.session_id
+                    // A managed resume freezes the whole thread, including prior live turns.
+                    || (replaces_history && old.snapshot != binding.snapshot)
             });
         if different_history {
-            self.timeline = Timeline::default();
-            self.live_rows = LiveRows::default();
-            self.latest_worker_event = None;
-            self.replay = ReplayTimeline::default();
-            self.expanded_tools.clear();
-            self.request_controls.clear();
-            self.request_in_flight = None;
-            self.pinned_request = None;
-            self.request_focus = None;
-            self.usage = None;
-            self.follow_tail = true;
-            self.scroll_anchor = None;
-            self.list.reset(0);
-            self.history_panel = HistoryPanel::default();
-            self.panel_request = None;
-            self.history_detail = None;
-            self.history_pending = false;
-            self.history_starts.clear();
+            self.reset_history();
         }
 
         let previous = self.replay.binding.replace(binding.clone());
@@ -247,8 +333,14 @@ impl ConversationView {
     }
 
     pub(crate) fn history_disconnected(&mut self) {
+        // A replacement runtime starts its own worker sequence. Bound views
+        // reset this watermark when the new history binding arrives.
+        if self.replay.binding.is_none() {
+            self.latest_worker_event = None;
+        }
         if self.replay.binding.is_some() {
             self.replay.disconnected = true;
+            self.replay.photos.clear();
             if let Some(read) = self.replay.pending.take() {
                 self.replay.retry = Some(read.position);
             }
@@ -258,6 +350,7 @@ impl ConversationView {
             self.history_failed = true;
         }
         self.panel_request = None;
+        self.refresh_local_actions();
     }
 
     pub(super) fn request_timeline_history(
@@ -298,7 +391,37 @@ impl ConversationView {
     fn receive_timeline_history(
         &mut self,
         read: ReplayRequest,
+        mut result: HistoryResult,
+        cx: &mut Context<Self>,
+    ) {
+        if let HistoryResult::Page(page) = &mut result
+            && !page.images.is_empty()
+            && self.replay.pending.as_ref() == Some(&read)
+            && !self.replay.disconnected
+            && self.replay.binding.as_ref().is_some_and(|b|
+                b.provider.uses_resume_snapshot() && b.snapshot == page.snapshot)
+        {
+            // Insert a fully measured row once. The decoder runs off the UI
+            // thread and a changed session or cursor discards the result.
+            let images = std::mem::take(&mut page.images);
+            let job = cx.background_executor().spawn(async move { prepare_photos(images) });
+            cx.spawn(async move |this, cx| {
+                let photos = job.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.finish_timeline_history(read, result, photos, cx);
+                    cx.notify();
+                });
+            }).detach();
+            return;
+        }
+        self.finish_timeline_history(read, result, Photos::default(), cx);
+    }
+
+    fn finish_timeline_history(
+        &mut self,
+        read: ReplayRequest,
         result: HistoryResult,
+        photos: Photos,
         cx: &mut Context<Self>,
     ) {
         if self.replay.pending.as_ref() != Some(&read) || self.replay.disconnected {
@@ -315,12 +438,16 @@ impl ConversationView {
                 .as_ref()
                 .filter(|binding| binding.snapshot == page.snapshot)
         {
+            if matches!(read.position, ReplayPosition::Latest) {
+                self.replay.final_reply = page.final_reply;
+            }
             let entries = self.replay.entries.project(
                 binding.provider,
                 page.rows.into_iter().map(Some),
                 page.gap.is_some(),
             );
             inserted = entries.len();
+            self.replay.photos.extend(photos);
             self.replay
                 .entries
                 .prepend(&page.snapshot, entries, |_| GroupDisclosure::new(cx));
@@ -330,6 +457,7 @@ impl ConversationView {
             self.replay.retry = Some(read.position);
         }
         self.splice_history(old_header, inserted, offset);
+        self.refresh_local_actions();
     }
 
     fn splice_history(&mut self, old_header: usize, inserted: usize, offset: ListOffset) {
@@ -393,21 +521,23 @@ impl ConversationView {
         }
     }
 
-    pub(super) fn restore_scroll(&self, offset: Pixels) {
+    pub(super) fn scroll_target(&self, offset: Pixels) -> Option<ListOffset> {
         if self.follow_tail {
-            self.list.scroll_to(ListOffset {
+            Some(ListOffset {
                 item_ix: self.row_count(),
                 offset_in_item: px(0.),
-            });
-        } else if let Some(index) = self
-            .scroll_anchor
-            .as_ref()
-            .and_then(|anchor| self.anchor_index(anchor))
-        {
-            self.list.scroll_to(ListOffset {
-                item_ix: index,
+            })
+        } else {
+            Some(ListOffset {
+                item_ix: self.anchor_index(self.scroll_anchor.as_ref()?)?,
                 offset_in_item: offset,
-            });
+            })
+        }
+    }
+
+    pub(super) fn restore_scroll(&self, offset: Pixels) {
+        if let Some(target) = self.scroll_target(offset) {
+            self.list.scroll_to(target);
         }
     }
 
@@ -464,7 +594,7 @@ impl ConversationView {
     ) -> Div {
         match row {
             ReplayRow::Plain(row) => {
-                self.render_history_row(surface, row.kind, &row.id, &row.payload, window, cx)
+                self.render_history_content(surface, row, None, window, cx)
             }
             ReplayRow::Group {
                 snapshot,
@@ -517,9 +647,7 @@ impl ConversationView {
                         (
                             self.render_history_content(
                                 surface,
-                                row.kind,
-                                &row.id,
-                                &row.payload,
+                                row,
                                 Some(scroll),
                                 window,
                                 cx,
@@ -678,28 +806,15 @@ impl ConversationView {
         }
     }
 
-    pub(super) fn render_history_row(
-        &self,
-        surface: HistorySurface,
-        kind: HistoryItemKind,
-        id: &str,
-        payload: &serde_json::Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        self.render_history_content(surface, kind, id, payload, None, window, cx)
-    }
-
     fn render_history_content(
         &self,
         surface: HistorySurface,
-        kind: HistoryItemKind,
-        id: &str,
-        payload: &serde_json::Value,
-        details_scroll: Option<ScrollHandle>,
+        row: &HistoryRow,
+        details_scroll: Option<[ScrollHandle; 2]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let (kind, id, payload) = (row.kind, row.id.as_str(), &row.payload);
         let grouped = details_scroll.is_some();
         let colors = self.colors();
         let style = ConversationStyle::resolve(&self.skin);
@@ -725,6 +840,22 @@ impl ConversationView {
         };
         let framed =
             || framed_panel(colors).child(conversation_text(label).text_color(rgba(colors.muted)));
+        if kind == HistoryItemKind::Approval && !legacy_panel
+            && let Some(decision @ ("deny" | "cancel")) = payload["decision"].as_str()
+        {
+            let result = if decision == "cancel" {
+                self.strip_locale.text("已取消", "Cancelled")
+            } else {
+                self.strip_locale.text("已拒绝", "Denied")
+            };
+            let tool = payload["name"].as_str().unwrap_or_default();
+            let row = conversation_cards::approval_summary(&style, result, tool);
+            return if inline {
+                message_row(&style).child(message_column(&style).child(row))
+            } else {
+                row
+            };
+        }
         if matches!(kind, HistoryItemKind::ToolUse | HistoryItemKind::ToolResult)
             && payload.get("taskId").is_none()
         {
@@ -737,6 +868,26 @@ impl ConversationView {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(label);
             let status = history_tool_status(kind, payload);
+            let locale = self.strip_locale;
+            let codex = self.provider.is_some_and(|p| p.id() == ProviderId::Codex);
+            if codex && name == "review" && matches!(status, Some(ToolStatus::Cancelled | ToolStatus::Failed)) {
+                let title = if status == Some(ToolStatus::Cancelled) {
+                    locale.text("审查已停止", "Review stopped")
+                } else {
+                    locale.text("审查失败", "Review failed")
+                };
+                let note = conversation_text(title).text_color(rgba(colors.muted));
+                return if inline { message_row(&style).child(message_column(&style).child(note)) }
+                    else { framed_panel(colors).child(note) };
+            }
+            let codex_result = codex && payload["turnIndex"].is_u64();
+            let name = match (codex_result, name) {
+                (true, "commandExecution") => locale.text("执行命令", "Command"),
+                (true, "fileChange") => locale.text("修改文件", "File change"),
+                (true, "mcpToolCall") => locale.text("调用 MCP 工具", "MCP tool"),
+                (true, "dynamicToolCall") => locale.text("调用工具", "Tool call"),
+                _ => name,
+            };
             // An unmarked historical result uses the shared dash glyph at
             // display time. Its recorded status is still unknown.
             let display_status =
@@ -745,10 +896,20 @@ impl ConversationView {
                 .as_str()
                 .or_else(|| payload["content"].as_str())
                 .unwrap_or("");
-            let summary = if kind == HistoryItemKind::ToolUse || payload.get("input").is_some() {
+            let summary = if codex_result {
+                let label = match status {
+                    Some(ToolStatus::Succeeded) => locale.text("成功", "Succeeded"),
+                    Some(ToolStatus::Failed) => locale.text("失败", "Failed"),
+                    Some(ToolStatus::Cancelled) => locale.text("已取消", "Cancelled"),
+                    _ => locale.text("状态未知", "Unknown status"),
+                };
+                payload["exitCode"].as_i64().map_or_else(|| label.to_owned(), |exit| {
+                    format!("{label} · {} {exit}", locale.text("退出码", "Exit code"))
+                })
+            } else if kind == HistoryItemKind::ToolUse || payload.get("input").is_some() {
                 payload
                     .get("input")
-                    .map(conversation_cards::describe_arguments)
+                    .map(|input| conversation_cards::visible_arguments(input, locale))
                     .unwrap_or_default()
             } else {
                 content
@@ -758,21 +919,44 @@ impl ConversationView {
                     .to_owned()
             };
             let summary = if summary.trim().is_empty() {
-                name.to_owned()
+                // Some history sources deliberately retain only name and
+                // outcome. Do not echo the name twice or infer hidden arguments.
+                match status {
+                    Some(ToolStatus::Succeeded) => locale.text("已完成", "Completed"),
+                    Some(ToolStatus::Failed) => locale.text("未完成", "Failed"),
+                    Some(ToolStatus::Cancelled) => locale.text("已取消", "Cancelled"),
+                    None => locale.text("状态未知", "Status unknown"),
+                }.to_owned()
             } else {
                 summary
             };
-            let body = if kind == HistoryItemKind::ToolUse {
-                let empty = serde_json::Value::Null;
+            if payload["matchedCall"] == true {
+                // This journal contains only the matched name and outcome.
+                // There is no user-facing detail to open.
+                let (glyph, color) = self.tool_glyph(&style, display_status);
+                let row = div()
+                    .debug_selector(move || format!("conversation-history-tool-{id}"))
+                    .flex().items_center().min_w_0().h(px(style.tool_row_height))
+                    .text_size(px(13.)).line_height(px(24.)).text_color(rgba(style.secondary))
+                    .child(div().flex_none().w(px(16.)).mr(px(6.)).text_center()
+                        .text_color(rgba(color)).child(glyph))
+                    .child(div().truncate().child(format!("{name} · {summary}")));
+                return if inline && !grouped {
+                    message_row(&style).child(message_column(&style).child(row))
+                } else { row };
+            }
+            let body = if expanded {
+                let details = codex_result.then(|| serde_json::Value::String(summary.clone()));
+                let output = details.as_ref().or_else(|| payload.get("output").filter(|v| !v.is_null()))
+                    .or_else(|| payload.get("content"))
+                    .or_else(|| (kind == HistoryItemKind::ToolResult).then_some(payload));
                 conversation_cards::format_tool_details(
-                    payload.get("input").unwrap_or(&empty),
+                    payload.get("input"),
                     payload["stream"].as_str().unwrap_or_default(),
-                    payload.get("output"),
+                    output,
                 )
-            } else if content.is_empty() {
-                serde_json::to_string_pretty(payload).unwrap_or_default()
             } else {
-                content.to_owned()
+                conversation_cards::ToolDetails::default()
             };
             let row_id = id.clone();
             let row = self.tool_disclosure(
@@ -805,7 +989,22 @@ impl ConversationView {
                 row
             };
         }
-        if let Some(text) = payload.as_str() {
+        if kind == HistoryItemKind::Compaction && (inline || payload["unconfirmedTask"] == true) {
+            let marker = self.compaction_marker(&style, payload["unconfirmedTask"] == true);
+            return if inline {
+                message_row(&style).child(message_column(&style).child(marker))
+            } else { marker };
+        }
+        if kind == HistoryItemKind::User && !legacy_panel
+            && let Some(reply) = conversation_cards::QuestionReply::from_history(row)
+        {
+            return if inline {
+                message_row(&style).child(self.question_reply(message_column(&style), style, key, &reply, window, cx))
+            } else {
+                framed().child(selectable_text(key, &reply.text(self.strip_locale), window, cx))
+            };
+        }
+        if let Some(text) = replay_text(row) {
             if kind == HistoryItemKind::Assistant {
                 let markdown =
                     conversation_skin::assistant_markdown(key, text, &self.skin, window, cx);
@@ -819,17 +1018,25 @@ impl ConversationView {
                     framed().child(assistant_row(div(), style, markdown))
                 };
             }
+            let missing = kind == HistoryItemKind::User && payload["noRecordedReply"] == true;
             if inline && kind == HistoryItemKind::User {
-                return message_row(&style).child(user_row(
-                    message_column(&style),
-                    style,
-                    selectable_text(key, text, window, cx),
+                if let Some(photos) = self.replay.photos.get(id)
+                    && let Some(body) = photo_body(text, photos.iter().map(|(offset, _)| *offset))
+                {
+                    let images = photos.iter().map(|(_, image)| image.clone()).collect();
+                    return message_row(&style).child(self.user_message(
+                        style, key, &body, images, row.timestamp_ms, missing, window, cx,
+                    ));
+                }
+                return message_row(&style).child(self.user_message(
+                    style, key, text, Vec::new(), row.timestamp_ms, missing, window, cx,
                 ));
             }
+            let frame = framed().when(missing, |f| f.child(self.missing_reply_note(&style)));
             return if legacy_panel {
-                framed().child(conversation_text(text))
+                frame.child(conversation_text(text))
             } else {
-                framed().child(selectable_text(key, text, window, cx))
+                frame.child(selectable_text(key, text, window, cx))
             };
         }
 
@@ -906,12 +1113,13 @@ pub(super) fn selectable_text(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
+    // A <br> in a paragraph is parsed as a detached, empty node here.
+    // Keep literal line breaks and indentation in the selectable text run.
     let escaped = text
         .replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\n', "<br>");
-    TextView::html(key, format!("<p>{escaped}</p>"), window, cx)
+        .replace('>', "&gt;");
+    TextView::html(key, format!("<pre>{escaped}</pre>"), window, cx)
         .selectable(true)
         .min_w_0()
 }
@@ -961,9 +1169,12 @@ mod tests {
 
     fn page(snapshot: &str, from: usize, to: usize, more: bool) -> ReplayPage {
         ReplayPage {
+            final_reply: None,
             snapshot: snapshot.into(),
+            images: vec![],
             rows: (from..to)
                 .map(|id| HistoryRow {
+                    timestamp_ms: None,
                     id: format!("saved:{id}"),
                     kind: HistoryItemKind::Assistant,
                     payload: json!(format!(
@@ -1004,6 +1215,143 @@ mod tests {
             },
             cx,
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn tool_layout_across_widths() {
+        for width in [360., 520., 952.] {
+            for history in [true, false] {
+                let mut cx = TestAppContext::single();
+                let host = cx.add_window(|_, cx| view(cx));
+                let mut visual = VisualTestContext::from_window(host.into(), &cx);
+                visual.simulate_resize(size(px(width), px(720.)));
+                host.update(&mut cx, |view, _, cx| {
+                    let input = json!({"summary": format!("{} +12", "very long summary ".repeat(20)),
+                        "items": (0..80).collect::<Vec<_>>()});
+                    let output = "result line\n".repeat(80);
+                    if history {
+                        view.bind_history(binding("tools", "session", 5), cx);
+                        let mut saved = page("tools", 0, 16, false);
+                        let tool = &mut saved.rows[15];
+                        tool.kind = HistoryItemKind::ToolResult;
+                        tool.payload = json!({"name":"Read","input":input,"content":output,"isError":true});
+                        deliver(view, saved, cx);
+                    } else {
+                        let mut start = live(1, "read", "");
+                        start.event = ConversationEvent::ToolStarted {
+                            activity: None, tool_id: "read".into(), item_id: "read".into(),
+                            name: "Read".into(), input,
+                        };
+                        view.apply(start, cx);
+                        let mut end = live(2, "read", "");
+                        end.event = ConversationEvent::ToolEnded {
+                            tool_id: "read".into(), status: ToolStatus::Failed, output: Some(json!(output)),
+                        };
+                        view.apply(end, cx);
+                    }
+                }).unwrap();
+                let draw = |visual: &mut VisualTestContext| {
+                    for _ in 0..2 {
+                        visual.update(|window, cx| window.draw(cx).clear());
+                    }
+                };
+                draw(&mut visual);
+                let head = visual.debug_bounds(if history {
+                    "conversation-history-process-head-saved:15"
+                } else {
+                    "conversation-process-head-1"
+                }).unwrap();
+                visual.simulate_click(head.center(), Modifiers::none());
+                draw(&mut visual);
+                let row = visual.debug_bounds("conversation-tool-summary-row").unwrap();
+                let summary = visual.debug_bounds("conversation-tool-summary").unwrap();
+                eprintln!("width={width} history={history} row={row:?} summary={summary:?}");
+                assert_eq!(row.size.height, px(24.));
+                assert!(visual.debug_bounds("conversation-tool-icon-✕").is_some());
+                assert!(visual.debug_bounds("conversation-tool-detail-card").is_none());
+                let count = visual.debug_bounds("conversation-tool-count").unwrap();
+                let arrow = visual.debug_bounds("conversation-tool-arrow").unwrap();
+                eprintln!("count={count:?} arrow={arrow:?}");
+                assert!(summary.right() <= count.left() && count.right() <= arrow.left());
+                assert!(arrow.right() <= row.right() && count.size.height == px(24.));
+                visual.simulate_click(row.center(), Modifiers::none());
+                draw(&mut visual);
+                if history {
+                    // The group preserves its header anchor when opened near the bottom.
+                    host.update(&mut cx, |view, _, _| view.list.scroll_to_reveal_item(15)).unwrap();
+                    draw(&mut visual);
+                }
+                let card = visual.debug_bounds("conversation-tool-detail-card").unwrap();
+                eprintln!("card={card:?}");
+                let input = visual.debug_bounds("conversation-tool-IN").unwrap();
+                let output = visual.debug_bounds("conversation-tool-OUT").unwrap();
+                eprintln!("IN={input:?} OUT={output:?}");
+                assert_eq!(card.left() - row.left(), px(4.));
+                assert_eq!(input.size.height, px(150.));
+                assert_eq!(output.size.height, px(150.));
+                assert!(input.bottom() <= output.top());
+                let outer = host.update(&mut cx, |view, _, _| view.list.logical_scroll_top()).unwrap();
+                for (section, moving, fixed) in [
+                    (input, "conversation-tool-IN-text", "conversation-tool-OUT-text"),
+                    (output, "conversation-tool-OUT-text", "conversation-tool-IN-text"),
+                ] {
+                    let before = visual.debug_bounds(moving).unwrap();
+                    let other = visual.debug_bounds(fixed).unwrap();
+                    visual.simulate_event(ScrollWheelEvent {
+                        position: section.center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-48.))),
+                        ..Default::default()
+                    });
+                    draw(&mut visual);
+                    let after = visual.debug_bounds(moving).unwrap();
+                    eprintln!("{moving} before={before:?} after={after:?}");
+                    assert_eq!(before.top() - after.top(), px(48.));
+                    assert_eq!(visual.debug_bounds(fixed).unwrap(), other);
+                    assert_eq!(visual.debug_bounds("conversation-tool-detail-card").unwrap(), card);
+                    host.update(&mut cx, |view, _, _| {
+                        let now = view.list.logical_scroll_top();
+                        assert_eq!(now.item_ix, outer.item_ix);
+                        assert_eq!(now.offset_in_item, outer.offset_in_item);
+                    }).unwrap();
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn standalone_output_scroll_does_not_move_messages() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(520.), px(600.)));
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("output", "session", 5), cx);
+            let mut saved = page("output", 0, 24, false);
+            saved.rows[12].kind = HistoryItemKind::ToolResult;
+            saved.rows[12].payload = json!({"content":"line\n".repeat(100)});
+            deliver(view, saved, cx);
+            view.replay.expanded.insert("saved:12".into());
+            view.follow_tail = false;
+            view.list.scroll_to(ListOffset { item_ix: 12, offset_in_item: px(0.) });
+        }).unwrap();
+        for _ in 0..2 {
+            visual.update(|window, cx| window.draw(cx).clear());
+        }
+        assert!(visual.debug_bounds("conversation-tool-IN").is_none());
+        let section = visual.debug_bounds("conversation-tool-OUT").unwrap();
+        let text = visual.debug_bounds("conversation-tool-OUT-text").unwrap();
+        for delta in [-48., 48.] {
+            visual.simulate_event(ScrollWheelEvent {
+                position: section.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            visual.update(|window, cx| window.draw(cx).clear());
+            let moved = visual.debug_bounds("conversation-tool-OUT-text").unwrap();
+            eprintln!("standalone section={section:?} delta={delta} text={moved:?}");
+            assert_eq!(visual.debug_bounds("conversation-tool-OUT").unwrap(), section);
+            assert_eq!(moved.top(), text.top() + px(delta.min(0.)));
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -1465,6 +1813,52 @@ mod tests {
             assert!(!view.replay.expanded.contains("saved:14"))
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn resumed_dsh_replaces_old_and_live_rows_without_a_spurious_gap() {
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| view(cx));
+        host.update(&mut cx, |view, _, cx| {
+            view.bind_history(binding("before", "session", 5), cx);
+            deliver(view, page("before", 0, 1, false), cx);
+            view.apply(live(1, "first-live", "实时"), cx);
+            view.bind_history(binding("resumed", "session", 6), cx);
+            deliver(view, page("resumed", 0, 2, false), cx);
+            view.bind_history(binding("before", "session", 5), cx);
+            assert!(!view.replay.gap && view.replay.pending.is_none());
+            assert_eq!(view.row_count(), 2);
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn resume_replaces_previous_turns_without_duplicating_live_rows() {
+        for provider in [ProviderId::Codex, ProviderId::Claude, ProviderId::Antigravity] {
+            let mut cx = TestAppContext::single();
+            let host = cx.add_window(|_, cx| view(cx));
+            host.update(&mut cx, |view, _, cx| {
+                let snapshot_for = |snapshot, generation| ReplayBinding {
+                    provider, ..binding(snapshot, "session", generation)
+                };
+                view.bind_history(snapshot_for("first", 5), cx);
+                deliver(view, page("first", 0, 2, false), cx);
+                view.bind_history(snapshot_for("second", 7), cx);
+                assert!(view.replay.pending.is_some());
+                deliver(view, page("second", 0, 4, false), cx);
+                assert_eq!(view.row_count(), 4);
+                view.bind_history(snapshot_for("second", 7), cx);
+                assert!(view.replay.pending.is_none());
+                view.bind_history(snapshot_for("first", 5), cx);
+                assert_eq!(view.row_count(), 4, "a stale binding must not replace a newer page");
+                let mut ready = live(1, "", "");
+                ready.meta.provider = provider;
+                ready.meta.generation = 8;
+                ready.event = ConversationEvent::Ready;
+                view.apply(ready, cx);
+                assert!(view.replay.binding.is_none());
+                assert_eq!(view.row_count(), 0);
+            }).unwrap();
+        }
     }
 
     #[::core::prelude::v1::test]

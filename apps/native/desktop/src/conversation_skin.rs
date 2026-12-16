@@ -99,11 +99,6 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div().min_w_0().text_color(rgba(color)).child(text.into())
 }
 
-pub(super) fn primary_button_text(colors: SurfaceRolePalette) -> Hsla {
-    let _ = colors;
-    rgba(primary_button_foreground()).into()
-}
-
 pub(super) const fn primary_button_foreground() -> u32 {
     0xffffffff
 }

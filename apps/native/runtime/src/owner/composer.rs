@@ -1,0 +1,1673 @@
+//! One private runtime child owns one desktop pipe. Each card issues a fresh,
+//! opaque scope after Ready. A bind never turns a legacy SubmitDraft into a command.
+use super::*;
+use crate::protocol::{ComposerAction, ComposerUpdate, OperationOutcome, Submit};
+use ConversationUpdate::Composer;
+use conversation::composer::catalog::{Catalog, Scope};
+
+// A verified session policy is not a CLI preset. On recovery never send a
+// speculative policy: let the service report it, then compare with the ticket.
+pub(super) fn restore_codex_approval(
+    args: &mut Vec<std::ffi::OsString>, facts: &restore::RestoreFacts, ticket: &Value,
+) -> Result<()> {
+    use crate::protocol::ApprovalPolicy;
+    let blocked = restore_gate::PERMISSION_PENDING;
+    let (mode, next) = facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).context(blocked)?;
+    ensure!(facts.network == Some(false) && facts.provider == ProviderId::Codex && facts.read_scope.is_some(), blocked);
+    let index = args.iter().position(|arg| arg == "--ask-for-approval").context(blocked)?;
+    let tail: Vec<_> = args[index + 1..].iter().filter_map(|arg| arg.to_str()).collect();
+    ensure!(tail.len() == args.len() - index - 1 && matches!(tail.as_slice(),
+        ["on-request" | "untrusted", "--sandbox", "read-only"]
+        | ["on-request", "-c", "sandbox_mode=\"read-only\"", "-c", "default_permissions=\":read-only\"",
+           "-c", "approvals_reviewer=\"user\""]), blocked);
+    let plan_change = matches!(ticket["target"].as_str(), Some("PlanOn" | "PlanOff"));
+    if plan_change {
+        let plan = facts.permission.and_then(|p| p.planning()).context(blocked)?;
+        ensure!(ticket["target"] == if plan { "PlanOff" } else { "PlanOn" }
+            && ticket["id"].as_str().is_some_and(|s| !s.is_empty()), blocked);
+    }
+    if ticket.is_null() || plan_change {
+        args[index + 1] = mode.into();
+    } else {
+        let target = if next == "untrusted" { ApprovalPolicy::Untrusted } else { ApprovalPolicy::OnRequest };
+        ensure!(ticket["target"] == json!(target) && ticket["id"].as_str().is_some_and(|v| !v.is_empty()), blocked);
+        // No approval, sandbox or reviewer override may mask the actual reply.
+        args.truncate(index);
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_permission_recheck_preserves_baseline_without_sending_either_policy() {
+    use crate::protocol::{ApprovalPolicy, PermissionFact, Reviewer, SandboxScope};
+    let facts = restore::RestoreFacts::codex("id".into(), &json!({"sandbox":{"type":"readOnly","networkAccess":false}}),
+        Some(PermissionFact::Codex { plan: false, sandbox: SandboxScope::ReadOnly,
+            approval: ApprovalPolicy::OnRequest, reviewer: Reviewer::User }));
+    let original = || ["--ask-for-approval", "on-request", "--sandbox", "read-only"]
+        .map(std::ffi::OsString::from).to_vec();
+    let mut args = original();
+    restore_codex_approval(&mut args, &facts, &json!({"id":"ticket","target":"Untrusted"})).unwrap();
+    assert!(args.is_empty());
+    assert_eq!(facts.permission.unwrap().plan_change(ProviderId::Codex).unwrap().0, "on-request");
+    let mut args = original();
+    restore_codex_approval(&mut args, &facts, &Value::Null).unwrap();
+    assert_eq!(args[1], "on-request");
+    args[3] = "workspace-write".into();
+    assert!(restore_codex_approval(&mut args, &facts, &Value::Null).is_err());
+}
+
+struct LateMaterial {
+    op: Submit,
+    items: Vec<Uuid>,
+    reply: mpsc::Receiver<OperationOutcome>,
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    subscribed: bool,
+    pub(super) last_edit: u64,
+    pub(super) cleared: Option<draft_edits::SubmittedDraft>,
+    discovering: bool,
+    discovery_seq: u64,
+    pub(super) discovery: Option<Catalog>,
+    pub(super) menu: conversation::MenuSnapshot,
+    permission: Option<crate::protocol::PermissionFact>,
+    codex_approval_change: bool,
+    pub(super) permission_binding: Option<(String, u64)>,
+    // Independent of draft versions: neither edits nor reconnects settle a write.
+    permission_ticket: Option<String>,
+    requested: bool,
+    refreshing: Option<mpsc::Receiver<()>>,
+    diff: Option<(u64, mpsc::Receiver<crate::protocol::GitChanges>)>,
+    archive: Option<(u64, mpsc::Receiver<OperationOutcome>)>,
+    turn: Option<String>,
+    advertised: Option<String>,
+    material_turn: Option<String>,
+    sent_items: Vec<Uuid>,
+    late: Option<LateMaterial>,
+    stop: Option<(u64, mpsc::Receiver<OperationOutcome>)>,
+    pub(super) scope: u64,
+    revision: u64,
+    enabled: bool,
+    materials_enabled: bool,
+    bound: Option<Submit>,
+    pending: Option<(Submit, mpsc::Receiver<OperationOutcome>)>,
+    uncertain: Vec<Submit>,
+    last_result: Option<(Submit, OperationOutcome)>,
+    last_id: u64,
+}
+
+impl Session {
+    fn setting(&self, id: &str) -> Option<&crate::protocol::ModelOptions> {
+        match id {
+            "model-value" => self.menu.model.as_ref(),
+            "effort-value" => self
+                .menu
+                .reasoning
+                .as_ref()
+                .filter(|m| m.option == "effort"),
+            _ => None,
+        }
+    }
+    pub(super) fn subscribed(&self) -> bool {
+        self.subscribed
+    }
+    pub(super) fn observe(&mut self, envelope: &conversation::EventEnvelope) {
+        use conversation::ConversationEvent::*;
+        match &envelope.event {
+            Ready => self.turn = None,
+            TurnStarted { turn_id } => self.turn = Some(turn_id.clone()),
+            TurnEnded { turn_id, .. } | TurnStoppedLocally { turn_id, .. }
+                if self.turn.as_ref() == Some(turn_id) =>
+            {
+                self.turn = None;
+                self.material_turn = None;
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn requires_target(&self, state: EngineState) -> bool {
+        self.subscribed
+            && matches!(
+                state,
+                EngineState::Ready {
+                    root_running: true,
+                    ..
+                }
+            )
+    }
+    pub(super) fn revoke(&mut self) {
+        self.cleared = None;
+        self.last_edit = 0;
+        self.scope = 0;
+        self.diff = None;
+        self.archive = None;
+        self.discovering = false;
+        self.discovery = None;
+        // The replacement connection cannot settle a previous pipe's ticket.
+        if let Some((op, _)) = self.pending.take() {
+            self.uncertain.push(op);
+        }
+        self.stop = None;
+        self.sent_items.clear();
+        self.late = None;
+        self.material_turn = None;
+        self.requested = false;
+        self.refreshing = None;
+        self.menu = Default::default();
+        self.permission = None;
+        self.codex_approval_change = false;
+        self.enabled = false;
+        self.bound = None;
+    }
+    pub(super) fn can_recheck_permission(&self) -> bool {
+        self.permission_locked() && self.pending.is_none()
+    }
+    pub(super) fn permission_locked(&self) -> bool {
+        self.permission_ticket.is_some()
+    }
+    pub(super) fn busy(&self, draft: &ConversationDraft) -> bool {
+        self.stop.is_some()
+            || self.pending.as_ref().is_some_and(|(op, _)| !op.changes_policy())
+            || self.uncertain.iter().any(|op| {
+                op.generation == draft.generation
+                    && op.version == draft.version
+                    && op.consumes_draft()
+            })
+    }
+}
+
+impl ConversationCard {
+    fn composer_ready(&self, running: bool) -> bool {
+        self.ready_identity_matches(&self.spec.card_id, None)
+            && !self.worker_failed
+            && self.identity.as_ref().is_some_and(|id| !id.is_empty())
+            && matches!(self.state,EngineState::Ready{root_running,waiting:false,..} if root_running==running)
+    }
+    fn can_interrupt(&self) -> bool {
+        self.worker.supports_interrupt
+            || (self.spec.provider == ProviderId::Antigravity
+                && self.composer.material_turn.is_some())
+    }
+    fn active_target(&self) -> Option<String> {
+        if !self.composer_ready(true) {
+            return None;
+        }
+        self.composer.turn.clone().filter(|t| !t.is_empty())
+    }
+    fn compact_available(&self) -> bool {
+        self.composer_ready(false) && if matches!(self.spec.provider, ProviderId::Dsh | ProviderId::Claude) {
+            self.worker.models.lock().unwrap().compact
+        } else {
+            self.worker.supports_compact
+        }
+    }
+    pub(super) fn materials_available(&self) -> bool {
+        self.worker.supports_materials
+            && self.composer_ready(false)
+            && self.worker.models.lock().unwrap().material_scope.is_some()
+    }
+
+    fn refresh_if_needed(&mut self) {
+        if self.composer.subscribed
+            && !self.composer.discovering
+            && (self.composer_ready(true) || self.composer_ready(false))
+        {
+            self.composer.discovering = true;
+            self.worker.discover(self.worker_generation, false);
+        }
+        if self.composer.subscribed
+            && !self.composer.requested
+            && self.composer_ready(false)
+            && matches!(self.spec.provider, ProviderId::Claude | ProviderId::Codex | ProviderId::Dsh)
+        {
+            self.composer.requested = true;
+            self.composer.refreshing = Some(self.worker.refresh_models(self.worker_generation));
+        }
+    }
+
+    fn live_permission(&self, live: &conversation::MenuSnapshot) -> Option<crate::protocol::PermissionFact> {
+        let (generation, fact) = live.permission?;
+        (generation == self.worker_generation
+            && !self.worker_failed
+            && matches!(self.state, EngineState::Ready { .. })
+            && self.ready_identity_matches(&self.spec.card_id, None)
+            && self.identity.as_ref().is_some_and(|id| !id.is_empty()))
+            .then_some(fact)
+    }
+
+    fn permission_source<'a>(&self, menu: &'a conversation::MenuSnapshot) -> Option<&'a str> {
+        if self.spec.provider == ProviderId::Antigravity {
+            return menu.permission_source.as_deref();
+        }
+        let scope = menu.material_scope.as_deref()?;
+        if self.spec.provider == ProviderId::Codex {
+            let (worker, fact) = menu.permission?;
+            if !scope.starts_with("codex-approval:") || self.gate.managed_codex.is_none()
+                || worker != self.worker_generation || !self.binding_recorded
+                || self.composer.permission_binding.as_ref()?.1 != worker
+                || self.gate.current.as_ref()?.facts.network != Some(false)
+                || self.gate.current.as_ref()?.facts.permission != Some(fact)
+                || fact.plan_change(ProviderId::Codex).is_none()
+            { return None; }
+        }
+        Some(scope)
+    }
+
+    fn visible_permission(&self, live: &conversation::MenuSnapshot) -> Option<crate::protocol::PermissionFact> {
+        if self.composer.permission_locked() {
+            return None;
+        }
+        let fact = self.live_permission(live)?;
+        if self.spec.provider == ProviderId::Antigravity && fact.plan_change(self.spec.provider).is_some() {
+            self.permission_source(live)?;
+        }
+        Some(fact)
+    }
+
+    fn review_scope<'a>(&self, live: &'a conversation::MenuSnapshot) -> Option<&'a str> {
+        if self.spec.provider != ProviderId::Codex || !self.composer_ready(false)
+            || !matches!(self.state, EngineState::Ready { idle: true, background_tasks: 0, .. })
+            || self.visible_permission(live).is_none()
+        {
+            return None;
+        }
+        self.permission_source(live)
+    }
+
+    fn catalog(&mut self, live: conversation::MenuSnapshot, updates: &mut Vec<ConversationUpdate>) {
+        let old = &self.composer.menu;
+        if old.material_scope.is_some() && old.material_scope != live.material_scope {
+            self.controls.invalidate();
+            self.materials.revoke();
+            if self.materials.occupied() {
+                updates.push(Composer(ComposerUpdate::Materials(
+                    self.materials.redacted(self.composer.scope, &self.draft),
+                )));
+            }
+        }
+        let enabled = self.compact_available();
+        let materials = self.worker.supports_materials
+            && self.composer_ready(false)
+            && live.material_scope.is_some();
+        let turn = self.active_target();
+        let interrupt = turn.is_some() && self.can_interrupt();
+        self.composer.permission = self.visible_permission(&live);
+        let codex_approval_change = self.spec.provider == ProviderId::Codex
+            && self.composer.permission.is_some() && self.permission_source(&live).is_some();
+        let review_scope = self.review_scope(&live).map(|scope| if live.review_ready {
+            crate::protocol::ReviewAccess::Ready(scope.to_owned())
+        } else {
+            crate::protocol::ReviewAccess::SandboxUnavailable
+        });
+        let codex_goal = if codex_approval_change { live.codex_goal.clone() } else { None };
+        let codex_plan_change = codex_approval_change && live.codex_plan_change;
+        let c = &mut self.composer;
+        c.codex_approval_change = codex_approval_change;
+        c.advertised = turn.clone();
+        c.menu = live;
+        if c.scope == 0 {
+            c.scope = (Uuid::new_v4().as_u128() as u64).max(1);
+        }
+        c.enabled = enabled;
+        c.materials_enabled = materials;
+        c.revision += 1;
+        c.bound = None;
+        updates.push(Composer(ComposerUpdate::Catalog {
+            provider: self.spec.provider,
+            scope: c.scope,
+            revision: c.revision,
+            compact: enabled,
+            steer: turn.is_some() && self.worker.supports_steer && c.menu.steer,
+            interrupt,
+            models: c.menu.model.clone(),
+            reasoning: c.menu.reasoning.clone(),
+            permission: c.permission,
+            codex_approval_change,
+            codex_plan_change,
+            review_scope,
+            codex_goal,
+            references: materials && self.materials.has_references(
+                &self.spec.card_id,
+                self.identity.as_deref().unwrap_or_default(),
+            ),
+            files: materials
+                && self.materials.files_available(
+                    &self.spec.card_id,
+                    self.identity.as_deref().unwrap_or_default(),
+                ),
+            turn,
+        }));
+        if self.materials.missing() {
+            updates.push(Composer(ComposerUpdate::Materials(
+                self.materials.redacted(c.scope, &self.draft),
+            )));
+        }
+    }
+
+    pub(super) fn subscribe(&mut self) -> Vec<ConversationUpdate> {
+        self.composer.subscribed = true;
+        if self.gate.locked() {
+            // Subscribe now, publish the catalog only after verified Ready.
+            return Vec::new();
+        }
+        let live = self.worker.models.lock().unwrap().clone();
+        // Only a new explicit request retries an unavailable first read.
+        if live.model.is_none()
+            && self
+                .composer
+                .refreshing
+                .as_ref()
+                .is_none_or(|rx| !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)))
+        {
+            self.composer.requested = false;
+        }
+        self.refresh_if_needed();
+        let mut updates = Vec::new();
+        self.catalog(live, &mut updates);
+        self.poll_discovery(&mut updates, true);
+        updates
+    }
+
+    // Resolve the same worker announcement at Bind and Submit. A menu label or
+    // a name alone is never authority to choose one of several copies.
+    fn live_commands(&self) -> Option<&[crate::protocol::DiscoveredCommand]> {
+        use crate::protocol::Discovery;
+        let c = &self.composer;
+        let snapshot = c.discovery.as_ref()?.announcement()?;
+        if !self
+            .worker
+            .discovery
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(generation, live)| {
+                *generation == self.worker_generation && Arc::ptr_eq(snapshot, live)
+            })
+        {
+            return None;
+        }
+        let Discovery::Ready(items) = snapshot.as_ref() else {
+            return None;
+        };
+        Some(items)
+    }
+
+    fn plan_target(&self, op: &Submit) -> bool {
+        use crate::protocol::CommandSource;
+        let Some(plan) = self.composer.permission.and_then(|p| p.planning()) else { return false };
+        let key = &op.binding.key;
+        if key.version != if plan { "plan-off" } else { "plan-on" }
+            || !self.append_offsets.is_empty() || self.materials.occupied()
+            || !op.binding.valid_plan_switch(&self.draft.text)
+        { return false; }
+        if self.spec.provider == ProviderId::Codex {
+            return key.source == "codex-plan" && self.composer.menu.codex_plan_change
+                && self.composer.codex_approval_change;
+        }
+        self.spec.provider == ProviderId::Dsh
+            && key.source == format!("dsh-plan:{}", self.composer.discovery_seq)
+            && self.live_commands().is_some_and(|items| {
+                let mut matches = items.iter().filter(|i| i.name == "plan");
+                matches.next().is_some_and(|i| i.source == CommandSource::DshPlan { active: plan })
+                    && matches.next().is_none()
+            })
+    }
+
+    fn feedback_target(&self, op: &Submit) -> Option<crate::protocol::FeedbackPreview> {
+        use crate::protocol::CommandSource;
+        let key = &op.binding.key;
+        if self.spec.provider != ProviderId::Dsh
+            || key.source != format!("dsh-feedback:{}", self.composer.discovery_seq)
+            || !self.append_offsets.is_empty() || !self.history.uncertain.is_empty()
+            || !self.composer.uncertain.is_empty() || self.composer.menu.model.is_none()
+            || self.composer.menu != *self.worker.models.lock().unwrap() { return None; }
+        let mut items = self.live_commands()?.iter().filter(|i| i.name == "feedback");
+        let CommandSource::DshFeedback(preview) = items.next()?.source else { return None };
+        if items.next().is_some() || key.version != preview.version() { return None; }
+        let note = op.feedback.as_ref()?;
+        op.binding.feedback_text(&self.draft.text)?;
+        (note.valid() && note.include_history == preview.include_history).then_some(preview)
+    }
+
+    fn goal_target<'a>(&'a self, op: &'a Submit) -> Option<(&'a str, &'a str)> {
+        use crate::protocol::{CommandSource, GoalChoice, GoalDecision, GoalInput};
+        let key = &op.binding.key;
+        if !self.append_offsets.is_empty() || !self.history.uncertain.is_empty() { return None; }
+        let view = match (self.spec.provider, key.id.as_str()) {
+            (ProviderId::Codex, "codex-goal") if key.source == "thread/goal" => {
+                let live = self.worker.models.lock().unwrap();
+                let view = self.composer.menu.codex_goal.as_ref()?;
+                if self.permission_source(&live).is_none() || live.codex_goal.as_ref() != Some(view)
+                    || !view.token_goal() { return None; }
+                view
+            }
+            (ProviderId::Dsh, "dsh-goal") if key.source == format!("dsh-goal:{}", self.composer.discovery_seq) => {
+                let mut items = self.live_commands()?.iter().filter(|i| i.name == "goal");
+                let CommandSource::DshGoal(view) = &items.next()?.source else { return None };
+                if items.next().is_some() || view.token_goal() { return None; }
+                view
+            }
+            _ => return None,
+        };
+        if view.ticket != key.version { return None; }
+        let input = op.binding.goal_input(&self.draft.text)?;
+        let objective = match op.goal.as_ref()? {
+            GoalDecision::Confirm(c) => input.confirm(view, *c)?,
+            GoalDecision::InlineEdit(body) if input == GoalInput::View && !op.consumes_draft()
+                && view.allows(GoalChoice::Edit) && body.len() <= 16 * 1024 && !body.contains('\0')
+                && !body.trim().is_empty() && body.trim() != view.objective => body.trim(),
+            _ => return None,
+        };
+        Some((&view.ticket, objective))
+    }
+
+    fn skill_target(&self, op: &Submit) -> Option<(&str, &str)> {
+        use crate::protocol::CommandSource;
+        let c = &self.composer;
+        let key = &op.binding.key;
+        let items = self.live_commands()?;
+        let source = match key.source.as_str() {
+            "repo" => CommandSource::Project,
+            "user" => CommandSource::Personal,
+            "extension" if self.spec.provider == ProviderId::Dsh => CommandSource::Skill,
+            "plugin" if self.spec.provider == ProviderId::Claude => CommandSource::Plugin,
+            "mcp" if self.spec.provider == ProviderId::Claude => CommandSource::McpPrompt,
+            "system" if matches!(self.spec.provider, ProviderId::Dsh | ProviderId::Antigravity) => CommandSource::System,
+            _ => return None,
+        };
+        let (seq, ticket) = key.version.split_once(':')?;
+        if seq != c.discovery_seq.to_string() || ticket.is_empty() {
+            return None;
+        }
+        let mut hits = items
+            .iter()
+            .filter(|e| e.skill_ticket.as_deref() == Some(ticket));
+        let item = hits.next()?;
+        if hits.next().is_some() || item.source != source {
+            return None;
+        }
+        if source == CommandSource::McpPrompt { crate::protocol::claude_mcp_prompt(&item.name)?; }
+        Some((&item.name, item.skill_ticket.as_deref()?))
+    }
+
+    fn valid_skill_body(&self, op: &Submit, name: &str) -> bool {
+        let b = &op.binding;
+        let text = &self.draft.text;
+        if text.len() > 64 * 1024 || !self.append_offsets.is_empty() {
+            return false;
+        }
+        let slash = self.spec.provider != ProviderId::Codex;
+        if !self.history.uncertain.is_empty() {
+            // After restore only a live, explicitly selected skill can account
+            // for its own leading slash. Don't clear provenance for later sends.
+            let Some(t) = b.token.as_ref() else { return false };
+            if !slash || !op.selected_skill_token || self.history.uncertain != [t.start]
+                || !self.draft.view.choice.as_deref().is_some_and(|c|
+                    c.name == name && c.source == b.key.source && c.token == b.token && !c.use_body)
+            {
+                return false;
+            }
+        }
+        let mut body = text.clone();
+        let end = if let Some(t) = &b.token {
+            if text.get(t.clone()).and_then(|s| s.strip_prefix(if slash { '/' } else { '$' })) != Some(name)
+                || slash && !text[..t.start].trim().is_empty()
+                || text[..t.start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+                || text[t.end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace())
+            {
+                return false;
+            }
+            body.replace_range(t.clone(), "skill");
+            t.end
+        } else if text.trim().is_empty() {
+            return b.consume == (0..0) && b.args == (0..0);
+        } else {
+            0
+        };
+        if matches!(b.key.id.as_str(), "claude-skill" | "acp-skill")
+            && (text[..end].chars().any(char::is_control)
+                || !crate::protocol::valid_slash_skill_args(&text[end..])) { return false; }
+        b.consume == (0..text.len())
+            && b.args == (text.len() - text[end..].trim_start().len()..text.len())
+            && self.check_text(&body, false, &[], &[]).is_ok()
+            && !body.split_whitespace().any(|word| {
+                if slash {
+                    word.strip_prefix('/').is_some_and(conversation::dsh::skill_name)
+                } else {
+                    conversation::skill_word(word)
+                }
+            })
+    }
+
+    fn valid_plugin_reload(&self, op: &Submit) -> bool {
+        let key = &op.binding.key;
+        if self.spec.provider != ProviderId::Claude || self.composer.permission.is_none()
+            || key.source != format!("claude-plugins:{}", self.composer.discovery_seq)
+        { return false; }
+        let Some(commands) = self.live_commands() else { return false; };
+        let mut hits = commands.iter().filter(|row| row.name == "reload-plugins");
+        matches!(hits.next().map(|row| &row.source),
+            Some(crate::protocol::CommandSource::ClaudePlugins { ticket })
+                if !ticket.is_empty() && key.version == *ticket && hits.next().is_none())
+    }
+
+    fn acp_revision(&self, op: &Submit, name: &str) -> Option<u64> {
+        use crate::protocol::CommandSource;
+        let key = &op.binding.key;
+        if self.spec.provider != ProviderId::Antigravity
+            || key.source != format!("acp-{name}:{}", self.composer.discovery_seq) { return None; }
+        let mut hits = self.live_commands()?.iter().filter(|item| item.name == name);
+        let revision = match (name, &hits.next()?.source) {
+            ("compact", CommandSource::AntigravityCompact { revision })
+            | ("usage", CommandSource::AntigravityUsage { revision })
+            | ("plan", CommandSource::AntigravityPlan { revision }) => *revision,
+            _ => return None,
+        };
+        (revision != 0 && hits.next().is_none() && key.version == revision.to_string()).then_some(revision)
+    }
+
+    fn valid_compaction(&self, op: &Submit) -> bool {
+        use conversation::composer::resolve::{
+            Action, Decision, Route, Selection, SlashIntent, SubmitContext, decide,
+        };
+        let b = &op.binding;
+        let provider = self.spec.provider;
+        let (source, action) = match provider {
+            ProviderId::Claude => ("claude/compact", Action::CompactWithSummary),
+            ProviderId::Codex => ("thread/compact/start", Action::Compact),
+            ProviderId::Dsh => ("dsh/compact", Action::Compact),
+            ProviderId::Antigravity if self.acp_revision(op, "compact").is_some() =>
+                (b.key.source.as_str(), Action::CompactThenTask),
+            _ => return false,
+        };
+        if b.key.id != "compact" || b.key.source != source || self.composing {
+            return false;
+        }
+        let text = &self.draft.text;
+        // The separate "compact and continue" menu choice requires a
+        // confirmed task. A plain menu action never consumes the draft.
+        let Some(token) = &b.token else {
+            if !b.follow_up { return b.consume == (0..0) && b.args == (0..0); }
+            return provider == ProviderId::Antigravity
+                && self.append_offsets.is_empty() && self.history.uncertain.is_empty()
+                && b.consume == (0..text.len()) && b.args == (text.len() - text.trim_start().len()..text.len())
+                && crate::protocol::valid_compact_task(text);
+        };
+        if !self.append_offsets.is_empty() || !self.history.uncertain.is_empty()
+            || token.start != text.len() - text.trim_start().len()
+            || text.get(token.clone()) != Some("/compact")
+        {
+            return false;
+        }
+        let input = SubmitContext {
+            text, provider, composing: false, cross_card: false, has_materials: false,
+            selection: Selection::Checked, slash_intent: SlashIntent::Clear,
+        };
+        match decide(&input, Some(("/compact", action))) {
+            Decision::Execute(Route::Compact { summary }, consume) => !b.follow_up
+                && b.consume == consume && b.args == (text.len() - summary.map_or(0, str::len)..text.len()),
+            Decision::Confirm { task, command } if provider == ProviderId::Antigravity => {
+                if b.follow_up {
+                    b.consume == (0..text.len()) && b.args == (text.len() - task.len()..text.len())
+                        && crate::protocol::valid_compact_task(task)
+                } else {
+                    b.consume == command && b.args == (0..0)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn validates(&self, op: &Submit) -> bool {
+        let b = &op.binding;
+        let k = &b.key;
+        let text = &self.draft.text;
+        let material = self.materials.occupied();
+        if self.composer.permission_locked() || self.composer.uncertain.iter().any(|old| old.blocks_retry(op)) {
+            return false;
+        }
+        if op.feedback.is_some() && k.id != "dsh-feedback" { return false; }
+        if k.is_goal() {
+            let pause = op.pauses_goal();
+            return self.composer.subscribed && !self.composing && !material && !b.follow_up
+                && (self.composer_ready(false) || pause && self.composer_ready(true))
+                && (pause || self.validate_delivery().is_ok())
+                && k.scope == self.composer.scope && k.revision == self.composer.revision
+                && op.generation == self.draft.generation && op.version == self.draft.version
+                && op.expected_turn.is_none() && self.goal_target(op).is_some();
+        }
+        if op.goal.is_some() { return false; }
+        if k.id == "compact" && self.spec.provider == ProviderId::Antigravity {
+            return !material && self.composer.subscribed && self.composer_ready(false)
+                && self.validate_delivery().is_ok() && op.expected_turn.is_none()
+                && k.scope == self.composer.scope && k.revision == self.composer.revision
+                && op.generation == self.draft.generation && op.version == self.draft.version
+                && self.valid_compaction(op);
+        }
+        if k.id == "dsh-feedback" {
+            return !material && !self.composing && self.composer.subscribed
+                && self.composer_ready(false) && self.validate_delivery().is_ok()
+                && k.scope == self.composer.scope && k.revision == self.composer.revision
+                && op.generation == self.draft.generation && op.version == self.draft.version
+                && op.expected_turn.is_none() && self.feedback_target(op).is_some();
+        }
+        if matches!(k.id.as_str(), "acp-plan" | "acp-usage" | "claude-plugins") {
+            return !self.composing && self.composer.subscribed
+                && self.composer_ready(false) && self.validate_delivery().is_ok()
+                && k.scope == self.composer.scope && k.revision == self.composer.revision
+                && op.generation == self.draft.generation && op.version == self.draft.version
+                && op.expected_turn.is_none()
+                && self.composer.uncertain.is_empty()
+                && if k.id == "acp-plan" {
+                    !material && self.append_offsets.is_empty() && self.history.uncertain.is_empty()
+                        && b.antigravity_plan_task(text).is_some() && self.acp_revision(op, "plan").is_some()
+                } else {
+                    // Menu controls neither submit nor consume any part of the
+                    // restored draft. Keep its slash provenance for the next send.
+                    (b.token.is_none() || !material && self.append_offsets.is_empty() && self.history.uncertain.is_empty())
+                        && b.valid_standalone(text) && if k.id == "claude-plugins" {
+                            self.valid_plugin_reload(op)
+                        } else {
+                            self.acp_revision(op, "usage").is_some()
+                        }
+                };
+        }
+        if k.id == "codex-review" {
+            let live = self.worker.models.lock().unwrap().clone();
+            return !material && !self.composing && self.composer.subscribed
+                && k.scope == self.composer.scope && k.revision == self.composer.revision
+                && op.generation == self.draft.generation && op.version == self.draft.version
+                && self.validate_delivery().is_ok() && op.expected_turn.is_none()
+                && live.review_ready && self.review_scope(&live) == Some(k.version.as_str())
+                && (b.token.is_none() || self.append_offsets.is_empty() && self.history.uncertain.is_empty())
+                && b.review_target(text).is_some();
+        }
+        if matches!(k.id.as_str(), "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill") {
+            return matches!((self.spec.provider, k.id.as_str()),
+                   (ProviderId::Codex, "codex-skill") | (ProviderId::Dsh, "dsh-skill")
+                   | (ProviderId::Claude, "claude-skill") | (ProviderId::Antigravity, "acp-skill"))
+                && !material && self.composer.subscribed
+                && self.composer_ready(false) && self.validate_delivery().is_ok()
+                && k.scope == self.composer.scope && k.revision == self.composer.revision
+                && op.generation == self.draft.generation && op.version == self.draft.version
+                && op.expected_turn.is_none() && !b.follow_up
+                && self.skill_target(op).is_some_and(|(name, _)| self.valid_skill_body(op, name));
+        }
+        if matches!(k.id.as_str(), "model-value" | "effort-value") || op.changes_policy() {
+            let c = &self.composer;
+            return c.subscribed
+                && c.scope == k.scope
+                && c.revision == k.revision
+                && !b.follow_up
+                && (if k.id == "session-plan" { self.plan_target(op) }
+                    else { b.consume == (0..0) && b.token.is_none() && b.args == (0..0) })
+                && op.expected_turn.is_none()
+                && op.generation == self.draft.generation
+                && op.version == self.draft.version
+                && self.validate_delivery().is_ok()
+                && !k.version.is_empty()
+                && self.ready_identity_matches(&self.spec.card_id, None)
+                && self.identity.is_some()
+                && !self.worker_failed
+                && matches!(
+                    self.state,
+                    EngineState::Ready {
+                        waiting: false,
+                        root_running: false,
+                        ..
+                    }
+                )
+                && (if op.changes_policy() {
+                    matches!(self.state, EngineState::Ready { idle: true, background_tasks: 0, .. })
+                        && c.uncertain.is_empty() && self.history.uncertain.is_empty()
+                        && self.permission_source(&c.menu).is_some()
+                        && c.permission == self.live_permission(&c.menu)
+                        && (k.id == "session-plan" || c.permission.and_then(|p| p.plan_change(self.spec.provider))
+                            == Some((k.source.as_str(), k.version.as_str())))
+                } else {
+                    c.setting(&k.id).is_some_and(|m| {
+                        m.source == k.source && m.values.contains(&k.version) && m.current != k.version
+                    })
+                })
+                && *self.worker.models.lock().unwrap() == c.menu;
+        }
+        if k.id == "steer" {
+            use conversation::composer::control::{Capabilities, ControlAction};
+            let action = ControlAction::Submit {
+                op_id: op.op_id.to_string(),
+                generation: op.generation.clone(),
+                version: op.version,
+                intent: SendIntent::SteerCurrent,
+                expected_turn: op.expected_turn.clone(),
+            };
+            let caps = Capabilities {
+                steer: self.worker.supports_steer && self.worker.models.lock().unwrap().steer,
+                ..Default::default()
+            };
+            return !material
+                && self.composer.subscribed
+                && k.scope == self.composer.scope
+                && k.revision == self.composer.revision
+                && k.source == "turn"
+                && k.version == "1"
+                && !b.follow_up
+                && b.token.is_none()
+                && b.consume == (0..text.len())
+                && b.args == (0..text.len())
+                && !text.trim().is_empty()
+                && self.draft.generation == op.generation
+                && self.draft.version == op.version
+                && self.validate_delivery().is_ok()
+                && self
+                    .check_text(text, false, &self.append_offsets, &self.history.uncertain)
+                    .is_ok()
+                && caps
+                    .route(
+                        &action,
+                        self.worker_generation,
+                        self.active_target().as_deref(),
+                    )
+                    .is_some();
+        }
+        let range_ok = if material {
+            self.materials.ready()
+                && k.source == "owner"
+                && k.id == "materials"
+                && b.token.is_none()
+                && b.args == (0..0)
+                && b.consume == (0..text.len())
+                && (text.is_empty()
+                    || self
+                        .check_text(text, false, &self.append_offsets, &self.history.uncertain)
+                        .is_ok())
+                && self.materials.check(
+                    &self.spec.card_id,
+                    self.identity.as_deref().unwrap_or_default(),
+                )
+        } else {
+            self.valid_compaction(op)
+        };
+        self.composer.subscribed
+            && (if material {
+                self.materials_available()
+                    && self.composer.menu.material_scope
+                        == self.worker.models.lock().unwrap().material_scope
+            } else {
+                self.composer.enabled && self.compact_available()
+                    && (self.spec.provider != ProviderId::Dsh
+                        || self.composer.menu == *self.worker.models.lock().unwrap())
+            })
+            && self.validate_delivery().is_ok()
+            && op.generation == self.draft.generation
+            && op.version == self.draft.version
+            && op.expected_turn.is_none()
+            && !b.follow_up
+            && range_ok
+            && k.scope == self.composer.scope
+            && k.revision == self.composer.revision
+            && k.version == "1"
+    }
+
+    fn stage_archive(&self, key: &crate::protocol::Key, request: u64, folder: String)
+        -> Option<mpsc::Receiver<OperationOutcome>>
+    {
+        let c = &self.composer;
+        if !c.subscribed || request == 0 || key.scope == 0 || key.scope != c.scope || key.revision != c.revision
+            || key.id != "dsh-archive" || key.source != format!("dsh-archive:{}", c.discovery_seq)
+            || self.spec.provider != ProviderId::Dsh || !self.composer_ready(false) || self.gate.locked()
+            || !matches!(self.state, EngineState::Ready { idle: true, background_tasks: 0, .. })
+            || c.archive.is_some() || c.pending.is_some() || *self.worker.models.lock().unwrap() != c.menu
+        { return None; }
+        let mut entries = self.live_commands()?.iter().filter(|i| i.name == "export");
+        let crate::protocol::CommandSource::DshArchive { offset } = entries.next()?.source else { return None };
+        if entries.next().is_some() || key.version != offset.to_string() { return None; }
+        let meta = conversation::EventMeta {
+            card_id: self.spec.card_id.clone(), provider: ProviderId::Dsh, session_id: self.identity.clone()?,
+            generation: self.worker_generation, sequence: 0,
+        };
+        let id = format!("{}-archive-{request}", c.scope);
+        let source = c.menu.model.as_ref()?.source.clone();
+        self.worker.operation(conversation::CheckedOperation::dsh_archive(meta, id, source, offset, folder)).ok()
+    }
+
+    pub(super) fn composer_request(&mut self, request: ComposerAction) -> Vec<ConversationUpdate> {
+        if let ComposerAction::StageArchive { key, request_id, folder } = request {
+            if let Some(rx) = self.stage_archive(&key, request_id, folder) {
+                self.composer.archive = Some((request_id, rx));
+                return vec![];
+            }
+            return vec![Composer(ComposerUpdate::Archive { scope: key.scope, request_id, staged: false })];
+        }
+        if let ComposerAction::ViewDiff { scope, revision, request_id } = request {
+            let c = &self.composer;
+            if c.subscribed && scope != 0 && scope == c.scope && revision == c.revision
+                && request_id != 0 && !self.gate.locked()
+                && (self.composer_ready(false) || self.composer_ready(true))
+            {
+                // Reopening while the same read is running reuses the worker.
+                if let Some((id, _)) = &mut self.composer.diff {
+                    *id = request_id;
+                    return vec![];
+                }
+                if let Some(rx) = changes::start(self.spec.cwd.clone()) {
+                    self.composer.diff = Some((request_id, rx));
+                    return vec![];
+                }
+            }
+            return vec![Composer(ComposerUpdate::Diff {
+                scope, request_id, changes: crate::protocol::GitChanges::Unavailable,
+            })];
+        }
+        if let ComposerAction::RetryDiscovery { scope, sequence } = request {
+            let c = &self.composer;
+            if c.subscribed && scope != 0 && scope == c.scope && sequence == c.discovery_seq
+                && matches!(c.discovery.as_ref().and_then(Catalog::announcement).map(|s| s.as_ref()), Some(crate::protocol::Discovery::Failed))
+                && self.spec.provider == ProviderId::Codex && (self.composer_ready(false) || self.composer_ready(true)) {
+                self.worker.discover(self.worker_generation, true);
+            }
+            return vec![];
+        }
+        if self.materials.has_paths() {
+            let scope = self.worker.models.lock().unwrap().material_scope.clone();
+            self.materials.guard_paths(scope.as_deref());
+        }
+        if let ComposerAction::Find(ref s) | ComposerAction::Select(ref s, _) = request {
+            let reject = || {
+                if matches!(request, ComposerAction::Select(..)) {
+                    return vec![Composer(ComposerUpdate::MaterialRejected {
+                        scope: s.scope,
+                        request_id: s.seq,
+                    })];
+                } else {
+                    vec![ConversationFault::STALE.update()]
+                }
+            };
+            let c = &self.composer;
+            let Some(query) = s.word.strip_prefix('@') else {
+                return reject();
+            };
+            if s.other
+                || !c.subscribed
+                || c.scope != s.scope
+                || c.revision != s.revision
+                || self.draft.version != s.version
+                || self.draft.generation != s.generation
+                || !self.materials_available()
+                || self.validate_delivery().is_err()
+                || self.draft.text.get(s.range.clone()) != Some(s.word.as_str())
+            {
+                return reject();
+            }
+            let session = self.identity.as_deref().unwrap_or_default();
+            if matches!(request, ComposerAction::Find(_)) && self.materials.find_paths(s) {
+                return vec![];
+            }
+            let matches = self
+                .materials
+                .references(&self.spec.card_id, session, query);
+            if let ComposerAction::Select(_, ref key) = request {
+                if key.scope != s.scope
+                    || key.revision != s.revision
+                    || key.version != s.seq.to_string()
+                    || !self.append_offsets.is_empty()
+                    || !self.history.uncertain.is_empty()
+                    || key.source != "path"
+                    || (self.materials.holds_selection() && !self.materials.ready())
+                {
+                    return reject();
+                }
+                let pick = matches.into_iter()
+                    .find(|(r, _)| r.id == key.id && r.source == key.source)
+                    .map(|(_, pick)| pick);
+                let pick = pick.or_else(||self.materials.selected_path(s, key));
+                let Some(pick) = pick else {
+                    return reject();
+                };
+                self.composer.bound = None;
+                let mut view =
+                    self.materials
+                        .select(s, pick, &mut self.draft, &self.spec.card_id, session);
+                view.request_id = s.seq;
+                return vec![Composer(ComposerUpdate::Materials(view))];
+            }
+            return vec![Composer(ComposerUpdate::References(
+                s.clone(),
+                matches.into_iter().map(|(r, _)| r).collect(),
+                Default::default(),
+            ))];
+        }
+        if let ComposerAction::Material(req) = request {
+            let c = &self.composer;
+            let removing = matches!(req.edit, crate::protocol::MaterialEdit::Remove(_));
+            let rejected = || vec![Composer(ComposerUpdate::MaterialRejected {
+                scope: req.scope, request_id: req.request_id,
+            })];
+            if !c.subscribed
+                || req.request_id == 0
+                || !self.materials.accepts(&req, c.revision)
+                || c.pending.is_some()
+                || c.scope != req.scope
+                || self.draft.generation != req.generation
+                || self.draft.version != req.version
+                || (!removing && (!self.materials_available() || self.validate_delivery().is_err()))
+            {
+                return rejected();
+            }
+            let edit = match req.edit {
+                crate::protocol::MaterialEdit::ReferenceFiles { paths, .. } => {
+                    let Some(picks) = self.materials.project_references(paths) else { return rejected() };
+                    crate::protocol::MaterialEdit::Preview(picks)
+                }
+                edit => edit,
+            };
+            self.composer.bound = None;
+            let previous_version = self.draft.version;
+            let mut view = self.materials.edit(
+                edit,
+                req.scope,
+                &mut self.draft,
+                &self.spec.card_id,
+                self.identity.as_deref().unwrap_or_default(),
+            );
+            view.request_id = req.request_id;
+            // A new authoritative draft replaces the desktop editor. Its undo
+            // group numbers start over, while existing provenance stays intact.
+            if previous_version != self.draft.version {
+                self.quit_draft.changed(self.draft.text.is_empty() && !self.materials.occupied());
+                self.history.reset_generation();
+                return vec![
+                    ConversationUpdate::Draft(self.draft.clone()),
+                    Composer(ComposerUpdate::Materials(view)),
+                ];
+            }
+            return vec![Composer(ComposerUpdate::Materials(view))];
+        }
+        if let ComposerAction::Stop {
+            scope,
+            revision,
+            op_id,
+            expected_turn,
+        } = request
+        {
+            use conversation::composer::control::{Capabilities, ControlAction};
+            let id = format!("{scope}-{op_id}");
+            let action = ControlAction::Stop {
+                op_id: id.clone(),
+                generation: self.worker_generation,
+                expected_turn: expected_turn.clone(),
+            };
+            let caps = Capabilities {
+                stop: self.can_interrupt(),
+                ..Default::default()
+            };
+            let c = &self.composer;
+            if c.subscribed
+                && scope == c.scope
+                && revision == c.revision
+                && op_id > c.last_id
+                && c.stop.is_none()
+                && (c.pending.as_ref().is_none_or(|(op, _)| op.binding.key.id == "compact") || c.material_turn.is_some())
+                && self.pending.is_none()
+                && caps
+                    .route(
+                        &action,
+                        self.worker_generation,
+                        self.active_target().as_deref(),
+                    )
+                    .is_some()
+            {
+                self.composer.last_id = op_id;
+                let meta = conversation::EventMeta {
+                    card_id: self.spec.card_id.clone(),
+                    provider: self.spec.provider,
+                    session_id: self.identity.clone().unwrap_or_default(),
+                    generation: self.worker_generation,
+                    sequence: 0,
+                };
+                let stop = if let Some(original) = self.composer.material_turn.clone() {
+                    self.worker.interrupt_material(original, expected_turn)
+                } else {
+                    self.worker.operation(conversation::CheckedOperation::turn(
+                        meta,
+                        id,
+                        expected_turn,
+                        None,
+                    ))
+                };
+                if let Ok(rx) = stop {
+                    self.composer.stop = Some((op_id, rx));
+                    return vec![];
+                }
+            }
+            return vec![Composer(ComposerUpdate::Stopped {
+                op_id,
+                outcome: OperationOutcome::Rejected,
+            })];
+        }
+        let ComposerAction::Bind(op) = request else {
+            return self.subscribe();
+        };
+        let op_id = op.op_id;
+        if op.binding.key.id == "materials"
+            && self.materials.occupied()
+            && !self.materials.check(
+                &self.spec.card_id,
+                self.identity.as_deref().unwrap_or_default(),
+            )
+        {
+            let view = self.materials.redacted(self.composer.scope, &self.draft);
+            return vec![
+                Composer(ComposerUpdate::Materials(view)),
+                Composer(ComposerUpdate::Bound {
+                    op_id,
+                    accepted: false,
+                }),
+            ];
+        }
+        let accepted = op_id > self.composer.last_id && self.validates(&op);
+        if accepted {
+            self.composer.last_id = op_id;
+            self.composer.bound = Some(op);
+        }
+        vec![Composer(ComposerUpdate::Bound { op_id, accepted })]
+    }
+
+    pub(super) fn permission_notice(&self) -> Option<ConversationUpdate> {
+        (self.composer.can_recheck_permission() && matches!(self.state,
+            EngineState::Ready { idle: true, waiting: false, root_running: false, background_tasks: 0 }
+                | EngineState::Stopped))
+            .then_some(ConversationUpdate::Restore(RestoreStatus::Blocked(RestoreReason::PermissionUnreadable)))
+    }
+
+    fn permission_unconfirmed(&mut self, op_id: u64) -> Vec<ConversationUpdate> {
+        if let Some(current) = &mut self.gate.current {
+            current.facts.permission = None;
+        }
+        let mut updates = vec![Composer(ComposerUpdate::Result { op_id, outcome: OperationOutcome::Unknown })];
+        updates.extend(self.permission_notice());
+        updates
+    }
+
+    fn tracks_selection(&self) -> bool {
+        match self.spec.provider {
+            ProviderId::Dsh => true,
+            ProviderId::Codex => self.gate.managed_codex.is_some()
+                && self.gate.current.as_ref().is_some_and(|b| b.facts.network == Some(false)
+                    && b.facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).is_some()),
+            ProviderId::Antigravity => self.gate.current.as_ref().is_some_and(|b|
+                b.facts.confirmed && b.facts.permission.is_some() && b.facts.effort.is_some()),
+            _ => false,
+        }
+    }
+
+    fn save_selection(&self, store: Option<(&Connection, &str)>, op: &Submit) -> Result<(String, String)> {
+        let (db, generation) = store.context("Missing settings store")?;
+        let (binding, worker) = self.composer.permission_binding.as_ref().context("Missing Ready binding")?;
+        let current = &self.gate.current.as_ref().context("Missing settings baseline")?.facts;
+        ensure!(*worker == self.worker_generation && self.binding_recorded
+            && self.identity.as_ref() == Some(&current.id), "Conversation worker changed");
+        let (provider, model, effort) = {
+            let menu = self.worker.models.lock().unwrap();
+            let model = menu.model.as_ref().context("Missing model")?;
+            let effort = menu.reasoning.as_ref().context("Missing reasoning effort")?;
+            let selected = if op.binding.key.id == "model-value" { model } else { effort };
+            ensure!(selected.current == op.binding.key.version, "Selection changed");
+            let provider = match self.spec.provider {
+                ProviderId::Dsh => {
+                    ensure!(model.source == effort.source, "DSH settings changed");
+                    sessions::SelectionProvider::Dsh {
+                        created: current.dsh_created.context("Missing DSH creation time")?,
+                    }
+                }
+                ProviderId::Codex => {
+                    let source = model.source.strip_suffix(":model").context("Missing Codex model source")?;
+                    ensure!(!source.is_empty() && effort.source.strip_suffix(":effort") == Some(source)
+                        && self.permission_source(&menu).is_some(), "Codex settings changed");
+                    sessions::SelectionProvider::Codex
+                }
+                ProviderId::Antigravity => {
+                    ensure!(model.source == effort.source && self.live_permission(&menu) == current.permission,
+                        "Antigravity settings changed");
+                    sessions::SelectionProvider::Antigravity
+                }
+                _ => anyhow::bail!("Unsupported selection"),
+            };
+            (provider, model.current.clone(), effort.current.clone())
+        };
+        sessions::write_conversation_selection(db, sessions::ConversationSelection {
+            card: &self.spec.card_id, native: &current.id, binding, generation, cwd: &self.spec.cwd,
+            run: self.conversation_run_id.as_deref().context("Missing conversation run")?, provider,
+            model: &model, effort: &effort,
+        })?;
+        Ok((model, effort))
+    }
+
+    fn persist_permission(&self, store: Option<(&Connection, &str)>, op: &Submit, verified: Option<&str>) -> Result<()> {
+        let (db, generation) = store.context("Missing permission store")?;
+        let (binding, worker) = self.composer.permission_binding.as_ref().context("Missing Ready binding")?;
+        ensure!(*worker == self.worker_generation && self.binding_recorded, "Conversation worker changed");
+        sessions::write_conversation_permission(db, sessions::ConversationPermissionWrite {
+            provider: provider_kind(self.spec.provider),
+            card: &self.spec.card_id,
+            native: self.identity.as_deref().context("Missing conversation identity")?,
+            cwd: &self.spec.cwd,
+            run: self.conversation_run_id.as_deref().context("Missing conversation run")?,
+            generation,
+            binding,
+            ticket: self.composer.permission_ticket.as_deref().context("Missing permission ticket")?,
+            codex_target: (self.spec.provider == ProviderId::Codex).then_some(op.binding.key.version.as_str()),
+        }, verified)
+    }
+
+    #[cfg(test)]
+    pub(super) fn submit_operation(&mut self, op: Submit, generation: &str, version: u64) -> Vec<ConversationUpdate> {
+        self.submit_with_store(op, generation, version, None, None)
+    }
+
+    pub(super) fn submit_with_store(
+        &mut self,
+        op: Submit,
+        generation: &str,
+        version: u64,
+        store: Option<(&Connection, &str)>,
+        root: Option<&Path>,
+    ) -> Vec<ConversationUpdate> {
+        let op_id = op.op_id;
+        let rejected = || {
+            vec![Composer(ComposerUpdate::Result {
+                op_id,
+                outcome: OperationOutcome::Rejected,
+            })]
+        };
+        if self
+            .composer
+            .pending
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == &op)
+        {
+            return vec![];
+        }
+        if let Some((old, outcome)) = &self.composer.last_result
+            && old == &op
+            && generation == op.generation
+            && version == op.version
+        {
+            return vec![Composer(ComposerUpdate::Result {
+                op_id,
+                outcome: *outcome,
+            })];
+        }
+        if self.composer.uncertain.contains(&op) {
+            return vec![Composer(ComposerUpdate::Result {
+                op_id,
+                outcome: OperationOutcome::Unknown,
+            })];
+        }
+        if op.generation != generation
+            || op.version != version
+            || op_id != self.composer.last_id
+            || self.composer.bound.as_ref() != Some(&op)
+            || !self.validates(&op)
+        {
+            // Even a transient wait invalidates this specific user confirmation.
+            if (op.changes_policy() || matches!(op.binding.key.id.as_str(), "dsh-feedback" | "claude-plugins")
+                || op.binding.key.source == "mcp") && self.composer.bound.as_ref() == Some(&op) {
+                self.composer.bound = None;
+            }
+            let mut updates = rejected();
+            if self.composer.bound.as_ref() == Some(&op)
+                && op.binding.key.id == "materials"
+                && !self.materials.check(
+                    &self.spec.card_id,
+                    self.identity.as_deref().unwrap_or_default(),
+                )
+            {
+                updates.insert(
+                    0,
+                    Composer(ComposerUpdate::Materials(
+                        self.materials.redacted(self.composer.scope, &self.draft),
+                    )),
+                );
+                self.composer.bound = None;
+            }
+            return updates;
+        }
+        self.composer.bound = None;
+        let meta = conversation::EventMeta {
+            card_id: self.spec.card_id.clone(),
+            provider: self.spec.provider,
+            session_id: self.identity.clone().unwrap(),
+            generation: self.worker_generation,
+            sequence: 0,
+        };
+        let id = format!("{}-{op_id}", self.composer.scope);
+        let action = if let Some(decision) = &op.goal {
+            let Some((ticket, objective)) = self.goal_target(&op) else { return rejected() };
+            conversation::CheckedOperation::session_goal(meta, id, ticket.into(), decision.choice(), objective.into())
+        } else if op.binding.key.id == "dsh-feedback" {
+            let Some(preview) = self.feedback_target(&op) else { return rejected() };
+            let Some(note) = op.feedback.as_ref() else { return rejected() };
+            let Some(menu) = &self.composer.menu.model else { return rejected() };
+            conversation::CheckedOperation::dsh_feedback(meta, id, menu.source.clone(), preview, note.clone())
+        } else if op.binding.key.id == "claude-plugins" {
+            conversation::CheckedOperation::claude_plugins(meta, id, op.binding.key.version.clone())
+        } else if op.binding.key.id == "acp-usage" {
+            let Some(revision) = self.acp_revision(&op, "usage") else { return rejected() };
+            conversation::CheckedOperation::antigravity_usage(meta, id, revision)
+        } else if op.binding.key.id == "acp-plan" {
+            let Some(revision) = self.acp_revision(&op, "plan") else { return rejected() };
+            let Some(task) = op.binding.antigravity_plan_task(&self.draft.text) else { return rejected() };
+            conversation::CheckedOperation::antigravity_plan(meta, id, revision, task.into())
+        } else if op.binding.key.id == "codex-review" {
+            let Some(target) = op.binding.review_target(&self.draft.text) else { return rejected() };
+            conversation::CheckedOperation::review(meta, id, op.binding.key.version.clone(), target)
+        } else if matches!(op.binding.key.id.as_str(), "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill") {
+            let Some((name, ticket)) = self.skill_target(&op) else { return rejected() };
+            let prefix = if self.spec.provider == ProviderId::Codex { '$' } else { '/' };
+            let text = if op.binding.token.is_some() { self.draft.text.clone() }
+                else if op.binding.consume.is_empty() { format!("{prefix}{name}") }
+                else { format!("{prefix}{name} {}", self.draft.text) };
+            conversation::CheckedOperation::skill(meta, id, op.binding.key.source.clone(), name.into(), ticket.into(), text)
+        } else if op.changes_policy() {
+            let (Some(from), Some(source)) = (self.composer.permission, self.permission_source(&self.composer.menu).map(str::to_owned))
+                else { return rejected() };
+            let Some(root) = root else { return rejected() };
+            if self.checkpoint_permission_draft(root).is_err() {
+                return rejected();
+            }
+            self.composer.permission_ticket = Some(Uuid::new_v4().to_string());
+            if self.persist_permission(store, &op, None).is_err() {
+                return self.permission_unconfirmed(op_id);
+            }
+            if op.binding.sends_plan_task() {
+                let task = self.draft.text[op.binding.args.clone()].trim_end().to_owned();
+                conversation::CheckedOperation::dsh_plan_task(meta, id, source, task)
+            } else if op.binding.key.id == "session-plan" {
+                conversation::CheckedOperation::session_plan(meta, id, source, op.binding.key.version == "plan-off")
+            } else {
+                conversation::CheckedOperation::permission(meta, id, source, from)
+            }
+        } else if let Some(menu) = self.composer.setting(&op.binding.key.id) {
+            conversation::CheckedOperation::model(meta, id, menu, op.binding.key.version.clone())
+        } else if let Some(turn) = op.expected_turn.clone() {
+            conversation::CheckedOperation::turn(meta, id, turn, Some(self.draft.text.clone()))
+        } else if self.materials.occupied() {
+            let mut write = self.materials.write(&meta, self.draft.text.clone());
+            write.scope = self.composer.menu.material_scope.clone();
+            conversation::CheckedOperation::materials(meta, id, write)
+        } else if self.spec.provider == ProviderId::Dsh {
+            let Some(menu) = &self.composer.menu.model else { return rejected() };
+            conversation::CheckedOperation::dsh_compact(meta, id, menu.source.clone())
+        } else if self.spec.provider == ProviderId::Claude {
+            let summary = (!op.binding.args.is_empty()).then(|| self.draft.text[op.binding.args.clone()].to_owned());
+            conversation::CheckedOperation::claude_compact(meta, id, summary)
+        } else if self.spec.provider == ProviderId::Antigravity {
+            let Some(revision) = self.acp_revision(&op, "compact") else { return rejected() };
+            let task = op.binding.follow_up.then(|| self.draft.text[op.binding.args.clone()].trim_end().to_owned());
+            conversation::CheckedOperation::antigravity_compact(meta, id, revision, task)
+        } else {
+            conversation::CheckedOperation::compact(meta, id)
+        };
+        let Ok(reply) = self.worker.operation(action) else {
+            if self.composer.permission_locked() {
+                return self.permission_unconfirmed(op_id);
+            }
+            return rejected();
+        };
+        // Codex keeps a new thread in memory even after a settings write.
+        // Pending, unverified and failed settings cannot reserve a new thread.
+        let settings = matches!(op.binding.key.id.as_str(), "model-value" | "effort-value") || op.changes_policy();
+        // A query or local NoHistory result must not make a new in-memory
+        // session appear resumable. Actual turns are also observed live.
+        let compact = op.binding.key.id == "compact" && self.spec.provider != ProviderId::Dsh;
+        self.submitted |= !matches!(op.binding.key.id.as_str(), "acp-usage" | "claude-plugins") && !compact
+            && (!settings || self.spec.provider != ProviderId::Codex
+            || self.permission_source(&self.composer.menu).is_none());
+        if settings {
+            // A switch must obtain a fresh source snapshot even after an uncertain write.
+            self.controls.invalidate();
+        }
+        if op.binding.key.id == "materials" {
+            self.composer.sent_items = self
+                .materials
+                .anchored()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            if self.spec.provider == ProviderId::Antigravity {
+                self.composer.material_turn = Some(format!("{}-{op_id}", self.composer.scope));
+            }
+        }
+        self.composer.pending = Some((op, reply));
+        vec![]
+    }
+
+    fn poll_late_material(&mut self, updates: &mut Vec<ConversationUpdate>) {
+        let Some(late) = self.composer.late.take() else {
+            return;
+        };
+        match late.reply.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                self.composer.late = Some(late);
+                return;
+            }
+            Ok(OperationOutcome::Accepted) => {}
+            _ => return,
+        }
+        let op = late.op;
+        if op.binding.key.scope != self.composer.scope
+            || op.generation != self.draft.generation
+            || !self.composer.uncertain.contains(&op)
+        {
+            return;
+        }
+        self.composer.uncertain.retain(|old| old != &op);
+        if let Some((last, outcome)) = &mut self.composer.last_result
+            && last == &op
+        {
+            *outcome = OperationOutcome::Accepted;
+        }
+        if self.materials.is_redacted_batch(&late.items) {
+            self.materials.consumed();
+            if self.draft.version == op.version {
+                self.set_draft(String::new());
+                updates.push(ConversationUpdate::Draft(self.draft.clone()));
+            }
+        }
+        updates.push(Composer(ComposerUpdate::Result {
+            op_id: op.op_id,
+            outcome: OperationOutcome::Accepted,
+        }));
+    }
+
+    fn poll_discovery(&mut self, updates: &mut Vec<ConversationUpdate>, replay: bool) {
+        if !self.composer.discovering {
+            return;
+        }
+        let next = self
+            .worker
+            .discovery
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(generation, _)| {
+                *generation == self.worker_generation
+                    && !self.worker_failed
+                    && self.ready_identity_matches(&self.spec.card_id, None)
+            })
+            .map(|(_, snapshot)| snapshot);
+        let c = &mut self.composer;
+        match (&next, c.discovery.as_ref().and_then(Catalog::announcement)) {
+            (None, None) => return,
+            (Some(a), Some(b)) if !replay && std::sync::Arc::ptr_eq(a, b) => return,
+            _ => {}
+        }
+        c.discovery_seq += 1;
+        updates.push(Composer(ComposerUpdate::Discovery {
+            scope: c.scope,
+            sequence: c.discovery_seq,
+            snapshot: next
+                .as_deref()
+                .cloned()
+                .unwrap_or(crate::protocol::Discovery::Unsupported),
+        }));
+        let scope = Scope {
+            provider: self.spec.provider,
+            scope_id: c.scope,
+        };
+        c.discovery
+            .get_or_insert_with(|| Catalog::new(scope))
+            .replace_announcement(scope, next);
+    }
+
+    #[cfg(test)]
+    pub(super) fn poll_composer(&mut self, updates: &mut Vec<ConversationUpdate>) {
+        self.poll_composer_with_store(updates, None);
+    }
+
+    pub(super) fn poll_composer_with_store(&mut self, updates: &mut Vec<ConversationUpdate>, store: Option<(&Connection, &str)>) {
+        self.poll_late_material(updates);
+        if let Some((request_id, rx)) = &self.composer.archive {
+            let staged = match rx.try_recv() {
+                Ok(result) => Some(result == OperationOutcome::Applied && !self.gate.locked()),
+                Err(mpsc::TryRecvError::Disconnected) => Some(false),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(staged) = staged {
+                updates.push(Composer(ComposerUpdate::Archive {
+                    scope: self.composer.scope, request_id: *request_id, staged,
+                }));
+                self.composer.archive = None;
+            }
+        }
+        if let Some((request_id, rx)) = &self.composer.diff {
+            let changes = match rx.try_recv() {
+                Ok(changes) if !self.gate.locked() => Some(changes),
+                Err(mpsc::TryRecvError::Empty) => None,
+                _ => Some(crate::protocol::GitChanges::Unavailable),
+            };
+            if let Some(changes) = changes {
+                updates.push(Composer(ComposerUpdate::Diff {
+                    scope: self.composer.scope, request_id: *request_id, changes,
+                }));
+                self.composer.diff = None;
+            }
+        }
+        if let Some((op_id, rx)) = &self.composer.stop {
+            let outcome = match rx.try_recv() {
+                Ok(o) => Some(o),
+                Err(mpsc::TryRecvError::Disconnected) => Some(OperationOutcome::Unknown),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(outcome) = outcome {
+                updates.push(Composer(ComposerUpdate::Stopped {
+                    op_id: *op_id,
+                    outcome,
+                }));
+                self.composer.stop = None;
+            }
+        }
+        if self.composer.subscribed {
+            let paths_changed = {
+                let scope = if self.materials.has_paths() {
+                    self.worker.models.lock().unwrap().material_scope.clone()
+                } else {
+                    self.composer.menu.material_scope.clone()
+                };
+                let changed = self.materials.poll_paths(
+                    store.map(|(db, _)| db), self.worker_generation, scope.as_deref(),
+                );
+                if self.materials.take_path_revocation() && self.materials.occupied()
+                    && self.composer.menu.material_scope == scope {
+                    updates.push(Composer(ComposerUpdate::Materials(
+                        self.materials.redacted(self.composer.scope, &self.draft),
+                    )));
+                }
+                changed
+            };
+            let changed = paths_changed || self.composer.advertised != self.active_target()
+                || self.composer.scope == 0
+                || self.composer.materials_enabled != self.materials_available()
+                || self.composer.enabled != self.compact_available();
+            let next = {
+                let live = self.worker.models.lock().unwrap();
+                (changed || self.composer.menu != *live
+                    || self.composer.permission != self.visible_permission(&live)
+                    || (self.spec.provider == ProviderId::Codex && self.composer.permission.is_some()
+                        && self.composer.codex_approval_change != self.permission_source(&live).is_some()))
+                    .then(|| live.clone())
+            };
+            if let Some(live) = next {
+                if self.composer.menu.model.is_some() && live.model.is_none() {
+                    self.composer.requested = false;
+                }
+                self.catalog(live, updates);
+            }
+            if let Some((db, _)) = store
+                && let Some((s, rows, coverage)) = self.materials.path_reply(db, self.worker_generation)
+                && self.composer.scope == s.scope && self.composer.revision == s.revision
+                && self.draft.version == s.version && self.draft.generation == s.generation
+                && self.materials_available() && self.validate_delivery().is_ok() {
+                updates.push(Composer(ComposerUpdate::References(s, rows, coverage)));
+            }
+            self.refresh_if_needed();
+            self.poll_discovery(updates, false);
+        }
+        let Some((op, rx)) = &self.composer.pending else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(o) => o,
+            Err(mpsc::TryRecvError::Disconnected) => OperationOutcome::Unknown,
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        // An unanswered read-only query never needs a delivery lock.
+        // ACP keeps its own prompt busy until it finishes or disconnects.
+        let outcome = if op.binding.key.id == "acp-usage" && outcome == OperationOutcome::Unknown {
+            OperationOutcome::Rejected
+        } else if op.changes_policy() {
+            // The reply and the catalog are published separately. Re-check the
+            // same generation at settlement; never promote an old grant on timeout.
+            let live = {
+                let menu = self.worker.models.lock().unwrap();
+                self.live_permission(&menu).filter(|_| self.spec.provider != ProviderId::Codex
+                    || menu.material_scope.as_deref().is_some_and(|scope| scope.starts_with("codex-approval:")))
+            };
+            let key = &op.binding.key;
+            let observed = live.and_then(|fact| {
+                if key.id == "session-plan" {
+                    Some(if fact.planning()? { "plan-on" } else { "plan-off" })
+                } else {
+                    fact.plan_change(self.spec.provider).map(|pair| pair.0)
+                }
+            });
+            // Rejection alone cannot attest that the old mode survived.
+            let verified = observed.filter(|current| {
+                outcome == OperationOutcome::Applied && *current == key.version
+            });
+            let settled = if let Some(mode) = verified
+                && self.persist_permission(store, op, Some(mode)).is_ok()
+            {
+                self.composer.permission_ticket = None;
+                if self.spec.provider == ProviderId::Claude {
+                    self.launch_metadata["permissionMode"] = json!(mode);
+                }
+                outcome
+            } else {
+                OperationOutcome::Unknown
+            };
+            if let Some(current) = &mut self.gate.current {
+                current.facts.permission = if settled == OperationOutcome::Unknown { None } else { live };
+            }
+            settled
+        } else if outcome == OperationOutcome::Applied && self.tracks_selection()
+            && matches!(op.binding.key.id.as_str(), "model-value" | "effort-value")
+        {
+            match self.save_selection(store, op) {
+                Ok((model, effort)) => {
+                    if self.spec.provider == ProviderId::Dsh {
+                        self.launch_metadata["model"] = json!(model);
+                    }
+                    if let Some(current) = &mut self.gate.current {
+                        current.facts.model = Some(model);
+                        current.facts.effort = Some(effort);
+                    }
+                    outcome
+                }
+                Err(_) => OperationOutcome::Unknown,
+            }
+        } else {
+            outcome
+        };
+        self.submitted |= (!matches!(op.binding.key.id.as_str(), "acp-usage" | "claude-plugins")
+            && !matches!(outcome, OperationOutcome::Applied | OperationOutcome::NoHistory))
+            || (op.binding.key.id == "compact" && outcome == OperationOutcome::Applied);
+        let op_id = op.op_id;
+        // RPC acceptance proves delivery only. Without an attributable
+        // completion keep the typed command intact and block blind retries.
+        self.composer.last_result = Some((op.clone(), outcome));
+        if outcome == OperationOutcome::Unknown && op.binding.key.id != "claude-plugins"
+            || (outcome == OperationOutcome::Accepted && op.binding.key.id == "compact")
+        {
+            self.composer.uncertain.push(op.clone());
+        }
+        let material = op.binding.key.id == "materials";
+        if material
+            && outcome == OperationOutcome::Rejected
+            && !self.materials.check(
+                &self.spec.card_id,
+                self.identity.as_deref().unwrap_or_default(),
+            )
+        {
+            updates.push(Composer(ComposerUpdate::Materials(
+                self.materials.redacted(self.composer.scope, &self.draft),
+            )));
+        }
+        let same_batch = material
+            && self.draft.generation == op.generation
+            && self
+                .materials
+                .anchored()
+                .iter()
+                .map(|(id, _)| id)
+                .eq(self.composer.sent_items.iter());
+        if material {
+            if outcome != OperationOutcome::Unknown {
+                self.composer.material_turn = None;
+            }
+            if same_batch && outcome == OperationOutcome::Accepted {
+                self.materials.consumed();
+            } else if same_batch && outcome == OperationOutcome::Unknown {
+                // Body edits must not turn an unconfirmed attachment into a fresh send.
+                self.materials.revoke();
+                updates.push(Composer(ComposerUpdate::Materials(
+                    self.materials.redacted(self.composer.scope, &self.draft),
+                )));
+            }
+        }
+        let consume = (outcome == OperationOutcome::Accepted
+            && (same_batch || op.expected_turn.is_some()
+                || (matches!(op.binding.key.id.as_str(), "codex-skill" | "dsh-skill" | "claude-skill" | "acp-skill" | "codex-review" | "acp-plan") && op.consumes_draft()))
+            || outcome == OperationOutcome::CompactedTaskUnknown && op.binding.token.is_some()
+            || matches!(outcome, OperationOutcome::Usage(_)) && op.binding.key.id == "acp-usage"
+                && op.binding.token.is_some()
+            || outcome == OperationOutcome::Applied && (matches!(op.binding.key.id.as_str(), "compact" | "session-plan" | "dsh-feedback" | "claude-plugins")
+                || op.binding.key.is_goal()) && op.consumes_draft())
+            && self.draft.generation == op.generation
+            && self.draft.version == op.version;
+        let permission = op.changes_policy();
+        let remaining = if consume && op.binding.key.id == "compact" && self.spec.provider == ProviderId::Antigravity {
+            let start = if outcome == OperationOutcome::CompactedTaskUnknown {
+                op.binding.args.start
+            } else { op.binding.consume.end };
+            self.draft.text[start..].trim_start().to_owned()
+        } else { String::new() };
+        let pending = self.composer.pending.take();
+        let items = std::mem::take(&mut self.composer.sent_items);
+        if material
+            && outcome == OperationOutcome::Unknown
+            && self.spec.provider == ProviderId::Antigravity
+        {
+            self.composer.late = pending.map(|(op, reply)| LateMaterial { op, reply, items });
+        }
+        if consume {
+            self.set_draft(remaining);
+            updates.push(ConversationUpdate::Draft(self.draft.clone()));
+        }
+        if permission && self.composer.subscribed {
+            let live = self.worker.models.lock().unwrap().clone();
+            self.catalog(live, updates);
+        }
+        updates.push(Composer(ComposerUpdate::Result { op_id, outcome }));
+        if permission && outcome == OperationOutcome::Unknown {
+            updates.extend(self.permission_notice());
+        }
+    }
+}

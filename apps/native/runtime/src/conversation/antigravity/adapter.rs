@@ -4,13 +4,17 @@ use std::{
     path::PathBuf,
     pin::pin,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, Error as AcpError, UntypedMessage,
+    AcpAgent, AcpAgentConfig, Agent, Client, Error as AcpError, JsonRpcMessage, UntypedMessage,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo, Responder,
@@ -18,23 +22,33 @@ use agent_client_protocol::{
             CLIENT_METHOD_NAMES, CancelNotification, ClientCapabilities, ContentBlock,
             ElicitationCapabilities, ElicitationFormCapabilities, Implementation,
             InitializeRequest, InitializeResponse, PromptRequest, PromptResponse,
-            SessionNotification, StopReason, TextContent,
+            SessionNotification, SetSessionConfigOptionRequest, StopReason, TextContent,
         },
     },
 };
 use tokio::sync::oneshot;
 
 use crate::conversation::{
-    Adapter, AdapterError, ApprovalDecision, CommandDescriptor, ConversationEvent, EventEnvelope,
-    EventMeta, ProviderId, QuestionAnswer, SendDestination, SendInput, SendIntent, SendReceipt,
-    StartSpec,
+    history::{ReplaySource, ResumeHistory},
+    Adapter, AdapterError, ApprovalDecision, CheckedAction, CheckedOperation, CommandDescriptor,
+    ConversationEvent, DispatchAck, EventEnvelope, EventMeta, ProviderId, QuestionAnswer,
+    SendDestination, SendInput, SendIntent, SendReceipt, StartSpec,
 };
 
 use super::{
+    ConfigOutcome,
     interactions::Interactions,
-    protocol::{AcpDiagnostic, OpenedSession, open_session},
+    protocol::{AcpDiagnostic, OpenKind, OpenedSession, open_session},
     session::{History, Session},
 };
+
+pub(super) mod compact;
+mod builtins;
+pub(super) use builtins::ServerBuild;
+pub(super) mod usage;
+pub(super) mod skills;
+mod materials;
+use materials::{MaterialPrompt, MaterialTicket};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -42,10 +56,128 @@ const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
 const MAX_POLL_FRAMES: usize = 128;
 const MAX_DIAGNOSTICS: usize = 64;
 
+// Writer and generation change compete for the same one-shot right.
+// Claiming it permits one SDK publication attempt, never proof of delivery.
+struct ConfigTicket {
+    mode: Option<ModeChange>,
+    selection: Option<Selection>,
+    writer_model_valid: OnceLock<Arc<AtomicBool>>,
+    mode_selectable: bool,
+    op_id: String,
+    unclaimed: AtomicBool,
+    native: OnceLock<String>,
+    #[cfg(test)]
+    claim_time: OnceLock<Instant>,
+}
+
+impl ConfigTicket {
+    fn retains_model_grant(&self) -> bool {
+        self.mode.as_ref().is_none_or(|mode| mode.original_model.is_some())
+            && self.writer_model_valid.get().is_some_and(|valid| valid.load(Ordering::Acquire))
+    }
+}
+
+// ACP can broadcast the same settings it returns in the reply. Only the
+// correlated reply can settle a change. Unrelated broadcasts revoke it.
+struct Selection {
+    option: String,
+    target: String,
+    model: String,
+    mode: Option<String>,
+    notice: OnceLock<super::config::Settings>,
+    reply: OnceLock<Option<super::config::Settings>>,
+}
+
+impl Selection {
+    fn consistent(&self, settings: &super::config::Settings) -> bool {
+        self.mode == settings.mode && (self.option == "model" || settings.model.current == self.model)
+    }
+
+    fn observe(&self, update: &serde_json::Value) -> bool {
+        if update["sessionUpdate"] != "config_option_update" || self.mode.is_none() {
+            return false;
+        }
+        let Some(settings) = super::config::Settings::parse(update) else { return false };
+        self.consistent(&settings)
+            && settings.option(&self.option).is_some_and(|v| v.current == self.target)
+            && self.reply.get().is_none_or(|v| v.as_ref() == Some(&settings))
+            && self.notice.set(settings).is_ok()
+    }
+}
+
+// The SDK dispatches notifications on the same writer that claims the
+// request. Never count frames queued before that claim or on a later run.
+struct ModeChange {
+    source: String,
+    from: crate::protocol::PermissionFact,
+    target: &'static str,
+    original_model: Option<String>,
+    restore_settings: Option<ModeSettings>,
+    requests_seen: u64,
+    settled: AtomicBool,
+    current: AtomicBool,
+    config: AtomicBool,
+}
+
+// A mode-only frame need not repeat every option, but must never silently
+// replace a setting that the restore gate is about to compare.
+#[derive(Clone)]
+struct ModeSettings {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+impl ModeSettings {
+    fn consistent(&self, frame: &serde_json::Value) -> bool {
+        let Some(options) = frame["configOptions"].as_array() else { return false };
+        [("model", &self.model), ("thought_level", &self.effort)].into_iter().all(|(id, expected)| {
+            let mut entries = options.iter().filter(|o| o["id"] == id);
+            entries.next().is_none_or(|o| {
+                entries.next().is_none() && expected.as_deref().is_none_or(|v| o["currentValue"] == v)
+            })
+        })
+    }
+}
+
+impl ModeChange {
+    fn preserves_model(&self, reported: Option<&super::config::Settings>) -> bool {
+        match (self.original_model.as_deref(), reported) {
+            (Some(before), Some(after)) => before == after.model.current,
+            _ => true, // A mode-only update carries no model grant.
+        }
+    }
+
+    fn observe(&self, update: &serde_json::Value) -> bool {
+        match update["sessionUpdate"].as_str() {
+            Some("current_mode_update") if update["currentModeId"] == self.target => {
+                !self.current.swap(true, Ordering::AcqRel)
+            }
+            Some("config_option_update")
+                if super::config::mode(update) == Some(self.target)
+                    && self.restore_settings.as_ref().is_none_or(|s| s.consistent(update))
+                    && self.preserves_model(super::config::Settings::parse(update).as_ref()) =>
+            {
+                !self.config.swap(true, Ordering::AcqRel)
+            }
+            _ => false,
+        }
+    }
+
+    fn confirmed(&self) -> bool {
+        self.current.load(Ordering::Acquire) && self.config.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct ConfigAttempt {
+    ticket: Arc<ConfigTicket>,
+    outcome: ConfigOutcome,
+}
+
 /// One synchronous adapter bound to one ACP process at a time.
 pub struct AntigravityAdapter {
     launch: AcpAgentConfig,
     spec: StartSpec,
+    shutdown_signal: crate::conversation::ShutdownSignal,
     startup_timeout: Duration,
     worker: Option<ConnectionThread>,
     last_generation: Option<u64>,
@@ -54,7 +186,11 @@ pub struct AntigravityAdapter {
     interactions: Interactions,
     diagnostics: VecDeque<AcpDiagnostic>,
     terminal_error: Option<AdapterError>,
-    ready_pending: bool,
+    facts: Option<crate::conversation::restore::RestoreFacts>,
+    restore_settings: Option<ModeSettings>,
+    ready_pending: Option<EventEnvelope>,
+    catalog_root: Option<PathBuf>,
+    replay: Option<SyncSender<ResumeHistory>>,
     cancel: Option<CancelPhase>,
     buffered: Vec<EventEnvelope>,
 }
@@ -82,6 +218,7 @@ impl AntigravityAdapter {
         Self {
             launch: launch.into_config(),
             spec,
+            shutdown_signal: Default::default(),
             startup_timeout: STARTUP_TIMEOUT,
             worker: None,
             last_generation: None,
@@ -90,15 +227,48 @@ impl AntigravityAdapter {
             interactions: Interactions::default(),
             diagnostics: VecDeque::new(),
             terminal_error: None,
-            ready_pending: false,
+            facts: None,
+            restore_settings: None,
+            ready_pending: None,
+            catalog_root: None,
+            replay: None,
             cancel: None,
             buffered: Vec::new(),
         }
     }
 
+    pub(crate) fn with_catalog(mut self, root: Option<PathBuf>) -> Self {
+        self.catalog_root = root;
+        self
+    }
+
     pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
         self
+    }
+
+    /// A reserved ID is only a correlation key. Unknown is never a retry signal.
+    pub(crate) fn config_status(&self) -> Option<(&str, Option<&str>, ConfigOutcome)> {
+        let session = self.session.as_ref()?;
+        let attempt = session.config.as_ref()?;
+        let outcome = if matches!(
+            attempt.outcome,
+            ConfigOutcome::Rejected | ConfigOutcome::NotSent
+        ) {
+            attempt.outcome.clone()
+        } else if session.meta.generation != self.spec.generation
+            || self.terminal_error.is_some()
+            || session.revoked.load(Ordering::Acquire)
+        {
+            ConfigOutcome::Unknown
+        } else {
+            attempt.outcome.clone()
+        };
+        Some((
+            &attempt.ticket.op_id,
+            attempt.ticket.native.get().map(String::as_str),
+            outcome,
+        ))
     }
 
     pub fn take_diagnostics(&mut self) -> Vec<AcpDiagnostic> {
@@ -113,6 +283,7 @@ impl AntigravityAdapter {
     fn initialize(&mut self) -> Result<InitializeResponse, AdapterError> {
         self.ensure_disconnected()?;
         let launch = AcpAgent::new(self.launch.clone());
+        let receiver = materials::gemini_receiver(&self.launch, self.catalog_root.as_deref());
         let timeout = self.startup_timeout;
         let (started, startup) = mpsc::sync_channel(1);
         let (events, received) = mpsc::channel();
@@ -129,6 +300,7 @@ impl AntigravityAdapter {
                     .and_then(|runtime| {
                         runtime.block_on(run_connection(
                             launch,
+                            receiver,
                             timeout,
                             started.clone(),
                             incoming_commands,
@@ -138,20 +310,57 @@ impl AntigravityAdapter {
                     });
                 if let Err(error) = result {
                     let _ = started.try_send(Err(error.clone()));
+                    // The owner joins without polling again during shutdown.
+                    // A failed job stop must reach it, not just the event queue.
+                    #[cfg(windows)]
+                    if error.code == "stop_unconfirmed" {
+                        let _ = events.send(WireEvent::Failed(error.clone()));
+                        return Err(error);
+                    }
                     let _ = events.send(WireEvent::Failed(error));
                 }
+                Ok(())
             })
             .map_err(|error| failure("worker_start", error, true))?;
+        let initialized = receive_startup(
+            &self.shutdown_signal,
+            startup,
+            timeout,
+            "initialize_timeout",
+        );
+        let (initialized, image_receiver) = match initialized {
+            Ok((response, receiver)) => (Ok(response), receiver),
+            Err(error) => (Err(error), None),
+        };
         let worker = ConnectionThread {
+            builtins: self.catalog_root.as_ref().and_then(|_| ServerBuild::supported(initialized.as_ref().ok()?)),
+            image_receiver,
+            images: initialized
+                .as_ref()
+                .is_ok_and(|i| i.agent_capabilities.prompt_capabilities.image),
+            requests_seen: 0,
+            material: None,
             commands,
             events: received,
             stop: Some(stop),
             thread: Some(thread),
             generation: self.spec.generation,
         };
-        let initialized = receive_startup(startup, timeout, "initialize_timeout")?;
-        self.worker = Some(worker);
-        Ok(initialized)
+        self.finish_initialize(worker, initialized)
+    }
+
+    fn finish_initialize(
+        &mut self,
+        mut worker: ConnectionThread,
+        initialized: Result<InitializeResponse, AdapterError>,
+    ) -> Result<InitializeResponse, AdapterError> {
+        if initialized.is_ok() {
+            self.worker = Some(worker);
+        } else {
+            // Drop cannot report a failed process stop to the caller.
+            worker.shutdown()?;
+        }
+        initialized
     }
 
     fn open(&mut self, id: Option<String>) -> Result<String, AdapterError> {
@@ -177,7 +386,12 @@ impl AntigravityAdapter {
                 false,
             ));
         }
-        let startup_code = if id.is_some() {
+        let resuming = id.is_some();
+        // ACP resume reattaches without replay. Capture the journal before the
+        // agent reopens it. Session/load already streams its own history.
+        let history = self.replay.take().zip(self.catalog_root.as_ref()).zip(id.as_deref())
+            .map(|((sender, root), id)| (sender, ReplaySource::antigravity(root, &self.spec.cwd, id)));
+        let startup_code = if resuming {
             "recovery_failed"
         } else {
             "session_timeout"
@@ -190,17 +404,37 @@ impl AntigravityAdapter {
                 id,
                 reply,
             })
-            .and_then(|()| receive_startup(received, self.startup_timeout, startup_code));
+            .and_then(|()| {
+                receive_startup(
+                    &self.shutdown_signal,
+                    received,
+                    self.startup_timeout,
+                    startup_code,
+                )
+            });
         match result {
             Ok(opened) => {
                 let id = opened.id.clone();
-                self.session = Some(Session::new(
+                use crate::protocol::{AgMode, PermissionFact::Antigravity};
+                self.restore_settings = (resuming && opened.facts.permission == Some(Antigravity(AgMode::Default)))
+                    .then(|| ModeSettings {
+                        model: opened.facts.model.clone(),
+                        effort: opened.facts.effort.clone(),
+                    });
+                self.facts = Some(opened.facts.clone());
+                let resumed = opened.kind == OpenKind::Resume;
+                let mut session = Session::new(
                     &self.spec,
                     opened,
                     std::mem::take(&mut self.history),
-                ));
+                );
+                let ready = session.envelope(ConversationEvent::Ready);
+                if resumed && let Some((sender, source)) = history {
+                    let _ = sender.try_send((ready.meta.clone(), source));
+                }
+                self.session = Some(session);
                 self.last_generation = Some(self.spec.generation);
-                self.ready_pending = true;
+                self.ready_pending = Some(ready);
                 Ok(id)
             }
             Err(error) => {
@@ -208,6 +442,21 @@ impl AntigravityAdapter {
                 Err(error)
             }
         }
+    }
+
+    fn publish_guarded(&self, text: String, command_revision: Option<u64>) -> Result<(), AdapterError> {
+        let (published, receipt) = mpsc::sync_channel(1);
+        let guard = PromptGuard {
+            expires: Instant::now() + MAX_POLL_WAIT,
+            command_revision,
+            requests_seen: self.worker.as_ref().ok_or_else(stale_generation)?.requests_seen,
+            published,
+        };
+        self.queue(BridgeCommand::Prompt(text, Some(guard)))?;
+        receipt.recv_timeout(MAX_POLL_WAIT * 2).map_err(|error| match error {
+            RecvTimeoutError::Disconnected => AdapterError::unsupported("ACP prompt invalidated"),
+            RecvTimeoutError::Timeout => failure("prompt_unconfirmed", "ACP prompt publication unconfirmed", false),
+        })
     }
 
     fn queue(&self, command: BridgeCommand) -> Result<(), AdapterError> {
@@ -283,8 +532,77 @@ impl AntigravityAdapter {
         let mut events = Vec::new();
         match message {
             WireEvent::Failed(error) => return Err(error),
+            WireEvent::ConfigNotSent(op_id) => {
+                if let Some(attempt) = self.session.as_mut().and_then(|s| s.config.as_mut())
+                    && attempt.ticket.op_id == op_id
+                    && attempt.outcome == ConfigOutcome::Pending
+                {
+                    attempt.outcome = ConfigOutcome::NotSent;
+                }
+            }
+            WireEvent::ConfigEvidence => {}
+            WireEvent::ConfigReadback(id, outcome, models, reported_mode) => {
+                if let Some(attempt) = self.session.as_mut().and_then(|s| s.config.as_mut())
+                    && attempt.ticket.native.get() == Some(&id)
+                    && attempt.outcome == ConfigOutcome::Pending
+                {
+                    let outcome = if attempt
+                        .ticket
+                        .mode
+                        .as_ref()
+                        .is_some_and(|m| !m.preserves_model(models.as_ref()))
+                    {
+                        ConfigOutcome::Unknown
+                    } else {
+                        outcome
+                    };
+                    let effective = matches!(outcome, ConfigOutcome::Effective(_));
+                    let model_change = attempt.ticket.mode.is_none();
+                    let keep_model = attempt.ticket.retains_model_grant();
+                    attempt.outcome = outcome;
+                    if model_change && attempt.outcome == ConfigOutcome::Unknown
+                        && let Some(s) = &self.session {
+                        s.revoked.store(true, Ordering::Release);
+                    }
+                    if effective
+                        && let Some(session) = self.session.as_mut()
+                        && !session.revoked.load(Ordering::Acquire)
+                    {
+                        // A fixed mode is still a confirmed permission boundary.
+                        if model_change
+                            && let Some(crate::protocol::PermissionFact::Antigravity(mode)) =
+                                self.facts.as_ref().and_then(|f| f.permission)
+                            && reported_mode.as_deref() != Some(match mode {
+                                crate::protocol::AgMode::Default => "default",
+                                crate::protocol::AgMode::Plan => "plan",
+                                crate::protocol::AgMode::AcceptEdits => "accept-edits",
+                            })
+                        {
+                            session.revoked.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+                        session.source = format!("acp:readback:{}", uuid::Uuid::new_v4());
+                        if model_change && let (Some(facts), Some(menu)) = (&mut self.facts, &models) {
+                            facts.model = Some(menu.model.current.clone());
+                            facts.effort = menu.effort.as_ref().map(|e| e.current.clone());
+                        }
+                        session.settings = models.filter(|_| keep_model);
+                    }
+                }
+            }
             WireEvent::Unmapped(message) => self.retain_diagnostic(message),
+            WireEvent::MaterialNotSent => {
+                if let Some(session) = &mut self.session {
+                    session.prompt_pending = false;
+                }
+            }
             WireEvent::Request(message, responder) => {
+                if let Some(worker) = &mut self.worker {
+                    worker.requests_seen += 1;
+                }
+                if let Some(session) = &mut self.session {
+                    session.settings = None;
+                }
                 if responder.cancellation().is_cancelled() {
                     let _ = responder.respond_with_error(AcpError::request_cancelled());
                     return Ok(());
@@ -318,7 +636,27 @@ impl AntigravityAdapter {
                 self.interactions.cancel_for_stop(&mut events);
             }
             WireEvent::CancelSent => {}
-            WireEvent::Notification(message) => {
+            WireEvent::Notification(message, revision) => {
+                // The SDK cannot check the session until open has replied.
+                // Reconcile earlier frames in wire order before authorizing
+                // a default -> plan restore, never as evidence for the RPC.
+                if let Some(session) = &self.session
+                    && !session.is_opened() && changes_config(&message)
+                    && message.params()["sessionId"].as_str().is_none_or(|s| s.is_empty() || s == session.id())
+                    && let Some(settings) = &self.restore_settings
+                {
+                    let update = &message.params()["update"];
+                    let consistent = match update["sessionUpdate"].as_str() {
+                        Some("current_mode_update") => update["currentModeId"] == "default",
+                        Some("config_option_update") => {
+                            super::config::confirmed_mode(update, false) == Some("default") && settings.consistent(update)
+                        }
+                        _ => true,
+                    };
+                    if !consistent {
+                        session.revoked.store(true, Ordering::Release);
+                    }
+                }
                 let handled = self.session.as_mut().is_some_and(|session| {
                     if message.method() != "session/update"
                         || message
@@ -330,8 +668,16 @@ impl AntigravityAdapter {
                         return false;
                     }
                     let update = &message.params()["update"];
+                    if session.is_opened() && changes_config(&message) {
+                        session.settings = None;
+                        session.commands.clear();
+                        session.discovery = std::sync::Arc::new(crate::protocol::Discovery::Unsupported);
+                    }
                     if update["sessionUpdate"] == "available_commands_update" {
-                        return session.update_commands(update);
+                        let builtins = self.worker.as_ref().and_then(|w| w.builtins).map(|b| (b, revision));
+                        session.skills.announce(builtins.map(|(_, rev)| rev), update, &self.spec.cwd,
+                            self.catalog_root.as_deref(), &self.launch);
+                        return session.update_commands(update, builtins);
                     }
                     serde_json::from_value::<SessionNotification>(message.params().clone())
                         .is_ok_and(|notification| session.update(notification.update, &mut events))
@@ -344,13 +690,16 @@ impl AntigravityAdapter {
                 if let Some(session) = &mut self.session {
                     match event {
                         WireEvent::Opened => session.opened(&mut events),
-                        WireEvent::PromptStarted(text) => session.begin_prompt(text, &mut events),
+                        WireEvent::PromptStarted(text, positions) => session.begin_prompt(text, positions, &mut events),
                         WireEvent::PromptFinished(reason) => {
                             if self.cancel.is_some() && reason.is_err() {
                                 self.cancel = Some(CancelPhase::Failed);
                             }
                             self.interactions.expire(true, &mut events);
-                            session.finish_prompt(reason, &mut events)
+                            session.finish_prompt(reason, &mut events, |id| {
+                                crate::antigravity_catalog::Catalog::new(self.catalog_root.as_ref()?)
+                                    .resume_file(&self.spec.cwd, id)
+                            })
                         }
                         _ => unreachable!("non-session events handled above"),
                     }
@@ -371,44 +720,75 @@ impl AntigravityAdapter {
     }
 }
 
+// Guarded prompts keep their draft until the ACP writer confirms that
+// the mode was still current at publication. Never wait for model output.
+struct PromptGuard {
+    expires: Instant,
+    requests_seen: u64,
+    command_revision: Option<u64>,
+    published: SyncSender<()>,
+}
+
 enum BridgeCommand {
     Open {
         cwd: PathBuf,
         id: Option<String>,
         reply: SyncSender<Result<OpenedSession, AdapterError>>,
     },
-    Prompt(String),
+    Configure {
+        option_id: String,
+        value: String,
+        ticket: Arc<ConfigTicket>,
+        expires: Instant,
+    },
+    Prompt(String, Option<PromptGuard>),
+    Materials(MaterialPrompt),
     Cancel,
 }
 
 enum WireEvent {
-    Notification(UntypedMessage),
+    MaterialNotSent,
+    ConfigNotSent(String),
+    ConfigEvidence,
+    ConfigReadback(
+        String,
+        ConfigOutcome,
+        Option<super::config::Settings>,
+        Option<String>,
+    ),
+    Notification(UntypedMessage, u64),
     Unmapped(UntypedMessage),
     Request(UntypedMessage, Responder),
     Opened,
-    PromptStarted(String),
-    PromptFinished(Result<StopReason, AdapterError>),
+    PromptStarted(String, Option<Vec<(String, usize)>>),
+    PromptFinished(Result<PromptResult, AdapterError>),
     CancelSent,
     Failed(AdapterError),
 }
 
 struct ConnectionThread {
+    builtins: Option<ServerBuild>,
+    images: bool,
+    image_receiver: Option<String>,
+    requests_seen: u64,
+    material: Option<Arc<MaterialTicket>>,
     commands: async_channel::Sender<BridgeCommand>,
     events: Receiver<WireEvent>,
     stop: Option<oneshot::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Result<(), AdapterError>>>,
     generation: u64,
 }
 
 impl ConnectionThread {
     fn shutdown(&mut self) -> Result<(), AdapterError> {
+        self.cancel_unclaimed_material();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
             thread
                 .join()
-                .map_err(|_| worker_gone("ACP worker panicked"))?;
+                .map_err(|_| worker_gone("ACP worker panicked"))??;
         }
         Ok(())
     }
@@ -432,36 +812,92 @@ impl Drop for ConnectionThread {
 }
 
 fn receive_startup<T>(
+    shutdown: &crate::conversation::ShutdownSignal,
     reply: Receiver<Result<T, AdapterError>>,
     timeout: Duration,
     timeout_code: &str,
 ) -> Result<T, AdapterError> {
-    reply
-        .recv_timeout(timeout.saturating_add(MAX_POLL_WAIT))
-        .map_err(|error| match error {
-            RecvTimeoutError::Timeout => {
-                failure(timeout_code, "ACP startup response timed out", true)
+    let deadline = Instant::now() + timeout.saturating_add(MAX_POLL_WAIT);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(failure(
+                timeout_code,
+                "ACP startup response timed out",
+                true,
+            ));
+        }
+        match reply.recv_timeout(shutdown.wait_slice(remaining)?) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(worker_gone("ACP worker exited during startup"));
             }
-            RecvTimeoutError::Disconnected => worker_gone("ACP worker exited during startup"),
-        })?
+        }
+    }
 }
 
 async fn run_connection(
     launch: AcpAgent,
+    receiver: Option<String>,
     timeout: Duration,
-    started: SyncSender<Result<InitializeResponse, AdapterError>>,
+    started: SyncSender<Result<(InitializeResponse, Option<String>), AdapterError>>,
     commands: async_channel::Receiver<BridgeCommand>,
     events: Sender<WireEvent>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<(), AdapterError> {
+    // SDK dispatch can already have seen a revocation behind the adapter's
+    // bounded poll batch. Check again on this same single-threaded writer.
+    let valid = Arc::new(AtomicBool::new(false));
+    let opened = Arc::new(OnceLock::<(String, Arc<AtomicBool>)>::new());
+    let active_config = Arc::new(std::sync::Mutex::new(None::<Arc<ConfigTicket>>));
+    let expected = active_config.clone();
+    let approval_session = opened.clone();
+    let approval_ticket = active_config.clone();
+    let notification_session = opened.clone();
+    let notification_valid = valid.clone();
+    let request_valid = valid.clone();
+    // Count requests already seen by the SDK, including those beyond the poll batch.
+    let requests_seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let request_count = requests_seen.clone();
+    let command_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let announcements = command_revision.clone();
     let notifications = events.clone();
     let requests = events.clone();
-    Client
+    #[cfg(windows)]
+    let (launch, process) = process::spawn(launch.config()).map_err(worker_gone)?;
+    #[cfg(windows)]
+    let (foreground, finished) = oneshot::channel();
+    let protocol = Client
         .v1()
         .name("matou")
         .on_receive_notification(
             async move |message: UntypedMessage, _| {
-                let _ = notifications.send(WireEvent::Notification(message));
+                if changes_config(&message)
+                    && let Some((id, revoked)) = notification_session.get()
+                    && message.params()["sessionId"]
+                        .as_str()
+                        .is_none_or(|s| s.trim().is_empty() || s == id)
+                {
+                    let slot = expected.lock().unwrap();
+                    let update = &message.params()["update"];
+                    if message.params()["sessionId"] == *id
+                        && slot.as_ref().is_some_and(|t| t.native.get().is_some()
+                            && (t.mode.as_ref().is_some_and(|m| m.observe(update))
+                                || t.selection.as_ref().is_some_and(|s| s.observe(update))))
+                    {
+                        let _ = notifications.send(WireEvent::ConfigEvidence);
+                        return Ok(());
+                    }
+                    revoked.store(true, Ordering::Release);
+                    notification_valid.store(false, Ordering::Release);
+                }
+                let revision = if message.method() == "session/update"
+                    && message.params()["update"]["sessionUpdate"] == "available_commands_update"
+                {
+                    announcements.fetch_add(1, Ordering::AcqRel) + 1
+                } else { 0 };
+                let _ = notifications.send(WireEvent::Notification(message, revision));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -471,6 +907,16 @@ async fn run_connection(
                 if message.method() == CLIENT_METHOD_NAMES.session_request_permission
                     || message.method() == CLIENT_METHOD_NAMES.elicitation_create
                 {
+                    if approval_ticket.lock().unwrap().as_ref().is_some_and(|t| {
+                        t.mode
+                            .as_ref()
+                            .is_some_and(|m| !m.settled.load(Ordering::Acquire))
+                    }) && let Some((_, revoked)) = approval_session.get()
+                    {
+                        revoked.store(true, Ordering::Release);
+                    }
+                    request_count.fetch_add(1, Ordering::Release);
+                    request_valid.store(false, Ordering::Release);
                     let _ = requests.send(WireEvent::Request(message, responder));
                     return Ok(());
                 }
@@ -480,33 +926,65 @@ async fn run_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(launch, async move |connection| {
-            let initialized = match initialize_agent(&connection, timeout).await {
-                Ok(initialized) => initialized,
-                Err(error) => {
+            // Dropping this sender starts the Windows output-drain deadline.
+            #[cfg(windows)]
+            let _foreground = foreground;
+            let mut shutdown = pin!(shutdown);
+            let mut init = pin!(async {
+                let response = initialize_agent(&connection, timeout).await?;
+                let confirmed = materials::confirm_receiver(&connection, &response, receiver).await;
+                Ok::<_, AdapterError>((response, confirmed))
+            });
+            let initialized = match poll_fn(|cx| {
+                if shutdown.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                init.as_mut().poll(cx).map(Some)
+            })
+            .await
+            {
+                None => return Ok(Ok(())),
+                Some(Ok(initialized)) => initialized,
+                Some(Err(error)) => {
+                    // Let the process supervisor attach exit status and stderr.
+                    #[cfg(windows)]
+                    if error.code == "worker_gone" {
+                        return Ok(Err(error));
+                    }
                     let _ = started.send(Err(error));
                     return Ok(Ok(()));
                 }
             };
-            let capabilities = initialized.agent_capabilities.clone();
+            let capabilities = initialized.0.agent_capabilities.clone();
             if started.send(Ok(initialized)).is_err() {
                 return Ok(Ok(()));
             }
 
-            let mut shutdown = pin!(shutdown);
             let mut closed = pin!(connection.incoming_closed());
             let mut command_loop = pin!(async {
                 let mut session_id = None;
+                let grant_current = |id: &str, seen: u64| {
+                    requests_seen.load(Ordering::Acquire) == seen
+                        && opened.get().is_some_and(|(live, revoked)| {
+                            live == id && !revoked.load(Ordering::Acquire)
+                        })
+                };
                 while let Ok(command) = commands.recv().await {
                     match command {
                         BridgeCommand::Open { cwd, id, reply } => {
                             let output = events.clone();
+                            let opening = valid.clone();
+                            let identity = opened.clone();
                             let result = open_session(
                                 &connection,
                                 &capabilities,
                                 cwd,
                                 id,
                                 timeout,
-                                move || {
+                                move |session| {
+                                    let _ =
+                                        identity.set((session.id.clone(), session.revoked.clone()));
+                                    opening.store(true, Ordering::Release);
                                     let _ = output.send(WireEvent::Opened);
                                 },
                             )
@@ -515,6 +993,39 @@ async fn run_connection(
                                 session_id = Some(opened.id.clone());
                             }
                             let _ = reply.send(result);
+                        }
+                        BridgeCommand::Configure {
+                            option_id,
+                            value,
+                            ticket,
+                            expires,
+                        } => {
+                            let result = match session_id.as_deref() {
+                                Some(id)
+                                    if Instant::now() < expires
+                                        && match &ticket.mode {
+                                            Some(mode) => grant_current(id, mode.requests_seen),
+                                            None => valid.load(Ordering::Acquire),
+                                        } =>
+                                {
+                                    let _ = ticket.writer_model_valid.set(valid.clone());
+                                    // No yield between registration and SDK publication.
+                                    *active_config.lock().unwrap() = Some(ticket.clone());
+                                    queue_config(
+                                        &connection,
+                                        id,
+                                        &option_id,
+                                        &value,
+                                        &events,
+                                        &ticket,
+                                        expires,
+                                    )
+                                }
+                                _ => Err(AdapterError::unsupported("ACP expired configuration selection")),
+                            };
+                            if result.is_err() {
+                                let _ = events.send(WireEvent::ConfigNotSent(ticket.op_id.clone()));
+                            }
                         }
                         BridgeCommand::Cancel => {
                             let id = session_id
@@ -525,11 +1036,29 @@ async fn run_connection(
                                 .map_err(worker_gone)?;
                             let _ = events.send(WireEvent::CancelSent);
                         }
-                        BridgeCommand::Prompt(text) => {
+                        BridgeCommand::Materials(prompt) => {
+                            prompt.publish(
+                                &connection,
+                                session_id.as_deref(),
+                                requests_seen.load(Ordering::Acquire),
+                                &events,
+                            )?;
+                        }
+                        BridgeCommand::Prompt(text, guard) => {
                             let id = session_id
                                 .as_ref()
                                 .ok_or_else(|| worker_gone("ACP session is not open"))?;
+                            if let Some(g) = &guard
+                                && (Instant::now() >= g.expires
+                                    || g.command_revision.is_some_and(|r| command_revision.load(Ordering::Acquire) != r)
+                                    || !grant_current(id, g.requests_seen))
+                            {
+                                continue;
+                            }
                             queue_prompt(&connection, id, text, &events)?;
+                            if let Some(g) = guard {
+                                let _ = g.published.send(());
+                            }
                         }
                     }
                 }
@@ -545,9 +1074,144 @@ async fn run_connection(
                 command_loop.as_mut().poll(cx)
             })
             .await)
+        });
+    #[cfg(windows)]
+    return process.run(protocol, finished).await;
+    #[cfg(not(windows))]
+    protocol.await.map_err(worker_gone)?
+}
+
+// A command notification replaces slash commands alone. It can arrive
+// immediately after session/new or any setting change.
+fn changes_config(message: &UntypedMessage) -> bool {
+    message.method() == "session/update"
+        && matches!(
+            message.params()["update"]["sessionUpdate"].as_str(),
+            Some("config_option_update" | "current_mode_update")
+        )
+}
+
+fn queue_config(
+    connection: &ConnectionTo<Agent>,
+    id: &str,
+    option_id: &str,
+    value: &str,
+    events: &Sender<WireEvent>,
+    ticket: &Arc<ConfigTicket>,
+    expires: Instant,
+) -> Result<(), AdapterError> {
+    let request = SetSessionConfigOptionRequest::new(id.to_owned(), option_id.to_owned(), value)
+        .to_untyped_message()
+        .map_err(worker_gone)?;
+    let prepared = connection.prepare_request(request);
+    let native = prepared.id().to_string();
+    let correlation = native.clone();
+    let output = events.clone();
+    let session = id.to_owned();
+    if !ticket.unclaimed.swap(false, Ordering::AcqRel) {
+        return Err(AdapterError::unsupported("ACP selection cancelled"));
+    }
+    // Preparation can outlast the deadline. Check at claim, before SDK publication.
+    let claimed_at = Instant::now();
+    #[cfg(test)]
+    let claimed_at = ticket
+        .claim_time
+        .get()
+        .copied()
+        .unwrap_or(claimed_at)
+        .max(claimed_at);
+    if claimed_at >= expires {
+        return Err(AdapterError::unsupported("ACP expired configuration selection"));
+    }
+    let is_mode = ticket.mode.is_some();
+    let restore_settings = ticket.mode.as_ref().and_then(|mode| mode.restore_settings.clone());
+    let ticket_mode_selectable = ticket.mode_selectable;
+    let _ = ticket.native.set(native);
+    let change = ticket.clone();
+    prepared
+        .on_receiving_result(async move |result| {
+            let models = result.as_ref().ok().and_then(super::config::Settings::parse);
+            let reported_mode = result
+                .as_ref()
+                .ok()
+                .and_then(|r| super::config::confirmed_mode(r, is_mode || ticket_mode_selectable))
+                .map(str::to_owned);
+            let outcome = if is_mode {
+                result
+                    .ok()
+                    .filter(|r| restore_settings.as_ref().is_none_or(|s| s.consistent(r)))
+                    .filter(|r| r.get("sessionId").is_none_or(|id| id == &session))
+                    .and_then(|_| reported_mode.clone().map(ConfigOutcome::Effective))
+                    .unwrap_or(ConfigOutcome::Unknown)
+            } else {
+                let selection = change.selection.as_ref().expect("selection request");
+                let outcome = config_response(result, &session, &selection.option);
+                let confirmed = models.as_ref().filter(|menu| selection.consistent(menu)
+                    && matches!(outcome, ConfigOutcome::Effective(_))
+                    && selection.notice.get().is_none_or(|other| other == *menu));
+                let _ = selection.reply.set(confirmed.cloned());
+                if confirmed.is_none() && (selection.notice.get().is_some()
+                    || matches!(outcome, ConfigOutcome::Effective(_))) {
+                    ConfigOutcome::Unknown
+                } else { outcome }
+            };
+            let _ = output.send(WireEvent::ConfigReadback(
+                correlation,
+                outcome,
+                models,
+                reported_mode,
+            ));
+            Ok(())
         })
-        .await
-        .map_err(worker_gone)?
+        .map_err(worker_gone)?;
+    Ok(())
+}
+
+fn config_response(result: Result<serde_json::Value, AcpError>, session: &str, option: &str) -> ConfigOutcome {
+    use agent_client_protocol::ErrorCode;
+    match result {
+        Ok(response) if response.get("sessionId").is_none_or(|s| s == session) => {
+            super::config::Settings::parse(&response)
+                .and_then(|menu| menu.option(option).map(|v| ConfigOutcome::Effective(v.current.clone())))
+                .unwrap_or(ConfigOutcome::Unknown)
+        }
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::INVALID_PARAMS
+                    | ErrorCode::METHOD_NOT_FOUND
+                    | ErrorCode::INVALID_REQUEST
+                    | ErrorCode::AUTH_REQUIRED
+            ) =>
+        {
+            ConfigOutcome::Rejected
+        }
+        _ => ConfigOutcome::Unknown,
+    }
+}
+
+pub(super) struct PromptResult {
+    pub reason: StopReason,
+    pub usage: Option<(u64, u64)>,
+}
+
+// The SDK hides optional usage behind an unstable feature. Read just those
+// counters before decoding the standard response, on the same request callback.
+fn prompt_result(
+    result: Result<serde_json::Value, AcpError>,
+    session: &str,
+) -> Result<PromptResult, AdapterError> {
+    let value = result.map_err(|e| failure("prompt_failed", e, false))?;
+    if value.get("sessionId").is_some_and(|id| id != session) {
+        return Err(failure("prompt_failed", "Unexpected ACP session", false));
+    }
+    let usage = super::super::events::token_counts(&value["usage"]);
+    let response = serde_json::from_value::<PromptResponse>(value)
+        .map_err(|e| failure("prompt_failed", e, false))?;
+    Ok(PromptResult {
+        reason: response.stop_reason,
+        usage,
+    })
 }
 
 fn queue_prompt(
@@ -559,20 +1223,21 @@ fn queue_prompt(
     let request = PromptRequest::new(
         id.to_owned(),
         vec![ContentBlock::Text(TextContent::new(text.clone()))],
-    );
+    )
+    .to_untyped_message()
+    .map_err(worker_gone)?;
+    let session = id.to_owned();
     let output = events.clone();
     connection
         .prepare_request(request)
-        .on_receiving_result(async move |result: Result<PromptResponse, AcpError>| {
-            let reason = result
-                .map(|response| response.stop_reason)
-                .map_err(|error| failure("prompt_failed", error, false));
+        .on_receiving_result(async move |result| {
+            let reason = prompt_result(result, &session);
             let _ = output.send(WireEvent::PromptFinished(reason));
             Ok(())
         })
         .map_err(worker_gone)?;
     events
-        .send(WireEvent::PromptStarted(text))
+        .send(WireEvent::PromptStarted(text, None))
         .map_err(worker_gone)
 }
 
@@ -607,9 +1272,68 @@ async fn initialize_agent(
 }
 
 impl Adapter for AntigravityAdapter {
+    fn subscribe_resume_history(&mut self) -> Option<Receiver<ResumeHistory>> {
+        self.catalog_root.as_ref()?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.replay = Some(sender);
+        Some(receiver)
+    }
+
+    fn set_shutdown_signal(&mut self, signal: crate::conversation::ShutdownSignal) {
+        self.shutdown_signal = signal;
+    }
+
+    fn restore_facts(&self) -> Option<crate::conversation::restore::RestoreFacts> {
+        let mut facts = self.facts.clone()?;
+        let session = self.session.as_ref()?;
+        // The CLI can acknowledge the new model before broadcasting its
+        // options. Replacing the ticket now would attribute that late notice
+        // to the effort change. Require both before advancing a restoration.
+        if let Some(selection) = session.config.as_ref().and_then(|a| a.ticket.selection.as_ref())
+            && selection.notice.get()? != selection.reply.get()?.as_ref()?
+        {
+            return None;
+        }
+        if session.meta.generation != self.spec.generation
+            || self.terminal_error.is_some()
+            || session.revoked.load(Ordering::Acquire)
+        {
+            facts.permission = None;
+        }
+        Some(facts)
+    }
+    fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
+        let s = self.session.as_ref()?;
+        let fact = self.facts.as_ref()?.permission?;
+        if s.meta.generation != self.spec.generation
+            || self.terminal_error.is_some()
+            || s.revoked.load(Ordering::Acquire)
+            || (!s.mode_selectable && fact.plan_change(ProviderId::Antigravity).is_some())
+            || self.interactions.has_pending()
+            || s.has_active_operations()
+            || self.cancel.is_some()
+            || s.config.as_ref().is_some_and(|a| {
+                matches!(a.outcome, ConfigOutcome::Pending | ConfigOutcome::Unknown)
+            })
+        {
+            return None;
+        }
+        Some(fact)
+    }
     fn set_generation(&mut self, generation: u64) {
         if self.spec.generation != generation {
             self.buffered.clear();
+            if let Some(worker) = &self.worker {
+                worker.cancel_unclaimed_material();
+            }
+            if let Some(session) = &mut self.session {
+                session.settings = None;
+                if let Some(attempt) = &mut session.config
+                    && attempt.ticket.unclaimed.swap(false, Ordering::AcqRel)
+                {
+                    attempt.outcome = ConfigOutcome::NotSent;
+                }
+            }
             self.spec.generation = generation;
         }
     }
@@ -679,6 +1403,20 @@ impl Adapter for AntigravityAdapter {
             .session
             .as_ref()
             .ok_or_else(|| failure("not_ready", "ACP session is not open", true))?;
+        let guarded = self.facts.as_ref().is_some_and(|f| f.permission.is_some());
+        if guarded && (session.revoked.load(Ordering::Acquire) || self.interactions.has_pending()) {
+            return Err(AdapterError::unsupported("ACP mode changed"));
+        }
+        if matches!(
+            self.config_status(),
+            Some((_, _, ConfigOutcome::Pending | ConfigOutcome::Unknown))
+        ) {
+            return Err(failure(
+                "config_unconfirmed",
+                "ACP model selection needs verification",
+                false,
+            ));
+        }
         if session.prompt_pending {
             return Err(failure(
                 "turn_active",
@@ -686,7 +1424,11 @@ impl Adapter for AntigravityAdapter {
                 true,
             ));
         }
-        self.queue(BridgeCommand::Prompt(input.text))?;
+        if guarded {
+            self.publish_guarded(input.text, None)?;
+        } else {
+            self.queue(BridgeCommand::Prompt(input.text, None))?;
+        }
         if let Some(session) = &mut self.session {
             session.prompt_pending = true;
         }
@@ -730,6 +1472,391 @@ impl Adapter for AntigravityAdapter {
                 error
             }
         })?;
+        self.cancel_active()
+    }
+
+    fn discovery(&mut self, _: bool) -> Option<std::sync::Arc<crate::protocol::Discovery>> {
+        let s = self.session.as_mut()?;
+        s.skills.poll(&mut s.discovery);
+        (s.is_opened() && self.terminal_error.is_none() && self.worker.as_ref()?.generation == self.spec.generation)
+            .then(|| s.discovery.clone())
+    }
+
+    fn list_commands(&self) -> Vec<CommandDescriptor> {
+        match (&self.worker, &self.session) {
+            (Some(worker), Some(session)) if worker.generation == self.spec.generation => {
+                session.commands.clone()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn model_options(&self) -> Option<crate::protocol::ModelOptions> {
+        let s = self.session.as_ref()?;
+        let model = &s.settings.as_ref()?.model;
+        if s.config.as_ref().is_some_and(|a| !a.ticket.retains_model_grant())
+            || !s.is_opened()
+            || self.terminal_error.is_some()
+            || s.revoked.load(Ordering::Acquire)
+            || s.meta.generation != self.spec.generation
+            || s.has_active_operations()
+            || self.cancel.is_some()
+        {
+            return None;
+        }
+        Some(crate::protocol::ModelOptions {
+            source: s.source.clone(),
+            option: model.id.clone(),
+            current: model.current.clone(),
+            values: model.values.clone(),
+        })
+    }
+    fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
+        let model = self.model_options()?;
+        let choice = self.session.as_ref()?.settings.as_ref()?.effort.as_ref()?;
+        Some(crate::protocol::ModelOptions {
+            source: model.source, option: "effort".into(),
+            current: choice.current.clone(), values: choice.values.clone(),
+        })
+    }
+
+    fn model_result(&self, op: &CheckedOperation) -> Option<crate::protocol::OperationOutcome> {
+        use crate::protocol::OperationOutcome::*;
+        let session = self.session.as_ref()?;
+        if matches!(op.action(), CheckedAction::AntigravityCompact { .. }) {
+            return session.compaction.as_ref().map_or(Some(Unknown), |a| a.result(op));
+        }
+        if matches!(op.action(), CheckedAction::AntigravityUsage { .. }) {
+            return session.usage_query.as_ref().map_or(Some(Unknown), |q| q.result(op.op_id()));
+        }
+        if matches!(op.action(), CheckedAction::Skill { .. }) {
+            return session.skills.result(op.op_id());
+        }
+        if let Some(mode) = session.config.as_ref().and_then(|a| a.ticket.mode.as_ref()) {
+            let action = CheckedAction::Permission { from: mode.from };
+            let verified = op
+                .check_target(&session.meta, &mode.source, &action)
+                .is_ok()
+                && matches!(self.config_status(), Some((id, Some(_), ConfigOutcome::Effective(actual)))
+                    if id == op.op_id() && actual == mode.target)
+                && mode.confirmed()
+                && self
+                    .permission_fact()
+                    .and_then(|p| p.plan_change(ProviderId::Antigravity))
+                    .is_some_and(|(current, _)| current == mode.target);
+            return Some(if verified { Applied } else { Unknown });
+        }
+        let CheckedAction::AntigravitySetConfig { value, option_id } = op.action() else {
+            return Some(Rejected);
+        };
+        let Some((id, native, outcome)) = self.config_status() else {
+            return Some(Unknown);
+        };
+        if id != op.op_id() {
+            return Some(Unknown);
+        }
+        let change = session.config.as_ref()?.ticket.selection.as_ref()?;
+        if *option_id != change.option || *value != change.target { return Some(Unknown); }
+        let current = if option_id == "thought_level" {
+            self.reasoning_options()
+        } else {
+            self.model_options()
+        };
+        match outcome {
+            ConfigOutcome::Pending => None,
+            ConfigOutcome::NotSent | ConfigOutcome::Rejected => Some(Rejected),
+            ConfigOutcome::Effective(actual)
+                if native.is_some() && current.is_some_and(|v| v.current == actual) =>
+            {
+                Some(if actual == *value { Applied } else { Mismatch })
+            }
+            _ => Some(Unknown),
+        }
+    }
+    fn material_result(&self, op: &CheckedOperation) -> Option<crate::protocol::OperationOutcome> {
+        AntigravityAdapter::material_result(self, op)
+    }
+    fn material_scope(&self) -> String {
+        self.session.as_ref().filter(|s| !s.revoked.load(Ordering::Acquire))
+            .map(|s| s.source.clone()).unwrap_or_default()
+    }
+    fn supports_materials(&self) -> bool {
+        self.terminal_error.is_none()
+            && self.worker.as_ref().is_some_and(|w| w.generation == self.spec.generation
+                && (w.images || self.workspace_input().is_some()))
+            && self.session.as_ref().is_some_and(|s| s.meta.generation == self.spec.generation)
+    }
+    fn workspace_input(&self) -> Option<crate::conversation::WorkspaceInput> {
+        let s = self.session.as_ref()?;
+        let facts = self.facts.as_ref()?;
+        let worker = self.worker.as_ref()?;
+        if !s.is_opened() || s.revoked.load(Ordering::Acquire)
+            || worker.generation != self.spec.generation || s.meta.generation != self.spec.generation
+            || !facts.confirmed || facts.id != s.id() || facts.permission.is_none()
+            || self.terminal_error.is_some() || self.shutdown_signal.requested()
+        {
+            return None;
+        }
+        let selected = s.settings.as_ref().map(|m| &m.model.current);
+        let model = selected.or(facts.model.as_ref())?;
+        let receiver = worker.image_receiver.as_ref().filter(|host| {
+            selected.is_some() && model.starts_with("gemini-")
+                && model.len() + " · ".len() + host.len() <= 128
+                && model.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        });
+        Some(crate::conversation::WorkspaceInput {
+            session: s.id().to_owned(),
+            label: receiver.map_or_else(|| model.clone(), |host| format!("{model} · {host}")),
+            images: receiver.is_some(),
+        })
+    }
+
+    fn preflight_detach(&mut self) -> Option<crate::conversation::restore::RestoreFacts> {
+        let worker = self.worker.as_ref()?;
+        let session = self.session.as_ref()?;
+        let menu = session.settings.as_ref()?;
+        let facts = self.restore_facts()?;
+        // A session id alone doesn't establish the active API account. Reuse
+        // the live authentication handshake, including its endpoint checks.
+        if !self.handoff_authenticated() || worker.generation != session.meta.generation
+            || !session.is_opened() || session.has_active_operations()
+            || self.interactions.has_pending() || self.cancel.is_some()
+            || session.usage_query.is_some() || session.compaction.is_some()
+            || session.config.as_ref().is_some_and(|c| !c.ticket.retains_model_grant())
+            || facts.id != session.id() || facts.model.as_ref() != Some(&menu.model.current)
+            || facts.effort.as_ref() != Some(&menu.effort.as_ref()?.current)
+            || !super::handoff::supported(&facts)
+        {
+            return None;
+        }
+        Some(facts)
+    }
+
+    fn supports_interrupt(&self) -> bool { true }
+
+    fn take_message_images(&mut self, event: &EventEnvelope) -> Option<crate::protocol::SentImages> {
+        let session = self.session.as_mut()?;
+        let ConversationEvent::MessageDone {
+            role: crate::conversation::MessageRole::User, item_id, ..
+        } = &event.event else { return None };
+        if event.meta.provider != session.meta.provider || event.meta.card_id != session.meta.card_id
+            || event.meta.session_id != session.meta.session_id || event.meta.generation != session.meta.generation
+            || session.prompt_images.as_ref()?.message != *item_id
+        {
+            return None;
+        }
+        session.prompt_images.take()
+    }
+
+    fn execute_checked(&mut self, op: &CheckedOperation) -> Result<DispatchAck, AdapterError> {
+        self.buffer_events(Duration::ZERO)?;
+        if let CheckedAction::Turn { turn, guidance: None } = op.action() {
+            let unsupported = || AdapterError::unsupported("ACP turn");
+            let session = self.session.as_ref().ok_or_else(unsupported)?;
+            op.check_connection(&session.meta)?;
+            if op.source() != "turn" || self.interactions.has_pending()
+                || self.cancel.is_some() || self.terminal_error.is_some()
+                || !session.is_opened() || !session.can_cancel_prompt(turn)
+                || session.meta.generation != self.spec.generation
+            { return Err(unsupported()); }
+            self.cancel_active()?;
+            return Ok(op.ack(true, Some(turn.clone())));
+        }
+        if matches!(op.action(), CheckedAction::NativeMaterials) {
+            return self.send_materials(op);
+        }
+        if let CheckedAction::Skill { name, version, text } = op.action() {
+            return self.send_skill(op, name, version, text);
+        }
+        if let CheckedAction::AntigravityCompact { revision, task } = op.action() {
+            return self.start_compaction(op, *revision, task.as_deref());
+        }
+        if let CheckedAction::AntigravityPlan { revision, .. } | CheckedAction::AntigravityUsage { revision } = op.action() {
+            use crate::protocol::{CommandSource, Discovery};
+            let unsupported = || AdapterError::unsupported("ACP command unavailable");
+            let session = self.session.as_ref().ok_or_else(unsupported)?;
+            op.check_connection(&session.meta)?;
+            let (name, expected, text, query) = match op.action() {
+                CheckedAction::AntigravityPlan { task, .. } =>
+                    ("plan", CommandSource::AntigravityPlan { revision: *revision }, format!("/plan {task}"), None),
+                CheckedAction::AntigravityUsage { .. } =>
+                    ("usage", CommandSource::AntigravityUsage { revision: *revision }, "/usage".into(),
+                        Some(usage::Query::new(op.op_id()))),
+                _ => unreachable!(),
+            };
+            if op.source() != format!("acp/{name}") || !session.is_opened() || session.prompt_pending || self.permission_fact().is_none()
+                || !matches!(&*session.discovery, Discovery::Ready(items) if items.iter().any(|i|
+                    i.name == name && i.source == expected))
+            { return Err(unsupported()); }
+            self.publish_guarded(text, Some(*revision))?;
+            let session = self.session.as_mut().ok_or_else(unsupported)?;
+            session.prompt_pending = true;
+            session.usage_query = query;
+            return Ok(op.ack(true, None));
+        }
+        let unavailable = || AdapterError::unsupported("ACP configuration selection");
+        let permission = self.permission_fact();
+        let session = self.session.as_mut().ok_or_else(unavailable)?;
+        if self.cancel.is_some()
+            || !session.is_opened()
+            || session.has_active_operations()
+            || self.interactions.has_pending()
+            || session.meta.generation != self.spec.generation
+        {
+            return Err(unavailable());
+        }
+        let (option_id, value, mode) = match op.action() {
+            CheckedAction::Permission { .. } => {
+                let from = permission.ok_or_else(unavailable)?;
+                op.check_target(
+                    &session.meta,
+                    &session.source,
+                    &CheckedAction::Permission { from },
+                )?;
+                let (_, target) = from
+                    .plan_change(ProviderId::Antigravity)
+                    .ok_or_else(unavailable)?;
+                let mode = ModeChange {
+                    source: session.source.clone(),
+                    from,
+                    target,
+                    original_model: session.settings.as_ref().map(|m| m.model.current.clone()),
+                    restore_settings: self.restore_settings.clone(),
+                    requests_seen: self.worker.as_ref().ok_or_else(unavailable)?.requests_seen,
+                    settled: AtomicBool::new(false),
+                    current: AtomicBool::new(false),
+                    config: AtomicBool::new(false),
+                };
+                ("mode".to_owned(), target.to_owned(), Some(mode))
+            }
+            CheckedAction::AntigravitySetConfig { option_id, value } => {
+                let menu = session.settings.as_ref().ok_or_else(unavailable)?;
+                let choice = menu.option(option_id).ok_or_else(unavailable)?;
+                if choice.current == *value || !choice.values.contains(value)
+                    || (option_id == "thought_level" && permission.is_none())
+                { return Err(unavailable()); }
+                op.check_target(&session.meta, &session.source, &CheckedAction::AntigravitySetConfig {
+                    option_id: choice.id.clone(), value: value.clone(),
+                })?;
+                (choice.id.clone(), value.clone(), None)
+            }
+            _ => return Err(unavailable()),
+        };
+        let selection = if mode.is_none() {
+            let menu = session.settings.as_ref().ok_or_else(unavailable)?;
+            Some(Selection {
+                option: option_id.clone(), target: value.clone(), model: menu.model.current.clone(),
+                mode: menu.mode.clone(), notice: OnceLock::new(), reply: OnceLock::new(),
+            })
+        } else { None };
+        let ticket = Arc::new(ConfigTicket {
+            mode, selection,
+            writer_model_valid: OnceLock::new(),
+            mode_selectable: session.mode_selectable,
+            op_id: op.op_id().to_owned(),
+            unclaimed: AtomicBool::new(true),
+            native: OnceLock::new(),
+            #[cfg(test)]
+            claim_time: OnceLock::new(),
+        });
+        let command = BridgeCommand::Configure {
+            ticket: ticket.clone(),
+            expires: Instant::now() + MAX_POLL_WAIT,
+            option_id,
+            value,
+        };
+        session.settings = None;
+        self.restore_settings = None;
+        session.source = format!("acp:changing:{}", uuid::Uuid::new_v4());
+        self.queue(command)?;
+        self.session.as_mut().expect("connected session").config = Some(ConfigAttempt {
+            ticket: ticket.clone(),
+            outcome: ConfigOutcome::Pending,
+        });
+        if let Some(mode) = &ticket.mode {
+            // Permission operations settle synchronously on the conversation
+            // worker. Keep other envelopes buffered for normal processing.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                self.buffer_events(self.shutdown_signal.wait_slice(MAX_POLL_WAIT)?)?;
+                match self.config_status() {
+                    Some((_, Some(_), ConfigOutcome::Effective(value))) if value == mode.target => {
+                        if !mode.confirmed() {
+                            continue;
+                        }
+                        if self.interactions.has_pending() || self.has_active_operations() {
+                            break;
+                        }
+                        use crate::protocol::{AgMode, PermissionFact};
+                        let Some(facts) = &mut self.facts else { break };
+                        facts.permission = Some(PermissionFact::Antigravity(match mode.target {
+                            "plan" => AgMode::Plan,
+                            "default" => AgMode::Default,
+                            _ => break,
+                        }));
+                        mode.settled.store(true, Ordering::Release);
+                        return Ok(op.ack(true, ticket.native.get().cloned()));
+                    }
+                    Some((_, _, ConfigOutcome::Pending)) => continue,
+                    _ => break,
+                }
+            }
+            if let Some(session) = &self.session {
+                session.revoked.store(true, Ordering::Release);
+            }
+            return Ok(op.ack(false, None));
+        }
+        // Only local dispatch is known. Poll for the correlated outcome.
+        Ok(op.ack(false, None))
+    }
+
+    fn set_model(&mut self, _model: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::unsupported("ACP model selection"))
+    }
+
+    fn set_permission_mode(&mut self, _mode: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::unsupported("ACP permission mode"))
+    }
+
+    fn shutdown(&mut self) -> Result<(), AdapterError> {
+        self.facts = None;
+        self.terminal_error = None;
+        self.ready_pending = None;
+        self.cancel = None;
+        self.buffered.clear();
+        self.diagnostics.clear();
+        if let Some(mut worker) = self.worker.take() {
+            worker.shutdown()?;
+        }
+        self.interactions = Interactions::default();
+        if let Some(session) = self.session.take() {
+            self.history = session.into_history();
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
+        if !self.buffered.is_empty() {
+            return Ok(std::mem::take(&mut self.buffered));
+        }
+        self.poll_wire(timeout)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelPhase {
+    Requested,
+    Sent,
+    Failed,
+}
+
+impl AntigravityAdapter {
+    fn handoff_authenticated(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            worker.builtins.is_some_and(ServerBuild::supports_handoff) && worker.image_receiver.is_some()
+        })
+    }
+    fn cancel_active(&mut self) -> Result<(), AdapterError> {
         if self.cancel == Some(CancelPhase::Failed) {
             return Err(stop_unconfirmed(
                 "ACP rejected the active prompt without confirming cancellation",
@@ -768,55 +1895,6 @@ impl Adapter for AntigravityAdapter {
         }
     }
 
-    fn list_commands(&self) -> Vec<CommandDescriptor> {
-        match (&self.worker, &self.session) {
-            (Some(worker), Some(session)) if worker.generation == self.spec.generation => {
-                session.commands.clone()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn set_model(&mut self, _model: &str) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("ACP model selection"))
-    }
-
-    fn set_permission_mode(&mut self, _mode: &str) -> Result<(), AdapterError> {
-        Err(AdapterError::unsupported("ACP permission mode"))
-    }
-
-    fn shutdown(&mut self) -> Result<(), AdapterError> {
-        self.terminal_error = None;
-        self.ready_pending = false;
-        self.cancel = None;
-        self.buffered.clear();
-        self.diagnostics.clear();
-        if let Some(mut worker) = self.worker.take() {
-            worker.shutdown()?;
-        }
-        self.interactions = Interactions::default();
-        if let Some(session) = self.session.take() {
-            self.history = session.into_history();
-        }
-        Ok(())
-    }
-
-    fn poll(&mut self, timeout: Duration) -> Result<Vec<EventEnvelope>, AdapterError> {
-        if !self.buffered.is_empty() {
-            return Ok(std::mem::take(&mut self.buffered));
-        }
-        self.poll_wire(timeout)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CancelPhase {
-    Requested,
-    Sent,
-    Failed,
-}
-
-impl AntigravityAdapter {
     fn has_active_operations(&self) -> bool {
         self.session
             .as_ref()
@@ -841,10 +1919,8 @@ impl AntigravityAdapter {
         }
 
         let mut envelopes = Vec::new();
-        if std::mem::take(&mut self.ready_pending)
-            && let Some(session) = &mut self.session
-        {
-            envelopes.push(session.envelope(ConversationEvent::Ready));
+        if let Some(ready) = self.ready_pending.take() {
+            envelopes.push(ready);
         }
         self.expire_interactions(false, &mut envelopes);
         let deadline = Instant::now() + timeout.min(MAX_POLL_WAIT);
@@ -877,6 +1953,17 @@ impl AntigravityAdapter {
             }
         }
         self.expire_interactions(false, &mut envelopes);
+        if let Some(s) = &mut self.session {
+            s.skills.check_receipt();
+            if self.cancel.is_none() && self.terminal_error.is_none() && !self.interactions.has_pending()
+                && let Some(event) = s.retry_notice(|id| {
+                    crate::antigravity_catalog::Catalog::new(self.catalog_root.as_ref()?)
+                        .resume_file(&self.spec.cwd, id)
+                })
+            {
+                envelopes.push(event);
+            }
+        }
         Ok(envelopes)
     }
 
@@ -912,3 +1999,12 @@ pub(super) fn failure(code: &str, message: impl ToString, retryable: bool) -> Ad
         retryable,
     }
 }
+
+#[cfg(test)]
+mod checked_tests;
+
+#[cfg(test)]
+mod process_tests;
+
+#[cfg(any(windows, test))]
+mod process;

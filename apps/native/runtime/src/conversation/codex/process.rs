@@ -1,9 +1,10 @@
+use super::super::session_process::SessionProcess;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread,
     time::Duration,
@@ -35,14 +36,54 @@ impl Default for CodexLaunch {
     }
 }
 
+/// Connection-local native notifications, recorded in wire order before routing.
+/// A probe crossing an activity or permission change must be retried.
+#[derive(Default)]
+pub(super) struct PrivateObservations {
+    pub revision: u64,
+    pub settings: Option<serde_json::Value>,
+}
+
+impl PrivateObservations {
+    fn record(&mut self, frame: &CodexInbound) {
+        let CodexInbound::Notification { method, params } = frame else { return };
+        match method.as_str() {
+            "thread/settings/updated" => {
+                // Do not retain collaboration instructions or unrelated payloads.
+                let mut notice = serde_json::json!({"threadSettings": {}});
+                notice["threadId"] = params["threadId"].clone();
+                if let Some(mode) = params["threadSettings"].get("collaborationMode")
+                    && !mode.is_null()
+                {
+                    notice["threadSettings"]["collaborationMode"] =
+                        serde_json::json!({"mode":mode["mode"].as_str()});
+                }
+                for key in ["cwd", "model", "modelProvider", "effort", "sandboxPolicy",
+                    "approvalPolicy", "approvalsReviewer"] {
+                    if let Some(value) = params["threadSettings"].get(key) {
+                        notice["threadSettings"][key] = value.clone();
+                    }
+                }
+                self.settings = Some(notice);
+            }
+            "account/updated" => self.settings = None,
+            "thread/goal/updated" | "thread/goal/cleared" | "thread/queue/changed"
+                | "turn/started" | "turn/completed" => (),
+            _ => return,
+        }
+        self.revision += 1;
+    }
+}
+
 struct WriteJob {
     line: String,
     reply: SyncSender<io::Result<()>>,
 }
 
-pub(super) struct AppServer {
-    child: Child,
-    input: SyncSender<WriteJob>,
+pub struct AppServer {
+    process: Option<SessionProcess>,
+    input: Option<SyncSender<WriteJob>>,
+    private: Option<private_transport::Workers>,
     output: Receiver<Result<CodexInbound, AdapterError>>,
 }
 
@@ -52,19 +93,18 @@ impl AppServer {
         if !launch.inherit_env {
             command.env_clear();
         }
-        let mut child = command
+        command
             .args(&launch.args)
             .arg("app-server")
             .current_dir(cwd)
             .envs(&launch.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        let mut process = SessionProcess::spawn(&mut command)
             .map_err(|error| failure("spawn_failed", error, true))?;
-        let pipes = child.stdin.take().zip(child.stdout.take());
+        let pipes = process.child.stdin.take().zip(process.child.stdout.take());
         let Some((mut stdin, stdout)) = pipes else {
-            let _ = terminate(&mut child);
             return Err(failure("pipe_open_failed", "Codex stdio unavailable", true));
         };
         let (write, jobs) = mpsc::sync_channel::<WriteJob>(1);
@@ -87,20 +127,25 @@ impl AppServer {
                     })
             });
         if let Err(error) = threads {
-            let _ = terminate(&mut child);
             return Err(failure("pipe_open_failed", error, true));
         }
         Ok(Self {
-            child,
-            input: write,
+            process: Some(process),
+            input: Some(write),
+            private: None,
             output: read,
         })
     }
 
-    pub(super) fn write(&self, frame: &CodexOutbound) -> Result<(), AdapterError> {
-        let line = encode_outbound(frame).map_err(invalid_frame)?;
+    pub fn write(&self, frame: &CodexOutbound) -> Result<(), AdapterError> {
+        self.write_line(encode_outbound(frame).map_err(invalid_frame)?)
+    }
+
+    pub(super) fn write_line(&self, line: String) -> Result<(), AdapterError> {
         let (reply, receipt) = mpsc::sync_channel(1);
         self.input
+            .as_ref()
+            .ok_or_else(|| failure("pipe_write_failed", "Codex disconnected", true))?
             .try_send(WriteJob { line, reply })
             .map_err(|error| failure("pipe_write_failed", error, true))?;
         receipt
@@ -109,12 +154,21 @@ impl AppServer {
             .map_err(|error| failure("pipe_write_failed", error, true))
     }
 
-    pub(super) fn read(&mut self, timeout: Duration) -> Result<Option<CodexInbound>, AdapterError> {
+    pub fn read(&mut self, timeout: Duration) -> Result<Option<CodexInbound>, AdapterError> {
         match self.output.recv_timeout(timeout) {
-            Ok(frame) => frame.map(Some),
+            Ok(frame) => {
+                let frame = frame?;
+                if let Some(client) = &mut self.private {
+                    client.observed.record(&frame);
+                }
+                Ok(Some(frame))
+            }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 let status = self
+                    .process
+                    .as_mut()
+                    .ok_or_else(|| failure("process_exited", "Codex disconnected", false))?
                     .child
                     .try_wait()
                     .map_err(|error| failure("pipe_read_failed", error, true))?;
@@ -125,27 +179,23 @@ impl AppServer {
         }
     }
 
-    pub(super) fn shutdown(&mut self) -> Result<(), AdapterError> {
-        terminate(&mut self.child).map_err(|error| failure("stop_unconfirmed", error, true))
+    pub(super) fn observations(&self) -> Option<&PrivateObservations> {
+        self.private.as_ref().map(|client| &client.observed)
     }
-}
 
-impl Drop for AppServer {
-    fn drop(&mut self) {
-        let _ = terminate(&mut self.child);
-    }
-}
-
-fn terminate(child: &mut Child) -> io::Result<()> {
-    if child.try_wait()?.is_none() {
-        if let Err(error) = child.kill()
-            && child.try_wait()?.is_none()
-        {
-            return Err(error);
+    pub fn shutdown(&mut self) -> Result<(), AdapterError> {
+        if let Some(workers) = self.private.take() {
+            self.input.take();
+            self.output = mpsc::channel().1;
+            return workers.stop(self.process.take().expect("live proxy"));
         }
-        child.wait()?;
+        if let Some(process) = self.process.as_mut() {
+            process
+                .terminate()
+                .map_err(|error| failure("stop_unconfirmed", error, true))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn read_stdout(stdout: ChildStdout, frames: SyncSender<Result<CodexInbound, AdapterError>>) {
@@ -181,5 +231,19 @@ pub(super) fn failure(code: &str, error: impl std::fmt::Display, retryable: bool
         code: code.into(),
         message: error.to_string(),
         retryable,
+    }
+}
+
+mod private_transport;
+pub use private_transport::PrivateService;
+pub(super) use private_transport::rendezvous;
+#[cfg(test)]
+pub(crate) use private_transport::isolated_launch;
+
+impl Drop for AppServer {
+    fn drop(&mut self) {
+        if self.private.is_some() {
+            let _ = self.shutdown();
+        }
     }
 }

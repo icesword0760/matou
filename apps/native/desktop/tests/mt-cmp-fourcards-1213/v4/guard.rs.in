@@ -1,0 +1,56 @@
+fn policy_check(display: bool) -> anyhow::Result<()> {
+    use std::ffi::{CString, c_char};
+    unsafe extern "C" {
+        fn sandbox_check(pid: i32, operation: *const c_char, filter: i32, ...) -> i32;
+    }
+    let pid = std::process::id() as i32;
+    for service in [
+        "com.apple.windowserver.active",
+        "com.apple.windowserver.active.extra",
+        "com.apple.windowserver",
+        "com.apple.pasteboard.1",
+        "com.apple.pboard",
+        "com.apple.windowmanager.dragserver",
+        "com.apple.windowmanager.server",
+        "com.apple.securityd",
+        "com.apple.accountsd",
+        "com.apple.FontServer",
+        "com.apple.tsm.uiserver",
+        "com.apple.coreservices.launchservicesd",
+    ] {
+        let name = CString::new(service)?;
+        let expected = if display && service == "com.apple.windowserver.active" {
+            0
+        } else {
+            1
+        };
+        anyhow::ensure!(
+            unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), 2, name.as_ptr()) } == expected,
+            "wrong service policy {service}"
+        );
+    }
+    for op in [c"network-outbound", c"network-inbound"] {
+        anyhow::ensure!(
+            unsafe { sandbox_check(pid, op.as_ptr(), 0) } == 1,
+            "network policy"
+        );
+    }
+    if display {
+        anyhow::ensure!(
+            unsafe { sandbox_check(pid, c"process-fork".as_ptr(), 0) } == 1,
+            "fork policy"
+        );
+    }
+    for write in [false, true] {
+        let result = std::fs::OpenOptions::new()
+            .read(!write)
+            .write(write)
+            .open("bin/denied");
+        anyhow::ensure!(
+            matches!(result,Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied),
+            "sentinel"
+        );
+    }
+    eprintln!("policy pid={pid} display={display} services=12 network=deny sentinel=deny");
+    Ok(())
+}

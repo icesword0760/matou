@@ -189,7 +189,7 @@ fn user_text(view: &ConversationView, expected: &str) -> bool {
     view.timeline
         .items()
         .iter()
-        .any(|item| matches!(&item.kind, TimelineKind::UserText { text } if text == expected))
+        .any(|item| matches!(&item.kind, TimelineKind::UserText { text, .. } if text == expected))
 }
 
 fn run_provider_matrix(provider: ProviderId) {
@@ -203,14 +203,20 @@ fn run_provider_matrix(provider: ProviderId) {
     assert_eq!(original.card_id, matrix.fixture.card());
     assert!(original.generation > 0 && !original.session_id.is_empty());
 
-    // Messages and tools share the native timeline. A pinned request leaves both it
-    // and the input editor visible and vertically ordered.
+    // The approval must already be actionable without opening a summary first.
     matrix.draw();
     let timeline = matrix.view(|view, _| view.timeline_viewport());
-    let request = matrix.bounds("conversation-pinned-demo-approval");
-    let editor = matrix.bounds("conversation-input");
+    let approval = matrix.bounds("approval-strip");
+    let form = matrix.bounds("conversation-question-card");
     assert!(timeline.size.height > px(0.) && timeline.size.width > px(0.));
-    assert!(timeline.bottom() <= request.origin.y && request.bottom() <= editor.origin.y);
+    let option = matrix.bounds("conversation-request-option-0");
+    let detail = matrix.bounds("approval-detail");
+    println!("{provider:?} initial approval={approval:?} detail={detail:?} option={option:?} form={form:?}");
+    assert!(approval.intersects(&timeline) && timeline.bottom() <= form.top());
+    assert!(detail.top() >= approval.bottom() && option.top() >= detail.bottom());
+    assert!(option.bottom() <= timeline.bottom());
+    assert!(matrix.visual.debug_bounds("conversation-approval-open").is_none());
+    assert!(matrix.visual.debug_bounds("conversation-question-feedback").is_none());
     assert!(matrix.view(|view, _| {
         view.timeline.items().iter().any(|item| {
         matches!(&item.kind, TimelineKind::Tool { status: Some(ToolStatus::Succeeded), detail, .. }
@@ -221,7 +227,7 @@ fn run_provider_matrix(provider: ProviderId) {
         matches!(&item.kind, TimelineKind::AssistantText { streaming: false, text } if !text.is_empty())
     })));
     println!(
-        "{provider:?} messages/tools: completed message and tool, timeline above request and editor"
+        "{provider:?} messages/tools: completed message and tool, approval in the timeline above the form"
     );
 
     assert_eq!(
@@ -242,16 +248,9 @@ fn run_provider_matrix(provider: ProviderId) {
     assert_eq!(
         matrix
             .visual
-            .debug_bounds("conversation-question-cancel")
+            .debug_bounds("conversation-request-close")
             .is_some(),
         profile.native_question_cancel
-    );
-    assert_eq!(
-        matrix
-            .visual
-            .debug_bounds("conversation-question-cancel-unavailable")
-            .is_some(),
-        !profile.native_question_cancel
     );
     matrix.click("conversation-request-question-0-0");
     matrix.click("conversation-request-question-1-0");
@@ -266,11 +265,11 @@ fn run_provider_matrix(provider: ProviderId) {
             .pinned_request
             .as_ref()
             .is_none_or(|id| id.native_id != "demo-question")),
-        "answered question should collapse to its timeline summary"
+        "answered question should release the input seat"
     );
     if provider == ProviderId::Codex {
         matrix.request("demo-form");
-        matrix.click("conversation-question-cancel");
+        matrix.click("conversation-request-close");
         matrix.until("MCP form cancellation", |view, _| {
             request_state(view, "demo-form") == Some(RequestState::Cancelled)
         });
@@ -348,7 +347,7 @@ fn run_provider_matrix(provider: ProviderId) {
             .items()
             .iter()
             .filter(|item| {
-                matches!(&item.kind, TimelineKind::UserText { text } if text == "保留的草稿")
+                matches!(&item.kind, TimelineKind::UserText { text, .. } if text == "保留的草稿")
             })
             .count()),
         1

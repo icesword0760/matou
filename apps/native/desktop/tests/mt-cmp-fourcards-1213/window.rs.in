@@ -1,0 +1,252 @@
+use gpui::{
+    App, Application, Entity, Render, TestAppContext, VisualTestContext, WindowOptions, div,
+    prelude::*, px, size,
+};
+use matou_native_desktop::{
+    assets::NativeAssets, conversation_view::ConversationView,
+    conversation_wiring::ConversationWiring, runtime_bridge::RuntimeCommands,
+    skin_engine::resolve_builtin_skin, theme_tokens::AppTheme,
+};
+use matou_native_runtime::conversation::provider::ProviderProfile;
+
+fn main() -> Result<()> {
+    ensure!(
+        cfg!(all(
+            target_os = "macos",
+            debug_assertions,
+            feature = "conversation-fake"
+        )),
+        "wrong build"
+    );
+    let gui = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [arg] if arg == "--check" => false,
+        [arg] if arg == "--gui" => true,
+        _ => bail!("explicit mode required"),
+    };
+    // No WindowServer or input-service exception has been approved in this profile.
+    ensure!(
+        !gui,
+        "GUI sealed: no reviewed WindowServer or input-service policy"
+    );
+    run(gui)
+}
+
+fn verify_sandbox(root: &Path) -> Result<()> {
+    use std::ffi::{CString, c_char};
+    #[link(name = "sandbox")]
+    unsafe extern "C" {
+        fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> i32;
+    }
+    let base = root.canonicalize()?;
+    ensure!(base == Path::new("/private/tmp").join(root.file_name().unwrap()));
+    let policy = CString::new(POLICY.replace("@PRIVATE@", base.to_str().context("private path")?))?;
+    let probe = root.join("bin/denied");
+    let meta = fs::symlink_metadata(&probe)?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.len() == 9 && fs::read(&probe)? == b"synthetic"
+    );
+    ensure!(
+        unsafe { sandbox_init(policy.as_ptr(), 0, std::ptr::null_mut()) } == 0,
+        "sandbox unavailable"
+    );
+    // Probe only the synthetic canary created by the launcher, never a user file.
+
+    ensure!(
+        matches!(fs::File::open(&probe), Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied),
+        "missing sandbox"
+    );
+    println!("sandbox denied synthetic file");
+    Ok(())
+}
+
+struct Board(Vec<Entity<ConversationView>>);
+impl Render for Board {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div().size_full().flex().bg(gpui::rgb(0xf4f5f7)).children(
+            self.0
+                .iter()
+                .zip(["Claude", "Codex", "DSH", "Antigravity"])
+                .map(|(view, name)| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .text_color(gpui::rgb(0x314356))
+                                .child(format!("{name} · 离线模拟")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(view.clone()),
+                        )
+                }),
+        )
+    }
+}
+
+fn mount(
+    sender: &RuntimeCommands,
+    ids: &[String],
+    generation: u64,
+    cx: &mut App,
+) -> (Board, ConversationWiring) {
+    let mut wiring = ConversationWiring::default();
+    let mut views = Vec::new();
+    for (id, provider) in ids.iter().zip(PROVIDERS) {
+        wiring.update_mode(id, ConversationMode::Conversation);
+        views.push(wiring.mount(
+            sender,
+            generation,
+            id,
+            Some(ProviderProfile::for_provider(provider).unwrap()),
+            resolve_builtin_skin(AppTheme::Light, 0),
+            cx,
+        ));
+    }
+    (Board(views), wiring)
+}
+
+fn apply(
+    event: BridgeEvent,
+    ids: &[String],
+    generation: u64,
+    wiring: &ConversationWiring,
+    cx: &mut App,
+) -> Result<u8> {
+    let BridgeEvent::Runtime {
+        generation: g,
+        event,
+    } = event
+    else {
+        bail!("bridge disconnected")
+    };
+    ensure!(generation == g, "runtime changed");
+    if let Event::Conversation { card_id, update } = event {
+        let i = ids
+            .iter()
+            .position(|s| s == &card_id)
+            .context("unknown card")?;
+        let mut bit = 0;
+        if let ConversationUpdate::Composer(ComposerUpdate::Catalog { provider, .. }) = &update {
+            ensure!(*provider == PROVIDERS[i]);
+            bit = 1 << i;
+        }
+        wiring.apply(&card_id, update, cx);
+        return Ok(bit);
+    }
+    Ok(0)
+}
+
+fn headless(bridge: &RuntimeBridge, ids: &[String], generation: u64) -> Result<()> {
+    let mut app = TestAppContext::single();
+    // GPUI's test platform has no system window or system clipboard.
+    let (search, input) = app.add_window_view(|_, cx| {
+        matou_native_desktop::rename_input::RenameInput::session_loader_search("fixture", cx)
+    });
+    input.update(|w, cx| {
+        w.focus(&search.read(cx).focus);
+        w.draw(cx).clear();
+    });
+    input.simulate_input("fixture");
+    input.simulate_keystrokes("cmd-a cmd-c cmd-x cmd-v");
+    ensure!(
+        input.update(|_, cx| search.read(cx).text == "fixture"),
+        "cut changed selection"
+    );
+    input.simulate_input("z");
+    ensure!(
+        input.update(|_, cx| search.read(cx).text == "z"),
+        "selection lost"
+    );
+    println!("synthetic search copy/cut/paste kept selection");
+    let (board, wiring) = app.update(|cx| mount(&bridge.commands, ids, generation, cx));
+    ensure!(board.0.len() == 4);
+    let window = app.add_window(move |_, _| board);
+    let mut ui = VisualTestContext::from_window(window.into(), &app);
+    ui.simulate_resize(size(px(2080.), px(920.)));
+    let mut catalogs = 0;
+    let end = Instant::now() + Duration::from_secs(10);
+    while catalogs != 15 {
+        ensure!(Instant::now() < end, "view catalogs mask {catalogs}");
+        match bridge.events.try_recv() {
+            Ok(event) => catalogs |= app.update(|cx| apply(event, ids, generation, &wiring, cx))?,
+            Err(async_channel::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => bail!("{e}"),
+        }
+    }
+    ui.update(|w, cx| w.draw(cx).clear());
+    println!("headless ConversationView=4 catalog mask={catalogs} draw=1");
+    Ok(())
+}
+
+fn foreground(mut bridge: RuntimeBridge, ids: Vec<String>, generation: u64) -> Result<()> {
+    let sender = bridge.commands.clone();
+    let events = bridge.events.clone();
+    Application::new().with_assets(NativeAssets).run(move |cx| {
+        cx.on_app_quit(move |_| {
+            if let Err(e) = bridge.shutdown() {
+                eprintln!("shutdown failed: {e}");
+            } else {
+                eprintln!("supervisor joined pid={}", bridge.runtime_pid());
+            }
+            async {}
+        })
+        .detach();
+        let (board, wiring) = mount(&sender, &ids, generation, cx);
+        let bounds = gpui::Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        if cx
+            .open_window(options, move |_, cx| cx.new(|_| board))
+            .is_err()
+        {
+            eprintln!("isolated window unavailable");
+            cx.quit();
+            return;
+        }
+        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.spawn(async move |cx| {
+            let end = Instant::now() + Duration::from_secs(180);
+            loop {
+                gpui::Timer::after(Duration::from_millis(16)).await;
+                let stop = cx
+                    .update(|cx| {
+                        for _ in 0..64 {
+                            match events.try_recv() {
+                                Ok(e) => {
+                                    if apply(e, &ids, generation, &wiring, cx).is_err() {
+                                        return true;
+                                    }
+                                }
+                                Err(async_channel::TryRecvError::Empty) => break,
+                                Err(_) => return true,
+                            }
+                        }
+                        Instant::now() >= end
+                    })
+                    .unwrap_or(true);
+                if stop {
+                    let _ = cx.update(|cx| cx.quit());
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
+    Ok(())
+}

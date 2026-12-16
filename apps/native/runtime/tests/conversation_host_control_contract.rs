@@ -1,7 +1,7 @@
 #![cfg(all(unix, feature = "conversation-fake"))]
 
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, ChildStdin, Command as Process, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -32,10 +32,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         // Keep the Unix control socket path within sockaddr_un's limit.
-        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let root = tempfile::Builder::new()
             .prefix(".ui-")
-            .tempdir_in(repository.canonicalize()?)?;
+            .tempdir()?;
         let home = root.path().join("home");
         std::fs::create_dir_all(&home)?;
         let identity = root.path().join("identity");
@@ -72,7 +71,13 @@ impl Fixture {
                 }
             }
         });
-        write_message(&mut stdin, &ClientMessage::Hello { version: VERSION })?;
+        write_message(
+            &mut stdin,
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Default::default(),
+            },
+        )?;
         let mut fixture = Self {
             root,
             child,
@@ -311,6 +316,13 @@ fn mt_stages_the_runtime_editor_draft_and_submits_once_to_the_selected_card() ->
     )?;
     assert_eq!(wrong_version["code"], "DRAFT_VERSION_MISMATCH");
 
+    // A rejected submit must leave the staged version usable by the next append.
+    let (_, rejected) = mt(
+        &identity,
+        &["send", &card, "more\n/compact/permission", "--append", "--enter"],
+    )?;
+    assert_eq!(rejected["code"], "COMPOSER_INPUT_REJECTED", "{rejected}");
+
     let version = stage.version.to_string();
     let (_, appended) = mt(
         &identity,
@@ -427,6 +439,9 @@ fn mt_stages_the_runtime_editor_draft_and_submits_once_to_the_selected_card() ->
     fixture.action(
         &card,
         ConversationAction::EditDraft {
+            view: Default::default(),
+            request_id: None,
+            edits: None,
             generation: draft.generation.clone(),
             version: draft.version,
             text: "edited on desktop".into(),
@@ -437,6 +452,7 @@ fn mt_stages_the_runtime_editor_draft_and_submits_once_to_the_selected_card() ->
         ConversationUpdate::DraftEdited {
             draft,
             accepted: true,
+            ..
         } if draft.text == "edited on desktop" => Some(()),
         _ => None,
     })?;

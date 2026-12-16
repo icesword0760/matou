@@ -43,12 +43,15 @@ pub struct TimelineItem {
     pub id: TimelineItemId,
     pub kind: TimelineKind,
     pub sequence: u64,
+    pub observed_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineKind {
     UserText {
         text: String,
+        turn_id: String,
+        unanswered: bool,
     },
     AssistantText {
         text: String,
@@ -178,9 +181,35 @@ impl Timeline {
                 reason,
                 detail,
             } => {
+                // In ACP a failed prompt can have no response row at all.
+                // Match its own turn, never another copy of the same text.
+                if meta.provider == ProviderId::Antigravity
+                    && reason == super::TurnEndReason::Failed
+                    && let Some(item) = self.items.last_mut()
+                    && item.id.generation == meta.generation && item.sequence < sequence
+                    && let TimelineKind::UserText { turn_id: prompt, unanswered, .. } = &mut item.kind
+                    && prompt == &turn_id
+                {
+                    *unanswered = true;
+                    self.row_revision += 1;
+                }
                 self.process_groups.end_turn(&meta, turn_id, reason, detail);
             }
             CompactionBoundary => self.insert_compaction_boundary(&meta),
+            ResponseRetry { partial_item_id: Some(item_id), .. } => {
+                let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
+                if let Some(&index) = self.positions.get(&id)
+                    && matches!(self.items[index].kind, TimelineKind::AssistantText { streaming: true, .. })
+                    && self.items[index].sequence < sequence
+                {
+                    self.items.remove(index);
+                    self.positions.remove(&id);
+                    self.stream_chunks.remove(&id);
+                    self.process_groups.remove_assistant_boundary(&id);
+                    self.update_positions_from(index);
+                    self.row_revision += 1;
+                }
+            }
             MessageDelta {
                 item_id,
                 text: delta,
@@ -213,17 +242,12 @@ impl Timeline {
                 self.move_to_earlier_sequence(&id, sequence);
             }
             MessageDone {
+                turn_id,
                 item_id,
                 role,
                 mut text,
-                ..
             } => {
                 if role == MessageRole::System {
-                    if meta.provider == ProviderId::Codex
-                        && item_id.starts_with(super::codex::COMPACTION_ITEM_PREFIX)
-                    {
-                        self.insert_compaction_boundary(&meta);
-                    }
                     return;
                 }
                 let id = TimelineItemId::new(&meta, ItemSource::Message, item_id);
@@ -247,11 +271,11 @@ impl Timeline {
                     if was_blank != text.trim().is_empty() {
                         self.row_revision += 1;
                     }
-                    self.items[index].kind = finished_text(role, text);
+                    self.items[index].kind = finished_text(role, text, turn_id);
                     self.stream_chunks.remove(&id);
                     self.move_to_earlier_sequence(&id, sequence);
                 } else {
-                    self.insert(id, sequence, || finished_text(role, text));
+                    self.insert(id, sequence, || finished_text(role, text, turn_id));
                 }
             }
             ToolStarted {
@@ -636,7 +660,7 @@ impl Timeline {
                 continue;
             }
             let (kind, payload) = match &item.kind {
-                TimelineKind::UserText { text } => (HistoryItemKind::User, Value::String(text.clone())),
+                TimelineKind::UserText { text, unanswered, .. } => stored_prompt(text, *unanswered),
                 TimelineKind::AssistantText { text, .. } => {
                     (HistoryItemKind::Assistant, Value::String(text.clone()))
                 }
@@ -655,6 +679,7 @@ impl Timeline {
                 _ => continue,
             };
             let mut row = HistoryRow {
+                timestamp_ms: item.observed_at_ms,
                 id: format!("live:{}:{}", item.id.generation, item.sequence),
                 kind,
                 payload,
@@ -689,12 +714,18 @@ impl Timeline {
         let index = self
             .items
             .partition_point(|item| item_order(item) <= (id.generation, sequence));
+        let kind = kind();
+        let observed_at_ms = matches!(kind, TimelineKind::UserText { .. })
+            .then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok())
+            .flatten()
+            .map(|elapsed| elapsed.as_millis() as u64);
         self.items.insert(
             index,
             TimelineItem {
                 id,
-                kind: kind(),
+                kind,
                 sequence,
+                observed_at_ms,
             },
         );
         self.row_revision += 1;
@@ -755,9 +786,9 @@ fn item_order(item: &TimelineItem) -> (u64, u64) {
     (item.id.generation, item.sequence)
 }
 
-fn finished_text(role: MessageRole, text: String) -> TimelineKind {
+fn finished_text(role: MessageRole, text: String, turn_id: String) -> TimelineKind {
     if role == MessageRole::User {
-        TimelineKind::UserText { text }
+        TimelineKind::UserText { text, turn_id, unanswered: false }
     } else {
         TimelineKind::AssistantText {
             text,
@@ -766,9 +797,17 @@ fn finished_text(role: MessageRole, text: String) -> TimelineKind {
     }
 }
 
+fn stored_prompt(text: &str, unanswered: bool) -> (HistoryItemKind, Value) {
+    (HistoryItemKind::User, if unanswered {
+        serde_json::json!({"content": text, "noRecordedReply": true})
+    } else {
+        Value::String(text.to_owned())
+    })
+}
+
 fn history_item(item: &TimelineItem, offset: usize) -> HistoryItem {
     let (kind, payload) = match &item.kind {
-        TimelineKind::UserText { text } => (HistoryItemKind::User, Value::String(text.clone())),
+        TimelineKind::UserText { text, unanswered, .. } => stored_prompt(text, *unanswered),
         TimelineKind::AssistantText { text, .. } => {
             (HistoryItemKind::Assistant, Value::String(text.clone()))
         }
@@ -843,6 +882,34 @@ mod tests {
             },
             event,
         }
+    }
+
+    #[test]
+    fn a_failed_acp_prompt_keeps_its_own_receipt_after_an_identical_retry() {
+        use super::super::TurnEndReason;
+        let mut timeline = Timeline::default();
+        let mut deliver = |sequence, event| {
+            let mut item = envelope(sequence, event);
+            item.meta.provider = ProviderId::Antigravity;
+            timeline.apply(item);
+        };
+        let ask = |id: &str| ConversationEvent::MessageDone {
+            role: MessageRole::User, turn_id: id.into(), item_id: id.into(), text: "again".into(),
+        };
+        let fail = |id: &str| ConversationEvent::TurnEnded {
+            turn_id: id.into(), reason: TurnEndReason::Failed, detail: None,
+        };
+        deliver(1, ask("first"));
+        deliver(2, fail("first"));
+        deliver(3, ask("second"));
+        deliver(4, fail("first"));
+        deliver(5, ConversationEvent::MessageDone {
+            role: MessageRole::Assistant, turn_id: "second".into(), item_id: "answer".into(), text: "OK".into(),
+        });
+        let (rows, _) = timeline.replay_rows(1, 1);
+        assert_eq!(rows[0].payload, serde_json::json!({"content": "again", "noRecordedReply": true}));
+        assert_eq!(rows[1].payload, "again");
+        assert_eq!(rows[2].payload, "OK");
     }
 
     #[test]

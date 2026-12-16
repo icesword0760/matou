@@ -3176,7 +3176,7 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
         },
         protocol::{ConversationDraft, ConversationUpdate},
     };
-    for approval in [true, false] {
+    for (approval, long_path) in [(true, false), (true, true), (false, false)] {
         let (answers, submitted) = std::sync::mpsc::channel();
         let (_events, incoming) = async_channel::unbounded();
         let (commands, _) = RuntimeCommands::recording_for_test();
@@ -3203,7 +3203,7 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
                             tool_id: None,
                             request_id: "review".into(),
                             tool: "read_file".into(),
-                            input: json!({"path": "example.txt"}),
+                            input: json!({"path": "example.txt".repeat(if long_path { 20 } else { 1 })}),
                             options: [
                                 ("allow", ApprovalOptionKind::Allow, "允许一次"),
                                 ("deny", ApprovalOptionKind::Deny, "拒绝"),
@@ -3223,14 +3223,17 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
                             request_id: "review".into(),
                             cancel_supported: false,
                             questions: vec![Question {
+                                header: None,
                                 id: "choice".into(),
-                                prompt: "请选择 A 或 B".into(),
+                                prompt: "请选择输出格式".into(),
                                 required: true,
                                 multiple: false,
                                 allow_free_text: false,
-                                options: ["A", "B"]
+                                // Keep the list scrollable after the form replaces the draft.
+                                options: ["C", "D", "E", "F", "G", "H", "A", "B"]
                                     .into_iter()
                                     .map(|value| QuestionOption {
+                                        description: None,
                                         id: value.into(),
                                         label: value.into(),
                                     })
@@ -3254,6 +3257,7 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
                     view.set_engine(EngineState::StopUnconfirmed, cx);
                     view.handle_runtime_update(
                         ConversationUpdate::Draft(ConversationDraft {
+                            view: Default::default(),
                             text: "Draft line one\nDraft line two\nDraft line three".into(),
                             generation: "saved".into(),
                             version: 1,
@@ -3276,22 +3280,31 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
             draw_wheel_browsing_frame(&mut app, host, 1000);
             let body = visual.debug_bounds("conversation-request-body").unwrap();
             let actions = visual.debug_bounds("conversation-request-actions").unwrap();
-            let draft = visual.debug_bounds("conversation-draft-area").unwrap();
+            let draft = visual.debug_bounds("conversation-draft-area");
             let subject = if approval {
-                "conversation-approval-tool"
+                "approval-detail"
             } else {
-                "conversation-question-prompt-0"
+                "conversation-question-header"
             };
             let end = if approval {
-                "conversation-approval-target"
+                "approval-detail"
             } else {
-                "conversation-request-question-0-1"
+                "conversation-request-question-0-7"
             };
             let subject_bounds = visual.debug_bounds(subject).unwrap();
-            assert!(
-                subject_bounds.top() >= body.top() && subject_bounds.bottom() <= body.bottom(),
-                "{height} {subject_bounds:?} outside {body:?}"
-            );
+            eprintln!("short={height} approval={approval} body={body:?} subject={subject_bounds:?} actions={actions:?} draft={draft:?}");
+            if approval {
+                let draft = draft.unwrap();
+                assert!(draft.top() >= actions.bottom() && draft.bottom() < px(height));
+                assert!(
+                    subject_bounds.top() >= body.top()
+                        && (if long_path { subject_bounds.top() + px(20.) } else { subject_bounds.bottom() }) <= body.bottom(),
+                    "{height} {subject_bounds:?} outside {body:?}"
+                );
+            } else {
+                assert!(draft.is_none());
+                assert!(subject_bounds.top() >= px(0.) && subject_bounds.bottom() <= body.top());
+            }
             let visible_footer = if approval {
                 &[
                     "conversation-request-option-0",
@@ -3305,12 +3318,20 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
                 assert!(bounds.top() >= actions.top() && bounds.bottom() <= actions.bottom());
                 assert!(bounds.bottom() < px(height));
             }
-            assert!(draft.top() >= actions.bottom() && draft.bottom() < px(height));
+            if approval && !long_path {
+                // The tool and short target now fit together without scrolling.
+                host.update(&mut app, |v, _, cx| {
+                    let view = v.conversation_view("a").unwrap().read(cx);
+                    assert_eq!(view.request_scroll.max_offset().height, px(0.));
+                })
+                .unwrap();
+                continue;
+            }
             let carousel = host
                 .update(&mut app, |v, _, _| v.carousel_scroll.offset())
                 .unwrap();
             visual.simulate_mouse_move(body.center(), None, Modifiers::none());
-            for _ in 0..8 {
+            for _ in 0..12 {
                 wheel_at(&mut visual, body.center(), 0., -24.);
                 draw_wheel_browsing_frame(&mut app, host, 1000);
             }
@@ -3322,7 +3343,8 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
             .unwrap();
             let end_bounds = visual.debug_bounds(end).unwrap();
             assert!(
-                end_bounds.top() >= body.top() && end_bounds.bottom() <= body.bottom(),
+                (if long_path { end_bounds.bottom() - px(20.) } else { end_bounds.top() }) >= body.top()
+                    && end_bounds.bottom() <= body.bottom(),
                 "{height} {end_bounds:?} outside {body:?}"
             );
             assert_eq!(
@@ -3331,7 +3353,7 @@ fn short_pending_requests_show_the_subject_and_scroll_choices_in_the_workspace()
             );
             if !approval && height == 452. {
                 let other = visual
-                    .debug_bounds("conversation-request-question-0-0")
+                    .debug_bounds("conversation-request-question-0-6")
                     .unwrap();
                 assert!(other.top() >= body.top() && other.bottom() <= body.bottom());
                 visual.simulate_click(end_bounds.center(), Modifiers::none());

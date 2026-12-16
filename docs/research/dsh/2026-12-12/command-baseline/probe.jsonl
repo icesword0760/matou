@@ -1,0 +1,56 @@
+{"route":"query","line":"/compact","mode":"ok","candidate":"/compact","matched":true,"source":"base","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/compact","mode":"empty","candidate":"/compact","matched":true,"source":"base","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["success",1,0,0,0],"observed":["success",1,0,0,0]}
+{"route":"query","line":"/compact extra","mode":"ok","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"query","line":"/permission","mode":"ok","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"query","line":"/permission read-only","mode":"ok","candidate":"/permission read-only","matched":true,"source":"base","events":[["command/run","permission"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/permission bad","mode":"ok","candidate":"/permission bad","matched":true,"source":"base","events":[["command/run","permission"],["command/done","error"]],"writes":0,"expected":["error",1,0,0,0],"observed":["error",1,0,0,0]}
+{"route":"query","line":"/model","mode":"ok","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"query","line":"/missing","mode":"ok","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"query","line":"/压缩","mode":"ok","candidate":"/compact","matched":true,"source":"base","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/权限 read-only","mode":"ok","candidate":"/permission read-only","matched":true,"source":"base","events":[["command/run","permission"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/plan","mode":"ok","candidate":"/plan","matched":true,"source":"base","events":[["command/run","plan"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/plan on","mode":"ok","candidate":"/plan on","matched":true,"source":"base","events":[["command/run","plan"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,1],"observed":["success",1,1,0,1]}
+{"route":"query","line":"/plan off","mode":"image","candidate":"/plan off","matched":true,"source":"base","events":[["command/run","plan"],["command/done","error"]],"writes":1,"expected":["error",1,0,0,0],"observed":["error",1,0,0,0]}
+{"route":"query","line":"/goal","mode":"ok","candidate":"/goal","matched":true,"source":"base","events":[["command/run","goal"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/goal edit","mode":"ok","candidate":"/goal edit","matched":true,"source":"base","events":[["command/run","goal"],["command/done","error"]],"writes":0,"expected":["error",1,0,0,0],"observed":["error",1,0,0,0]}
+{"route":"query","line":"/goal abc","mode":"image","candidate":"/goal abc","matched":true,"source":"base","events":[["command/run","goal"],["command/done","success"]],"writes":1,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/goal abc","mode":"noStore","candidate":"/goal abc","matched":true,"source":null,"events":[["command/run","goal"],["command/done","error"]],"writes":0,"expected":["error",0,0,0,0],"observed":["error",0,0,0,0]}
+{"route":"query","line":"/compact","mode":"image","candidate":"/compact","matched":true,"source":null,"events":[["command/run","compact"],["command/done","error"]],"writes":0,"expected":["error",0,0,0,0],"observed":["error",0,0,0,0]}
+{"route":"query","line":"/compact","mode":"absent","candidate":"/compact","matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"query","line":"/compact","mode":"shadow","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"query","line":"/compact","mode":"removed","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"query","line":"/compact","mode":"undo","candidate":"/compact","matched":true,"source":"base","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/compact","mode":"clone","candidate":"/compact","matched":true,"source":"local","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"query","line":"/compact","mode":"lateRemove","candidate":"/compact","matched":false,"source":null,"events":[],"writes":0,"expected":["thrown",0,0,0,0],"observed":["thrown",0,0,0,0]}
+{"route":"query","line":"/compact","mode":"throw","candidate":"/compact","matched":true,"source":"base","events":[["command/run","compact"],["command/done","error"]],"writes":0,"expected":["thrown",1,0,0,0],"observed":["thrown",1,0,0,0]}
+{"route":"query","line":"/compact","mode":"flag","candidate":"/compact","matched":false,"source":null,"events":[],"writes":0,"expected":["thrown",0,0,0,0],"observed":["thrown",0,0,0,0]}
+{"route":"prompt","line":"/compact","mode":"ok","candidate":"/compact","matched":false,"source":null,"events":[],"writes":0,"expected":["prompt",0,0,1,0],"observed":["prompt",0,0,1,0]}
+{"route":"execute","line":"/compact","mode":"ok","candidate":"/compact","matched":true,"source":"base","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"execute","line":"/compact extra","mode":"ok","candidate":null,"matched":true,"source":"base","events":[["command/run","compact"],["command/done","error"]],"writes":0,"expected":["error",1,0,0,0],"observed":["error",1,0,0,0]}
+{"route":"execute","line":"/permission","mode":"ok","candidate":null,"matched":true,"source":"base","events":[["command/run","permission"],["command/done","success"]],"writes":0,"expected":["success",1,0,0,0],"observed":["success",1,0,0,0]}
+{"route":"execute","line":"/压缩","mode":"ok","candidate":"/compact","matched":false,"source":null,"events":[],"writes":0,"expected":["miss",0,0,0,0],"observed":["miss",0,0,0,0]}
+{"route":"execute","line":"/model","mode":"ok","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["miss",0,0,0,0],"observed":["miss",0,0,0,0]}
+{"route":"execute","line":"/compact","mode":"removed","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["miss",0,0,0,0],"observed":["miss",0,0,0,0]}
+{"route":"execute","line":"/compact","mode":"shadow","candidate":null,"matched":true,"source":"local","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["success",1,1,0,0],"observed":["success",1,1,0,0]}
+{"route":"execute","line":"/compact","mode":"timeout","candidate":"/compact","matched":true,"source":"base","events":[["command/run","compact"],["command/done","success"]],"writes":0,"expected":["unknown",1,1,0,0],"observed":["unknown",1,1,0,0],"late":{"atDeadline":{"done":0,"events":1,"prompt":0},"result":"success"}}
+{"route":"guard","line":"/compact","mode":"shadow","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["blocked",0,0,0,0],"observed":["blocked",0,0,0,0]}
+{"route":"guard","line":"/compact","mode":"removed","candidate":null,"matched":false,"source":null,"events":[],"writes":0,"expected":["blocked",0,0,0,0],"observed":["blocked",0,0,0,0]}
+{"route":"guard","line":"/compact","mode":"clone","candidate":"/compact","matched":false,"source":null,"events":[],"writes":0,"expected":["blocked",0,0,0,0],"observed":["blocked",0,0,0,0]}
+{"arg":"","parsed":{"kind":"show"}}
+{"arg":"pause","parsed":{"kind":"pause"}}
+{"arg":"edit","parsed":{"kind":"invalid-edit"}}
+{"arg":"edit abc","parsed":{"kind":"edit","objective":"abc"}}
+{"arg":"status","parsed":{"kind":"create","objective":"status"}}
+{"arg":"pause now","parsed":{"kind":"create","objective":"pause now"}}
+{"route":"sdkResume","id":"s","previous":{"provider":"p","model":"terminal","reasoningEffort":"high"},"modelName":"terminal","events":[],"current":{"provider":"p","model":"terminal","reasoningEffort":"high"},"reply":{},"duplicate":"rejected"}
+{"route":"sdkResume","id":"s","previous":{"provider":"p","model":"terminal","reasoningEffort":"high"},"modelName":"terminal","effort":"low","events":[{"provider":"p","model":"terminal","reasoningEffort":"low"}],"current":{"provider":"p","model":"terminal","reasoningEffort":"low"},"reply":{},"duplicate":"rejected"}
+{"route":"sdkResume","id":"s","previous":{"provider":"p","model":"terminal","reasoningEffort":"high"},"modelName":"fixed","events":[{"provider":"p","model":"fixed"}],"current":{"provider":"p","model":"fixed"},"reply":{},"duplicate":"rejected"}
+{"stage":"acpInitial","options":[["model","[\"p\",\"terminal\"]"],["reasoning_effort","high"]],"current":{"provider":"p","model":"terminal","reasoningEffort":"high"},"writes":0}
+{"stage":"acpChange","options":[["model","[\"p\",\"other\"]"],["reasoning_effort",""]],"current":{"provider":"p","model":"other"},"writes":1}
+{"stage":"rejected high, bad model, permission","options":[["model","[\"p\",\"other\"]"],["reasoning_effort",""]],"current":{"provider":"p","model":"other"},"writes":1}
+{"stage":"acpLow","options":[["model","[\"p\",\"other\"]"],["reasoning_effort","low"]],"current":{"provider":"p","model":"other","reasoningEffort":"low"},"writes":2}
+{"stage":"acpUnresolved","options":[["model","[\"p\",\"other\"]"]],"current":{"provider":"p","model":"other","reasoningEffort":"low"},"writes":2}
+{"state":{"preset":"read-only","sandbox":"read-only","approval":"ask"},"derived":"read-only"}
+{"state":{"preset":"read-only","sandbox":null,"approval":"ask"},"derived":"workspace-write"}
+{"state":{"preset":"read-only","sandbox":"read-only","approval":"never"},"derived":"custom"}
+{"result":"PASS"}

@@ -5,10 +5,12 @@ use std::{
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    Disableable, Sizable, Icon, IconName,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
 };
+use matou_native_core::sessions::InterfaceLocale;
 use matou_native_runtime::conversation::{
+    history::{AnsweredQuestion, HistoryRow},
     ApprovalDecision, ApprovalOption, ApprovalOptionKind, EventMeta, Question, QuestionAnswer,
     RequestKind, RequestState, TimelineItemId, TimelineKind, TimelineRequest, WorkerCommand,
 };
@@ -19,7 +21,6 @@ use crate::{
     conversation_style::ConversationStyle,
     conversation_view::{ConversationView, RequestSpace, conversation_text},
     rename_input::RenameInput,
-    skin_engine::SurfaceRolePalette,
 };
 
 const CLICK_GUARD: Duration = Duration::from_millis(500);
@@ -34,17 +35,64 @@ struct ApprovalCard<'a> {
     submitting_since: Option<Instant>,
 }
 
-struct QuestionCard<'a> {
-    request_id: &'a str,
-    meta: &'a EventMeta,
-    questions: &'a [Question],
-    answers: &'a HashMap<String, Vec<String>>,
-    free_text: &'a HashMap<String, Entity<RenameInput>>,
-    state: RequestState,
+pub(super) struct QuestionReply {
+    pub pairs: Vec<AnsweredQuestion>,
+    pub timestamp_ms: Option<u64>,
+}
+
+impl QuestionReply {
+    pub(super) fn from_history(row: &HistoryRow) -> Option<Self> {
+        let pairs: Vec<AnsweredQuestion> =
+            serde_json::from_value(row.payload.get("questionReply")?.clone()).ok()?;
+        (!pairs.is_empty()).then_some(Self { pairs, timestamp_ms: row.timestamp_ms })
+    }
+
+    pub(super) fn text(&self, locale: InterfaceLocale) -> String {
+        self.pairs.iter().map(|line| {
+            let header = line.header.as_ref().map_or(String::new(), |label| format!("{label}\n"));
+            let answer = line.answer.as_deref().unwrap_or(locale.text("已跳过", "Skipped"));
+            format!("{header}{}\n{answer}", line.prompt)
+        })
+            .collect::<Vec<_>>().join("\n\n")
+    }
+
+    pub(super) fn clipboard_text(&self, locale: InterfaceLocale) -> String {
+        self.pairs.iter().map(|line| {
+            let header = line.header.as_ref().map_or(String::new(), |label| format!("{label} — "));
+            let answer = line.answer.as_ref().map_or_else(
+                || locale.text("已跳过", "Skipped").to_owned(),
+                |answer| format!("{}{answer}", locale.text("回答：", "Answer: ")),
+            );
+            format!("{header}{}\n{answer}", line.prompt)
+        }).collect::<Vec<_>>().join("\n\n")
+    }
+
+    fn new(questions: &[Question], answers: &[QuestionAnswer]) -> Self {
+        let pairs = questions.iter().zip(answers).map(|(question, answer)| {
+            let mut values: Vec<_> = answer.selected_option_ids.iter().filter_map(|id| {
+                question.options.iter().find(|option| &option.id == id).map(|option| option.label.as_str())
+            }).collect();
+            values.extend(answer.free_text.as_deref());
+            AnsweredQuestion {
+                header: question.header.clone().filter(|s| s != &question.prompt && !s.trim().is_empty()),
+                prompt: question.prompt.clone(),
+                answer: (!values.is_empty()).then(|| values.join(", ")),
+            }
+        }).collect();
+        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as u64;
+        Self { pairs, timestamp_ms: Some(millis) }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct RequestControls {
+    blocked_skip: bool,
+    page: usize,
+    minimized: bool,
+    expanded: bool,
+    expanded_description: Option<usize>,
+    pub(super) reply: Option<QuestionReply>,
     answers: HashMap<String, Vec<String>>,
     free_text: HashMap<String, Entity<RenameInput>>,
     editor: Option<Entity<RenameInput>>,
@@ -52,11 +100,12 @@ pub(super) struct RequestControls {
     last_submit: Option<Instant>,
     submitting_since: Option<Instant>,
     error: Option<String>,
-    submitted_status: Option<&'static str>,
+    submitted_decision: Option<ApprovalOptionKind>,
 }
 
 impl RequestControls {
     pub(super) fn new(
+        request_id: &TimelineItemId,
         request: &TimelineRequest,
         skin: &crate::skin_engine::ResolvedSkin,
         cx: &mut Context<ConversationView>,
@@ -65,13 +114,26 @@ impl RequestControls {
         if let RequestKind::Question { questions } = &request.kind {
             for question in questions.iter().filter(|question| question.allow_free_text) {
                 let editor = cx.new(|cx| {
-                    let mut editor = RenameInput::new(String::new(), cx);
-                    editor.placeholder = "输入其他答案".into();
-                    editor.search_style = true;
-                    editor.set_dialog_skin(skin);
+                    let focus = cx.focus_handle().tab_stop(true);
+                    let mut editor = RenameInput::instructions(String::new(), focus, cx);
+                    editor.set_inline_document_layout(px(0.));
+                    editor.set_document_typography(px(14.), px(24.));
+                    editor.set_composer_skin(skin);
                     editor
                 });
-                cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+                let request_id = request_id.clone();
+                let key = question.id.clone();
+                let single = !question.multiple;
+                cx.observe(&editor, move |view, editor, cx| {
+                    // A typed answer replaces a radio choice only after the IME commits.
+                    let field = editor.read(cx);
+                    if single && !field.composing() && !field.text.trim().is_empty()
+                        && let Some(controls) = view.request_controls.get_mut(&request_id)
+                    {
+                        controls.answers.remove(&key);
+                    }
+                    cx.notify();
+                }).detach();
                 controls.free_text.insert(question.id.clone(), editor);
             }
         }
@@ -79,9 +141,15 @@ impl RequestControls {
     }
 
     pub(super) fn set_skin(&self, skin: &crate::skin_engine::ResolvedSkin, cx: &mut App) {
-        for editor in self.free_text.values().chain(self.editor.iter()) {
+        for editor in self.free_text.values() {
             editor.update(cx, |editor, cx| {
-                editor.set_dialog_skin(skin);
+                editor.set_composer_skin(skin);
+                cx.notify();
+            });
+        }
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |editor, cx| {
+                editor.set_popover_skin(skin);
                 cx.notify();
             });
         }
@@ -89,6 +157,10 @@ impl RequestControls {
 
     pub(super) fn finish(&mut self, error: Option<String>) {
         self.submitting_since = None;
+        if error.is_some() {
+            self.reply = None;
+            self.submitted_decision = None;
+        }
         self.error = error;
     }
 
@@ -111,34 +183,29 @@ pub(super) enum RequestAction {
     Option(String),
     Edit,
     Select { question: String, option: String },
+    Page(usize),
+    Skip,
+    ToggleCard,
+    TogglePrompt,
+    ToggleDescription { page: usize, index: usize },
     Answer,
     CancelQuestion,
 }
 
-fn action_status(kind: &RequestKind, action: &RequestAction) -> Option<&'static str> {
-    match (kind, action) {
-        (RequestKind::Approval { options, .. }, RequestAction::Option(option)) => options
-            .iter()
-            .find(|choice| choice.id == *option)
-            .map(|choice| match choice.kind {
-                ApprovalOptionKind::Allow => "已允许",
-                ApprovalOptionKind::Deny => "已拒绝",
-                ApprovalOptionKind::Cancel => "已取消",
-            }),
-        (RequestKind::Question { .. }, RequestAction::Answer) => Some("已回答"),
-        (RequestKind::Question { .. }, RequestAction::CancelQuestion) => Some("已取消"),
-        _ => None,
-    }
-}
-
-fn localized_approval_label(option: &ApprovalOption) -> String {
+fn localized_approval_label(option: &ApprovalOption, locale: InterfaceLocale) -> String {
     match option.label.trim().to_ascii_lowercase().as_str() {
-        "allow" | "allow once" => "允许一次".into(),
-        "allow for this session" => "本次会话内允许".into(),
-        "deny" | "reject" => "拒绝".into(),
-        "cancel" | "cancel the turn" => "拒绝并结束回合".into(),
-        _ => option.label.clone(),
-    }
+        "允许一次" | "allow" | "allow once" => locale.text("允许一次", "Allow once"),
+        "本次会话内允许" | "本会话允许" | "allow for this session" =>
+            locale.text("本次会话内允许", "Allow for this session"),
+        "deny" | "reject" | "拒绝" => locale.text("拒绝", "Deny"),
+        "cancel" | "cancel the turn" | "拒绝并结束回合" => locale.text("拒绝并结束回合", "Deny and end turn"),
+        "取消" => locale.text("取消", "Cancel"),
+        "本会话自动接受编辑" => locale.text("本会话自动接受编辑", "Allow edits this session"),
+        "为此资源保存允许规则" => locale.text("为此资源保存允许规则", "Save allow rule"),
+        "允许并添加目录" => locale.text("允许并添加目录", "Allow and add folder"),
+        "始终允许" | "always allow" | "allow always" => locale.text("始终允许", "Always allow"),
+        _ => &option.label,
+    }.to_owned()
 }
 
 impl ApprovalCard<'_> {
@@ -166,19 +233,22 @@ impl ApprovalCard<'_> {
     }
 }
 
-impl QuestionCard<'_> {
-    fn response(&self, cx: &App) -> Option<Vec<QuestionAnswer>> {
-        self.questions
+impl RequestControls {
+    fn response(&self, questions: &[Question], cx: &App) -> Option<Vec<QuestionAnswer>> {
+        questions
             .iter()
             .map(|question| {
-                let selected_option_ids =
-                    self.answers.get(&question.id).cloned().unwrap_or_default();
                 let free_text = self
                     .free_text
                     .get(&question.id)
                     .map(|editor| editor.read(cx).text.trim())
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned);
+                let selected_option_ids = if !question.multiple && free_text.is_some() {
+                    Vec::new()
+                } else {
+                    self.answers.get(&question.id).cloned().unwrap_or_default()
+                };
                 (!question.required || !selected_option_ids.is_empty() || free_text.is_some()).then(
                     || QuestionAnswer {
                         question_id: question.id.clone(),
@@ -202,11 +272,8 @@ impl QuestionCard<'_> {
 }
 
 fn update_selection(answers: &mut HashMap<String, Vec<String>>, question: &Question, option: &str) {
-    if !question.options.iter().any(|choice| choice.id == option) {
-        return;
-    }
     let selected = answers.entry(question.id.clone()).or_default();
-    if let Some(index) = selected.iter().position(|value| value == option) {
+    if question.multiple && let Some(index) = selected.iter().position(|value| value == option) {
         selected.remove(index);
     } else {
         if !question.multiple {
@@ -220,7 +287,7 @@ fn activation_key(key: &str) -> bool {
     matches!(key, "enter" | "space")
 }
 
-fn safe_focus_suffix(kind: &RequestKind, cancel_supported: bool) -> Option<String> {
+fn safe_focus_suffix(kind: &RequestKind) -> Option<String> {
     match kind {
         RequestKind::Approval { options, .. } => options
             .iter()
@@ -228,13 +295,7 @@ fn safe_focus_suffix(kind: &RequestKind, cancel_supported: bool) -> Option<Strin
             .find(|(_, option)| option.kind != ApprovalOptionKind::Allow)
             .or_else(|| options.iter().enumerate().next())
             .map(|(index, _)| format!("option-{index}")),
-        RequestKind::Question { questions } => questions
-            .iter()
-            .enumerate()
-            .find_map(|(question_index, question)| {
-                (!question.options.is_empty()).then(|| format!("question-{question_index}-0"))
-            })
-            .or_else(|| cancel_supported.then(|| "cancel".into())),
+        RequestKind::Question { .. } => None,
     }
 }
 
@@ -245,27 +306,36 @@ pub(super) fn request_state(kind: &TimelineKind) -> Option<RequestState> {
     }
 }
 
-pub(super) fn request_status(state: RequestState) -> &'static str {
+fn request_status(state: RequestState, locale: InterfaceLocale) -> &'static str {
     match state {
-        RequestState::Pending => "等待处理",
-        RequestState::Responding => "正在提交",
-        RequestState::Acknowledged => "已收到答复",
-        RequestState::Cancelled => "已取消，本次请求已结束",
-        RequestState::Expired => "请求已失效。会话已结束或等待超时。",
-        RequestState::DeliveryUnknown => "答复送达未确认。请查看后续会话进展。",
+        RequestState::Pending => locale.text("等待处理", "Pending"),
+        RequestState::Responding => locale.text("正在提交", "Submitting"),
+        RequestState::Acknowledged => locale.text("已收到答复", "Reply received"),
+        RequestState::Cancelled => locale.text("已取消，本次请求已结束", "Request cancelled"),
+        RequestState::Expired => locale.text("请求已失效。会话已结束或等待超时。", "Request expired. The session ended or timed out."),
+        RequestState::DeliveryUnknown => locale.text(
+            "答复送达未确认。请查看后续会话进展。",
+            "Delivery of your reply is unconfirmed. Check the conversation for updates.",
+        ),
     }
 }
 
-pub(super) fn request_status_for(
+fn approval_result(
     state: RequestState,
-    controls: Option<&RequestControls>,
-) -> &'static str {
-    match state {
-        RequestState::Acknowledged => controls
-            .and_then(|controls| controls.submitted_status)
-            .unwrap_or("已回答"),
-        _ => request_status(state),
-    }
+    decision: Option<ApprovalOptionKind>,
+    locale: InterfaceLocale,
+) -> Option<&'static str> {
+    Some(match state {
+        RequestState::Acknowledged => match decision {
+            Some(ApprovalOptionKind::Allow) => locale.text("已允许", "Allowed"),
+            Some(ApprovalOptionKind::Deny) => locale.text("已拒绝", "Denied"),
+            Some(ApprovalOptionKind::Cancel) => locale.text("已取消", "Cancelled"),
+            None => locale.text("已回答", "Answered"),
+        },
+        RequestState::Cancelled => locale.text("已取消", "Cancelled"),
+        RequestState::Expired => locale.text("请求已失效", "Expired"),
+        RequestState::Pending | RequestState::Responding | RequestState::DeliveryUnknown => return None,
+    })
 }
 
 pub(super) fn act(
@@ -289,8 +359,16 @@ pub(super) fn act(
         return;
     };
 
+    if controls.free_text.values().any(|editor| editor.read(cx).composing()) {
+        return;
+    }
     let now = Instant::now();
-    let submitted_status = action_status(&request.kind, &action);
+    let submitted_decision = match (&request.kind, &action) {
+        (RequestKind::Approval { options, .. }, RequestAction::Option(id)) => {
+            options.iter().find(|choice| choice.id == *id).map(|choice| choice.kind)
+        }
+        _ => None,
+    };
     let command = match (&request.kind, action) {
         (RequestKind::Approval { input, .. }, RequestAction::Edit)
             if request.supports_updated_input =>
@@ -338,7 +416,7 @@ pub(super) fn act(
                 match serde_json::from_str(&editor.read(cx).text) {
                     Ok(value) => Some(value),
                     Err(_) => {
-                        controls.error = Some("参数格式有误，请输入有效的 JSON。".into());
+                        controls.error = Some(view.strip_locale.text("参数格式有误，请输入有效的 JSON。", "Enter valid JSON for the arguments.").into());
                         cx.notify();
                         return;
                     }
@@ -348,9 +426,66 @@ pub(super) fn act(
             };
             card.command(&option, updated)
         }
+        (RequestKind::Question { questions }, action @ (RequestAction::Page(_) | RequestAction::Skip
+            | RequestAction::ToggleCard | RequestAction::TogglePrompt)) => {
+            let Some(question) = questions.get(controls.page) else { return };
+            match action {
+                RequestAction::Skip if question.required && !controls.answered(question, cx) => {
+                    controls.blocked_skip = true;
+                }
+                RequestAction::ToggleCard => controls.minimized = !controls.minimized,
+                RequestAction::TogglePrompt => controls.expanded = !controls.expanded,
+                _ => {
+                    let page = if let RequestAction::Page(page) = action {
+                        page
+                    } else {
+                        if !question.required {
+                            controls.answers.remove(&question.id);
+                            if let Some(editor) = controls.free_text.get(&question.id) {
+                                editor.update(cx, |editor, cx| editor.clear(cx));
+                            }
+                        }
+                        (controls.page + 1).min(questions.len() - 1)
+                    };
+                    if page >= questions.len() { return }
+                    controls.blocked_skip = false;
+                    controls.page = page;
+                    controls.expanded = false;
+                    controls.expanded_description = None;
+                }
+            }
+            view.request_scroll.set_offset(point(px(0.), px(0.)));
+            view.request_focus = Some(id.clone());
+            cx.notify();
+            return;
+        }
+        (RequestKind::Question { questions }, RequestAction::ToggleDescription { page, index }) => {
+            if page == controls.page
+                && questions.get(page).and_then(|q| q.options.get(index))
+                    .is_some_and(|o| o.description.is_some())
+            {
+                controls.expanded_description = (controls.expanded_description != Some(index)).then_some(index);
+                cx.notify();
+            }
+            return;
+        }
         (RequestKind::Question { questions }, RequestAction::Select { question, option }) => {
-            if let Some(question) = questions.iter().find(|item| item.id == question) {
+            if let Some(question) = questions.get(controls.page)
+                .filter(|item| item.id == question && item.options.iter().any(|o| o.id == option))
+            {
                 update_selection(&mut controls.answers, question, &option);
+                if !question.multiple {
+                    if let Some(editor) = controls.free_text.get(&question.id)
+                        && !editor.read(cx).text.is_empty()
+                    {
+                        editor.update(cx, |editor, cx| editor.clear(cx));
+                    }
+                    let next = controls.page + 1;
+                    if next < questions.len() {
+                        act(view, id, RequestAction::Page(next), window, cx);
+                        return;
+                    }
+                }
             }
             cx.notify();
             return;
@@ -359,20 +494,21 @@ pub(super) fn act(
             if !controls.can_submit(now) {
                 return;
             }
-            let card = QuestionCard {
-                request_id: &id.native_id,
-                meta: &request.meta,
-                questions,
-                answers: &controls.answers,
-                free_text: &controls.free_text,
-                state: RequestState::Pending,
-            };
-            card.response(cx)
-                .map(|answers| WorkerCommand::AnswerQuestion {
-                    meta: card.meta.clone(),
-                    request_id: card.request_id.to_owned(),
-                    answers,
-                })
+            if let Some(missing) = questions.iter().position(|q| q.required && !controls.answered(q, cx)) {
+                controls.page = missing;
+                controls.blocked_skip = true;
+                controls.expanded = false;
+                controls.expanded_description = None;
+                view.request_scroll.set_offset(point(px(0.), px(0.)));
+                view.request_focus = Some(id.clone());
+                cx.notify();
+                return;
+            }
+            controls.response(questions, cx).map(|answers| WorkerCommand::AnswerQuestion {
+                meta: request.meta.clone(),
+                request_id: id.native_id.clone(),
+                answers,
+            })
         }
         (RequestKind::Question { .. }, RequestAction::CancelQuestion)
             if request.cancel_supported && controls.can_submit(now) =>
@@ -388,22 +524,334 @@ pub(super) fn act(
         if view.input.awaiting_receipt() {
             return;
         }
+        let reply = match (&request.kind, &command) {
+            (RequestKind::Question { questions }, WorkerCommand::AnswerQuestion { answers, .. }) =>
+                Some(QuestionReply::new(questions, answers)),
+            _ => None,
+        };
         if view.send_command.as_ref().is_some_and(|send| send(command)) {
-            controls.submitted_status = submitted_status;
+            if matches!(request.kind, RequestKind::Question { .. }) {
+                // Keep focus in this seat while waiting for the normal draft to return.
+                window.focus(&view.input.focus);
+            }
+            controls.reply = reply;
+            controls.submitted_decision = submitted_decision;
             controls.begin_submission(now);
             view.request_in_flight = Some(id.clone());
         } else {
-            controls.submitted_status = None;
-            controls.error = Some("会话已断开。请检查会话状态后再试。".into());
+            controls.submitted_decision = None;
+            controls.error = Some(view.strip_locale.text("会话已断开。请检查会话状态后再试。", "Session disconnected. Check its status and try again.").into());
         }
         cx.notify();
     }
 }
 
-pub(super) fn render(
+fn question_marker(style: &ConversationStyle, multiple: bool, selected: bool, number: Option<usize>) -> Div {
+    let mark = div().flex_none().size(px(20.)).mt(px(2.))
+        .flex().items_center().justify_center().rounded(px(4.));
+    if multiple {
+        mark.child(div().size(px(16.)).flex().items_center().justify_center().rounded(px(4.))
+            .border_1().border_color(rgba(style.border_l3))
+            .when(selected, |square| square.bg(rgba(style.text))
+                .child(Icon::new(IconName::Check).size(px(13.)).text_color(rgba(style.input_bg)))))
+    } else {
+        mark.bg(rgba(style.question_badge))
+            .text_color(rgba(style.secondary))
+            .text_size(px(12.)).line_height(px(16.))
+            .when_some(number, |badge, n| badge.child(n.to_string()))
+            .when(number.is_none(), |badge| badge.child(
+                svg().path("icons/pencil.svg").size(px(13.)).text_color(rgba(style.secondary))))
+    }
+}
+
+pub(super) fn render_question(
     view: &mut ConversationView,
     id: &TimelineItemId,
-    colors: SurfaceRolePalette,
+    window: &mut Window,
+    cx: &mut Context<ConversationView>,
+) -> Option<Stateful<Div>> {
+    let locale = view.strip_locale;
+    let width = view.request_panel_width();
+    let short = view.request_space(window).scroll_card();
+    let request = view.timeline.request(id)?;
+    let RequestKind::Question { questions } = &request.kind else { return None };
+    let controls = view.request_controls.get_mut(id)?;
+    let page = controls.page;
+    let question = questions.get(page)?;
+    let style = ConversationStyle::resolve(&view.skin);
+    let enabled = view.request_in_flight.is_none() && !view.input.awaiting_receipt()
+        && matches!(view.timeline.item(id)?.kind, TimelineKind::Question { state: RequestState::Pending, .. });
+    let key = format!("{:?}:{id:?}", cx.entity_id());
+    let narrow = if width > 0. { width <= 720. } else { window.viewport_size().width <= px(720.) };
+    let text_system = window.text_system().clone();
+    let font = window.text_style().font();
+    let chevron = |expanded| {
+        Icon::new(IconName::ChevronDown).size(px(14.)).text_color(rgba(style.secondary))
+            .rotate(radians(if expanded { std::f32::consts::PI } else { 0. }))
+    };
+    let minimized = controls.minimized;
+    let focus_requested = view.request_focus.as_ref() == Some(id);
+    if focus_requested {
+        view.request_focus = None;
+    }
+    if controls.blocked_skip && controls.answered(question, cx) {
+        controls.blocked_skip = false;
+    }
+    let last = page + 1 == questions.len();
+    let answered = controls.answered(question, cx);
+    let progress = if last { RequestAction::Answer } else { RequestAction::Page(page + 1) };
+    let can_progress = enabled && (answered || (!question.required && last));
+    let editor = controls.free_text.get(&question.id);
+    let frozen = editor.filter(|_| !enabled).map(|e| e.read(cx).text.clone());
+    let mut action = |suffix: &str, command: RequestAction, available: bool| {
+        let name: SharedString = format!("{key}:{suffix}").into();
+        let target = id.clone();
+        let key_target = id.clone();
+        let key_command = command.clone();
+        let button = div().id(name.clone()).debug_selector(|| format!("conversation-request-{suffix}"))
+            .flex().items_center().justify_center().rounded(px(8.))
+            .text_size(px(13.)).line_height(px(20.));
+        if !available {
+            return button.opacity(0.42);
+        }
+        let focus = window.use_keyed_state(name, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx).clone();
+        if focus_requested && ((minimized && suffix == "minimize")
+            || (!minimized && suffix == format!("question-{page}-0"))) {
+            window.focus(&focus);
+        }
+        button.track_focus(&focus).cursor_pointer()
+            .hover(|s| s.bg(rgba(if suffix == "answer" { style.secondary } else { style.question_hover })))
+            .focus(|s| s.shadow(vec![BoxShadow {
+                color: rgba(style.secondary).into(), offset: point(px(0.), px(0.)),
+                blur_radius: px(0.), spread_radius: px(1.),
+            }]))
+            .on_key_down(cx.listener(move |view, e: &KeyDownEvent, window, cx| {
+                if activation_key(&e.keystroke.key) {
+                    cx.stop_propagation();
+                    if !e.is_held {
+                        act(view, &key_target, key_command.clone(), window, cx);
+                    }
+                }
+            }))
+            // Keyboard activation is handled on key-down. GPUI also synthesizes a
+            // click on key-up, by which time the next page may have taken focus.
+            .on_click(cx.listener(move |view, click: &ClickEvent, window, cx| {
+                if matches!(click, ClickEvent::Mouse(_)) {
+                    act(view, &target, command.clone(), window, cx);
+                }
+            }))
+    };
+    // Keep controls fixed and allow the prompt and answers to scroll as one.
+    // At the smallest detached size, put the prompt in the header itself.
+    let compact_header = short || minimized;
+    let header = div().debug_selector(|| "conversation-question-header".into())
+        .flex_none().flex().items_start().gap(px(4.))
+        .pt(px(if short { 6. } else if narrow { 10. } else { 20. }))
+        .pl(px(if narrow { 18. } else { 24. })).pr(px(if narrow { 12. } else { 16. }))
+        .child(div().flex_1().min_w_0()
+            .when(!short && !minimized, |block| block.when_some(question.header.as_ref(), |block, label| {
+                block.child(div().debug_selector(|| "conversation-question-category".into())
+                    .truncate().text_size(px(11.)).line_height(px(16.))
+                    .text_color(rgba(style.tertiary)).child(label.replace(['\n', '\r'], " ")))
+            }))
+            .when(compact_header, |block| block.child(
+                action("prompt", RequestAction::TogglePrompt, enabled && !minimized)
+                    .w_full().h(px(24.)).opacity(1.).justify_start()
+                    .text_size(px(15.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM)
+                    .child(div().flex_1().min_w_0().truncate().child(question.prompt.replace('\n', " ")))
+                    .when(!minimized, |row| row.child(chevron(controls.expanded)))
+            )))
+        .child(action("minimize", RequestAction::ToggleCard, enabled)
+            .size(px(24.)).rounded_full()
+            // On short cards the neighboring chevron already opens the prompt.
+            .child(if short && !minimized {
+                svg().path("icons/window-minimize.svg").size(px(13.)).text_color(rgba(style.secondary)).into_any_element()
+            } else {
+                chevron(minimized).into_any_element()
+            })
+            .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(if minimized {
+                locale.text("展开问题卡片", "Expand questions")
+            } else {
+                locale.text("收起问题卡片", "Minimize questions")
+            }).build(w,cx)))
+        .when(request.cancel_supported, |row| row.child(
+            action("close", RequestAction::CancelQuestion, enabled)
+                .size(px(24.)).rounded_full()
+                .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(
+                    locale.text("放弃整组问题", "Dismiss all questions")).build(w,cx))
+                .child(svg().path("icons/window-close.svg").size(px(15.)).text_color(rgba(style.tertiary)))
+        ));
+    let card = div().id(SharedString::from(key.clone())).track_focus(&view.input.focus)
+        .debug_selector(|| "conversation-question-card".into())
+        .w_full().max_w(px(style.content_width)).min_w_0().min_h_0()
+        .flex().flex_col().overflow_hidden().pb(px(if short { 6. } else { 10. }))
+        .rounded(px(crate::conversation_style::RADIUS_XL))
+        .bg(rgba(style.input_bg)).shadow(style.question_shadow(view.skin.settings_is_dark())).text_color(rgba(style.text))
+        .child(header);
+    if minimized {
+        return Some(card.pb(px(14.)));
+    }
+    let mut body = div().id(SharedString::from(format!("{key}:scroll")))
+        .debug_selector(|| "conversation-request-body".into())
+        .min_h_0().track_scroll(&view.request_scroll).overflow_y_scroll();
+    let run = |text: &str, weight: FontWeight| TextRun {
+        len: text.len(), font: Font { weight, ..font.clone() }, color: rgba(style.text).into(),
+        background_color: None, underline: None, strikethrough: None,
+    };
+    // Shape the full string and clip only its viewport. A clamped layout in
+    // the text cache would also truncate the expanded copy at the same width.
+    let exceeds_two_lines = |text: &str, size, weight, available: f32| {
+        text_system.shape_text(text.to_owned().into(), px(size), &[run(text, weight)],
+            Some(px(available.max(48.))), None)
+            .map_or(true, |lines| lines.iter().fold(px(0.), |h, l| h + l.size(px(20.)).height) > px(40.))
+    };
+    if !short || controls.expanded {
+        let size = if narrow { 15. } else { 16. };
+        let overflow = !short && exceeds_two_lines(&question.prompt, size, FontWeight::MEDIUM, width - 48.);
+        body = body.child(div().debug_selector(|| format!("conversation-question-prompt-{page}"))
+            .px(px(24.)).pt(px(5.)).flex().items_start()
+            .child(conversation_text(&question.prompt).flex_1().whitespace_normal()
+                .font_weight(FontWeight::MEDIUM).text_size(px(size)).line_height(px(size + 6.))
+                .when(overflow && !controls.expanded, |copy| copy.max_h(px((size + 6.) * 2.))))
+            .when(overflow, |row| row.child(action("prompt", RequestAction::TogglePrompt, enabled)
+                .size(px(24.)).flex_none().child(chevron(controls.expanded)))));
+    }
+    let mut options = div().flex().flex_col().gap(px(1.)).pt(px(if short { 2. } else { 12. }))
+        .pb(px(4.)).px(px(if narrow { 8. } else { 12. }));
+    let available = width - if narrow { 58. } else { 74. };
+    for (index, option) in question.options.iter().enumerate() {
+        let selected = controls.answers.get(&question.id).is_some_and(|ids| ids.contains(&option.id));
+        let mut copy = div().flex_1().min_w_0().flex().items_start()
+            .child(conversation_text(&option.label).font_weight(FontWeight::MEDIUM));
+        let mut overflow = false;
+        let expanded = controls.expanded_description == Some(index);
+        if let Some(text) = option.description.as_deref().filter(|s| !s.trim().is_empty()) {
+            let measure = |text: &str, size, weight| f32::from(text_system
+                .shape_line(text.to_owned().into(), px(size), &[run(text, weight)], None).width);
+            let inline = !text.contains('\n') && !option.label.contains('\n')
+                && measure(&option.label, 14., FontWeight::MEDIUM) + 6.
+                    + measure(text, 13., FontWeight::NORMAL) <= available;
+            overflow = !inline && exceeds_two_lines(text, 13., FontWeight::NORMAL, available);
+            copy = copy.when(inline, |line| line.gap(px(6.)))
+                .when(!inline, |block| block.flex_col())
+                .child(conversation_text(text)
+                    .debug_selector(|| format!("question-description-{page}-{index}"))
+                    .text_size(px(13.)).line_height(px(if inline { 24. } else { 22. }))
+                    .font_weight(FontWeight::NORMAL).text_color(rgba(style.tertiary)).whitespace_normal()
+                    .when(overflow && !expanded, |text| text.max_h(px(44.))));
+        }
+        let choice = action(&format!("question-{page}-{index}"),
+            RequestAction::Select { question: question.id.clone(), option: option.id.clone() }, enabled)
+            .flex_1().min_w_0().rounded(px(12.)).min_h(px(42.)).py(px(9.))
+            .pl(px(if narrow { 7. } else { 9. })).pr(px(if narrow { 7. } else { 13. }))
+            .justify_start().items_start().gap(px(8.)).text_size(px(14.)).line_height(px(24.))
+            .when(selected && !question.multiple, |row| row.bg(rgba(style.question_hover))
+                .border(px(0.5)).border_color(rgba(style.border_l2)))
+            .child(question_marker(&style, question.multiple, selected, Some(index + 1))).child(copy);
+        options = options.child(div().flex().w_full().flex_none().items_start()
+            .child(choice)
+            .when(overflow, |row| row.child(
+                action(&format!("description-{page}-{index}"), RequestAction::ToggleDescription { page, index }, enabled)
+                    .mt(px(8.)).flex_none().size(px(24.)).child(chevron(expanded))
+            )));
+    }
+    let feedback = if let Some(error) = &controls.error {
+        Some(error.clone())
+    } else if controls.submitting_since.is_some() {
+        Some(locale.text("正在提交…", "Submitting…").into())
+    } else {
+        controls.blocked_skip.then(|| locale.text("请先完成这道问题。", "Answer this question first.").into())
+    };
+    let tight = width < 295. || short;
+    let button_h = px(if tight { 32. } else { 36. });
+    let footer = div().debug_selector(|| "conversation-request-actions".into())
+        .flex_none().flex().flex_col().px(px(if tight { 6. } else { 10. }))
+        .pt(px(if short { 4. } else { 12. })).gap(px(3.))
+        .when_some(feedback, |footer, text| footer.child(
+            div().debug_selector(|| "conversation-question-feedback".into())
+                .text_size(px(11.)).line_height(px(16.)).text_color(rgba(style.secondary))
+                .child(text)))
+        .child(div().flex().items_center().gap(px(if tight { 4. } else { 12. }))
+            .child(div().flex_1().min_w_0().flex().items_center().gap(px(if tight { 1. } else { 6. }))
+                .text_size(px(if tight { 12. } else { 14. })).font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(style.secondary))
+                .when(questions.len() > 1, |pager| pager
+                    .child(action("prev", RequestAction::Page(page.saturating_sub(1)), enabled && page > 0)
+                        .size(px(24.)).rounded_full().child(Icon::new(IconName::ChevronRight)
+                            .size(px(12.)).rotate(radians(std::f32::consts::PI)))
+                        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(
+                            locale.text("上一题", "Previous question")).build(w, cx)))
+                    .child(format!("{} / {}", page + 1, questions.len()))
+                    .child(action("next", RequestAction::Page(page + 1), enabled && !last)
+                        .size(px(24.)).rounded_full().child(Icon::new(IconName::ChevronRight).size(px(12.)))
+                        .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(
+                            locale.text("下一题", "Next question")).build(w, cx)))))
+            .child(action("skip", RequestAction::Skip, enabled)
+                .h(button_h).px(px(if tight { 7. } else { 14. })).rounded(px(12.))
+                .text_size(px(14.)).border_1().border_color(rgba(style.border_l2)).child(locale.text("跳过", "Skip")))
+            .child(action("answer", progress.clone(), can_progress)
+                .h(button_h).px(px(if tight { 8. } else { 15. })).rounded(px(12.))
+                .text_size(px(14.)).bg(rgba(style.text)).text_color(rgba(style.input_bg))
+                .child(if last { locale.text("提交", "Submit") } else { locale.text("下一题", "Next") })));
+    if let Some(editor) = editor {
+        let field = editor.read(cx);
+        let filled = !field.text.trim().is_empty();
+        let active = field.focus.is_focused(window);
+        let target = id.clone();
+        let field_focus = field.focus.clone();
+        options = options.child(div().id("question-custom-row")
+            .debug_selector(|| "conversation-question-editor".into()).relative()
+            .flex_none().flex().items_start().gap(px(8.)).pt(px(9.)).pb(px(1.)).min_h(px(42.))
+            .pl(px(if narrow { 7. } else { 9. })).pr(px(if narrow { 7. } else { 13. }))
+            .text_size(px(14.)).line_height(px(24.)).rounded(px(12.))
+            .when(active || (filled && !question.multiple), |row| row.bg(rgba(style.question_hover))
+                .border(px(0.5)).border_color(rgba(style.border_l2)))
+            .when(enabled, |row| row.cursor(CursorStyle::IBeam)
+                .on_mouse_down(MouseButton::Left, move |_, w, _| w.focus(&field_focus))
+                .capture_key_down(cx.listener(move |view, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "enter" && !e.keystroke.modifiers.shift {
+                        cx.stop_propagation();
+                        if !e.is_held && can_progress {
+                            act(view, &target, progress.clone(), w, cx);
+                        }
+                    }
+                })))
+            .child(question_marker(&style, question.multiple, filled, None))
+            .child(div().relative().flex_1().min_w_0()
+                .when(enabled && field.text.is_empty(), |container| container.child(
+                    div().absolute().top_0().left_0().text_color(rgba(style.caption))
+                        .child(locale.text("输入你的答案", "Type your answer"))))
+                .when(enabled, |container| container.child(editor.clone()))
+                .when_some(frozen, |container, text| container.child(conversation_text(&text)))));
+    }
+    body = body.child(options);
+    if focus_requested && enabled && question.options.is_empty() && let Some(editor) = editor {
+        window.focus(&editor.read(cx).focus);
+    }
+    // At the minimum detached size, leave one full answer row between the
+    // two-line question header and the fixed actions.
+    let cap = (window.viewport_size().height * 0.6).clamp(px(144.), px(520.));
+    Some(card.max_h(cap).child(body).child(footer))
+}
+
+pub(super) fn approval_summary(style: &ConversationStyle, result: &str, tool: &str) -> Div {
+    // Keep the decision visible even for long names. Never echo arguments or edited input.
+    let name = tool.split_whitespace().collect::<Vec<_>>().join(" ");
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(style.tool_row_height))
+        .text_size(px(13.))
+        .line_height(px(style.tool_row_height))
+        .text_color(rgba(style.secondary))
+        .truncate()
+        .child(if name.is_empty() { result.to_owned() } else { format!("{result} · {name}") })
+}
+
+pub(super) fn render_approval(
+    view: &ConversationView,
+    id: &TimelineItemId,
     window: &mut Window,
     cx: &mut Context<ConversationView>,
 ) -> Option<Stateful<Div>> {
@@ -411,56 +859,107 @@ pub(super) fn render(
     let state = request_state(&item.kind)?;
     let request = view.timeline.request(id)?;
     let controls = view.request_controls.get(id)?;
-    let enabled = state == RequestState::Pending && controls.submitting_since.is_none();
+    let style = ConversationStyle::resolve(&view.skin);
+    if let RequestKind::Approval { tool, .. } = &request.kind
+        && let Some(result) = approval_result(state, controls.submitted_decision, view.strip_locale)
+    {
+        return Some(
+            approval_summary(&style, result, tool)
+                .id(("approval-result", item.sequence))
+                .debug_selector(|| format!("approval-result-{}", item.sequence)),
+        );
+    }
+    if state == RequestState::DeliveryUnknown
+        && let RequestKind::Approval { tool, .. } = &request.kind
+    {
+        // This request can still receive a receipt, but cannot be answered again.
+        let name = tool.split_whitespace().collect::<Vec<_>>().join(" ");
+        return Some(
+            div()
+                .id(("approval-unknown", item.sequence))
+                .debug_selector(|| format!("approval-unknown-{}", item.sequence))
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .px(px(16.))
+                .py(px(10.))
+                .rounded(px(style.card_radius))
+                .bg(rgba(style.warning_surface))
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .child(
+                    conversation_text(request_status(RequestState::DeliveryUnknown, view.strip_locale))
+                        .debug_selector(|| "approval-unknown-notice".into())
+                        .text_color(rgba(style.text)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "approval-unknown-tool".into())
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgba(style.secondary))
+                        .child(name),
+                ),
+        );
+    }
+    let pinned = view.pinned_request.as_ref() == Some(id);
+    let locale = view.strip_locale;
+    let enabled = state == RequestState::Pending && view.request_in_flight.is_none();
     let reason = controls.error.as_deref().unwrap_or_else(|| {
         if controls.submitting_since.is_some() {
-            "正在提交…"
+            locale.text("正在提交…", "Submitting…")
         } else {
-            request_status(state)
+            request_status(state, locale)
         }
     });
+    let show_description = controls.submitting_since.is_some() || controls.error.is_some();
     let item_key = format!("{:?}:{:?}", cx.entity_id(), id);
+    // Button owns an inner, content-sized label row. Shrinking the outer
+    // control alone lets its text paint over the next permission choice.
+    let panel_width = view.request_panel_width();
+    let inner_width = (panel_width - 2. - 2. * 16.).max(120.);
+    let space = view.request_space(window);
+    let compact_actions = locale == InterfaceLocale::English && panel_width <= 320.;
+    let compact_buttons = compact_actions || space != RequestSpace::Normal;
+    let padding = if compact_actions { 6. } else { 12. };
     let button = |suffix: &str,
                   label: &str,
+                  group_size: usize,
                   action: RequestAction,
                   available: bool,
-                  selected: bool,
-                  primary: bool,
-                  danger: bool| {
+                  primary: bool| {
         let id = id.clone();
+        let ink = if primary { style.input_bg } else { style.text };
+        let palette = ButtonCustomVariant::new(cx)
+            .color(rgba(if primary { style.text } else { 0 }).into())
+            .foreground(rgba(ink).into())
+            .border(rgba(if primary { style.text } else { style.border_l2 }).into())
+            .hover(rgba(if primary { style.secondary } else { style.selector_hover }).into())
+            .active(rgba(if primary { style.secondary } else { style.hover }).into());
         let mut button = Button::new(SharedString::from(format!("{item_key}:{suffix}")))
             .debug_selector(|| format!("conversation-request-{suffix}"))
             .small()
             .max_w_full()
             .h_auto()
-            .min_h(px(28.))
-            .py(px(5.))
+            .min_h(px(if compact_buttons { 28. } else { 36. }))
+            .rounded(px(if compact_buttons { 8. } else { 12. }))
+            .px(px(padding))
+            .py(px(if compact_actions { 3. } else { 5. }))
             .disabled(!available)
-            .selected(selected);
-        button = if primary {
-            button
-                .primary()
-                .text_color(conversation_skin::primary_button_text(colors))
-        } else if danger {
-            button
-                .outline()
-                .border_color(rgba(colors.danger))
-                .text_color(rgba(colors.danger))
-        } else {
-            button.outline().text_color(rgba(colors.text))
-        };
+            .custom(palette);
+        let label_id = format!("conversation-request-{suffix}-label");
+        let share = (inner_width - (group_size - 1) as f32 * 8.) / group_size as f32;
+        let text_width = (share - 2. * (padding + 1.)).max(24.);
         button = button.child(conversation_skin::label(
             label.to_owned(),
-            if primary {
-                conversation_skin::primary_button_foreground()
-            } else if danger {
-                colors.danger
-            } else if available {
-                colors.text
-            } else {
-                colors.muted
-            },
-        ));
+            if available { ink } else { style.tertiary },
+        ).debug_selector(move || label_id.clone())
+            .max_w(px(text_width))
+            .text_size(px(if compact_buttons { 13. } else { 14. }))
+            .whitespace_normal().text_center().line_height(px(18.))
+            .overflow_hidden());
         let key_action = action.clone();
         let key_id = id.clone();
         button = button.on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -469,46 +968,58 @@ pub(super) fn render(
                 cx.stop_propagation();
             }
         }));
-        button.on_click(
-            cx.listener(move |view, _, window, cx| act(view, &id, action.clone(), window, cx)),
-        )
+        button.on_click(cx.listener(move |view, click: &ClickEvent, window, cx| {
+            if matches!(click, ClickEvent::Mouse(_)) {
+                act(view, &id, action.clone(), window, cx);
+            }
+        }))
     };
 
-    let style = ConversationStyle::resolve(&view.skin);
-    let space = view.request_space(window);
     // The card header already identifies the request. Give the first visible
     // body line to the tool or question when the composer limits this viewport.
     let show_status = space == RequestSpace::Normal
         || state != RequestState::Pending
         || controls.error.is_some()
         || controls.submitting_since.is_some();
-    let mut actions = div().w_full().min_w_0().flex().flex_wrap().justify_end().gap(px(8.));
+    let scroll_card = space.scroll_card();
+    let named_tool = match &request.kind {
+        RequestKind::Approval { tool, .. } if show_status && !tool.trim().is_empty()
+            && tool.chars().count() <= 32 && !tool.contains(['\n', '\r']) => Some(tool.trim()),
+        _ => None,
+    };
+    let mut actions = div().w_full().min_w_0().flex().flex_wrap()
+        .justify_end().gap(px(if scroll_card { 4. } else { 8. }));
     let mut body = div()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(6.))
         .px(px(16.))
-        .pt(px(12.))
+        .pt(px(space.body_top_padding()))
         .when(show_status, |body| {
             body.child(
                 div()
+                    .debug_selector(|| "approval-headline".into())
                     .text_size(px(15.))
                     .line_height(px(24.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgba(style.text))
-                    .child(match request.kind {
-                        RequestKind::Approval { .. } => "需要你的批准",
-                        RequestKind::Question { .. } => "需要你的回答",
+                    .child(match (locale, named_tool) {
+                        (InterfaceLocale::Chinese, Some(tool)) => format!("{tool} 请求执行"),
+                        (InterfaceLocale::English, Some(tool)) => format!("{tool} requests approval"),
+                        _ => locale.text("需要你的批准", "Approval required").to_owned(),
                     }),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(rgba(style.secondary))
-                    .child(reason.to_owned()),
-            )
+            .when(show_description, |body| {
+                body.child(
+                    div()
+                        .debug_selector(|| "approval-description".into())
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(rgba(style.secondary))
+                        .child(reason.to_owned()),
+                )
+            })
         });
 
     match &request.kind {
@@ -526,24 +1037,16 @@ pub(super) fn render(
                 state,
                 submitting_since: controls.submitting_since,
             };
-            body = body
-                .child(
-                    div()
-                        .debug_selector(|| "conversation-approval-tool".into())
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(style.text))
-                        .child(conversation_text(card.tool)),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "conversation-approval-target".into())
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(rgba(style.secondary))
-                        .child(conversation_text(&describe_arguments(card.input))),
-                );
+            let args = visible_arguments(card.input, locale);
+            let detail = if named_tool.is_some() { args } else { format!("{} · {args}", card.tool) };
+            body = body.child(
+                conversation_text(&detail)
+                    .debug_selector(|| "approval-detail".into())
+                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(rgba(style.tertiary)),
+            );
             if let Some(editor) = &controls.editor {
                 if enabled {
                     body = body.child(div().h(px(74.)).flex().flex_col().child(editor.clone()));
@@ -553,137 +1056,57 @@ pub(super) fn render(
             } else if request.supports_updated_input && enabled {
                 body = body.child(button(
                     "edit",
-                    "修改参数",
+                    locale.text("修改参数", "Edit input"),
+                    1,
                     RequestAction::Edit,
                     true,
                     false,
-                    false,
-                    false,
                 ));
             }
-            actions = actions.children(card.options.iter().enumerate().map(|(index, option)| {
-                button(
-                    &format!("option-{index}"),
-                    &localized_approval_label(option),
-                    RequestAction::Option(option.id.clone()),
-                    enabled,
-                    false,
-                    option.kind == ApprovalOptionKind::Allow,
-                    matches!(
-                        option.kind,
-                        ApprovalOptionKind::Deny | ApprovalOptionKind::Cancel
-                    ),
-                )
-            }));
-        }
-        RequestKind::Question { questions } => {
-            let card = QuestionCard {
-                request_id: &id.native_id,
-                meta: &request.meta,
-                questions,
-                answers: &controls.answers,
-                free_text: &controls.free_text,
-                state,
-            };
-            for (index, question) in card.questions.iter().enumerate() {
-                let choices = question
-                    .options
-                    .iter()
-                    .enumerate()
-                    .map(|(choice_index, choice)| {
-                        let checked = card
-                            .answers
-                            .get(&question.id)
-                            .is_some_and(|selected| selected.contains(&choice.id));
-                        button(
-                            &format!("question-{index}-{choice_index}"),
-                            &choice.label,
-                            RequestAction::Select {
-                                question: question.id.clone(),
-                                option: choice.id.clone(),
-                            },
-                            enabled,
-                            checked,
-                            false,
-                            false,
-                        )
-                    });
-                let mut group = div()
+            // Keep the original indices for focus and command identity. Only reorder the view.
+            let mut choices: Vec<_> = card.options.iter().enumerate().collect();
+            choices.sort_by_key(|(_, option)| match option.kind {
+                ApprovalOptionKind::Deny => 0,
+                ApprovalOptionKind::Cancel => 1,
+                ApprovalOptionKind::Allow => match option.label.trim().to_ascii_lowercase().as_str() {
+                    // A mode change or a persistent rule is not just this tool.
+                    // Put explicit one-use approval after broader setting changes.
+                    "允许一次" | "allow once" | "allow" => 3,
+                    "始终允许" | "always allow" | "allow always" => 5,
+                    "本次会话内允许" | "本会话允许" | "allow for this session" => 4,
+                    _ => 2,
+                },
+            });
+            let primary = choices.last().and_then(|(index, option)| {
+                (option.kind == ApprovalOptionKind::Allow).then_some(*index)
+            });
+            // Wrap whole decision groups. On very narrow cards let the labels
+            // wrap inside their buttons instead of leaving the primary alone.
+            for group in choices.chunk_by(|(_, a), (_, b)| {
+                (a.kind == ApprovalOptionKind::Allow) == (b.kind == ApprovalOptionKind::Allow)
+            }) {
+                let row = div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .child(
-                        div()
-                            .debug_selector(|| format!("conversation-question-prompt-{index}"))
-                            .child(conversation_text(&question.prompt)),
+                    .flex_none()
+                    .min_w_0()
+                    .max_w_full()
+                    .justify_end()
+                    .gap(px(8.));
+                actions = actions.child(row.children(group.iter().map(|&(index, option)| {
+                    button(
+                        &format!("option-{index}"),
+                        &localized_approval_label(option, locale),
+                        group.len(),
+                        RequestAction::Option(option.id.clone()),
+                        enabled,
+                        primary == Some(index),
                     )
-                    .when(
-                        question.required
-                            && !card.answered(question, cx)
-                            && card.state == RequestState::Pending,
-                        |group| {
-                            group.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .text_color(rgba(style.tertiary))
-                                    .child("此题必填"),
-                            )
-                        },
-                    )
-                    .child(div().flex().flex_wrap().gap(px(5.)).children(choices));
-                if let Some(editor) = card.free_text.get(&question.id) {
-                    if enabled {
-                        group = group.child(editor.clone());
-                    } else {
-                        group = group.child(conversation_text(&editor.read(cx).text));
-                    }
-                }
-                body = body.child(group);
+                    .min_w_0()
+                    .flex_shrink()
+                })));
             }
-            actions = actions
-                .child(button(
-                    "answer",
-                    "提交答案",
-                    RequestAction::Answer,
-                    enabled && card.response(cx).is_some(),
-                    false,
-                    true,
-                    false,
-                ))
-                .when(request.cancel_supported, |actions| {
-                    actions.child(
-                        div()
-                            .debug_selector(|| "conversation-question-cancel".into())
-                            .child(button(
-                                "cancel",
-                                "取消回答",
-                                RequestAction::CancelQuestion,
-                                enabled,
-                                false,
-                                false,
-                                true,
-                            )),
-                    )
-                })
-                .when(
-                    !request.cancel_supported && state == RequestState::Pending,
-                    |actions| {
-                        actions.child(
-                            div()
-                                .debug_selector(|| {
-                                    "conversation-question-cancel-unavailable".into()
-                                })
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(rgba(style.tertiary))
-                                .child("该问题不支持取消，请回答或等待"),
-                        )
-                    },
-                );
         }
+        RequestKind::Question { .. } => return None,
     }
 
     if state == RequestState::Pending
@@ -692,7 +1115,7 @@ pub(super) fn render(
             .as_ref()
             .is_some_and(|focused| focused == id)
     {
-        let focus_suffix = safe_focus_suffix(&request.kind, request.cancel_supported);
+        let focus_suffix = safe_focus_suffix(&request.kind);
         if let Some(focus_suffix) = focus_suffix {
             let focus_id: SharedString = format!("{item_key}:{focus_suffix}").into();
             let focus = window
@@ -701,7 +1124,6 @@ pub(super) fn render(
                 .clone();
             window.focus(&focus);
         }
-        view.request_focus = None;
     }
 
     let panel = div()
@@ -733,22 +1155,38 @@ pub(super) fn render(
                         10.
                     },
                 ))
+                .debug_selector(|| "approval-strip".into())
+                // The parent clips to a rectangle. Follow the inside of its 1px border.
+                .rounded_t(px(style.card_radius - 1.))
                 .bg(rgba(style.warning_surface))
                 .text_size(px(13.))
                 .line_height(px(18.))
                 .text_color(rgba(style.warning))
-                .child(match request.kind {
-                    RequestKind::Approval { .. } => "审批请求",
-                    RequestKind::Question { .. } => "待回答的问题",
+                .child(
+                    div()
+                        .debug_selector(|| "approval-dot".into())
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgba(style.warning)),
+                )
+                .child(if state == RequestState::Pending {
+                    locale.text("等待审批", "Waiting for approval")
+                } else {
+                    request_status(state, locale)
                 }),
         )
         .child(
             div()
                 .id(("conversation-request-scroll", cx.entity_id()))
                 .debug_selector(|| "conversation-request-body".into())
-                .min_h(px(view.request_space(window).body_minimum()))
-                .max_h(px(crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT))
-                .track_scroll(&view.request_scroll)
+                .min_h(px(space.body_minimum()))
+                .max_h(px(if scroll_card && controls.editor.is_none() {
+                    space.body_minimum()
+                } else {
+                    crate::conversation_style::COMPOSER_TEXT_MAX_HEIGHT
+                }))
+                .when(pinned, |body| body.track_scroll(&view.request_scroll))
                 .overflow_y_scroll()
                 .child(body),
         )
@@ -757,7 +1195,7 @@ pub(super) fn render(
                 .flex_none()
                 .debug_selector(|| "conversation-request-actions".into())
                 .px(px(16.))
-                .py(px(14.))
+                .py(px(if scroll_card { 4. } else if compact_actions && space != RequestSpace::Normal { 6. } else { 14. }))
                 .child(actions),
         );
     let panel = panel.capture_key_down(cx.listener({
@@ -783,7 +1221,7 @@ pub(super) fn render(
     Some(panel)
 }
 
-pub(super) fn describe_arguments(input: &Value) -> String {
+pub(super) fn visible_arguments(input: &Value, locale: InterfaceLocale) -> String {
     let Some(arguments) = input.as_object() else {
         return input
             .as_str()
@@ -815,24 +1253,56 @@ pub(super) fn describe_arguments(input: &Value) -> String {
         .find_map(|key| arguments.get(*key).and_then(Value::as_str));
 
     match (command, target, summary) {
-        (Some(command), Some(target), _) => format!("命令：{command} · 目标：{target}"),
-        (Some(command), None, _) => format!("命令：{command}"),
-        (None, Some(target), _) => format!("目标：{target}"),
+        (Some(command), Some(target), _) => match locale {
+            InterfaceLocale::Chinese => format!("命令：{command} · 目标：{target}"),
+            InterfaceLocale::English => format!("Command {command} · Target {target}"),
+        },
+        (Some(command), None, _) => format!("{}{command}", locale.text("命令：", "Command ")),
+        (None, Some(target), _) => {
+            // Distinguish sibling files even when the row clips a long common
+            // prefix. The full target remains available in the body.
+            let leaf = target.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+            if !leaf.is_empty() && leaf != target && !leaf.chars().any(char::is_control) {
+                format!("{leaf} · {target}")
+            } else {
+                format!("{}{target}", locale.text("目标：", "Target "))
+            }
+        }
         (None, None, Some(summary)) => summary.to_owned(),
-        _ => format!("已提供 {} 项参数", arguments.len()),
+        _ => match locale {
+            InterfaceLocale::Chinese => format!("已提供 {} 项参数", arguments.len()),
+            InterfaceLocale::English if arguments.len() == 1 => "1 argument".into(),
+            InterfaceLocale::English => format!("{} arguments", arguments.len()),
+        },
     }
 }
 
-pub(super) fn format_tool_details(input: &Value, stream: &str, output: Option<&Value>) -> String {
-    let mut sections =
-        vec![serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())];
+#[derive(Default)]
+pub(super) struct ToolDetails {
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+pub(super) fn format_tool_details(
+    input: Option<&Value>,
+    stream: &str,
+    output: Option<&Value>,
+) -> ToolDetails {
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+    let mut results = Vec::new();
     if !stream.trim().is_empty() {
-        sections.push(stream.replace("\\n", "\n"));
+        results.push(stream.replace("\\n", "\n"));
     }
-    if let Some(output) = output {
-        sections.push(serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string()));
+    if let Some(value) = output.filter(|v| !v.is_null()) {
+        results.push(match value {
+            Value::String(text) => text.clone(),
+            _ => pretty(value),
+        });
     }
-    sections.join("\n\n")
+    ToolDetails {
+        input: input.map(pretty),
+        output: (!results.is_empty()).then(|| results.join("\n\n")),
+    }
 }
 
 #[cfg(test)]
@@ -937,7 +1407,7 @@ mod tests {
             }), cx);
             act(view, &id, RequestAction::Option("deny".into()), window, cx);
             let state = request_state(&view.timeline.item(&id).unwrap().kind).unwrap();
-            assert!(request_status(state).contains("失效"));
+            assert!(request_status(state, InterfaceLocale::Chinese).contains("失效"));
         }).unwrap();
         assert_eq!(commands.lock().unwrap().len(), 1);
     }
@@ -949,6 +1419,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let host = cx.add_window(|_, cx| {
             let choice = |id: &str| QuestionOption {
+                description: None,
                 id: id.into(),
                 label: id.into(),
             };
@@ -966,6 +1437,7 @@ mod tests {
                         request_id: "questions".into(),
                         questions: vec![
                             Question {
+                                header: None,
                                 id: "one".into(),
                                 prompt: "单选".into(),
                                 options: vec![choice("a"), choice("b")],
@@ -974,6 +1446,7 @@ mod tests {
                                 allow_free_text: false,
                             },
                             Question {
+                                header: None,
                                 id: "many".into(),
                                 prompt: "多选".into(),
                                 options: vec![choice("a"), choice("b")],
@@ -982,6 +1455,7 @@ mod tests {
                                 allow_free_text: false,
                             },
                             Question {
+                                header: None,
                                 id: "free".into(),
                                 prompt: "自填".into(),
                                 options: vec![],
@@ -1000,8 +1474,9 @@ mod tests {
             let id = view.timeline.items()[0].id.clone();
             act(view, &id, RequestAction::Answer, window, cx);
             assert!(commands.lock().unwrap().is_empty());
-            for question in ["one", "many"] {
+            for (page, question) in ["one", "many"].into_iter().enumerate() {
                 for option in ["a", "b"] {
+                    act(view, &id, RequestAction::Page(page), window, cx);
                     act(
                         view,
                         &id,
@@ -1096,23 +1571,23 @@ mod tests {
             kind,
         };
         assert_eq!(
-            localized_approval_label(&option("Allow", ApprovalOptionKind::Allow)),
+            localized_approval_label(&option("Allow", ApprovalOptionKind::Allow), InterfaceLocale::Chinese),
             "允许一次"
         );
         assert_eq!(
-            localized_approval_label(&option("Allow for this session", ApprovalOptionKind::Allow)),
+            localized_approval_label(&option("Allow for this session", ApprovalOptionKind::Allow), InterfaceLocale::Chinese),
             "本次会话内允许"
         );
         assert_eq!(
-            localized_approval_label(&option("Deny", ApprovalOptionKind::Deny)),
+            localized_approval_label(&option("Deny", ApprovalOptionKind::Deny), InterfaceLocale::Chinese),
             "拒绝"
         );
         assert_eq!(
-            localized_approval_label(&option("Cancel", ApprovalOptionKind::Cancel)),
+            localized_approval_label(&option("Cancel", ApprovalOptionKind::Cancel), InterfaceLocale::Chinese),
             "拒绝并结束回合"
         );
         assert_eq!(
-            localized_approval_label(&option("允许并继续执行命令", ApprovalOptionKind::Allow)),
+            localized_approval_label(&option("允许并继续执行命令", ApprovalOptionKind::Allow), InterfaceLocale::Chinese),
             "允许并继续执行命令"
         );
     }
@@ -1138,7 +1613,7 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(safe_focus_suffix(&kind, false).as_deref(), Some("option-1"));
+        assert_eq!(safe_focus_suffix(&kind).as_deref(), Some("option-1"));
     }
 
     #[::core::prelude::v1::test]
@@ -1148,16 +1623,239 @@ mod tests {
             "WaitMsBeforeAsync": 5000,
             "path": "/tmp/report.txt"
         });
-        let summary = describe_arguments(&input);
+        let summary = visible_arguments(&input, InterfaceLocale::Chinese);
+        let target = r"D:\project\nested\same name.txt";
+        let short = visible_arguments(&json!({"file_path":target}), InterfaceLocale::English);
+        assert!(short.starts_with("same name.txt") && short.ends_with(target));
         assert!(summary.contains("命令：cat report.txt"));
         assert!(summary.contains("目标：/tmp/report.txt"));
         assert!(!summary.contains("CommandLine"));
         assert!(!summary.contains("WaitMsBeforeAsync"));
 
-        let details = format_tool_details(&input, r#"line 1\nline 2"#, Some(&json!({"ok": true})));
-        assert!(details.contains("\n  \"CommandLine\": \"cat report.txt\""));
+        let details = format_tool_details(Some(&input), r#"line 1\nline 2"#, Some(&json!({"ok": true})));
+        assert!(details.input.unwrap().contains("\n  \"CommandLine\": \"cat report.txt\""));
+        let details = details.output.unwrap();
         assert!(details.contains("line 1\nline 2"));
         assert!(!details.contains(r#"\\n\\n"#));
+    }
+
+    #[::core::prelude::v1::test]
+    fn question_seat_geometry() {
+        let mut cx = TestAppContext::single();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let log = commands.clone();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_command = Some(Arc::new(move |command| {
+                log.lock().unwrap().push(command);
+                true
+            }));
+            for n in 1..=2 {
+                view.apply(event(n, ConversationEvent::QuestionRequested {
+                    tool_id: None, request_id: format!("batch{n}"), cancel_supported: true,
+                    questions: (0..2).map(|i| Question {
+                        header: Some(["输出", "附加"][i].into()),
+                        id: i.to_string(), prompt: ["选择输出格式", "需要哪些附件？"][i].into(),
+                        required: i == 0, multiple: i == 1, allow_free_text: true,
+                        options: ["PDF", "HTML"].map(|label| QuestionOption {
+                            description: None,
+                            id: label.into(), label: label.into()
+                        }).into(),
+                    }).collect(),
+                }), cx);
+            }
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        for width in [300., 360., 520., 952.] {
+            visual.simulate_resize(size(px(width), px(680.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let card = visual.debug_bounds("conversation-question-card").unwrap();
+            assert_eq!(card.size.width, px((width - 64.).min(748.)));
+            assert_eq!(card.center().x, px(width / 2.));
+            assert!(card.size.height <= px(408.) && card.bottom() <= px(680.));
+            assert!(visual.debug_bounds("conversation-input-card").is_none());
+            assert!(visual.debug_bounds("conversation-timeline-row-2").is_none());
+            assert!(visual.debug_bounds("conversation-other-requests").is_none());
+            for key in ["conversation-pinned-batch1", "conversation-timeline-row-2", "conversation-other-requests", "conversation-input-card", "conversation-question-card",
+                "conversation-question-header", "conversation-question-prompt-0", "conversation-request-body", "conversation-request-question-0-0",
+                "conversation-request-question-0-1", "conversation-request-actions", "conversation-request-cancel", "conversation-request-answer", "conversation-request-skip"] {
+                if let Some(b) = visual.debug_bounds(key) {
+                    if key != "conversation-pinned-batch1" {
+                        assert!(b.left() >= card.left() && b.right() <= card.right() && b.bottom() <= card.bottom(), "{key} {b:?}");
+                    }
+                    eprintln!("seat {width} {key} {} {} {} {}", f32::from(b.left()), f32::from(b.top()),
+                        f32::from(b.size.width), f32::from(b.size.height));
+                }
+            }
+        }
+        fn click(visual: &mut VisualTestContext, selector: &'static str) {
+            let bounds = visual.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+            visual.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+            visual.simulate_click(bounds.center(), Modifiers::none());
+            visual.update(|window, cx| window.draw(cx).clear());
+        }
+        assert!(visual.debug_bounds("conversation-question-feedback").is_none());
+        let initial = visual.debug_bounds("conversation-request-actions").unwrap();
+        assert!(visual.debug_bounds("conversation-question-prompt-0").is_some());
+        assert!(visual.debug_bounds("conversation-question-category").is_some());
+        click(&mut visual, "conversation-request-minimize");
+        let collapsed = visual.debug_bounds("conversation-question-card").unwrap();
+        assert!(collapsed.size.height <= px(58.), "{collapsed:?}");
+        click(&mut visual, "conversation-request-minimize");
+        click(&mut visual, "conversation-request-answer");
+        assert!(commands.lock().unwrap().is_empty());
+        click(&mut visual, "conversation-request-skip");
+        let warning = visual.debug_bounds("conversation-question-feedback").unwrap();
+        eprintln!("required skip: initial footer={initial:?}, feedback={warning:?}");
+        host.update(&mut cx, |view, _, _| {
+            assert_eq!(view.request_controls[&view.timeline.items()[0].id].page, 0);
+        }).unwrap();
+        assert!(commands.lock().unwrap().is_empty());
+        // Space without a click must still select the first option of the original question.
+        visual.simulate_keystrokes("space");
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(visual.debug_bounds("conversation-request-actions"), Some(initial));
+        assert!(visual.debug_bounds("conversation-request-question-1-0").is_some());
+        click(&mut visual, "conversation-request-prev");
+        click(&mut visual, "conversation-question-editor");
+        visual.simulate_input("另一种格式");
+        visual.simulate_keystrokes("shift-enter");
+        visual.simulate_input("补充一行");
+        visual.simulate_keystrokes("enter");
+        // On Windows the next question can take focus before the key is released.
+        visual.update(|window, cx| window.draw(cx).clear());
+        visual.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
+        host.update(&mut cx, |view, _, cx| {
+            let id = &view.timeline.items()[0].id;
+            let controls = &view.request_controls[id];
+            assert_eq!(controls.page, 1, "Enter advances without sending");
+            assert!(controls.answers.get("1").is_none_or(Vec::is_empty),
+                "releasing Enter must not select an answer on the next page");
+            assert!(commands.lock().unwrap().is_empty());
+            let RequestKind::Question { questions } = &view.timeline.request(id).unwrap().kind else { panic!() };
+            let answer = &controls.response(questions, cx).unwrap()[0];
+            assert!(answer.selected_option_ids.is_empty());
+            assert_eq!(answer.free_text.as_deref(), Some("另一种格式\n补充一行"));
+        }).unwrap();
+        click(&mut visual, "conversation-request-prev");
+        click(&mut visual, "conversation-request-question-0-0");
+        click(&mut visual, "conversation-request-question-1-0");
+        click(&mut visual, "conversation-request-question-1-1");
+        host.update(&mut cx, |view, window, cx| {
+            let id = view.timeline.items()[0].id.clone();
+            assert_eq!(view.request_controls[&id].answers["1"], ["PDF", "HTML"]);
+            let editor = view.request_controls[&id].free_text["1"].clone();
+            editor.update(cx, |e, cx| e.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx));
+            act(view, &id, RequestAction::Answer, window, cx);
+            act(view, &id, RequestAction::CancelQuestion, window, cx);
+            assert!(commands.lock().unwrap().is_empty());
+            editor.update(cx, |e, cx| e.replace_text_in_range(None, "你", window, cx));
+        }).unwrap();
+        click(&mut visual, "conversation-request-skip");
+        click(&mut visual, "conversation-request-answer");
+        click(&mut visual, "conversation-request-answer");
+        assert_eq!(commands.lock().unwrap().len(), 1);
+        assert!(visual.debug_bounds("conversation-question-reply").is_none());
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(event(3, ConversationEvent::RequestResolved {
+                request_id: "batch1".into(), outcome: RequestOutcome::Answered,
+            }), cx);
+            let reply = view.request_controls[&view.timeline.items()[0].id].reply.as_ref().unwrap();
+            assert_eq!(reply.text(view.strip_locale), "输出\n选择输出格式\nPDF\n\n附加\n需要哪些附件？\n已跳过");
+        }).unwrap();
+        for width in [300., 360., 520., 952.] {
+            visual.simulate_resize(size(px(width), px(680.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let column = visual.debug_bounds("conversation-question-reply").unwrap();
+            let bubble = visual.debug_bounds("conversation-user-bubble").unwrap();
+            assert_eq!(bubble.right(), column.right());
+            assert!(bubble.size.width > px(80.) && bubble.size.height <= px(182.)
+                && bubble.top() >= px(0.), "{bubble:?}");
+            assert!(bubble.size.width <= column.size.width * 0.82 + px(1.));
+            eprintln!("reply {width} conversation-user-bubble {} {} {} {}", f32::from(bubble.left()),
+                f32::from(bubble.top()), f32::from(bubble.size.width), f32::from(bubble.size.height));
+        }
+        click(&mut visual, "conversation-message-copy");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("输出 — 选择输出格式\n回答：PDF\n\n附加 — 需要哪些附件？\n已跳过"));
+        assert!(visual.debug_bounds("conversation-pinned-batch2").is_some());
+        visual.simulate_keystrokes("escape");
+        assert_eq!(commands.lock().unwrap().len(), 1);
+        click(&mut visual, "conversation-request-close");
+        assert!(matches!(commands.lock().unwrap().as_slice(), [
+            WorkerCommand::AnswerQuestion { .. }, WorkerCommand::CancelQuestion { request_id, .. }
+        ] if request_id == "batch2"));
+        host.update(&mut cx, |view, _, cx| {
+            view.apply(event(4, ConversationEvent::RequestResolved {
+                request_id: "batch2".into(), outcome: RequestOutcome::Cancelled,
+            }), cx);
+            let id = view.timeline.items()[0].id.clone();
+            let reply = view.request_controls.get_mut(&id).unwrap().reply.as_mut().unwrap();
+            reply.pairs[0].prompt = "这段文字专门用于检查窄卡片内的说明能否读完。".repeat(13);
+            cx.notify();
+        }).unwrap();
+        for width in [448., 300., 360., 952.] {
+            visual.simulate_resize(size(px(width), px(1100.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let bubble = visual.debug_bounds("conversation-user-bubble").unwrap();
+            let prompt = visual.debug_bounds("conversation-reply-prompt-0").unwrap();
+            let first = visual.debug_bounds("conversation-reply-answer-0").unwrap();
+            let last = visual.debug_bounds("conversation-reply-answer-1").unwrap();
+            assert!(first.size.height >= px(18.) && last.size.height >= px(18.)
+                && first.top() >= prompt.bottom() && last.bottom() < bubble.bottom(),
+                "{width}: {bubble:?} {prompt:?} {first:?} {last:?}");
+        }
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(visual.debug_bounds("conversation-input-card").is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn question_replay_without_answers_and_retry_after_rejection() {
+        let mut cx = TestAppContext::single();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let log = commands.clone();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Dark, 0), cx);
+            view.send_command = Some(Arc::new(move |command| {
+                log.lock().unwrap().push(command);
+                true
+            }));
+            let ask = |id: &str| ConversationEvent::QuestionRequested {
+                tool_id: None, request_id: id.into(), cancel_supported: false,
+                questions: vec![Question {
+                    header: None,
+                    id: "text".into(), prompt: "请填写方案".repeat(60), required: true,
+                    multiple: false, allow_free_text: true, options: vec![],
+                }],
+            };
+            view.apply(event(1, ask("history")), cx);
+            view.apply(event(2, ConversationEvent::RequestResolved {
+                request_id: "history".into(), outcome: RequestOutcome::Answered,
+            }), cx);
+            view.apply(event(3, ask("live")), cx);
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(300.), px(520.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        for hidden in ["conversation-timeline-row-1", "conversation-question-reply",
+            "conversation-request-cancel", "conversation-request-close"] {
+            assert!(visual.debug_bounds(hidden).is_none(), "{hidden}");
+        }
+        visual.simulate_input("方案甲");
+        host.update(&mut cx, |view, window, cx| {
+            let id = view.timeline.items()[1].id.clone();
+            act(view, &id, RequestAction::Answer, window, cx);
+            assert!(view.finish_request(Some("未送达".into())));
+            let controls = view.request_controls.get_mut(&id).unwrap();
+            assert!(controls.reply.is_none());
+            assert_eq!(controls.free_text["text"].read(cx).text, "方案甲");
+            controls.last_submit = Some(Instant::now() - CLICK_GUARD);
+            act(view, &id, RequestAction::Answer, window, cx);
+            act(view, &id, RequestAction::Answer, window, cx);
+            assert_eq!(commands.lock().unwrap().len(), 2);
+        }).unwrap();
     }
 
     #[::core::prelude::v1::test]
@@ -1174,15 +1872,17 @@ mod tests {
                         cancel_supported: true,
                         questions: (0..20)
                             .map(|i| Question {
+                                header: None,
                                 id: i.to_string(),
                                 prompt: format!("问题 {i}"),
                                 required: true,
                                 multiple: false,
                                 allow_free_text: false,
-                                options: vec![QuestionOption {
-                                    id: "ok".into(),
-                                    label: "确认".into(),
-                                }],
+                                options: (0..20).map(|n| QuestionOption {
+                                    description: None,
+                                    id: n.to_string(),
+                                    label: format!("选择 {n}"),
+                                }).collect(),
                             })
                             .collect(),
                     },
@@ -1193,6 +1893,8 @@ mod tests {
         });
         let mut visual = VisualTestContext::from_window(host.into(), &cx);
         for (width, height, long_draft) in [
+            // A 360 × 240 detached window after title and footer, before scrolling.
+            (360., 160., false),
             (1200., 780., false),
             (440., 540., false),
             (360., 360., false),
@@ -1217,33 +1919,17 @@ mod tests {
             visual.update(|window, cx| window.draw(cx).clear());
             let body = visual.debug_bounds("conversation-request-body").unwrap();
             let footer = visual.debug_bounds("conversation-request-actions").unwrap();
-            let input = visual.debug_bounds("conversation-input").unwrap();
-            assert!(
-                body.size.height > px(0.) && body.size.height <= px(336.),
-                "{height}: body {body:?} footer {footer:?} input {input:?}"
-            );
-            if height == 332. {
-                assert!(
-                    body.size.height >= px(24.),
-                    "unreadable request {body:?} {footer:?} {input:?}"
-                );
+            let card = visual.debug_bounds("conversation-question-card").unwrap();
+            assert!(visual.debug_bounds("conversation-input").is_none());
+            assert!(body.size.height >= px(24.) && body.bottom() <= footer.top(), "{body:?} {footer:?}");
+            assert!(card.bottom() <= px(height) && footer.bottom() <= card.bottom());
+            assert!(card.size.height <= px((height * 0.6).clamp(144., 520.) + 1.));
+            if height == 160. {
+                let first = visual.debug_bounds("conversation-request-question-0-0").unwrap();
+                assert!(first.top() >= body.top() && first.bottom() <= body.bottom(), "{first:?} {body:?}");
             }
-            assert!(body.bottom() <= footer.top());
-            assert!(
-                input.bottom() <= px(height),
-                "{height}: input={input:?}, draft={:?}, body={body:?}, footer={footer:?}",
-                visual.debug_bounds("conversation-draft-area")
-            );
-            let draft = visual.debug_bounds("conversation-draft-area").unwrap();
-            let send = visual.debug_bounds("conversation-send").unwrap();
-            assert!(draft.size.height >= px(36.) && draft.top() >= input.top());
-            assert!(
-                send.top() >= draft.bottom() && send.bottom() <= input.bottom(),
-                "{height}: {send:?} {input:?}"
-            );
-            assert!(footer.bottom() + px(12.) <= input.top());
-            assert!((footer.size.width - px((width - 64.).min(748.) - 2.)).abs() <= px(1.));
-            for id in ["conversation-request-answer", "conversation-request-cancel"] {
+            assert!((footer.size.width - px((width - 64.).min(748.))).abs() <= px(1.));
+            for id in ["conversation-request-answer", "conversation-request-skip"] {
                 let button = visual.debug_bounds(id).unwrap();
                 assert!(
                     button.size.height >= px(28.)
@@ -1251,10 +1937,12 @@ mod tests {
                         && button.bottom() <= footer.bottom()
                 );
             }
+            let close = visual.debug_bounds("conversation-request-close").unwrap();
+            assert!(close.top() >= card.top() && close.bottom() <= body.top() && close.size.height >= px(24.));
             host.update(&mut cx, |view, _, _| {
                 assert!(
                     view.timeline_viewport().size.height
-                        >= px(if height < 355. { 24. } else { 48. })
+                        >= px(if height == 160. { 8. } else if height < 355. { 24. } else { 48. })
                 );
                 assert!(view.request_scroll.max_offset().height > px(0.));
             })
@@ -1265,7 +1953,11 @@ mod tests {
                 ..Default::default()
             });
             host.update(&mut cx, |view, _, _| {
-                assert!(view.request_scroll.offset().y < px(0.))
+                let offset = view.request_scroll.offset().y;
+                assert!(offset < px(0.));
+                if height == 160. {
+                    assert!(body.size.height + offset >= px(20.), "{offset:?}");
+                }
             })
             .unwrap();
             assert_eq!(
@@ -1276,10 +1968,213 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn narrow_approval_card_wraps_all_four_buttons_within_card_width() {
+    fn approval_preserves_preceding_messages_and_group_and_warns_on_unknown_delivery() {
+        use matou_native_runtime::conversation::{MessageRole, ToolStatus};
         let mut cx = TestAppContext::single();
         let host = cx.add_window(|_, cx| {
             let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_command = Some(Arc::new(|_| true));
+            for (seq, role, text) in [
+                (1, MessageRole::User, "保留原文件"),
+                (2, MessageRole::Assistant, "我会整理记录。"),
+            ] {
+                view.apply(event(seq, ConversationEvent::MessageDone {
+                    turn_id: "turn".into(), item_id: seq.to_string(), role, text: text.into(),
+                }), cx);
+            }
+            view.apply(event(3, ConversationEvent::ToolStarted {
+                activity: None, tool_id: "read".into(), item_id: "read-row".into(),
+                name: "查看目录".into(), input: json!({"path":"fixtures"}),
+            }), cx);
+            view.apply(event(4, ConversationEvent::ToolEnded {
+                tool_id: "read".into(), status: ToolStatus::Succeeded, output: None,
+            }), cx);
+            view.apply(event(5, ConversationEvent::ApprovalRequested {
+                tool_id: None, request_id: "one".into(), tool: "Review one".into(),
+                input: json!({}), options: vec![ApprovalOption {
+                    id: "once".into(), label: "Allow".into(), kind: ApprovalOptionKind::Allow,
+                }], supports_updated_input: false,
+            }), cx);
+            view
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(480.), px(720.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+        let pinned = visual.debug_bounds("conversation-pinned-one").unwrap();
+        for key in ["conversation-timeline-row-1", "conversation-timeline-row-2", "conversation-process-head-3"] {
+            let row = visual.debug_bounds(key).unwrap();
+            eprintln!("{key}={row:?} pinned={pinned:?}");
+            assert!(row.top() >= px(0.) && row.bottom() <= pinned.top());
+        }
+        let button = visual.debug_bounds("conversation-request-option-0").unwrap();
+        visual.simulate_click(button.center(), Modifiers::none());
+        host.update(&mut cx, |view, _, cx| {
+            assert!(view.request_in_flight.is_some());
+            view.apply(event(5, ConversationEvent::RequestResolved {
+                request_id: "one".into(), outcome: RequestOutcome::DeliveryUnknown,
+            }), cx);
+            assert!(view.pinned_request.is_none());
+        }).unwrap();
+        visual.update(|window, cx| window.draw(cx).clear());
+        assert!(visual.debug_bounds("conversation-timeline-row-5").is_some());
+        assert!(visual.debug_bounds("approval-result-5").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn unknown_approval_is_read_only_until_the_late_receipt() {
+        for (theme, locale) in [AppTheme::Light, AppTheme::Dark].into_iter()
+            .flat_map(|theme| [InterfaceLocale::Chinese, InterfaceLocale::English].map(|locale| (theme, locale)))
+        {
+            let mut cx = TestAppContext::single();
+            // Paint the warning first so cached bounds from pending buttons cannot leak in.
+            let host = cx.add_window(|window, cx| {
+                let mut view = ConversationView::new(resolve_builtin_skin(theme, 0), cx);
+                view.strip_locale = locale;
+                view.send_command = Some(Arc::new(|_| true));
+                view.apply(event(1, ConversationEvent::ApprovalRequested {
+                    tool_id: None,
+                    request_id: "slow".into(),
+                    tool: "读取文件 Read file ".repeat(12),
+                    input: json!({"command": "private argument"}),
+                    options: vec![ApprovalOption {
+                        id: "once".into(),
+                        label: "Allow".into(),
+                        kind: ApprovalOptionKind::Allow,
+                    }],
+                    supports_updated_input: true,
+                }), cx);
+                let id = view.timeline.items()[0].id.clone();
+                act(&mut view, &id, RequestAction::Option("once".into()), window, cx);
+                view.apply(event(1, ConversationEvent::RequestResolved {
+                    request_id: "slow".into(), outcome: RequestOutcome::DeliveryUnknown,
+                }), cx);
+                assert_eq!(request_state(&view.timeline.items()[0].kind), Some(RequestState::DeliveryUnknown));
+                let notice = request_status(RequestState::DeliveryUnknown, view.strip_locale);
+                match locale {
+                    InterfaceLocale::Chinese => assert_eq!(notice, "答复送达未确认。请查看后续会话进展。"),
+                    InterfaceLocale::English => assert!(notice.is_ascii() && notice.contains("unconfirmed")),
+                }
+                view
+            });
+            let mut visual = VisualTestContext::from_window(host.into(), &cx);
+            for width in [300., 360., 520.] {
+                visual.simulate_resize(size(px(width), px(540.)));
+                visual.update(|window, cx| window.draw(cx).clear());
+                for key in ["approval-headline", "approval-detail", "conversation-request-actions",
+                    "conversation-request-option-0", "conversation-request-edit", "approval-result-1"] {
+                    assert!(visual.debug_bounds(key).is_none(), "unexpected {key} while awaiting receipt");
+                }
+                let warning = visual.debug_bounds("approval-unknown-1").unwrap();
+                let notice = visual.debug_bounds("approval-unknown-notice").unwrap();
+                let tool = visual.debug_bounds("approval-unknown-tool").unwrap();
+                eprintln!("{theme:?} {locale:?} {width} warning={warning:?} notice={notice:?} tool={tool:?}");
+                assert!(warning.left() >= px(0.) && warning.right() <= px(width));
+                assert!(notice.size.height >= px(18.) && notice.right() <= warning.right());
+                assert!(notice.top() >= warning.top() && notice.bottom() <= tool.top());
+                assert!(tool.bottom() <= warning.bottom() && tool.right() <= warning.right());
+                assert_eq!(tool.size.height, px(18.));
+            }
+            host.update(&mut cx, |view, _, cx| {
+                view.apply(event(1, ConversationEvent::RequestResolved {
+                    request_id: "slow".into(), outcome: RequestOutcome::Answered,
+                }), cx);
+                let item = &view.timeline.items()[0];
+                let state = request_state(&item.kind).unwrap();
+                assert_eq!(approval_result(state, view.request_controls[&item.id].submitted_decision,
+                    view.strip_locale), Some(locale.text("已允许", "Allowed")));
+            }).unwrap();
+            visual.update(|window, cx| window.draw(cx).clear());
+            assert_eq!(visual.debug_bounds("approval-result-1").unwrap().size.height, px(24.));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn resolved_approvals_leave_one_line_each_and_keep_the_next_request_active() {
+        for (theme, locale) in [AppTheme::Light, AppTheme::Dark].into_iter()
+            .flat_map(|theme| [InterfaceLocale::Chinese, InterfaceLocale::English].map(|locale| (theme, locale)))
+        {
+            let mut cx = TestAppContext::single();
+            // GPUI retains selector bounds from earlier frames. Resolve before the
+            // first paint so stale pending controls cannot masquerade as live ones.
+            let host = cx.add_window(|window, cx| {
+                let mut view = ConversationView::new(resolve_builtin_skin(theme, 0), cx);
+                view.strip_locale = locale;
+                view.send_command = Some(Arc::new(|_| true));
+                for sequence in 1..=4 {
+                    view.apply(event(sequence, ConversationEvent::ApprovalRequested {
+                        tool_id: None,
+                        request_id: format!("req-{sequence}"),
+                        tool: "读取文件\nRead file ".repeat(12),
+                        input: json!({"command": "private argument"}),
+                        options: vec![ApprovalOption {
+                            id: "choice".into(),
+                            label: if sequence == 4 { "Deny" } else { "Allow" }.into(),
+                            kind: if sequence == 4 { ApprovalOptionKind::Deny } else { ApprovalOptionKind::Allow },
+                        }],
+                        supports_updated_input: false,
+                    }), cx);
+                }
+                let outcomes = [
+                    RequestOutcome::Answered, RequestOutcome::Cancelled,
+                    RequestOutcome::Expired, RequestOutcome::Answered,
+                ];
+                let expected = match locale {
+                    InterfaceLocale::Chinese => ["已允许", "已取消", "请求已失效", "已拒绝"],
+                    InterfaceLocale::English => ["Allowed", "Cancelled", "Expired", "Denied"],
+                };
+                for (index, outcome) in outcomes.into_iter().enumerate() {
+                    let id = view.timeline.items()[index].id.clone();
+                    assert_eq!(view.pinned_request.as_ref(), Some(&id));
+                    act(&mut view, &id, RequestAction::Option("choice".into()), window, cx);
+                    assert_eq!(view.request_in_flight.as_ref(), Some(&id));
+                    let mut resolve = |outcome| {
+                        view.apply(event(index as u64 + 1, ConversationEvent::RequestResolved {
+                            request_id: id.native_id.clone(), outcome,
+                        }), cx);
+                        let state = request_state(&view.timeline.item(&id).unwrap().kind).unwrap();
+                        approval_result(state, view.request_controls[&id].submitted_decision, locale)
+                            .unwrap_or_else(|| request_status(state, locale))
+                    };
+                    if index == 3 {
+                        assert!(resolve(RequestOutcome::DeliveryUnknown)
+                            .contains(locale.text("未确认", "unconfirmed")));
+                    }
+                    assert_eq!(resolve(outcome), expected[index]);
+                }
+                view
+            });
+            let mut visual = VisualTestContext::from_window(host.into(), &cx);
+            for width in [300., 360., 520.] {
+                visual.simulate_resize(size(px(width), px(540.)));
+                visual.update(|window, cx| window.draw(cx).clear());
+                for selector in ["approval-headline", "approval-strip", "approval-detail",
+                    "conversation-request-actions", "conversation-request-option-0"] {
+                    assert!(visual.debug_bounds(selector).is_none(), "{selector} still visible");
+                }
+                let mut bottom = px(0.);
+                for seq in ["approval-result-1", "approval-result-2", "approval-result-3", "approval-result-4"] {
+                    let row = visual.debug_bounds(seq).unwrap();
+                    eprintln!("{theme:?} {locale:?} {width} approval {seq}: {row:?}");
+                    assert_eq!(row.size.height, px(24.));
+                    assert!(row.left() >= px(0.) && row.right() <= px(width));
+                    assert!(row.top() >= bottom && row.bottom() <= px(540.));
+                    bottom = row.bottom();
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn narrow_approval_card_wraps_all_four_buttons_within_card_width() {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let log = commands.clone();
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|_, cx| {
+            let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+            view.send_command = Some(Arc::new(move |command| {
+                log.lock().unwrap().push(command);
+                true
+            }));
             view.apply(
                 event(
                     1,
@@ -1287,7 +2182,7 @@ mod tests {
                         tool_id: None,
                         request_id: "narrow-wrap".into(),
                         tool: "运行命令".into(),
-                        input: json!({"command": "echo ok"}),
+                        input: json!({"command": "echo sample\nsecond line\nthird line\nlast line"}),
                         options: [
                             ("once", "Allow", ApprovalOptionKind::Allow),
                             (
@@ -1313,46 +2208,145 @@ mod tests {
             view
         });
         let mut visual = VisualTestContext::from_window(host.into(), &cx);
-        let card_width = px(320.);
-        visual.simulate_resize(size(card_width, px(540.)));
-        visual.update(|window, cx| window.draw(cx).clear());
-
-        let container = visual
-            .debug_bounds("conversation-pinned-narrow-wrap")
-            .expect("pinned approval container bounds");
         const OPTION_SELECTORS: [&str; 4] = [
             "conversation-request-option-0",
             "conversation-request-option-1",
             "conversation-request-option-2",
             "conversation-request-option-3",
         ];
-        let buttons: Vec<_> = OPTION_SELECTORS
-            .iter()
-            .enumerate()
-            .map(|(index, selector)| {
-                visual
-                    .debug_bounds(selector)
-                    .unwrap_or_else(|| panic!("missing approval option-{index} bounds"))
-            })
-            .collect();
-        for (index, bounds) in buttons.iter().enumerate() {
-            assert!(
-                bounds.size.width > px(0.) && bounds.size.height > px(0.),
-                "option-{index} has empty bounds: {bounds:?}"
-            );
-            assert!(bounds.bottom() <= container.bottom() - px(12.));
-            assert!(
-                bounds.left() >= container.left(),
-                "option-{index} clipped on left: {bounds:?} vs {container:?}"
-            );
-            assert!(
-                bounds.right() <= container.right() && bounds.right() <= card_width,
-                "option-{index} clipped on right: {bounds:?} vs {container:?}"
-            );
+        let mut layouts = Vec::new();
+        for width in [300., 320., 360., 520., 952., 240.] {
+            let card_width = px(width);
+            visual.simulate_resize(size(card_width, px(540.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+
+            let container = visual
+                .debug_bounds("conversation-pinned-narrow-wrap")
+                .expect("pinned approval container bounds");
+            let buttons = OPTION_SELECTORS.map(|selector| visual.debug_bounds(selector).unwrap());
+            let strip = visual.debug_bounds("approval-strip").unwrap();
+            let dot = visual.debug_bounds("approval-dot").unwrap();
+            let headline = visual.debug_bounds("approval-headline").unwrap();
+            let detail = visual.debug_bounds("approval-detail").unwrap();
+            eprintln!("{width} strip={strip:?} dot={dot:?} headline={headline:?} detail={detail:?} buttons={buttons:?}");
+            assert_eq!(strip.size.height, px(38.));
+            assert_eq!(dot.size, size(px(6.), px(6.)));
+            assert_eq!(dot.left(), strip.left() + px(16.));
+            assert_eq!(headline.size.height, px(24.));
+            assert_eq!(detail.top(), headline.bottom() + px(6.));
+            assert!(visual.debug_bounds("approval-description").is_none());
+            for (index, bounds) in buttons.iter().enumerate() {
+                assert!(
+                    bounds.size.width > px(0.) && bounds.size.height > px(0.),
+                    "option-{index} has empty bounds: {bounds:?}"
+                );
+                assert!(bounds.bottom() <= container.bottom() - px(12.));
+                assert!(
+                    bounds.left() >= strip.left() + px(16.),
+                    "option-{index} clipped on left: {bounds:?} vs {container:?}"
+                );
+                assert!(
+                    bounds.right() <= strip.right() - px(16.) && bounds.right() <= card_width,
+                    "option-{index} clipped on right: {bounds:?} vs {container:?}"
+                );
+            }
+            layouts.push((width, strip.right() - px(16.), buttons));
         }
-        assert!(
-            buttons[3].top() > buttons[0].top(),
-            "expected four long Chinese approval buttons to wrap onto multiple rows at 320px: {buttons:?}"
-        );
+
+        for (width, right, buttons) in layouts {
+            let [once, session, deny, cancel] = buttons;
+            assert_eq!(deny.top(), cancel.top(), "split rejection group at {width}");
+            assert_eq!(once.top(), session.top(), "split approval group at {width}");
+            assert_eq!(deny.right() + px(8.), cancel.left());
+            assert_eq!(once.right() + px(8.), session.left());
+            assert_eq!(session.right(), right);
+            if width >= 520. {
+                assert_eq!(cancel.top(), once.top(), "expected one row at {width}");
+                assert_eq!(cancel.right() + px(8.), once.left());
+            } else {
+                assert_eq!(cancel.right(), right);
+                assert_eq!(cancel.bottom() + px(8.), once.top(), "expected two rows at {width}");
+            }
+        }
+        host.update(&mut cx, |view, _, cx| {
+            view.strip_locale = InterfaceLocale::English;
+            cx.notify();
+        }).unwrap();
+        for width in [300., 360.] {
+            visual.simulate_resize(size(px(width), px(540.)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            for (button, text) in OPTION_SELECTORS.into_iter().zip([
+                "conversation-request-option-0-label", "conversation-request-option-1-label",
+                "conversation-request-option-2-label", "conversation-request-option-3-label",
+            ]) {
+                let bounds = visual.debug_bounds(button).unwrap();
+                let label = visual.debug_bounds(text).unwrap();
+                assert!(bounds.left() < label.left() && label.right() < bounds.right()
+                    && bounds.top() <= label.top() && label.bottom() <= bounds.bottom(),
+                    "{width} {button} {bounds:?} {label:?}");
+            }
+            let height = if width == 360. { 160. } else { 200. };
+            visual.simulate_resize(size(px(width), px(height)));
+            visual.update(|window, cx| window.draw(cx).clear());
+            let panel = visual.debug_bounds("conversation-pinned-narrow-wrap").unwrap();
+            for selector in OPTION_SELECTORS {
+                let button = visual.debug_bounds(selector).unwrap();
+                assert!(button.bottom() < panel.bottom() && button.bottom() <= px(height),
+                    "short {width}: {button:?} outside {panel:?}");
+            }
+            let body = visual.debug_bounds("conversation-request-body").unwrap();
+            host.update(&mut cx, |view, _, _| {
+                let end = view.request_scroll.max_offset().height;
+                assert!(end > px(0.));
+                view.request_scroll.set_offset(point(px(0.), -end));
+            }).unwrap();
+            visual.simulate_event(ScrollWheelEvent {
+                position: body.center(),
+                delta: ScrollDelta::Lines(point(0., -3.)),
+                ..Default::default()
+            });
+            visual.update(|window, cx| window.draw(cx).clear());
+            assert_eq!(visual.debug_bounds("conversation-pinned-narrow-wrap"), Some(panel));
+        }
+        host.update(&mut cx, |view, _, cx| {
+            view.strip_locale = InterfaceLocale::Chinese;
+            cx.notify();
+        }).unwrap();
+        visual.simulate_resize(size(px(320.), px(540.)));
+        visual.update(|window, cx| window.draw(cx).clear());
+
+        for (index, selector) in OPTION_SELECTORS.into_iter().enumerate() {
+            let center = visual.debug_bounds(selector).unwrap().center();
+            visual.simulate_click(center, Modifiers::none());
+            visual.update(|window, cx| window.draw(cx).clear());
+            assert_eq!(visual.debug_bounds("approval-description").unwrap().size.height, px(20.));
+            let again = visual.debug_bounds(selector).unwrap().center();
+            visual.simulate_click(again, Modifiers::none());
+            {
+                let sent = commands.lock().unwrap();
+                assert_eq!(sent.len(), index + 1);
+                let WorkerCommand::AnswerApproval { decision, .. } = &sent[index] else {
+                    panic!("unexpected command")
+                };
+                match decision {
+                    ApprovalDecision::Allow { option_id, .. } => assert_eq!(option_id, ["once", "session"][index]),
+                    ApprovalDecision::Deny { option_id, .. } => {
+                        assert_eq!(index, 2);
+                        assert_eq!(option_id.as_deref(), Some("deny"));
+                    }
+                    ApprovalDecision::Cancel => assert_eq!(index, 3),
+                }
+            }
+            host.update(&mut cx, |view, _, cx| {
+                assert!(view.finish_request(Some("请重试".into())));
+                let id = &view.timeline.items()[0].id;
+                // Advance past the double-click guard without sleeping between retries.
+                view.request_controls.get_mut(id).unwrap().last_submit = Some(Instant::now() - CLICK_GUARD);
+                cx.notify();
+            })
+            .unwrap();
+            visual.update(|window, cx| window.draw(cx).clear());
+            assert_eq!(visual.debug_bounds("approval-description").unwrap().size.height, px(20.));
+        }
     }
 }

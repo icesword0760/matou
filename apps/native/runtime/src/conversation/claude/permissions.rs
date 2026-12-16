@@ -109,6 +109,10 @@ impl ToolRequest {
 }
 
 impl Permissions {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn remember(&mut self, id: &str) -> bool {
         self.seen.insert(id.into())
     }
@@ -340,6 +344,7 @@ fn parse_questions(input: &Value) -> Option<Vec<Question>> {
             .enumerate()
             .map(|(index, option)| {
                 Some(QuestionOption {
+                    description: string(&option["description"]).map(str::to_owned),
                     id: string(&option["id"])
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("option:{index}")),
@@ -348,6 +353,7 @@ fn parse_questions(input: &Value) -> Option<Vec<Question>> {
             })
             .collect::<Option<Vec<_>>>()?;
         questions.push(Question {
+            header: string(&item["header"]).map(str::to_owned),
             id,
             prompt: prompt.into(),
             options,
@@ -367,7 +373,7 @@ fn parse_suggestions(payload: &Value) -> Vec<(ApprovalOption, Value)> {
         .flatten()
         .enumerate()
         .filter_map(|(index, update)| {
-            let label = string(&update["label"]).unwrap_or(match update["type"].as_str()? {
+            let default_label = match update["type"].as_str()? {
                 "addRules"
                     if update["behavior"] == "allow" && update["destination"] == "session" =>
                 {
@@ -375,9 +381,37 @@ fn parse_suggestions(payload: &Value) -> Vec<(ApprovalOption, Value)> {
                 }
                 "addRules" if update["behavior"] == "allow" => "为此资源保存允许规则",
                 "addDirectories" => "允许并添加目录",
-                "setMode" => "允许并切换权限模式",
+                "setMode" if update["mode"] == "acceptEdits" && update["destination"] == "session" =>
+                    "本会话自动接受编辑",
+                "setMode" => {
+                    // A permission mode is broader than a one-off tool approval.
+                    // Only offer updates whose exact scope and mode are known.
+                    let scope = match string(&update["destination"])? {
+                        "session" => "本会话",
+                        "userSettings" => "用户设置",
+                        "projectSettings" => "项目设置",
+                        "localSettings" => "本地设置",
+                        "cliArg" => "启动参数",
+                        _ => return None,
+                    };
+                    let mode = match string(&update["mode"])? {
+                        "acceptEdits" => "自动接受编辑",
+                        "default" => "默认审批",
+                        "plan" => "计划模式",
+                        "dontAsk" => "不询问",
+                        "auto" => "自动审批",
+                        "bypassPermissions" => "跳过权限检查",
+                        _ => return None,
+                    };
+                    &format!("{scope}改为{mode}")
+                }
                 _ => return None,
-            });
+            };
+            let label = if update["type"] == "setMode" {
+                default_label
+            } else {
+                string(&update["label"]).unwrap_or(default_label)
+            };
             let id = string(&update["id"])
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("suggestion:{index}"));
@@ -409,7 +443,7 @@ fn deny(message: &str) -> Value {
 }
 
 fn cancel_response() -> Value {
-    deny("User cancelled the request")
+    deny(super::CANCELLED_REQUEST)
 }
 
 fn invalid_answer() -> AdapterError {

@@ -5,7 +5,7 @@
 //! transport and additional windows remain separate migration work.
 mod project_session_catalog;
 #[path = "provider_model_discovery.rs"]
-mod provider_model_discovery;
+pub(crate) mod provider_model_discovery;
 
 use project_session_catalog::{ProjectCatalogRequest, project_scope};
 pub use project_session_catalog::{ProjectSessionCatalogOperation, ProjectSessionProvider};
@@ -1718,6 +1718,8 @@ impl update_download::UpdateFetcher for OfflineUpdate {
 }
 
 struct RuntimeWiring {
+    restore_verification_v1: bool,
+    composer_v1: bool,
     fixtures: OfflineFixtures,
     dsh: Option<DshSessionCatalog>,
     antigravity: AntigravityCatalog,
@@ -2250,6 +2252,8 @@ impl RuntimeWiring {
         ));
         Ok(Self {
             fixtures,
+            restore_verification_v1: false,
+            composer_v1: false,
             dsh,
             antigravity,
             update,
@@ -2906,20 +2910,35 @@ pub struct RuntimeHost {
 
 impl RuntimeHost {
     pub fn start(options: LaunchOptions) -> Result<Self> {
-        Self::start_inner(options, OfflineFixtures::default(), true)
+        Self::start_inner(options, OfflineFixtures::default(), true, false, false)
+    }
+
+    pub fn start_negotiated(
+        options: LaunchOptions,
+        features: crate::protocol::Features,
+    ) -> Result<Self> {
+        Self::start_inner(
+            options,
+            OfflineFixtures::default(),
+            true,
+            features.restore_verification_v1,
+            features.composer_v1 && crate::protocol::Features::local().composer_v1,
+        )
     }
 
     pub fn start_with_offline_fixtures(
         options: LaunchOptions,
         fixtures: OfflineFixtures,
     ) -> Result<Self> {
-        Self::start_inner(options, fixtures, false)
+        Self::start_inner(options, fixtures, false, false, false)
     }
 
     fn start_inner(
         options: LaunchOptions,
         fixtures: OfflineFixtures,
         live_services: bool,
+        restore_verification_v1: bool,
+        composer_v1: bool,
     ) -> Result<Self> {
         LazyLock::force(&PERMISSION_STARTUP_WINDOW);
         let (commands, incoming) = mpsc::channel();
@@ -2936,6 +2955,8 @@ impl RuntimeHost {
                     &domain_shutdown,
                     fixtures,
                     live_services,
+                    restore_verification_v1,
+                    composer_v1,
                 );
                 if let Err(error) = &result {
                     let _ = send.send_blocking(Event::Diagnostic(format!("{error:#}")));
@@ -4322,8 +4343,12 @@ fn run(
     shutdown_requested: &OnceLock<bool>,
     fixtures: OfflineFixtures,
     live_services: bool,
+    restore_verification_v1: bool,
+    composer_v1: bool,
 ) -> Result<()> {
     let mut wiring = RuntimeWiring::new(fixtures, &options.shell_home, live_services)?;
+    wiring.restore_verification_v1 = restore_verification_v1 && composer_v1;
+    wiring.composer_v1 = composer_v1;
     let generation = id();
     let bootstrap = match startup::open(&options.data_root, &generation) {
         Ok(value) => value,
@@ -4885,6 +4910,8 @@ fn run_writable(
         now(),
     )?;
     let mut owner = ShellOwner::new(connection, ownership, id)?;
+    owner.restore_verification_v1 = wiring.restore_verification_v1;
+    owner.composer_v1 = wiring.composer_v1;
     let (sessions, clean_exit) = match run_writable_domain(
         options,
         incoming,
@@ -9618,6 +9645,12 @@ fn run_writable_domain(
         service.shutdown();
     }
     let provider_worker = provider_settings.shutdown();
+    let drafts = if clean_exit {
+        owner.save_quit_drafts(&data_root)
+    } else {
+        Ok(())
+    };
+    let conversations = owner.shutdown_conversations(clean_exit);
     let mut sessions = owner.shutdown().context("stop native runtime sessions");
     if let Ok(worker) = model_catalog_worker {
         let _ = worker.join();
@@ -9640,10 +9673,12 @@ fn run_writable_domain(
         && !sessions
             .as_ref()
             .is_err_and(|error| error.is::<crate::session::PtyShutdownIncomplete>());
-    Ok((
-        sessions.map(|_| ()).and(role_worker).and(provider_worker),
-        clean_exit,
-    ))
+    let stopped = sessions.map(|_| ()).and(role_worker).and(provider_worker).and(drafts);
+    let result = match (stopped, conversations) {
+        (Err(other), Err(conversations)) => Err(other.context(conversations)),
+        (other, conversations) => other.and(conversations),
+    };
+    Ok((result, clean_exit))
 }
 
 fn shutdown_result(sessions: Result<()>, backup: Option<Result<()>>) -> Result<()> {
@@ -12015,7 +12050,7 @@ fn prepare_launch(
     Ok(receive)
 }
 
-fn dump_dsh_config(plan: &crate::dsh_launch::DshLaunchPlan, data_root: &Path) -> Result<String> {
+pub(crate) fn dump_dsh_config(plan: &crate::dsh_launch::DshLaunchPlan, data_root: &Path) -> Result<String> {
     use std::io::Read;
     const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
     let mut output = tempfile::tempfile_in(data_root)?;
@@ -12167,6 +12202,13 @@ fn launch_terminal_relaunch(
         .get(session_id)
         .copied()
         .unwrap_or_else(default_terminal_options);
+    if session.kind == "codex" && owner.has_managed_relaunch(session_id) {
+        return owner.launch_managed_codex(session_id, expected, terminal);
+    }
+    if session.kind == "dsh" && let Some(launch) = owner.take_prepared_dsh(session_id, expected)? {
+        owner.launch_dsh(session_id, terminal, &options.data_root, launch, false, LaunchActivity::Preserve)?;
+        return Ok(());
+    }
     let prepared = prepare_launch(
         owner,
         options,

@@ -393,6 +393,10 @@ fn resume_uses_the_same_id_and_drops_events_for_another_session() {
     let session_id = adapter.start(spec()).unwrap();
     adapter.poll(Duration::ZERO).unwrap();
     adapter.resume(session_id.clone()).unwrap();
+    let facts = adapter.restore_facts().unwrap();
+    assert_eq!(facts.id, session_id);
+    assert!(!facts.confirmed && facts.permission.is_none());
+    assert_eq!(facts.model.as_deref(),Some("fixture-model"));
     let events = adapter.poll(Duration::ZERO).unwrap();
     assert!(
         events

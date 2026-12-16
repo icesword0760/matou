@@ -1,0 +1,2320 @@
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+pub(super) fn sequence() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+impl Composer {
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selected.is_some() || self.restored.is_some() || self.rich
+    }
+    pub(crate) fn engine_changed(&mut self, state: EngineState) {
+        self.pending = None;
+        if !matches!(state, EngineState::Ready { .. }) {
+            if let Some(c) = &mut self.catalog {
+                c.control.permission = None;
+                c.control.permission_detail = None;
+            }
+            self.claude_turn = None;
+            self.next_setting = None;
+            self.applying_setting = None;
+        }
+        if matches!(state, EngineState::Recovering | EngineState::RecoveryFailed) {
+            self.lose_owner();
+        }
+        if !matches!(state, EngineState::Ready { waiting: false, .. }) {
+            self.close()
+        }
+    }
+    pub(super) fn dispatch(&mut self, locale: InterfaceLocale, req: ComposerRequest) -> bool {
+        let ok = self.request.as_ref().is_some_and(|send| send(req));
+        self.feedback = (!ok).then(|| {
+            locale
+                .text(
+                    "当前版本未接入，草稿已保留",
+                    "Unavailable in this version. Draft kept.",
+                )
+                .into()
+        });
+        ok
+    }
+    pub(super) fn all_skills(&self) -> bool {
+        matches!(self.menu, Some(Menu::Browse))
+            && self.catalog.as_ref().is_some_and(|c| {
+                c.status == Status::Ready
+                    && c.entries
+                        .iter()
+                        .filter(|e| e.kind == Kind::Skill && !e.exact_only)
+                        .nth(6)
+                        .is_some()
+            })
+    }
+    pub(super) fn rows(&self, text: &str, cx: &App) -> Vec<usize> {
+        let Some(c) = &self.catalog else {
+            return vec![];
+        };
+        let word = match &self.menu {
+            Some(Menu::Permissions) => {
+                return c.entries.iter().enumerate()
+                    .filter_map(|(i, e)| matches!(e.id.as_str(), "permission" | "permission-value").then_some(i)).collect();
+            }
+            Some(menu) if menu.is_model() => return menu.model_rows(&c.entries, cx),
+            Some(Menu::Token(r)) => text.get(r.clone()).unwrap_or_default(),
+            Some(Menu::Browse | Menu::Skills(_)) => "",
+            _ => return vec![],
+        };
+        if word.starts_with('@') {
+            return (0..self.results.len()).collect();
+        }
+        if c.status != Status::Ready {
+            return vec![];
+        }
+        let all = self.all_skills();
+        let skills = matches!(self.menu, Some(Menu::Skills(_)));
+        let q = if let Some(Menu::Skills(input)) = &self.menu {
+            input.read(cx).text.to_lowercase()
+        } else {
+            word.get(1..).unwrap_or_default().to_lowercase()
+        };
+        let mut rows: Vec<_> = c
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if matches!(e.id.as_str(), "model-value" | "effort-value" | "permission-value")
+                    || matches!(e.kind, Kind::Reference | Kind::Directory)
+                    || (e.kind == Kind::File || e.id == "compact-task") && !matches!(self.menu, Some(Menu::Browse))
+                    || (word.starts_with('$') || skills) && e.kind != Kind::Skill
+                    || all && e.kind == Kind::Skill
+                {
+                    return false;
+                }
+                if word.starts_with('/') && c.dollar && e.kind == Kind::Skill && e.id != "codex-skill" {
+                    // Search may explain a skill, never complete it as a slash command.
+                    return e.id == "discovered" && e.exact_only
+                        && word.get(1..).is_some_and(|name| e.matches(name));
+                }
+                if e.kind == Kind::CopyReply {
+                    return matches!(self.menu, Some(Menu::Browse))
+                        || !q.is_empty() && e.matches(&q)
+                            && !c.entries.iter().any(|other| other.id == "discovered" && other.kind != Kind::Skill && other.matches(&q));
+                }
+                if e.exact_only {
+                    return !q.is_empty() && e.matches(word.get(1..).unwrap_or(&q));
+                }
+                q.is_empty()
+                    || [&e.label, &e.native]
+                        .into_iter()
+                        .chain(e.aliases.iter())
+                        .any(|n| n.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        rows.sort_by_key(|&i| {
+            let e = &c.entries[i];
+            let order = if q.is_empty() {
+                match e.id.as_str() {
+                    "file" | "project-file" | "compact" | "compact-task" => 0,
+                    "dsh-goal" | "codex-goal" | "permission" => 1,
+                    "session-plan" | "acp-plan" | "model" => 2,
+                    "dsh-feedback" | "dsh-archive" | "local-export" => 3,
+                    _ => 4,
+                }
+            } else { 0 };
+            (!e.matches(&q), e.group(), order)
+        });
+        rows
+    }
+    pub(super) fn entry(&self, i: usize) -> &Entry {
+        if self.search.is_some() {
+            &self.results[i]
+        } else {
+            &self.catalog.as_ref().unwrap().entries[i]
+        }
+    }
+    pub(super) fn row_key(&self, i: usize) -> Key {
+        if let Some(s) = &self.search {
+            let e = &self.results[i];
+            Key {
+                connection: self.connection,
+                scope: s.scope,
+                revision: s.revision,
+                source: e.source.clone(),
+                version: e.version.clone(),
+                id: e.id.clone(),
+            }
+        } else {
+            self.key(i)
+        }
+    }
+}
+impl Entry {
+    pub(super) fn group(&self) -> u8 {
+        match self.kind {
+            Kind::File => 0,
+            Kind::Command(_) if matches!(self.native.as_str(), "goal" | "plan" | "feedback") => 0,
+            Kind::Skill => 2,
+            Kind::Reference | Kind::Directory => 3,
+            _ => 1,
+        }
+    }
+}
+impl ConversationView {
+    pub(crate) fn install_composer(&mut self, snap: ComposerSnapshot, cx: &mut Context<Self>) {
+        if self.provider.map(|p| p.id()) != Some(snap.provider) || self.composer.request.is_none() {
+            return;
+        }
+        let had_next = self.composer.next_setting.is_some();
+        self.composer.install(snap);
+        self.resume_file_preview(cx);
+        if had_next && self.composer.next_setting.is_none() {
+            self.cancel_next_setting();
+        } else {
+            self.reconcile_next_setting();
+        }
+        if self.composer.material_recover && self.composer.material_pending.is_none() {
+            self.material_recovery(cx);
+        }
+        cx.notify();
+    }
+    pub(super) fn locked(&self) -> bool {
+        self.history_open
+            || self.strip_blocked
+            || self.strip_read_only
+            || self.switch_in_progress
+            || self.request_in_flight.is_some()
+            || self.pinned_request.is_some()
+            || !matches!(self.engine, EngineState::Ready { waiting: false, .. })
+            || self
+                .composer
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.control.waiting || c.control.frozen)
+    }
+    /// Integration may look up a definitive outcome using the captured owner
+    /// and operation IDs. Never feed a late delivery event into this path.
+    pub fn unconfirmed_operations(&self) -> &[Submit] {
+        &self.composer.unconfirmed
+    }
+    pub fn acknowledge_checked_operation(&mut self, checked: &Submit, cx: &mut Context<Self>) {
+        self.composer.unconfirmed.retain(|op| op != checked);
+        cx.notify();
+    }
+    pub(super) fn unresolved_draft(&self) -> Option<&Submit> {
+        let d = self.input.authority.as_ref()?;
+        self.composer.unconfirmed.iter().find(|op| {
+            op.generation == d.generation && op.version == d.version && op.consumes_draft()
+        })
+    }
+    pub(crate) fn permission_reverified(&mut self) {
+        self.composer.unconfirmed.retain(|op| !op.changes_policy());
+    }
+    pub(crate) fn composer_can_send(&self) -> bool {
+        self.composer.file_retry.is_none() && self.input_ready(false)
+    }
+    pub(super) fn can_prepare_files(&self) -> bool {
+        (!self.composer.material_wait || self.composer.material_missing)
+            && self.input_available(false)
+    }
+    pub(crate) fn can_submit_operation(&self, op: Option<&Submit>) -> bool {
+        self.composer.file_retry.is_none() && self.input_ready(op.is_some_and(Submit::pauses_goal))
+    }
+    pub(super) fn input_ready(&self, allow_pause: bool) -> bool {
+        !self.composer.material_wait && self.input_available(allow_pause)
+    }
+    fn input_available(&self, allow_pause: bool) -> bool {
+        if self.composer.preparing_files.is_some()
+            || self.composer.material_pending.is_some()
+            || self.unresolved_draft().is_some()
+            || self.composer.unconfirmed.iter().any(Submit::changes_policy)
+        {
+            return false;
+        }
+        if self.composer.catalog.is_none() {
+            return !self.composer.has_selection() && self.composer.submitted.is_none();
+        }
+        !self.locked()
+            && self.composer.pending.is_none()
+            && self.composer.submitted.is_none()
+            && self
+                .composer
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.control.blocked.is_none() || allow_pause && c.provider == ProviderId::Dsh)
+    }
+    pub(crate) fn composer_can_stop(&self) -> bool {
+        self.composer.catalog.as_ref().is_none_or(|c| {
+            !self.locked()
+                && self.composer.stop_id.is_none()
+                && c.control.can_stop
+                && c.control.expected_turn.is_some()
+        })
+    }
+    pub(crate) fn route_composer_stop(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        let c = self.composer.catalog.as_ref()?;
+        if !self.composer_can_stop() {
+            return Some(false);
+        }
+        let op_id = sequence();
+        let req = ComposerRequest::Stop {
+            op_id,
+            scope: c.scope,
+            revision: c.revision,
+            expected_turn: c.control.expected_turn.clone()?,
+        };
+        let ok = self.composer.dispatch(self.strip_locale, req);
+        if ok {
+            self.composer.stop_id = Some(op_id);
+        }
+        cx.notify();
+        Some(ok)
+    }
+    pub(super) fn open_skills(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.all_skills() || self.locked() {
+            return;
+        }
+        self.composer.close();
+        let input = self.menu_search(self.strip_locale.text("搜索技能", "Search skills"), w, cx);
+        self.composer.menu = Some(Menu::Skills(input));
+        cx.notify();
+    }
+    pub(in crate::conversation_view) fn refresh_composer_editors(&self, cx: &mut Context<Self>) {
+        let search = self.composer.menu.as_ref().and_then(Menu::search);
+        let goal = self.composer.goal_editor.as_ref().map(|(_, editor)| editor);
+        let note = self.composer.feedback_form.as_ref().map(|form| &form.editor);
+        for editor in search.into_iter().chain(goal).chain(note) {
+            editor.update(cx, |e, cx| {
+                e.set_composer_skin(&self.skin);
+                cx.notify();
+            });
+        }
+    }
+    pub(super) fn menu_search(
+        &mut self, placeholder: &str, w: &mut Window, cx: &mut Context<Self>,
+    ) -> Entity<crate::rename_input::RenameInput> {
+        let input = cx.new(|cx| {
+            let mut e = crate::rename_input::RenameInput::session_loader_search(placeholder, cx);
+            e.set_composer_skin(&self.skin);
+            e
+        });
+        let mut last = String::new();
+        cx.observe(&input, move |v, input, cx| {
+            if v.composer.menu.as_ref().and_then(Menu::search) != Some(&input)
+                || input.read(cx).text == last { return; }
+            last.clone_from(&input.read(cx).text);
+            v.composer.activate(0);
+            v.composer.navigated = false;
+            v.composer.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        })
+        .detach();
+        w.focus(&input.read(cx).focus);
+        input
+    }
+    fn menu_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.composer.menu.as_ref()?.search()
+            .map_or_else(|| self.input.focus.clone(), |e| e.read(cx).focus.clone()))
+    }
+    pub(crate) fn menu_handles_tab(&self, reverse: bool, window: &Window, cx: &App) -> bool {
+        if let Some(form) = &self.composer.feedback_form {
+            return form.ring(cx).iter().any(|handle| handle.is_focused(window));
+        }
+        (!reverse || self.composer.menu.as_ref().is_some_and(|m| m.is_model() || matches!(m, Menu::Diff(_) | Menu::Usage(_))))
+            && self.menu_focus(cx).is_some_and(|focus| focus.is_focused(window))
+    }
+    pub(crate) fn sync_composer_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.sync_feedback_focus(w, cx);
+        let Some(focus) = self.menu_focus(cx) else { return };
+        if self.composer.blur.is_none() {
+            self.composer.blur = Some(cx.on_blur(&focus, w, |v, _, cx| {
+                v.composer.close();
+                cx.notify();
+            }));
+        }
+        if self.composer.menu.is_some() && (!focus.is_focused(w) || self.locked()) {
+            self.composer.close();
+        }
+    }
+    pub(super) fn cancel_choice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.composer.pending = None;
+        self.composer.close();
+        if (self.composer.selected.as_ref().is_some_and(|ch| ch.token.is_some())
+            || self.composer.restored.as_ref().is_some_and(|ch| ch.token.is_some()))
+            && !self
+                .input
+                .draft
+                .update(cx, |e, cx| e.remove_composer_token(cx))
+        {
+            self.composer.feedback = Some(
+                self.strip_locale
+                    .text(
+                        "原文已改动，请删除或重新选择指令",
+                        "Text changed. Delete the command or select it again.",
+                    )
+                    .into(),
+            );
+        } else {
+            self.composer.selected = None;
+            self.composer.restored = None;
+            self.composer.feedback = None;
+            crate::conversation_input::sync_editor(self, cx);
+        }
+        w.focus(&self.input.focus);
+        cx.notify();
+    }
+
+    pub(crate) fn composer_edited(&mut self, cx: &mut Context<Self>) {
+        let editor = self.input.draft.read(cx);
+        if !editor.composing() && let Some(saved) = &mut self.composer.restored
+            && saved.token.is_some()
+        {
+            match editor.composer_token() {
+                Some(Ok(range)) => saved.token = Some(range),
+                None => self.composer.restored = None,
+                Some(Err(())) => {}
+            }
+        }
+        if !editor.composing()
+            && let Some(ch) = &mut self.composer.selected
+            && ch.token.is_some()
+        {
+            match editor.composer_token() {
+                Some(Ok(range)) => ch.token = Some(range),
+                Some(Err(())) => {
+                    // A changed spelling cannot authorize a send or removal.
+                    // Still offer completions so the user can select it again.
+                    self.composer.pending = None;
+                    self.composer.close();
+                }
+                None => {
+                    self.composer.selected = None;
+                    self.composer.pending = None;
+                    self.composer.feedback = None;
+                    self.composer.close();
+                    return;
+                }
+            }
+        }
+        let Some(c) = &self.composer.catalog else {
+            return;
+        };
+        let e = self.input.draft.read(cx);
+        let dirty = e.journal.as_ref().is_some_and(|j| !j.pending.is_empty());
+        if dirty || e.composing() {
+            self.composer.pending = None;
+            self.composer.feedback = None;
+        }
+        let token = e
+            .composer_cursor()
+            .and_then(|pos| trigger(&e.text, pos))
+            .filter(|r| match e.text.as_bytes()[r.start] {
+                b'$' => c.dollar,
+                b'@' => c.references,
+                _ => true,
+            });
+        if !dirty {
+            if matches!(&self.composer.menu,Some(Menu::Token(r)) if token.as_ref()!=Some(r)) {
+                self.composer.close()
+            }
+            return;
+        }
+        self.composer.close();
+        if self.locked() {
+            return;
+        }
+        let Some(token) = token else { return };
+        let Some((matou_native_runtime::protocol::DraftEdit::Replace { .. }, insert)) =
+            e.journal.as_ref().and_then(|j| j.pending.back())
+        else {
+            return;
+        };
+        if insert.contains(['\n', '\r'])
+            || !e.composer_typing() && insert.chars().count() > 1 && insert.is_ascii()
+        {
+            return;
+        }
+        if e.composer_token() == Some(Ok(token.clone())) && self.composer.selected.as_ref().is_some_and(|ch| {
+            ch.token.as_ref() == Some(&token)
+                && self
+                    .composer
+                    .lookup(&ch.key)
+                    .is_some_and(|entry| entry.matches(&e.text[token.start + 1..token.end]))
+        }) {
+            return;
+        }
+        self.composer.menu = Some(Menu::Token(token));
+        self.sync_composer_draft(cx);
+    }
+    pub(crate) fn sync_composer_draft(&mut self, cx: &mut Context<Self>) {
+        self.resume_file_preview(cx);
+        let Some(d) = &self.input.authority else {
+            return;
+        };
+        if self
+            .composer
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.version != d.version || p.generation != d.generation)
+        {
+            self.composer.pending = None
+        }
+        if matches!(&self.composer.menu, Some(Menu::Confirm(op)) if op.generation!=d.generation || op.version!=d.version)
+        {
+            self.composer.close();
+        }
+        if self
+            .composer
+            .search
+            .as_ref()
+            .is_some_and(|s| s.generation != d.generation || s.version != d.version)
+        {
+            self.composer.search = None;
+            self.composer.results.clear();
+            self.composer.search_status = None;
+            self.composer.search_coverage = Default::default();
+        }
+        let Some(Menu::Token(range)) = &self.composer.menu else {
+            return;
+        };
+        let editor = self.input.draft.read(cx);
+        let text = &editor.text;
+        if editor.composer_cursor() != Some(range.end)
+            || trigger(text, range.end).as_ref() != Some(range)
+        {
+            self.composer.close();
+            return;
+        }
+        if text != &d.text || !text[range.clone()].starts_with('@') {
+            return;
+        }
+        if self.composer.search_status != Some(Status::Failed)
+            && self.composer.search.as_ref().is_some_and(|s| {
+                s.range == *range && s.generation == d.generation && s.version == d.version
+            })
+        {
+            return;
+        }
+        let Some(c) = &self.composer.catalog else {
+            return;
+        };
+        self.composer.folders.clear();
+        let s = Search {
+            directory: None,
+            other: false,
+            scope: c.scope,
+            revision: c.revision,
+            seq: sequence(),
+            range: range.clone(),
+            word: text[range.clone()].into(),
+            generation: d.generation.clone(),
+            version: d.version,
+        };
+        self.request_paths(s);
+    }
+
+    fn request_paths(&mut self, s: Search) {
+        self.composer.results.clear();
+        self.composer.search_coverage = Default::default();
+        self.composer.scroll.set_offset(point(px(0.), px(0.)));
+        self.composer.search = Some(s.clone());
+        self.composer.search_status = Some(
+            if self.composer.dispatch(
+                self.strip_locale,
+                ComposerRequest::Material(Material::Search(s)),
+            ) {
+                Status::Loading
+            } else {
+                Status::Failed
+            },
+        );
+    }
+    pub(super) fn browse_folder(&mut self, key: Option<&Key>, cx: &mut Context<Self>) {
+        let Some(mut search) = self.composer.search.clone() else { return };
+        if self.locked() || self.input.composing(cx) || self.composer.material_pending.is_some()
+            || (self.composer.material_wait && !self.composer.material_missing)
+            || self.composer.submitted.is_some()
+            || self.input.authority.as_ref().is_none_or(|d| {
+                d.generation != search.generation || d.version != search.version
+                    || d.text != self.input.draft.read(cx).text
+            })
+        {
+            return;
+        }
+        if let Some(key) = key {
+            let Some((_, row)) = self.composer.results.iter().enumerate().find(|(i, row)| {
+                row.kind == Kind::Directory && row.disabled.is_none() && &self.composer.row_key(*i) == key
+            }) else { return };
+            self.composer.folders.push((row.id.clone(), row.label.clone()));
+        } else if self.composer.folders.pop().is_none() {
+            return;
+        }
+        search.directory = self.composer.folders.last().map(|(id, _)| id.clone());
+        search.seq = sequence();
+        self.request_paths(search);
+        cx.notify();
+    }
+    /// The material owner keeps the handles and bytes, the desktop owns placement.
+    pub fn set_material_tray(
+        &mut self,
+        render: impl Fn(&mut Context<Self>) -> AnyElement + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer.catalog.is_some() {
+            self.composer.tray = Some(Arc::new(render));
+            cx.notify()
+        }
+    }
+    pub fn composer_material(&mut self, intent: Material, cx: &mut Context<Self>) -> bool {
+        if self.locked() || self.composer.catalog.is_none() || self.input.composing(cx) {
+            return false;
+        }
+        self.composer.pending = None;
+        self.composer.close();
+        let accepted = self
+            .composer
+            .dispatch(self.strip_locale, ComposerRequest::Material(intent));
+        cx.notify();
+        accepted
+    }
+    pub fn composer_results(
+        &mut self,
+        search: Search,
+        status: Status,
+        items: Vec<Entry>,
+        coverage: matou_native_runtime::protocol::ReferenceCoverage,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer.search.as_ref() != Some(&search) || self.locked() {
+            return;
+        }
+        if !self.input.authority.as_ref().is_some_and(|d| {
+            d.generation == search.generation
+                && d.version == search.version
+                && d.text == self.input.draft.read(cx).text
+        }) {
+            return;
+        }
+        self.composer.results = items
+            .into_iter()
+            .filter(|e| matches!(e.kind, Kind::Reference | Kind::Directory) && !e.exact_only)
+            .collect();
+        if status != Status::Ready {
+            self.composer.results.clear()
+        }
+        self.composer.search_status = Some(status);
+        self.composer.search_coverage = coverage;
+        self.composer.activate(0);
+        cx.notify();
+    }
+    fn request_first_hint(&self) -> &'static str {
+        self.strip_locale.text("先处理上方请求", "Respond to the request above first.")
+    }
+    pub(super) fn browse(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let open = self.composer.menu != Some(Menu::Browse);
+        self.composer.close();
+        if self.locked() {
+            self.composer.feedback = Some(self.request_first_hint().into());
+        } else if open && !self.input.composing(cx) {
+            w.focus(&self.input.focus);
+            self.composer.menu = Some(Menu::Browse);
+            if let Some(c) = &self.composer.catalog
+                && c.status == Status::Loading
+            {
+                self.composer
+                    .dispatch(self.strip_locale, ComposerRequest::Refresh(c.scope));
+            }
+        }
+        cx.notify();
+    }
+    pub(super) fn permission_idle(&self) -> bool {
+        matches!(self.engine, EngineState::Ready { idle: true, waiting: false, root_running: false, background_tasks: 0 })
+            && self.composer_can_send() && self.composer.unconfirmed.is_empty()
+            && self.composer.next_setting.is_none()
+    }
+    fn open_setting(&mut self, key: Key, cx: &mut Context<Self>) {
+        if key.id == "permission" && self.composer.catalog.as_ref()
+            .is_some_and(|c| c.entries.iter().any(|e| e.id == "permission-value"))
+        {
+            self.composer.close();
+            if self.permission_idle() {
+                self.composer.menu = Some(Menu::Permissions);
+            } else {
+                self.composer.feedback = Some(self.strip_locale.text(
+                    "请等当前任务和待确认操作结束后再调整权限",
+                    "Wait for tasks and pending requests to finish before changing permissions.",
+                ).into());
+            }
+        } else if key.id == "model"
+            && self
+                .composer
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.entries.iter().any(|e| e.id == "model-value"))
+        {
+            self.composer.close();
+            self.composer.menu = Some(Menu::Models);
+        } else {
+            self.composer
+                .dispatch(self.strip_locale, ComposerRequest::Open(key));
+        }
+        cx.notify();
+    }
+    pub(super) fn choose(&mut self, key: Key, tab: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if key.id == "model"
+            && matches!(self.engine, EngineState::Ready { waiting: true, .. })
+            && self.composer.catalog.as_ref().is_some_and(|c| c.provider == ProviderId::Claude)
+        {
+            self.composer.close();
+            self.composer.feedback = Some(self.request_first_hint().into());
+            cx.notify();
+            return;
+        }
+        if self.locked() || self.input.composing(cx) || self.composer.submitted.is_some() {
+            return;
+        }
+        if (key.id.starts_with("permission") || key.id == "session-plan") && self.composer.pending.is_some() { return; }
+        self.composer.pending = None;
+        self.composer.feedback = None;
+        let editor = self.input.draft.read(cx);
+        let token = match &self.composer.menu {
+            Some(Menu::Token(r)) => {
+                if editor.composer_cursor() != Some(r.end)
+                    || trigger(&editor.text, r.end).as_ref() != Some(r)
+                {
+                    return;
+                }
+                Some(r.clone())
+            }
+            _ => None,
+        };
+        if let Some(s) = self.composer.search.clone() {
+            if s.other || key.source != "path" {
+                return;
+            }
+            if tab && self.composer.results.iter().any(|e| e.id == key.id && e.kind == Kind::Directory) {
+                self.browse_folder(Some(&key), cx);
+                return;
+            }
+            if self
+                .composer
+                .results
+                .iter()
+                .enumerate()
+                .any(|(i, e)| self.composer.row_key(i) == key && e.disabled.is_none())
+                && editor.text.get(s.range.clone()) == Some(s.word.as_str())
+                && self.composer.material_pending.is_none()
+                && (!self.composer.material_wait || self.composer.material_missing)
+                && self.composer.dispatch(
+                    self.strip_locale,
+                    ComposerRequest::Material(Material::Select(s.clone(), key)),
+                )
+            {
+                self.composer.material_pending = Some(s.seq);
+                self.composer.close()
+            }
+            cx.notify();
+            return;
+        }
+        if key.id == "permission" && matches!(self.composer.menu, Some(Menu::Permissions)) {
+            self.composer.close();
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
+        if key.id == "permission-value" || (key.id == "session-plan" && token.is_none()) {
+            let visible = match self.composer.menu {
+                Some(Menu::Permissions) => key.id == "permission-value",
+                Some(Menu::Browse) => key.id == "session-plan",
+                _ => false,
+            };
+            if !visible || self.composer.lookup(&key).is_none() { return; }
+            let Some(op) = self.setting_op(key) else { return };
+            self.composer.close();
+            self.confirm_policy(op);
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
+        if matches!(key.id.as_str(), "model-value" | "effort-value") {
+            if !self.composer.visible_model_choice(&key, cx) {
+                return;
+            }
+            if self.composer.lookup(&key).is_none() {
+                self.composer.close();
+                w.focus(&self.input.focus);
+                cx.notify();
+                return;
+            }
+            let Some(d) = self.input.authority.as_ref() else {
+                return;
+            };
+            let c = self.composer.catalog.as_ref().unwrap();
+            if matches!(c.provider, ProviderId::Codex | ProviderId::Claude)
+                && matches!(self.engine, EngineState::Ready { root_running: true, .. })
+            {
+                let turn = if c.provider == ProviderId::Claude {
+                    self.composer.claude_turn.clone()
+                } else {
+                    c.control.expected_turn.clone()
+                };
+                let Some(turn) = turn else { return };
+                let marker = self.strip_locale.text("下轮生效", "Next turn");
+                self.composer.next_setting = Some(NextSetting {
+                    label: format!("{marker} · {}", key.version),
+                    key,
+                    generation: d.generation.clone(),
+                    turn,
+                    ended_at_revision: None,
+                });
+            } else {
+                self.bind_setting(key);
+            }
+            self.composer.close();
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
+        let Some(e) = self.composer.lookup(&key).cloned() else {
+            return;
+        };
+        if e.kind == Kind::CopyReply {
+            if !tab && self.composer.menu.is_some() && self.composer.rows(&editor.text, cx).iter()
+                .any(|&i| self.composer.row_key(i) == key) {
+                self.copy_reply(w, cx);
+            }
+            return;
+        }
+        if matches!(e.kind, Kind::Export | Kind::Archive | Kind::Diff) && (!tab || token.is_none()) {
+            if let Some(range) = &token && (!editor.text[..range.start].trim().is_empty()
+                || !editor.text[range.end..].trim().is_empty()) {
+                self.composer.feedback = Some(self.strip_locale.text(
+                    "请单独使用这条指令，草稿已保留", "Use this command on its own. Draft kept.",
+                ).into());
+            } else if e.kind == Kind::Diff {
+                self.open_diff(key, cx);
+            } else {
+                self.open_export(key, cx);
+            }
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
+        if e.id == "dsh-feedback" && token.is_none() {
+            if let Some(op) = self.setting_op(key) { self.open_feedback(op, cx); }
+            return;
+        }
+        if matches!(e.id.as_str(), "acp-usage" | "claude-plugins") && token.is_none() {
+            if !matches!(self.composer.menu, Some(Menu::Browse)) { return; }
+            let Some(op) = self.setting_op(key) else { return };
+            self.composer.close();
+            if op.binding.key.id == "claude-plugins" {
+                self.confirm_plugin_reload(op);
+            } else {
+                self.query_usage(op);
+            }
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
+        if e.id == "compact-task" || e.id == "acp-plan" && token.is_none() {
+            if token.is_some() || !matches!(self.composer.menu, Some(Menu::Browse)) { return; }
+            let key = if e.id == "compact-task" { Key { id: "compact".into(), ..key } } else { key };
+            if self.composer.lookup(&key).is_none() { return; }
+            self.composer.close();
+            self.composer.feedback = None;
+            let native = self.composer.lookup(&key).unwrap().native.clone();
+            self.select_choice(Choice { native, key, token: None, use_body: true }, cx);
+            w.focus(&self.input.focus);
+            cx.notify();
+            return;
+        }
+        if e.id == "codex-review" && token.is_none() {
+            if let Some(op) = self.setting_op(key) {
+                self.composer.close();
+                self.open_review(op, cx);
+                w.focus(&self.input.focus);
+            }
+            return;
+        }
+        if key.is_goal() && token.is_none() {
+            if let Some(op) = self.setting_op(key) {
+                self.composer.close();
+                self.open_goal(op, cx);
+                w.focus(&self.input.focus);
+            }
+            return;
+        }
+        if let Some(t) = &token {
+            let prefix = if e.kind == Kind::Skill && self.composer.catalog.as_ref().unwrap().dollar
+            {
+                "$"
+            } else {
+                "/"
+            };
+            let word = if e.id == "session-plan" && e.version == "plan-off" {
+                "/plan off".to_owned()
+            } else {
+                format!("{prefix}{}", e.native)
+            };
+            let end = t.start + word.len();
+            if tab || !matches!(e.kind, Kind::Model | Kind::Permission | Kind::File) {
+                let skill = e.kind == Kind::Skill;
+                if editor.text[t.clone()] != word {
+                    self.input
+                        .draft
+                        .update(cx, |e, cx| e.complete_word(t.clone(), &word, cx));
+                }
+                if self.input.draft.read(cx).text.get(t.start..end) != Some(&word) {
+                    return;
+                }
+                let end = if e.id == "session-plan" { t.start + "/plan".len() } else { end };
+                self.input
+                    .draft
+                    .update(cx, |e, _| e.mark_composer_token(t.start..end, skill));
+                self.select_choice(Choice {
+                    native: e.native,
+                    key,
+                    token: Some(t.start..end),
+                    use_body: false,
+                }, cx);
+                self.composer.close();
+                w.focus(&self.input.focus);
+                cx.notify();
+                return;
+            }
+        }
+        self.composer.pending = None;
+        self.composer.close();
+        w.focus(&self.input.focus);
+        if key.id == "compact" {
+            self.composer.feedback = None;
+        }
+        match e.kind {
+            Kind::Model | Kind::Permission => {
+                self.open_setting(key, cx);
+            }
+            Kind::File => {
+                self.pick_materials(e.id == "project-file", cx);
+            }
+            _ => {
+                self.select_choice(Choice {
+                    native: e.native,
+                    key,
+                    token: None,
+                    use_body: false,
+                }, cx)
+            }
+        }
+        cx.notify();
+    }
+    pub(crate) fn route_composer(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.composer.feedback_form.is_some() { return true; }
+        let Some(c) = &self.composer.catalog else {
+            return self.composer.has_selection();
+        };
+        let expected_turn = c.control.expected_turn.clone();
+        let (connection, scope, revision) = (c.connection, c.scope, c.revision);
+        if matches!(self.composer.menu, Some(Menu::Confirm(_) | Menu::Diff(_) | Menu::Usage(_))) {
+            return true;
+        }
+        self.composer.close();
+        if text.trim_start().split_whitespace().next() == Some("/review")
+            && let Some(reason) = self.composer.catalog.as_ref().and_then(|c| c.entries.iter()
+                .find(|e| e.id == "codex-review")?.disabled.as_ref())
+        {
+            self.composer.feedback = Some(reason.clone());
+            cx.notify();
+            return true;
+        }
+        if let Some(token) = self
+            .composer
+            .selected
+            .as_ref()
+            .and_then(|ch| ch.token.as_ref())
+            && self.input.draft.read(cx).composer_token() != Some(Ok(token.clone()))
+        {
+            self.composer.feedback = Some(
+                self.strip_locale
+                    .text(
+                        "原文已改动，请删除或重新选择指令",
+                        "Text changed. Delete the command or select it again.",
+                    )
+                    .into(),
+            );
+            cx.notify();
+            return true;
+        }
+        match self.composer.plan(self.strip_locale, text) {
+            Ok(Plan::Open(key)) if matches!(key.id.as_str(), "local-export" | "dsh-archive") => self.open_export(key, cx),
+            Ok(Plan::Open(key)) if key.id == "local-diff" => self.open_diff(key, cx),
+            Ok(Plan::Text) if self.composer.rich && expected_turn.is_none() => {
+                let Some(d) = &self.input.authority else {
+                    return true;
+                };
+                let key = Key {
+                    connection,
+                    scope,
+                    revision,
+                    source: "owner".into(),
+                    id: "materials".into(),
+                    version: "1".into(),
+                };
+                self.bind(Submit {
+                    selected_skill_token: false,
+                    feedback: None,
+                    goal: None,
+                    op_id: sequence(),
+                    expected_turn: None,
+                    generation: d.generation.clone(),
+                    version: d.version,
+                    binding: Binding {
+                        key,
+                        token: None,
+                        args: 0..0,
+                        consume: 0..text.len(),
+                        follow_up: false,
+                    },
+                });
+            }
+            Ok(_) if self.composer.rich => {
+                self.composer.feedback = Some(
+                    self.strip_locale
+                        .text("请单独发送材料", "Send materials separately.")
+                        .into(),
+                )
+            }
+            Ok(Plan::Text) if expected_turn.is_some() => {
+                let Some(d) = &self.input.authority else {
+                    return true;
+                };
+                let key = Key {
+                    connection,
+                    scope,
+                    revision,
+                    source: "turn".into(),
+                    id: "steer".into(),
+                    version: "1".into(),
+                };
+                self.bind(Submit {
+                    selected_skill_token: false,
+                    feedback: None,
+                    goal: None,
+                    op_id: sequence(),
+                    expected_turn,
+                    generation: d.generation.clone(),
+                    version: d.version,
+                    binding: Binding {
+                        key,
+                        token: None,
+                        args: 0..text.len(),
+                        consume: 0..text.len(),
+                        follow_up: false,
+                    },
+                });
+            }
+            Ok(Plan::Text) => return false,
+            Err(msg) => self.composer.feedback = Some(msg.into()),
+            Ok(Plan::Open(k)) => {
+                self.open_setting(k, cx);
+            }
+            Ok(Plan::Bind(binding)) => {
+                let Some(d) = &self.input.authority else {
+                    return true;
+                };
+                let op = Submit {
+                    selected_skill_token: self.composer.selected.as_ref().is_some_and(|choice| {
+                        choice.key == binding.key && choice.token.is_some() && choice.token == binding.token
+                            && self.composer.lookup(&choice.key).is_some_and(|e| e.kind == Kind::Skill)
+                    }),
+                    feedback: None,
+                    goal: None,
+                    op_id: sequence(),
+                    expected_turn,
+                    generation: d.generation.clone(),
+                    version: d.version,
+                    binding,
+                };
+                if op.binding.key.is_goal() {
+                    self.open_goal(op, cx);
+                } else if op.binding.key.id == "dsh-feedback" {
+                    self.open_feedback(op, cx);
+                } else if op.binding.key.id == "codex-review" {
+                    self.open_review(op, cx);
+                } else if op.binding.key.source == "mcp" {
+                    if self.permission_idle() && !self.composer.rich {
+                        self.composer.activate(0);
+                        self.composer.menu = Some(Menu::Confirm(op));
+                    } else {
+                        self.composer.feedback = Some(self.strip_locale.text(
+                            "请在会话空闲时单独请求 MCP 提示词", "Request the MCP prompt on its own when idle."
+                        ).into());
+                    }
+                } else if op.binding.key.id == "claude-plugins" {
+                    self.confirm_plugin_reload(op);
+                } else if op.binding.key.id == "acp-usage" {
+                    self.query_usage(op);
+                } else if op.binding.key.id == "acp-plan" {
+                    if self.permission_idle() && !self.composer.rich {
+                        self.composer.activate(0);
+                        self.composer.menu = Some(Menu::Confirm(op));
+                    } else {
+                        self.composer.feedback = Some(self.strip_locale.text(
+                            "请等本轮结束并移除附件后再发送计划任务",
+                            "Finish this turn and remove attachments before sending a plan task."
+                        ).into());
+                    }
+                } else if op.changes_policy() {
+                    self.confirm_policy(op);
+                } else if op.binding.follow_up {
+                    self.composer.activate(2);
+                    self.composer.menu = Some(Menu::Confirm(op))
+                } else {
+                    self.bind(op)
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+    pub(super) fn confirm_plugin_reload(&mut self, op: Submit) {
+        if !self.permission_idle() {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请等当前任务结束后再加载插件", "Wait for this task to finish before reloading plugins."
+            ).into());
+        } else if self.composer.rich && op.binding.token.is_some() {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请从加号菜单重新加载插件，保留附件", "Reload plugins from + to keep attachments."
+            ).into());
+        } else {
+            self.composer.feedback = None;
+            self.composer.activate(0);
+            self.composer.menu = Some(Menu::Confirm(op));
+        }
+    }
+    fn query_usage(&mut self, op: Submit) {
+        if !self.permission_idle() {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请等当前任务结束再查看用量", "Wait for this task to finish before checking usage."
+            ).into());
+        } else if self.composer.rich && op.binding.token.is_some() {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请从加号菜单查看用量，附件会保留", "Open Session usage from + to keep your attachments."
+            ).into());
+        } else {
+            self.bind(op)
+        }
+    }
+
+    fn confirm_policy(&mut self, op: Submit) {
+        if !self.permission_idle() {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请等当前任务结束再切换模式", "Wait for this task to finish before switching modes."
+            ).into());
+        } else if op.binding.key.id == "session-plan" && self.composer.rich {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请先移除附件再切换计划模式", "Remove the attachments before changing plan mode."
+            ).into());
+        } else {
+            self.composer.activate(0);
+            self.composer.menu = Some(Menu::Confirm(op));
+        }
+    }
+
+    fn open_review(&mut self, op: Submit, cx: &mut Context<Self>) {
+        if !self.permission_idle() || self.composer.rich {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请等本轮结束并移除附件后再审查", "Finish this turn and remove attachments before reviewing."
+            ).into());
+        } else if op.binding.review_target(&self.input.draft.read(cx).text).is_none() {
+            self.composer.feedback = Some(self.strip_locale.text(
+                "请用 /review、/review --base 分支、/review --commit 提交号，或在同一行写审查要求",
+                "Use /review, /review --base branch, /review --commit SHA, or give one line of review instructions."
+            ).into());
+        } else {
+            self.composer.feedback = None;
+            self.composer.activate(0);
+            self.composer.menu = Some(Menu::Confirm(op));
+        }
+        cx.notify();
+    }
+    fn bind_setting(&mut self, key: Key) {
+        if let Some(op) = self.setting_op(key) { self.bind(op); }
+    }
+    pub(super) fn setting_op(&self, key: Key) -> Option<Submit> {
+        let d = self.input.authority.as_ref()?;
+        Some(Submit {
+            selected_skill_token: false,
+            feedback: None,
+            goal: None,
+            op_id: sequence(),
+            generation: d.generation.clone(),
+            version: d.version,
+            expected_turn: None,
+            binding: Binding {
+                key,
+                token: None,
+                args: 0..0,
+                consume: 0..0,
+                follow_up: false,
+            },
+        })
+    }
+
+    pub(in crate::conversation_view) fn observe_setting_turn(
+        &mut self,
+        envelope: &matou_native_runtime::conversation::EventEnvelope,
+    ) {
+        use matou_native_runtime::conversation::ConversationEvent;
+        if envelope.meta.provider == ProviderId::Claude {
+            match &envelope.event {
+                ConversationEvent::TurnStarted { turn_id } => self.composer.claude_turn = Some(turn_id.clone()),
+                ConversationEvent::Ready => self.composer.claude_turn = None,
+                ConversationEvent::TurnEnded { turn_id, .. }
+                    if self.composer.claude_turn.as_ref() == Some(turn_id) =>
+                {
+                    self.composer.claude_turn = None;
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = &mut self.composer.next_setting else { return };
+        match &envelope.event {
+            ConversationEvent::TurnEnded { turn_id, .. }
+                if matches!(envelope.meta.provider, ProviderId::Codex | ProviderId::Claude)
+                    && self.composer.catalog.as_ref().is_some_and(|c| c.provider == envelope.meta.provider)
+                    && *turn_id == next.turn =>
+            {
+                next.ended_at_revision = self.composer.catalog.as_ref().map(|c| c.revision);
+            }
+            ConversationEvent::Ready | ConversationEvent::TurnStarted { .. } => {
+                self.cancel_next_setting();
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel_next_setting(&mut self) {
+        self.composer.next_setting = None;
+        self.composer.feedback = Some(self.strip_locale.text(
+            "会话或模型选项已变化，未应用下轮设置",
+            "Session or model options changed. Next-turn setting discarded.",
+        ).into());
+    }
+
+    // An approval can temporarily hide the turn ID. Only the matching
+    // TurnEnded plus an idle catalog may release a queued choice.
+    pub(in crate::conversation_view) fn reconcile_next_setting(&mut self) {
+        let Some(c) = &self.composer.catalog else { return };
+        if c.provider == ProviderId::Claude
+            && matches!(self.engine, EngineState::Ready { waiting: false, .. })
+            && self.composer.feedback.as_deref() == Some(self.request_first_hint())
+        {
+            self.composer.feedback = None;
+        }
+        let Some(next) = &self.composer.next_setting else { return };
+        let mut key = next.key.clone();
+        key.revision = c.revision;
+        if !matches!(c.provider, ProviderId::Codex | ProviderId::Claude)
+            || self.input.authority.as_ref().is_none_or(|d| d.generation != next.generation)
+            || self.composer.lookup(&key).is_none()
+            || c.control.expected_turn.as_ref().is_some_and(|turn| turn != &next.turn)
+        {
+            self.cancel_next_setting();
+            return;
+        }
+        if c.control.expected_turn.is_some()
+            || (c.provider == ProviderId::Claude && !matches!(self.engine, EngineState::Ready { idle: true, .. }))
+            || !matches!(self.engine, EngineState::Ready { root_running: false, waiting: false, .. })
+        {
+            return;
+        }
+        // The idle state can arrive before its catalog, especially after
+        // approval hid expected_turn. Never bind a pre-refresh Claude grant.
+        if c.provider == ProviderId::Claude && next.ended_at_revision == Some(c.revision) {
+            return;
+        }
+        if next.ended_at_revision.is_none() || !self.composer_can_send() {
+            self.cancel_next_setting();
+            return;
+        }
+        let next = self.composer.next_setting.take().unwrap();
+        self.bind_setting(key);
+        if let Some(op) = &self.composer.pending {
+            self.composer.applying_setting = Some((op.op_id, next.label));
+        }
+    }
+
+    pub(super) fn bind(&mut self, op: Submit) {
+        if self
+            .composer
+            .unconfirmed
+            .iter()
+            .any(|old| old.blocks_retry(&op))
+        {
+            self.composer.feedback = Some(
+                self.strip_locale
+                    .text(
+                        "上次操作尚未确认，请核对会话",
+                        "Previous operation unconfirmed. Check the conversation.",
+                    )
+                    .into(),
+            );
+            return;
+        }
+        if self
+            .composer
+            .dispatch(self.strip_locale, ComposerRequest::Submit(op.clone()))
+        {
+            self.composer.pending = Some(op)
+        }
+    }
+    pub(super) fn confirm_tail(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(Menu::Confirm(mut op)) = self.composer.menu.take() else {
+            return;
+        };
+        if self.composer.lookup(&op.binding.key).is_none() {
+            cx.notify();
+            return;
+        }
+        if op.binding.key.id == "dsh-archive" {
+            if i == 1 { self.choose_archive_path(op, cx); }
+            cx.notify();
+            return;
+        }
+        if op.binding.key.id == "local-export" {
+            if i == 1 {
+                self.save_export(op, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if op.binding.key.is_goal() {
+            self.choose_goal(op, i, cx);
+            cx.notify();
+            return;
+        }
+        if i < 2
+            && self.composer_can_send()
+            && self.input.authority.as_ref().is_some_and(|d| {
+                d.generation == op.generation
+                    && d.version == op.version
+                    && d.text == self.input.draft.read(cx).text
+            })
+        {
+            if op.binding.key.id == "codex-review" {
+                if i == 1 && self.permission_idle() && !self.composer.rich
+                    && op.binding.review_target(&self.input.draft.read(cx).text).is_some()
+                {
+                    self.bind(op);
+                }
+                cx.notify();
+                return;
+            }
+            if op.binding.key.source == "mcp" {
+                if i == 1 && self.permission_idle() && !self.composer.rich
+                    && self.composer.lookup(&op.binding.key).is_some_and(|e|
+                        e.id == "claude-skill" && matou_native_runtime::protocol::claude_mcp_prompt(&e.native).is_some())
+                {
+                    self.bind(op);
+                }
+                cx.notify();
+                return;
+            }
+            if op.binding.key.id == "claude-plugins" {
+                if i == 1 && self.permission_idle()
+                    && (op.binding.token.is_none() || !self.composer.rich)
+                    && op.binding.valid_standalone(&self.input.draft.read(cx).text)
+                {
+                    self.bind(op);
+                }
+                cx.notify();
+                return;
+            }
+            if op.changes_policy() || op.binding.key.id == "acp-plan" {
+                if i == 1 && self.permission_idle() && self.composer.lookup(&op.binding.key).is_some()
+                    && (op.binding.key.id != "acp-plan" || !self.composer.rich)
+                {
+                    self.bind(op);
+                }
+                cx.notify();
+                return;
+            }
+            if i == 0 {
+                op.binding.consume.end = op.binding.args.end
+            } else {
+                op.binding.follow_up = false;
+                op.binding.args = 0..0
+            }
+            self.bind(op);
+        }
+        cx.notify();
+    }
+    /// Callback only for the exact operation the owner has bound. Never resubmit a newer draft.
+    pub fn composer_bound(&mut self, op_id: u64, accepted: bool, cx: &mut Context<Self>) {
+        if self
+            .composer
+            .pending
+            .as_ref()
+            .is_none_or(|p| p.op_id != op_id)
+        {
+            return;
+        }
+        let op = self.composer.pending.take().unwrap();
+        if accepted
+            && self.can_submit_operation(Some(&op))
+            && (self.composer.lookup(&op.binding.key).is_some()
+                || matches!(op.binding.key.id.as_str(), "steer" | "materials")
+                    && self.composer.catalog.as_ref().is_some_and(|c| {
+                        c.scope == op.binding.key.scope
+                            && c.revision == op.binding.key.revision
+                            && c.connection == op.binding.key.connection
+                    }))
+            && self
+                .input
+                .authority
+                .as_ref()
+                .is_some_and(|d| d.generation == op.generation && d.version == op.version)
+            && self
+                .composer
+                .catalog
+                .as_ref()
+                .is_some_and(|c| op.pauses_goal() || c.control.expected_turn == op.expected_turn)
+        {
+            crate::conversation_input::submit(self, Some(op), cx);
+        } else {
+            self.composer.feedback = Some(
+                self.strip_locale
+                    .text(
+                        "操作未提交，草稿已保留",
+                        "Action not submitted. Draft kept.",
+                    )
+                    .into(),
+            )
+        }
+        cx.notify();
+    }
+    /// Sent once by the integration layer after a correlated business result.
+    /// The owner alone supplies the resulting text through the normal draft event.
+    pub fn composer_result(
+        &mut self,
+        op_id: u64,
+        applied: bool,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer.submitted.as_ref().is_none_or(|op| {
+            op.op_id != op_id
+                || self.composer.catalog.as_ref().is_none_or(|c| {
+                    c.connection != op.binding.key.connection || c.scope != op.binding.key.scope
+                })
+        }) {
+            return;
+        }
+        let op = self.composer.submitted.take().unwrap();
+        if applied && op.binding.key.id == "dsh-feedback"
+            && let Some(form) = &mut self.composer.feedback_form
+            && form.op.op_id == op_id
+        {
+            form.finished = true;
+        }
+        if self.composer.applying_setting.as_ref().is_some_and(|(id, _)| *id == op_id) {
+            self.composer.applying_setting = None;
+        }
+        if applied
+            && self
+                .composer
+                .selected
+                .as_ref()
+                .is_some_and(|ch| ch.key == op.binding.key)
+        {
+            self.composer.selected = None;
+            crate::conversation_input::sync_editor(self, cx);
+        }
+        if !applied && op.binding.key.source == "mcp" { self.composer.refresh_prompt_choice(); }
+        self.composer.feedback = Some(message);
+        cx.notify();
+    }
+    pub(crate) fn composer_submitted(&mut self, bound: Option<Submit>) {
+        self.composer.close();
+        if let Some(op) = bound {
+            let compact = op.binding.key.id == "compact";
+            self.composer.submitted = Some(op);
+            self.composer.feedback = (!compact).then(|| {
+                self.strip_locale.text("已提交，等待结果", "Submitted. Waiting for the result.").into()
+            });
+        }
+    }
+    pub(crate) fn composer_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer.menu.is_none() {
+            return false;
+        }
+        if self.input.composing(cx)
+            || self.composer.menu.as_ref().and_then(Menu::search).is_some_and(|e| e.read(cx).composing())
+        {
+            return false;
+        }
+        if matches!(self.composer.menu, Some(Menu::Diff(_))) {
+            return self.diff_key(e, w, cx);
+        }
+        if matches!(self.composer.menu, Some(Menu::Usage(_))) {
+            self.composer.close();
+            cx.notify();
+            if matches!(e.keystroke.key.as_str(), "escape" | "enter" | "tab") {
+                w.prevent_default();
+                cx.stop_propagation();
+                return true;
+            }
+            return false;
+        }
+        if self.composer.menu.as_ref().is_some_and(Menu::is_model)
+            && self.model_navigation(e, w, cx) {
+            return true;
+        }
+        if e.keystroke.modifiers.shift {
+            if e.keystroke.key == "enter" {
+                self.composer.close()
+            }
+            return false;
+        }
+        let key = e.keystroke.key.as_str();
+        if self.composer.search.is_some() && !e.keystroke.modifiers.control
+            && !e.keystroke.modifiers.alt && !e.keystroke.modifiers.platform
+        {
+            let back = matches!(key, "left" | "escape") && !self.composer.folders.is_empty();
+            let enter = key == "right" && self.composer.results.get(self.composer.active)
+                .is_some_and(|e| e.kind == Kind::Directory);
+            if back || enter {
+                w.prevent_default();
+                cx.stop_propagation();
+                if !e.is_held {
+                    let folder = enter.then(|| self.composer.row_key(self.composer.active));
+                    self.browse_folder(folder.as_ref(), cx);
+                }
+                return true;
+            }
+        }
+        if !matches!(key, "up" | "down" | "enter" | "tab" | "escape") {
+            return false;
+        }
+        w.prevent_default();
+        cx.stop_propagation();
+        if e.is_held && !matches!(key, "up" | "down") {
+            return true;
+        }
+        let text = &self.input.draft.read(cx).text;
+        let rows = self.composer.rows(text, cx);
+        let confirm = matches!(self.composer.menu, Some(Menu::Confirm(_)));
+        let len = if let Some(Menu::Confirm(op)) = &self.composer.menu && self.composer.lookup(&op.binding.key).is_none() {
+            1
+        } else if let Some(Menu::Confirm(op)) = &self.composer.menu && op.binding.key.is_goal() {
+            self.goal_panel(op, &text).buttons.len()
+        } else if matches!(&self.composer.menu, Some(Menu::Confirm(op)) if op.changes_policy()
+            || matches!(op.binding.key.id.as_str(), "acp-plan" | "codex-review" | "local-export" | "dsh-archive")) {
+            2
+        } else if confirm {
+            3
+        } else {
+            rows.len() + usize::from(self.composer.all_skills())
+        };
+        let i = self.composer.active;
+        match key {
+            "enter" if rows.is_empty() && matches!(&self.composer.menu, Some(Menu::Token(r)) if text.get(r.clone()).is_some_and(|w| w.starts_with('$')))
+                && self.composer.skill_status() == Status::Failed => {
+                if let (Some(c), Some((sequence,_))) = (&self.composer.catalog, &self.composer.discovery) {
+                    self.composer.dispatch(self.strip_locale, ComposerRequest::RetryDiscovery {scope:c.scope,sequence:*sequence});
+                }
+            }
+            "escape" if matches!(self.composer.menu, Some(Menu::Skills(_))) => self.browse(w, cx),
+            "escape" => self.composer.close(),
+            "enter" | "tab" if i == rows.len() && self.composer.all_skills() => {
+                self.open_skills(w, cx)
+            }
+            "up" | "down" if len > 0 => {
+                let next = match (i, key) {
+                    (Composer::RESELECT, "down") => 0,
+                    (Composer::RESELECT, _) => len - 1,
+                    (_, "down") => (i + 1) % len,
+                    _ => (i + len - 1) % len,
+                };
+                self.composer.activate(next);
+                self.composer.navigated = true;
+            }
+            "enter" | "tab" if i == Composer::RESELECT => {
+                self.composer.feedback = Some(self.strip_locale
+                    .text("原操作已失效，请重新选择", "Operation expired. Select again.").into());
+            }
+            "tab" if confirm => self.composer.activate((i + 1) % len),
+            "enter" if confirm => self.confirm_tail(i, cx),
+            "enter" | "tab" if i < rows.len() && matches!(self.composer.menu, Some(Menu::Models)) => {
+                self.open_model_list(i, w, cx);
+            }
+            "enter" | "tab" if i < rows.len() && self.composer.menu.as_ref().is_some_and(Menu::is_model) => {
+                self.choose(self.composer.row_key(rows[i]), false, w, cx);
+            }
+            "enter" | "tab" if i < rows.len() => {
+                let selected = self.composer.entry(rows[i]);
+                let ambiguous = rows
+                    .iter()
+                    .filter(|&&row| {
+                        let other = self.composer.entry(row);
+                        other.native == selected.native
+                            && (other.kind == Kind::Skill) == (selected.kind == Kind::Skill)
+                    })
+                    .count()
+                    > 1;
+                if let Some(reason) = &selected.disabled {
+                    self.composer.feedback = Some(reason.clone());
+                } else if !self.composer.navigated && ambiguous {
+                    self.composer.feedback = Some(
+                        self.strip_locale
+                            .text("请选择具体来源", "Choose a source")
+                            .into(),
+                    );
+                } else if key == "enter"
+                    && !self.composer.navigated
+                    && self.composer.search.is_none()
+                    && let Some(Menu::Token(r)) = &self.composer.menu
+                    && let Some(q) = text.get(r.start + 1..r.end)
+                    && !q.is_empty()
+                    && !self.composer.entry(rows[i]).matches(q)
+                {
+                    self.composer.feedback = Some(
+                        self.strip_locale
+                            .text(
+                                "请用方向键或 Tab 确认候选",
+                                "Use the arrow keys or Tab to confirm a match.",
+                            )
+                            .into(),
+                    );
+                } else {
+                    self.choose(self.composer.row_key(rows[i]), key == "tab", w, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+        true
+    }
+}
+
+impl ConversationView {
+    pub(crate) fn receive_composer(
+        &mut self,
+        event: matou_native_runtime::protocol::ComposerUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        use matou_native_runtime::protocol::{ComposerUpdate, OperationOutcome};
+        let locale = self.strip_locale;
+        match event {
+            ComposerUpdate::Archive { scope, request_id, staged } => {
+                self.complete_archive(scope, request_id, staged, cx);
+            }
+            ComposerUpdate::Diff { scope, request_id, changes } => {
+                if self.composer.menu == Some(Menu::Diff(request_id))
+                    && self.composer.catalog.as_ref().is_some_and(|c| c.scope == scope)
+                    && self.composer.diff.is_none() {
+                    self.composer.diff = Some(diff::Preview::new(changes, locale));
+                    cx.notify();
+                }
+            }
+            ComposerUpdate::SentImages { scope, images } => {
+                if self.composer.catalog.as_ref().is_some_and(|c| c.scope == scope) {
+                    self.composer.sent_images.bind(images);
+                    cx.notify();
+                }
+            }
+            ComposerUpdate::Discovery { scope, sequence, snapshot } => {
+                if self.composer.catalog.as_ref().is_some_and(|c| c.scope == scope)
+                    && self.composer.discovery.as_ref().is_none_or(|(seq,_)| *seq < sequence) {
+                    self.composer.discovery = Some((sequence, snapshot));
+                    self.composer.refresh_discovery(locale, &self.input.draft.read(cx).text, cx);
+                    cx.notify();
+                }
+            }
+            ComposerUpdate::Catalog {
+                provider,
+                scope,
+                revision,
+                compact,
+                steer,
+                interrupt,
+                models,
+                reasoning,
+                permission,
+                codex_approval_change,
+                codex_plan_change,
+                review_scope,
+                codex_goal,
+                references,
+                files,
+                turn,
+            } => {
+                if self.provider.map(|p| p.id()) != Some(provider) || self.composer.request.is_none()
+                    || self.composer.catalog.as_ref().is_some_and(|old| old.revision >= revision) {
+                    return;
+                }
+                let change = permission.filter(|_| provider != ProviderId::Codex || codex_approval_change)
+                    .and_then(|fact| fact.plan_change(provider));
+                let codex_plan = permission.filter(|_| provider == ProviderId::Codex).and_then(|p| p.planning());
+                let (permission, permission_detail) = permission
+                    .filter(|_| matches!(self.engine, EngineState::Ready { .. }))
+                    .and_then(|fact| {
+                        if provider == ProviderId::Codex && let Some((source, _)) = change {
+                            let policy = if source == "on-request" { locale.text("按需审批", "On request") }
+                                else { locale.text("不受信任命令需审批", "Untrusted commands") };
+                            let sandbox = if codex_plan == Some(true) {
+                                locale.text("计划 · 只读", "Plan · Read only")
+                            } else { locale.text("只读沙箱", "Read-only sandbox") };
+                            let label = format!("{sandbox} · {policy}");
+                            return Some((label, locale.text("审批人：你。只读不代表操作没有副作用。",
+                                "Reviewer: you. Read-only does not rule out side effects.").into()));
+                        }
+                        permission_labels(provider, fact, locale)
+                    })
+                    .map(|(label, description)| {
+                        let mut detail = format!("{label} · {description}");
+                        if change.is_none() {
+                            detail.push_str(if provider == ProviderId::Codex {
+                                locale.text("\n无法在此确认切换后的权限。", "\nPermission changes cannot be verified here.")
+                            } else {
+                                locale.text(" 无法在此切换。", " Switching is unavailable here.")
+                            });
+                        }
+                        (label, detail)
+                    })
+                    .unzip();
+                let mut entries = if compact {
+                    vec![Entry {
+                        id: "compact".into(),
+                        source: match provider {
+                            ProviderId::Dsh => "dsh/compact",
+                            ProviderId::Claude => "claude/compact",
+                            _ => "thread/compact/start",
+                        }.into(),
+                        version: "1".into(),
+                        label: locale.text("压缩上下文", "Compact context").into(),
+                        native: "compact".into(),
+                        aliases: vec![],
+                        detail: if provider == ProviderId::Claude {
+                            locale.text("指令后可写摘要重点", "Optional summary instructions")
+                        } else {
+                            locale.text("仅当前会话，不接受参数", "This session, no arguments")
+                        }.into(),
+                        kind: Kind::Command(if provider == ProviderId::Claude { Args::Optional } else { Args::None }),
+                        disabled: None,
+                        exact_only: false,
+                    }]
+                } else {
+                    vec![]
+                };
+                let codex_goal = codex_goal.filter(|g| provider == ProviderId::Codex && g.token_goal()
+                    && !g.ticket.is_empty() && codex_approval_change && permission.is_some());
+                if let Some(view) = &codex_goal {
+                    entries.push(Entry {
+                        id: "codex-goal".into(), native: "goal".into(), source: "thread/goal".into(),
+                        label: locale.text("目标", "Goal").into(), version: view.ticket.clone(), aliases: vec![],
+                        detail: goal::summary(view, locale), kind: Kind::Command(Args::Optional),
+                        disabled: None, exact_only: false,
+                    });
+                }
+                if codex_plan_change && change.is_some() && permission.is_some()
+                    && let Some(active) = codex_plan
+                {
+                    entries.push(Entry::plan(active, "codex-plan".into(), locale));
+                }
+                if let Some(access) = review_scope.filter(|_| provider == ProviderId::Codex) {
+                    use matou_native_runtime::protocol::ReviewAccess;
+                    let (scope, disabled) = match access {
+                        ReviewAccess::Ready(scope) => (scope, None),
+                        ReviewAccess::SandboxUnavailable => (String::new(), Some(locale.text(
+                            "请先在 Codex 中完成 Windows 沙箱设置，再重连",
+                            "Finish Windows sandbox setup in Codex, then reconnect."
+                        ).to_owned())),
+                    };
+                    entries.push(Entry {
+                        id: "codex-review".into(),
+                        source: "review/start".into(),
+                        version: scope,
+                        label: locale.text("审查代码", "Review code").into(),
+                        native: "review".into(),
+                        aliases: vec![],
+                        detail: disabled.clone().unwrap_or_else(|| locale.text(
+                            "当前改动、--base、--commit 或审查要求",
+                            "Changes, --base, --commit or instructions").into()),
+                        kind: Kind::Command(Args::Optional),
+                        disabled,
+                        exact_only: false,
+                    });
+                }
+                let reasoning = reasoning.filter(|r| {
+                    r.option == "effort"
+                        && models.is_some()
+                        && (r.current.is_empty() || r.values.contains(&r.current))
+                });
+                let confirmed_model = models.as_ref().map(|m| m.current.clone());
+                let confirmed_effort = reasoning.as_ref().filter(|r| !r.current.is_empty()).map(|r| r.current.clone());
+                let unset = reasoning.as_ref().is_some_and(|r| r.current.is_empty());
+                let current = models.as_ref().map(|m| match &reasoning {
+                    Some(r) if !unset => format!("{} · {}", m.current, r.current),
+                    _ => m.current.clone(),
+                });
+                if let (Some((source, target)), Some(current)) = (change, &permission) {
+                    let next = match target {
+                        "plan" => locale.text("计划模式", "Plan mode"),
+                        "read-only" => locale.text("只读", "Read only"),
+                        "workspace-write" => locale.text("工作区可写", "Workspace write"),
+                        "on-request" => locale.text("按需审批", "Approval on request"),
+                        "untrusted" => locale.text("不受信任的命令需审批", "Untrusted commands require approval"),
+                        _ => locale.text("默认审批", "Default"),
+                    };
+                    let label = locale.text("权限", "Permissions");
+                    entries.push(Entry {
+                        id: "permission".into(), source: source.into(), version: source.into(),
+                        label: label.into(), native: "permission".into(), aliases: vec![],
+                        detail: current.clone(), kind: Kind::Permission, disabled: None, exact_only: false,
+                    });
+                    entries.push(Entry {
+                        id: "permission-value".into(), source: source.into(), version: target.into(),
+                        label: next.into(), native: next.into(), aliases: vec![],
+                        detail: locale.text("仅当前会话", "This session only").into(),
+                        kind: Kind::Permission, disabled: None, exact_only: false,
+                    });
+                }
+                if let Some(m) = models {
+                    entries.push(Entry {
+                        id: "model".into(),
+                        source: m.source.clone(),
+                        version: m.option.clone(),
+                        label: locale.text("模型", "Model").into(),
+                        native: "model".into(),
+                        aliases: vec![],
+                        detail: if unset {
+                            format!("{} · {}", m.current, locale.text("未指定", "Not set"))
+                        } else {
+                            current.clone().unwrap_or_default()
+                        },
+                        kind: Kind::Model,
+                        disabled: None,
+                        exact_only: false,
+                    });
+                    for value in m.values {
+                        let current = value == m.current;
+                        entries.push(Entry {
+                            id: "model-value".into(),
+                            source: m.source.clone(),
+                            version: value.clone(),
+                            label: value.clone(),
+                            native: value,
+                            aliases: vec![],
+                            detail: locale.text("仅当前会话", "This session only").into(),
+                            kind: Kind::Model,
+                            disabled: current
+                                .then(|| locale.text("当前模型", "Current model").into()),
+                            exact_only: false,
+                        });
+                    }
+                }
+                if let Some(r) = reasoning {
+                    for value in r.values.into_iter().filter(|v| !v.is_empty()) {
+                        let selected = value == r.current;
+                        let title = locale.text("推理等级", "Effort");
+                        entries.push(Entry {
+                            id: "effort-value".into(),
+                            source: r.source.clone(),
+                            version: value.clone(),
+                            label: format!("{title} · {value}"),
+                            native: value,
+                            aliases: vec![],
+                            detail: locale
+                                .text("当前模型 · 下轮", "Current model · Next turn")
+                                .into(),
+                            kind: Kind::Model,
+                            disabled: selected
+                                .then(|| locale.text("当前档位", "Current level").into()),
+                            exact_only: false,
+                        });
+                    }
+                }
+                if files {
+                    entries.push(Entry {
+                        id: "file".into(),
+                        source: "owner".into(),
+                        version: "1".into(),
+                        label: locale.text("添加项目图片", "Add project images").into(),
+                        native: "file".into(),
+                        aliases: vec![],
+                        detail: locale.text("最多 4 张，共 768 KiB", "Up to 4, 768 KiB total").into(),
+                        kind: Kind::File,
+                        disabled: None,
+                        exact_only: false,
+                    });
+                }
+                if references {
+                    entries.push(Entry {
+                        id: "project-file".into(),
+                        source: "owner".into(),
+                        version: "1".into(),
+                        label: locale.text("引用项目文件", "Reference project files").into(),
+                        native: "project-file".into(),
+                        aliases: vec![],
+                        detail: locale.text("仅发送路径", "Paths only").into(),
+                        kind: Kind::File,
+                        disabled: None,
+                        exact_only: false,
+                    });
+                }
+                let label = locale.text("复制上一条回复", "Copy last reply");
+                entries.push(Entry {
+                    id: "local-copy".into(),
+                    source: locale.text("本卡", "This card").into(),
+                    version: String::new(),
+                    label: label.into(), native: label.into(),
+                    aliases: vec!["复制上一条回复".into(), "copy last reply".into()],
+                    detail: locale.text("仅助手正文", "Assistant text only").into(),
+                    kind: Kind::CopyReply, disabled: Some(String::new()), exact_only: false,
+                });
+                entries.push(Entry {
+                    id: "local-export".into(),
+                    source: locale.text("本卡", "This card").into(),
+                    version: "1".into(),
+                    label: locale.text("导出对话", "Export chat").into(),
+                    native: if provider == ProviderId::Dsh { locale.text("导出对话", "Export chat") } else { "export" }.into(),
+                    aliases: vec!["导出".into(), "导出对话".into()],
+                    detail: "Markdown".into(),
+                    kind: Kind::Export, disabled: None, exact_only: false,
+                });
+                entries.push(Entry {
+                    id: "local-diff".into(),
+                    source: locale.text("本卡", "This card").into(),
+                    version: "1".into(),
+                    label: locale.text("查看 Git 差异", "View Git diff").into(), native: "diff".into(),
+                    aliases: vec!["差异".into(), "查看改动".into()],
+                    detail: locale.text("仅已跟踪文件", "Tracked files").into(),
+                    kind: Kind::Diff, disabled: None, exact_only: false,
+                });
+                self.install_composer(
+                    ComposerSnapshot {
+                        connection: self.composer.connection,
+                        provider,
+                        scope,
+                        revision,
+                        status: Status::Ready,
+                        entries,
+                        dollar: provider == ProviderId::Codex,
+                        references,
+                        control: ControlState {
+                            model: current,
+                            confirmed_model,
+                            confirmed_effort,
+                            permission,
+                            permission_detail,
+                            codex_planning: codex_plan == Some(true),
+                            codex_goal,
+                            can_stop: interrupt,
+                            blocked: (turn.is_some() && !steer).then(|| {
+                                locale
+                                    .text("当前轮不支持指导", "Guidance unavailable for this turn.")
+                                    .into()
+                            }),
+                            expected_turn: turn,
+                            ..Default::default()
+                        },
+                    },
+                    cx,
+                );
+                self.composer.project_discovery(locale);
+                self.refresh_local_actions();
+            }
+            ComposerUpdate::References(search, results, coverage) => {
+                let entries = results
+                    .into_iter()
+                    .filter(|r| !search.other && r.source == "path")
+                    .map(|r| Entry {
+                        id: r.id,
+                        version: search.seq.to_string(),
+                        label: r.label.clone(),
+                        native: r.label,
+                        source: r.source,
+                        aliases: vec![],
+                        detail: String::new(),
+                        kind: if r.directory { Kind::Directory } else { Kind::Reference },
+                        disabled: None,
+                        exact_only: false,
+                    })
+                    .collect();
+                self.composer_results(search, Status::Ready, entries, coverage, cx);
+            }
+            ComposerUpdate::MaterialRejected { scope, request_id } => {
+                if self
+                    .composer
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.scope == scope)
+                    && self.composer.material_pending == Some(request_id)
+                {
+                    self.composer.material_pending = None;
+                    let file_preview = self.composer.file_preview.take().filter(|(id, _)| *id == request_id);
+                    if file_preview.is_some() {
+                        self.composer.thumbnails.pending.clear();
+                        self.composer.file_retry = Some(request_id);
+                    }
+                    if self.composer.material_wait || self.composer.rich {
+                        self.material_recovery(cx)
+                    }
+                    self.composer.feedback = Some(if matches!(file_preview, Some((_, true))) {
+                        locale.text(
+                            "引用未加入，请重新选择项目内可访问的文件",
+                            "References not added. Choose accessible files in this project.",
+                        ).into()
+                    } else {
+                        locale
+                            .text(
+                                "材料请求已失效，草稿已保留",
+                                "Materials request expired. Draft kept.",
+                            )
+                            .into()
+                    });
+                    cx.notify()
+                }
+            }
+            ComposerUpdate::Materials(view) => self.receive_materials(view, cx),
+            ComposerUpdate::Stopped { op_id, outcome } => {
+                if self.composer.stop_id != Some(op_id) {
+                    return;
+                }
+                self.composer.stop_id = None;
+                self.input.sync_engine(self.engine);
+                self.composer.feedback = Some(
+                    match outcome {
+                        OperationOutcome::Usage(_) | OperationOutcome::McpMissingArguments(_)
+                        | OperationOutcome::Mismatch | OperationOutcome::Applied | OperationOutcome::NoHistory
+                        | OperationOutcome::CompactionInterrupted | OperationOutcome::CompactedTaskUnknown => return,
+                        OperationOutcome::Accepted => locale.text("当前轮已结束", "Turn ended."),
+                        OperationOutcome::Unknown => locale.text(
+                            "未确认停止，请核对会话",
+                            "Stop unconfirmed. Check the conversation.",
+                        ),
+                        OperationOutcome::Rejected => locale.text(
+                            "未停止，当前轮或待答已变化",
+                            "Stop rejected. Check the current turn and requests.",
+                        ),
+                    }
+                    .into(),
+                );
+                cx.notify();
+            }
+            ComposerUpdate::Bound { op_id, accepted } => self.composer_bound(op_id, accepted, cx),
+            ComposerUpdate::Result { op_id, outcome } => {
+                if outcome == OperationOutcome::Accepted
+                    && let Some((id, view)) = self.composer.late_material
+                    && id == op_id
+                    && let Some(index) = self.composer.unconfirmed.iter().position(|op| {
+                        op.op_id == id
+                            && op.binding.key.id == "materials"
+                            && self
+                                .input
+                                .authority
+                                .as_ref()
+                                .is_some_and(|draft| draft.generation == op.generation)
+                            && self.composer.catalog.as_ref().is_some_and(|c| {
+                                c.connection == op.binding.key.connection
+                                    && c.scope == op.binding.key.scope
+                            })
+                    })
+                {
+                    self.composer.late_material = None;
+                    self.composer.unconfirmed.remove(index);
+                    if self.composer.material_view == view
+                        && self.composer.material_pending.is_none()
+                        && !self.composer.material_recover
+                        && !self.composer.rich
+                    {
+                        self.composer.material_wait = false;
+                        self.composer.tray = None;
+                        self.composer.thumbnails = Default::default();
+                    }
+                    if self.composer.submitted.is_none() {
+                        self.composer.feedback = Some(
+                            locale
+                                .text("上次材料已送达", "Previous materials delivered.")
+                                .into(),
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                let Some(original) = self.composer.submitted.as_ref().filter(|op| {
+                    op.op_id == op_id
+                        && self.composer.catalog.as_ref().is_some_and(|c| {
+                            c.connection == op.binding.key.connection
+                                && c.scope == op.binding.key.scope
+                        })
+                }) else {
+                    return;
+                };
+                if let OperationOutcome::Usage(usage) = outcome {
+                    if original.binding.key.id != "acp-usage" { return; }
+                    let summary = format!("{} {} tokens", locale.text("会话累计", "Session total"), usage.tokens);
+                    self.composer_result(op_id, true, summary, cx);
+                    if self.composer.menu.is_none() {
+                        self.composer.feedback = None;
+                        self.composer.menu = Some(Menu::Usage(usage));
+                    }
+                    return;
+                }
+                if let OperationOutcome::McpMissingArguments(n) = outcome {
+                    if original.binding.key.source != "mcp" { return; }
+                    let message = if locale == InterfaceLocale::Chinese {
+                        format!("还缺 {n} 个必填参数，请在指令后用空格分隔填写")
+                    } else if n == 1 {
+                        "Add the missing argument after the command.".to_owned()
+                    } else {
+                        format!("Add {n} missing arguments separated by spaces.")
+                    };
+                    self.composer_result(op_id, false, message, cx);
+                    return;
+                }
+                let setting = matches!(
+                    original.binding.key.id.as_str(),
+                    "model-value" | "effort-value" | "permission-value" | "session-plan"
+                );
+                if outcome == OperationOutcome::Applied
+                    && matches!(original.goal, Some(matou_native_runtime::protocol::GoalDecision::InlineEdit(_)))
+                {
+                    self.composer.goal_editor = None;
+                }
+                if let Some(op) = self.composer.submitted.as_ref()
+                    && op.op_id == op_id
+                    && (outcome == OperationOutcome::Unknown && op.binding.key.id != "claude-plugins"
+                        || (outcome == OperationOutcome::Accepted
+                            && op.binding.key.id == "compact"))
+                {
+                    if op.binding.key.id == "materials"
+                        && self.provider.is_some_and(|p| {
+                            p.id() == matou_native_runtime::conversation::ProviderId::Antigravity
+                        })
+                    {
+                        self.composer.late_material = Some((op_id, self.composer.material_view));
+                    }
+                    self.composer.unconfirmed.push(op.clone());
+                }
+                let material = self
+                    .composer
+                    .submitted
+                    .as_ref()
+                    .is_some_and(|op| op.op_id == op_id && op.binding.key.id == "materials");
+                let message = match outcome {
+                    OperationOutcome::Usage(_) | OperationOutcome::McpMissingArguments(_) => return,
+                    OperationOutcome::Accepted if original.binding.key.source == "mcp" =>
+                        locale.text("已将提示词交给模型", "MCP prompt sent to the model."),
+                    OperationOutcome::Rejected if original.binding.key.source == "mcp" && original.binding.args.is_empty() =>
+                        locale.text("未取得可用提示词，请检查服务或参数。草稿已保留", "No prompt received. Check the service or arguments. Draft kept."),
+                    OperationOutcome::Rejected if original.binding.key.source == "mcp" =>
+                        locale.text("未发送给模型，服务可能已收到参数。草稿已保留", "Not sent to the model. The server may have received arguments. Draft kept."),
+                    _ if original.binding.key.source == "mcp" =>
+                        locale.text("提示词送达未确认。请先核对会话，避免重复请求", "MCP delivery unconfirmed. Check the session before retrying."),
+                    OperationOutcome::Applied if original.binding.key.id == "claude-plugins" => {
+                        if self.composer.restored.as_ref().is_some_and(|s| s.source == "plugin") {
+                            locale.text("插件已加载，请重新确认技能", "Plugins reloaded. Confirm the skill again.")
+                        } else {
+                            locale.text("已重新加载当前会话的插件", "Session plugins reloaded.")
+                        }
+                    }
+                    OperationOutcome::Rejected if original.binding.key.id == "claude-plugins" =>
+                        locale.text("未加载，可能影响缓存或操作已失效", "Reload skipped. Cache impact or expired action."),
+                    _ if original.binding.key.id == "claude-plugins" =>
+                        locale.text("无法确认所有插件已加载，草稿已保留", "Plugin reload unconfirmed. Draft kept."),
+                    _ if original.binding.key.id == "acp-usage" => locale.text(
+                        "未能读取本次用量，草稿已保留", "Could not read session usage. Draft kept."),
+                    OperationOutcome::CompactedTaskUnknown => locale.text(
+                        "已压缩，任务送达未确认。文字已保留，请先核对会话",
+                        "Compacted. Task delivery unconfirmed. Check the conversation before retrying.",
+                    ),
+                    OperationOutcome::CompactionInterrupted => locale.text("已停止压缩，草稿已保留", "Compaction stopped. Draft kept."),
+                    OperationOutcome::NoHistory => locale.text("暂无可压缩的新内容，草稿已保留", "No new content to compact. Draft kept."),
+                    OperationOutcome::Applied if original.binding.key.id == "dsh-feedback" =>
+                        if original.binding.key.version.starts_with("local:") {
+                            locale.text("反馈已记录在本地", "Feedback recorded locally.")
+                        } else {
+                            locale.text("DSH 已记录反馈，未确认送达", "DSH recorded feedback. Delivery unconfirmed.")
+                        },
+                    OperationOutcome::Unknown if original.binding.key.id == "dsh-feedback" =>
+                        locale.text("反馈结果未确认，草稿已保留。请勿重复提交", "Feedback unconfirmed. Draft kept. Do not resubmit."),
+                    OperationOutcome::Applied if original.binding.key.id == "compact" && original.binding.follow_up =>
+                        locale.text("已压缩，后续任务已送达", "Compacted. Follow-up delivered."),
+                    OperationOutcome::Applied if original.binding.key.id == "compact" =>
+                        locale.text("当前会话已压缩", "Session history compacted."),
+                    OperationOutcome::Applied if original.goal.is_some() =>
+                        goal::feedback(original.goal.as_ref().unwrap().choice(), locale),
+                    OperationOutcome::Applied if original.binding.sends_plan_task() =>
+                        locale.text("已进入计划模式，任务已发送", "Plan mode on. Task sent."),
+                    OperationOutcome::Applied if original.binding.key.id == "session-plan" =>
+                        if original.binding.key.version == "plan-off" {
+                            locale.text("已退出计划模式，权限不变", "Plan mode off. Permissions unchanged.")
+                        } else {
+                            locale.text("已进入计划模式，权限不变", "Plan mode on. Permissions unchanged.")
+                        },
+                    OperationOutcome::Unknown if original.goal.is_some() =>
+                        locale.text("目标变更未确认，请先查看 /goal", "Goal change unconfirmed. Check /goal first."),
+                    OperationOutcome::Applied => locale.text(
+                        "本会话设置已生效，下轮使用",
+                        "Setting applied for this session’s next turn.",
+                    ),
+                    OperationOutcome::Mismatch => locale.text(
+                        "读回设置与选择不一致，请核对当前值",
+                        "The current setting differs from your selection.",
+                    ),
+                    OperationOutcome::Unknown if original.binding.sends_plan_task()
+                        || original.binding.key.id == "acp-plan" => locale.text(
+                        "计划任务未确认，草稿已保留。请先核对记录和权限，避免重复发送",
+                        "Plan task unconfirmed. Draft kept. Check history and permissions before retrying.",
+                    ),
+                    OperationOutcome::Unknown if original.changes_policy() => locale.text(
+                        "权限未确认，已暂停发送。请重试核验，草稿已保留",
+                        "Permission unconfirmed. Sending paused. Retry verification. Draft kept.",
+                    ),
+                    OperationOutcome::Unknown if setting => locale.text(
+                        "本会话设置未确认，请核对当前值",
+                        "Session setting unconfirmed. Check the current value.",
+                    ),
+                    OperationOutcome::Accepted if original.binding.key.id == "acp-plan" => {
+                        locale.text("计划任务已发送，会话模式不变", "Plan task sent. Session mode unchanged.")
+                    }
+                    OperationOutcome::Accepted if original.binding.key.id == "codex-review" => {
+                        locale.text("审查请求已受理", "Review request accepted.")
+                    }
+                    OperationOutcome::Accepted if original.binding.key.id == "acp-skill" => {
+                        locale.text("已请求读取所选技能", "Requested the selected skill file.")
+                    }
+                    OperationOutcome::Unknown if original.binding.key.id == "acp-skill" => {
+                        locale.text("未核实技能来源，草稿已保留，请先查看会话", "Skill source unconfirmed. Draft kept. Check the session.")
+                    }
+                    OperationOutcome::Accepted if matches!(original.binding.key.id.as_str(), "codex-skill" | "dsh-skill" | "claude-skill") => {
+                        locale.text("技能请求已受理", "Skill request accepted.")
+                    }
+                    OperationOutcome::Accepted if material => {
+                        self.composer.material_wait = false;
+                        self.composer.rich = false;
+                        self.composer.tray = None;
+                        self.composer.sent_images.accept(std::mem::take(&mut self.composer.thumbnails));
+                        if self.provider.is_some_and(|p| {
+                            p.id() == matou_native_runtime::conversation::ProviderId::Claude
+                        }) {
+                            locale.text("本地已受理材料", "Materials accepted locally.")
+                        } else {
+                            locale.text("材料已送达", "Materials delivered.")
+                        }
+                    }
+                    OperationOutcome::Accepted
+                        if self
+                            .composer
+                            .submitted
+                            .as_ref()
+                            .is_some_and(|op| op.expected_turn.is_some()) =>
+                    {
+                        locale.text("指导已送达当前轮", "Guidance delivered to this turn.")
+                    }
+                    OperationOutcome::Accepted if original.binding.key.id == "compact" => locale.text(
+                        "压缩请求已受理，效果尚未确认",
+                        "Compaction accepted. Outcome unconfirmed.",
+                    ),
+                    OperationOutcome::Accepted => locale.text("请求已受理", "Request accepted."),
+                    OperationOutcome::Rejected if original.changes_policy() => {
+                        locale.text("权限更改未获接受，草稿已保留", "Permission change rejected. Draft kept.")
+                    }
+                    OperationOutcome::Rejected
+                        if self.composer.applying_setting.as_ref().is_some_and(|(id, _)| *id == op_id) =>
+                    {
+                        locale.text("下轮设置被拒绝，仍使用原设置", "Next-turn setting rejected. Previous setting kept.")
+                    }
+                    OperationOutcome::Rejected => {
+                        locale.text("未送达，草稿已保留", "Not delivered. Draft kept.")
+                    }
+                    OperationOutcome::Unknown => locale.text(
+                        "送达未确认，请核对会话",
+                        "Delivery unconfirmed. Check the conversation.",
+                    ),
+                };
+                self.composer_result(
+                    op_id,
+                    matches!(outcome, OperationOutcome::Accepted | OperationOutcome::Applied | OperationOutcome::CompactedTaskUnknown),
+                    message.into(),
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn permission_labels(
+    provider: ProviderId,
+    fact: matou_native_runtime::protocol::PermissionFact,
+    locale: InterfaceLocale,
+) -> Option<(String, String)> {
+    use matou_native_runtime::protocol::{ApprovalPolicy, ClaudeMode, PermissionFact, Reviewer, SandboxScope};
+    let text = |zh, en| locale.text(zh, en);
+    let (label, description) = match (provider, fact) {
+        (ProviderId::Dsh, PermissionFact::Dsh { workspace_write, plan }) => {
+            let name = match (workspace_write, plan) {
+                (false, false) => text("只读", "Read only"),
+                (true, false) => text("工作区可写", "Workspace write"),
+                (false, true) => text("计划 · 只读", "Plan · Read only"),
+                (true, true) => text("计划 · 工作区可写", "Plan · Workspace write"),
+            };
+            (name, text("当前会话使用按需审批。计划模式单独设置。", "Approval on request. Plan mode is independent."))
+        }
+        (ProviderId::Antigravity, PermissionFact::Antigravity(mode)) => {
+            use matou_native_runtime::protocol::AgMode;
+            let label = match mode {
+                AgMode::Plan => text("计划模式", "Plan mode"),
+                AgMode::Default => text("默认审批", "Default"),
+                AgMode::AcceptEdits => text("自动接受编辑", "Accept edits"),
+            };
+            (label, text("当前会话的权限模式。", "Current session permission mode."))
+        }
+        (ProviderId::Claude, PermissionFact::Claude(mode)) => {
+            let label = match mode {
+                ClaudeMode::Default => text("默认审批", "Default"),
+                ClaudeMode::AcceptEdits => text("自动接受编辑", "Accept edits"),
+                ClaudeMode::Plan => text("计划模式", "Plan mode"),
+                ClaudeMode::DontAsk => text("不询问", "Don’t ask"),
+                ClaudeMode::BypassPermissions => text("跳过权限检查", "Bypass permissions"),
+                ClaudeMode::Auto => text("自动审批", "Auto mode"),
+            };
+            (label, text("仅报告了模式，无法核实具体写入范围和审批规则。", "Only the mode is known. Write scope and approval rules are unverified."))
+        }
+        (ProviderId::Codex, PermissionFact::Codex { sandbox, approval, reviewer, plan }) => {
+            let label = match sandbox {
+                SandboxScope::ReadOnly => text("只读沙箱", "Read-only sandbox"),
+                SandboxScope::Workspace { extra_roots: true, .. } => text("工作区及其他目录", "Workspace + other folders"),
+                SandboxScope::Workspace { .. } => text("工作区可写", "Workspace write"),
+                SandboxScope::Unrestricted => text("无沙箱限制", "No sandbox limits"),
+                SandboxScope::External => text("外部沙箱", "External sandbox"),
+            };
+            let scope = match sandbox {
+                SandboxScope::Workspace { temp: true, .. } => text("临时目录也可能可写", "Temp folders may also be writable"),
+                SandboxScope::External => text("写入范围由外部环境决定", "Write scope depends on the environment"),
+                _ => text("会话沙箱策略", "Session sandbox policy"),
+            };
+            let policy = match approval {
+                ApprovalPolicy::OnRequest => text("按需申请审批", "Approval on request"),
+                ApprovalPolicy::Untrusted => text("不受信任的命令需审批", "Untrusted commands require approval"),
+                ApprovalPolicy::Never => text("不请求审批", "Never request approval"),
+            };
+            let reviewer = match reviewer {
+                Reviewer::User => text("审批人：你", "Reviewer: you"),
+                Reviewer::AutoReview => text("自动审查", "Automatic review"),
+                Reviewer::Guardian => text("由审查助手审批", "Guardian review"),
+            };
+            let label = if plan { format!("{} · {label}", text("计划", "Plan")) } else { label.into() };
+            return Some((label, format!("{scope} · {policy} · {reviewer}")));
+        }
+        _ => return None,
+    };
+    Some((label.into(), description.into()))
+}

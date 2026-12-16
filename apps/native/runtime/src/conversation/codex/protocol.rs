@@ -20,7 +20,7 @@ impl RequestId {
         }
     }
 
-    fn wire(&self) -> Value {
+    pub(super) fn wire(&self) -> Value {
         match self {
             Self::Number(id) => json!(id),
             Self::Text(id) => json!(id),

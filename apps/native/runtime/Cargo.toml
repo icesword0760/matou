@@ -10,6 +10,7 @@ default = ["conversation-fake"]
 conversation-fake = []
 
 [dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 agent-client-protocol = { version = "=5.6.1", features = ["process"] }
 regress = { version = "=0.12.0", features = ["utf16"] }
 encoding_rs = "=0.8.44"
@@ -36,13 +37,20 @@ toml = "=1.2.1"
 tower-service = "=0.3.3"
 tempfile = "3"
 subtle = "=2.6.1"
+socket2 = "=0.6.5"
+sha1_smol = "=1.0.1"
 sha2 = "=0.10.9"
 base64 = "=0.22.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
+[target.'cfg(windows)'.dependencies]
+blocking = "=1.7.0"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_UI_Shell"] }
+
 [dev-dependencies]
+portable-pty = "=0.9.0"
 agent-client-protocol = { version = "=5.6.1", features = ["process", "stdio"] }
 
 [[test]]

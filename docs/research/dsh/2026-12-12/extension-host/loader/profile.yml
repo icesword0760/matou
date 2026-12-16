@@ -1,0 +1,11 @@
+[
+  {"id":"session","name":"@deepseek-ai/dsh-session"},
+  {"id":"projection","name":"@deepseek-ai/dsh-session-projection"},
+  {"id":"agents","name":"@deepseek-ai/dsh-agent"},
+  {"id":"loop","name":"@deepseek-ai/dsh-agent-loop"},
+  {"id":"questions","name":"@deepseek-ai/dsh-user-questions"},
+  {"id":"commands","name":"@deepseek-ai/dsh-commands"},
+  {"id":"compact","name":"@deepseek-ai/dsh-command-compact"},
+  {"id":"startup","name":"@deepseek-ai/dsh-sdk-app"},
+  {"id":"sdk-jsonrpc-server","name":"@deepseek-ai/dsh-sdk-jsonrpc-server","inject":["sdkAppStartup","loader"],"config":{"maxTokensAsSuccess":true}}
+]

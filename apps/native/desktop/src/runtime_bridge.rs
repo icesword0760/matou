@@ -12,7 +12,7 @@ use matou_native_runtime::host::{
     STORAGE_READ_ONLY_TITLE, STORAGE_RECOVERY_WAITING, StoragePhase, storage_command_rejected,
 };
 use matou_native_runtime::protocol::{
-    ClientMessage, ServerMessage, VERSION, check_version, read_messages, write_message,
+    ClientMessage, Features, ServerMessage, VERSION, accept_hello, check_version, write_message,
 };
 use std::{
     path::Path,
@@ -93,6 +93,7 @@ enum Outgoing {
 }
 struct State {
     generation: u64,
+    features: Features,
     phase: ConnectionPhase,
     sender: Option<Sender<Outgoing>>,
     stopping: bool,
@@ -166,6 +167,7 @@ impl RuntimeCommands {
             shared: Arc::new(Shared {
                 hooks: TestHooks::default(),
                 state: Mutex::new(State {
+                    features: Features::default(),
                     generation: 0,
                     phase: ConnectionPhase::Ready,
                     sender: None,
@@ -219,6 +221,24 @@ impl RuntimeCommands {
             });
         }
         qualify_command(&state.phase, &command)?;
+        if let Command::Conversation { action, .. } = &command {
+            use matou_native_runtime::protocol::{ComposerAction, ConversationAction};
+            if action.requires_composer() && !state.features.composer_v1 {
+                return Err(SendError::NotReady);
+            }
+            let bound = match action {
+                ConversationAction::Composer(ComposerAction::Bind(op))
+                | ConversationAction::SubmitDraft { operation: Some(op), .. } => Some(&op.binding.key),
+                ConversationAction::Composer(ComposerAction::Select(_, key)) => Some(key),
+                _ => None,
+            };
+            if let Some(key) = bound && key.connection != expected_generation {
+                return Err(SendError::WrongGeneration {
+                    expected: key.connection,
+                    actual: expected_generation,
+                });
+            }
+        }
         let mut recovery_request = None;
         if let Command::DatabaseRecovery { request_id, .. } = &command {
             if matches!(
@@ -299,6 +319,7 @@ impl RuntimeBridge {
             #[cfg(test)]
             hooks,
             state: Mutex::new(State {
+                features: Features::default(),
                 generation: 0,
                 phase: ConnectionPhase::Starting,
                 sender: None,
@@ -641,6 +662,7 @@ fn run_child(
     let mut blocked = None;
     let mut writer = None;
     let mut missing_hello = false;
+    let local_features = Features::local();
     let result = (|| -> Result<()> {
         let mut stdin = child.stdin.take().context("native runtime stdin")?;
         let stdout = child.stdout.take().context("native runtime stdout")?;
@@ -652,7 +674,13 @@ fn run_child(
                 .spawn(move || -> Result<()> {
                     #[cfg(test)]
                     pause_once(&writer_shared.hooks.before_hello);
-                    write_message(&mut stdin, &ClientMessage::Hello { version: VERSION })?;
+                    write_message(
+                        &mut stdin,
+                        &ClientMessage::Hello {
+                            version: VERSION,
+                            features: local_features,
+                        },
+                    )?;
                     while let Ok(message) = incoming.recv() {
                         match message {
                             Outgoing::Stop => {
@@ -734,21 +762,40 @@ fn run_child(
         if let Some(started) = started {
             let _ = started.send(Ok(()));
         }
-        let mut messages = read_messages::<ServerMessage>(stdout);
-        let first = messages.next();
+        // Keep the same buffered reader for read-ahead. Only the first value needs version
+        // diagnostics when a future peer changes the shape of its features.
+        let mut stdout = std::io::BufReader::new(stdout);
+        let first = serde_json::Deserializer::from_reader(&mut stdout)
+            .into_iter::<Box<serde_json::value::RawValue>>()
+            .next();
         missing_hello = first.is_none();
-        match first.context("native runtime EOF before Hello")?? {
-            ServerMessage::Hello { version } => {
-                if let Err(error) = check_version(version) {
-                    blocked = Some(StartupBlock {
-                        kind: StartupBlockKind::Protocol,
-                        message: format!("{error:#}"),
-                    });
-                    return Err(error);
-                }
+        let raw = first.context("native runtime EOF before Hello")??;
+        let block_protocol = |error: &anyhow::Error| {
+            blocked = Some(StartupBlock {
+                kind: StartupBlockKind::Protocol,
+                message: format!("{error:#}"),
+            });
+        };
+        match serde_json::from_str::<ServerMessage>(raw.get()) {
+            Ok(ServerMessage::Hello { version, features }) => {
+                let agreed =
+                    accept_hello(version, local_features, features).inspect_err(block_protocol)?;
+                shared.state.lock().unwrap().features = agreed;
             }
-            ServerMessage::Event(_) => bail!("native runtime event before Hello"),
+            Ok(ServerMessage::Event(_)) => bail!("native runtime event before Hello"),
+            Err(error) => {
+                // A malformed offer can only diagnose a mismatch, never grant features.
+                let value: serde_json::Value = serde_json::from_str(raw.get())?;
+                if value.as_object().is_some_and(|object| object.len() == 1)
+                    && let Some(version) = value.pointer("/Hello/version").and_then(|v| v.as_u64())
+                    && let Ok(version) = u32::try_from(version)
+                {
+                    check_version(version).inspect_err(block_protocol)?;
+                }
+                return Err(error.into());
+            }
         }
+        let messages = serde_json::Deserializer::from_reader(stdout).into_iter::<ServerMessage>();
         #[cfg(test)]
         pause_once(&shared.hooks.after_hello);
         let mut closed = false;
@@ -758,8 +805,17 @@ fn run_child(
                 ServerMessage::Hello { .. } => bail!("native runtime repeated Hello"),
                 ServerMessage::Event(event) => event,
             };
+            if matches!(&event, Event::Conversation {update:matou_native_runtime::protocol::ConversationUpdate::Composer(_),..}) {
+                let state=shared.state.lock().unwrap();
+                ensure!(state.generation==generation && state.features.composer_v1 && matches!(state.phase,ConnectionPhase::Ready),"unnegotiated composer update");
+            }
             if matches!(event, Event::Closed) {
                 closed = true;
+                // Descendants can keep stdout open after the runtime exits. On stop,
+                // Closed ends the stream; writer join and child wait still decide success.
+                if shared.state.lock().unwrap().stopping {
+                    break;
+                }
                 continue;
             }
             if let Event::StartupBlocked(reason) = &event {
@@ -819,6 +875,7 @@ fn run_child(
     let pending_recovery = {
         let mut state = shared.state.lock().unwrap();
         state.sender = None;
+        state.features = Features::default();
         match std::mem::replace(&mut state.phase, ConnectionPhase::Reconnecting) {
             ConnectionPhase::DatabaseRecovery { pending, .. }
             | ConnectionPhase::ReadOnly { pending } => pending,
@@ -895,6 +952,8 @@ fn run_child(
 
 #[cfg(all(test, target_os = "macos"))]
 mod supervisor_tests {
+    #[cfg(feature="conversation-fake")]
+    mod composer_ipc { include!("composer_ipc_test.rs"); }
     use super::*;
     use std::{fs, path::PathBuf, time::Instant};
     use uuid::Uuid;
@@ -1330,10 +1389,82 @@ mod supervisor_tests {
         Ok(())
     }
     #[test]
+    fn hello_version_mismatch_blocks_even_with_invalid_features() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("matou-hello-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let binary = root.join("reply");
+        for (reply, should_block) in [
+            (
+                r#"{"Hello":{"version":4,"features":{"composer_v1":"yes"}}}"#,
+                true,
+            ),
+            (
+                r#"{"Hello":{"version":4,"features":{"composer_v1":"yes"}"#,
+                false,
+            ),
+            (
+                r#"{"Hello":{"version":3,"features":{"composer_v1":"yes"}}}"#,
+                false,
+            ),
+            ("", false),
+        ] {
+            fs::write(
+                &binary,
+                format!("#!/bin/sh\nread -r hello\nprintf '%s' '{reply}'\n"),
+            )?;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+            let options = LaunchOptions {
+                data_root: root.join("data"),
+                workspace: root.join("workspace"),
+                shell_home: root.clone(),
+                shell: "/bin/zsh".into(),
+            };
+            let hooks = TestHooks::default();
+            let (accepted, resume) = install(&hooks.after_hello);
+            resume.send(())?;
+            let mut bridge = RuntimeBridge::start_supervised(options, &binary, hooks)?;
+            let mut outcome = None;
+            next(&bridge, |event| {
+                if let BridgeEvent::Connection { phase, .. } = event {
+                    if !matches!(phase, ConnectionPhase::Starting) {
+                        outcome = Some(phase);
+                        return true;
+                    }
+                }
+                false
+            })?;
+            bridge.shutdown()?;
+            ensure!(accepted.try_recv().is_err(), "invalid Hello was accepted");
+            let phase = outcome.unwrap();
+            if should_block {
+                assert!(
+                    matches!(
+                        phase,
+                        ConnectionPhase::Blocked(StartupBlock {
+                            kind: StartupBlockKind::Protocol,
+                            ..
+                        })
+                    ),
+                    "{phase:?}"
+                );
+            } else {
+                assert_eq!(phase, ConnectionPhase::Reconnecting);
+            }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn normal_child_exit_restarts_but_compatible_hello_does_not_open_business_gate() -> Result<()> {
         let (root, mut bridge) = setup()?;
         let (g1, _) = ready(&bridge)?;
         let old_pid = bridge.runtime_pid();
+        // Simulate a previous connection with a capability this build never advertises.
+        let shared = &bridge.commands.shared;
+        shared.state.lock().unwrap().features.composer_v1 = true;
+        let (before, proceed) = install(&shared.hooks.before_hello);
         let (paused, resume) = install(&bridge.commands.shared.hooks.after_hello);
         // Test-only access requests an orderly child exit, not a supervisor stop.
         // Production exposes Shutdown only through the independent lifecycle path.
@@ -1347,6 +1478,9 @@ mod supervisor_tests {
             .as_ref()
             .unwrap()
             .send(Outgoing::Stop)?;
+        before.recv_timeout(LIMIT)?;
+        ensure!(!shared.state.lock().unwrap().features.composer_v1);
+        proceed.send(())?;
         paused.recv_timeout(LIMIT)?;
         let (g2, phase) = bridge.commands.connection();
         ensure!(g2 == g1 + 1 && phase == ConnectionPhase::Starting);

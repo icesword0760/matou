@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use matou_native_runtime::{
     host::{Command, Event, LaunchOptions, RuntimeHost},
     protocol::{
-        ClientMessage, ServerMessage, VERSION, check_version, read_messages, write_message,
+        ClientMessage, Features, ServerMessage, VERSION, accept_hello, read_messages, write_message,
     },
 };
 
@@ -23,20 +23,34 @@ fn main() -> Result<()> {
         return matou_native_runtime::model_router::run_watchdog(std::path::Path::new(&directory));
     }
     let options = LaunchOptions::from_args(args)?;
+    if std::env::var_os("MATOU_FOURCARDS").is_some() || std::env::var_os("MATOU_FOURCARDS_RUN").is_some() {
+        #[cfg(all(unix, debug_assertions, feature="conversation-fake"))]
+        check_private_run(&options)?;
+        #[cfg(not(all(unix, debug_assertions, feature="conversation-fake")))]
+        bail!("four-card fixture unavailable");
+    }
     matou_native_core::panic_log::install(&options.data_root);
     // Move this same persistent parser to the reader thread after Hello. Creating
     // another parser would lose any commands already buffered alongside Hello.
     let mut messages = read_messages::<ClientMessage>(io::stdin());
-    match messages.next().context("expected native runtime Hello")?? {
-        ClientMessage::Hello { version } => check_version(version)?,
+    let features = match messages.next().context("expected native runtime Hello")?? {
+        ClientMessage::Hello { version, features } => {
+            accept_hello(version, Features::local(), features)?
+        }
         ClientMessage::Command(_) => bail!("first native runtime message must be Hello"),
-    }
+    };
     let mut stdout = io::stdout().lock();
-    write_message(&mut stdout, &ServerMessage::Hello { version: VERSION })?;
+    write_message(
+        &mut stdout,
+        &ServerMessage::Hello {
+            version: VERSION,
+            features,
+        },
+    )?;
 
     // No runtime, database or PTY exists before valid Hello above. Ready from the
     // real owner, not the protocol Hello, signals successful domain initialization.
-    let mut host = RuntimeHost::start(options)?;
+    let mut host = RuntimeHost::start_negotiated(options,features)?;
     let commands = host.commands.clone();
     let request_shutdown = host.shutdown_request();
     let (input_result, receive_input_result) = mpsc::channel();
@@ -47,6 +61,7 @@ fn main() -> Result<()> {
                 let result = (|| -> Result<bool> {
                     for message in messages {
                         match message.context("decode native runtime command")? {
+                            ClientMessage::Command(Command::Conversation {action,..}) if action.requires_composer() && !features.composer_v1 => bail!("unnegotiated composer"),
                             ClientMessage::Command(Command::Shutdown) => return Ok(true),
                             ClientMessage::Command(command) => commands
                                 .send(command)
@@ -70,6 +85,9 @@ fn main() -> Result<()> {
                 .events
                 .recv_blocking()
                 .context("native runtime event stream ended without Closed")?;
+            if !features.permits_event(&event) {
+                continue;
+            }
             let closed = matches!(&event, Event::Closed);
             write_message(&mut stdout, &ServerMessage::Event(event))?;
             if closed {
@@ -91,3 +109,4 @@ fn main() -> Result<()> {
     // Do not join the stdin reader: the host may finish while it is blocked in
     // stdin. Returning exits this dedicated child and ends that I/O thread.
 }
+include!("fourcards_guard.inc");

@@ -16,18 +16,85 @@ impl std::fmt::Display for SwitchOwnershipUnconfirmed {
 
 impl std::error::Error for SwitchOwnershipUnconfirmed {}
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn terminal_switch_detects_the_session_job_until_it_exits() -> Result<()> {
+    use std::{io::{BufRead, BufReader}, os::unix::process::CommandExt, process::{Command, Stdio}};
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "exec 3<&0; /bin/cat <&3 >/dev/null & echo ready; wait"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped());
+    // SAFETY: setsid is async-signal-safe. Use a new session just like a PTY.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 { return Err(std::io::Error::last_os_error()); }
+            Ok(())
+        });
+    }
+    let mut shell = cmd.spawn()?;
+    let mut ready = String::new();
+    BufReader::new(shell.stdout.take().unwrap()).read_line(&mut ready)?;
+    let active = ShellOwner::terminal_has_children(shell.id());
+    drop(shell.stdin.take());
+    assert!(shell.wait()?.success());
+    assert_eq!(ready.trim(), "ready");
+    assert!(active?);
+    assert!(!ShellOwner::terminal_has_children(shell.id())?);
+    Ok(())
+}
+
 #[cfg(feature = "conversation-fake")]
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(not(feature = "conversation-fake"))]
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A private connection may only reuse a preflight for the same card location.
+// Provider session echoes alone do not attest account, permission or model.
+#[derive(Clone, PartialEq, Eq)]
+struct SwitchScope {
+    kind: String,
+    cwd: String,
+    context: String,
+}
+impl SwitchScope {
+    fn capture(card: &StoredSession) -> Self {
+        Self {
+            kind: card.kind.clone(),
+            cwd: card.cwd.clone(),
+            context: card.execution_context_id.clone(),
+        }
+    }
+    fn matches(&self, card: &StoredSession) -> bool {
+        card.archived_at.is_none()
+            && *self == Self::capture(card)
+            && std::path::Path::new(&card.cwd).is_dir()
+    }
+}
+
 struct SwitchApproval {
+    scope: Option<SwitchScope>,
     nonce: String,
     request: SwitchRequest,
     activity: SwitchActivity,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FrozenWriter {
+    run: String,
+    settings: restore::Baseline,
+}
+
+#[derive(Clone)]
+struct CodexTransfer {
+    card: Arc<conversation::codex::ManagedCodex>,
+    facts: restore::RestoreFacts,
+}
+
 struct ModeSwitch {
+    codex: Option<CodexTransfer>,
+    antigravity: Option<AgTransfer>,
+    dsh_target: Option<DshLaunch>,
+    source: Option<FrozenWriter>,
+    scope: Option<SwitchScope>,
     target: ConversationMode,
     record: ConversationModeRecord,
     phase: SwitchPhase,
@@ -43,7 +110,27 @@ struct ModeSwitch {
     checkpoint_error: Option<anyhow::Error>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalRoute { Direct, Antigravity, Codex, Dsh }
+
 enum SwitchPhase {
+    CheckTerminalInput {
+        run: String,
+        route: TerminalRoute,
+        revision: mpsc::Receiver<Option<u64>>,
+        approved: Option<SwitchActivity>,
+    },
+    ProbeAg(u64, mpsc::Receiver<Option<restore::RestoreFacts>>),
+    PrepareAg(AgTransfer, mpsc::Receiver<Result<()>>),
+    VerifyAg(u64, mpsc::Receiver<Option<restore::RestoreFacts>>),
+    FreezeCodex(mpsc::Receiver<restore::RestoreFacts>, mpsc::Sender<bool>, String),
+    DisconnectCodex,
+    RecheckCodex(mpsc::Receiver<bool>),
+    StartCheckedTerminal,
+    ProbeCodex(u64, mpsc::Receiver<Option<restore::RestoreFacts>>),
+    ProbeDsh(u64, mpsc::Receiver<Option<restore::RestoreFacts>>),
+    FreezeDsh(String, Option<restore::Baseline>),
+    PrepareDsh(FrozenWriter, mpsc::Receiver<Result<(restore::Baseline, Option<DshLaunch>)>>),
     Check(mpsc::Receiver<SwitchActivity>, Option<SwitchActivity>),
     Arm(
         mpsc::Receiver<SwitchActivity>,
@@ -151,10 +238,38 @@ impl ShellOwner {
         Ok(recovered)
     }
 
+    pub(crate) fn has_managed_relaunch(&self, id: &str) -> bool {
+        self.launching_codex.is_some() && self.switch_terminal_authority.as_ref().is_some_and(|a| a.0 == id)
+    }
+
+    pub(crate) fn launch_managed_codex(&mut self, id: &str, expected: Option<&str>, terminal: matou_native_terminal::TerminalOptions) -> Result<()> {
+        let transfer = self.launching_codex.clone().context("缺少受管服务")?;
+        ensure!(self.has_managed_relaunch(id) && expected == Some(transfer.facts.id.as_str())
+            && !self.codex_terminals.contains_key(id), "原会话身份不符");
+        let mut launch = transfer.card.terminal_launch(&transfer.facts).context("受管服务尚未释放")?;
+        launch.cols = terminal.cols;
+        launch.rows = terminal.rows;
+        // Do not install provider hooks or rebuild argv. The relay is the sole
+        // identity observer and the private endpoint must never enter metadata.
+        self.launch_run(SessionOptions {
+            session_id: id.into(), terminal, launch, journal: Default::default(),
+            restored_history: Vec::new(), screen_recovery: None, collect_history: false,
+        }, false, "", None, None, None, LaunchActivity::Preserve).map_err(|error| {
+            if error.is::<SwitchOwnershipUnconfirmed>() { error } else { anyhow::anyhow!("无法启动受管终端") }
+        })?;
+        let pid = self.shells[id].worker.process_id();
+        let relay = transfer.card.connect_terminal(pid, self.shells[id].run_id.clone(), transfer.facts).map_err(|_| SwitchOwnershipUnconfirmed)?;
+        self.codex_terminals.insert(id.into(), relay);
+        Ok(())
+    }
+
     pub(crate) fn suppress_terminal_write(&self, id: &str) -> bool {
-        self.mode_switches
-            .get(id)
-            .is_some_and(|switch| !matches!(switch.phase, SwitchPhase::Check(..)))
+        self.shells.get(id).and_then(|s| s.ag_guard.as_ref()).is_some_and(|g| !g.admitted || g.rejected)
+            || self.shells.get(id).and_then(|s| s.hook.as_ref())
+            .and_then(|h| h._registration.dsh_guard.as_ref()).is_some_and(|g| !g.admitted)
+            || self.codex_terminals.get(id).is_some_and(|t| !t.live()
+            || self.shells.get(id).is_none_or(|s| !t.owns(id, &s.run_id, s.worker.process_id())))
+            || self.mode_switches.get(id).is_some_and(|switch| !matches!(switch.phase, SwitchPhase::Check(..)))
             || self.conversation_modes.contains(id)
             || self.switch_blocked.contains(id)
     }
@@ -164,7 +279,16 @@ impl ShellOwner {
     }
 
     fn require_confirmation(&mut self, id: &str, mode: ConversationMode, activity: SwitchActivity) {
+        let scope = if self.composer_v1 {
+            let Ok(Some(card)) = self.session(id) else {
+                return;
+            };
+            Some(SwitchScope::capture(&card))
+        } else {
+            None
+        };
         let approval = SwitchApproval {
+            scope,
             nonce: Uuid::new_v4().to_string(),
             request: SwitchRequest {
                 mode,
@@ -186,7 +310,37 @@ impl ShellOwner {
         self.switch_approvals.insert(id.into(), approval);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    fn terminal_has_children(pid: u32) -> Result<bool> {
+        // /bin/ps is setuid on macOS and cannot launch in a sandbox. Check
+        // the whole session, including jobs in other process groups.
+        let session = libc::pid_t::try_from(pid)?;
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        ensure!(count > 0, "Could not size the PTY process list");
+        let mut pids = vec![0 as libc::pid_t; count as usize + 64];
+        let bytes = i32::try_from(std::mem::size_of_val(pids.as_slice()))?;
+        // SAFETY: the kernel writes at most bytes into the initialized array.
+        let read = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        ensure!(read > 0 && (read as usize) < pids.len(), "Incomplete PTY process list");
+        for &member in &pids[..read as usize] {
+            if member <= 1 || member == session || unsafe { libc::getsid(member) } != session {
+                continue;
+            }
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>())?;
+            // SAFETY: only inspect a complete response. A member whose state
+            // can't be verified is conservatively treated as running.
+            let got = unsafe {
+                libc::proc_pidinfo(member, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size)
+            };
+            if got != size || unsafe { info.assume_init() }.pbi_status != libc::SZOMB {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn terminal_has_children(pid: u32) -> Result<bool> {
         // A background job can be in a different process group while still
         // belonging to this PTY's session. Inspect IDs and state only.
@@ -296,6 +450,16 @@ impl ShellOwner {
                 else {
                     return Ok(());
                 };
+                if let Some(scope) = &approval.scope
+                    && !self.session(id)?.is_some_and(|c| scope.matches(&c))
+                {
+                    self.switch_approvals.remove(id);
+                    self.publish_switch(
+                        id,
+                        ConversationUpdate::SwitchFailed(SwitchError::WaitingForIdentity),
+                    );
+                    return Ok(());
+                }
                 (approval.request, Some(approval.activity.clone()))
             }
             _ => unreachable!("only switch actions enter the handoff"),
@@ -327,6 +491,7 @@ impl ShellOwner {
             return Ok(());
         }
         let mut record = ConversationModeRecord::load(root, id)?;
+        let scope = self.composer_v1.then(|| SwitchScope::capture(&card));
         #[cfg(feature = "conversation-fake")]
         if self.conversation_fixtures {
             if let Err(error) = record.check_fixture_kind(&card.kind) {
@@ -337,7 +502,7 @@ impl ShellOwner {
                 return Ok(());
             }
             if record.fixture_kind.is_none() {
-                record.fixture_kind = Some(card.kind);
+                record.fixture_kind = Some(card.kind.clone());
             }
         }
         if let Some(error) = record.switch_error() {
@@ -348,7 +513,82 @@ impl ShellOwner {
             self.publish_switch(id, ConversationUpdate::Mode(mode));
             return Ok(());
         }
+        // Pin the identity on first entry without replacing a different saved ID.
+        if self.restore_verification_v1
+            && !self.conversation_fixtures
+            && let Some(binding) = self.environment_provider_binding(id, &card.kind)?
+        {
+            record.identity.get_or_insert(binding.provider_session_id);
+        }
+        let probe_codex = mode == ConversationMode::Terminal && card.kind == "codex"
+            && scope.is_some() && self.restore_verification_v1 && !self.conversation_fixtures
+            && self.conversation_cards.get(id).is_some_and(|c| {
+                c.gate.managed_codex.as_ref().is_some_and(|service| service.active())
+            });
+        let returning_codex = mode == ConversationMode::Conversation && card.kind == "codex"
+            && scope.is_some() && self.restore_verification_v1 && !self.conversation_fixtures
+            && self.codex_terminals.get(id).is_some_and(|t| {
+                Some(&t.source.id) == record.identity.as_ref() && self.environment_worker_active(id)
+                    && t.owns(id, &self.shells[id].run_id, self.shells[id].worker.process_id())
+            });
+        // A lost relay must not fall through to the ordinary terminal stop path.
+        if mode == ConversationMode::Conversation && self.codex_terminals.contains_key(id) && !returning_codex {
+            self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(
+                "无法核实受管终端连接，已保留终端模式".into())));
+            return Ok(());
+        }
+        let managed_dsh = scope.is_some() && card.kind == "dsh" && !self.conversation_fixtures
+            && self.restore_verification_v1 && record.identity.is_some()
+            && match mode {
+                ConversationMode::Terminal => self.conversation_cards.contains_key(id),
+                ConversationMode::Conversation => self.shells.get(id).and_then(|s| s.hook.as_ref())
+                    .and_then(|h| h._registration.dsh_guard.as_ref()).is_some_and(|g| g.admitted),
+            };
+        let managed_ag = scope.is_some() && card.kind == "antigravity" && !self.conversation_fixtures
+            && self.restore_verification_v1 && record.identity.is_some()
+            && match mode {
+                ConversationMode::Terminal => self.conversation_cards.get(id)
+                    .is_some_and(|c| c.gate.launch.ag_client.is_some() && matches!(c.state,
+                        EngineState::Ready { idle: true, root_running: false, waiting: false, background_tasks: 0 })),
+                ConversationMode::Conversation => self.shells.get(id).is_some_and(|s| s.ag_guard.is_some()),
+            };
+        let source = self.preflight_writer(id, &record, scope.as_ref());
+        if let Some(scope) = &scope
+            && (!self.switch_scope_valid(id, scope, &record, true)?
+                || (!self.conversation_fixtures && record.identity.is_some() && source.is_none()
+                    && !probe_codex && !returning_codex && !managed_dsh && !managed_ag))
+        {
+            let locale = sessions::current_interface_locale(sessions::read_locale_preference(root));
+            let message = match self.conversation_cards.get(id).map(|c| c.state) {
+                Some(EngineState::Ready { waiting: true, .. }) => locale.text(
+                    "未切换。请回到会话，先处理待审批或待回答的请求。",
+                    "View unchanged. Return to the conversation to handle the pending approval or question.",
+                ),
+                Some(EngineState::Ready { root_running: true, .. }) => locale.text(
+                    "无法安全切换，当前任务仍在原会话中运行。",
+                    "Can’t switch safely. The current task is still running in the conversation.",
+                ),
+                _ if matches!(card.kind.as_str(), "claude-code" | "antigravity") && source.is_none() => locale.text(
+                    "无法确认终端会沿用当前会话的权限和模型。请继续使用原界面。",
+                    "Can’t verify the terminal’s permissions and model for this session. Keep using the current view.",
+                ),
+                _ => locale.text(
+                    "无法核实原会话的账号、权限与模型，已保留当前模式。",
+                    "Couldn’t verify the account, permissions and model for this session. View unchanged.",
+                ),
+            };
+            self.publish_switch(
+                id,
+                ConversationUpdate::SwitchFailed(SwitchError::Unavailable(message.into())),
+            );
+            return Ok(());
+        }
         let mut switch = ModeSwitch {
+            codex: None,
+            antigravity: None,
+            dsh_target: None,
+            source,
+            scope,
             target: mode,
             record,
             phase: SwitchPhase::Start,
@@ -366,6 +606,8 @@ impl ShellOwner {
         if let Some(card) = self.conversation_cards.get(id) {
             if card.history_fault.is_some()
                 || card.pending.is_some()
+                || card.materials.occupied()
+                || card.composer.busy(&card.draft)
                 || card.composing
                 || (card.submitted && card.identity.is_none())
             {
@@ -375,37 +617,158 @@ impl ShellOwner {
                 );
                 return Ok(());
             }
-            switch.phase = SwitchPhase::Check(card.worker.preflight_stop(None, false)?.0, approved);
+            switch.phase = if managed_ag {
+                SwitchPhase::ProbeAg(card.worker_generation, card.worker.probe_detach(card.worker_generation))
+            } else if managed_dsh {
+                SwitchPhase::ProbeDsh(card.worker_generation, card.worker.probe_detach(card.worker_generation))
+            } else if probe_codex {
+                SwitchPhase::ProbeCodex(card.worker_generation, card.worker.probe_detach(card.worker_generation))
+            } else {
+                SwitchPhase::Check(card.worker.preflight_stop(None, false)?.0, approved)
+            };
+        } else if let Some(shell) = self.shells.get(id).filter(|s| !s.ended && !s.retiring) {
+            // Read behind all accepted writes, then block further input until
+            // this attempt finishes. A provider can be idle with a nonempty
+            // prompt, e.g. when a resize causes a fresh status-line report.
+            let route = if managed_ag { TerminalRoute::Antigravity }
+                else if managed_dsh { TerminalRoute::Dsh }
+                else if returning_codex { TerminalRoute::Codex }
+                else { TerminalRoute::Direct };
+            let (reply, revision) = mpsc::channel();
+            shell.worker.send(WorkerCommand::PendingInputRevision { reply })?;
+            switch.phase = SwitchPhase::CheckTerminalInput {
+                run: shell.run_id.clone(), route, revision, approved,
+            };
         } else {
+            ensure!(!managed_ag && !managed_dsh && !returning_codex, "原终端已关闭");
             let activity = self.terminal_activity(id)?;
             if (activity.pending || activity.running) && approved.as_ref() != Some(&activity) {
                 self.require_confirmation(id, mode, activity);
                 return Ok(());
             }
-            self.arm_switch(root, id, &mut switch, activity)?;
-            self.publish_switch(id, ConversationUpdate::SwitchStarted);
-            if self
-                .shells
-                .get(id)
-                .is_some_and(|shell| shell.ended && shell.worker.is_finished() && !shell.retiring)
-            {
-                let mut shell = self.shells.remove(id).expect("verified finished terminal");
-                if shell.exit_error.is_some() || shell.worker.join_after_shutdown().is_err() {
-                    switch.terminal_cleanup_unprovable = true;
-                    self.mark_switch_unconfirmed(root, id, &mut switch);
-                }
-            } else if self.has_shell_worker(id) {
-                match self.stop_for_catalog_load(id) {
-                    Ok(receiver) => switch.phase = SwitchPhase::StopTerminal(receiver),
-                    Err(_) => {
-                        switch.terminal_cleanup_unprovable = true;
-                        self.mark_switch_unconfirmed(root, id, &mut switch);
-                    }
-                }
-            }
+            self.release_direct_terminal(root, id, &mut switch, activity)?;
         }
         self.mode_switches.insert(id.into(), switch);
         Ok(())
+    }
+
+    fn release_direct_terminal(
+        &mut self, root: &Path, id: &str, switch: &mut ModeSwitch, activity: SwitchActivity,
+    ) -> Result<()> {
+        self.arm_switch(root, id, switch, activity)?;
+        self.publish_switch(id, ConversationUpdate::SwitchStarted);
+        if self
+            .shells
+            .get(id)
+            .is_some_and(|shell| shell.ended && shell.worker.is_finished() && !shell.retiring)
+        {
+            let mut shell = self.shells.remove(id).expect("verified finished terminal");
+            if shell.exit_error.is_some() || shell.worker.join_after_shutdown().is_err() {
+                switch.terminal_cleanup_unprovable = true;
+                self.mark_switch_unconfirmed(root, id, switch);
+            }
+        } else if self.has_shell_worker(id) {
+            match self.stop_for_catalog_load(id) {
+                Ok(receiver) => switch.phase = SwitchPhase::StopTerminal(receiver),
+                Err(_) => {
+                    switch.terminal_cleanup_unprovable = true;
+                    self.mark_switch_unconfirmed(root, id, switch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn switch_scope_valid(
+        &self,
+        id: &str,
+        scope: &SwitchScope,
+        record: &ConversationModeRecord,
+        before_launch: bool,
+    ) -> Result<bool> {
+        let Some(stored) = self.session(id)? else {
+            return Ok(false);
+        };
+        if !scope.matches(&stored) || self.control_is_read_only()? {
+            return Ok(false);
+        }
+        if self.conversation_fixtures {
+            return Ok(true);
+        }
+        if !before_launch && record.identity.is_none() {
+            return Ok(true);
+        }
+        let Some(binding) = self.environment_provider_binding(id, &stored.kind)? else {
+            return Ok(record.identity.is_none()
+                && self.fresh_control_session(id)?
+                && !self.conversation_cards.contains_key(id));
+        };
+        if !self.restore_verification_v1
+            || stored.kind == "dsh" && (binding.metadata["restore_baseline"]["facts"]["id"] != binding.provider_session_id
+                || !binding.metadata["dshPermissionPending"].is_null())
+            || !binding.resumable || binding.provider_session_id.trim().is_empty()
+            || record.identity.as_ref().is_some_and(|saved| saved != &binding.provider_session_id)
+        {
+            return Ok(false);
+        }
+        if !before_launch {
+            return Ok(true);
+        }
+        // A rejected/recovering conversation cannot escape to a writable CLI.
+        Ok(match self.conversation_cards.get(id) {
+            Some(card) => !card.gate.locked() && card.binding_recorded
+                && card.ready_identity_matches(id, Some(&binding.provider_session_id)),
+            None => record.conversation_mode == ConversationMode::Terminal || record.switching,
+        })
+    }
+
+    // Both readbacks belong to this live writer, never to the saved binding.
+    // A prepared target must guarantee an inert launch until admission. In
+    // particular, argv reconstructed from metadata is not a preflight.
+    fn preflight_writer(
+        &self,
+        id: &str,
+        record: &ConversationModeRecord,
+        scope: Option<&SwitchScope>,
+    ) -> Option<FrozenWriter> {
+        let scope = scope?;
+        if self.conversation_fixtures {
+            return None;
+        }
+        let expected = record.identity.as_deref()?;
+        let (run, current, prepared) = match record.conversation_mode {
+            ConversationMode::Terminal => {
+                let shell = self.shells.get(id)?;
+                if !self.terminal_relaunch_identity_confirmed(id, expected) {
+                    return None;
+                }
+                (
+                    &shell.run_id,
+                    shell.handoff_settings.as_ref()?,
+                    shell.prepared_conversation.as_ref()?,
+                )
+            }
+            ConversationMode::Conversation => {
+                let card = self.conversation_cards.get(id)?;
+                let (generation, prepared) = card.gate.prepared_terminal.as_ref()?;
+                if *generation != card.worker_generation {
+                    return None;
+                }
+                (
+                    card.conversation_run_id.as_ref()?,
+                    card.gate.current.as_ref()?,
+                    prepared,
+                )
+            }
+        };
+        (current.facts.id == expected
+            && provider_kind(current.facts.provider) == scope.kind
+            && current.cwd == Path::new(&scope.cwd)
+            && prepared.matches_handoff(current))
+        .then(|| FrozenWriter {
+            run: run.clone(),
+            settings: current.clone(),
+        })
     }
 
     fn arm_switch(
@@ -415,10 +778,21 @@ impl ShellOwner {
         switch: &mut ModeSwitch,
         activity: SwitchActivity,
     ) -> Result<()> {
+        if let Some(before) = &switch.antigravity {
+            self.check_ag_source(id, switch, before)?;
+        }
+        if let Some(scope) = &switch.scope {
+            ensure!(
+                self.switch_scope_valid(id, scope, &switch.record, true)?
+                    && self.preflight_writer(id, &switch.record, Some(scope)) == switch.source,
+                "The switch source changed before release"
+            );
+        }
         switch.stopped_tasks = activity.pending || activity.running;
         switch.record.switching = true;
         if let Some(card) = self.conversation_cards.get(id) {
             switch.record.draft = Some(card.draft.clone());
+            switch.record.reattach_materials = false;
             if card.identity.is_some() {
                 switch.record.identity.clone_from(&card.identity);
             }
@@ -446,6 +820,7 @@ impl ShellOwner {
                     .insert(id.into(), card.deliveries);
             }
             switch.record.draft = Some(card.draft);
+            switch.record.reattach_materials = false;
             if card.identity.is_some() {
                 switch.record.identity = card.identity;
             }
@@ -520,7 +895,10 @@ impl ShellOwner {
             let window = switch.record.backfill.as_mut()?;
             window.end = switch.checkpoint.as_ref().map(|tail| tail.offset);
             return if window.provider_session_id == identity {
-                Some(switch_backfill(window, &fake_conversation_history_path(root, id)))
+                Some(switch_backfill(
+                    window,
+                    &fake_conversation_history_path(root, id),
+                ))
             } else {
                 None
             };
@@ -573,6 +951,13 @@ impl ShellOwner {
                 record.switch_failure,
                 Some(SwitchError::RecoveryFailed { .. })
             ) {
+                // A failed return to a managed terminal has no surviving
+                // listener proof. Never clear the marker into a generic PTY.
+                if record.conversation_mode == ConversationMode::Terminal
+                    && self.session(id)?.is_some_and(|card| card.kind == "codex") {
+                    self.publish_switch(id, ConversationUpdate::SwitchFailed(record.switch_failure.unwrap()));
+                    return Ok(());
+                }
                 // A failed terminal launch left the card in conversation mode.
                 // Clear the durable failure before creating a fresh handoff so
                 // the retry can reuse the same card and provider binding.
@@ -612,15 +997,22 @@ impl ShellOwner {
                     }
                     ConversationMode::Conversation => {
                         self.conversation_modes.insert(id.to_owned());
+                        let composer = self.composer_v1;
                         let card = self.conversation_card(root, id)?;
                         let draft = card.draft.clone();
                         let state = card.state;
+                        let updates = if composer && !card.composer.subscribed() {
+                            card.subscribe()
+                        } else {
+                            Vec::new()
+                        };
                         self.publish_switch(id, ConversationUpdate::SwitchStarted);
                         self.publish_switch(
                             id,
                             ConversationUpdate::Mode(ConversationMode::Conversation),
                         );
                         self.publish_switch(id, ConversationUpdate::Draft(draft));
+                        self.pending.extend(updates.into_iter().map(|update| conversation_update(id, update)));
                         self.publish_switch(id, ConversationUpdate::State(state));
                         self.publish_switch(
                             id,
@@ -657,10 +1049,8 @@ impl ShellOwner {
                 self.stop_for_catalog_load(id)
                     .map(SwitchPhase::CleanupTerminal)
                     .ok()
-            } else if !switch.terminal_cleanup_unprovable {
-                Some(SwitchPhase::Start)
             } else {
-                None
+                retry_after_workers(switch.terminal_cleanup_unprovable, switch.codex.is_some() && self.codex_terminals.contains_key(id))
             };
             if let Some(phase) = cleanup {
                 switch
@@ -733,6 +1123,144 @@ impl ShellOwner {
     ) -> Result<bool> {
         let expired = Instant::now() >= switch.deadline;
         match &switch.phase {
+            SwitchPhase::CheckTerminalInput { run, route, revision, approved } => {
+                let line = match revision.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) if !expired => return Ok(false),
+                    Ok(revision) if !expired => revision,
+                    _ => anyhow::bail!("无法核实终端里是否还有未发送的输入，已保留原终端。"),
+                };
+                ensure!(self.shells.get(id).is_some_and(|shell| {
+                    shell.run_id == *run && !shell.retiring && !shell.ended
+                }), "原终端已变化");
+                let mut activity = if *route == TerminalRoute::Direct {
+                    self.terminal_activity(id)?
+                } else {
+                    // Managed clients still verify their own activity before
+                    // release. Consent to discard a line never permits a stop.
+                    SwitchActivity { generation: run.clone(), pending: false, running: false }
+                };
+                if let Some(revision) = line {
+                    activity.generation.push_str(&format!(":input:{revision}"));
+                }
+                if (line.is_some() || activity.pending || activity.running)
+                    && approved.as_ref() != Some(&activity)
+                {
+                    if *route == TerminalRoute::Antigravity {
+                        self.ag_terminal_source(id).map_err(|e| ag_handoff::Blocked::localized(root, e))?;
+                    }
+                    self.require_confirmation(id, switch.target, activity);
+                    return Ok(true);
+                }
+                if approved.is_some() && approved.as_ref() != Some(&activity) {
+                    self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::WaitingForIdentity));
+                    return Ok(true);
+                }
+                match route {
+                    TerminalRoute::Antigravity => {
+                        let before = self.ag_terminal_source(id).map_err(|e| ag_handoff::Blocked::localized(root, e))?;
+                        switch.phase = self.prepare_ag_switch(before)?;
+                    }
+                    TerminalRoute::Dsh => {
+                        let shell = self.shells.get_mut(id).context("原终端已关闭")?;
+                        shell.hook.as_mut().context("无法连接原终端")?._registration.challenge_dsh()?;
+                        switch.phase = SwitchPhase::FreezeDsh(run.clone(), None);
+                    }
+                    TerminalRoute::Codex => {
+                        let (reply, decision) = self.codex_terminals.get(id)
+                            .and_then(|t| t.freeze()).context("无法确认终端连接")?;
+                        switch.phase = SwitchPhase::FreezeCodex(reply, decision, run.clone());
+                    }
+                    TerminalRoute::Direct => self.release_direct_terminal(root, id, switch, activity)?,
+                }
+                return Ok(false);
+            }
+            SwitchPhase::ProbeAg(..) | SwitchPhase::PrepareAg(..) => {
+                return self.advance_ag_probe(root, id, switch, expired)
+                    .map_err(|e| ag_handoff::Blocked::localized(root, e));
+            }
+            SwitchPhase::ProbeDsh(..) | SwitchPhase::FreezeDsh(..) | SwitchPhase::PrepareDsh(..) => {
+                return self.advance_dsh_probe(root, id, switch, expired);
+            }
+            SwitchPhase::FreezeCodex(reply, decision, run) => {
+                let facts = match reply.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) if !expired => return Ok(false),
+                    Ok(facts) if !expired => facts,
+                    _ => {
+                        self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(
+                            "终端仍有活动或无法核实设置，已保留终端模式".into())));
+                        return Ok(true);
+                    }
+                };
+                let decision = decision.clone();
+                let terminal = self.codex_terminals.get(id).context("终端连接已关闭")?;
+                ensure!(Some(&facts.id) == switch.record.identity.as_ref() && self.environment_worker_active(id)
+                    && self.shells[id].run_id == *run && terminal.source.id == facts.id
+                    && terminal.owns(id, run, self.shells[id].worker.process_id()) && terminal.verified_idle(), "终端身份已变更");
+                switch.codex = Some(CodexTransfer { card: terminal.card.clone(), facts });
+                // Freeze can race the owner's ordinary poll. Persist its preceding
+                // turn receipt before reading the same work-status guard.
+                let mut events = Vec::new();
+                self.sync_managed_work(id, &mut events)?;
+                self.pending.extend(events);
+                let activity = self.terminal_activity(id)?;
+                ensure!(!activity.pending && !activity.running, "终端仍有待处理的操作");
+                self.arm_switch(root, id, switch, activity)?;
+                self.publish_switch(id, ConversationUpdate::SwitchStarted);
+                let stopped = self.stop_for_catalog_load(id)?;
+                decision.send(true).context("终端连接未确认释放")?;
+                switch.phase = SwitchPhase::StopTerminal(stopped);
+            }
+            SwitchPhase::DisconnectCodex => {
+                let terminal = self.codex_terminals.get(id).context("缺少终端释放凭证")?;
+                ensure!(switch.codex.as_ref().is_some_and(|t| Arc::ptr_eq(&terminal.card, &t.card)
+                    && terminal.source.id == t.facts.id), "终端释放凭证不匹配");
+                match terminal.released.try_recv() {
+                    Ok(true) => {
+                        self.codex_terminals.remove(id);
+                        self.after_failed_start(root, id, switch)?;
+                        return Ok(!switch.record.switching);
+                    }
+                    Err(mpsc::TryRecvError::Empty) if !expired => (),
+                    Ok(false) if terminal.card.proxy_stopped() => {
+                        self.codex_terminals.remove(id);
+                        self.record_recovery_failure(root, id, switch,
+                            "终端连接已关闭，但无法确认原会话仍为空闲".into(),
+                            "无法核实会话交接，未启动新的写入方".into())?;
+                        return Ok(true);
+                    }
+                    _ => self.mark_switch_unconfirmed(root, id, switch),
+                }
+            }
+            SwitchPhase::ProbeCodex(generation, reply) => {
+                let facts = match reply.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) if !expired => return Ok(false),
+                    Ok(facts) if !expired => facts,
+                    _ => None,
+                };
+                let verified = switch.scope.as_ref().is_some_and(|scope| {
+                    self.session(id).ok().flatten().is_some_and(|stored| scope.matches(&stored))
+                }) && self.conversation_cards.get(id).is_some_and(|card| {
+                    card.worker_generation == *generation && !card.gate.locked()
+                        && facts.as_ref().is_some_and(|f| f.provider == ProviderId::Codex
+                            && Some(&f.id) == switch.record.identity.as_ref()
+                            && card.identity.as_ref() == Some(&f.id))
+                });
+                if verified && let Some(facts) = facts
+                    && let Some(card) = self.conversation_cards.get(id)
+                    && let Some(service) = card.gate.managed_codex.as_ref()
+                    && service.prepared(*generation, &facts.id) {
+                    switch.codex = Some(CodexTransfer { card: service.clone(), facts });
+                    switch.phase = SwitchPhase::Check(card.worker.preflight_stop(None, false)?.0, None);
+                    return Ok(false);
+                }
+                let message = if verified {
+                    "无法在开放输入前核实终端实际连接的会话和设置，已保留会话模式"
+                } else {
+                    "无法核实 Codex 的空闲状态、目标、账号或设置，已保留会话模式"
+                };
+                self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(message.into())));
+                return Ok(true);
+            }
             SwitchPhase::Check(reply, approved) => match reply.try_recv() {
                 Ok(activity)
                     if (activity.pending || activity.running)
@@ -747,6 +1275,8 @@ impl ShellOwner {
                         .get(id)
                         .context("Conversation worker disappeared")?;
                     if card.pending.is_some()
+                        || card.materials.occupied()
+                        || card.composer.busy(&card.draft)
                         || card.composing
                         || (card.submitted && card.identity.is_none())
                     {
@@ -756,10 +1286,18 @@ impl ShellOwner {
                         );
                         return Ok(true);
                     }
+                    if let Some(transfer) = &switch.codex {
+                        ensure!(card.gate.managed_codex.as_ref().is_some_and(|service|
+                            Arc::ptr_eq(service, &transfer.card) && service.prepared(card.worker_generation, &transfer.facts.id)),
+                            "受管会话已变化，已保留会话模式");
+                    }
+                    let detach = switch.codex.as_ref().map(|t| (card.worker_generation, t.facts.clone()))
+                        .or_else(|| switch.antigravity.as_ref().map(|t| (card.worker_generation, t.settings.facts.clone())))
+                        .or_else(|| switch.dsh_source().map(|b| (card.worker_generation, b.facts.clone())));
                     self.arm_switch(root, id, switch, activity.clone())?;
                     let (reply, drain) = self.conversation_cards[id]
                         .worker
-                        .preflight_stop(Some(activity.clone()), true)?;
+                        .preflight_stop_checked(Some(activity.clone()), true, detach)?;
                     switch.phase = SwitchPhase::Arm(
                         reply,
                         activity,
@@ -789,6 +1327,13 @@ impl ShellOwner {
                     self.publish_switch(id, ConversationUpdate::SwitchStarted);
                 }
                 Err(mpsc::TryRecvError::Empty) if !expired => {}
+                    Err(mpsc::TryRecvError::Disconnected) if switch.codex.is_some() || switch.dsh_source().is_some() || switch.antigravity.is_some() => {
+                    switch.record.switching = false;
+                    switch.record.save(root, id)?;
+                    self.publish_switch(id, ConversationUpdate::SwitchFailed(SwitchError::Unavailable(
+                        "会话活动或设置已变化，已保留会话模式".into())));
+                    return Ok(true);
+                }
                 Err(error) => return Err(error.into()),
             },
             SwitchPhase::DrainConversation(drain) => match drain.drained.try_recv() {
@@ -853,11 +1398,17 @@ impl ShellOwner {
                 match reply.try_recv() {
                     Ok(Ok(())) => {
                         if matches!(switch.phase, SwitchPhase::CleanupTerminal(_)) {
-                            self.after_failed_start(root, id, switch)?;
+                            if switch.codex.is_some() && self.codex_terminals.contains_key(id) {
+                                switch.phase = SwitchPhase::DisconnectCodex;
+                            } else {
+                                self.after_failed_start(root, id, switch)?;
+                            }
                         } else if let Err(error) = self.persist_old_tail(root, id, switch) {
                             self.handle_bad_tail(root, id, switch, error)?;
                         } else {
-                            switch.phase = SwitchPhase::Start;
+                            switch.phase = if switch.codex.is_some() {
+                                SwitchPhase::DisconnectCodex
+                            } else { SwitchPhase::Start };
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) if !expired => {}
@@ -876,18 +1427,70 @@ impl ShellOwner {
                     }
                 }
             }
-            SwitchPhase::Start => {
+            SwitchPhase::RecheckCodex(reply) => {
+                match reply.try_recv() {
+                    Ok(true) if !expired => switch.phase = SwitchPhase::StartCheckedTerminal,
+                    // A deadline is not a shutdown receipt. Keep the single
+                    // bounded probe until it returns; never race it on Retry.
+                    Err(mpsc::TryRecvError::Empty) => (),
+                    _ if switch.codex.as_ref().is_some_and(|t| t.card.proxy_stopped()) => {
+                        return self.start_failed(root, id, switch, "codex_recheck",
+                            "已关闭新连接，但无法重新核实原终端的会话、设置和空闲状态".into());
+                    }
+                    _ => self.mark_switch_unconfirmed(root, id, switch),
+                }
+            }
+            SwitchPhase::Start | SwitchPhase::StartCheckedTerminal => {
                 if !self.terminal_release_is_confirmed(switch) {
                     self.mark_switch_unconfirmed(root, id, switch);
                     return Ok(false);
                 }
+                if let Some(scope) = &switch.scope
+                    && (!self.switch_scope_valid(id, scope, &switch.record, true)?
+                        || switch.antigravity.as_ref().is_some_and(|t| Some(&t.settings.facts.id) != switch.record.identity.as_ref())
+                        || switch.source.as_ref().is_some_and(|source| {
+                            Some(&source.settings.facts.id) != switch.record.identity.as_ref()
+                        }))
+                {
+                    self.mark_switch_unconfirmed(root, id, switch);
+                    return Ok(false);
+                }
                 let mode = switch.launch_mode();
+                if let Some(t) = &switch.codex {
+                    if self.codex_terminals.contains_key(id) || Some(&t.facts.id) != switch.record.identity.as_ref()
+                        || !t.card.proxy_stopped() {
+                        self.mark_switch_unconfirmed(root, id, switch);
+                        return Ok(false);
+                    }
+                    if mode == ConversationMode::Terminal && switch.failure.is_some()
+                        && matches!(switch.phase, SwitchPhase::Start) {
+                        // The old endpoint was single-use. Do not launch a PTY
+                        // until a fresh client has verified and disconnected.
+                        let transfer = t.clone();
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::Builder::new().name("matou-codex-recheck".into()).spawn(move || {
+                            let _ = tx.send(transfer.card.prepare_rollback(&transfer.facts));
+                        })?;
+                        switch.phase = SwitchPhase::RecheckCodex(rx);
+                        switch.deadline = Instant::now() + SWITCH_TIMEOUT;
+                        return Ok(false);
+                    }
+                    if !t.card.released(&t.facts) {
+                        return self.start_failed(root, id, switch, "codex_evidence",
+                            "连接已关闭，无法核实原会话与设置".into());
+                    }
+                }
                 if switch.checkpoint.is_none() {
                     self.persist_old_tail(root, id, switch)?;
                 }
                 match mode {
                     ConversationMode::Conversation => {
-                        match self.start_switch_conversation(root, id, &mut switch.record) {
+                        self.launching_ag = switch.antigravity.clone();
+                        self.launching_dsh = switch.dsh_source().cloned();
+                        let result = self.start_switch_conversation(root, id, &mut switch.record, switch.codex.as_ref());
+                        self.launching_ag = None;
+                        self.launching_dsh = None;
+                        match result {
                             Ok(()) => {
                                 switch.phase = SwitchPhase::ReadyConversation;
                                 switch.deadline = Instant::now() + SWITCH_TIMEOUT;
@@ -917,7 +1520,13 @@ impl ShellOwner {
                         let binding = self
                             .environment_provider_binding(id, &stored.kind)?
                             .filter(|binding| !binding.provider_session_id.trim().is_empty());
-                        switch.record.identity = if self.conversation_fixtures {
+                        switch.record.identity = if let Some(ag) = &switch.antigravity {
+                            Some(ag.settings.facts.id.clone())
+                        } else if let Some(source) = &switch.source {
+                            // A previously bound writer must never fall through to
+                            // legacy empty-transcript handling and start a new ID.
+                            Some(source.settings.facts.id.clone())
+                        } else if self.conversation_fixtures {
                             binding
                                 .filter(|binding| binding.resumable)
                                 .map(|binding| binding.provider_session_id)
@@ -941,7 +1550,15 @@ impl ShellOwner {
                             self.prepare_switch_backfill(root, id, &stored, switch);
                         self.switch_terminal_authority =
                             Some((id.into(), switch.record.identity.clone()));
+                        self.launching_codex = switch.codex.clone();
+                        self.launching_ag = switch.antigravity.clone();
+                        self.launching_dsh = switch.dsh_source().cloned();
+                        self.prepared_dsh_relaunch = switch.dsh_target.take();
                         let result = launch_terminal(self, id, switch.record.identity.as_deref());
+                        self.launching_ag = None;
+                        self.prepared_dsh_relaunch = None;
+                        self.launching_dsh = None;
+                        self.launching_codex = None;
                         self.switch_terminal_authority = None;
                         self.switch_terminal_backfill = None;
                         if let Err(error) = result {
@@ -966,12 +1583,22 @@ impl ShellOwner {
             }
             SwitchPhase::ReadyTerminal => {
                 let expected = switch.record.identity.as_deref();
-                let ready = match expected {
+                let ready = if let Some(transfer) = &switch.codex {
+                    self.codex_terminals.get(id).is_some_and(|terminal| {
+                        terminal.live() && Arc::ptr_eq(&terminal.card, &transfer.card) && self.environment_worker_active(id)
+                            && self.shells[id].worker.process_id() == terminal.pid
+                            && terminal.ready.try_recv().is_ok_and(|facts| facts == transfer.facts)
+                    })
+                } else { match expected {
                     Some(expected) => self.terminal_relaunch_identity_confirmed(id, expected),
                     None => self.environment_worker_active(id),
-                };
+                }};
                 if !ready {
-                    if expired || expected.is_none() {
+                    let exited = self.shells.get(id).is_some_and(|s| s.ended && s.worker.is_finished() && !s.retiring);
+                    let rejected = switch.antigravity.is_some() && self.shells.get(id)
+                        .and_then(|s| s.ag_guard.as_ref()).is_none_or(|g| g.rejected);
+                    if expired || exited || rejected || expected.is_none() || switch.codex.is_some() && self.codex_terminals.get(id).is_none_or(|t| !t.live()) {
+                        if let Some(t) = self.codex_terminals.get(id) { t.admit(false); }
                         let shell = self.shells.get(id);
                         let secrets = shell
                             .and_then(|shell| shell.hook.as_ref())
@@ -992,12 +1619,22 @@ impl ShellOwner {
                             self.environment_worker_active(id),
                         );
                         let reason = reason.to_owned();
-                        if self.shells.get(id).is_some_and(|shell| {
-                            shell.ended && shell.worker.is_finished() && !shell.retiring
-                        }) {
+                        if exited {
                             let mut shell =
                                 self.shells.remove(id).expect("verified finished terminal");
-                            let _ = shell.worker.join_after_shutdown();
+                            switch.terminal_session = Some(shell.worker.process_id());
+                            let joined = shell.worker.join_after_shutdown();
+                            if shell.exit_error.is_some() || joined.is_err() {
+                                switch.terminal_cleanup_unprovable = true;
+                                self.mark_switch_unconfirmed(root, id, switch);
+                                return Ok(false);
+                            }
+                            if switch.codex.is_some() {
+                                switch.note_failed_start(reason);
+                                switch.deadline = Instant::now() + SWITCH_TIMEOUT;
+                                switch.phase = SwitchPhase::DisconnectCodex;
+                                return Ok(false);
+                            }
                         } else if self.has_shell_worker(id) {
                             let pid = self.shells.get(id).map(|shell| shell.worker.process_id());
                             if let Ok(receiver) = self.stop_for_catalog_load(id) {
@@ -1009,6 +1646,10 @@ impl ShellOwner {
                                 return Ok(false);
                             }
                         }
+                        if switch.codex.is_some() {
+                            self.mark_switch_unconfirmed(root, id, switch);
+                            return Ok(false);
+                        }
                         return self.start_failed(root, id, switch, "terminal_identity", reason);
                     }
                     return Ok(false);
@@ -1019,6 +1660,7 @@ impl ShellOwner {
                     .verify_switch_tail(root, id, switch)
                     .and_then(|()| self.commit_switch(root, id, switch, backfill))
                 {
+                    if let Some(t) = self.codex_terminals.get(id) { t.admit(false); }
                     switch.terminal_ready = false;
                     switch.terminal_session =
                         self.shells.get(id).map(|shell| shell.worker.process_id());
@@ -1027,17 +1669,33 @@ impl ShellOwner {
                     switch.deadline = Instant::now() + SWITCH_TIMEOUT;
                     return Ok(false);
                 }
+                if let Some(t) = self.codex_terminals.get(id) { t.admit(true); }
                 return Ok(true);
             }
-            SwitchPhase::ReadyConversation => {
+            SwitchPhase::ReadyConversation | SwitchPhase::VerifyAg(..) => {
                 let card = self
                     .conversation_cards
                     .get(id)
                     .context("Conversation worker disappeared")?;
                 let reported_error = card.start_error.is_some();
                 let ready = matches!(card.state, EngineState::Ready { .. });
+                let mut verified = true;
+                if ready && !reported_error && let Some(ag) = &switch.antigravity {
+                    if let SwitchPhase::VerifyAg(generation, reply) = &switch.phase {
+                        verified = match reply.try_recv() {
+                            Ok(Some(facts)) => !expired && *generation == card.worker_generation && facts == ag.settings.facts,
+                            Err(mpsc::TryRecvError::Empty) if !expired => return Ok(false),
+                            _ => false,
+                        };
+                    } else {
+                        switch.phase = SwitchPhase::VerifyAg(card.worker_generation, card.worker.probe_detach(card.worker_generation));
+                        return Ok(false);
+                    }
+                }
                 let failure = if let Some(error) = &card.start_error {
                     Some(error.clone())
+                } else if !verified {
+                    Some("无法核实反重力会话的当前账号、权限和模型".into())
                 } else if ready {
                     let valid = card.ready_identity_matches(id, switch.record.identity.as_deref());
                     let result = if valid {
@@ -1106,13 +1764,15 @@ impl ShellOwner {
                     && hook.codex_resume.is_none()
             }
             LaunchProfile::Antigravity => {
-                hook.antigravity
+                shell.ag_guard.as_ref().is_none_or(|g| g.admitted && !g.rejected)
+                    && hook.antigravity
                     .as_ref()
                     .and_then(|run| run.run.conversation_id())
                     == Some(expected)
             }
-            LaunchProfile::Dsh => matches!(
-                hook.dsh.as_ref().map(|observation| observation),
+            LaunchProfile::Dsh => hook._registration.dsh_guard.as_ref().is_none_or(|guard| guard.admitted)
+                && matches!(
+                hook.dsh.as_ref(),
                 Some(crate::owner::DshObservation::Resume(resume, _))
                     if matches!(
                         resume.state(),
@@ -1221,7 +1881,79 @@ impl ShellOwner {
         switch: &mut ModeSwitch,
         backfill: BackfillStatus,
     ) -> Result<()> {
+        if let Some(scope) = &switch.scope {
+            ensure!(
+                self.switch_scope_valid(id, scope, &switch.record, false)?,
+                "The switch target changed before admission"
+            );
+        }
         let mode = switch.launch_mode();
+        if let Some(transfer) = &switch.codex {
+            ensure!(Some(&transfer.facts.id) == switch.record.identity.as_ref(), "原会话身份不符");
+            match mode {
+                ConversationMode::Conversation => {
+                    let card = &self.conversation_cards[id];
+                    ensure!(card.gate.managed_codex.as_ref().is_some_and(|c| Arc::ptr_eq(c, &transfer.card))
+                        && card.gate.current.as_ref().is_some_and(|b| b.facts == transfer.facts), "无法确认原会话设置");
+                }
+                ConversationMode::Terminal => ensure!(switch.terminal_ready && self.codex_terminals.get(id)
+                    .is_some_and(|t| Arc::ptr_eq(&t.card, &transfer.card) && t.source == transfer.facts), "无法确认终端设置"),
+            }
+        } else if let Some(ag) = &switch.antigravity {
+            let actual = match mode {
+                ConversationMode::Conversation => self.conversation_cards.get(id)
+                    .filter(|c| c.gate.launch.ag_client.as_ref() == Some(&ag.client))
+                    .and_then(|c| c.gate.current.as_ref()),
+                ConversationMode::Terminal => self.shells.get(id)
+                    .and_then(|s| s.ag_guard.as_ref())
+                    .filter(|g| g.client == ag.client && switch.terminal_ready)
+                    .and_then(|g| g.current()),
+            };
+            ensure!(switch.record.identity.as_ref() == Some(&ag.settings.facts.id)
+                && actual.is_some_and(|s| ag_handoff::same_settings(s, &ag.settings)), "无法核实交接后的反重力会话设置");
+        } else if switch.source.is_some()
+            || (switch.scope.is_some()
+                && !self.conversation_fixtures
+                && switch.record.identity.is_some())
+        {
+            let source = switch.source.as_ref().context("缺少原会话设置")?;
+            let actual = match mode {
+                ConversationMode::Conversation => self
+                    .conversation_cards
+                    .get(id)
+                    .and_then(|card| card.gate.current.as_ref()),
+                ConversationMode::Terminal => self
+                    .shells
+                    .get(id)
+                    .and_then(|shell| shell.handoff_settings.as_ref()),
+            };
+            ensure!(
+                switch.record.identity.as_ref() == Some(&source.settings.facts.id)
+                    && actual.is_some_and(|snapshot| snapshot.matches_handoff(&source.settings)),
+                "无法核实交接后的会话设置"
+            );
+        }
+        let staged = mode == ConversationMode::Conversation
+            && self.restore_verification_v1 && !self.conversation_fixtures;
+        let staged_ready = if staged {
+            let card = &self.conversation_cards[id];
+            let snapshot = card.gate.current.as_ref().context("缺少会话设置")?;
+            ensure!(snapshot.facts.provider == card.spec.provider
+                && Some(&snapshot.facts.id) == card.identity.as_ref(), "原会话身份不符");
+            if let Some(expected) = card.resume_expected.as_deref() {
+                let binding = self.environment_provider_binding(id, provider_kind(card.spec.provider))?;
+                ensure!(binding.is_some_and(|b| b.resumable && b.provider_session_id == expected)
+                    && switch.record.identity.as_deref() == Some(expected), "原会话身份不符");
+                // Older protocols have no source-settings contract.
+                if switch.scope.is_none() {
+                    ensure!(snapshot.check_target(expected, None).is_ok(), "无法核实交接后的会话设置");
+                }
+            }
+            Some(card.start_updates.iter().find_map(|u| match u {
+                ConversationUpdate::Envelope(e) if matches!(e.event, conversation::ConversationEvent::Ready) => Some(e.clone()),
+                _ => None,
+            }).context("未收到会话就绪确认")?)
+        } else { None };
         let previous = switch.record.conversation_mode;
         let previous_backfill = switch.record.backfill.clone();
         if switch.failure.is_none() && mode == ConversationMode::Conversation {
@@ -1271,6 +2003,22 @@ impl ShellOwner {
             );
             return Err(error);
         }
+        if let Some(ready) = staged_ready {
+            // Last fallible step. Never refresh the baseline on a rollback.
+            let mut card = self.conversation_cards.remove(id).unwrap();
+            let result = self.persist_conversation_identity(id, &mut card, &ready, switch.failure.is_none());
+            self.conversation_cards.insert(id.into(), card);
+            match result {
+                Ok(events) => self.pending.extend(events),
+                Err(error) => {
+                    switch.record.conversation_mode = previous;
+                    switch.record.backfill = previous_backfill;
+                    switch.record.switching = true;
+                    switch.record.save(root, id)?;
+                    return Err(error);
+                }
+            }
+        }
         if mode == ConversationMode::Conversation {
             self.conversation_modes.insert(id.into());
         } else {
@@ -1283,6 +2031,11 @@ impl ShellOwner {
             let draft = card.draft.clone();
             let state = card.state;
             let mut buffered = std::mem::take(&mut card.start_updates);
+            // A rollback can reuse the mounted view, so it won't subscribe
+            // again. The replacement worker always needs a fresh catalog.
+            if self.composer_v1 && !card.composer.subscribed() {
+                buffered.extend(card.subscribe());
+            }
             buffered.retain(|update| !matches!(update, ConversationUpdate::Draft(snapshot) if snapshot.is_older_than(&draft)));
             #[cfg(feature = "conversation-fake")]
             for update in &buffered {
@@ -1307,7 +2060,10 @@ impl ShellOwner {
             );
             self.publish_switch(
                 id,
-                ConversationUpdate::SwitchFailed(SwitchError::RolledBack { new_engine, stopped_tasks: switch.stopped_tasks }),
+                ConversationUpdate::SwitchFailed(SwitchError::RolledBack {
+                    new_engine,
+                    stopped_tasks: switch.stopped_tasks,
+                }),
             );
             // RolledBack is a transport-level result. Publish a user-facing
             // error as well so a provider cannot silently return to the card.
@@ -1336,7 +2092,21 @@ impl ShellOwner {
         root: &Path,
         id: &str,
         record: &mut ConversationModeRecord,
+        codex: Option<&CodexTransfer>,
     ) -> Result<()> {
+        if let Some(transfer) = codex {
+            ensure!(!self.has_shell_worker(id) && !self.conversation_cards.contains_key(id)
+                && transfer.card.released(&transfer.facts), "未确认终端退出");
+            let stored = self.session(id)?.context("原卡已关闭")?;
+            let binding = self.codex_binding(id)?.context("未找到原会话")?;
+            ensure!(stored.kind == "codex" && binding.resumable && binding.provider_session_id == transfer.facts.id,
+                "未确认原会话绑定");
+            let mut card = ConversationCard::real_with_listener(stored, record,
+                transfer.card.resume_plan(&transfer.facts.id), Some(&binding), None, Some(transfer.card.clone()))?;
+            card.deliveries = self.parked_conversation_deliveries.remove(id).unwrap_or_default();
+            self.conversation_cards.insert(id.into(), card);
+            return Ok(());
+        }
         if !self.conversation_fixtures {
             let parked = self
                 .parked_conversation_deliveries
@@ -1363,7 +2133,7 @@ impl ShellOwner {
             );
             let path = fake_conversation_history_path(root, id);
             let adapter = self.switch_test_adapter.take();
-            let mut card = ConversationCard::local_fixture(stored, path, record, adapter)?;
+            let mut card = ConversationCard::fixture_at(stored, path, record, adapter, self.fourcard_slot(root, id)?)?;
             card.deliveries = self
                 .parked_conversation_deliveries
                 .remove(id)
@@ -1380,6 +2150,11 @@ impl ShellOwner {
 }
 
 impl ModeSwitch {
+    fn dsh_source(&self) -> Option<&restore::Baseline> {
+        self.source.as_ref().map(|source| &source.settings)
+            .filter(|b| b.facts.provider == ProviderId::Dsh)
+    }
+
     fn launch_mode(&self) -> ConversationMode {
         if self.failure.is_some() {
             self.record.conversation_mode
@@ -1404,12 +2179,19 @@ fn switch_backfill(window: &ConversationHistoryWindow, path: &Path) -> TerminalB
             // from copying the entire transcript again during this handoff.
             return TerminalBackfill::without_output(None);
         }
-        return TerminalBackfill::conversation(
-            &ClaudeHistory::new(path),
-            &window.id,
-            start,
-            end,
-        );
+        return TerminalBackfill::conversation(&ClaudeHistory::new(path), &window.id, start, end);
     }
     TerminalBackfill::without_output(Some(HistoryGapKind::InvalidCursor))
+}
+
+fn retry_after_workers(unprovable: bool, awaiting_relay: bool) -> Option<SwitchPhase> {
+    if unprovable { return None; }
+    Some(if awaiting_relay { SwitchPhase::DisconnectCodex } else { SwitchPhase::Start })
+}
+
+#[test]
+fn quit15_retry_must_collect_late_relay_receipt_before_start() {
+    assert!(retry_after_workers(true, true).is_none());
+    assert!(matches!(retry_after_workers(false, false), Some(SwitchPhase::Start)));
+    assert!(matches!(retry_after_workers(false, true), Some(SwitchPhase::DisconnectCodex)));
 }

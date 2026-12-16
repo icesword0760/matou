@@ -1,9 +1,5 @@
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -17,73 +13,7 @@ use matou_native_runtime::conversation::{
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_millis(60);
-const STARTUP: Duration = Duration::from_millis(750);
-
-struct Fixture {
-    dir: PathBuf,
-    spec: StartSpec,
-    launch: CodexLaunch,
-}
-
-impl Fixture {
-    fn new(scenario: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "matou-codex-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|path| path.join(if cfg!(windows) { "node.exe" } else { "node" }))
-            .find(|path| path.is_absolute() && path.is_file())
-            .expect("node on PATH for the offline fixture");
-        let launch = CodexLaunch {
-            executable: node,
-            args: vec![OsString::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/codex/fake-codex.cjs",
-            ))],
-            env: BTreeMap::from([
-                ("MATOU_CODEX_SCENARIO".into(), scenario.into()),
-                (
-                    "MATOU_CODEX_LOG".into(),
-                    dir.join("wire.jsonl").into_os_string(),
-                ),
-            ]),
-            inherit_env: false,
-        };
-        Self {
-            spec: StartSpec {
-                provider: ProviderId::Codex,
-                card_id: dir.file_name().unwrap().to_string_lossy().into_owned(),
-                generation: 4,
-                cwd: dir.clone(),
-            },
-            dir,
-            launch,
-        }
-    }
-
-    fn adapter(&self) -> CodexAdapter {
-        CodexAdapter::new(self.launch.clone(), self.spec.clone()).with_timeouts(STARTUP, STARTUP)
-    }
-
-    fn log(&self) -> Vec<Value> {
-        fs::read_to_string(self.dir.join("wire.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
+include!("fixtures/codex/fixture.rs");
 
 #[test]
 fn opens_a_thread_only_after_initialize_and_ready_uses_thread_id() {
@@ -92,6 +22,13 @@ fn opens_a_thread_only_after_initialize_and_ready_uses_thread_id() {
     adapter.set_model("fake-model").unwrap();
     adapter.set_permission_mode("on-request").unwrap();
     assert_eq!(adapter.start(fixture.spec.clone()).unwrap(), "thread-1");
+    use matou_native_runtime::protocol::{ApprovalPolicy, PermissionFact, Reviewer, SandboxScope};
+    assert_eq!(adapter.permission_fact(), Some(PermissionFact::Codex {
+        plan: false,
+        sandbox: SandboxScope::Workspace { extra_roots: false, temp: true },
+        approval: ApprovalPolicy::OnRequest,
+        reviewer: Reviewer::User,
+    }));
     let events = adapter.poll(WAIT).unwrap();
     assert_eq!(events.len(), 1);
     let ready = &events[0];
@@ -117,6 +54,7 @@ fn opens_a_thread_only_after_initialize_and_ready_uses_thread_id() {
         })
     );
     adapter.shutdown().unwrap();
+    assert_eq!(adapter.permission_fact(), None);
 }
 
 #[test]
@@ -124,8 +62,17 @@ fn resumes_exact_thread_and_rejects_incorrect_readback() {
     let fixture = Fixture::new("normal");
     let mut adapter = fixture.adapter();
     assert_eq!(adapter.resume("old-thread".into()).unwrap(), "old-thread");
+    let facts = adapter.restore_facts().unwrap();
+    assert!(facts.confirmed && facts.id == "old-thread");
+    assert_eq!(facts.cwd.unwrap().canonicalize().unwrap(), fixture.spec.cwd.canonicalize().unwrap());
+    assert_eq!(facts.route.as_deref(), Some("fixture"));
+    assert_eq!(facts.model.as_deref(), Some("fake-model"));
+    assert_eq!(facts.effort.as_deref(), Some("high"));
+    assert_eq!(facts.network, Some(false));
+    assert_eq!(facts.permission, adapter.permission_fact());
     assert_eq!(adapter.poll(WAIT).unwrap()[0].meta.session_id, "old-thread");
     let frames = fixture.log();
+    assert!(adapter.permission_fact().is_some());
     assert_eq!(frames[2]["method"], "thread/resume");
     assert_eq!(frames[2]["params"]["threadId"], "old-thread");
     adapter.shutdown().unwrap();
@@ -478,6 +425,7 @@ fn grants_only_the_requested_permissions_and_reports_a_closed_pipe() {
         matches!(e, ConversationEvent::ApprovalRequested { .. })
     });
     let (meta, request) = approvals(&events)["permissions"];
+    let policy = adapter.permission_fact().unwrap();
     assert_eq!(
         adapter
             .answer_approval(meta, request, approve("accept"))
@@ -494,6 +442,7 @@ fn grants_only_the_requested_permissions_and_reports_a_closed_pipe() {
             }
         )
     });
+    assert_eq!(adapter.permission_fact(), Some(policy));
     assert_eq!(
         fixture.log()[3],
         json!({"id":-9,"result":{"permissions":{"network":{"enabled":true}},"scope":"turn"}})
@@ -1211,13 +1160,11 @@ fn permits_fresh_input_after_a_turn_ends_without_its_start_reply() {
         .adapter()
         .with_timeouts(STARTUP, Duration::from_millis(120));
     adapter.start(fixture.spec.clone()).unwrap();
-    assert_eq!(
-        adapter
-            .send(send_input("first turn", SendIntent::NewTurn))
-            .unwrap_err()
-            .code,
-        "turn_start_unconfirmed"
-    );
+    let error = adapter
+        .send(send_input("first turn", SendIntent::NewTurn))
+        .unwrap_err();
+    assert_eq!(error.code, "turn_start_unconfirmed");
+    assert!(error.retryable);
     read_until(&mut adapter, |e| {
         matches!(e, ConversationEvent::TurnEnded { .. })
     });

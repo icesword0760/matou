@@ -204,7 +204,10 @@ fn continuous_client_values_preserve_scroll_input_ack_and_unicode_order() -> Res
     let session = "会话\n🙂";
     let bytes = vec![0, 255, 128, 27, 13, 10];
     let messages = [
-        ClientMessage::Hello { version: VERSION },
+        ClientMessage::Hello {
+            version: VERSION,
+            features: Default::default(),
+        },
         ClientMessage::Command(Command::ScrollTo {
             session_id: session.into(),
             row: u64::MAX - 2,
@@ -253,7 +256,7 @@ fn continuous_client_values_preserve_scroll_input_ack_and_unicode_order() -> Res
     // Adjacent JSON values prove this is not a fresh line parser per message.
     stream.bytes.retain(|byte| *byte != b'\n');
     let mut decoded = read_messages::<ClientMessage>(Fragmented(&stream.bytes));
-    let ClientMessage::Hello { version } = decoded.next().context("Hello")?? else {
+    let ClientMessage::Hello { version, .. } = decoded.next().context("Hello")?? else {
         bail!("Hello")
     };
     check_version(version)?;
@@ -478,9 +481,15 @@ fn eof_truncation_invalid_json_palette_version_and_io_errors_remain_distinct() -
             .is_none()
     );
     let mut stream = Vec::new();
-    write_message(&mut stream, &ServerMessage::Hello { version: VERSION })?;
+    write_message(
+        &mut stream,
+        &ServerMessage::Hello {
+            version: VERSION,
+            features: Default::default(),
+        },
+    )?;
     let mut messages = read_messages::<ServerMessage>(&stream[..]);
-    let ServerMessage::Hello { version } = messages.next().context("server Hello")?? else {
+    let ServerMessage::Hello { version, .. } = messages.next().context("server Hello")?? else {
         bail!("Hello")
     };
     check_version(version)?;
@@ -563,10 +572,79 @@ fn eof_truncation_invalid_json_palette_version_and_io_errors_remain_distinct() -
         }
     }
     assert!(
-        write_message(&mut BrokenFlush, &ClientMessage::Hello { version: VERSION })
-            .unwrap_err()
-            .to_string()
-            .contains("flush failure")
+        write_message(
+            &mut BrokenFlush,
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Default::default()
+            }
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("flush failure")
     );
+    Ok(())
+}
+
+#[test]
+fn hello_old_and_new_decoders_accept_both_directions() -> Result<()> {
+    // The original client and server used the same externally tagged Hello.
+    #[derive(Serialize, serde::Deserialize)]
+    enum LegacyMessage {
+        Hello { version: u32 },
+    }
+    let old = serde_json::to_value(LegacyMessage::Hello { version: VERSION })?;
+    let new = json!({"Hello":{"version":VERSION,"features":{"composer_v1":true}}});
+    let _: LegacyMessage = serde_json::from_value(new.clone())?;
+    for wire in [old, new] {
+        let client: ClientMessage = serde_json::from_value(wire.clone())?;
+        let server: ServerMessage = serde_json::from_value(wire.clone())?;
+        for encoded in [serde_json::to_value(client)?, serde_json::to_value(server)?] {
+            let LegacyMessage::Hello { version } = serde_json::from_value(encoded.clone())?;
+            check_version(version)?;
+            assert_eq!(encoded, wire);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn private_child_negotiates_composer_per_connection() -> Result<()> {
+    use matou_native_runtime::protocol::Features;
+    use std::process::{Command as Child, Stdio};
+    for (enabled, offered) in [(false, true), (true, false), (true, true)] {
+        let root = tempfile::tempdir()?;
+        let mut child = Child::new(env!("CARGO_BIN_EXE_matou-native-runtime"))
+            .arg("--data-root")
+            .arg(root.path())
+            .env("MATOU_COMPOSER_V1", if enabled { "1" } else { "0" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        write_message(
+            &mut input,
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Features {
+                    composer_v1: offered,
+                    ..Features::default()
+                },
+            },
+        )?;
+        input.flush()?;
+        let reply = read_messages::<ServerMessage>(child.stdout.take().unwrap())
+            .next()
+            .unwrap();
+        child.kill().ok();
+        child.wait()?;
+        let ServerMessage::Hello { features, .. } = reply? else {
+            bail!("missing hello")
+        };
+        assert_eq!(
+            features.composer_v1,
+            cfg!(debug_assertions) && enabled && offered
+        );
+    }
     Ok(())
 }

@@ -25,11 +25,17 @@ fn seed(data: &Path) -> Result<Vec<u8>> {
 fn hello(child: &mut RuntimeChild) -> Result<()> {
     write_message(
         child.input.as_mut().context("child stdin")?,
-        &ClientMessage::Hello { version: VERSION },
+        &ClientMessage::Hello {
+            version: VERSION,
+            features: Default::default(),
+        },
     )?;
     ensure!(matches!(
         child.messages.recv_timeout(TIMEOUT)??,
-        ServerMessage::Hello { version: VERSION }
+        ServerMessage::Hello {
+            version: VERSION,
+            ..
+        }
     ));
     Ok(())
 }

@@ -7,8 +7,16 @@ mod requests;
 mod settings;
 mod stream;
 
-pub(super) use requests::{DELIVERY_UNKNOWN, answer_was_not_written};
-pub(super) use stream::COMPACTION_ITEM_PREFIX;
+/// Only a native image block represents a photo. A typed "[图片]" stays text.
+/// A path or external URL is never a request to read or fetch the image.
+pub(super) fn is_image(part: &serde_json::Value) -> bool {
+    matches!(part["type"].as_str(), Some("image" | "localImage"))
+}
 
-pub use adapter::CodexAdapter;
-pub use process::CodexLaunch;
+pub(super) use requests::{DELIVERY_UNKNOWN, answer_was_not_written};
+
+pub use adapter::{AccountCandidate, CodexAdapter, PathDestination};
+pub(crate) use adapter::{ManagedCodex, Terminal};
+#[cfg(test)]
+pub(crate) use process::isolated_launch;
+pub use process::{AppServer, CodexLaunch, PrivateService};

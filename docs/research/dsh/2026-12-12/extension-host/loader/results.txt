@@ -1,0 +1,34 @@
+Node 24.13.0 DSH 0.2.2-rc.1 Cordis 4.1.0 Loader 1.1.0
+control loader=sdk-jsonrpc-server readers=1
+  no patch: custom unknown
+  trace=none create=0 agents=0/0 readers=0 shutdown=ack exit=0
+valid loader=local readers=1
+  same-agent answer=a approval=allowed-once
+  compact=null route=B steer=queued stop=aborted idle retained=1
+  rejected frames=4 local, 8 SDK
+  accepted frames: initialize > session/resume > user-question/ask > session.event > local/select > approval/request > session/wait > session.event > session.event > local/compact > session.event > session.status > session.event > session.event > session/prompt > session.event > local/steer > session.event > session.status > local/stop > shutdown
+  trace=read>read-close>write>append>write-close create=0 agents=1/1 readers=0 shutdown=ack exit=0
+child loader=local readers=1
+  resume=identity prompt/query/cwd-get/cwd-set blocked before+after
+  trace=read>read-close create=0 agents=0/0 readers=0 shutdown=ack exit=0
+directory loader=local readers=1
+  resume=identity prompt/query/cwd-get/cwd-set blocked before+after
+  trace=read>read-close create=0 agents=0/0 readers=0 shutdown=ack exit=0
+missing loader=local readers=1
+  resume=missing prompt/query/cwd-get/cwd-set blocked before+after
+  trace=read create=0 agents=0/0 readers=0 shutdown=ack exit=0
+card loader=local readers=1
+  resume=card prompt/query/cwd-get/cwd-set blocked before+after
+  trace=none create=0 agents=0/0 readers=0 shutdown=ack exit=0
+wrong-id loader=local readers=1
+  resume=card prompt/query/cwd-get/cwd-set blocked before+after
+  trace=none create=0 agents=0/0 readers=0 shutdown=ack exit=0
+stale loader=local readers=1
+  resume=card prompt/query/cwd-get/cwd-set blocked before+after
+  trace=none create=0 agents=0/0 readers=0 shutdown=ack exit=0
+reused loader=local readers=1
+  resume=identity prompt/query/cwd-get/cwd-set blocked before+after
+  trace=read>read-close create=0 agents=0/0 readers=0 shutdown=ack exit=0
+swap loader=local readers=1
+  resume=post-open-mismatch prompt/query/cwd-get/cwd-set blocked before+after
+  trace=read>read-close>write>append>write-close create=0 agents=1/1 readers=0 shutdown=ack exit=0

@@ -2995,6 +2995,8 @@ struct ConversationModeSetting {
     title: String,
     selected: ConversationMode,
     supported_provider: bool,
+    checking: bool,
+    waiting_for_decision: bool,
 }
 
 impl ConversationModeSetting {
@@ -3020,6 +3022,8 @@ fn conversation_mode_settings_keep_provider_return_available_and_disable_unsuppo
         title: "Fixture".into(),
         selected: ConversationMode::Conversation,
         supported_provider: true,
+        checking: false,
+        waiting_for_decision: false,
     };
     let locale = InterfaceLocale::Chinese;
     assert_eq!(
@@ -6881,13 +6885,39 @@ impl SettingsShell {
         title: String,
         selected: ConversationMode,
         supported_provider: bool,
+        checking: bool,
+        waiting_for_decision: bool,
     ) {
         self.conversation_mode = Some(ConversationModeSetting {
             id,
             title,
             selected,
             supported_provider,
+            checking,
+            waiting_for_decision,
         });
+    }
+
+    pub(crate) fn conversation_card(&self) -> Option<&str> {
+        self.conversation_mode.as_ref().map(|mode| mode.id.as_str())
+    }
+
+    pub(crate) fn update_pending_decision(&mut self, id: &str, waiting: bool, cx: &mut Context<Self>) {
+        if let Some(setting) = self.conversation_mode.as_mut()
+            && setting.id == id && setting.waiting_for_decision != waiting
+        {
+            setting.waiting_for_decision = waiting;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn checking_conversation_mode(&mut self, id: &str, checking: bool, cx: &mut Context<Self>) {
+        if let Some(setting) = self.conversation_mode.as_mut()
+            && setting.id == id && setting.checking != checking
+        {
+            setting.checking = checking;
+            cx.notify();
+        }
     }
 
     #[cfg(test)]
@@ -6920,7 +6950,13 @@ impl SettingsShell {
                         .text_size(px(12.))
                         .font_weight(FontWeight(650.))
                         .text_color(rgba(palette.workspace.text))
-                        .child(self.locale.text("当前会话的显示方式", "Current card view")),
+                        .flex().items_center().justify_between()
+                        .child(self.locale.text("当前会话的显示方式", "Current card view"))
+                        .when(setting.checking, |line| line.child(
+                            div().text_size(px(11.)).font_weight(FontWeight::NORMAL)
+                                .text_color(rgba(palette.workspace.muted))
+                                .child(self.locale.text("正在核实会话设置…", "Checking session settings…"))
+                        )),
                 )
                 .child(
                     div()
@@ -6943,6 +6979,14 @@ impl SettingsShell {
                     .map(|(index, (mode, label))| {
                         let id = id.clone();
                         let unavailable = setting.unavailable(mode, self.locale);
+                        let hint = unavailable.or_else(|| {
+                            (mode == ConversationMode::Terminal && mode != *selected
+                                && setting.waiting_for_decision)
+                                .then(|| self.locale.text(
+                                    "有审批或问题等你处理。切换到终端会结束这次请求。",
+                                    "An approval or question is waiting. Switching to terminal ends this request.",
+                                ))
+                        });
                         let option = div()
                             .id(("settings-conversation-mode", index))
                             .w_full()
@@ -6956,18 +7000,19 @@ impl SettingsShell {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1().min_w_0()
                                     .gap(px(3.))
                                     .child(
                                         div().text_color(rgba(palette.workspace.text)).child(label),
                                     )
-                                    .children(unavailable.map(|reason| {
+                                    .children(hint.map(|reason| {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(rgba(palette.workspace.muted))
                                             .child(reason)
                                     })),
                             );
-                        if read_only || unavailable.is_some() {
+                        if read_only || setting.checking || unavailable.is_some() {
                             option
                         } else {
                             wire_button(

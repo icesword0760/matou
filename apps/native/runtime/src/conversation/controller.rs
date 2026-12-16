@@ -171,6 +171,200 @@ impl SessionController {
         Ok(())
     }
 
+    pub(super) fn discovery(
+        &mut self,
+        retry: bool,
+    ) -> Option<std::sync::Arc<crate::protocol::Discovery>> {
+        if !matches!(self.state(), EngineState::Ready { .. }) {
+            return None;
+        }
+        self.adapter.as_mut()?.discovery(retry)
+    }
+
+    pub(super) fn refresh_models(&mut self, generation: u64) {
+        if generation == self.generation()
+            && matches!(self.provider, ProviderId::Claude | ProviderId::Codex | ProviderId::Dsh)
+            && matches!(
+                self.state(),
+                EngineState::Ready {
+                    waiting: false,
+                    root_running: false,
+                    ..
+                }
+            )
+            && self.pending_requests().is_empty()
+            && let Some(adapter) = self.adapter.as_mut()
+        {
+            let _ = adapter.refresh_model_options();
+        }
+    }
+    pub(super) fn path_probe_busy(&self) -> bool {
+        self.can_poll()
+            && (!matches!(
+                self.state(),
+                EngineState::Ready {
+                    idle: true,
+                    waiting: false,
+                    root_running: false,
+                    background_tasks: 0
+                }
+            ) || !self.pending_requests().is_empty())
+    }
+
+    pub(super) fn path_destination(
+        &mut self,
+        generation: u64,
+        scope: &str,
+    ) -> Option<super::codex::PathDestination> {
+        if self.provider != ProviderId::Codex
+            || generation != self.generation()
+            || self.path_probe_busy()
+            || self.material_scope().as_deref() != Some(scope)
+        {
+            return None;
+        }
+        self.adapter.as_mut()?.path_destination()
+    }
+
+    pub(super) fn workspace_input(&self) -> Option<super::WorkspaceInput> {
+        let destination = self.adapter.as_ref()?.workspace_input()?;
+        (!destination.session.trim().is_empty()
+            && !destination.label.trim().is_empty()
+            && destination.label.len() <= 128
+            && !destination.label.chars().any(char::is_control))
+            .then_some(destination)
+    }
+    pub(super) fn supports_compact(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|a| a.supports_compact())
+    }
+    pub(super) fn supports_steer(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|a| a.supports_steer())
+    }
+    pub(super) fn review_ready(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|a| a.review_ready())
+    }
+    pub(super) fn codex_plan_change(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|a| a.codex_plan_change())
+    }
+    pub(super) fn codex_goal(&self) -> Option<&crate::protocol::GoalView> {
+        self.adapter.as_ref()?.codex_goal()
+    }
+    pub(super) fn material_scope(&self) -> Option<String> {
+        let adapter = self.adapter.as_ref()?;
+        if !matches!(self.state(), EngineState::Ready { .. }) || !adapter.supports_materials() {
+            return None;
+        }
+        let scope = adapter.material_scope();
+        (!scope.is_empty()).then_some(scope)
+    }
+    pub(super) fn permission_source(&self) -> Option<String> {
+        if self.provider() != ProviderId::Antigravity {
+            return None;
+        }
+        // ACP's session revision is independent of image support.
+        let source = self.adapter.as_ref()?.material_scope();
+        (!source.is_empty()).then_some(source)
+    }
+    pub(super) fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
+        self.adapter.as_ref()?.reasoning_options()
+    }
+    pub(super) fn material_result(
+        &self,
+        op: &super::CheckedOperation,
+    ) -> Option<crate::protocol::OperationOutcome> {
+        if !self.matches_identity(op.meta()) || !matches!(self.state(), EngineState::Ready { .. }) {
+            return Some(crate::protocol::OperationOutcome::Unknown);
+        }
+        self.adapter.as_ref()?.material_result(op)
+    }
+    pub(super) fn interrupt_material(
+        &mut self,
+        meta: &EventMeta,
+        turn: &str,
+    ) -> crate::protocol::OperationOutcome {
+        use crate::protocol::OperationOutcome::*;
+        if self.provider != ProviderId::Antigravity
+            || !self.matches_identity(meta)
+            || self.root_turn.as_deref() != Some(turn)
+            || !self.pending_requests().is_empty()
+        {
+            return Rejected;
+        }
+        match self.adapter.as_mut().map(|a| a.interrupt()) {
+            Some(Ok(())) => Accepted,
+            _ => Unknown,
+        }
+    }
+    pub(super) fn preflight_detach(&mut self, generation: u64) -> Option<super::restore::RestoreFacts> {
+        if generation != self.generation() || !matches!(self.state(), EngineState::Ready {
+            idle: true, root_running: false, waiting: false, background_tasks: 0,
+        }) { return None; }
+        let activity = self.switch_activity();
+        if activity.pending || activity.running { return None; }
+        self.adapter.as_mut()?.preflight_detach()
+    }
+
+    pub(super) fn restore_facts(&self) -> Option<super::restore::RestoreFacts> {
+        self.adapter.as_ref()?.restore_facts()
+    }
+
+    pub(super) fn permission_fact(&self) -> Option<(u64, crate::protocol::PermissionFact)> {
+        if !matches!(self.state(), EngineState::Ready { .. }) {
+            return None;
+        }
+        Some((self.generation(), self.adapter.as_ref()?.permission_fact()?))
+    }
+
+    pub(super) fn model_options(&self) -> Option<crate::protocol::ModelOptions> {
+        let EngineState::Ready { waiting, root_running, .. } = *self.state() else {
+            return None;
+        };
+        if !matches!(self.provider, ProviderId::Codex | ProviderId::Claude)
+            && (waiting || root_running)
+        {
+            return None;
+        }
+        self.adapter.as_ref()?.model_options()
+    }
+    pub(super) fn model_result(
+        &self,
+        op: &super::CheckedOperation,
+    ) -> Option<crate::protocol::OperationOutcome> {
+        if !self.matches_identity(op.meta()) || self.adapter.is_none() {
+            return Some(crate::protocol::OperationOutcome::Unknown);
+        }
+        self.adapter.as_ref()?.model_result(op)
+    }
+    pub(super) fn take_message_images(&mut self, event: &EventEnvelope) -> Option<crate::protocol::SentImages> {
+        if !self.matches_identity(&event.meta) { return None }
+        self.adapter.as_mut()?.take_message_images(event)
+    }
+
+    pub(super) fn execute_checked(
+        &mut self,
+        op: &super::CheckedOperation,
+    ) -> Result<super::DispatchAck, ControllerError> {
+        if !self.matches_identity(op.meta()) {
+            return Err(ControllerError::WrongIdentity);
+        }
+        let busy = if let super::CheckedAction::Turn { turn, .. } = op.action() {
+            if self.root_turn.as_ref() != Some(turn) {
+                return Err(ControllerError::WrongIdentity);
+            }
+            true
+        } else { false };
+        if !matches!(self.state(), EngineState::Ready{waiting:false,root_running,..} if *root_running==busy || op.pauses_goal())
+            || !self.pending_requests().is_empty()
+        {
+            return Err(ControllerError::NotReady(*self.state()));
+        }
+        Ok(self
+            .adapter
+            .as_mut()
+            .ok_or(ControllerError::WorkerGone)?
+            .execute_checked(op)?)
+    }
+
     pub(super) fn send(&mut self, input: SendInput) -> Result<SendReceipt, ControllerError> {
         if !matches!(self.state(), EngineState::Ready { .. }) {
             return Err(ControllerError::NotReady(*self.state()));

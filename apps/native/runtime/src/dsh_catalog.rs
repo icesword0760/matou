@@ -878,6 +878,41 @@ struct Index {
     title: Option<String>,
     model: Option<String>,
     events: Vec<EventRef>,
+    last_goal: Option<LineRef>,
+    reply: ReplyBoundary,
+}
+
+// Keep only identities during the existing index pass. A visible assistant
+// message may be an intermediate step or precede an aborted turn.
+#[derive(Default)]
+struct ReplyBoundary {
+    turn: Option<i64>,
+    assistant: Option<i64>,
+    completed: Option<i64>,
+}
+
+impl ReplyBoundary {
+    fn observe(&mut self, record: &str, data: &Value, seq: i64) {
+        match record {
+            "turn/start" => {
+                *self = Self { turn: integer(&data["turn"]), ..Self::default() };
+            }
+            "assistant/message" => {
+                self.completed = None;
+                self.assistant = self.turn.filter(|t| Some(*t) == integer(&data["turn"])).map(|_| seq);
+            }
+            "turn/end" => {
+                self.completed = self.turn.take()
+                    .filter(|t| Some(*t) == integer(&data["turn"]) && data["reason"]["kind"] == "completed")
+                    .and(self.assistant.take());
+            }
+            "user/message" | "tool/call" | "tool/result" | "step/start" | "assistant/attempt" => {
+                self.completed = None;
+                self.assistant = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Index {
@@ -939,6 +974,8 @@ impl Index {
             title: None,
             model: None,
             events: Vec::new(),
+            last_goal: None,
+            reply: ReplyBoundary::default(),
         })
     }
 
@@ -956,7 +993,14 @@ impl Index {
         *previous_seq = seq;
 
         let data = &row["data"];
+        if line.fingerprint.is_some() {
+            self.reply.observe(record, data, seq);
+        }
         let kind = match record {
+            "goal/change" => {
+                self.last_goal = data.get("goal").map(|_| line);
+                return Ok(());
+            }
             "system/message" | "developer/message" => "system",
             "user/message" => "user",
             "assistant/message" => "assistant",
@@ -995,11 +1039,13 @@ impl Index {
             seq,
             kind,
             timestamp: row.get("time").filter(|time| time.is_number()).cloned(),
-            call: if record == "tool/result" {
+            related: if record == "tool/result" {
                 nonempty(&data["message"]["toolCallId"])
                     .or_else(|| nonempty(&data["message"]["source"]["callId"]))
                     .or_else(|| nonempty(&data["callId"]))
                     .and_then(|id| calls.remove(id))
+            } else if kind == "user" && data["source"]["kind"] == "goal" && data["source"]["round"] == 1 {
+                self.last_goal
             } else {
                 None
             },
@@ -1108,7 +1154,9 @@ struct EventRef {
     kind: &'static str,
     timestamp: Option<Value>,
     tool_name: Option<String>,
-    call: Option<LineRef>,
+    // A tool result references its call. A first goal round references the
+    // user's objective. Retain only a file position for either.
+    related: Option<LineRef>,
     line: LineRef,
 }
 
@@ -1308,6 +1356,12 @@ pub(crate) struct FrozenIndex {
 }
 
 impl FrozenIndex {
+    pub(crate) fn final_reply(&self) -> Option<String> {
+        let last = self.index.events.last()?;
+        (last.kind == "assistant" && self.index.reply.completed == Some(last.seq))
+            .then(|| format!("dsh:{}:{}", self.index.id, last.seq))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.index.events.len()
     }
@@ -1319,7 +1373,7 @@ impl FrozenIndex {
     pub(crate) fn read_cost(&self, position: usize) -> usize {
         let event = &self.index.events[position];
         let line = event.line;
-        let call_cost = event.call.map_or(0, |call| {
+        let call_cost = event.related.map_or(0, |call| {
             if call.frame.is_some() && call.frame != line.frame {
                 call.decoded_bytes
             } else {
@@ -1356,15 +1410,22 @@ impl FrozenIndex {
             return Err(CatalogError::Corrupt);
         }
         let data = &row["data"];
-        if event.kind == "user"
+        let content = if event.kind == "user" && let Some(line) = event.related {
+            if line.len > MIB { return Err(CatalogError::ReadLimit); }
+            let change = self.reader.read(line)?;
+            let Some(label) = crate::conversation::dsh::goal_label(&change["data"]["goal"], &data["source"])
+                else { return Ok(None) };
+            label
+        } else if event.kind == "user"
             && let Some(source) = data["message"]["source"]["kind"].as_str()
                 .or_else(|| data["source"]["kind"].as_str())
             && source != "user"
         {
             return Ok(None);
-        }
-        let content = if event.kind == "assistant" {
+        } else if event.kind == "assistant" {
             crate::conversation::dsh::content_text(event_content(data))
+        } else if event.kind == "user" {
+            crate::conversation::dsh::user_content_text(event_content(data))
         } else {
             event_text(&row)
         };
@@ -1381,7 +1442,7 @@ impl FrozenIndex {
                 "name": event.tool_name.as_deref().map(|name| prefix(name, 256)),
                 "content": content,
             });
-            if let Some(line) = event.call {
+            if let Some(line) = event.related {
                 let call = self.reader.read(line)?;
                 if let Some(name) = nonempty(&call["data"]["name"]) {
                     payload["name"] = Value::String(prefix(name, 256).to_owned());
@@ -1398,6 +1459,7 @@ impl FrozenIndex {
             Value::String(content)
         };
         Ok(Some(HistoryRow {
+            timestamp_ms: crate::conversation::history::journal_time_ms(&row["time"]),
             id: format!("dsh:{}:{}", self.index.id, event.seq),
             kind,
             payload,
@@ -1622,6 +1684,8 @@ fn event_content(data: &Value) -> &Value {
 }
 
 fn event_text(row: &Value) -> String {
+    if row["type"] == "user/message" && let Some(kind) = row["data"]["source"]["kind"].as_str()
+        && kind != "user" { return String::new(); }
     match event_content(&row["data"]) {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks

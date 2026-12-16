@@ -55,6 +55,7 @@ pub(super) fn probe_channel() -> (RuntimeCommands, ProbeReceiver) {
         #[cfg(test)]
         hooks: TestHooks::default(),
         state: Mutex::new(State {
+            features: Default::default(),
             generation: 1,
             phase: ConnectionPhase::Ready,
             sender: Some(send),

@@ -25,6 +25,8 @@ use matou_native_desktop::{macos, window_registry::file_url_path};
 
 #[cfg(target_os = "windows")]
 mod windows_bounds;
+#[cfg(any(windows, test))]
+mod quit_watchdog;
 #[cfg(target_os = "windows")]
 use matou_native_desktop::workspace::QuitConfirmed;
 
@@ -359,6 +361,8 @@ impl Desktop {
         if confirmed {
             // Quit the app even if detached windows are still open. The existing
             // app-quit observer owns runtime shutdown and instance cleanup.
+            // Start before requesting quit: the message loop or cleanup can stall.
+            quit_watchdog::arm();
             cx.quit();
         }
     }

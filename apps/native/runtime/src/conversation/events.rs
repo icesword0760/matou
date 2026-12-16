@@ -9,6 +9,14 @@ pub enum ProviderId {
     Dsh,
 }
 
+impl ProviderId {
+    /// The worker returns a private snapshot bound to the exact Ready event.
+    /// DSH instead freezes its own root transcript, including detached cards.
+    pub fn uses_resume_snapshot(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EventMeta {
     pub provider: ProviderId,
@@ -24,6 +32,12 @@ pub struct EventEnvelope {
     pub event: ConversationEvent,
 }
 
+pub(super) fn token_counts(value: &Value) -> Option<(u64, u64)> {
+    let input = value["inputTokens"].as_u64()?;
+    let output = value["outputTokens"].as_u64()?;
+    (input.checked_add(output)? > 0).then_some((input, output))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ConversationEvent {
     Ready,
@@ -34,6 +48,11 @@ pub enum ConversationEvent {
         turn_id: String,
         item_id: String,
         text: String,
+    },
+    /// The native client abandoned one response attempt, not the whole turn.
+    ResponseRetry {
+        turn_id: String,
+        partial_item_id: Option<String>,
     },
     MessageDone {
         turn_id: String,
@@ -97,6 +116,10 @@ pub enum ConversationEvent {
     UsageUpdated {
         input_tokens: u64,
         output_tokens: u64,
+    },
+    ContextUsageUpdated {
+        used: u64,
+        size: u64,
     },
     CompactionBoundary,
     TurnEnded {
@@ -174,6 +197,9 @@ pub enum ApprovalOptionKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Question {
     pub id: String,
+    /// Short category displayed above the prompt. Never used as an answer key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
     pub prompt: String,
     pub options: Vec<QuestionOption>,
     pub multiple: bool,
@@ -190,4 +216,7 @@ fn required_by_default() -> bool {
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
+    /// Display only. Responses continue to use the native option ID or label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }

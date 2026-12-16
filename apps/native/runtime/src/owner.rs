@@ -10,6 +10,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::conversation::restore;
+use crate::protocol::{RestoreReason, RestoreStatus};
+mod restore_gate;
+mod dsh_switch;
+mod antigravity_switch;
+use crate::conversation::antigravity::handoff as ag_handoff;
+use antigravity_switch::AgTransfer;
+use restore_gate::RestoreGate;
 use anyhow::{Context, Result, ensure};
 use matou_native_core::{
     backup::{BackupService, CLEAN_EXIT_BACKUP_TIMEOUT},
@@ -101,6 +109,7 @@ use crate::{
 
 // Allow time for a Claude prompt hook to arrive after terminal input.
 const PROVIDER_IDLE_RECOVERY: Duration = Duration::from_secs(15);
+const DSH_EXIT_BEFORE_READY: &str = "DSH exited before confirming the restored session";
 
 pub(crate) struct DshLaunch {
     pub plan: DshLaunchPlan,
@@ -146,6 +155,7 @@ enum SpecialLaunch {
         catalog_root: Option<PathBuf>,
         binding: Option<ProviderBinding>,
         environment_handoff: bool,
+        guard: Option<Box<conversation::dsh::handoff::Guard>>,
     },
     CodexFork {
         key: String,
@@ -154,6 +164,11 @@ enum SpecialLaunch {
 }
 
 struct RunningShell {
+    ag_guard: Option<ag_handoff::Guard>,
+    // Only a native readback for this PTY run can populate these. Hook IDs,
+    // launch flags and persisted bindings do not attest the current sandbox.
+    handoff_settings: Option<restore::Baseline>,
+    prepared_conversation: Option<restore::Baseline>,
     worker: SessionWorker,
     run_id: String,
     cwd: String,
@@ -692,6 +707,12 @@ struct ConversationModeRecord {
     fixture_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<ConversationDraft>,
+    // A draft with missing attachments must not become a plain-text send.
+    // Do not persist their contents, names, paths or selection grants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reattach_materials: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unused: Option<quit_draft::Unused>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     switching: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -723,6 +744,9 @@ fn conversation_mode_path(root: &Path, card_id: &str) -> PathBuf {
     root.join("conversation-modes")
         .join(format!("{encoded}.json"))
 }
+
+#[cfg(feature = "conversation-fake")]
+mod fourcards;
 
 impl ConversationModeRecord {
     fn switch_error(&self) -> Option<SwitchError> {
@@ -762,6 +786,9 @@ impl ConversationModeRecord {
     fn load(root: &Path, card_id: &str) -> std::io::Result<Self> {
         match std::fs::File::open(conversation_mode_path(root, card_id)) {
             Ok(file) => Ok(serde_json::from_reader(file)?),
+            #[cfg(all(unix, debug_assertions,feature="conversation-fake"))]
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound && fourcards::enabled(root) =>
+                Ok(Self { conversation_mode: ConversationMode::Conversation, ..Self::default() }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
@@ -933,9 +960,25 @@ struct ConversationDelivery {
     receipt: Option<Result<CrossCardReceipt, ConversationFault>>,
 }
 
+#[cfg(all(test, feature = "conversation-fake"))]
+mod draft_receipt_tests;
+#[cfg(all(test, feature = "conversation-fake"))]
+mod submit_tests;
+#[cfg(all(test, feature = "conversation-fake"))]
+mod control_tests;
+mod draft_edits;
+mod control;
+mod composer;
+mod changes;
+mod quit_draft;
+#[cfg(test)]
+mod quit_draft_tests;
+pub(crate) mod materials;
+
 struct PendingConversationSend {
+    control_id: Option<String>,
     key: Option<String>,
-    original_version: Option<u64>,
+    draft_to_clear: Option<(String, u64)>,
     reply: mpsc::Receiver<Result<SendReceipt, ControllerError>>,
 }
 
@@ -1003,8 +1046,16 @@ fn conversation_worker_error_kind(error: &ControllerError) -> &'static str {
     }
 }
 
+/// Inspect and Retry keep their existing error codes. Both use this exact
+/// message for a local identity refusal before a provider is started.
+pub const UNVERIFIED_RESTORE_MESSAGE: &str =
+    "无法核实原会话的账号、权限与模型，已阻止自动恢复";
+
 fn conversation_failure_kind(error: &anyhow::Error) -> &'static str {
-    if let Some(error) = error.downcast_ref::<ControllerError>() {
+    if error.downcast_ref::<&str>() == Some(&UNVERIFIED_RESTORE_MESSAGE)
+        || error.is::<restore_gate::PreflightBlocked>() {
+        "identity_unverified"
+    } else if let Some(error) = error.downcast_ref::<ControllerError>() {
         conversation_worker_error_kind(error)
     } else if let Some(error) = error.downcast_ref::<conversation::AdapterError>() {
         conversation_adapter_error_code(error)
@@ -1033,10 +1084,12 @@ struct ConversationCard {
     launch_metadata: Value,
     conversation_run_id: Option<String>,
     binding_recorded: bool,
+    gate: RestoreGate,
     submitted: bool,
     start_error: Option<String>,
     worker_failed: bool,
     history_fault: Option<String>,
+    resume_history: Option<mpsc::Receiver<conversation::history::ResumeHistory>>,
     replay_source: Option<Arc<ReplaySource>>,
     replay_expected: Option<String>,
     replay_binding: Option<ReplayBinding>,
@@ -1045,7 +1098,15 @@ struct ConversationCard {
     recent_live_bytes: usize,
     start_updates: Vec<ConversationUpdate>,
     draft: ConversationDraft,
+    quit_draft: quit_draft::Changes,
+    // Sorted UTF-8 boundaries in the current in-memory draft. Explicit
+    // replacement resets them. Staging an append never parses the draft.
+    append_offsets: Vec<usize>,
+    history: draft_edits::History,
     composing: bool,
+    controls: control::Ledger,
+    composer: composer::Session,
+    materials: materials::Tray,
     pending: Option<PendingConversationSend>,
     deliveries: VecDeque<ConversationDelivery>,
     #[cfg(feature = "conversation-fake")]
@@ -1057,12 +1118,23 @@ struct ConversationCard {
 }
 
 impl ConversationCard {
-    #[cfg(feature = "conversation-fake")]
+    #[cfg(all(test, feature = "conversation-fake"))]
     fn local_fixture(
         stored: StoredSession,
         history_path: PathBuf,
         record: &ConversationModeRecord,
         adapter: Option<conversation::fake::FakeAdapter>,
+    ) -> Result<Self> {
+        Self::fixture_at(stored, history_path, record, adapter, None)
+    }
+
+    #[cfg(feature = "conversation-fake")]
+    fn fixture_at(
+        stored: StoredSession,
+        history_path: PathBuf,
+        record: &ConversationModeRecord,
+        adapter: Option<conversation::fake::FakeAdapter>,
+        slot: Option<usize>,
     ) -> Result<Self> {
         use conversation::{
             ProviderId,
@@ -1075,7 +1147,37 @@ impl ConversationCard {
         } else {
             Some(ProviderProfile::for_card_kind(&stored.kind)?)
         };
-        let provider = profile.map_or(ProviderId::Codex, ProviderProfile::id);
+        let acp_fixture = std::env::var("MATOU_TEST_ACP_MODEL").ok().filter(|m| {
+            profile.is_none()
+                && conversation::provider::fixtures_enabled()
+                && std::env::var_os("MATOU_TEST_COMPOSER_CLI").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                && matches!(m.as_str(), "ok" | "wrong" | "reject" | "hold" | "late" | "replace")
+        });
+        let primary = std::env::var("MATOU_TEST_PRIMARY_MODEL").ok().filter(|m| {
+            cfg!(debug_assertions)
+                && profile.is_none()
+                && conversation::provider::fixtures_enabled()
+                && std::env::var("MATOU_TEST_COMPOSER_CLI").as_deref() == Ok("1")
+                && std::env::var("MATOU_DISABLE_LIVE_EGRESS").as_deref() == Ok("1")
+                && matches!(
+                    m.as_str(),
+                    "claude" | "codex" | "null" | "mismatch" | "foreign" | "recover" | "dsh" | "catalog" | "slow"
+                )
+        });
+        let (primary, acp_fixture) = match slot {
+            Some(slot) => fourcards::adapter(slot)?,
+            None => (primary, acp_fixture),
+        };
+        let provider = if primary.as_deref() == Some("dsh") {
+            ProviderId::Dsh
+        } else if primary.as_deref() == Some("claude") {
+            ProviderId::Claude
+        } else if acp_fixture.is_some() {
+            ProviderId::Antigravity
+        } else {
+            profile.map_or(ProviderId::Codex, ProviderProfile::id)
+        };
         let spec = ConversationStartSpec {
             provider,
             card_id: stored.id,
@@ -1086,7 +1188,7 @@ impl ConversationCard {
         let resume = record
             .identity
             .clone()
-            .or_else(|| (profile.is_none() && history_path.is_file()).then(|| "session-a".into()));
+            .or_else(|| (slot.is_none() && profile.is_none() && history_path.is_file()).then(|| "session-a".into()));
         let use_legacy_replies = adapter.is_some() || profile.is_none();
         let fake = match (adapter, profile) {
             (Some(adapter), None) => adapter,
@@ -1108,8 +1210,155 @@ impl ConversationCard {
         };
         let demo_sender = use_legacy_replies.then(|| fake.event_sender());
         let demo_calls = fake.calls();
+        // A debug-only shell fixture exercises the real protocol adapter over
+        // stdio. Never consult the user's provider executable or configuration.
+        let log_ext = if slot.is_some() { "counts" } else { "frames" };
+        let adapter: Box<dyn conversation::Adapter> = if profile.is_none()
+            && conversation::provider::fixtures_enabled()
+            && std::env::var_os("MATOU_TEST_COMPOSER_CLI").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            use conversation::codex::{CodexAdapter, CodexLaunch};
+            use std::{collections::BTreeMap, ffi::OsString};
+
+            // Node needs Windows startup paths even when launched by absolute
+            // path. Keep env_clear and never forward the parent's CLI settings.
+            fn fixture_env<const N: usize>(
+                entries: [(OsString, OsString); N],
+            ) -> BTreeMap<OsString, OsString> {
+                let mut env = BTreeMap::from(entries);
+                if cfg!(windows) {
+                    for key in ["SystemRoot", "TEMP", "TMP", "USERPROFILE"] {
+                        if let Some(value) = std::env::var_os(key) {
+                            env.insert(key.into(), value);
+                        }
+                    }
+                }
+                env
+            }
+
+            let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|path| path.join(if cfg!(windows) { "node.exe" } else { "node" }))
+                .find(|p| p.is_absolute() && p.is_file())
+                .context("Missing offline fixture interpreter")?;
+            if primary.as_deref() == Some("dsh") {
+                use conversation::dsh::{DshAdapter, DshLaunch};
+                let mut launch = DshLaunch::new(executable, vec![
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dsh/fake-dsh.cjs").into()
+                ]).with_environment(fixture_env([(
+                    "MATOU_DSH_FIXTURE_LOG".into(),
+                    history_path.with_extension(log_ext).into_os_string(),
+                )]))
+                    .with_provider_model("deepseek-official", "fixture-model");
+                launch.inherit_env = false;
+                Box::new(DshAdapter::new(launch, spec.clone()))
+            } else if primary.as_deref() == Some("claude") {
+                use conversation::claude::{ClaudeAdapter, ClaudeLaunch};
+                Box::new(ClaudeAdapter::new(
+                    ClaudeLaunch {
+                        executable,
+                        args: vec![
+                            concat!(
+                                env!("CARGO_MANIFEST_DIR"),
+                                "/tests/fixtures/claude/fake-claude.cjs"
+                            )
+                            .into(),
+                        ],
+                        inherit_env: false,
+                        env: fixture_env([
+                            (
+                                "MATOU_FIXTURE_LOG".into(),
+                                history_path.with_extension(log_ext).into_os_string(),
+                            ),
+                            ("MATOU_FIXTURE_SCENARIO".into(), "checked-model-wire".into()),
+                            (
+                                "CLAUDE_CONFIG_DIR".into(),
+                                spec.cwd.clone().into_os_string(),
+                            ),
+                            ("MATOU_FIXTURE_SETTING".into(), "fixture-setting".into()),
+                            (
+                                "ANTHROPIC_BASE_URL".into(),
+                                "https://fixture.invalid".into(),
+                            ),
+                            ("ANTHROPIC_AUTH_TOKEN".into(), "fixture-token".into()),
+                            ("ANTHROPIC_API_KEY".into(), "fixture-key".into()),
+                        ]),
+                    },
+                    spec.clone(),
+                ))
+            } else if let Some(mode) = acp_fixture {
+                let log = history_path.with_extension(log_ext);
+                let launch = agent_client_protocol::AcpAgent::from_args([
+                    executable.to_str().context("fixture interpreter")?,
+                    "-e",
+                    include_str!("../tests/fixtures/composer-acp.cjs"),
+                    log.to_str().context("fixture log")?,
+                    &mode,
+                ])?;
+                Box::new(conversation::antigravity::AntigravityAdapter::new(
+                    launch,
+                    spec.clone(),
+                ))
+            } else {
+                Box::new(CodexAdapter::new(
+                    CodexLaunch {
+                        executable,
+                        args: vec![
+                            concat!(
+                                env!("CARGO_MANIFEST_DIR"),
+                                "/tests/fixtures/codex/fake-codex.cjs"
+                            )
+                            .into(),
+                        ],
+                        env: fixture_env([
+                            (
+                                "MATOU_CODEX_LOG".into(),
+                                history_path.with_extension(log_ext).into_os_string(),
+                            ),
+                            (
+                                "MATOU_CODEX_SCENARIO".into(),
+                                match primary.as_deref() {
+                                    Some("catalog") => "settings-catalog",
+                                    Some("slow") => "settings-slow",
+                                    Some("codex") => "settings",
+                                    Some("recover") => "settings-recover",
+                                    Some("null") => "settings-null",
+                                    Some("mismatch") => "settings-mismatch",
+                                    Some("foreign") => "settings-foreign",
+                                    _ => "normal",
+                                }
+                                .into(),
+                            ),
+                        ]),
+                        inherit_env: false,
+                    },
+                    spec.clone(),
+                ))
+            }
+        } else {
+            Box::new(fake)
+        };
         let (worker, events) =
-            conversation::ConversationWorker::spawn(spec.card_id.clone(), provider, Box::new(fake));
+            conversation::ConversationWorker::spawn(spec.card_id.clone(), provider, adapter);
+        #[cfg(debug_assertions)]
+        let worker = {
+            // Negative capability fixtures may only remove permissions.
+            let mut worker = worker;
+            if profile.is_none()
+                && conversation::provider::fixtures_enabled()
+                && std::env::var("MATOU_TEST_COMPOSER_CLI").as_deref() == Ok("1")
+            {
+                if std::env::var("MATOU_TEST_TEXT_ONLY").as_deref() == Ok("1") {
+                    worker.supports_compact = false;
+                }
+                if std::env::var("MATOU_TEST_MENU_BODY").as_deref() == Ok("1") {
+                    worker.supports_materials = false;
+                    worker.supports_steer = false;
+                    worker.supports_interrupt = false;
+                }
+            }
+            worker
+        };
         match &resume {
             Some(identity) => worker.resume(spec.clone(), identity.clone())?,
             None => worker.send_command(ConversationWorkerCommand::Start(spec.clone()))?,
@@ -1126,11 +1375,13 @@ impl ConversationCard {
             resume_expected: None,
             launch_metadata: Value::Null,
             conversation_run_id: None,
+            gate: Default::default(),
             binding_recorded: false,
             submitted: resume.is_some(),
             start_error: None,
             worker_failed: false,
             history_fault: None,
+            resume_history: None,
             replay_source: None,
             replay_expected: None,
             replay_binding: None,
@@ -1143,7 +1394,17 @@ impl ConversationCard {
                 generation: Uuid::new_v4().to_string(),
                 ..record.draft.clone().unwrap_or_default()
             },
+            quit_draft: Default::default(),
+            append_offsets: Vec::new(),
+            history: record
+                .draft
+                .as_ref()
+                .map(|d| draft_edits::History::restored(&d.text))
+                .unwrap_or_default(),
             composing: false,
+            controls: Default::default(),
+            composer: Default::default(),
+            materials: materials::Tray::restored(record.reattach_materials),
             pending: None,
             deliveries: VecDeque::new(),
             history_path: Some(history_path),
@@ -1157,6 +1418,16 @@ impl ConversationCard {
         record: &ConversationModeRecord,
         plan: conversation::launch::ConversationLaunchPlan,
         binding: Option<&ProviderBinding>,
+        managed_root: Option<&Path>,
+    ) -> Result<Self> {
+        Self::real_with_listener(stored, record, plan, binding, managed_root, None)
+    }
+
+    fn real_with_listener(
+        stored: StoredSession, record: &ConversationModeRecord,
+        plan: conversation::launch::ConversationLaunchPlan,
+        binding: Option<&ProviderBinding>, managed_root: Option<&Path>,
+        listener: Option<Arc<conversation::codex::ManagedCodex>>,
     ) -> Result<Self> {
         use conversation::provider::real_adapter_with_plan;
 
@@ -1195,7 +1466,33 @@ impl ConversationCard {
             None
         };
         let replay_expected = resume.clone();
-        let adapter = real_adapter_with_plan(plan, spec.clone())?;
+        let launch = restore::Launch::capture(&plan, &spec.cwd);
+        let (mut adapter, managed_codex) = match (plan, managed_root) {
+            (conversation::launch::ConversationLaunchPlan::Codex { .. }, None) if listener.is_some() => {
+                ensure!(resume.is_some(), "Managed Codex requires the original identity");
+                let card = listener.unwrap();
+                let client = conversation::codex::CodexAdapter::attach_card(card.clone());
+                (Box::new(client) as Box<dyn conversation::Adapter>, Some(card))
+            }
+            (conversation::launch::ConversationLaunchPlan::Codex { launch, reservation, .. }, Some(root))
+                if (resume.is_none() && binding.is_none() && record.identity.is_none())
+                    || resume.as_deref().is_some_and(|id| binding.is_some_and(|b| b.resumable && b.provider_session_id == id)) => {
+                let (mut client, handle) = conversation::codex::CodexAdapter::managed(
+                    launch, spec.clone(), root.to_owned(),
+                );
+                if let Some(id) = &resume {
+                    client.restore_saved_thread(id.clone());
+                } else if let Some(facts) = reservation {
+                    if facts.permission.and_then(|p| p.plan_change(ProviderId::Codex)).is_some() {
+                        launch_metadata["codexApprovalVerified"] = json!(true);
+                    }
+                    client.reserve_thread(facts);
+                }
+                (Box::new(client) as Box<dyn conversation::Adapter>, Some(handle))
+            }
+            (plan, _) => (real_adapter_with_plan(plan, spec.clone())?, None),
+        };
+        let resume_history = resume.as_ref().and_then(|_| adapter.subscribe_resume_history());
         let (worker, events) =
             conversation::ConversationWorker::spawn(spec.card_id.clone(), provider, adapter);
         match &resume {
@@ -1215,6 +1512,7 @@ impl ConversationCard {
                 .filter(|binding| binding.resumable)
                 .map(|binding| binding.provider_session_id.clone()),
             launch_metadata,
+            gate: RestoreGate { managed_codex, launch, ..Default::default() },
             conversation_run_id: None,
             binding_recorded: false,
             submitted: resume.is_some(),
@@ -1222,6 +1520,7 @@ impl ConversationCard {
             start_error: None,
             worker_failed: false,
             history_fault: None,
+            resume_history,
             replay_source,
             replay_expected,
             replay_binding: None,
@@ -1233,7 +1532,13 @@ impl ConversationCard {
                 generation: Uuid::new_v4().to_string(),
                 ..record.draft.clone().unwrap_or_default()
             },
+            quit_draft: Default::default(),
+            append_offsets: Vec::new(),
+            history: record.draft.as_ref().map(|d| draft_edits::History::restored(&d.text)).unwrap_or_default(),
             composing: false,
+            controls: Default::default(),
+            composer: Default::default(),
+            materials: materials::Tray::restored(record.reattach_materials),
             pending: None,
             deliveries: VecDeque::new(),
             #[cfg(feature = "conversation-fake")]
@@ -1276,21 +1581,44 @@ impl ConversationCard {
         Ok(())
     }
 
+    // The client may exit after reading the switch but before replying. The
+    // permission ticket must never strand the text behind an older disk draft.
+    fn checkpoint_permission_draft(&self, root: &Path) -> Result<()> {
+        let id = &self.spec.card_id;
+        let mut record = ConversationModeRecord::load(root, id)?;
+        ensure!(record.conversation_mode == ConversationMode::Conversation
+            && record.switch_error().is_none() && !self.composing && !self.materials.occupied()
+            && !self.quit_draft.changed_target && !self.quit_draft.unknown
+            && record.identity.as_ref().is_none_or(|old| Some(old) == self.identity.as_ref())
+            && record.draft.as_ref().is_none_or(|d| d.version <= self.draft.version),
+            "Cannot checkpoint the permission change draft");
+        // Keep the version even for an explicit clear while the ticket is open.
+        record.draft = Some(self.draft.clone());
+        record.reattach_materials = false;
+        record.save(root, id)
+    }
+
     fn validate_send(&self) -> Result<(), ConversationFault> {
+        if self.gate.locked() { return Err(ConversationFault::NOT_READY); }
         if self.composing {
             return Err(ConversationFault(
                 "DRAFT_CONFLICT",
                 "The target card is composing text",
             ));
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.composer.permission_locked() || self.composer.busy(&self.draft) {
             return Err(ConversationFault::BUSY);
         }
         Ok(())
     }
 
     fn set_draft(&mut self, text: String) {
+        self.composer.cleared = None;
+        self.append_offsets.clear();
+        self.history = Default::default();
+        self.quit_draft.changed(text.is_empty());
         self.draft.text = text;
+        self.draft.view = Default::default();
         self.draft.version += 1;
     }
 
@@ -1302,6 +1630,39 @@ impl ConversationCard {
         }
     }
 
+    fn check_text(
+        &self,
+        text: &str,
+        cross_card: bool,
+        append_offsets: &[usize],
+        uncertain: &[usize],
+    ) -> Result<(), ConversationFault> {
+        use conversation::composer::resolve::{
+            Decision, Reason, Route, Selection, SlashIntent, SubmitContext, resolve,
+        };
+
+        let input = SubmitContext {
+            text,
+            provider: self.spec.provider,
+            composing: self.composing,
+            cross_card,
+            has_materials: false,
+            selection: Selection::None,
+            slash_intent: SlashIntent::Unverified,
+        };
+        // Announced names disambiguate path prefixes, but never authorize a command.
+        match resolve(input, self.composer.discovery.as_ref(), None, append_offsets, uncertain) {
+            Decision::Execute(Route::Text, _) => Ok(()),
+            Decision::Reject(Reason::UnknownCommand | Reason::CrossCardConflict) => Err(
+                ConversationFault("COMPOSER_COMMAND_UNAVAILABLE", "Command unavailable. Nothing was sent."),
+            ),
+            _ => Err(ConversationFault(
+                "COMPOSER_INPUT_REJECTED",
+                "Check the draft for commands or references. Nothing was sent.",
+            )),
+        }
+    }
+
     fn submit(
         &mut self,
         text: String,
@@ -1309,6 +1670,9 @@ impl ConversationCard {
         intent: SendIntent,
         clear_draft: bool,
     ) -> Result<(), ConversationFault> {
+        if self.gate.locked() || self.composer.permission_locked() {
+            return Err(ConversationFault::NOT_READY);
+        }
         let reply = self
             .worker
             .send_checked(
@@ -1322,8 +1686,9 @@ impl ConversationCard {
             .map_err(|_| ConversationFault::NOT_READY)?;
         self.submitted = true;
         self.pending = Some(PendingConversationSend {
+            control_id: None,
             key,
-            original_version: clear_draft.then_some(self.draft.version),
+            draft_to_clear: clear_draft.then(|| (self.draft.generation.clone(), self.draft.version)),
             reply,
         });
         Ok(())
@@ -1361,19 +1726,71 @@ impl ConversationCard {
     }
 
     fn poll_events(&mut self, starting_switch: bool, limit: usize) -> Vec<ConversationUpdate> {
+        self.poll_events_with_store(starting_switch, limit, None)
+    }
+
+    fn poll_events_with_store(&mut self, starting_switch: bool, limit: usize, store: Option<(&Connection, &str)>) -> Vec<ConversationUpdate> {
         let mut updates = Vec::new();
         for _ in 0..limit {
-            let Ok(event) = self.events.try_recv() else {
+            let Some(event) = self.gate.buffer.pop_front().or_else(|| self.events.try_recv().ok()) else {
                 break;
             };
             match event {
+                ConversationWorkerEvent::SentImages(meta, images) => {
+                    if self.composer.subscribed() && self.spec.card_id == meta.card_id
+                        && self.spec.provider == meta.provider && self.identity.as_ref() == Some(&meta.session_id)
+                        && self.worker_generation == meta.generation && images.generation == meta.generation
+                    {
+                        updates.push(ConversationUpdate::Composer(crate::protocol::ComposerUpdate::SentImages {
+                            scope: self.composer.scope, images,
+                        }));
+                    }
+                }
+                ConversationWorkerEvent::Facts(facts) => {
+                    self.gate.current = Some(self.gate.launch.snapshot(&self.spec.cwd, facts));
+                }
                 ConversationWorkerEvent::Envelope(envelope) => {
+                    if matches!(envelope.event, conversation::ConversationEvent::TurnStarted { .. }
+                        | conversation::ConversationEvent::MessageDone { .. }
+                        | conversation::ConversationEvent::ToolStarted { .. }
+                        | conversation::ConversationEvent::ApprovalRequested { .. }
+                        | conversation::ConversationEvent::QuestionRequested { .. })
+                    {
+                        self.submitted = true;
+                    }
+                    self.composer.observe(&envelope);
                     if matches!(envelope.event, conversation::ConversationEvent::Ready) {
+                        if self.identity.as_ref().is_some_and(|old| old != &envelope.meta.session_id) {
+                            self.quit_draft.changed_target = true;
+                        }
+                        self.composer.revoke();
+                        self.controls.invalidate();
+                        self.materials.revoke();
                         self.worker_generation = envelope.meta.generation;
                         self.ready_provider = Some(envelope.meta.provider);
                         self.ready_card_id = Some(envelope.meta.card_id.clone());
                         self.ready_generation = Some(envelope.meta.generation);
                         self.identity = Some(envelope.meta.session_id.clone());
+                        self.history.reset_generation();
+                        if self.spec.provider.uses_resume_snapshot() {
+                            self.replay_binding = None;
+                            self.replay_first_generation = None;
+                            self.recent_live.clear();
+                            self.recent_live_bytes = 0;
+                            self.replay_source = self.resume_history.take()
+                                .and_then(|inbox| inbox.try_recv().ok())
+                                .filter(|(ready, _)| *ready == envelope.meta)
+                                .map(|(_, source)| source);
+                            if self.quit_draft.resumed_empty {
+                                self.quit_draft.resumed_empty = self.resume_expected.as_ref() == self.identity.as_ref()
+                                    && self.replay_source.as_ref().is_some_and(|s| s.unwritten_acp());
+                                if self.quit_draft.resumed_empty {
+                                    self.replay_source = None;
+                                } else {
+                                    self.submitted = true;
+                                }
+                            }
+                        }
                         self.draft.generation = Uuid::new_v4().to_string();
                         self.composing = false;
                         updates.push(ConversationUpdate::Draft(self.draft.clone()));
@@ -1396,7 +1813,7 @@ impl ConversationCard {
                             self.recent_live.clear();
                             self.recent_live_bytes = 0;
                             updates.push(ConversationUpdate::HistoryBinding(binding));
-                        } else if self.replay_binding.as_ref().is_some_and(|binding| {
+                        } else if self.spec.provider == ProviderId::Dsh && self.replay_binding.as_ref().is_some_and(|binding| {
                             binding.generation == envelope.meta.generation
                                 && binding.session_id == envelope.meta.session_id
                         }) {
@@ -1421,8 +1838,15 @@ impl ConversationCard {
                 }
                 ConversationWorkerEvent::State(state) => {
                     if !self.worker_failed || starting_switch {
+                        if self.state != state {
+                            self.controls.invalidate();
+                        }
+                        if !matches!(state, EngineState::Ready { .. }) {
+                            self.materials.revoke();
+                        }
                         self.state = state;
                         updates.push(ConversationUpdate::State(state));
+                        updates.extend(self.permission_notice());
                     }
                 }
                 ConversationWorkerEvent::Receipt(receipt) => {
@@ -1439,6 +1863,7 @@ impl ConversationCard {
                         self.start_error = Some(error.to_string());
                     }
                     if self.is_worker_start_failure(&error) {
+                        self.materials.revoke();
                         self.worker_failed = true;
                         self.state = EngineState::RecoveryFailed;
                         updates.retain(|update| {
@@ -1464,6 +1889,7 @@ impl ConversationCard {
                 }
             }
         }
+        self.poll_composer_with_store(&mut updates, store);
         let result = match self
             .pending
             .as_ref()
@@ -1477,10 +1903,16 @@ impl ConversationCard {
             .pending
             .take()
             .expect("completed conversation delivery is pending");
+        if let Some(id) = &pending.control_id {
+            self.finish_control(id, &result, &mut updates);
+            return updates;
+        }
         let status = match &result {
             Ok(receipt) if receipt.accepted => {
-                if pending.original_version == Some(self.draft.version) {
-                    self.set_draft(String::new());
+                if !self.composing && pending.draft_to_clear.is_some_and(|(generation, version)| {
+                    generation == self.draft.generation && version == self.draft.version
+                }) {
+                    self.clear_submission(pending.key.is_none());
                     updates.push(ConversationUpdate::Draft(self.draft.clone()));
                 }
                 Ok(
@@ -1495,7 +1927,12 @@ impl ConversationCard {
             Err(ControllerError::NotReady(state)) => {
                 Err(ConversationFault::state(*state).unwrap_or(ConversationFault::NOT_READY))
             }
-            _ => Ok(self.receipt(DeliveryStatus::Unknown)),
+            _ => {
+                if pending.draft_to_clear.is_some() {
+                    self.quit_draft.unknown = true;
+                }
+                Ok(self.receipt(DeliveryStatus::Unknown))
+            },
         };
         if let Some(key) = pending.key {
             if let Some(delivery) = self
@@ -1944,6 +2381,7 @@ fn demo_events(
     };
     let turn_id = "demo".to_owned();
     let choice = |id: &str, label: &str| QuestionOption {
+        description: None,
         id: id.into(),
         label: label.into(),
     };
@@ -2027,6 +2465,7 @@ fn demo_events(
             cancel_supported: profile.is_none_or(|p| p.native_question_cancel),
             questions: vec![
                 Question {
+                    header: None,
                     id: "scope".into(),
                     prompt: "报告写给谁？".into(),
                     multiple: false,
@@ -2035,6 +2474,7 @@ fn demo_events(
                     options: vec![choice("team", "项目组"), choice("owner", "项目负责人")],
                 },
                 Question {
+                    header: None,
                     id: "sections".into(),
                     prompt: "希望保留哪些部分？".into(),
                     multiple: true,
@@ -2051,6 +2491,7 @@ fn demo_events(
             request_id: "demo-form".into(),
             cancel_supported: true,
             questions: vec![Question {
+                header: None,
                 id: "note".into(),
                 prompt: "需要补充哪些验收说明？".into(),
                 options: vec![],
@@ -2076,13 +2517,20 @@ pub(crate) struct HandoffSource {
 pub struct ShellOwner {
     conversation_modes: HashSet<String>,
     conversation_cards: HashMap<String, ConversationCard>,
+    retired_workers: Vec<(String, conversation::WorkerJoin)>,
     /// Live events survive a conversation-to-terminal handoff so the history
     /// surface can still show the messages that have not reached a provider
     /// transcript yet.
     conversation_timelines: HashMap<String, Timeline>,
     conversation_replay: ReplayReads,
     mode_switches: HashMap<String, ModeSwitch>,
+    codex_terminals: HashMap<String, conversation::codex::Terminal>,
+    launching_codex: Option<CodexTransfer>,
+    launching_dsh: Option<restore::Baseline>,
+    launching_ag: Option<AgTransfer>,
+    prepared_dsh_relaunch: Option<DshLaunch>,
     switch_approvals: HashMap<String, SwitchApproval>,
+    control_switches: HashMap<String, conversation::composer::control::ControlSwitch>,
     switch_blocked: HashSet<String>,
     switch_terminal_backfill: Option<crate::transcript_backfill::TerminalBackfill>,
     switch_terminal_authority: Option<(String, Option<String>)>,
@@ -2093,6 +2541,10 @@ pub struct ShellOwner {
     conversation_inspect_adapter: Option<conversation::fake::FakeAdapter>,
     #[cfg(feature = "conversation-fake")]
     test_shell_identity: Option<String>,
+    #[cfg(test)]
+    restore_test_plan: Option<conversation::launch::ConversationLaunchPlan>,
+    pub(crate) restore_verification_v1: bool,
+    pub(crate) composer_v1: bool,
     conversation_fixtures: bool,
     shells: HashMap<String, RunningShell>,
     catalog_exit_retries: HashMap<String, CatalogExit>,
@@ -2181,19 +2633,31 @@ impl ShellOwner {
         let mut owner = Self {
             conversation_modes: HashSet::new(),
             conversation_cards: HashMap::new(),
+            retired_workers: Vec::new(),
             conversation_timelines: HashMap::new(),
             conversation_replay: ReplayReads::default(),
             mode_switches: HashMap::new(),
+            codex_terminals: HashMap::new(),
+            launching_codex: None,
+            launching_dsh: None,
+            launching_ag: None,
+            prepared_dsh_relaunch: None,
             switch_approvals: HashMap::new(),
+            control_switches: HashMap::new(),
             switch_blocked: HashSet::new(),
             switch_terminal_backfill: None,
             switch_terminal_authority: None,
             parked_conversation_deliveries: HashMap::new(),
             #[cfg(feature = "conversation-fake")]
             switch_test_adapter: None,
+            #[cfg(feature = "conversation-fake")]
             conversation_inspect_adapter: None,
             #[cfg(feature = "conversation-fake")]
             test_shell_identity: None,
+            #[cfg(test)]
+            restore_test_plan: None,
+            restore_verification_v1: false,
+            composer_v1: false,
             conversation_fixtures: conversation::provider::fixtures_enabled(),
             shells: HashMap::new(),
             catalog_exit_retries: HashMap::new(),
@@ -2310,6 +2774,19 @@ impl ShellOwner {
         page
     }
 
+    fn active_resume_snapshot(&self, id: &str) -> Option<&str> {
+        let card = self.conversation_cards.get(id)?;
+        let binding = card.replay_binding.as_ref()?;
+        (self.conversation_modes.contains(id) && !self.mode_switches.contains_key(id)
+            && !card.gate.locked() && card.binding_recorded && !card.worker_failed
+            && binding.provider.uses_resume_snapshot()
+            && binding.provider == card.spec.provider && card.spec.card_id == id
+            && card.worker_generation == binding.generation
+            && card.identity.as_ref() == Some(&binding.session_id)
+            && card.replay_expected.as_ref() == Some(&binding.session_id))
+            .then_some(binding.snapshot.as_str())
+    }
+
     fn read_replay(
         &mut self,
         root: &Path,
@@ -2320,13 +2797,26 @@ impl ShellOwner {
             .session(card_id)
             .map_err(|_| HistoryGapKind::UnreadableTranscript)?
             .ok_or(HistoryGapKind::MissingTranscript)?;
-        if stored.kind != "dsh" {
+        if matches!(stored.kind.as_str(), "claude-code" | "antigravity") && matches!(request.scope, ReplayScope::Panel) {
+            // The full transcript panel uses its own native offset cursors.
+            return Ok(false);
+        }
+        if matches!(stored.kind.as_str(), "codex" | "claude-code" | "antigravity") {
+            if self.active_resume_snapshot(card_id).is_none() {
+                self.conversation_replay.remove(card_id);
+                return if matches!(request.scope, ReplayScope::Timeline { .. }) {
+                    Err(HistoryGapKind::InvalidCursor)
+                } else {
+                    Ok(false)
+                };
+            }
+        } else if stored.kind != "dsh" {
             return Ok(false);
         }
         let active =
             self.conversation_modes.contains(card_id) && !self.mode_switches.contains_key(card_id);
         let card = self.conversation_cards.get(card_id).filter(|_| active);
-        let session_root = self.resolved_dsh_session_root();
+        let session_root = (stored.kind == "dsh").then(|| self.resolved_dsh_session_root()).flatten();
         let timeline = self.conversation_timelines.get(card_id);
         let connection = &self.connection;
         let panel = matches!(request.scope, ReplayScope::Panel);
@@ -2349,7 +2839,7 @@ impl ShellOwner {
                     };
                     return Some((source.clone(), live, gap));
                 }
-                if !panel {
+                if !panel || stored.kind != "dsh" {
                     return None;
                 }
                 match saved_dsh_replay(connection, root, session_root.as_deref(), &stored) {
@@ -2391,7 +2881,21 @@ impl ShellOwner {
         &mut self,
         root: &Path,
         card_id: &str,
-        mut record_override: Option<&mut ConversationModeRecord>,
+        record_override: Option<&mut ConversationModeRecord>,
+    ) -> Result<&mut ConversationCard> {
+        self.open_conversation_card(root, card_id, record_override, false)
+    }
+
+    fn pending_session_permission(&self, card_id: &str) -> Result<Option<ProviderBinding>> {
+        if let Some(binding) = self.codex_binding(card_id)?
+            && !binding.metadata["codexPermissionPending"].is_null()
+        { return Ok(Some(binding)); }
+        self.pending_permission_binding(card_id)
+    }
+
+    fn open_conversation_card(
+        &mut self, root: &Path, card_id: &str,
+        mut record_override: Option<&mut ConversationModeRecord>, recheck_permission: bool,
     ) -> Result<&mut ConversationCard> {
         if !self.conversation_cards.contains_key(card_id) {
             ensure!(
@@ -2412,11 +2916,13 @@ impl ShellOwner {
             if self.conversation_fixtures {
                 #[cfg(feature = "conversation-fake")]
                 {
-                    let card = ConversationCard::local_fixture(
+                    let slot = self.fourcard_slot(root, card_id)?;
+                    let card = ConversationCard::fixture_at(
                         stored,
                         fake_conversation_history_path(root, card_id),
                         &record,
                         self.conversation_inspect_adapter.take(),
+                        slot,
                     )?;
                     self.conversation_cards.insert(card_id.to_owned(), card);
                 }
@@ -2426,7 +2932,74 @@ impl ShellOwner {
                 let provider =
                     conversation::provider::ProviderProfile::for_card_kind(&stored.kind)?.id();
                 let mut binding = self.environment_provider_binding(card_id, &stored.kind)?;
-                if provider == ProviderId::Claude
+                // A legacy text client cannot validate a previously verified DSH binding.
+                if provider == ProviderId::Dsh && !self.composer_v1
+                    && binding.as_ref().is_some_and(|b| !b.metadata["restore_baseline"].is_null())
+                {
+                    return Err(anyhow::Error::msg(UNVERIFIED_RESTORE_MESSAGE));
+                }
+                if provider == ProviderId::Dsh && self.composer_v1 && self.restore_verification_v1
+                    && record_override.is_none() && record.switch_error().is_none()
+                    && let Some(saved) = binding.as_ref().filter(|b| b.restore_state == "failed")
+                {
+                    self.retry_dsh_startup_exit(card_id, &record, saved)?;
+                    binding = self.dsh_binding(card_id)?;
+                }
+                // Inspect/Retry bypass SetMode. A lost binding or changed kind
+                // must not make a previously used card look new, even after a
+                // clean quit with no draft. Check before legacy empty-history
+                // fallbacks, which deliberately discard the resume target.
+                let needs_restore = self.composer_v1
+                    && (binding.is_some()
+                        || record.requires_verified_restore()
+                        || (record_override.is_none()
+                            && self.connection.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM session_runs WHERE session_id=?1)
+                                     OR EXISTS(SELECT 1 FROM provider_bindings WHERE session_id=?1)",
+                                [card_id],
+                                |row| row.get::<_, bool>(0),
+                            )?));
+                if provider == ProviderId::Antigravity
+                    && binding.as_ref().is_some_and(|b| self.acp_requires_verification(b))
+                {
+                    return Err(anyhow::Error::msg(UNVERIFIED_RESTORE_MESSAGE));
+                }
+                let permission_pending = binding.as_ref().is_some_and(|b| match provider {
+                    ProviderId::Codex => !b.metadata["codexPermissionPending"].is_null(),
+                    ProviderId::Claude => !b.metadata["claudePermissionPending"].is_null(),
+                    ProviderId::Antigravity => !b.metadata["acpPermissionPending"].is_null(),
+                    ProviderId::Dsh => !b.metadata["dshPermissionPending"].is_null(),
+                });
+                if permission_pending && (!needs_restore || !recheck_permission || record_override.is_some()) {
+                    return Err(anyhow::Error::msg(restore_gate::PERMISSION_PENDING));
+                }
+                let baseline = if needs_restore {
+                    self.restore_baseline(&stored, provider, binding.as_ref(), &record, record_override.is_some())?
+                } else {
+                    None
+                };
+                let baseline = if provider == ProviderId::Dsh && needs_restore && record_override.is_some() {
+                    Some(self.launching_dsh.clone().context(UNVERIFIED_RESTORE_MESSAGE)?)
+                } else if provider == ProviderId::Antigravity && let Some(transfer) = &self.launching_ag {
+                    Some(transfer.settings.clone())
+                } else { baseline };
+                // A native process can allocate an ID before it has anything
+                // to persist. Missing files or an RPC error are never proof.
+                let unused_run = record_override.is_none() && !permission_pending
+                    && baseline.is_some() && self.is_unused_card(card_id, &record, binding.as_ref())?;
+                // ACP keeps its original reservation. Always resume and
+                // verify it normally, even when there was no first turn.
+                let empty_acp = unused_run && provider == ProviderId::Antigravity;
+                let unused = unused_run && !empty_acp;
+                if unused {
+                    binding = None;
+                }
+                if provider == ProviderId::Claude && baseline.is_some()
+                    && let Some(metadata) = binding.as_mut().and_then(|b| b.metadata.as_object_mut())
+                {
+                    metadata.remove("permissionMode");
+                }
+                if !needs_restore && provider == ProviderId::Claude
                     && self.claude_switch_binding_is_empty(&stored.cwd, binding.as_ref(), &record)
                 {
                     binding = None;
@@ -2443,7 +3016,7 @@ impl ShellOwner {
                             && !binding.provider_session_id.trim().is_empty()
                     })
                     .map(|binding| binding.provider_session_id.as_str());
-                if provider == ProviderId::Dsh
+                if !needs_restore && provider == ProviderId::Dsh
                     && let Some(saved_id) = binding_identity.or(record.identity.as_deref())
                     && let Some(session_root) = self.resolved_dsh_session_root()
                     && matches!(
@@ -2466,8 +3039,13 @@ impl ShellOwner {
                         override_record.identity = Some(binding_id.to_owned());
                     }
                 }
-                let plan =
-                    conversation::launch::prepare(conversation::launch::ConversationLaunchInput {
+                #[cfg(test)]
+                let injected = self.restore_test_plan.take();
+                #[cfg(not(test))]
+                let injected = None;
+                let mut plan = match injected {
+                    Some(plan) => plan,
+                    None => conversation::launch::prepare(conversation::launch::ConversationLaunchInput {
                         data_root: root.to_path_buf(),
                         cwd: PathBuf::from(&stored.cwd),
                         provider,
@@ -2477,8 +3055,77 @@ impl ShellOwner {
                         subscriptions: self.subscriptions.clone(),
                         antigravity_home: self.antigravity_home.clone(),
                         dsh_session_root: self.dsh_session_root.clone(),
-                    })?;
-                let card = ConversationCard::real(stored, &record, plan, binding.as_ref())?;
+                    })?,
+                };
+                if let conversation::launch::ConversationLaunchPlan::Dsh { launch, .. } = &mut plan {
+                    launch.composer_v1 &= self.composer_v1;
+                }
+                if provider == ProviderId::Antigravity && let Some(transfer) = &self.launching_ag {
+                    transfer.validate_target(&plan)?;
+                }
+                if provider == ProviderId::Claude && !unused && let Some(old) = &baseline {
+                    conversation::launch::claude_restore_permission(&mut plan, old)?;
+                }
+                if unused && let Some(old) = &baseline {
+                    ensure!(plan.resume_id().is_none() && restore::Launch::capture(&plan, &old.cwd)
+                        .snapshot(&old.cwd, old.facts.clone()) == *old, UNVERIFIED_RESTORE_MESSAGE);
+                    if let conversation::launch::ConversationLaunchPlan::Claude { reserved_id, .. } = &mut plan {
+                        let id = uuid::Uuid::parse_str(&old.facts.id).context(UNVERIFIED_RESTORE_MESSAGE)?;
+                        ensure!(old.transcript == Some(false) && id.get_version_num() == 4
+                            && id.to_string() == old.facts.id, UNVERIFIED_RESTORE_MESSAGE);
+                        *reserved_id = Some(id);
+                    } else if let conversation::launch::ConversationLaunchPlan::Codex { reservation, .. } = &mut plan {
+                        *reservation = Some(old.facts.clone());
+                    }
+                }
+                if provider == ProviderId::Dsh && let Some(old) = &baseline {
+                    // Check the account, store and original root before opening
+                    // a native writer. The live target is read back again at Ready.
+                    let candidate = restore::Launch::capture(&plan, &old.cwd)
+                        .snapshot(&old.cwd, old.facts.clone());
+                    if !candidate.matches_handoff(old) {
+                        // The source record exists. Carry its specific refusal
+                        // to the card without opening a second native writer.
+                        let reason = if old.facts.dsh_created.unwrap_or_default() == 0 {
+                            RestoreReason::BaselineMissing
+                        } else {
+                            restore::verify(old, &candidate).err().unwrap_or(RestoreReason::BaselineMissing)
+                        };
+                        anyhow::bail!(restore_gate::PreflightBlocked(reason));
+                    }
+                    let conversation::launch::ConversationLaunchPlan::Dsh { launch, resume_id } = &mut plan
+                        else { anyhow::bail!(UNVERIFIED_RESTORE_MESSAGE) };
+                    ensure!(resume_id.as_deref() == Some(old.facts.id.as_str()), UNVERIFIED_RESTORE_MESSAGE);
+                    launch.expected_created = old.facts.dsh_created;
+                }
+                if provider == ProviderId::Codex && let Some(binding) = &binding
+                    && (permission_pending || binding.metadata["codexApprovalVerified"] == true)
+                {
+                    let old = baseline.as_ref().context(restore_gate::PERMISSION_PENDING)?;
+                    let conversation::launch::ConversationLaunchPlan::Codex { launch, resume_id, .. } = &mut plan
+                        else { anyhow::bail!(restore_gate::PERMISSION_PENDING) };
+                    ensure!(resume_id.as_deref() == Some(old.facts.id.as_str()), restore_gate::PERMISSION_PENDING);
+                    composer::restore_codex_approval(&mut launch.args, &old.facts,
+                        &binding.metadata["codexPermissionPending"])?;
+                }
+                // A normal restart has a persisted baseline, whereas a live
+                // transfer must reconnect to its original released listener.
+                let cold_codex = provider == ProviderId::Codex && baseline.is_some()
+                    && record_override.is_none() && !permission_pending;
+                let managed_root = (self.composer_v1 && self.restore_verification_v1 && (!needs_restore || cold_codex))
+                    .then_some(root);
+                let mut card = ConversationCard::real(stored, &record, plan, binding.as_ref(), managed_root)?;
+                if empty_acp {
+                    // A normal resume starts as used. This specific binding
+                    // has no first turn yet, pending the matching replay.
+                    card.quit_draft.resumed_empty = true;
+                    card.submitted = false;
+                }
+                if let Some(old) = baseline {
+                    card.gate.unused = unused;
+                    card.gate.previous = Some(old);
+                    card.gate.status = Some(RestoreStatus::Checking);
+                }
                 self.conversation_cards.insert(card_id.to_owned(), card);
             }
         }
@@ -2523,6 +3170,25 @@ impl ShellOwner {
         card_id: &str,
         action: ConversationAction,
     ) -> Result<Vec<ConversationUpdate>> {
+        // A caret move must not open a card, touch the database or block Send
+        // on a round trip of the entire document. Drop stale view updates.
+        if let ConversationAction::SetDraftView { generation, version, view } = action {
+            if !self.control_switches.contains_key(card_id) && !self.mode_switches.contains_key(card_id)
+                && let Some(card) = self.conversation_cards.get_mut(card_id)
+                && !card.composing && !card.worker_failed
+                && card.draft.generation == generation && card.draft.version == version
+                && view.fits(&card.draft.text) && view != card.draft.view
+            {
+                card.quit_draft.changed(card.draft.text.is_empty() && view.choice.is_none());
+                card.draft.view = view;
+            }
+            return Ok(Vec::new());
+        }
+        ensure!(
+            !self.control_switches.contains_key(card_id)
+                || matches!(action, ConversationAction::ReadHistory { .. }),
+            "The card is frozen for handoff"
+        );
         if let ConversationAction::ReadHistory {
             from,
             through,
@@ -2587,11 +3253,93 @@ impl ShellOwner {
                 | ConversationAction::CancelSwitch { .. }
                 | ConversationAction::RetrySwitchCleanup
         ) {
+            if matches!(action, ConversationAction::SetMode { .. } | ConversationAction::ConfirmSwitch { .. })
+                && (self.conversation_cards.get(card_id).is_some_and(|c| c.composer.permission_locked())
+                    || self.pending_session_permission(card_id)?.is_some()
+                    || ((!self.composer_v1 || !self.restore_verification_v1)
+                        && self.antigravity_binding(card_id)?.as_ref().is_some_and(|b| self.acp_requires_verification(b))))
+            {
+                return Ok(vec![ConversationUpdate::SwitchFailed(SwitchError::WaitingForIdentity)]);
+            }
             self.switch_action(root, card_id, action)?;
             return Ok(Vec::new());
         }
         let mut record = ConversationModeRecord::load(root, card_id)?;
         let mode = record.conversation_mode;
+        let verified_protocol = self.restore_verification_v1;
+        if matches!(&action, ConversationAction::Composer(_) | ConversationAction::SubmitDraft { .. })
+            && let Some(card) = self.conversation_cards.get_mut(card_id)
+        {
+            card.materials.check_workspace(&self.connection, card.worker_generation);
+            if card.materials.has_paths() { self.poll_path_destination(card_id); }
+        }
+        if let ConversationAction::DecideRestore { nonce, accept } = &action {
+            ensure!(verified_protocol && !self.control_is_read_only()?, "Restore unavailable");
+            if let Some(card) = self.conversation_cards.get_mut(card_id) {
+                card.decide_restore(nonce, *accept);
+            }
+            return Ok(Vec::new());
+        }
+        if matches!(action, ConversationAction::Retry) && verified_protocol && mode == ConversationMode::Conversation && record.switch_error().is_none() {
+            if let Some(card) = self.conversation_cards.get(card_id) {
+                if card.permission_notice().is_some() {
+                    card.checkpoint_permission_draft(root)?;
+                    card.worker.shutdown()?;
+                    let card = self.conversation_cards.remove(card_id).unwrap();
+                    self.finish_conversation_run(card_id, &card)?;
+                } else if matches!(card.gate.status, Some(RestoreStatus::Blocked(_))) {
+                    self.conversation_cards.remove(card_id);
+                } else if card.gate.locked() {
+                    return Ok(card.gate.status.clone().map(ConversationUpdate::Restore).into_iter().collect());
+                } else if card.state == EngineState::Stopped {
+                    let card = self.conversation_cards.remove(card_id).unwrap();
+                    let _ = card.worker.shutdown();
+                    self.finish_conversation_run(card_id, &card)?;
+                } else {
+                    return Ok(vec![ConversationUpdate::State(card.state)]);
+                }
+            }
+            if self.pending_session_permission(card_id)?.is_some() {
+                self.open_conversation_card(root, card_id, None, true)?;
+            }
+            return self.apply_conversation_action(root, card_id, ConversationAction::Inspect);
+        }
+        // A pending ticket locks delivery, not the local editor. Before Retry
+        // there may be no worker at all; never start one to acknowledge an edit.
+        if matches!(action, ConversationAction::EditDraft { .. })
+            && self.composer_v1 && verified_protocol
+            && mode == ConversationMode::Conversation && record.switch_error().is_none()
+            && !self.mode_switches.contains_key(card_id)
+        {
+            let pending = match self.conversation_cards.get(card_id) {
+                Some(card) => card.composer.permission_locked()
+                    || (card.spec.provider == ProviderId::Codex && card.gate.locked()
+                        && !card.launch_metadata["codexPermissionPending"].is_null())
+                    || (card.spec.provider == ProviderId::Claude && card.gate.locked()
+                        && !card.launch_metadata["claudePermissionPending"].is_null())
+                    || (card.spec.provider == ProviderId::Dsh && card.gate.locked()
+                        && !card.launch_metadata["dshPermissionPending"].is_null())
+                    || (card.spec.provider == ProviderId::Antigravity && card.gate.locked()
+                        && !card.launch_metadata["acpPermissionPending"].is_null()),
+                None => self.pending_session_permission(card_id)?.is_some_and(|b| {
+                    record.identity.as_ref().is_none_or(|id| id == &b.provider_session_id)
+                }),
+            };
+            if pending {
+                ensure!(!self.control_is_read_only()?, "Storage is read-only");
+                return Ok(draft_edits::edit_pending_permission(
+                    root, card_id, record, self.conversation_cards.get_mut(card_id), action,
+                ));
+            }
+        }
+        if !matches!(action, ConversationAction::Inspect | ConversationAction::Composer(crate::protocol::ComposerAction::Refresh))
+            && self.conversation_cards.get(card_id).is_some_and(|c| c.gate.locked())
+        {
+            return Ok(vec![ConversationFault::NOT_READY.update()]);
+        }
+        if matches!(action, ConversationAction::Composer(crate::protocol::ComposerAction::Refresh)) {
+            return Ok(self.conversation_cards.get_mut(card_id).filter(|_| mode==ConversationMode::Conversation && !self.mode_switches.contains_key(card_id) && record.switch_error().is_none()).map(|card| card.subscribe()).unwrap_or_default());
+        }
         if matches!(action, ConversationAction::Retry) && record.switch_error().is_some() {
             // A failed terminal handoff left the durable card in conversation
             // mode without a live worker. Clear only that recoverable marker,
@@ -2602,6 +3350,9 @@ impl ShellOwner {
             record.save(root, card_id)?;
             self.switch_blocked.remove(card_id);
             self.conversation_modes.insert(card_id.to_owned());
+            if verified_protocol {
+                return self.apply_conversation_action(root,card_id,ConversationAction::Inspect);
+            }
             let card = self.conversation_card(root, card_id)?;
             match &card.identity {
                 Some(identity) => card.worker.resume(card.spec.clone(), identity.clone())?,
@@ -2640,7 +3391,8 @@ impl ShellOwner {
                     let saved_draft = record.draft.clone().unwrap_or_default();
                     let inspected = self.conversation_card(root, card_id).map(|card| {
                         let mut drained: Vec<_> = card.inspect_replay().collect();
-                        drained.extend(card.poll_events(false, 128));
+                        if !verified_protocol { drained.extend(card.poll_events(false, 128)); }
+                        drained.extend(card.gate.status.clone().map(ConversationUpdate::Restore));
                         (drained, card.draft.clone(), card.state)
                     });
                     match inspected {
@@ -2676,7 +3428,9 @@ impl ShellOwner {
                 self.conversation_modes.insert(card_id.into());
                 let inspected = self.conversation_card(root, card_id).map(|card| {
                     let mut drained: Vec<_> = card.inspect_replay().collect();
-                    drained.extend(card.poll_events(false, 128));
+                    if !verified_protocol { drained.extend(card.poll_events(false, 128)); }
+                    drained.extend(card.gate.status.clone().map(ConversationUpdate::Restore));
+                    drained.extend(card.permission_notice());
                     (drained, card.draft.clone(), card.state)
                 });
                 match inspected {
@@ -2691,10 +3445,21 @@ impl ShellOwner {
                             record.draft.clone().unwrap_or_default(),
                         ));
                         updates.push(ConversationUpdate::State(EngineState::RecoveryFailed));
-                        updates.push(ConversationUpdate::Error {
-                            code: "CONVERSATION_RESTORE_FAILED".into(),
-                            message: format!("{error:#}"),
-                        });
+                        if verified_protocol && error.downcast_ref::<&str>() == Some(&restore_gate::PERMISSION_PENDING) {
+                            updates.push(ConversationUpdate::Restore(RestoreStatus::Blocked(RestoreReason::PermissionUnreadable)));
+                        } else if verified_protocol
+                            && let Some(reason) = error.downcast_ref::<restore_gate::PreflightBlocked>()
+                        {
+                            updates.push(ConversationUpdate::Restore(RestoreStatus::Blocked(reason.0)));
+                        } else {
+                            updates.push(ConversationUpdate::Error {
+                                code: "CONVERSATION_RESTORE_FAILED".into(),
+                                message: format!("{error:#}"),
+                            });
+                            if verified_protocol && error.downcast_ref::<&str>() == Some(&UNVERIFIED_RESTORE_MESSAGE) {
+                                updates.push(ConversationUpdate::Restore(RestoreStatus::Blocked(RestoreReason::BaselineMissing)));
+                            }
+                        }
                     }
                 }
             } else if record
@@ -2729,31 +3494,40 @@ impl ShellOwner {
             }
         }
         let card = self.conversation_card(root, card_id)?;
+        if card.gate.locked() {return Ok(vec![ConversationFault::NOT_READY.update()]);}
         match action {
+            ConversationAction::Composer(request) => Ok(card.composer_request(request)),
             ConversationAction::EditDraft {
+                view,
+                request_id,
+                edits,
                 generation,
                 version,
                 text,
                 composing,
             } => {
-                if let Err(fault) = card.validate_draft(Some(&generation), Some(version), false) {
+                let edited = if view.fits(&text) {
+                    card.edit_from_desktop(&generation, version, request_id, composing, text, edits.as_deref())
+                } else {
+                    Err(ConversationFault::STALE)
+                };
+                if let Err(fault) = edited {
                     return Ok(vec![
                         fault.update(),
                         ConversationUpdate::DraftEdited {
+                            request_id,
                             draft: card.draft.clone(),
                             accepted: false,
                         },
                     ]);
                 }
-                ensure!(
-                    text.len() <= MAX_CONVERSATION_DRAFT,
-                    "Conversation draft is too large"
-                );
                 card.composing = composing;
-                if card.draft.text != text {
-                    card.set_draft(text);
+                if !composing {
+                    card.quit_draft.changed(card.draft.text.is_empty() && view.choice.is_none());
+                    card.draft.view = view;
                 }
                 Ok(vec![ConversationUpdate::DraftEdited {
+                    request_id,
                     draft: card.draft.clone(),
                     accepted: true,
                 }])
@@ -2761,9 +3535,15 @@ impl ShellOwner {
             ConversationAction::SubmitDraft {
                 generation,
                 version,
+                operation,
             } => {
+                if let Some(op)=operation {
+                    let card = self.conversation_cards.get_mut(card_id).unwrap();
+                    return Ok(card.submit_with_store(op, &generation, version, Some((&self.connection, &self.generation)), Some(root)));
+                }
                 card.validate_draft(Some(&generation), Some(version), false)?;
-                card.validate_send()?;
+                card.validate_draft_send()?;
+                if card.composer.requires_target(card.state) { return Ok(vec![ConversationFault::BUSY.update()]); }
                 let intent = match card.state {
                     EngineState::Ready {
                         waiting: false,
@@ -2792,10 +3572,9 @@ impl ShellOwner {
                         ]);
                     }
                 };
-                ensure!(
-                    !card.draft.text.trim().is_empty(),
-                    "Conversation draft is empty"
-                );
+                if let Err(fault) = card.check_text(&card.draft.text, false, &card.append_offsets, &card.history.uncertain) {
+                    return Ok(vec![fault.update()]);
+                }
                 card.submit(card.draft.text.clone(), None, intent, true)?;
                 Ok(Vec::new())
             }
@@ -2809,6 +3588,9 @@ impl ShellOwner {
                 Ok(Vec::new())
             }
             ConversationAction::Worker(command) => {
+                if matches!(command,ConversationWorkerCommand::Stop) && card.composer.subscribed() {
+                    return Ok(vec![ConversationFault::NOT_READY.update()]);
+                }
                 let command = match command {
                     #[cfg(feature = "conversation-fake")]
                     ConversationWorkerCommand::Send(input) => {
@@ -2848,7 +3630,7 @@ impl ShellOwner {
         key: String,
         request: CrossCardSend,
     ) -> Result<Option<CrossCardReceipt>, ConversationFault> {
-        if self.mode_switches.contains_key(card_id) {
+        if self.mode_switches.contains_key(card_id) || self.control_switches.contains_key(card_id) {
             return Err(ConversationFault::SWITCHING);
         }
         if ConversationModeRecord::load(root, card_id)
@@ -2874,6 +3656,7 @@ impl ShellOwner {
                 .map_or(Ok(None), |reply| reply.clone().map(Some));
         }
 
+        if card.materials.occupied() {return Err(ConversationFault::BUSY);}
         card.validate_draft(request.generation.as_deref(), request.draft_version, true)?;
         let text = match request.mode {
             crate::session::InputMode::Auto if !card.draft.text.is_empty() => {
@@ -2893,11 +3676,37 @@ impl ShellOwner {
                 "The resulting draft is too large",
             ));
         }
+        let uncertain = if matches!(request.mode, crate::session::InputMode::Append) {
+            card.history.uncertain.clone()
+        } else {
+            Vec::new()
+        };
+        let mut offsets = Vec::new();
+        if card.draft.view.choice.is_some() { return Err(ConversationFault::BUSY); }
+        if matches!(request.mode, crate::session::InputMode::Append) && !card.draft.text.is_empty() {
+            offsets = if request.submit {
+                card.append_offsets.clone()
+            } else {
+                std::mem::take(&mut card.append_offsets)
+            };
+            // Only a boundary inside a possible slash token matters.
+            // Staging records evidence without looking up or running commands.
+            if !request.text.is_empty()
+                && !request.text.starts_with(char::is_whitespace)
+                && card.draft.text.rsplit(char::is_whitespace).next()
+                    .is_some_and(|part| part.contains('/'))
+            {
+                offsets.push(card.draft.text.len());
+            }
+        }
         let receipt = if request.submit {
+            card.check_text(&text, true, &offsets, &uncertain)?;
             card.submit(text, Some(key.clone()), SendIntent::NewTurn, true)?;
             None
         } else {
             card.set_draft(text);
+            card.append_offsets = offsets;
+            card.history.uncertain = uncertain;
             Some(card.receipt(DeliveryStatus::Staged))
         };
         if card.deliveries.len() == 128 {
@@ -2937,6 +3746,7 @@ impl ShellOwner {
         card_id: &str,
         card: &mut ConversationCard,
         ready: &conversation::EventEnvelope,
+        refresh_baseline: bool,
     ) -> Result<Vec<OwnerEvent>> {
         if self.conversation_fixtures || card.binding_recorded {
             return Ok(Vec::new());
@@ -2970,6 +3780,35 @@ impl ShellOwner {
         )?;
         card.conversation_run_id = Some(run_id.clone());
         let binding_id = (self.next_id)();
+        let mut observed = json!({"cwd": card.spec.cwd});
+        if self.restore_verification_v1 && refresh_baseline && let Some(current) = &card.gate.current {
+            observed["restore_baseline"] = json!(current);
+            if card.spec.provider == ProviderId::Dsh && current.facts.dsh_created.is_some() {
+                observed["model"] = json!(current.facts.model);
+                if card.gate.previous.is_some() && !card.launch_metadata["dshPermissionPending"].is_null() {
+                    observed["dshPermissionPending"] = Value::Null;
+                }
+            }
+            if card.spec.provider == ProviderId::Codex && card.gate.previous.is_some()
+                && !card.launch_metadata["codexPermissionPending"].is_null()
+            {
+                observed["codexPermissionPending"] = Value::Null;
+            }
+            if card.spec.provider == ProviderId::Antigravity && card.gate.previous.is_some()
+                && !card.launch_metadata["acpPermissionPending"].is_null()
+                && current.facts.permission == Some(crate::protocol::PermissionFact::Antigravity(crate::protocol::AgMode::Plan))
+            {
+                observed["acpPermissionPending"] = Value::Null;
+            }
+            if card.spec.provider == ProviderId::Claude && card.gate.previous.is_some()
+                && let Some((mode, _)) = current.facts.permission.and_then(|p| p.plan_change(ProviderId::Claude))
+            {
+                observed["permissionMode"] = json!(mode);
+                if !card.launch_metadata["claudePermissionPending"].is_null() {
+                    observed["claudePermissionPending"] = Value::Null;
+                }
+            }
+        }
         let input = sessions::ProviderIdentity {
             binding_id: &binding_id,
             session_id: card_id,
@@ -2978,7 +3817,7 @@ impl ShellOwner {
             provider_session_id: &ready.meta.session_id,
             expected_id: card.resume_expected.as_deref(),
             launch_metadata: &card.launch_metadata,
-            observed_metadata: &json!({"cwd": card.spec.cwd}),
+            observed_metadata: &observed,
             event_name: match card.spec.provider {
                 ProviderId::Claude | ProviderId::Codex => "SessionStart",
                 ProviderId::Antigravity | ProviderId::Dsh => "ready",
@@ -3048,6 +3887,8 @@ impl ShellOwner {
                 return Err(error.into());
             }
         };
+        card.composer.permission_binding = identity.result["bindingId"].as_str()
+            .map(|id| (id.to_owned(), ready.meta.generation));
         card.binding_recorded = true;
         let mut confirmed = identity.result.clone();
         confirmed["result"] = json!("confirmed");
@@ -3059,6 +3900,9 @@ impl ShellOwner {
     }
 
     fn finish_conversation_run(&mut self, card_id: &str, card: &ConversationCard) -> Result<()> {
+        if card.spec.provider == ProviderId::Codex {
+            self.conversation_replay.remove(card_id);
+        }
         let Some(run_id) = card.conversation_run_id.as_deref() else {
             return Ok(());
         };
@@ -3084,18 +3928,33 @@ impl ShellOwner {
         let mut events = Vec::new();
         let ids: Vec<String> = self.conversation_cards.keys().cloned().collect();
         for card_id in ids {
+            self.poll_path_destination(&card_id);
             let Some(mut card) = self.conversation_cards.remove(&card_id) else {
                 continue;
             };
             let staging = self.mode_switches.get(&card_id).is_some_and(|switch| {
                 matches!(
                     switch.phase,
-                    SwitchPhase::ReadyConversation | SwitchPhase::CleanupConversation
+                    SwitchPhase::ReadyConversation | SwitchPhase::VerifyAg(..) | SwitchPhase::CleanupConversation
                 )
             });
-            let mut updates = card.poll_events(staging, 128);
-            self.record_conversation_updates(&card_id, &updates);
-            if let Some(ready) = updates.iter().find_map(|update| match update {
+            if card.gate.locked() {
+                if let Some(status) = card.poll_restore() {
+                    events.push(conversation_update(&card_id, ConversationUpdate::Restore(status)));
+                }
+                if card.gate.locked() {
+                    self.conversation_cards.insert(card_id, card);
+                    continue;
+                }
+            }
+            let previous_generation = card.worker_generation;
+            let mut updates = card.poll_events_with_store(staging, 128, Some((&self.connection, &self.generation)));
+            if card.spec.provider == ProviderId::Codex && previous_generation != card.worker_generation {
+                self.conversation_replay.remove(&card_id);
+            }
+            // A staged Ready is provisional until the handoff commits.
+            if !(staging && self.restore_verification_v1)
+                && let Some(ready) = updates.iter().find_map(|update| match update {
                 ConversationUpdate::Envelope(envelope)
                     if matches!(envelope.event, conversation::ConversationEvent::Ready) =>
                 {
@@ -3103,14 +3962,36 @@ impl ShellOwner {
                 }
                 _ => None,
             }) {
-                match self.persist_conversation_identity(&card_id, &mut card, &ready) {
-                    Ok(domain_events) => events.extend(domain_events),
+                match self.persist_conversation_identity(&card_id, &mut card, &ready, true) {
+                    Ok(domain_events) => {
+                        events.extend(domain_events);
+                        if card.spec.provider == ProviderId::Codex
+                            && !card.launch_metadata["codexPermissionPending"].is_null()
+                            && let Some((old, now)) = card.gate.previous.as_ref().zip(card.gate.current.as_ref())
+                        {
+                            card.launch_metadata["codexPermissionPending"] = Value::Null;
+                            if old.facts.permission == now.facts.permission {
+                                updates.push(ConversationUpdate::Error {
+                                    code: "CODEX_APPROVAL_UNCHANGED".into(),
+                                    message: "审批策略修改未生效，已确认仍使用原策略。".into(),
+                                });
+                            }
+                        }
+                        if card.gate.previous.is_some() {
+                            updates.insert(0,ConversationUpdate::Restore(RestoreStatus::Restored));
+                        }
+                    }
+                    Err(_) if self.restore_verification_v1 => {
+                        updates.clear();
+                        card.stop_restore(RestoreReason::BaselineMissing);
+                    }
                     Err(error) => updates.push(ConversationUpdate::Error {
                         code: "CONVERSATION_BINDING_FAILED".into(),
                         message: format!("无法保存会话身份：{error:#}"),
                     }),
                 }
             }
+            self.record_conversation_updates(&card_id, &updates);
             if self
                 .mode_switches
                 .get(&card_id)
@@ -4631,11 +5512,17 @@ impl ShellOwner {
     }
 
     fn retire_sessions_inner(&mut self, disposed: &[String], queue_shutdown: bool) {
+        self.retired_workers.retain_mut(|(_, worker)| !worker.finished_ok());
         for id in disposed {
             self.conversation_replay.remove(id);
+            if queue_shutdown && !self.mode_switches.contains_key(id) {
+                self.codex_terminals.remove(id);
+            }
             if !self.mode_switches.contains_key(id) {
                 self.conversation_modes.remove(id);
-                self.conversation_cards.remove(id);
+                if let Some(card) = self.conversation_cards.remove(id) {
+                    self.retired_workers.push((id.clone(), card.worker.retire()));
+                }
             }
             self.egress.unregister_session(id, now() as u64);
             self.summaries.remove(id);
@@ -6189,6 +7076,23 @@ impl ShellOwner {
         } else {
             None
         };
+        let guard = if let Some(binding) = binding.as_ref().filter(|b| {
+            self.launching_dsh.is_some() || b.metadata.get("restore_baseline").is_some()
+        }) {
+            ensure!(binding.resumable && binding.metadata["dshPermissionPending"].is_null(),
+                "DSH permissions not confirmed");
+            let saved: restore::Baseline = serde_json::from_value(binding.metadata["restore_baseline"].clone())?;
+            let snapshot = self.launching_dsh.as_ref().unwrap_or(&saved);
+            ensure!(saved.facts.id == binding.provider_session_id
+                && saved.facts.dsh_created == snapshot.facts.dsh_created
+                && saved.fingerprint == snapshot.fingerprint, "DSH binding changed");
+            let checked = conversation::dsh::handoff::check_launch(&plan, snapshot)?;
+            let store = dsh_history_root(Some(&plan.environment)).context("DSH store unavailable")?;
+            Some(Box::new(conversation::dsh::handoff::Guard::new(checked, store)))
+        } else {
+            ensure!(self.launching_dsh.is_none(), "Missing original DSH session");
+            None
+        };
         let metadata = json!({
             "provider": "dsh", "cwd": plan.cwd,
             "spawnRevision": binding.as_ref().and_then(|binding| binding.metadata.get("spawnRevision")),
@@ -6222,6 +7126,7 @@ impl ShellOwner {
                 catalog_root,
                 binding,
                 environment_handoff,
+                guard,
             }),
             activity,
         )?;
@@ -6257,6 +7162,32 @@ impl ShellOwner {
                 None
             }
             AntigravityMode::Fresh => None,
+        };
+        let (plan, permission, guard) = if let Some(bound) = binding.as_ref().filter(|b| {
+            self.launching_ag.is_some() || !b.metadata["restore_baseline"].is_null()
+        }) {
+            let saved: restore::Baseline = if let Some(transfer) = &self.launching_ag
+                && transfer.first_from_terminal && bound.metadata["restore_baseline"].is_null() {
+                // Rollback of the first attempt uses the original terminal's
+                // live receipt. There is no prior conversation client.
+                transfer.settings.clone()
+            } else {
+                serde_json::from_value(bound.metadata["restore_baseline"].clone())
+                    .map_err(|_| anyhow::anyhow!(UNVERIFIED_RESTORE_MESSAGE))?
+            };
+            ensure!(saved.facts.id == bound.provider_session_id && saved.cwd == plan.cwd
+                && bound.metadata["acpPermissionPending"].is_null(), UNVERIFIED_RESTORE_MESSAGE);
+            let client = ag_handoff::Client::capture(&plan.executable).context(UNVERIFIED_RESTORE_MESSAGE)?;
+            if let Some(transfer) = &self.launching_ag {
+                ensure!(transfer.client == client && transfer.settings == saved, UNVERIFIED_RESTORE_MESSAGE);
+            }
+            let (checked, mode) = ag_handoff::terminal(&saved, &client, plan.environment)?;
+            (checked, mode, Some(ag_handoff::Guard::new(client, saved)))
+        } else {
+            ensure!(self.launching_ag.is_none(), UNVERIFIED_RESTORE_MESSAGE);
+            let guard = (self.composer_v1 && self.restore_verification_v1 && !self.conversation_fixtures)
+                .then(|| ag_handoff::Guard::watch(&plan, permission)).flatten();
+            (plan, permission, guard)
         };
         let metadata = json!({
             "provider": "antigravity", "cwd": plan.cwd,
@@ -6295,6 +7226,7 @@ impl ShellOwner {
             activity,
         )?;
         let shell = self.shells.get_mut(session_id).unwrap();
+        shell.ag_guard = guard;
         shell.provider_startup_pending = promotion;
         Ok(shell.run_id.clone())
     }
@@ -6766,7 +7698,9 @@ impl ShellOwner {
                     catalog_root,
                     binding,
                     environment_handoff,
+                    guard,
                 }) => {
+                    registration.dsh_guard = guard.map(|g| *g);
                     let patch = registration.attach_dsh(
                         &config_dump,
                         &run_id,
@@ -7141,6 +8075,9 @@ impl ShellOwner {
         self.shells.insert(
             session_id,
             RunningShell {
+                ag_guard: None,
+                handoff_settings: None,
+                prepared_conversation: None,
                 worker,
                 run_id,
                 cwd: stored.cwd,
@@ -7264,7 +8201,7 @@ impl ShellOwner {
 
     pub fn send(&self, session_id: &str, command: WorkerCommand) -> Result<()> {
         ensure!(
-            !self.suppress_terminal_write(session_id)
+            !(self.suppress_terminal_write(session_id) || self.control_switches.contains_key(session_id))
                 || !matches!(
                     &command,
                     WorkerCommand::Write { .. }
@@ -7294,7 +8231,20 @@ impl ShellOwner {
                 }
                 _ => false,
             };
+        let managed_submit = self.codex_terminals.get(session_id).filter(|_| match &command {
+            WorkerCommand::Write { bytes, .. } | WorkerCommand::WriteShellInput { bytes, .. }
+            | WorkerCommand::WriteControlInput { bytes, .. } => bytes.iter().any(|b| matches!(b, b'\r' | b'\n')),
+            _ => false,
+        });
+        let ag_action = shell.ag_guard.as_ref().filter(|_| match &command {
+            WorkerCommand::Write { bytes, .. } | WorkerCommand::WriteShellInput { bytes, .. }
+            | WorkerCommand::WriteControlInput { bytes, .. } => !ag_handoff::Guard::edits_prompt_only(bytes),
+            WorkerCommand::CopySelection { interrupt_if_empty, .. } => *interrupt_if_empty,
+            _ => false,
+        });
         shell.worker.send(command)?;
+        if let Some(guard) = ag_action { guard.queued_action(); }
+        if let Some(terminal) = managed_submit { terminal.queued_write(); }
         if submits {
             shell
                 .switch_submission_pending
@@ -7310,10 +8260,32 @@ impl ShellOwner {
         self.shells.get(session_id)?.worker.recovery_history_gap
     }
 
+    fn sync_managed_work(&mut self, id: &str, events: &mut Vec<OwnerEvent>) -> Result<()> {
+        let Some(terminal) = self.codex_terminals.get(id) else { return Ok(()); };
+        if !self.environment_worker_active(id)
+            || !terminal.owns(id, &self.shells[id].run_id, self.shells[id].worker.process_id()) {
+            return Ok(());
+        }
+        if let Some(status) = terminal.changed_status() {
+            self.set_work_status(id, events, |_| Some(status))?;
+            self.codex_terminals.get_mut(id).expect("same terminal").persisted(status);
+        }
+        Ok(())
+    }
+
     pub fn poll(&mut self, max_wait: Duration) -> Result<Vec<OwnerEvent>> {
         let mut events = std::mem::take(&mut self.pending);
+        for id in self.codex_terminals.keys().cloned().collect::<Vec<_>>() {
+            if let Err(error) = self.sync_managed_work(&id, &mut events) {
+                diagnostic(&mut events, &id, format!("persist managed terminal work: {error:#}"));
+            }
+        }
         events.extend(self.poll_conversations());
-        events.extend(self.conversation_replay.replies().into_iter().map(|reply| {
+        events.extend(self.conversation_replay.replies().into_iter().filter(|reply| {
+            reply.bound_snapshot.as_deref().is_none_or(|snapshot| {
+                self.active_resume_snapshot(&reply.card) == Some(snapshot)
+            })
+        }).map(|reply| {
             conversation_update(
                 &reply.card,
                 ConversationUpdate::HistoryResult {
@@ -7919,7 +8891,7 @@ impl ShellOwner {
             return;
         }
         let time = now();
-        let first = agy.run.conversation_id().is_none();
+        let first = agy.run.conversation_id().is_none() || shell.ag_guard.as_ref().is_some_and(|g| !g.admitted);
         let update = match agy.run.ingest(&scope.run_id, source, &payload, time) {
             AntigravityOutcome::Ignored => return,
             AntigravityOutcome::SendForkCommand => {
@@ -7948,8 +8920,30 @@ impl ShellOwner {
             }
             AntigravityOutcome::Observed(update) => update,
         };
-        if let Some(identity) = update.identity {
+        let mut observed_settings = None;
+        if let Some(guard) = &mut shell.ag_guard {
+            if source == antigravity_events::Source::Statusline {
+                guard.observe(update.payload, received_at);
+                if !guard.observing() {
+                    observed_settings = guard.observation().cloned();
+                }
+            } else if update.work_status.is_some_and(|s| s != antigravity_events::WorkStatus::Idle) {
+                guard.busy();
+            }
+            if !guard.admitted && observed_settings.is_none() { return; }
+        }
+        let observation = observed_settings.as_ref().filter(|s| shell.handoff_settings.as_ref() != Some(*s));
+        let identity = observation.map(|s| antigravity_events::Identity {
+            conversation_id: s.facts.id.as_str(),
+            cwd: s.cwd.to_str(),
+            model: s.facts.model.as_deref(),
+            permission: ag_handoff::permission(&s.facts),
+        }).or_else(|| update.identity.filter(|_| shell.ag_guard.as_ref().is_none_or(|g| g.observing())));
+        if let Some(identity) = identity {
             let mut observed = serde_json::Map::new();
+            if let Some(settings) = observation {
+                observed.insert("restore_baseline".into(), json!(settings));
+            }
             observed.insert("cwd".into(), json!(shell.cwd));
             if let Some(model) = identity
                 .model
@@ -7986,6 +8980,10 @@ impl ShellOwner {
                     hook.deadline = None;
                     if let Some(resume) = &mut hook.resume {
                         resume.stop_trust();
+                    }
+                    if let Some(guard) = &mut shell.ag_guard && !guard.observing() {
+                        guard.admitted = true;
+                        shell.handoff_settings = observed_settings;
                     }
                     agy.binding = None;
                     agy.fork_pending = false;
@@ -8297,6 +9295,17 @@ impl ShellOwner {
         };
         let event = payload["event_type"].as_str();
         let data = &payload["event_data"];
+        let mut saved_settings = None;
+        if let Some(guard) = &mut hook._registration.dsh_guard
+            && let Some(snapshot) = guard.observe(&scope.run_id, payload) {
+            if !self.mode_switches.contains_key(&scope.session_id)
+                && shell.handoff_settings.as_ref().is_some_and(|old| old != &snapshot)
+            {
+                saved_settings = Some(json!({"restore_baseline":snapshot, "model":snapshot.facts.model}));
+                shell.prepared_conversation = None;
+            }
+            shell.handoff_settings = Some(snapshot);
+        }
         hook.rescue_ready |= event == Some("ready") && payload["ready"] == true;
         if event == Some("compaction/end")
             && data.get("completed").and_then(Value::as_bool) != Some(false)
@@ -8305,13 +9314,20 @@ impl ShellOwner {
             hook.dsh_compacted_percent = hook.hud.context_metrics(None).0;
             hook.context_guard.on_compaction();
         }
-        if let Some(identity) = update.identity
+        // The terminal may be closed directly after changing a model or
+        // permission. Save only a fresh, native, idle readback on this run.
+        if let Some(identity) = update.identity.or_else(|| saved_settings.as_ref().map(|_| {
+            crate::dsh_events::DshIdentity {
+                session_id: update.session_id, persisted: true, cwd: payload["cwd"].as_str(),
+            }
+        }))
             && identity.persisted
         {
             let expected = match observer {
                 DshObservation::Resume(resume, _) if hook.deadline.is_some() => {
                     Some(resume.original_binding().0)
                 }
+                _ if saved_settings.is_some() => Some(identity.session_id),
                 _ => None,
             };
             if identity.cwd.is_some_and(|cwd| {
@@ -8336,7 +9352,7 @@ impl ShellOwner {
                     provider_session_id: identity.session_id,
                     expected_id: expected,
                     launch_metadata: &hook.launch_metadata,
-                    observed_metadata: &Value::Null,
+                    observed_metadata: saved_settings.as_ref().unwrap_or(&Value::Null),
                     event_name: "ready",
                     first_for_run: hook.deadline.is_some(),
                 },
@@ -9766,7 +10782,22 @@ impl ShellOwner {
         }
         let result = match &event.event {
             SessionEvent::InputSubmitted(submitted_at) => {
-                if shell.ended || shell.hook.as_ref().is_some_and(|hook| hook.codex.is_some()) {
+                if let Some(terminal) = self.codex_terminals.get(&event.session_id) {
+                    if !shell.ended && terminal.owns(&event.session_id, &event.run_id, shell.worker.process_id()) {
+                        terminal.submitted(*submitted_at);
+                        if let Err(error) = self.sync_managed_work(&event.session_id, events) {
+                            diagnostic(events, &event.session_id, format!("persist managed submission: {error:#}"));
+                        }
+                    }
+                    return;
+                }
+                // Enter also selects menu rows. Managed terminals report
+                // actual work through native events. Only rely on this for
+                // Antigravity once this terminal has reported its status.
+                if shell.ended || shell.ag_guard.as_ref().is_some_and(|g| g.observation().is_some())
+                    || shell.hook.as_ref().is_some_and(|hook|
+                    hook.codex.is_some() || hook.dsh.is_some())
+                {
                     return;
                 }
                 let shell = self
@@ -10271,12 +11302,14 @@ impl ShellOwner {
             && !retiring
             && !disposed
             && !self.closing
+            && !self.mode_switches.get(id).is_some_and(|switch| switch.dsh_source().is_some()
+                && switch.record.conversation_mode == ConversationMode::Conversation)
         {
             self.change_dsh_restore(
                 id,
                 ClaudeRestore::Fail {
                     binding_id: &binding_id,
-                    error: "DSH exited before confirming the restored session",
+                    error: DSH_EXIT_BEFORE_READY,
                 },
             )?;
             return Ok(());
@@ -10404,6 +11437,8 @@ impl ShellOwner {
     }
 
     pub fn shutdown(&mut self) -> Result<Vec<OwnerEvent>> {
+        #[cfg(all(unix, debug_assertions, feature = "conversation-fake"))]
+        self.seed_fourcard_control()?;
         let mut events = std::mem::take(&mut self.pending);
         if !self.closing && self.shells.values().any(RunningShell::promotion_verified) {
             // Apply an already queued exit first so its hook cutoff still holds.
@@ -11019,7 +12054,7 @@ mod interrupted_switch_recovery_tests {
         storage::CommandMetadata,
     };
 
-    fn open_owner_with_card(root: &Path, card_id: &str) -> Result<ShellOwner> {
+    pub(super) fn open_owner_with_card(root: &Path, card_id: &str) -> Result<ShellOwner> {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace)?;
         let BootstrapResult::Writable {
@@ -11126,6 +12161,195 @@ mod interrupted_switch_recovery_tests {
         };
         assert_eq!(page.rows[0].payload, "old message");
         assert!(owner.conversation_cards.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn fourcards_unverified_owner_rejects_inspect_edit_and_submit() -> Result<()> {
+        for changed in [false, true] {
+            let root = tempfile::tempdir()?;
+            let id = "protected";
+            let mut owner = open_owner_with_card(root.path(), id)?;
+            owner.composer_v1 = true;
+            owner.conversation_fixtures = false;
+            owner.connection.execute("UPDATE sessions SET kind='codex' WHERE id=?", [id])?;
+            if changed {
+                owner.connection.execute_batch(
+                    "INSERT INTO provider_bindings (id, session_id, provider, provider_session_id,
+                        resume_state, metadata_json, created_at, updated_at, validated_at)
+                     VALUES ('binding','protected','codex','other','available','{}',2,2,2);"
+                )?;
+            }
+            let binding = owner.environment_provider_binding(id, "codex")?;
+            assert_eq!(binding.as_ref().map(|b| b.provider_session_id.as_str()), changed.then_some("other"));
+            let saved = ConversationDraft { view: Default::default(), text: "remote".into(), generation: "original".into(), version: 7 };
+            ConversationModeRecord {
+                identity: Some("original".into()),
+                conversation_mode: ConversationMode::Conversation,
+                draft: Some(saved.clone()),
+                ..Default::default()
+            }.save(root.path(), id)?;
+            let updates = owner.apply_conversation_action(root.path(), id, ConversationAction::Inspect)?;
+            assert!(updates.iter().any(|u| matches!(u, ConversationUpdate::Draft(d) if d.text == saved.text && d.version == saved.version && d.generation == saved.generation)));
+            assert!(updates.iter().any(|u| matches!(u, ConversationUpdate::State(EngineState::RecoveryFailed))));
+            assert!(updates.iter().any(|u| matches!(u, ConversationUpdate::Error { code, message }
+                if code == "CONVERSATION_RESTORE_FAILED" && message.contains("已阻止自动恢复"))));
+            for action in [
+                ConversationAction::EditDraft {
+                    view: Default::default(),
+                    generation: saved.generation.clone(), version: saved.version, request_id: Some(1),
+                    text: "local".into(), edits: None, composing: false,
+                },
+                ConversationAction::SubmitDraft {
+                    generation: saved.generation.clone(), version: saved.version, operation: None,
+                },
+            ] {
+                let Err(error) = owner.apply_conversation_action(root.path(), id, action) else {
+                    anyhow::bail!("unverified owner accepted an operation");
+                };
+                assert!(error.to_string().contains("已阻止自动恢复"), "{error}");
+                assert!(!owner.conversation_cards.contains_key(id));
+                assert!(owner.runs(id)?.is_empty());
+                let record = ConversationModeRecord::load(root.path(), id)?;
+                assert_eq!(record.identity.as_deref(), Some("original"));
+                let unchanged = record.draft.unwrap();
+                assert_eq!(unchanged.text, saved.text);
+                assert_eq!(unchanged.version, saved.version);
+                assert_eq!(unchanged.generation, saved.generation);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn terminal_with_echo(root: &Path, id: &str) -> Result<ShellOwner> {
+        let mut owner = open_owner_with_card(root, id)?;
+        owner.connection.execute("UPDATE sessions SET kind='codex' WHERE id=?", [id])?;
+        let launch = matou_native_core::pty::ShellLaunch {
+            profile: LaunchProfile::Codex, executable: "/bin/cat".into(), argv: vec![],
+            cwd: root.join("workspace"), data_root: root.into(),
+            inherited_env: Default::default(), env: Default::default(), cols: 80, rows: 25,
+        };
+        owner.launch_run(SessionOptions {
+            session_id: id.into(), terminal: matou_native_terminal::TerminalOptions::new(80, 25, 8, 16),
+            launch, journal: Default::default(), restored_history: vec![], screen_recovery: None,
+            collect_history: false,
+        }, false, "", None, None, None, LaunchActivity::Preserve)?;
+        Ok(owner)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switch_approval_cannot_discard_a_later_edit_in_the_same_terminal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = "edited-terminal";
+        let mut owner = terminal_with_echo(root.path(), id)?;
+        owner.composer_v1 = true;
+        owner.conversation_fixtures = true;
+        let mut action = ConversationAction::SetMode { mode: ConversationMode::Conversation };
+        let mut previous = None;
+        for edit in [b"a".as_slice(), b"\x7fb"] {
+            let (reply, result) = mpsc::channel();
+            owner.send(id, WorkerCommand::Write {
+                bytes: edit.to_vec(), origin: crate::session::InputOrigin::User, reply,
+            })?;
+            // Request the switch without waiting for the write to be processed.
+            owner.switch_action(root.path(), id, action)?;
+            result.recv_timeout(Duration::from_secs(2))??;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while owner.mode_switches.contains_key(id) {
+                owner.poll(Duration::from_millis(5))?;
+                owner.advance_conversation_switches(root.path(), |_, _, _| panic!("must not relaunch"));
+                ensure!(Instant::now() < deadline);
+            }
+            let confirmation = owner.switch_approvals.get(id).context("missing discard confirmation")?;
+            assert!(!confirmation.activity.running && !confirmation.activity.pending);
+            assert_ne!(previous.as_ref(), Some(&confirmation.nonce));
+            previous = Some(confirmation.nonce.clone());
+            action = ConversationAction::ConfirmSwitch { nonce: confirmation.nonce.clone() };
+        }
+        owner.switch_action(root.path(), id, ConversationAction::CancelSwitch { nonce: previous.unwrap() })?;
+        assert!(owner.environment_worker_active(id) && !owner.suppress_terminal_write(id));
+        owner.shutdown()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_work_owner_persists_matching_receipt_and_keeps_unverified_run() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = "managed-work";
+        let mut owner = terminal_with_echo(root.path(), id)?;
+        let run = owner.shells[id].run_id.clone();
+        let pid = owner.shells[id].worker.process_id();
+        let terminal = conversation::codex::Terminal::offline(id, run.clone(), pid, root.path());
+        assert!(!terminal.owns(id, "old", pid));
+        assert!(!terminal.owns(id, &run, pid.wrapping_add(1)));
+        assert!(!terminal.owns("other", &run, pid));
+        owner.codex_terminals.insert(id.into(), terminal);
+        let mut events = Vec::new();
+        let submit = |owner: &mut ShellOwner, events: &mut Vec<OwnerEvent>| owner.apply(WorkerEvent {
+            session_id: id.into(), run_id: run.clone(), event: SessionEvent::InputSubmitted(Instant::now()),
+        }, events);
+        submit(&mut owner, &mut events);
+        assert!(owner.terminal_activity(id)?.running);
+        let terminal = &owner.codex_terminals[id];
+        terminal.offline_turn("turn/start", json!({}));
+        terminal.offline_turn("turn/started", json!({"threadId":"t","turn":{"id":"second"}}));
+        terminal.offline_turn("turn/completed", json!({"threadId":"t","turn":{"id":"second","status":"completed"}}));
+        owner.poll(Duration::ZERO)?;
+        assert!(!owner.terminal_activity(id)?.running);
+        submit(&mut owner, &mut events);
+        owner.codex_terminals[id].offline_disconnect();
+        assert!(owner.suppress_terminal_write(id));
+        assert!(!owner.codex_terminals[id].verified_idle());
+        owner.switch_action(root.path(), id, ConversationAction::SetMode { mode: ConversationMode::Conversation })?;
+        assert!(!owner.mode_switches.contains_key(id) && !owner.switch_approvals.contains_key(id));
+        assert!(owner.environment_worker_active(id));
+        owner.poll(Duration::ZERO)?;
+        assert!(owner.terminal_activity(id)?.running);
+        owner.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn composer_switch_refuses_unverified_resume_and_changed_target() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = "isolated-switch";
+        let mut owner = open_owner_with_card(root.path(), id)?;
+        owner.composer_v1 = true;
+        owner.conversation_fixtures = false;
+        owner
+            .connection
+            .execute("UPDATE sessions SET kind='codex' WHERE id=?", [id])?;
+        let record = ConversationModeRecord {
+            identity: Some("saved".into()),
+            ..Default::default()
+        };
+        record.save(root.path(), id)?;
+        owner.switch_action(
+            root.path(),
+            id,
+            ConversationAction::SetMode {
+                mode: ConversationMode::Conversation,
+            },
+        )?;
+        assert!(!owner.mode_switches.contains_key(id));
+        assert!(!owner.conversation_cards.contains_key(id));
+        assert!(!ConversationModeRecord::load(root.path(), id)?.switching);
+        assert!(
+            owner
+                .conversation_card_with_record(root.path(), id, None)
+                .is_err()
+        );
+        owner.conversation_fixtures = true;
+        let scope = SwitchScope::capture(&owner.session(id)?.unwrap());
+        assert!(owner.switch_scope_valid(id, &scope, &record, true)?);
+        owner
+            .connection
+            .execute("UPDATE sessions SET kind='dsh' WHERE id=?", [id])?;
+        assert!(!owner.switch_scope_valid(id, &scope, &record, true)?);
+        assert!(!owner.switch_scope_valid(id, &scope, &record, false)?);
         Ok(())
     }
 
@@ -11311,6 +12535,11 @@ mod interrupted_switch_recovery_tests {
         owner.mode_switches.insert(
             card_id.into(),
             ModeSwitch {
+                codex: None,
+                antigravity: None,
+                dsh_target: None,
+                source: None,
+                scope: None,
                 target: ConversationMode::Conversation,
                 record,
                 phase: SwitchPhase::Unconfirmed,
@@ -11358,7 +12587,7 @@ mod egress_settings_tests {
     }
 
     fn fixture() -> Result<tempfile::TempDir> {
-        Ok(tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?)
+        Ok(tempfile::tempdir()?)
     }
 
     fn seed(db: &Connection, rule: &str, protection: &str) -> Result<()> {

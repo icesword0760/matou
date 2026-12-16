@@ -1,0 +1,255 @@
+use gpui::{
+    InputEvent, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+};
+use std::io::Read;
+
+#[derive(Clone)]
+struct ReadOnly;
+impl matou_native_desktop::conversation_wiring::RuntimeSender for ReadOnly {
+    fn send_conversation(&self, _: u64, _: &str, _: ConversationAction) -> bool {
+        false
+    }
+}
+
+type Snapshot = (String, u64, [String; 4], [[ConversationUpdate; 3]; 4]);
+fn receive() -> Result<Snapshot> {
+    let mut bytes = Vec::new();
+    std::io::stdin().take(65537).read_to_end(&mut bytes)?;
+    ensure!(!bytes.is_empty() && bytes.len() <= 65536, "pipe length");
+    let packet: Snapshot = serde_json::from_slice(&bytes)?;
+    let (run, g, ids, rows) = &packet;
+    ensure!(
+        *g > 0 && uuid::Uuid::parse_str(run)?.to_string() == env::var("MATOU_FOURCARDS_RUN")?,
+        "wrong round"
+    );
+    ensure!(ids.join(",") == env::var("MATOU_CARD_IDS")?, "wrong card");
+    for (i, [state, catalog, directory]) in rows.iter().enumerate() {
+        ensure!(
+            !ids[..i].contains(&ids[i]) && uuid::Uuid::parse_str(&ids[i]).is_ok(),
+            "wrong card"
+        );
+        ensure!(
+            matches!(
+                state,
+                ConversationUpdate::State(EngineState::Ready {
+                    idle: true,
+                    waiting: false,
+                    ..
+                })
+            ),
+            "not ready"
+        );
+        let ConversationUpdate::Composer(ComposerUpdate::Catalog {
+            provider, scope, ..
+        }) = catalog
+        else {
+            bail!("wrong catalog")
+        };
+        ensure!(*provider == PROVIDERS[i], "wrong provider");
+        let ConversationUpdate::Composer(ComposerUpdate::Discovery {
+            scope: s, snapshot, ..
+        }) = directory
+        else {
+            bail!("wrong discovery")
+        };
+        ensure!(scope == s, "wrong scope");
+        match snapshot {
+            Discovery::Unsupported if i == 2 => {}
+            Discovery::Ready(items) if i != 2 => ensure!(
+                items
+                    .iter()
+                    .any(|it| it.name == ["review", "fixture-skill", "", "new"][i])
+            ),
+            _ => bail!("wrong directory"),
+        }
+    }
+    Ok(packet)
+}
+fn board(packet: Snapshot, cx: &mut App) -> Board {
+    let (_, generation, ids, rows) = packet;
+    let (board, wiring) = mount(&ReadOnly, &ids, generation, cx);
+    for (id, row) in ids.iter().zip(rows) {
+        for message in row {
+            wiring.apply(id, message, cx);
+        }
+    }
+    board
+}
+
+// One step per rendered frame. Dispatch only on this handle, never through AppKit.
+fn step(
+    n: u8,
+    views: &[Entity<ConversationView>],
+    w: &mut gpui::Window,
+    cx: &mut App,
+) -> Result<()> {
+    match n {
+        0 => {
+            ensure!(w.preview_center("composer-menu").is_none());
+            let position = w.preview_center("composer-plus").context("missing plus")?;
+            let modifiers = gpui::Modifiers::none();
+            let button = MouseButton::Left;
+            w.preview_dispatch(
+                MouseMoveEvent {
+                    position,
+                    modifiers,
+                    pressed_button: None,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.preview_dispatch(
+                MouseDownEvent {
+                    position,
+                    modifiers,
+                    button,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.preview_dispatch(
+                MouseUpEvent {
+                    position,
+                    modifiers,
+                    button,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+        1 => {
+            ensure!(
+                w.preview_center("composer-menu").is_some(),
+                "menu did not open"
+            );
+            w.preview_dispatch(
+                KeyDownEvent {
+                    keystroke: Keystroke::parse("escape").unwrap(),
+                    is_held: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+        _ => {
+            ensure!(
+                w.preview_center("composer-menu").is_none(),
+                "menu did not close"
+            );
+            ensure!(
+                views
+                    .iter()
+                    .filter(|v| v.read(cx).focus().is_focused(w))
+                    .count()
+                    == 1,
+                "focus"
+            );
+            println!("menu=1 cancel=1 focus=1");
+        }
+    }
+    w.refresh();
+    Ok(())
+}
+
+fn check(packet: Snapshot) -> Result<()> {
+    let mut app = TestAppContext::single();
+    // SEARCH_CHECK
+    let root = app.update(|cx| board(packet, cx));
+    let views = root.0.clone();
+    let handle = app.add_window(move |_, _| root);
+    let mut ui = VisualTestContext::from_window(handle.into(), &app);
+    ui.simulate_resize(size(px(1280.), px(800.)));
+    for n in 0..3 {
+        ui.update(|w, cx| w.draw(cx).clear());
+        ui.update(|w, cx| step(n, &views, w, cx))?;
+        ui.run_until_parked();
+    }
+    println!("headless cards=4 catalogs=4 dispatch=0");
+    Ok(())
+}
+
+fn foreground(packet: Snapshot) {
+    Application::new().with_assets(NativeAssets).run(move |cx| {
+        let root = board(packet, cx);
+        let views = root.0.clone();
+        let bounds = gpui::Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let opts = WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        let Ok(handle) = cx.open_window(opts, move |_, cx| cx.new(|_| root)) else {
+            eprintln!("window unavailable");
+            cx.quit();
+            return;
+        };
+        println!("created=1 cards=4 catalogs=4 dispatch=0");
+        cx.on_window_closed(|cx| {
+            println!("closed=1");
+            cx.quit();
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            let start = Instant::now();
+            let mut n = 0;
+            loop {
+                gpui::Timer::after(Duration::from_millis(150)).await;
+                let result = handle.update(cx, |_, w, cx| -> Result<()> {
+                    if start.elapsed() >= Duration::from_secs(180) {
+                        println!("timeout=1");
+                        w.remove_window();
+                        return Ok(());
+                    }
+                    if n < 3 {
+                        if !w.preview_presented() {
+                            ensure!(start.elapsed() < Duration::from_secs(8), "no frame");
+                            w.refresh();
+                            return Ok(());
+                        }
+                        if n == 0 {
+                            println!("present=1");
+                        }
+                        step(n, &views, w, cx)?;
+                        n += 1;
+                    }
+                    Ok(())
+                });
+                if !matches!(result, Ok(Ok(()))) {
+                    eprintln!("preview stopped {result:?}");
+                    let _ = cx.update(|cx| cx.quit());
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
+}
+
+fn main() -> Result<()> {
+    ensure!(cfg!(all(
+        target_os = "macos",
+        debug_assertions,
+        feature = "conversation-fake"
+    )));
+    policy_check(true)?;
+    use std::os::unix::{fs::FileTypeExt, io::FromRawFd};
+    let stdin = std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_fd(0) });
+    ensure!(
+        stdin.metadata()?.file_type().is_fifo(),
+        "expected anonymous pipe"
+    );
+    let gui = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [a] if a == "--check" => false,
+        [a] if a == "--gui" => true,
+        _ => bail!("explicit mode required"),
+    };
+    let packet = receive()?;
+    if gui {
+        foreground(packet);
+        Ok(())
+    } else {
+        check(packet)
+    }
+}

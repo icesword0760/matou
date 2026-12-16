@@ -16,12 +16,14 @@ use super::{
     protocol::{DshInbound, DshOutbound, RequestId},
 };
 use crate::conversation::{
-    Adapter, AdapterError, ApprovalDecision, ApprovalOption, ApprovalOptionKind, CommandDescriptor,
-    ConversationEvent, EventEnvelope, EventMeta, ProviderId, Question, QuestionAnswer,
-    QuestionOption, RequestOutcome, SendDestination, SendInput, SendIntent, SendReceipt, StartSpec,
+    Adapter, AdapterError, ApprovalDecision, ApprovalOption, ApprovalOptionKind, CheckedOperation,
+    CommandDescriptor, ConversationEvent, DispatchAck, EventEnvelope, EventMeta, ProviderId,
+    Question, QuestionAnswer, QuestionOption, RequestOutcome, SendDestination, SendInput,
+    SendIntent, SendReceipt, StartSpec,
 };
 
 const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
+mod composer;
 const MAX_POLL_FRAMES: usize = 64;
 const SUPPORTED_COMMANDS: [(&str, &str); 4] = [
     ("/compact", "Compact the DSH session"),
@@ -46,11 +48,15 @@ enum PendingDshKind {
 pub struct DshAdapter {
     launch: DshLaunch,
     spec: StartSpec,
+    shutdown_signal: crate::conversation::ShutdownSignal,
     startup_timeout: Duration,
     control_timeout: Duration,
     process: Option<DshProcess>,
     next_rpc: i64,
     session_id: Option<String>,
+    controls: Option<composer::Controls>,
+    control_result: Option<(String, crate::protocol::OperationOutcome)>,
+    sent_material: Option<String>,
     generation: Option<u64>,
     sequence: u64,
     initialization: Option<Value>,
@@ -59,6 +65,7 @@ pub struct DshAdapter {
     diagnostics: VecDeque<DshInbound>,
     terminal_error: Option<AdapterError>,
     active_turn: Option<String>,
+    goal_record: Option<Value>,
     source_seq: u64,
     pending: HashMap<String, PendingDshRequest>,
 }
@@ -80,11 +87,15 @@ impl DshAdapter {
         Self {
             launch,
             spec,
+            shutdown_signal: Default::default(),
             startup_timeout: Duration::from_secs(10),
             control_timeout: Duration::from_secs(2),
             process: None,
             next_rpc: 0,
             session_id: None,
+            controls: None,
+            control_result: None,
+            sent_material: None,
             generation: None,
             sequence: 0,
             initialization: None,
@@ -93,6 +104,7 @@ impl DshAdapter {
             diagnostics: VecDeque::new(),
             terminal_error: None,
             active_turn: None,
+            goal_record: None,
             source_seq: 0,
             pending: HashMap::new(),
         }
@@ -142,12 +154,19 @@ impl DshAdapter {
         self.terminal_error = None;
         self.initialization = None;
         self.session_id = None;
+        self.controls = None;
+        self.control_result = None;
+        self.sent_material = None;
         self.active_turn = None;
+        self.goal_record = None;
         self.pending.clear();
         if expected.is_none() {
             self.source_seq = 0;
         }
-        self.process = Some(DshProcess::spawn(&self.launch, &self.spec.cwd)?);
+        if expected.is_some() && self.launch.composer_v1 && self.launch.expected_created.is_none() {
+            return Err(failure("identity_missing", "Missing saved DSH identity", false));
+        }
+        self.process = Some(DshProcess::spawn(&self.launch, &self.spec.cwd, expected.is_some())?);
 
         let result = self.handshake(expected);
         match result {
@@ -202,7 +221,12 @@ impl DshAdapter {
         let id = expected
             .map(str::to_owned)
             .unwrap_or_else(|| format!("matou-{}", Uuid::new_v4().simple()));
-        if let Some(expected) = expected {
+        if self.launch.composer_v1 {
+            if !self.initialization.as_ref().is_some_and(|v| v["matouComposer"] == 1) {
+                return Err(failure("composer_unavailable", "DSH SDK controls did not load", false));
+            }
+            self.open_controls(&id, expected.is_some())?;
+        } else if let Some(expected) = expected {
             self.rpc(
                 SESSION_RESUME,
                 json!({"sessionId": expected}),
@@ -238,6 +262,12 @@ impl DshAdapter {
         timeout_code: &str,
     ) -> Result<Value, AdapterError> {
         let id = self.request(method, params)?;
+        self.wait_response(id, method, timeout, timeout_code)
+    }
+
+    fn wait_response(
+        &mut self, id: RequestId, method: &str, timeout: Duration, timeout_code: &str,
+    ) -> Result<Value, AdapterError> {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -248,9 +278,14 @@ impl DshAdapter {
                     true,
                 ));
             }
+            let wait = match method {
+                INITIALIZE | SESSION_RESUME | "matou/open" | "matou/operate" | "matou/status" =>
+                    self.shutdown_signal.wait_slice(remaining)?,
+                _ => remaining,
+            };
             let frame = match self.buffered.pop_front() {
                 Some(frame) => frame,
-                None => match self.read(remaining)? {
+                None => match self.read(wait)? {
                     Some(frame) => frame,
                     // `read` caps each wait at the poll slice, so an empty
                     // slice only means "keep waiting", not "request timed out".
@@ -282,6 +317,14 @@ impl DshAdapter {
     fn route_frame(&mut self, frame: DshInbound) -> Result<(), AdapterError> {
         match frame {
             DshInbound::Notification { method, params } => match method.as_str() {
+                "matou/goal" => {
+                    self.update_goal(params);
+                    Ok(())
+                }
+                "matou/skills" => {
+                    self.update_skills(params);
+                    Ok(())
+                }
                 SESSION_EVENT => self.map_session_event(params, method),
                 SESSION_STATUS => self.map_status(params, method),
                 SESSION_QUERY_COMPLETED => self.map_query_completed(params, method),
@@ -402,12 +445,14 @@ impl DshAdapter {
                         labels.insert(label.to_owned(), label.to_owned());
                         labels.insert(label.to_ascii_lowercase(), label.to_owned());
                         options.push(QuestionOption {
+                            description: option["description"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
                             id: label.to_ascii_lowercase(),
                             label: label.to_owned(),
                         });
                     }
                     option_map.insert(id.to_owned(), labels);
                     questions.push(Question {
+                        header: raw["header"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
                         id: id.into(),
                         prompt: raw["question"].as_str().unwrap_or_default().into(),
                         options,
@@ -509,6 +554,8 @@ impl DshAdapter {
             self.emit(usage);
         }
         match kind {
+            // Private native feedback is neither a message nor a diagnostic.
+            "feedback/record" => {}
             "turn/start" => {
                 let turn_id = turn_id(data, source_seq);
                 self.active_turn = Some(turn_id.clone());
@@ -546,7 +593,15 @@ impl DshAdapter {
             "compaction/end" => {
                 self.emit(ConversationEvent::CompactionBoundary);
             }
+            "goal/change" => self.goal_record = data.get("goal").cloned(),
             "user/message" => {
+                if let Some(label) = self.goal_record.as_ref()
+                    .and_then(|record| super::goal_label(record, &data["source"]))
+                {
+                    self.emit_message(&json!({"id":data["id"], "content":label}), source_seq,
+                        crate::conversation::MessageRole::User);
+                    return Ok(());
+                }
                 let role = if dsh_user_message(data) {
                     crate::conversation::MessageRole::User
                 } else {
@@ -616,7 +671,11 @@ impl DshAdapter {
         let message = data["message"]
             .as_object()
             .map_or(data, |_| &data["message"]);
-        let text = content_text(&message["content"]);
+        let text = if role == crate::conversation::MessageRole::User {
+            super::user_content_text(&message["content"])
+        } else {
+            content_text(&message["content"])
+        };
         let item_id = message["id"]
             .as_str()
             .map(str::to_owned)
@@ -777,18 +836,19 @@ impl DshAdapter {
         Ok(())
     }
 
-    fn emit(&mut self, event: ConversationEvent) -> Option<EventMeta> {
-        let Some(session_id) = self.session_id.clone() else {
-            return None;
-        };
-        self.sequence += 1;
-        let meta = EventMeta {
+    fn event_meta(&self, sequence: u64) -> Option<EventMeta> {
+        Some(EventMeta {
             provider: ProviderId::Dsh,
             card_id: self.spec.card_id.clone(),
-            session_id,
+            session_id: self.session_id.clone()?,
             generation: self.generation.unwrap_or(self.spec.generation),
-            sequence: self.sequence,
-        };
+            sequence,
+        })
+    }
+
+    fn emit(&mut self, event: ConversationEvent) -> Option<EventMeta> {
+        let meta = self.event_meta(self.sequence + 1)?;
+        self.sequence = meta.sequence;
         self.events.push(EventEnvelope {
             meta: meta.clone(),
             event,
@@ -806,6 +866,29 @@ impl DshAdapter {
 }
 
 impl Adapter for DshAdapter {
+    fn set_shutdown_signal(&mut self, signal: crate::conversation::ShutdownSignal) {
+        self.shutdown_signal = signal;
+    }
+
+    fn preflight_detach(&mut self) -> Option<crate::conversation::restore::RestoreFacts> {
+        if !self.pending.is_empty() || self.active_turn.is_some() { return None; }
+        let id = self.session_id.clone()?;
+        let before = self.live_controls()?.facts();
+        let reply = self.rpc("matou/detach", json!({"sessionId":id}),
+            self.control_timeout, "detach_timeout").ok()?;
+        let after = self.read_controls(&id, reply).ok()?.facts();
+        (after == before).then_some(after)
+    }
+
+    fn restore_facts(&self) -> Option<crate::conversation::restore::RestoreFacts> {
+        if let Some(controls) = self.live_controls() {
+            return Some(controls.facts());
+        }
+        Some(crate::conversation::restore::RestoreFacts::launch(
+            ProviderId::Dsh, self.session_id.clone()?, Some(self.launch.model.clone()), None,
+        ))
+    }
+
     fn set_generation(&mut self, generation: u64) {
         self.spec.generation = generation;
     }
@@ -876,6 +959,90 @@ impl Adapter for DshAdapter {
             accepted: true,
             destination: SendDestination::NewTurn,
         })
+    }
+
+    fn material_scope(&self) -> String {
+        self.live_controls().map(|s| s.scope.clone()).unwrap_or_default()
+    }
+
+    fn supports_materials(&self) -> bool {
+        self.live_controls().is_some_and(|s| s.official && s.permission().is_some())
+    }
+
+    fn workspace_input(&self) -> Option<crate::conversation::WorkspaceInput> {
+        if !self.supports_materials() { return None; }
+        let controls = self.live_controls()?;
+        Some(crate::conversation::WorkspaceInput {
+            session: self.session_id.clone()?, label: controls.model.clone(), images: controls.images,
+        })
+    }
+    fn supports_compact(&self) -> bool {
+        self.live_controls().is_some_and(|s| s.has("compact"))
+    }
+    fn supports_interrupt(&self) -> bool {
+        self.launch.composer_v1
+    }
+    fn model_options(&self) -> Option<crate::protocol::ModelOptions> {
+        self.live_controls()?.options("model")
+    }
+    fn reasoning_options(&self) -> Option<crate::protocol::ModelOptions> {
+        self.live_controls()?.options("effort")
+    }
+    fn permission_fact(&self) -> Option<crate::protocol::PermissionFact> {
+        let controls = self.live_controls()?;
+        (controls.official && controls.has("permission")).then(|| controls.permission()).flatten()
+    }
+    fn model_result(&self, op: &CheckedOperation) -> Option<crate::protocol::OperationOutcome> {
+        self.control_result.as_ref().filter(|(id, _)| id == op.op_id()).map(|(_, result)| *result)
+    }
+    fn refresh_model_options(&mut self) -> Result<(), AdapterError> {
+        self.refresh_controls()
+    }
+
+    fn execute_checked(&mut self, op: &CheckedOperation) -> Result<DispatchAck, AdapterError> {
+        let live = self
+            .event_meta(self.sequence)
+            .filter(|_| self.process.is_some() && self.terminal_error.is_none())
+            .ok_or_else(|| AdapterError::unsupported("checked_connection"))?;
+        op.check_connection(&live)?;
+
+        if let crate::conversation::CheckedAction::Turn { turn, guidance: None } = op.action() {
+            return self.stop_turn(&live, op, turn);
+        }
+        if matches!(op.action(), crate::conversation::CheckedAction::NativeMaterials) {
+            let denied = || AdapterError::unsupported("DSH attachment store or session unverified");
+            let target = self.workspace_input().ok_or_else(denied)?;
+            if op.has_image() && !target.images || self.active_turn.is_some()
+                || !self.pending.is_empty() || self.sent_material.as_deref() == Some(op.op_id())
+            {
+                return Err(denied());
+            }
+            op.check_material_scope(&self.material_scope())?;
+            let valid = op.material_grant_check()?;
+            let blocks = op.material_blocks(&live)?;
+            let positions = op.image_positions(&blocks);
+            // session/prompt never resolves slash commands. session/query can
+            // invoke a handler or enqueue a fallback prompt and is not used here.
+            let closing = self.shutdown_signal.clone();
+            self.next_rpc = self.next_rpc.checked_add(1).ok_or_else(denied)?;
+            let id = RequestId::Number(self.next_rpc);
+            let frame = DshOutbound::Request {
+                id: id.clone(), method: "matou/operate".into(),
+                params: json!({"sessionId": target.session, "contentBlocks": blocks,
+                    "scope": self.material_scope(), "option": "materials", "id":op.op_id()}),
+            };
+            self.sent_material = Some(op.op_id().into());
+            self.process.as_ref().ok_or_else(denied)?.write_checked(
+                &frame, Some(Box::new(move || !closing.requested() && valid())),
+            )?;
+            let result = self.wait_response(id, SESSION_PROMPT, self.control_timeout, "prompt_timeout")?;
+            let message = result["messageId"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| failure("delivery_unknown", "DSH prompt omitted messageId", false))?;
+            return Ok(op.ack(true, Some(message.to_owned()))
+                .with_images(live.generation, message.to_owned(), positions));
+        }
+
+        self.apply_control(&live, op)
     }
 
     fn answer_approval(
@@ -1033,6 +1200,18 @@ impl Adapter for DshAdapter {
 
     fn interrupt(&mut self) -> Result<(), AdapterError> {
         self.close_process()
+    }
+
+    fn discovery(&mut self, _: bool) -> Option<std::sync::Arc<crate::protocol::Discovery>> {
+        // SUPPORTED_COMMANDS describes SDK syntax, never this session's permissions.
+        if self.active_turn.is_none() && let Some(state) = &mut self.controls {
+            state.advance_history(self.source_seq);
+        }
+        if let Some(live) = self.live_controls() {
+            return live.discovery.clone();
+        }
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<crate::protocol::Discovery>> = std::sync::OnceLock::new();
+        Some(EMPTY.get_or_init(|| std::sync::Arc::new(crate::protocol::Discovery::Unsupported)).clone())
     }
 
     fn list_commands(&self) -> Vec<CommandDescriptor> {
@@ -1193,7 +1372,9 @@ fn turn_end_error(data: &Value) -> Option<(String, String, bool)> {
 }
 
 fn dsh_user_message(data: &Value) -> bool {
-    let message = data["message"].as_object().map_or(data, |_| &data["message"]);
+    let message = data["message"]
+        .as_object()
+        .map_or(data, |_| &data["message"]);
     message["source"]["kind"].as_str() == Some("user")
         || data["source"]["kind"].as_str() == Some("user")
 }

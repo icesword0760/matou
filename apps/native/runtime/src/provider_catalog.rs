@@ -530,6 +530,10 @@ pub(crate) fn verify_fork_history(root: Option<&Path>, cwd: &Path, id: &str) -> 
 }
 
 pub(crate) fn resume_transcript(root: &Path, cwd: &Path, id: &str) -> Option<PathBuf> {
+    resume_file(root, cwd, id).map(|(_, path)| path)
+}
+
+pub(crate) fn resume_file(root: &Path, cwd: &Path, id: &str) -> Option<(File, PathBuf)> {
     if !valid_id(id) {
         return None;
     }
@@ -540,10 +544,10 @@ pub(crate) fn resume_transcript(root: &Path, cwd: &Path, id: &str) -> Option<Pat
         .rev()
         .find_map(|project| {
             let candidate = root.join(project).join(format!("{id}.jsonl"));
-            open_transcript(&root, &candidate, &mut Skipped::default())
+            let (file, _) = open_transcript(&root, &candidate, &mut Skipped::default())
                 .ok()
                 .flatten()?;
-            Some(candidate)
+            Some((file, candidate))
         })
 }
 
@@ -1802,6 +1806,7 @@ pub enum HistoryText<'a> {
 pub enum HistoryTextSource {
     Assistant,
     User,
+    CompactSummary,
     Envelope,
 }
 
@@ -1830,11 +1835,22 @@ static HISTORY_WRAPPERS: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Interpret transcript envelopes for the in-card history view.
 pub fn history_text(text: &str, source: HistoryTextSource) -> HistoryText<'_> {
+    // Only strip a known continuation envelope from a marked summary. The
+    // same words in someone's message or answer are ordinary text.
+    let text = if matches!(source, HistoryTextSource::CompactSummary)
+        && text.starts_with("This session is being continued from a previous conversation")
+        && let Some((_, summary)) = text.split_once("\nSummary:\n")
+    {
+        summary.split_once("\n\nIf you need specific details from before")
+            .map_or(summary, |(body, _)| body)
+    } else {
+        text
+    };
     let text = HISTORY_ANSI.replace_all(text, "");
     let is_user = match source {
         HistoryTextSource::Assistant => return HistoryText::Plain(text),
         HistoryTextSource::User => true,
-        HistoryTextSource::Envelope => false,
+        HistoryTextSource::CompactSummary | HistoryTextSource::Envelope => false,
     };
     if is_user
         && starts_with_any(

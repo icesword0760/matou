@@ -90,6 +90,7 @@ impl Questions {
                             .filter(|label| !label.is_empty() && labels.insert(*label))
                             .ok_or_else(|| invalid_answer("Invalid Codex question option"))?;
                         options.push(QuestionOption {
+                            description: entry["description"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
                             id: label.into(),
                             label: label.into(),
                         });
@@ -99,6 +100,7 @@ impl Questions {
                 _ => return Err(invalid_answer("Invalid Codex question options")),
             };
             questions.push(Question {
+                header: entry["header"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
                 id: id.into(),
                 prompt: prompt.into(),
                 multiple: false,
@@ -261,10 +263,12 @@ impl McpField {
                 McpValue::Boolean,
                 vec![
                     QuestionOption {
+                        description: None,
                         id: "true".into(),
                         label: "Yes".into(),
                     },
                     QuestionOption {
+                        description: None,
                         id: "false".into(),
                         label: "No".into(),
                     },
@@ -300,6 +304,7 @@ impl McpField {
             _ => title.to_owned(),
         };
         let question = Question {
+            header: None,
             id: id.into(),
             prompt,
             required,
@@ -362,6 +367,7 @@ fn select_options(schema: &Value, titled: &str) -> Result<Vec<QuestionOption>, A
                 None => id,
             };
             options.push(QuestionOption {
+                description: None,
                 id: id.into(),
                 label: label.into(),
             });
@@ -374,6 +380,7 @@ fn select_options(schema: &Value, titled: &str) -> Result<Vec<QuestionOption>, A
                 .ok_or_else(unsupported_form)?;
             let label = entry["title"].as_str().ok_or_else(unsupported_form)?;
             options.push(QuestionOption {
+                description: entry["description"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
                 id: id.into(),
                 label: label.into(),
             });

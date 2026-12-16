@@ -198,7 +198,7 @@ impl Workspace {
             return;
         };
         if !self
-            .host_statuses(id, node, true)
+            .host_statuses(id, node, self.conversation_view(id).is_none())
             .iter()
             .any(|h| h.enabled.contains(&a))
         {
@@ -293,6 +293,37 @@ impl Workspace {
             entity.update(c, |v, c| v.dismiss_menu(w, c));
         }
         visible.then_some(entity)
+    }
+
+    pub(super) fn configure_conversation_status(
+        &self,
+        id: &str,
+        view: &Entity<ConversationView>,
+        status: Vec<HostStatus>,
+        covered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let blocked = self.environment_unavailable(id)
+            || self.conversation.checking_mode(id)
+            || self.storage_fault_feedback.contains_key(id);
+        let backfill = matches!(
+            self.conversation.switch_status.get(id),
+            Some(SwitchStatus::BackfillFailed)
+        );
+        view.update(cx, |view, cx| {
+            view.configure_status_strip(
+                self.locale,
+                self.read_only.is_some(),
+                blocked,
+                backfill,
+                status,
+                cx,
+            );
+            if covered {
+                view.dismiss_status_menu(window, cx);
+            }
+        });
     }
 
     pub(super) fn status_header(

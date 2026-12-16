@@ -1,0 +1,50 @@
+初轮夹具将 480px 高度交给普通块容器。实际聊天区只有 48px，以下失败不能归为普通弹层产品故障。
+running 1 test
+test conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap ...
+thread 'conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap' (146604706) panicked at desktop/src/conversation_view/composer/ux_tests.rs:150:32:
+missing composer-row-41
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 666 filtered out; finished in 0.01s
+
+round1
+thread 'conversation_view::composer::tests::ux_tests::approval_during_menu' (146607575) panicked at desktop/src/conversation_view/composer/ux_tests.rs:532:13:
+assertion failed: matches!(v.composer.menu, Some(Menu::Skills(_)))
+thread 'conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap' (146607770) panicked at desktop/src/conversation_view/composer/ux_tests.rs:150:32:
+missing composer-row-41
+thread 'conversation_view::composer::tests::ux_tests::layout_wheel_and_settings' (146607774) panicked at desktop/src/conversation_view/composer/ux_tests.rs:463:21:
+assertion failed: !v.follow_tail
+thread 'conversation_view::composer::tests::ux_tests::loaded_frames' (146607794) panicked at desktop/src/conversation_view/composer/ux_tests.rs:663:17:
+assertion `left == right` failed
+  left: 4
+ right: 1002
+test result: FAILED. 4 passed; 4 failed; 0 ignored; 0 measured; 659 filtered out; finished in 3.07s
+round2
+test conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap ... all-skills click Point { x: 1050px, y: 205.5px }, menu=Bounds { origin: Point { x: 916.5px, y: -5.5px }, size: Size { 267px × 152px } } link=Bounds { origin: Point { x: 917.5px, y: 187.5px }, size: Size { 265px × 36px } }
+skills=false draft_focus=true
+active=4 scroll=Point { x: 0px, y: -41px }
+thread 'conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap' (146625275) panicked at desktop/src/conversation_view/composer/ux_tests.rs:150:32:
+missing composer-row-41
+test conversation_view::composer::tests::ux_tests::layout_wheel_and_settings ... viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 300px × 48px } }
+all-skills click Point { x: 150px, y: 205.5px }, menu=Bounds { origin: Point { x: 16.5px, y: -5.5px }, size: Size { 267px × 152px } } link=Bounds { origin: Point { x: 17.5px, y: 187.5px }, size: Size { 265px × 36px } }
+thread 'conversation_view::composer::tests::ux_tests::layout_wheel_and_settings' (146625276) panicked at desktop/src/conversation_view/composer/ux_tests.rs:529:17:
+assertion failed: m.top() >= px(0.) && m.left() >= px(0.) && m.right() <= px(width)
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 659 filtered out; finished in 21.26s
+round3
+test conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap ... all-skills click Point { x: 1050px, y: 129.5px }, menu=Bounds { origin: Point { x: 916.5px, y: -5.5px }, size: Size { 267px × 152px } } link=Bounds { origin: Point { x: 917.5px, y: 111.5px }, size: Size { 265px × 36px } }
+skills=true draft_focus=false
+active=41 scroll=Point { x: 0px, y: -1409px }
+wrap menu=Bounds { origin: Point { x: 916.5px, y: -5.5px }, size: Size { 267px × 152px } } last=Bounds { origin: Point { x: 917.5px, y: 146.5px }, size: Size { 265px × 36px } }
+thread 'conversation_view::composer::tests::ux_tests::last_skill_after_keyboard_wrap' (146648168) panicked at desktop/src/conversation_view/composer/ux_tests.rs:296:5:
+Up from first must reveal last
+test conversation_view::composer::tests::ux_tests::layout_wheel_and_settings ... viewport Bounds { origin: Point { x: 0px, y: 0px }, size: Size { 300px × 48px } } input=Bounds { origin: Point { x: 916px, y: 48px }, size: Size { 268px × 99px } }
+thread 'conversation_view::composer::tests::ux_tests::layout_wheel_and_settings' (146648169) panicked at desktop/src/conversation_view/composer/ux_tests.rs:507:17:
+expected popup room at 480 high
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 659 filtered out; finished in 26.56s
+初轮没有滚动就点击了可见范围外的全部技能。第二轮确认链接中心 y=205.5 超过菜单底部 146.5，修正了夹具的滚动与命中步骤。第三轮已进入技能目录，Up 选中最后一项后，整行在菜单底边以下。

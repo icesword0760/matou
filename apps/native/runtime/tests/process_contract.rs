@@ -189,15 +189,24 @@ impl RuntimeChild {
     fn connect_graph(&mut self) -> Result<serde_json::Value> {
         write_message(
             self.input.as_mut().context("stdin")?,
-            &ClientMessage::Hello { version: VERSION },
+            &ClientMessage::Hello {
+                version: VERSION,
+                features: Default::default(),
+            },
         )?;
         let message = self
             .messages
             .recv_timeout(TIMEOUT)
             .context("server Hello timeout")??;
         ensure!(
-            matches!(message, ServerMessage::Hello { version: VERSION }),
-            "first reply must be Hello, not Ready"
+            matches!(
+                message,
+                ServerMessage::Hello {
+                    version: VERSION,
+                    features,
+                } if !features.composer_v1
+            ),
+            "first reply must be Hello with composer disabled, not Ready"
         );
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -910,12 +919,18 @@ fn host_failure_is_not_successful_closed_and_does_not_join_blocked_stdin() -> Re
     fs::write(&child.data, b"not a directory")?;
     write_message(
         child.input.as_mut().context("stdin")?,
-        &ClientMessage::Hello { version: VERSION },
+        &ClientMessage::Hello {
+            version: VERSION,
+            features: Default::default(),
+        },
     )?;
     ensure!(
         matches!(
             child.messages.recv_timeout(TIMEOUT)??,
-            ServerMessage::Hello { version: VERSION }
+            ServerMessage::Hello {
+                version: VERSION,
+                ..
+            }
         ),
         "Hello reply"
     );

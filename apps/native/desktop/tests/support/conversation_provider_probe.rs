@@ -252,6 +252,9 @@ fn main() {
                     intent: SendIntent::NewTurn,
                 })));
                 fixture.action(ConversationAction::EditDraft {
+                    view: Default::default(),
+                    request_id: None,
+                    edits: None,
                     text: "补充说明：保留原文件。".into(),
                     generation: draft.generation,
                     version: draft.version,
@@ -266,7 +269,7 @@ fn main() {
                         // Read the accepted draft into the screenshot window. The
                         // edit originated in the fixture rather than its editor.
                         let update = match update {
-                            ConversationUpdate::DraftEdited { draft, accepted: true } => {
+                            ConversationUpdate::DraftEdited { draft, accepted: true, .. } => {
                                 ConversationUpdate::Draft(draft)
                             }
                             update => update,

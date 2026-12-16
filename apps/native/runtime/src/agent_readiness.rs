@@ -446,10 +446,17 @@ mod tests {
         let path = directory.join(name);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let _ = batch;
-            fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            // Fresh executables can time out before the shell even reads the scenario.
+            fs::write(path.with_extension("case"), unix).unwrap();
+            std::os::unix::fs::symlink(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/agent-readiness.sh"
+                ),
+                &path,
+            )
+            .unwrap();
             path
         }
         #[cfg(windows)]
@@ -599,9 +606,19 @@ mod tests {
     fn a_hung_status_check_is_stopped_at_its_deadline() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path();
-        let executable = cli(cwd, "codex", "exec /bin/sleep 10", "");
+        // Exercise a sleeping child without spending the 50 ms budget starting a script.
+        #[cfg(unix)]
+        let (agent, executable) = (
+            Agent {
+                args: &["10"],
+                ..AGENTS[0]
+            },
+            PathBuf::from("/bin/sleep"),
+        );
+        #[cfg(windows)]
+        let (agent, executable) = (AGENTS[0], cli(cwd, "codex", "exec /bin/sleep 10", ""));
         let result = run_check(
-            AGENTS[0],
+            agent,
             &executable,
             cwd,
             &environment(cwd, cwd),

@@ -519,6 +519,71 @@ fn recovery_request_is_retired_on_reconnect_and_requires_another_click() -> Resu
 }
 
 #[test]
+fn shutdown_after_closed_does_not_wait_for_inherited_stdout() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, options) = options()?;
+    let binary = root.join("controlled-runtime");
+    fs::write(
+        &binary,
+        r##"#!/bin/sh
+set -eu
+IFS= read -r hello
+printf '%s\n' "$hello"
+IFS= read -r command
+[ "$command" = '{"Command":"Shutdown"}' ]
+# Hold the pipe until the test releases us, with a bounded fallback for failures.
+(
+    n=0
+    while [ -d "$0.hold" ] && [ "$n" -lt 100 ]; do
+        sleep 0.05
+        n=$((n + 1))
+    done
+    if [ -d "$0.hold" ]; then : > "$0.expired"; fi
+) &
+printf '%s\n' '{"Event":"Closed"}'
+exit 0
+"##,
+    )?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir(binary.with_extension("hold"))?;
+    let mut bridge = RuntimeBridge::start_with_binary(options, &binary)?;
+    bridge.shutdown()?;
+    let expired = binary.with_extension("expired").exists();
+    fs::remove_dir_all(root)?;
+    ensure!(!expired, "shutdown waited for the descendant to release stdout");
+    Ok(())
+}
+
+#[test]
+fn shutdown_after_closed_reports_nonzero_child_exit() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, options) = options()?;
+    let binary = root.join("controlled-runtime");
+    fs::write(
+        &binary,
+        r##"#!/bin/sh
+set -eu
+IFS= read -r hello
+printf '%s\n' "$hello"
+IFS= read -r command
+[ "$command" = '{"Command":"Shutdown"}' ]
+printf '%s\n' '{"Event":"Closed"}'
+exit 37
+"##,
+    )?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+    let mut bridge = RuntimeBridge::start_with_binary(options, &binary)?;
+    let result = bridge.shutdown();
+    fs::remove_dir_all(root)?;
+    let error = result.expect_err("Closed masked the runtime's nonzero exit");
+    ensure!(
+        format!("{error:#}").ends_with("ended: child exit: exit status: 37"),
+        "expected only child exit 37 after Closed, got {error:#}"
+    );
+    Ok(())
+}
+
+#[test]
 fn legacy_child_rejecting_hello_blocks_with_protocol_diagnostic() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let (root, options) = options()?;

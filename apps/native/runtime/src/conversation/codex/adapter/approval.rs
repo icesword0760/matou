@@ -1,0 +1,155 @@
+use super::*;
+use crate::protocol::{ApprovalPolicy, OperationOutcome, PermissionFact};
+
+// Entering alone isn't enough. The same connection must offer a way back
+// without imposing a different model. Keep the user's current effort.
+pub(super) fn has_plan_presets(reply: &Value) -> bool {
+    let Some(modes) = reply["data"].as_array() else { return false };
+    ["plan", "default"].into_iter().all(|kind| {
+        let mut matches = modes.iter().filter(|preset| preset["mode"] == kind);
+        matches.next().is_some_and(|preset| preset.get("model") == Some(&Value::Null))
+            && matches.next().is_none()
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Exchange {
+    // The display fact intentionally omits native read restrictions.
+    baseline: Option<Value>,
+    receipt: Option<(String, String, CheckedAction)>,
+}
+
+impl Exchange {
+    pub(super) fn start(reply: &Value, supported: bool) -> Self {
+        let sandbox = &reply["sandbox"];
+        let eligible = supported && sandbox["networkAccess"] == false
+            && crate::conversation::restore::codex_read_scope(sandbox).is_some()
+            && reply["thread"]["modelProvider"] == reply["modelProvider"]
+            && reply["thread"]["cwd"] == reply["cwd"]
+            && ["cwd", "model", "modelProvider"].iter().all(|k| {
+                reply[*k].as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+            && reply.get("reasoningEffort").is_some_and(|e| e.is_null() || e.as_str().is_some_and(|s| !s.is_empty()))
+            && super::super::settings::permission_fact(reply, "sandbox")
+                .and_then(|p| p.plan_change(ProviderId::Codex)).is_some();
+        Self {
+            baseline: eligible.then(|| json!({
+                "sandboxPolicy": sandbox, "approvalsReviewer": "user", "cwd": reply["cwd"],
+                "modelProvider": reply["modelProvider"], "model": reply["model"],
+                "effort": reply["reasoningEffort"], "approvalPolicy": reply["approvalPolicy"],
+            })),
+            receipt: None,
+        }
+    }
+
+    pub(super) fn available(&self) -> bool { self.baseline.is_some() }
+
+    // A model write also emits a complete permissions notice. Reuse the
+    // existing scope only if that notice changes exactly the requested fields.
+    pub(super) fn model_choice(&self, model: &str, effort: &str) -> Option<Self> {
+        let mut baseline = self.baseline.clone()?;
+        baseline["model"] = json!(model);
+        baseline["effort"] = json!(effort);
+        Some(Self { baseline: Some(baseline), receipt: None })
+    }
+
+    pub(super) fn confirms(&self, id: &str, notice: &Value) -> bool {
+        notice["threadId"] == id && self.baseline.as_ref().and_then(Value::as_object)
+            .is_some_and(|fields| fields.iter().all(|(k, v)| notice["threadSettings"].get(k) == Some(v)))
+    }
+}
+
+impl CodexAdapter {
+    pub(super) fn change_policy(
+        &mut self, op: &CheckedOperation, live: &EventMeta,
+    ) -> Result<DispatchAck, AdapterError> {
+        let unsupported = || AdapterError::unsupported("Codex session settings");
+        let from = self.permission_fact().ok_or_else(unsupported)?;
+        let (source, target) = from.plan_change(ProviderId::Codex).ok_or_else(unsupported)?;
+        if self.managed.is_none()
+            || op.source() != self.material_scope() || self.shutdown_signal.requested()
+            || self.skill_lease.is_some() || self.terminal_error.is_some()
+        { return Err(unsupported()); }
+        let mut expected = self.approval.baseline.clone().ok_or_else(unsupported)?;
+        if expected["approvalPolicy"] != source { return Err(unsupported()); }
+        let mut after = from;
+        let PermissionFact::Codex { approval, plan, .. } = &mut after else { return Err(unsupported()) };
+        let mut params = json!({"threadId":live.session_id});
+        match op.action() {
+            CheckedAction::Permission { from: original } if *original == from => {
+                *approval = if target == "untrusted" { ApprovalPolicy::Untrusted } else { ApprovalPolicy::OnRequest };
+                expected["approvalPolicy"] = json!(target);
+                params["approvalPolicy"] = json!(target);
+            }
+            CheckedAction::SessionPlan { active } if *active == *plan && self.codex_plan_change() => {
+                *plan = !*active;
+                params["collaborationMode"] = json!({
+                    "mode": if *plan { "plan" } else { "default" },
+                    "settings": { "model":expected["model"], "reasoning_effort":expected["effort"],
+                        "developer_instructions":null }
+                });
+            }
+            _ => return Err(unsupported()),
+        }
+        let mode = params.get("collaborationMode").cloned();
+        self.approval = Exchange::default();
+        self.permission = None;
+        let revision = self.settings.grant_revision;
+        let account = self.settings.account_revision;
+        let turns = self.stream.turns_started;
+        let id = self.request("thread/settings/update", params)?;
+        let unknown = || failure(DELIVERY_UNKNOWN, "Codex settings were not verified", false);
+        let deadline = Instant::now() + self.control_timeout;
+        let (mut ack, mut notice) = (false, false);
+        // The notification has no RPC id. Fence it between the pre-write drain
+        // and the matching reply + one complete, same-thread settings change.
+        while !ack || !notice {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err(unknown()); }
+            let Some(frame) = self.read(self.shutdown_signal.wait_slice(remaining)?)? else { continue };
+            match &frame {
+                CodexInbound::Response { id: got, result, error } if got == &id => {
+                    if ack || error.is_some() || result.as_ref() != Some(&json!({})) { return Err(unknown()); }
+                    ack = true;
+                    continue;
+                }
+                CodexInbound::Notification { method, params } if method == "thread/settings/updated" => {
+                    let observed = &params["threadSettings"]["collaborationMode"];
+                    if notice || params["threadId"] != live.session_id
+                        || !expected.as_object().unwrap().iter().all(|(k, v)| params["threadSettings"].get(k) == Some(v))
+                        || mode.as_ref().is_some_and(|wanted| {
+                            observed["mode"] != wanted["mode"]
+                                || observed["settings"]["model"] != expected["model"]
+                                || observed["settings"].get("reasoning_effort") != expected.get("effort")
+                        })
+                    { return Err(unknown()); }
+                    notice = true;
+                }
+                _ => {}
+            }
+            self.route(frame)?;
+        }
+        if !self.drain_available()? || self.settings.account_revision != account
+            || self.settings.grant_revision != revision + 1 || self.requests.has_pending()
+            || self.stream.turns_started != turns || self.stream.root.is_some()
+            || self.shutdown_signal.requested() || self.terminal_error.is_some()
+            || self.permission_fact() != Some(after)
+        { return Err(unknown()); }
+        // Never reapply an earlier launch preset on the next turn.
+        self.permissions = PermissionSettings::default();
+        if let Some(facts) = &mut self.facts { facts.permission = self.permission; }
+        self.approval = Exchange {
+            baseline: Some(expected),
+            receipt: Some((op.op_id().into(), op.source().into(), op.action().clone())),
+        };
+        let RequestId::Number(id) = id else { return Err(unknown()) };
+        Ok(op.ack(true, Some(id.to_string())))
+    }
+
+    pub(super) fn policy_result(&self, op: &CheckedOperation) -> OperationOutcome {
+        if let Some((id, source, action)) = &self.approval.receipt
+            && id == op.op_id() && source == op.source() && action == op.action()
+            && self.live_meta().is_some_and(|m| op.check_connection(&m).is_ok())
+        { OperationOutcome::Applied } else { OperationOutcome::Unknown }
+    }
+}

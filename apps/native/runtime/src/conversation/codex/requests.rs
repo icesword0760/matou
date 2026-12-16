@@ -91,6 +91,10 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub(super) fn observe(&mut self, id: &RequestId) -> bool {
         self.seen.insert(id.clone())
     }

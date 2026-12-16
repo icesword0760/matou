@@ -43,16 +43,35 @@ pub enum WorkerCommand {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerEvent {
+    Facts(super::restore::RestoreFacts),
+    SentImages(EventMeta, crate::protocol::SentImages),
     Envelope(EventEnvelope),
     State(EngineState),
     Receipt(SendReceipt),
     Error(ControllerError),
 }
 
+struct PathProbe {
+    generation: u64,
+    scope: String,
+    reply: Sender<Option<super::codex::PathDestination>>,
+}
+
 enum WorkerRequest {
+    ProbePaths(PathProbe),
+    RestoreAcp(EventMeta, Box<super::restore::RestoreFacts>, Sender<Option<super::restore::RestoreFacts>>),
+    ProbeDetach(u64, Sender<Option<super::restore::RestoreFacts>>),
+    Discover(u64, bool),
+    RefreshModels(u64, Sender<()>),
+    InterruptMaterial(String, String, Sender<crate::protocol::OperationOutcome>),
+    Operation(
+        super::CheckedOperation,
+        Sender<crate::protocol::OperationOutcome>,
+    ),
     Local(WorkerCommand),
     Resume(StartSpec, String),
     PreflightStop {
+        detach: Option<(u64, super::restore::RestoreFacts)>,
         approved: Option<super::switching::SwitchActivity>,
         handoff: Option<WorkerDrain>,
         reply: Sender<super::switching::SwitchActivity>,
@@ -64,13 +83,134 @@ enum WorkerRequest {
     },
 }
 
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(crate) struct MenuSnapshot {
+    pub compact: bool,
+    pub steer: bool,
+    pub review_ready: bool,
+    pub codex_plan_change: bool,
+    pub codex_goal: Option<crate::protocol::GoalView>,
+    pub permission: Option<(u64, crate::protocol::PermissionFact)>,
+    pub model: Option<crate::protocol::ModelOptions>,
+    pub reasoning: Option<crate::protocol::ModelOptions>,
+    pub material_scope: Option<String>,
+    pub workspace: Option<super::WorkspaceInput>,
+    pub permission_source: Option<String>,
+}
+type DiscoverySlot = Arc<Mutex<Option<(u64, Arc<crate::protocol::Discovery>)>>>;
+type ModelSlot = Arc<Mutex<MenuSnapshot>>;
+struct Readback {
+    op: super::CheckedOperation,
+    reply: Sender<crate::protocol::OperationOutcome>,
+    deadline: Instant,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Close,
+    Failure,
+    User,
+    Handoff,
+}
+
+type WorkerExit = Result<(), ControllerError>;
+
+enum WorkerState {
+    Running(JoinHandle<WorkerExit>),
+    Finished(WorkerExit),
+}
+
+pub(crate) struct WorkerJoin(Mutex<WorkerState>);
+
+impl WorkerJoin {
+    pub(crate) fn join(&self) -> WorkerExit {
+        let mut state = self.0.lock().unwrap();
+        if let WorkerState::Finished(result) = &*state {
+            return result.clone();
+        }
+        let gone = WorkerState::Finished(Err(ControllerError::WorkerGone));
+        let WorkerState::Running(thread) = std::mem::replace(&mut *state, gone) else {
+            unreachable!()
+        };
+        let result = thread.join().unwrap_or(Err(ControllerError::WorkerGone));
+        *state = WorkerState::Finished(result.clone());
+        result
+    }
+
+    pub(crate) fn finished_ok(&mut self) -> bool {
+        match self.0.get_mut().unwrap() {
+            WorkerState::Running(thread) if !thread.is_finished() => false,
+            _ => self.join().is_ok(),
+        }
+    }
+}
+
 pub struct WorkerHandle {
+    pub(crate) discovery: DiscoverySlot,
+    pub(crate) models: ModelSlot,
+    pub(crate) supports_materials: bool,
+    pub(crate) supports_steer: bool,
+    pub(crate) supports_interrupt: bool,
+    pub(crate) supports_compact: bool,
     commands: Sender<WorkerRequest>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: WorkerJoin,
+    shutdown: super::ShutdownSignal,
 }
 
 impl WorkerHandle {
+    pub(crate) fn probe_paths(&self, generation: u64, scope: String) -> Receiver<Option<super::codex::PathDestination>> {
+        let (reply, rx) = mpsc::channel();
+        let _ = self.commands.send(WorkerRequest::ProbePaths(PathProbe { generation, scope, reply }));
+        rx
+    }
+    pub(crate) fn restore_acp(
+        &self, meta: EventMeta, target: super::restore::RestoreFacts,
+    ) -> Receiver<Option<super::restore::RestoreFacts>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.commands.send(WorkerRequest::RestoreAcp(meta, Box::new(target), tx));
+        rx
+    }
+
+    pub(crate) fn probe_detach(&self, generation: u64) -> Receiver<Option<super::restore::RestoreFacts>> {
+        let (reply, completion) = mpsc::channel();
+        let _ = self.commands.send(WorkerRequest::ProbeDetach(generation, reply));
+        completion
+    }
+
+    pub(crate) fn discover(&self, generation: u64, retry: bool) {
+        let _ = self.commands.send(WorkerRequest::Discover(generation, retry));
+    }
+    pub(crate) fn refresh_models(&self, generation: u64) -> Receiver<()> {
+        let (done, completion) = mpsc::channel();
+        let _ = self
+            .commands
+            .send(WorkerRequest::RefreshModels(generation, done));
+        completion
+    }
+    pub(crate) fn interrupt_material(
+        &self,
+        original: String,
+        turn: String,
+    ) -> Result<Receiver<crate::protocol::OperationOutcome>, ControllerError> {
+        let (tx, rx) = mpsc::channel();
+        self.commands
+            .send(WorkerRequest::InterruptMaterial(original, turn, tx))
+            .map_err(|_| ControllerError::WorkerGone)?;
+        Ok(rx)
+    }
+    pub(crate) fn operation(
+        &self,
+        op: super::CheckedOperation,
+    ) -> Result<Receiver<crate::protocol::OperationOutcome>, ControllerError> {
+        let (tx, rx) = mpsc::channel();
+        self.commands
+            .send(WorkerRequest::Operation(op, tx))
+            .map_err(|_| ControllerError::WorkerGone)?;
+        Ok(rx)
+    }
     pub fn send_command(&self, command: WorkerCommand) -> Result<(), ControllerError> {
+        if matches!(command, WorkerCommand::Shutdown) {
+            self.shutdown.request();
+        }
         self.commands
             .send(WorkerRequest::Local(command))
             .map_err(|_| ControllerError::WorkerGone)
@@ -93,12 +233,26 @@ impl WorkerHandle {
         ),
         ControllerError,
     > {
+        self.preflight_stop_checked(approved, stop, None)
+    }
+
+    pub(crate) fn preflight_stop_checked(
+        &self,
+        approved: Option<super::switching::SwitchActivity>,
+        stop: bool,
+        detach: Option<(u64, super::restore::RestoreFacts)>,
+    ) -> Result<(Receiver<super::switching::SwitchActivity>, Option<SwitchDrain>), ControllerError> {
         let (reply, result) = mpsc::channel();
         let (handoff, drain) = if stop {
             let (sealed, drained) = mpsc::channel();
             let (close, release) = mpsc::channel();
+            let close = Arc::new(close);
             (
-                Some(WorkerDrain { sealed, release }),
+                Some(WorkerDrain {
+                    sealed,
+                    release,
+                    unblock: Arc::downgrade(&close),
+                }),
                 Some(SwitchDrain { drained, close }),
             )
         } else {
@@ -106,6 +260,7 @@ impl WorkerHandle {
         };
         self.commands
             .send(WorkerRequest::PreflightStop {
+                detach,
                 approved,
                 handoff,
                 reply,
@@ -130,43 +285,79 @@ impl WorkerHandle {
         Ok(result)
     }
 
+    pub(crate) fn request_shutdown(&self) {
+        // An already exited worker can no longer receive; join is authoritative.
+        let _ = self.send_command(WorkerCommand::Shutdown);
+    }
+
+    pub(crate) fn join_shutdown(&self) -> Result<(), ControllerError> {
+        self.thread.join()
+    }
+
+    pub(crate) fn retire(self) -> WorkerJoin {
+        self.request_shutdown();
+        self.thread
+    }
+
     pub fn shutdown(&self) -> Result<(), ControllerError> {
-        let mut slot = self.thread.lock().unwrap();
-        let thread = slot.take().ok_or(ControllerError::WorkerGone)?;
-        let sent = self.send_command(WorkerCommand::Shutdown);
-        thread.join().map_err(|_| ControllerError::WorkerGone)?;
-        sent
+        self.request_shutdown();
+        self.join_shutdown()
     }
 }
 
 pub struct ConversationWorker {
+    discovery: DiscoverySlot,
+    discovering: Option<u64>,
+    models: ModelSlot,
+    path_probe: Option<PathProbe>,
+    readback: Option<Readback>,
+    material: Option<Readback>,
+    timed_out: Option<Readback>,
     controller: SessionController,
     commands: Receiver<WorkerRequest>,
     events: Sender<WorkerEvent>,
     card: Arc<CardOwner>,
     published_state: Option<EngineState>,
     stop: Option<PendingStop>,
+    shutdown: super::ShutdownSignal,
     closing: bool,
+    close_error: Option<ControllerError>,
 }
 
 impl ConversationWorker {
     pub fn spawn(
         card_id: String,
         provider: ProviderId,
-        adapter: Box<dyn Adapter>,
+        mut adapter: Box<dyn Adapter>,
     ) -> (WorkerHandle, Receiver<WorkerEvent>) {
+        let shutdown = super::ShutdownSignal::default();
+        adapter.set_shutdown_signal(shutdown.clone());
+        let discovery: DiscoverySlot = Default::default();
+        let models = Arc::new(Mutex::new(MenuSnapshot::default()));
+        let supports_steer = adapter.supports_steer();
+        let supports_interrupt = adapter.supports_interrupt();
+        let supports_compact = adapter.supports_compact();
         let (command_tx, commands) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
 
         let result = if let Some(card) = CardOwner::claim(&card_id) {
             let worker = Self {
+                discovery: discovery.clone(),
+                discovering: None,
+                models: models.clone(),
+                path_probe: None,
+                readback: None,
+                material: None,
+                timed_out: None,
                 controller: SessionController::new(card_id, provider, adapter),
                 commands,
                 events: event_tx.clone(),
                 card: Arc::new(card),
                 published_state: None,
                 stop: None,
+                shutdown: shutdown.clone(),
                 closing: false,
+                close_error: None,
             };
             thread::Builder::new()
                 .name("matou-conversation".into())
@@ -178,22 +369,29 @@ impl ConversationWorker {
         };
 
         let thread = match result {
-            Ok(thread) => Some(thread),
+            Ok(thread) => WorkerState::Running(thread),
             Err(error) => {
-                let _ = event_tx.send(WorkerEvent::Error(error));
-                None
+                let _ = event_tx.send(WorkerEvent::Error(error.clone()));
+                WorkerState::Finished(Err(error))
             }
         };
         (
             WorkerHandle {
+                supports_materials: true, // independent policy mask; capability comes from the live session
+                supports_steer,
+                supports_interrupt,
+                supports_compact,
+                discovery,
+                models,
                 commands: command_tx,
-                thread: Mutex::new(thread),
+                thread: WorkerJoin(Mutex::new(thread)),
+                shutdown,
             },
             events,
         )
     }
 
-    fn run(mut self) {
+    fn run(mut self) -> Result<(), ControllerError> {
         self.publish_state();
         loop {
             self.advance_stop(false);
@@ -207,6 +405,16 @@ impl ConversationWorker {
                 if self.stop.as_ref().is_none_or(|stop| stop.timed_out) {
                     break;
                 }
+                // No owner poll will release a handoff after shutdown. A weak
+                // sender preserves disconnect-on-drop during ordinary switches.
+                if let Some(close) = self
+                    .stop
+                    .as_mut()
+                    .and_then(|s| s.unblock.take())
+                    .and_then(|weak| weak.upgrade())
+                {
+                    let _ = close.send(());
+                }
                 self.advance_stop(true);
                 continue;
             }
@@ -214,6 +422,16 @@ impl ConversationWorker {
             match self.commands.try_recv() {
                 Ok(command) => self.dispatch_request(command),
                 Err(TryRecvError::Disconnected) => self.close(),
+                // Defer optional discovery until all queued user commands have run.
+                Err(TryRecvError::Empty) if self.path_probe_ready() => {
+                    if self.controller.can_poll() { self.poll(Duration::ZERO); }
+                    if self.path_probe_ready() {
+                        let probe = self.path_probe.take().unwrap();
+                        let result = self.controller.path_destination(probe.generation, &probe.scope);
+                        self.publish_state();
+                        let _ = probe.reply.send(result);
+                    }
+                }
                 Err(TryRecvError::Empty) if self.controller.can_poll() => {
                     let deadline = Instant::now() + POLL_WAIT;
                     if !self.poll(POLL_WAIT) && !self.closing {
@@ -229,10 +447,269 @@ impl ConversationWorker {
                 },
             }
         }
+        if let Some(error) = self.close_error {
+            return Err(error);
+        }
+        if *self.controller.state() != EngineState::Stopped {
+            return Err(ControllerError::NotReady(*self.controller.state()));
+        }
+        Ok(())
+    }
+
+    // Leave the reply channel open while busy and use the normal blocking
+    // poll below. Only an actual capability check may report unsupported.
+    fn path_probe_ready(&self) -> bool {
+        self.path_probe.is_some()
+            && !self.closing
+            && !self.shutdown.requested()
+            && self.stop.is_none()
+            && self.material.is_none()
+            && self.timed_out.is_none()
+            && self.readback.is_none()
+            && !self.controller.path_probe_busy()
+    }
+
+    // ACP resets session-local controls on resume. Keep all input locked while
+    // restoring the last writer's settings, with the permission restriction first.
+    fn restore_acp(
+        &mut self, meta: EventMeta, target: &super::restore::RestoreFacts,
+    ) -> Option<super::restore::RestoreFacts> {
+        use crate::protocol::{AgMode, OperationOutcome, PermissionFact::Antigravity};
+        let idle = |worker: &Self| {
+            !worker.closing && !worker.shutdown.requested() && worker.stop.is_none()
+                && worker.material.is_none() && worker.timed_out.is_none() && worker.readback.is_none()
+                && matches!(worker.controller.state(), EngineState::Ready { idle: true, .. })
+        };
+        if self.controller.provider() != ProviderId::Antigravity || !self.controller.can_poll() {
+            return None;
+        }
+        self.poll(Duration::ZERO);
+        let generation = meta.generation;
+        let (live, from) = self.controller.permission_fact()?;
+        let required = target.permission?;
+        if !idle(self) || live != generation || self.controller.restore_facts()?.id != target.id {
+            return None;
+        }
+        if from != required {
+            if from != Antigravity(AgMode::Default) || required != Antigravity(AgMode::Plan) {
+                return None;
+            }
+            let op = super::CheckedOperation::permission(
+                meta.clone(), uuid::Uuid::new_v4().to_string(), self.controller.permission_source()?, from,
+            );
+            let ack = self.controller.execute_checked(&op).ok()?;
+            if !ack.accepted() || ack.op_id() != op.op_id() || ack.native_id().is_none() {
+                return None;
+            }
+            self.poll(Duration::ZERO);
+            if self.controller.model_result(&op) != Some(OperationOutcome::Applied) {
+                return None;
+            }
+        }
+        let authorized = |w: &Self| idle(w)
+            && w.controller.permission_fact() == Some((generation, required));
+        // Switching models can change the effort menu. Ask for fresh choices
+        // each time. A retired value must go through the normal diff dialog.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for (key, value) in [("model", target.model.as_ref()?), ("effort", target.effort.as_ref()?)] {
+            if !authorized(self) { return None; }
+            let facts = self.controller.restore_facts()?;
+            let (current, menu) = if key == "model" {
+                (facts.model.as_ref()?, self.controller.model_options())
+            } else {
+                (facts.effort.as_ref()?, self.controller.reasoning_options())
+            };
+            if current == value { continue; }
+            let Some(menu) = menu else { break };
+            if menu.option != key || menu.current != *current { return None; }
+            if !menu.values.contains(value) { break; }
+            let op = super::CheckedOperation::model(
+                meta.clone(), uuid::Uuid::new_v4().to_string(), &menu, value.clone(),
+            );
+            let ack = self.controller.execute_checked(&op).ok()?;
+            if ack.op_id() != op.op_id() { return None; }
+            // Config writes acknowledge enqueue only. Require the correlated
+            // RPC response and the live permission after processing notices.
+            loop {
+                if !idle(self) || Instant::now() >= deadline { return None; }
+                self.poll(POLL_WAIT);
+                match self.controller.model_result(&op) {
+                    None => continue,
+                    Some(OperationOutcome::Applied) if authorized(self) => {
+                        if self.controller.restore_facts().is_some() { break; }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        self.poll(Duration::ZERO);
+        authorized(self).then(|| self.controller.restore_facts())?
     }
 
     fn dispatch_request(&mut self, request: WorkerRequest) {
         match request {
+            WorkerRequest::ProbePaths(probe) => self.path_probe = Some(probe),
+            WorkerRequest::RestoreAcp(meta, target, reply) => {
+                let _ = reply.send(self.restore_acp(meta, &target));
+            }
+            WorkerRequest::ProbeDetach(generation, reply) => {
+                if self.controller.can_poll() { self.poll(Duration::ZERO); }
+                let facts = if self.material.is_none() && self.timed_out.is_none() && self.readback.is_none() {
+                    self.controller.preflight_detach(generation)
+                } else { None };
+                let _ = reply.send(facts);
+            }
+            WorkerRequest::Discover(generation, retry) => {
+                if generation == self.controller.generation() {
+                    self.discovering = Some(generation);
+                    self.publish_discovery(retry);
+                }
+            }
+            WorkerRequest::RefreshModels(generation, done) => {
+                if self.controller.can_poll() {
+                    self.poll(Duration::ZERO);
+                }
+                self.controller.refresh_models(generation);
+                self.publish_state();
+                let _ = done.send(());
+            }
+            WorkerRequest::InterruptMaterial(original, turn, reply) => {
+                if self.controller.can_poll() {
+                    self.poll(Duration::ZERO);
+                }
+                let target = self
+                    .material
+                    .as_ref()
+                    .or(self.timed_out.as_ref())
+                    .filter(|m| m.op.op_id() == original)
+                    .map(|m| m.op.meta());
+                let result = match target {
+                    Some(meta) => self.controller.interrupt_material(meta, &turn),
+                    None => crate::protocol::OperationOutcome::Rejected,
+                };
+                if self.controller.can_poll() {
+                    self.poll(Duration::ZERO);
+                }
+                let _ = reply.send(result);
+                self.publish_state();
+            }
+            WorkerRequest::Operation(op, reply) => {
+                use crate::protocol::OperationOutcome::*;
+                if self.controller.can_poll() {
+                    self.poll(Duration::ZERO);
+                }
+                use super::CheckedAction::*;
+                // Stopping a running task must not wait for verification
+                // of that same operation. Leave its readback in place.
+                let stopping = matches!(op.action(), Turn { guidance: None, .. })
+                    && self.readback.as_ref().is_some_and(|pending|
+                        matches!(pending.op.action(), CodexCompact | ClaudeCompact { .. } | AntigravityCompact { .. } | Skill { .. }));
+                if self.material.is_some() || self.readback.is_some() && !stopping {
+                    let _ = reply.send(Rejected);
+                    return;
+                }
+                let result = match self.controller.execute_checked(&op) {
+                    Ok(ack) if ack.op_id() != op.op_id() => Unknown,
+                    Ok(ack)
+                        if matches!(
+                            op.action(),
+                            ClaudeSetModel { .. } | ClaudeSetEffort { .. } | CodexSetting { .. }
+                                | DshSetting { .. } | DshCompact | DshFeedback { .. } | DshArchive { .. }
+                                | SessionPlan { .. } | DshPlanTask { .. } | SessionGoal { .. } | Permission { .. }
+                        ) =>
+                    {
+                        if !ack.accepted() {
+                            Rejected
+                        } else {
+                            self.controller.model_result(&op).unwrap_or(Unknown)
+                        }
+                    }
+                    Ok(ack)
+                        if matches!(op.action(), NativeMaterials)
+                            && self.controller.provider() == ProviderId::Antigravity
+                            && !ack.accepted()
+                            && ack.native_id().is_none() =>
+                    {
+                        #[cfg(test)]
+                        let wait = Duration::from_secs(2);
+                        #[cfg(not(test))]
+                        let wait = Duration::from_secs(60);
+                        self.timed_out = None;
+                        self.material = Some(Readback {
+                            op: op.into_material_receipt(),
+                            reply,
+                            deadline: Instant::now() + wait,
+                        });
+                        self.publish_state();
+                        return;
+                    }
+                    Ok(_)
+                        if matches!(op.action(), NativeMaterials)
+                            && self.controller.provider() == ProviderId::Antigravity =>
+                    {
+                        Unknown
+                    }
+                    Ok(ack) if ack.accepted() && matches!(op.action(), ClaudeReloadPlugins) => Applied,
+                    Ok(ack) if ack.accepted() && matches!(op.action(), AntigravityUsage { .. }) => {
+                        self.readback = Some(Readback {
+                            op, reply, deadline: Instant::now() + Duration::from_secs(5),
+                        });
+                        self.publish_state();
+                        return;
+                    }
+                    Ok(ack) if ack.accepted() && self.controller.provider() == ProviderId::Claude
+                        && op.source() == "mcp" && matches!(op.action(), Skill { .. }) => {
+                        self.readback = Some(Readback {
+                            op, reply, deadline: Instant::now() + Duration::from_secs(120),
+                        });
+                        self.publish_state();
+                        return;
+                    }
+                    Ok(ack) if ack.accepted() && self.controller.provider() == ProviderId::Antigravity
+                        && matches!(op.action(), Skill { .. }) => {
+                        self.readback = Some(Readback {
+                            op, reply, deadline: Instant::now() + Duration::from_secs(10),
+                        });
+                        self.publish_state();
+                        return;
+                    }
+                    Ok(ack) if ack.accepted() && matches!(op.action(), CodexCompact | ClaudeCompact { .. } | AntigravityCompact { .. }) => {
+                        self.readback = Some(Readback {
+                            op,
+                            reply,
+                            deadline: Instant::now() + Duration::from_secs(120),
+                        });
+                        self.publish_state();
+                        return;
+                    }
+                    Ok(ack) if ack.accepted() => {
+                        if let Some(images) = ack.images {
+                            self.publish(WorkerEvent::SentImages(op.meta().clone(), images));
+                        }
+                        Accepted
+                    }
+                    Ok(_) if matches!(op.action(), AntigravitySetConfig { .. }) => {
+                        self.readback = Some(Readback {
+                            op,
+                            reply,
+                            deadline: Instant::now() + Duration::from_secs(3),
+                        });
+                        self.publish_state();
+                        return;
+                    }
+                    Ok(_) => Rejected,
+                    Err(ControllerError::Adapter(e))
+                        if matches!(op.action(), CodexCompact | ClaudeCompact { .. } | AntigravityCompact { .. }) && e.code == "no_history" => NoHistory,
+                    Err(ControllerError::Adapter(e))
+                        if e.code != "unsupported" && e.code != "rpc_rejected" =>
+                    {
+                        Unknown
+                    }
+                    Err(_) => Rejected,
+                };
+                self.publish_state();
+                let _ = reply.send(result);
+            }
             WorkerRequest::Local(command) => self.dispatch(command),
             WorkerRequest::Resume(spec, id) => {
                 if let Err(error) = self.controller.resume(spec, id) {
@@ -242,6 +719,7 @@ impl ConversationWorker {
                 self.publish_state();
             }
             WorkerRequest::PreflightStop {
+                detach,
                 approved,
                 handoff,
                 reply,
@@ -251,12 +729,19 @@ impl ConversationWorker {
                         break;
                     }
                 }
+                // Recheck after the owner has frozen input, immediately before
+                // taking the adapter out of its controller. No implicit stop.
+                if let Some((generation, facts)) = detach
+                    && (self.material.is_some() || self.timed_out.is_some() || self.readback.is_some()
+                        || self.controller.preflight_detach(generation).as_ref() != Some(&facts)) {
+                    return;
+                }
                 let activity = self.controller.switch_activity();
                 if let Some(handoff) = handoff
                     && (!(activity.pending || activity.running)
                         || approved.as_ref() == Some(&activity))
                 {
-                    self.begin_stop_inner(Some(handoff), false);
+                    self.begin_stop_inner(Some(handoff), StopReason::Handoff);
                 }
                 let _ = reply.send(activity);
             }
@@ -334,7 +819,7 @@ impl ConversationWorker {
                 result
             }
             WorkerCommand::Stop => {
-                self.begin_stop_inner(None, true);
+                self.begin_stop_inner(None, StopReason::User);
                 return;
             }
             WorkerCommand::Switch(target) => self.controller.set_mode(target),
@@ -411,6 +896,12 @@ impl ConversationWorker {
             Ok(envelopes) => {
                 let had_events = !envelopes.is_empty();
                 for envelope in envelopes {
+                    if matches!(envelope.event, ConversationEvent::Ready) {
+                        self.timed_out = None;
+                        if let Some(facts) = self.controller.restore_facts() {
+                            self.publish(WorkerEvent::Facts(facts));
+                        }
+                    }
                     self.publish(WorkerEvent::Envelope(envelope));
                 }
                 self.publish_state();
@@ -425,10 +916,10 @@ impl ConversationWorker {
     }
 
     fn begin_stop(&mut self) {
-        self.begin_stop_inner(None, false);
+        self.begin_stop_inner(None, StopReason::Failure);
     }
 
-    fn begin_stop_inner(&mut self, handoff: Option<WorkerDrain>, user_requested: bool) {
+    fn begin_stop_inner(&mut self, handoff: Option<WorkerDrain>, reason: StopReason) {
         if *self.controller.state() == EngineState::Stopped {
             if let Some(handoff) = handoff {
                 let _ = handoff.sealed.send(Ok(()));
@@ -439,6 +930,11 @@ impl ConversationWorker {
             return;
         }
         let pending = self.controller.pending_requests();
+        let idle_close = reason == StopReason::Close
+            && pending.is_empty()
+            && matches!(self.controller.state(), EngineState::Ready {
+                idle: true, root_running: false, waiting: false, background_tasks: 0
+            });
         let mut adapter = match self.controller.stop() {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -453,22 +949,34 @@ impl ConversationWorker {
 
         let (completion_tx, completion) = mpsc::channel();
         let deadline = Instant::now() + STOP_TIMEOUT;
-        let (drained, pending_drain) = match handoff {
-            Some(WorkerDrain { sealed, release }) => {
+        let (drained, pending_drain, unblock) = match handoff {
+            Some(WorkerDrain {
+                sealed,
+                release,
+                unblock,
+            }) => {
                 let (events, receive) = mpsc::channel();
-                (Some((events, release)), Some((receive, sealed)))
+                (
+                    Some((events, release)),
+                    Some((receive, sealed)),
+                    Some(unblock),
+                )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         // Only the adapter is moved. The worker remains the sole owner of session state.
         let card = Arc::clone(&self.card);
         let cleanup = thread::Builder::new()
             .name("matou-conversation-stop".into())
             .spawn(move || {
-                let interrupt = adapter.interrupt();
+                let interrupt = if idle_close {
+                    adapter.interrupt_before_close()
+                } else {
+                    adapter.interrupt()
+                };
                 // Use terminal frames already available from the provider.
                 // The local exit still uses the existing shutdown confirmation.
-                let provider_events = user_requested.then(|| adapter.poll(Duration::ZERO));
+                let provider_events = (reason == StopReason::User).then(|| adapter.poll(Duration::ZERO));
                 if let Some((events, release)) = drained {
                     let batch = adapter.poll(Duration::ZERO);
                     let _ = events.send(batch);
@@ -490,6 +998,7 @@ impl ConversationWorker {
                 self.stop = Some(PendingStop {
                     completion,
                     pending_drain,
+                    unblock,
                     deadline,
                     timed_out: false,
                 });
@@ -497,9 +1006,11 @@ impl ConversationWorker {
             Err(error) => {
                 self.controller.miss_stop_deadline();
                 self.publish_state();
-                self.publish(WorkerEvent::Error(ControllerError::WorkerStartFailed(
-                    error.to_string(),
-                )));
+                let error = ControllerError::WorkerStartFailed(error.to_string());
+                if self.closing {
+                    self.close_error = Some(error.clone());
+                }
+                self.publish(WorkerEvent::Error(error));
             }
         }
     }
@@ -557,6 +1068,21 @@ impl ConversationWorker {
                         self.publish(WorkerEvent::Envelope(envelope));
                     }
                 }
+                if self.closing {
+                    // A failed interrupt (e.g. an already disconnected peer)
+                    // is still published below, but is not a failed local reap.
+                    if let Err(error) = &result.interrupt {
+                        eprintln!("[conversation.close] interrupt: {}", error.code);
+                    }
+                    self.close_error = match (&result.shutdown, &result.interrupt) {
+                        (Err(error), _) => Some(error.clone().into()),
+                        (_, Err(error)) if provider_unconfirmed => Some(error.clone().into()),
+                        _ if !stopped_before_deadline => {
+                            Some(ControllerError::NotReady(EngineState::StopUnconfirmed))
+                        }
+                        _ => None,
+                    };
+                }
                 self.controller.restore_adapter(result.adapter);
                 if result.shutdown.is_ok() && !provider_unconfirmed {
                     self.controller.confirm_stop();
@@ -581,7 +1107,7 @@ impl ConversationWorker {
 
     fn close(&mut self) {
         self.closing = true;
-        self.begin_stop();
+        self.begin_stop_inner(None, StopReason::Close);
     }
 
     fn command_wait(&self) -> Duration {
@@ -593,7 +1119,74 @@ impl ConversationWorker {
         }
     }
 
+    fn publish_discovery(&mut self, retry: bool) {
+        let Some(generation) = self.discovering else {
+            return;
+        };
+        if generation != self.controller.generation() {
+            self.discovering = None;
+            *self.discovery.lock().unwrap() = None;
+            return;
+        }
+        let next = self.controller.discovery(retry).map(|s| (generation, s));
+        *self.discovery.lock().unwrap() = next;
+    }
+
     fn publish_state(&mut self) {
+        self.publish_discovery(false);
+        let model = self.controller.model_options();
+        let reasoning = model
+            .as_ref()
+            .and_then(|_| self.controller.reasoning_options());
+        let permission = self.controller.permission_fact();
+        let material_scope = self.controller.material_scope();
+        let workspace = material_scope.as_ref().and_then(|_| self.controller.workspace_input());
+        *self.models.lock().unwrap() = MenuSnapshot {
+            compact: self.controller.supports_compact(),
+            steer: self.controller.supports_steer(),
+            review_ready: self.controller.review_ready(),
+            codex_plan_change: self.controller.codex_plan_change(),
+            codex_goal: self.controller.codex_goal().cloned(),
+            permission_source: permission.and_then(|_| self.controller.permission_source()),
+            permission,
+            model,
+            reasoning,
+            material_scope,
+            workspace,
+        };
+        if self.controller.provider() == ProviderId::Antigravity {
+            use crate::protocol::OperationOutcome::{Accepted, Unknown};
+            if let Some(pending) = &self.material {
+                if let Some(result) = self.controller.material_result(&pending.op) {
+                    let _ = pending.reply.send(result);
+                    self.material = None;
+                } else if Instant::now() >= pending.deadline {
+                    let _ = pending.reply.send(Unknown);
+                    // One bounded, non-blocking ticket. TurnEnded alone proves
+                    // nothing. The adapter owns the exact native callback.
+                    self.timed_out = self.material.take();
+                }
+            } else if let Some(late) = &self.timed_out
+                && let Some(result) = self.controller.material_result(&late.op)
+            {
+                if result == Accepted {
+                    let _ = late.reply.send(Accepted);
+                }
+                self.timed_out = None;
+            }
+        }
+        if let Some(readback) = &self.readback {
+            let result = self.controller.model_result(&readback.op);
+            if result.is_some() || Instant::now() >= readback.deadline {
+                use crate::protocol::OperationOutcome::{Accepted, Unknown};
+                let fallback = match readback.op.action() {
+                    super::CheckedAction::CodexCompact => Accepted,
+                    _ => Unknown,
+                };
+                let _ = readback.reply.send(result.unwrap_or(fallback));
+                self.readback = None;
+            }
+        }
         let state = *self.controller.state();
         if self.published_state != Some(state) {
             self.published_state = Some(state);
@@ -602,7 +1195,18 @@ impl ConversationWorker {
     }
 
     fn publish(&mut self, event: WorkerEvent) {
-        if self.events.send(event).is_err() {
+        if let WorkerEvent::Envelope(envelope) = &event
+            && let Some(images) = self.controller.take_message_images(envelope)
+        {
+            self.send_event(WorkerEvent::SentImages(envelope.meta.clone(), images));
+        }
+        self.send_event(event);
+    }
+
+    fn send_event(&mut self, event: WorkerEvent) {
+        // Retirement drops the event receiver. Drain accepted commands through
+        // the queued Shutdown rather than treating that drop as an early close.
+        if self.events.send(event).is_err() && !self.shutdown.requested() {
             self.closing = true;
         }
     }
@@ -610,15 +1214,17 @@ impl ConversationWorker {
 
 pub(crate) struct SwitchDrain {
     pub(crate) drained: Receiver<Result<(), ControllerError>>,
-    pub(crate) close: Sender<()>,
+    pub(crate) close: Arc<Sender<()>>,
 }
 
 struct WorkerDrain {
+    unblock: std::sync::Weak<Sender<()>>,
     sealed: Sender<Result<(), ControllerError>>,
     release: Receiver<()>,
 }
 
 struct PendingStop {
+    unblock: Option<std::sync::Weak<Sender<()>>>,
     completion: Receiver<StopResult>,
     pending_drain: Option<(
         Receiver<Result<Vec<EventEnvelope>, AdapterError>>,
@@ -664,6 +1270,267 @@ mod checked_send_tests {
     use crate::conversation::{
         ApprovalOption, ApprovalOptionKind, SendDestination, fake::FakeAdapter,
     };
+
+    fn quit_worker(id: &str, fail: bool) -> (WorkerHandle, Receiver<WorkerEvent>) {
+        let fake = FakeAdapter::scripted(vec![]).switch_fault(false, Duration::ZERO, fail);
+        let (worker, events) =
+            ConversationWorker::spawn(id.into(), ProviderId::Codex, Box::new(fake));
+        worker
+            .send_command(WorkerCommand::Start(StartSpec {
+                provider: ProviderId::Codex,
+                card_id: id.into(),
+                generation: 0,
+                cwd: std::env::current_dir().unwrap(),
+            }))
+            .unwrap();
+        while !matches!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            WorkerEvent::State(EngineState::Ready { .. })
+        ) {}
+        (worker, events)
+    }
+
+    #[test]
+    fn path_probe_waits_for_first_busy_turn_then_reports_unsupported() {
+        let id = "busy-path-probe";
+        let fake = FakeAdapter::scripted(vec![]);
+        let inject = fake.event_sender();
+        let (worker, events) =
+            ConversationWorker::spawn(id.into(), ProviderId::Codex, Box::new(fake));
+        worker
+            .send_command(WorkerCommand::Start(StartSpec {
+                provider: ProviderId::Codex,
+                card_id: id.into(),
+                generation: 0,
+                cwd: std::env::current_dir().unwrap(),
+            }))
+            .unwrap();
+        let wait = Duration::from_secs(2);
+        let meta = loop {
+            if let WorkerEvent::Envelope(EventEnvelope {
+                meta,
+                event: ConversationEvent::Ready,
+            }) = events.recv_timeout(wait).unwrap()
+            {
+                break meta;
+            }
+        };
+        let emit = |sequence, event| {
+            inject
+                .send(EventEnvelope {
+                    meta: EventMeta {
+                        sequence,
+                        ..meta.clone()
+                    },
+                    event,
+                })
+                .unwrap()
+        };
+        emit(
+            100,
+            ConversationEvent::TurnStarted {
+                turn_id: "busy".into(),
+            },
+        );
+        while !matches!(
+            events.recv_timeout(wait).unwrap(),
+            WorkerEvent::State(EngineState::Ready {
+                root_running: true,
+                ..
+            })
+        ) {}
+        let rx = worker.probe_paths(meta.generation, "offline".into());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        emit(
+            101,
+            ConversationEvent::TurnEnded {
+                detail: None,
+                turn_id: "busy".into(),
+                reason: crate::conversation::TurnEndReason::Completed,
+            },
+        );
+        assert!(rx.recv_timeout(wait).unwrap().is_none());
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn quit_worker_releases_pending_handoff_without_owner_polling() {
+        let (worker, _events) = quit_worker("quit-held-drain", false);
+        let (reply, drain) = worker.preflight_stop(None, true).unwrap();
+        reply.recv_timeout(Duration::from_secs(2)).unwrap();
+        let drain = drain.unwrap();
+        drain
+            .drained
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let start = Instant::now();
+        worker.shutdown().unwrap();
+        assert!(
+            start.elapsed() < STOP_TIMEOUT / 2,
+            "shutdown waited for owner drain"
+        );
+        drop(drain);
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn quit_worker_returns_provider_shutdown_error() {
+        let (worker, _events) = quit_worker("quit-failed", true);
+        let first = worker.shutdown();
+        assert_eq!(worker.shutdown(), first);
+        assert!(
+            matches!(first, Err(ControllerError::Adapter(error)) if error.code == "fake_stop_unconfirmed")
+        );
+    }
+
+    #[test]
+    fn quit_worker_duplicate_claim_keeps_spawn_error() {
+        let (live, _events) = quit_worker("quit-duplicate", false);
+        let (duplicate, _) = ConversationWorker::spawn(
+            "quit-duplicate".into(),
+            ProviderId::Codex,
+            Box::new(FakeAdapter::scripted(vec![])),
+        );
+        live.shutdown().unwrap();
+        assert_eq!(duplicate.shutdown(), Err(ControllerError::CardAlreadyOwned));
+        assert_eq!(duplicate.shutdown(), Err(ControllerError::CardAlreadyOwned));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quit_worker_interrupts_silent_initialize() {
+        use crate::conversation::{
+            antigravity::AntigravityAdapter,
+            claude::{ClaudeAdapter, ClaudeLaunch},
+            codex::{CodexAdapter, CodexLaunch},
+            dsh::{DshAdapter, DshLaunch},
+        };
+        for provider in [
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::Antigravity,
+            ProviderId::Dsh,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let spec = StartSpec {
+                provider,
+                card_id: format!("quit-silent-{provider:?}"),
+                generation: 0,
+                cwd: dir.path().to_owned(),
+            };
+            let waiting = dir.path().join("waiting");
+            let script = "read -r line; : > \"$0\"; read -r more";
+            let args = vec!["-c".into(), script.into(), waiting.clone().into_os_string()];
+            let timeout = Duration::from_secs(4);
+            let adapter: Box<dyn Adapter> = match provider {
+                ProviderId::Claude => {
+                    let launch = ClaudeLaunch {
+                        executable: "/bin/sh".into(),
+                        args,
+                        inherit_env: false,
+                        env: Default::default(),
+                    };
+                    Box::new(
+                        ClaudeAdapter::new(launch, spec.clone()).with_timeouts(timeout, timeout),
+                    )
+                }
+                ProviderId::Codex => {
+                    let launch = CodexLaunch {
+                        executable: "/bin/sh".into(),
+                        args,
+                        inherit_env: false,
+                        env: Default::default(),
+                    };
+                    Box::new(
+                        CodexAdapter::new(launch, spec.clone()).with_timeouts(timeout, timeout),
+                    )
+                }
+                ProviderId::Antigravity => {
+                    let launch = agent_client_protocol::AcpAgent::from_args([
+                        "/bin/sh",
+                        "-c",
+                        script,
+                        waiting.to_str().unwrap(),
+                    ])
+                    .unwrap();
+                    Box::new(
+                        AntigravityAdapter::new(launch, spec.clone()).with_startup_timeout(timeout),
+                    )
+                }
+                ProviderId::Dsh => {
+                    let mut launch = DshLaunch::new("/bin/sh", args);
+                    launch.inherit_env = false;
+                    Box::new(DshAdapter::new(launch, spec.clone()).with_timeouts(timeout, timeout))
+                }
+            };
+            let (worker, _events) =
+                ConversationWorker::spawn(spec.card_id.clone(), provider, adapter);
+            worker.send_command(WorkerCommand::Start(spec)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !waiting.exists() {
+                assert!(Instant::now() < deadline, "{provider:?} never initialized");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let start = Instant::now();
+            worker.shutdown().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(2), "{provider:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quit_worker_interrupts_catalog_wait_and_completes_refresh() {
+        use crate::conversation::codex::{CodexAdapter, CodexLaunch};
+        let dir = tempfile::tempdir().unwrap();
+        let spec = StartSpec {
+            provider: ProviderId::Codex,
+            card_id: "quit-models".into(),
+            generation: 0,
+            cwd: dir.path().to_owned(),
+        };
+        let script = r#"
+            read -r init
+            printf '%s\n' '{"id":1,"result":{"codexHome":"fixture","platformFamily":"unix","platformOs":"test","userAgent":"local"}}'
+            read -r initialized
+            read -r start
+            printf '%s\n' '{"id":2,"result":{"thread":{"id":"test","turns":[]}}}'
+            read -r request
+            case "$request" in *model/list*) : > waiting;; esac
+            read -r more
+        "#;
+        let launch = CodexLaunch {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            inherit_env: false,
+            env: Default::default(),
+        };
+        let adapter = CodexAdapter::new(launch, spec.clone())
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(4));
+        let (worker, events) =
+            ConversationWorker::spawn(spec.card_id.clone(), spec.provider, Box::new(adapter));
+        worker.send_command(WorkerCommand::Start(spec)).unwrap();
+        let generation = loop {
+            if let WorkerEvent::Envelope(event) =
+                events.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                break event.meta.generation;
+            }
+        };
+        let done = worker.refresh_models(generation);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dir.path().join("waiting").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let start = Instant::now();
+        worker.shutdown().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        done.try_recv().unwrap();
+    }
 
     #[test]
     fn checked_send_matches_intent_to_live_turn_and_keeps_waiting_and_generation_guards() {

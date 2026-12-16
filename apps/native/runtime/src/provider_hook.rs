@@ -468,6 +468,7 @@ pub(crate) struct Registration {
     data_root: PathBuf,
     url: String,
     provider_assets: Option<tempfile::TempDir>,
+    pub(crate) dsh_guard: Option<crate::conversation::dsh::handoff::Guard>,
 }
 
 impl Registration {
@@ -496,6 +497,12 @@ impl Registration {
         };
         argv.splice(settings_args, ["--settings".to_owned(), path.to_owned()]);
         Ok(())
+    }
+
+    pub(crate) fn challenge_dsh(&mut self) -> Result<()> {
+        let assets = self.provider_assets.as_ref().context("DSH observer is unavailable")?;
+        self.dsh_guard.as_mut().context("No managed DSH terminal")?
+            .challenge(&assets.path().join("dsh"))
     }
 
     pub fn attach_dsh(
@@ -538,12 +545,23 @@ impl Registration {
             0o600,
         )?;
         let bridge = directory.join("bridge.mjs");
-        let patch = crate::dsh_launch::observation_patch(
+        let managed = self.dsh_guard.as_ref().map(|guard|
+            crate::conversation::dsh::handoff::Settings::from_snapshot(&guard.initial)).transpose()?;
+        let mut patch = crate::dsh_launch::observation_profile(
             dump,
             bridge.to_str().context("DSH observer path is not UTF-8")?,
             &self.url,
             run_id,
+            managed.as_ref(),
         )?;
+        if let Some(settings) = managed {
+            let root = self.dsh_guard.as_ref().context("DSH guard required")?;
+            for item in crate::conversation::dsh::handoff::write_profile(
+                &directory, &root.store, &settings, Some(run_id), true,
+            )? {
+                patch.push_str(&format!("- {item}\n"));
+            }
+        }
         let path = assets.path().join("observation.yml");
         write_private(&path, patch.as_bytes(), 0o600)?;
         self.provider_assets = Some(assets);
@@ -863,6 +881,7 @@ impl ProviderHookServer {
             data_root: data_root.to_path_buf(),
             url,
             provider_assets: None,
+            dsh_guard: None,
         })
     }
 

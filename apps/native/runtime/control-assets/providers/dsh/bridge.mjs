@@ -125,10 +125,14 @@ export function apply(ctx, config) {
       event_data: observationData(type, data), hud: observationHud(agent, ctx, hudStates.get(current)), agent_status: text(agent.status), ...options })
     void post()
   }
-  const snapshot = () => {
+  const snapshot = async () => {
     const agent = agents.get(current)
     if (!agent) return
+    const writer = ctx.get('matouWriter')
+    const handoff = writer && await writer.attest(agent)
+    if (agents.get(current) !== agent || disposed) return
     emit('ready', {}, { ready: true, persisted: persisted(agent, process.env),
+      ...(handoff ? { handoff } : {}),
       cwd: text(agent.session?.header?.cwd) ?? process.cwd(),
       agent_status: text(agent.status), pending_count: [...requests.values()].filter(r => r.agentId === current && r.announced).length,
       turn_error: states.get(current)?.error === true })
@@ -193,8 +197,8 @@ export function apply(ctx, config) {
       // A parked agent must stop owning the terminal as soon as its input endpoint closes.
       const target = foregroundId()
       if (!target) { current = undefined; return }
-      if (target !== current) { current = target; generation++; snapshot(); lastSnapshot = Date.now() }
-      else if (Date.now() - lastSnapshot >= 500) { snapshot(); lastSnapshot = Date.now() }
+      if (target !== current) { current = target; generation++; await snapshot(); lastSnapshot = Date.now() }
+      else if (Date.now() - lastSnapshot >= 500) { await snapshot(); lastSnapshot = Date.now() }
     } catch { /* No current endpoint means not ready; never guess by cwd or newest file. */ }
     finally { polling = false }
   }

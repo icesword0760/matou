@@ -12,19 +12,20 @@ use crate::conversation::fake::FakeAdapter;
 /// Exercises the same owner, PTY worker and action dispatch as the local host.
 /// The fixture never loads provider settings and is confined to its temporary root.
 pub struct SwitchFixture {
-    owner: ShellOwner,
+    pub(super) owner: ShellOwner,
     card: String,
     identity: Option<conversation::EventMeta>,
     root: tempfile::TempDir,
     events: VecDeque<ConversationUpdate>,
     terminal_failures: usize,
     terminal_starts: usize,
+    pub(super) terminal_readback: Option<restore::Baseline>,
     change_tail_on_start: bool,
 }
 
 impl SwitchFixture {
     pub fn new() -> Result<Self> {
-        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let root = tempfile::tempdir()?;
         for dir in ["workspace", "home"] {
             std::fs::create_dir(root.path().join(dir))?;
         }
@@ -79,6 +80,7 @@ impl SwitchFixture {
             events: VecDeque::new(),
             terminal_failures: 0,
             terminal_starts: 0,
+            terminal_readback: None,
             change_tail_on_start: false,
         })
     }
@@ -270,6 +272,7 @@ impl SwitchFixture {
                 owner.conversation_fixtures = false;
             }
             launch_result?;
+            owner.shells.get_mut(id).unwrap().handoff_settings = self.terminal_readback.clone();
             if std::mem::take(&mut change_tail_on_start) {
                 use std::io::Write;
                 let path = fake_conversation_history_path(root, id);

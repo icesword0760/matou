@@ -21,7 +21,8 @@ use matou_native_core::{
     shell_history::Collector,
 };
 use matou_native_terminal::{
-    GridSelection, InputModes, Screen, SelectionAction, Terminal, TerminalOptions, Theme,
+    GridSelection, InputModes, MouseEncoding, MouseProtocol, Screen, SelectionAction, Terminal,
+    TerminalOptions, Theme,
 };
 use serde::Serialize;
 
@@ -105,6 +106,24 @@ struct InputLine {
 }
 
 impl InputLine {
+    fn observe_write(&mut self, bytes: &[u8], origin: InputOrigin, terminal: &Terminal) {
+        // A TUI can enable mouse tracking before the user has touched the
+        // keyboard. Only skip one complete report in the negotiated mode.
+        // A click inside an existing line may reposition its caret, so keep
+        // the conservative erase/replace checks in that case.
+        if origin == InputOrigin::User
+            && let Some(code) = sgr_mouse_code(bytes)
+            && (self.char_count == 0 || code & 32 != 0)
+            && terminal.input_modes().is_ok_and(|modes| {
+                modes.mouse_protocol != MouseProtocol::None
+                    && modes.mouse_encoding != MouseEncoding::Default
+            })
+        {
+            return;
+        }
+        self.observe(bytes, origin);
+    }
+
     fn observe(&mut self, bytes: &[u8], origin: InputOrigin) {
         if bytes.is_empty() {
             return;
@@ -191,6 +210,23 @@ impl InputLine {
         }
         Ok(pending.char_count)
     }
+}
+
+fn sgr_mouse_code(bytes: &[u8]) -> Option<u8> {
+    let [0x1b, b'[', b'<', fields @ .., b'M' | b'm'] = bytes else {
+        return None;
+    };
+    let mut parts = fields.split(|b| *b == b';');
+    let code = parts.next()?;
+    for number in [code, parts.next()?, parts.next()?] {
+        if number.is_empty() || !number.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(code).ok()?.parse().ok()
 }
 
 #[cfg(unix)]
@@ -712,13 +748,20 @@ impl Session {
             self.events
                 .push(diagnostic(format!("write to Shell PTY: {error:#}")));
         } else {
-            self.input_line.observe(bytes, origin);
+            self.input_line.observe_write(bytes, origin, &self.display_terminal);
         }
         result
     }
 
     pub(crate) fn pending_input(&self) -> Option<PendingInput> {
         self.input_line.snapshot()
+    }
+
+    // Mode switches only need a revision, never a copy of terminal input.
+    pub(crate) fn pending_input_revision(&self) -> Option<u64> {
+        let line = &self.input_line;
+        (line.char_count != 0 || line.uncertain || line.decoder.has_pending())
+            .then_some(line.revision)
     }
 
     pub(crate) fn write_control_input(
@@ -1838,6 +1881,41 @@ mod tests {
     use super::*;
     use crate::history::HistoryGapCode;
     use matou_native_core::{journal::JournalOptions, pty::ShellLaunch};
+
+    #[test]
+    fn pending_input_ignores_reported_mouse_motion_but_keeps_actual_edits() -> Result<()> {
+        let mut terminal = Terminal::new(TerminalOptions::new(80, 24, 8, 16))?;
+        let mut line = InputLine::default();
+        let motion = b"\x1b[<35;12;4M";
+        terminal.feed(b"\x1b[?1003h\x1b[?1006h");
+        for report in [motion.as_slice(), b"\x1b[<0;1;4M", b"\x1b[<0;1;4m", b"\x1b[<64;5;1M"] {
+            line.observe_write(report, InputOrigin::User, &terminal);
+        }
+        assert!(line.snapshot().is_none(), "moving over the empty prompt is not typing");
+        line.observe_write(b"x", InputOrigin::User, &terminal);
+        line.observe_write(motion, InputOrigin::User, &terminal);
+        assert_eq!(line.snapshot().unwrap().text, "x");
+        line.observe_write(b"\x7f", InputOrigin::User, &terminal);
+        assert!(line.snapshot().is_none());
+        for bytes in [
+            b"\x1b[<0;1;4Mtext".as_slice(),
+            b"\x1b[<35;;4M",
+            b"\x1b[<+35;1;4M",
+            b"\x1b[200~\x1b[<0;1;4M\x1b[201~",
+        ] {
+            line.observe_write(bytes, InputOrigin::User, &terminal);
+            assert!(!line.snapshot().unwrap().reliable);
+            line.observe_write(b"\x15", InputOrigin::User, &terminal);
+        }
+        line.observe_write(b"x", InputOrigin::User, &terminal);
+        line.observe_write(b"\x1b[<0;1;4M", InputOrigin::User, &terminal);
+        assert!(!line.snapshot().unwrap().reliable);
+        line.observe_write(b"\x15", InputOrigin::User, &terminal);
+        terminal.feed(b"\x1b[?1003l");
+        line.observe_write(motion, InputOrigin::User, &terminal);
+        assert!(!line.snapshot().unwrap().reliable);
+        Ok(())
+    }
 
     #[test]
     fn pending_input_tracks_utf8_origin_and_line_edits() {

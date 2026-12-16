@@ -35,6 +35,8 @@ pub(super) struct ConversationStyle {
     pub border_l2: u32,
     pub border_l3: u32,
     pub hover: u32,
+    pub question_badge: u32,
+    pub question_hover: u32,
     pub code_bg: u32,
     pub user_bubble: u32,
     pub user_bubble_radius: f32,
@@ -58,6 +60,8 @@ pub(super) struct ConversationStyle {
     pub input_radius: f32,
     pub input_top_padding: f32,
     pub input_gap: f32,
+    pub selector_bg: u32,
+    pub selector_hover: u32,
     pub send_bg: u32,
     pub send_hover: u32,
     pub send_fg: u32,
@@ -151,6 +155,16 @@ impl ConversationStyle {
             border_l2,
             border_l3,
             hover: colors.hover_bg,
+            question_badge: if builtin {
+                if dark { 0x61666bff } else { 0xe9ecf2ff }
+            } else {
+                blend(colors.text, input_bg, 0.12)
+            },
+            question_hover: if builtin {
+                if dark { 0xffffff14 } else { 0x2631480f }
+            } else {
+                colors.hover_bg
+            },
             code_bg,
             user_bubble,
             user_bubble_radius: RADIUS_XL,
@@ -174,13 +188,23 @@ impl ConversationStyle {
             input_radius: RADIUS_PANEL,
             input_top_padding: 8.,
             input_gap: 12.,
+            selector_bg: if builtin {
+                if dark { 0x353638ff } else { 0xf5f6f7ff }
+            } else {
+                blend(colors.text, colors.surface_sunken, 0.06)
+            },
+            selector_hover: if builtin {
+                if dark { 0x353638ff } else { 0xf1f3f5ff }
+            } else {
+                blend(colors.text, colors.surface_sunken, 0.10)
+            },
             send_bg: if builtin {
                 if dark { 0x7aaaffff } else { 0x4176e6ff }
             } else {
                 accent
             },
             send_hover: if builtin {
-                if dark { 0x8fb8ffff } else { 0x3964feff }
+                if dark { 0x4176e6ff } else { 0x7aaaffff }
             } else {
                 blend(colors.accent, colors.text, 0.16)
             },
@@ -206,6 +230,19 @@ impl ConversationStyle {
                 spread_radius: px(0.),
             },
         ]
+    }
+
+    pub(super) fn question_shadow(&self, dark: bool) -> Vec<BoxShadow> {
+        let stroke = if dark { self.border_l1 } else { self.border_l2 };
+        [(stroke, 0., 0., 0.5), (0x00000008, 3., 8., 0.), (0x00000005, 0., 16., 0.)]
+            .into_iter()
+            .map(|(color, y, blur, spread)| BoxShadow {
+                color: rgba(color).into(),
+                offset: point(px(0.), px(y)),
+                blur_radius: px(blur),
+                spread_radius: px(spread),
+            })
+            .collect()
     }
 
     pub(super) fn card_shadow(&self) -> Vec<BoxShadow> {
@@ -256,6 +293,9 @@ mod tests {
         assert_eq!(style.input_radius, 28.);
         assert_eq!(style.input_bg, 0xffffffff);
         assert_eq!(style.send_bg, 0x4176e6ff);
+        assert_eq!(style.send_hover, 0x7aaaffff);
+        assert_eq!(style.selector_bg, 0xf5f6f7ff);
+        assert_eq!(style.selector_hover, 0xf1f3f5ff);
         assert_eq!(style.border_l2, 0x0000001a);
     }
 
@@ -269,6 +309,9 @@ mod tests {
         assert_eq!(style.tertiary, 0xadb2b8ff);
         assert_eq!(style.input_bg, 0x2c2c2eff);
         assert_eq!(style.send_bg, 0x7aaaffff);
+        assert_eq!(style.send_hover, 0x4176e6ff);
+        assert_eq!(style.selector_bg, 0x353638ff);
+        assert_eq!(style.selector_hover, 0x353638ff);
         assert_eq!(style.border_l2, 0xffffff1f);
     }
 

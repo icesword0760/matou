@@ -13,6 +13,8 @@ use serde_json::json;
 
 use crate::dsh_events::{js_whitespace, valid_session_id};
 
+use crate::conversation::dsh::handoff;
+
 const COMMAND_OVERRIDE: &str = "MATOU_DSH_COMMAND";
 const TUI: &str = "dsh-tui";
 const CONTROL_REQUIRED: [&str; 3] = [
@@ -287,6 +289,16 @@ pub fn observation_patch(
     hook_url: &str,
     run_id: &str,
 ) -> Result<String> {
+    observation_profile(dump, bridge_path, hook_url, run_id, None)
+}
+
+pub(crate) fn observation_profile(
+    dump: &str,
+    bridge_path: &str,
+    hook_url: &str,
+    run_id: &str,
+    managed: Option<&handoff::Settings>,
+) -> Result<String> {
     let mut lines = dump
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line));
@@ -337,6 +349,7 @@ pub fn observation_patch(
         inject
             .into_iter()
             .chain(["matouDshBridge"])
+            .chain(managed.map(|_| "matouWriter"))
             .filter(|name| seen.insert(*name))
             .map(|name| format!("    - {name}")),
     );
@@ -357,11 +370,21 @@ pub fn observation_patch(
             dropping = matches!(
                 key,
                 "backend" | "taskNotifications" | "upstreamRetry" | "contextBar"
-            );
+            ) || (managed.is_some() && matches!(
+                key, "workspace" | "sessionId" | "provider" | "model" | "effort" | "preset"
+            ));
         }
         if !dropping {
             patch.push((*line).into());
         }
+    }
+    if let Some(settings) = managed {
+        patch.extend([
+            format!("    sessionId: {}", json!(&settings.session_id)),
+            "    provider: deepseek-official".into(),
+            format!("    model: {}", json!(&settings.model)),
+            format!("    effort: {}", json!(&settings.effort)),
+        ]);
     }
     patch.extend([
         "    backend: dsh".into(),
@@ -370,7 +393,38 @@ pub fn observation_patch(
         "    contextBar: false".into(),
         String::new(),
     ]);
+    if let Some(settings) = managed {
+        patch.push(managed_defaults(dump, settings)?);
+    }
     Ok(patch.join("\n"))
+}
+
+// The TUI has a separate provider default, even when the selected model and
+// the effort shown in its status bar are correct. A resumed history can omit
+// the effort. Keep the existing endpoint expression and override only effort.
+pub(crate) fn managed_defaults(dump: &str, settings: &handoff::Settings) -> Result<String> {
+    let mut out = String::from("- id: llm-deepseek\n  config:\n");
+    let mut lines = dump.lines().skip_while(|s| *s != "- id: llm-deepseek");
+    ensure!(lines.next().is_some()
+        && lines.next() == Some("  name: '@deepseek-ai/dsh-llm-deepseek-api-key'")
+        && lines.next() == Some("  config:"), "Unverified DSH model profile");
+    let mut keys = HashSet::new();
+    for line in lines.take_while(|s| s.starts_with("  ")) {
+        let (key, value) = line.strip_prefix("    ").and_then(|s| s.split_once(": "))
+            .context("DSH provider settings must be a literal mapping")?;
+        ensure!(keys.insert(key), "Duplicate DSH provider setting");
+        match (key, value) {
+            ("reasoningEffort", _) => continue,
+            ("apiKeyEnv", "DEEPSEEK_API_KEY") | ("thinking", "enabled")
+            | ("baseURL", "!!js process.env.DEEPSEEK_BASE_URL" | "https://api.deepseek.com/anthropic") => {}
+            _ => anyhow::bail!("Cannot preserve custom DSH provider settings"),
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    ensure!(keys.contains("apiKeyEnv"), "No verified DSH environment route");
+    out.push_str(&format!("    reasoningEffort: {}\n", json!(settings.effort)));
+    Ok(out)
 }
 
 fn config_key_byte(byte: u8) -> bool {

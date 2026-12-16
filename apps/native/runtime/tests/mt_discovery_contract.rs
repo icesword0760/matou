@@ -601,10 +601,19 @@ mv "$HOME/mt-result.tmp" "$HOME/mt-result"
             }
         }
     });
-    write_message(&mut input, &ClientMessage::Hello { version: VERSION })?;
+    write_message(
+        &mut input,
+        &ClientMessage::Hello {
+            version: VERSION,
+            features: Default::default(),
+        },
+    )?;
     assert!(matches!(
         receive.recv_timeout(Duration::from_secs(8))??,
-        ServerMessage::Hello { version: VERSION }
+        ServerMessage::Hello {
+            version: VERSION,
+            ..
+        }
     ));
     let until = Instant::now() + Duration::from_secs(8);
     loop {

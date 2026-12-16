@@ -98,6 +98,9 @@ pub enum WorkerCommand {
     ReadCurrentScreen {
         reply: Sender<Result<CurrentScreen>>,
     },
+    PendingInputRevision {
+        reply: Sender<Option<u64>>,
+    },
     View {
         reply: Sender<Result<(Screen, InputModes)>>,
     },
@@ -520,6 +523,9 @@ fn run(
                 }
                 WorkerCommand::Screen { reply } => {
                     let _ = reply.send(session.screen());
+                }
+                WorkerCommand::PendingInputRevision { reply } => {
+                    let _ = reply.send(session.pending_input_revision());
                 }
                 WorkerCommand::ReadCurrentScreen { reply } => {
                     let result = session

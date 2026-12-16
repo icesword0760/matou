@@ -22,8 +22,13 @@ if (mode === 'partial') {
 }
 
 input.on('line', (line) => {
-  if (process.env.MATOU_DSH_FIXTURE_LOG) fs.appendFileSync(process.env.MATOU_DSH_FIXTURE_LOG, `${line}\n`)
   const request = JSON.parse(line)
+  const log = process.env.MATOU_DSH_FIXTURE_LOG
+  if (log?.endsWith('.counts')) {
+    const prompt = request.method === 'session/prompt'
+    fs.appendFileSync(log, (prompt ? (line.includes('"delta"') ? 'body2' : 'wrong') : request.method) + '\n')
+    if (prompt) return send({id: request.id, error: {code: -32603, message: 'local failure'}})
+  } else if (log) fs.appendFileSync(log, line + '\n')
   if (request.method === 'initialize') {
     if (mode === 'missing-server-info') {
       send({ id: request.id, result: {} })
@@ -127,6 +132,9 @@ input.on('line', (line) => {
     return
   }
   if (request.method === 'session/wait') {
+    if (mode === 'approval-during-wait') {
+      sendRequest('pending', 'approval/request', { sessionId: request.params.sessionId, toolName: 'Write' })
+    }
     send({ id: request.id, result: {} })
     return
   }

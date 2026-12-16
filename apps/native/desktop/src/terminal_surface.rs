@@ -298,6 +298,8 @@ mod scroll_tests {
                 Some(bytes.as_slice()),
             );
         }
+        assert_eq!(terminal_key("f2", false, false, false, modes).as_deref(), Some(&b"\x1bOQ"[..]));
+        assert!(terminal_key("f2", false, true, false, modes).is_none());
     }
 }
 

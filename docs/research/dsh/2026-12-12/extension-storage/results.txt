@@ -1,0 +1,137 @@
+v24.13.0 DSH 0.2.2-rc.1 stale stale
+reject stale epoch 0451d29a10f1c6b22574a9785b2573b947834774fa797072a5ce58b581ac1853 0451d29a10f1c6b22574a9785b2573b947834774fa797072a5ce58b581ac1853
+v24.13.0 DSH 0.2.2-rc.1 static static
+read 2b64f67d9c60e639aa52ad0b9354acc223f6071fdbb520cd5b924f2d1e5c6618 match false
+reject before resume 2b64f67d9c60e639aa52ad0b9354acc223f6071fdbb520cd5b924f2d1e5c6618 2b64f67d9c60e639aa52ad0b9354acc223f6071fdbb520cd5b924f2d1e5c6618
+v24.13.0 DSH 0.2.2-rc.1 race race
+read 659910110147281e4d265f0e9f92df831c29d52a34eaeddcf877a3d2bc662ade match true
+{
+  before: 'e50c279d8fbda84efffd64b13839bcdafe75ddefd3f52babce1377315f46f061',
+  preOpen: 'e50c279d8fbda84efffd64b13839bcdafe75ddefd3f52babce1377315f46f061',
+  returned: '4610f5c8037720e07f999266135f9275e537f86ca9792323c3fc8268d7af389d',
+  after: '4610f5c8037720e07f999266135f9275e537f86ca9792323c3fc8268d7af389d',
+  suffix: [ 'session/end-seed' ],
+  sourceRetained: false
+}
+v24.13.0 DSH 0.2.2-rc.1 torn torn
+read a7c0ccd1aeb3a90236ddcc612e7a86cbb3810b7f60d72a991836131c3ddeebc1 match true
+{
+  before: '752a76f71038ef752d83deb5e12a61b39c6e069ffdba78c80e5aa545ff9c7855',
+  preOpen: '752a76f71038ef752d83deb5e12a61b39c6e069ffdba78c80e5aa545ff9c7855',
+  returned: '9f38b3a8d203df7d92eb44d3fd7cf3e1614639525b013416207cd8029e683dd0',
+  after: '9f38b3a8d203df7d92eb44d3fd7cf3e1614639525b013416207cd8029e683dd0',
+  suffix: [ 'session/end-seed' ],
+  sourceRetained: false
+}
+v24.13.0 DSH 0.2.2-rc.1 publish publish
+read 980ffef0e4bb04665a5deea41154d5f94c305feb5e1fbcf2413bea47599132ca match true
+write-open only 0b6d6e13f67450dc13f64168d4af3ff200fd74c73ca1670640ef520fa89d6ce2 -> d8345066eb559e98c205037b8c7ec16ea2f27e732875a11133f03a292b184b21 source retained true
+v24.13.0 DSH 0.2.2-rc.1 migration migration
+read 8e8e37f0ae1fc74bbb43bba08e4807a096382b1fc8c8c523a8b3105bb6243e77 match true
+{
+  before: '74edd681be5b71eeddf378d411d2d8d331973d780b197af2803a33f76111e655',
+  preOpen: 'absent',
+  returned: '4d2acfce46a52b7c1f2681103bd8d1da8d6daa57f244caa5e1287385402dd284',
+  after: '4d2acfce46a52b7c1f2681103bd8d1da8d6daa57f244caa5e1287385402dd284',
+  suffix: [ 'session/end-seed' ],
+  sourceRetained: true
+}
+v24.13.0 DSH 0.2.2-rc.1 midturn interrupted
+read 8f8125ad74ab7430e85a9ae2a5b50358346ad78dbf99a55c8f06fb5f777c8ca9 match true
+request 1 1 A high start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+exit running pending [ 0, 0 ] calls 4 disk 7f25cb3c69e3a74bcde7863303be977485a0edf18e1743e472972f19f540e6a3 tail turn/end,agent/inbox/spliced,turn/start,agent/inbox/spliced,step/start,user/message
+v24.13.0 DSH 0.2.2-rc.1 interrupted interrupted
+read 7f25cb3c69e3a74bcde7863303be977485a0edf18e1743e472972f19f540e6a3 match true
+{
+  before: '533d689277714f8e2a99963a3cf5568c95fe6b1bd9bfdb6d5a7db95a94bb06ca',
+  preOpen: '533d689277714f8e2a99963a3cf5568c95fe6b1bd9bfdb6d5a7db95a94bb06ca',
+  returned: '0ef023032e94ee4ab44561742ff67b6f8bc176cdfe77b753c2b7c43efa5d61b9',
+  after: '0ef023032e94ee4ab44561742ff67b6f8bc176cdfe77b753c2b7c43efa5d61b9',
+  suffix: [ 'step/end', 'turn/end', 'session/end-seed' ],
+  sourceRetained: false
+}
+v24.13.0 DSH 0.2.2-rc.1 same same
+read 5fb3c6fb00ed41da1f682cd841798f4e4b6fe48a99f503f90b58323bc9617cc5 match true
+request 1 1 A high start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+stop aborted question + approval; idle with both queues retained, no wake
+stopped pending [ 1, 1 ] calls 4 disk 28fca3d6bff20deae0f931700531f5d722037775965cf8120ed41882e3b05640 tail agent/inbox/spliced,agent/inbox/spliced,approval/decided,assistant/attempt,step/end,turn/end
+after input pending [ 0, 0 ] calls 6 disk 88f370aeb5de69b9647ab6fccc687598f3c6039bf2577160f3b3a83bce847091 tail agent/inbox/spliced,step/start,user/message,assistant/message,step/end,turn/end
+new IDs per request [["deferred","saved"],["wake"]] disk deferred,saved,wake calls 2
+closed 88f370aeb5de69b9647ab6fccc687598f3c6039bf2577160f3b3a83bce847091 []
+v24.13.0 DSH 0.2.2-rc.1 clean clean
+read 9a2a6b79bea73ee70d29f93d7bbb901b60bb536a940f38ba67233b3ebb9ce31c match true
+request 1 1 A high start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+stop aborted question + approval; idle with both queues retained, no wake
+stopped pending [ 1, 1 ] calls 4 disk a0b5127ce181a4b0c7ba9af22cf603e351013246b6bf78727d195c645ee42eab tail agent/inbox/spliced,agent/inbox/spliced,approval/decided,assistant/attempt,step/end,turn/end
+closed 24ae4444f700fb60e2e32a657d5fc379ae6c8ea7480d792d105a210a1837580d [["agent/inbox/spliced","next-step",1],["agent/inbox/spliced","next-turn",1]]
+v24.13.0 DSH 0.2.2-rc.1 restart clean
+read 24ae4444f700fb60e2e32a657d5fc379ae6c8ea7480d792d105a210a1837580d match true
+restarted pending [ 0, 0 ] calls 0 disk 7967caa416acc58a06c76895d777837db0c667b6b7d553e877b63a03333a0be3 tail assistant/attempt,step/end,turn/end,agent/inbox/spliced,agent/inbox/spliced,session/end-seed
+B high read-only ask; summaries 0
+after input pending [ 0, 0 ] calls 1 disk b1ab54b473f1328eba7dab702bbba1b47de87c14c96dde6d8e1b7d70d2c72778 tail step/start,user/message,request/header,assistant/message,step/end,turn/end
+new IDs per request [["wake"]] disk wake calls 1
+closed b1ab54b473f1328eba7dab702bbba1b47de87c14c96dde6d8e1b7d70d2c72778 []
+v24.13.0 DSH 0.2.2-rc.1 drop drop
+read 65dd7f3f870f8338e732c7905688b55b562425ec459481180bb2d563a47f72aa match true
+request 1 1 A high start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+stop aborted question + approval; idle with both queues retained, no wake
+stopped pending [ 1, 1 ] calls 4 disk 7c7f925ec262323acfc01645b121febe2aa6b19699a98305816471656d499c63 tail agent/inbox/spliced,agent/inbox/spliced,approval/decided,assistant/attempt,step/end,turn/end
+v24.13.0 DSH 0.2.2-rc.1 restart drop
+read 7c7f925ec262323acfc01645b121febe2aa6b19699a98305816471656d499c63 match true
+restarted pending [ 1, 1 ] calls 0 disk 7b284991f3ba41354950faef71cbf46c556027d69781adfc604e15204a99137c tail agent/inbox/spliced,approval/decided,assistant/attempt,step/end,turn/end,session/end-seed
+B high read-only ask; summaries 0
+after input pending [ 0, 0 ] calls 2 disk ef057bb43aa1c83e1d32f70d2a05fa57459f35c8745821159f57f4df3846139b tail agent/inbox/spliced,step/start,user/message,assistant/message,step/end,turn/end
+new IDs per request [["deferred","saved"],["wake"]] disk deferred,saved,wake calls 2
+closed ef057bb43aa1c83e1d32f70d2a05fa57459f35c8745821159f57f4df3846139b []
+v24.13.0 DSH 0.2.2-rc.1 retry retry
+read 1914875928ea7d4731456e5ecc8a5f6a0d26b68bc12663126a0121b8e74e6cd4 match true
+request 1 1 A high start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+stop aborted question + approval; idle with both queues retained, no wake
+stopped pending [ 1, 1 ] calls 4 disk fff560cd4c2e9a719d64654172eb59b6f190561cf8ba283e4dec76892bb54af6 tail agent/inbox/spliced,agent/inbox/spliced,approval/decided,assistant/attempt,step/end,turn/end
+v24.13.0 DSH 0.2.2-rc.1 restart retry
+read fff560cd4c2e9a719d64654172eb59b6f190561cf8ba283e4dec76892bb54af6 match true
+restarted pending [ 1, 1 ] calls 0 disk ec3ed2c3e3af42e834ed4390e44b9881334b69ea7c1430fd5822c7cb5df1f6f5 tail agent/inbox/spliced,approval/decided,assistant/attempt,step/end,turn/end,session/end-seed
+B high read-only ask; summaries 0
+after input pending [ 0, 0 ] calls 2 disk 37884c245ad6e5a78263a9aeef42dc545c5f75324e725c0387219b4e4ed645b2 tail agent/inbox/spliced,step/start,user/message,assistant/message,step/end,turn/end
+new IDs per request [["deferred","saved"],["saved"]] disk deferred,saved,saved calls 2
+closed 37884c245ad6e5a78263a9aeef42dc545c5f75324e725c0387219b4e4ed645b2 []
+v24.13.0 DSH 0.2.2-rc.1 combo combo
+read 3ca4cc9177192974e5672e6b050706682927971c8bce7d80b937ee78f822502a match true
+request 1 1 A high start
+request 1 2 B low interrupt
+request 2 1 B high queued
+root question answered + approval allowed once; stale object excluded
+request 3 1 B high busy
+stop aborted question + approval; idle with both queues retained, no wake
+stopped pending [ 1, 1 ] calls 4 disk 50424613818bb3488ce98eb14319c906eae6935c38f73cc1e7676d8a80546bcc tail agent/inbox/spliced,agent/inbox/spliced,approval/decided,assistant/attempt,step/end,turn/end
+compact success 1
+compacted pending [ 1, 1 ] calls 4 disk ff07c6696a7b30c6905a0994428e1878e4772692589ee36d08df589b424f6135 tail command/run,compaction/start,compaction/summary,user/message,compaction/end,command/done
+same wire: close unknown, duplicate resume denied, shutdown then resume denied
+closed cd3efe250ab1e6e380527609236482f623cd8a44c9469c5db603c4f9c1aead11 [["agent/inbox/spliced","next-step",1],["agent/inbox/spliced","next-turn",1]]
+v24.13.0 DSH 0.2.2-rc.1 restart combo
+read cd3efe250ab1e6e380527609236482f623cd8a44c9469c5db603c4f9c1aead11 match true
+restarted pending [ 0, 0 ] calls 0 disk 72ec934fc7065fb4ef9a761f93c145f4059092e1778eef053855e7cbdd6e907a tail user/message,compaction/end,command/done,agent/inbox/spliced,agent/inbox/spliced,session/end-seed
+B high read-only ask; summaries 1
+after input pending [ 0, 0 ] calls 1 disk 1cf426a7bad60466a7278de62b23f30ee93a62b11fea95aabcdc68f1776464b8 tail user/message,user/message,request/header,assistant/message,step/end,turn/end
+new IDs per request [["wake"]] disk wake calls 1
+closed 1cf426a7bad60466a7278de62b23f30ee93a62b11fea95aabcdc68f1776464b8 []

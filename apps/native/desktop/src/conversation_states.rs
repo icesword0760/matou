@@ -87,15 +87,24 @@ pub(super) fn render(
     window: &Window,
     cx: &mut Context<ConversationView>,
 ) -> Div {
+    if state == ConversationStateView::RestoreUnverified
+        && let Some(status) = &view.restore_status
+    {
+        return restore::render(status, colors, view, cx);
+    }
     let locale = view.strip_locale;
     let copy = state.copy(locale);
-    let reason = view
-        .host_statuses
-        .iter()
-        .find(|s| s.state == state && !s.reason.is_empty())
-        .map(|s| s.reason.as_str())
-        .unwrap_or(copy.reason)
-        .replace(['\n', '\r'], " ");
+    let reason = if state == ConversationStateView::RestoreUnverified {
+        // Only localized copy belongs here, never provider diagnostics.
+        copy.reason.to_owned()
+    } else {
+        view.host_statuses
+            .iter()
+            .find(|s| s.state == state && !s.reason.is_empty())
+            .map(|s| s.reason.as_str())
+            .unwrap_or(copy.reason)
+            .replace(['\n', '\r'], " ")
+    };
     let mut actions = copy.actions.iter().copied().filter_map(|a| {
         let enabled = available(a, view);
         // Provider retry and fresh launch have independent runtime gates.
@@ -124,6 +133,8 @@ pub(super) fn render(
         cx,
     )
 }
+
+mod restore;
 
 #[cfg(test)]
 mod tests {
@@ -273,6 +284,7 @@ mod tests {
                 (StopUnconfirmed, &[History][..]),
                 (SwitchStopUnconfirmed, &[RetryCleanup, History]),
                 (RecoveryFailed, &[RetryRecovery, History]),
+                (RestoreUnverified, &[RetryRecovery, History]),
                 (
                     SwitchRecoveryFailed,
                     &[RestoreConversation, RetryTerminal, History],
@@ -479,6 +491,7 @@ mod tests {
             view.send_action = Some(Arc::new(|_| true));
             view.handle_runtime_update(
                 ConversationUpdate::Draft(ConversationDraft {
+                    view: Default::default(),
                     text: "可发送的草稿".into(),
                     generation: "generation".into(),
                     version: 1,
@@ -508,6 +521,54 @@ mod tests {
             .expect("draft makes the send action visible");
         assert!(input.size.height > px(0.) && send.size.height > px(0.));
         assert!(send.bottom() <= input.bottom());
+    }
+
+    #[::core::prelude::v1::test]
+    fn unverified_restore_keeps_retry_and_history_in_both_languages() {
+        use crate::{skin_engine::resolve_builtin_skin, theme_tokens::AppTheme};
+        use matou_native_runtime::{
+            conversation::EngineState, owner::UNVERIFIED_RESTORE_MESSAGE, protocol::ConversationUpdate,
+        };
+        let mut app = TestAppContext::single();
+        let host = app.add_window(|_, cx| {
+            let mut v = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 1), cx);
+            v.retry = Some(std::sync::Arc::new(|| true));
+            v
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &app);
+        for locale in [InterfaceLocale::Chinese, InterfaceLocale::English] {
+            let copy = ConversationStateView::RestoreUnverified.copy(locale);
+            assert!(copy.reason.contains(locale.text("草稿", "draft")));
+            assert!(copy.reason.contains(locale.text("重新核实", "verify")));
+            assert!(!copy.reason.contains(UNVERIFIED_RESTORE_MESSAGE));
+            host.update(&mut app, |v, _, c| {
+                v.strip_locale = locale;
+                v.set_engine(EngineState::RecoveryFailed, c);
+                v.handle_runtime_update(
+                    ConversationUpdate::Error {
+                        code: "CONVERSATION_RESTORE_FAILED".into(),
+                        message: UNVERIFIED_RESTORE_MESSAGE.into(),
+                    },
+                    c,
+                );
+            })
+            .unwrap();
+            for width in [300., 495.] {
+                visual.simulate_resize(size(px(width), px(400.)));
+                visual.update(|w, c| w.draw(c).clear());
+                let strip = visual.debug_bounds("card-status-strip").unwrap();
+                let primary = visual.debug_bounds("card-status-primary").unwrap();
+                let more = visual.debug_bounds("card-status-more").unwrap();
+                assert!(primary.right() <= more.left() && more.right() <= strip.right());
+                assert!(more.bottom() <= strip.bottom());
+            }
+            let retry = visual.debug_bounds("card-status-primary").unwrap().center();
+            visual.simulate_click(retry, Modifiers::none());
+            host.update(&mut app, |v, _, _| {
+                assert!(v.retrying && v.state_surface.is_none());
+            })
+            .unwrap();
+        }
     }
 
     #[::core::prelude::v1::test]

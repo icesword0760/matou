@@ -1,0 +1,474 @@
+//! Display only the most recent visible messages from the verified Claude
+//! transcript. The full read-only panel keeps its native file cursors.
+use super::{
+    AnsweredQuestion, HistoryGapKind as Gap, HistoryItemKind as Kind, HistoryRow, journal_time_ms,
+    projection::{Photos, Projection, clip, internal, read_tail, recent_records},
+    replay::ROW_BYTES,
+    visible_text,
+};
+use crate::provider_catalog::{HistoryText, HistoryTextSource, history_text};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::Path};
+
+pub(super) fn project(root: Option<&Path>, cwd: &Path, session: &str) -> Result<Projection, Gap> {
+    let (file, _) =
+        crate::provider_catalog::resume_file(root.ok_or(Gap::MissingTranscript)?, cwd, session)
+            .ok_or(Gap::MissingTranscript)?;
+    let (bytes, start) = read_tail(file)?;
+    Ok(project_tail(&bytes, start, session, cwd))
+}
+
+// The next native record holds the file or server expansion. Only its
+// correlated short command belongs in the bubble, never the supplied body.
+fn skill_command(wrapper: &str, file: bool) -> Option<String> {
+    let (name, rest) = wrapper.strip_prefix("<command-message>")?.split_once("</command-message>\n")?;
+    if file {
+        if !crate::conversation::skill_file::valid_name(name)
+            && crate::conversation::skill_file::plugin_skill(name).is_none() { return None; }
+    } else {
+        crate::protocol::claude_mcp_prompt(name)?;
+    }
+    let rest = rest.strip_prefix(&format!("<command-name>/{name}</command-name>"))?;
+    if rest.is_empty() { return Some(format!("/{name}")); }
+    let args = rest.strip_prefix("\n<command-args>")?.strip_suffix("</command-args>")?;
+    if args.contains(['<', '>', '\r', '\n', '\0']) { return None; }
+    Some(format!("/{name} {args}").trim_end().to_owned())
+}
+
+// AskUserQuestion writes its human reply alongside the tool output. Only
+// accept the structured answers of the adjacent, verified request. Never
+// parse the generated result string, which may also contain instructions.
+fn question_reply(request: &Value, part: &Value, reply: &Value) -> Option<Value> {
+    let parent = request["uuid"].as_str().filter(|id| !id.is_empty())?;
+    let call = part["id"].as_str().filter(|id| !id.is_empty())?;
+    let result = &reply["message"]["content"][0];
+    let decision = &reply["permissionDecision"];
+    let form = &reply["toolUseResult"];
+    if part["name"] != "AskUserQuestion"
+        || reply["parentUuid"] != parent
+        || reply["sourceToolAssistantUUID"] != parent
+        || result["type"] != "tool_result"
+        || result["tool_use_id"] != call
+        || result["is_error"] == true
+        || reply["toolResultScreened"] != false
+        || decision["decision"] != "accept"
+        || decision["source"] != "user_temporary"
+        || decision["grantScope"] != "once"
+        || part["input"]["questions"] != form["questions"]
+    {
+        return None;
+    }
+    let questions = form["questions"].as_array()?;
+    let answers = form["answers"].as_object()?;
+    if questions.is_empty() || questions.len() != answers.len() || questions.len() > 128 {
+        return None;
+    }
+    let mut pairs = Vec::<AnsweredQuestion>::new();
+    for item in questions {
+        let prompt = item["question"].as_str()?;
+        let answer = answers.get(prompt)?.as_str()?;
+        if pairs.iter().any(|previous| previous.prompt == prompt) {
+            return None;
+        }
+        let header = item["header"].as_str().filter(|s| !s.trim().is_empty() && *s != prompt);
+        for text in [prompt, answer].into_iter().chain(header) {
+            if text.len() > ROW_BYTES || !visible_text(text) || internal(text)
+                || !matches!(history_text(text, HistoryTextSource::User), HistoryText::Plain(clean) if clean == text)
+            {
+                return None;
+            }
+        }
+        pairs.push(AnsweredQuestion {
+            header: header.map(str::to_owned),
+            prompt: prompt.to_owned(),
+            answer: Some(answer.to_owned()),
+        });
+    }
+    Some(json!({"questionReply": pairs}))
+}
+
+fn project_tail(bytes: &[u8], start: u64, session: &str, cwd: &Path) -> Projection {
+    let mut gap = (start != 0).then_some(Gap::TruncatedBackfill);
+    let mut rows = Vec::<HistoryRow>::new();
+    let mut photos = Photos::new();
+    let mut calls = HashMap::<String, usize>::new();
+    let mut size = 0;
+    let mut final_reply = None;
+    let mut latest = true;
+    let mut skill_parent = None;
+    let mut pending_answer = None;
+    'records: for record in recent_records(bytes, start) {
+        let answer = pending_answer.take();
+        let (at, record) = match record {
+            Ok(record) => record,
+            Err(error) => {
+                gap.get_or_insert(error);
+                latest = false;
+                continue;
+            }
+        };
+        let paired = skill_parent.take().filter(|(id, _): &(String, bool)| record["uuid"] == *id);
+        if record["type"] == "user" && record["isMeta"] == true
+            && record["sessionId"] == session && record["cwd"].as_str().map(Path::new) == Some(cwd)
+            && record["isSidechain"] != true && record["isSynthetic"] != true
+            && record["message"]["content"][0]["type"] == "text"
+            && let Some(body) = record["message"]["content"][0]["text"].as_str().filter(|s| !s.is_empty())
+        {
+            skill_parent = record["parentUuid"].as_str().filter(|id| !id.is_empty() && id.len() <= 128)
+                .map(|id| (id.to_owned(), body.starts_with("Base directory for this skill: ")));
+        }
+        let boundary = record["type"] == "system" && record["subtype"] == "compact_boundary";
+        if !boundary && !matches!(record["type"].as_str(), Some("user" | "assistant")) {
+            continue;
+        }
+        if record["isMeta"] == true
+            || record["isSidechain"] == true
+            || record["isCompactSummary"] == true
+            || record["isApiErrorMessage"] == true
+            || record["isSynthetic"] == true
+            || record.get("local_command_source").is_some()
+        {
+            continue;
+        }
+        if record["sessionId"] != session || record["cwd"].as_str().map(Path::new) != Some(cwd) {
+            gap.get_or_insert(Gap::InvalidCursor);
+            latest = false;
+            continue;
+        }
+
+        let id = format!("history:{at}");
+        let content = &record["message"]["content"];
+        let user = record["type"] == "user";
+        let mut text = String::new();
+        let mut clipped = None;
+        let mut has_tool = false;
+        if !boundary {
+            let parts = content
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(content));
+            if parts.len() > 128 {
+                clipped = Some(Gap::TruncatedBackfill);
+            }
+            for (n, part) in parts.iter().take(128).enumerate() {
+                let fragment = match part["type"].as_str() {
+                    Some("text") => part["text"].as_str(),
+                    Some("image") if user => {
+                        let source = &part["source"];
+                        if text.len() + "[图片]".len() <= ROW_BYTES
+                            && source["type"] == "base64"
+                            && let (Some(mime), Some(data)) =
+                                (source["media_type"].as_str(), source["data"].as_str())
+                        {
+                            photos.capture(mime, data, &id, text.len());
+                        }
+                        Some("[图片]")
+                    }
+                    Some("tool_result") if user => {
+                        has_tool = true;
+                        let Some(call) = part["tool_use_id"].as_str().filter(|s| s.len() <= 256)
+                        else {
+                            continue;
+                        };
+                        if rows.len() >= 500 {
+                            gap = Some(Gap::TruncatedBackfill);
+                            break 'records;
+                        }
+                        let (kind, payload) = tool_outcome(&record, part, parts.len());
+                        calls.insert(call.to_owned(), rows.len());
+                        rows.push(HistoryRow {
+                            timestamp_ms: None,
+                            id: format!("{id}:{n}"),
+                            kind,
+                            payload,
+                        });
+                        size += 256;
+                        continue;
+                    }
+                    Some("tool_use") if !user => {
+                        has_tool = true;
+                        if let Some(index) = part["id"].as_str().and_then(|s| calls.remove(s))
+                            && let Some(name) = part["name"].as_str().filter(|s| s.len() <= 128)
+                        {
+                            if let Some(reply) = answer.as_ref()
+                                && let Some(payload) = question_reply(&record, part, reply)
+                            {
+                                let bytes = serde_json::to_vec(&payload).map_or(ROW_BYTES + 1, |v| v.len());
+                                if bytes <= ROW_BYTES && size + bytes <= 1024 * 1024 {
+                                    rows[index].kind = Kind::User;
+                                    rows[index].timestamp_ms = journal_time_ms(&reply["timestamp"]);
+                                    rows[index].payload = payload;
+                                    size += bytes;
+                                    continue;
+                                }
+                                gap = Some(Gap::TruncatedBackfill);
+                            }
+                            rows[index].payload["name"] = Value::String(name.into());
+                            // This result was paired with its native call. Keep
+                            // the evidence, never the call ID, input or output.
+                            rows[index].payload["matchedCall"] = Value::Bool(true);
+                        }
+                        continue;
+                    }
+                    None => part.as_str(),
+                    _ => continue,
+                };
+                let Some(fragment) = fragment else { continue };
+                // The CLI also journals interruptions and command wrappers as
+                // user messages. Interpret them just like the history panel.
+                if user && fragment.trim_start().starts_with("<command-") {
+                    if let Some((_, file)) = &paired && content.is_string() && let Some(label) = skill_command(fragment, *file) {
+                        text.push_str(clip(&label, ROW_BYTES, &mut clipped));
+                    }
+                    continue;
+                }
+                let source = if user {
+                    HistoryTextSource::User
+                } else {
+                    HistoryTextSource::Assistant
+                };
+                let HistoryText::Plain(plain) = history_text(fragment, source) else {
+                    continue;
+                };
+                if visible_text(&plain) && !internal(&plain) {
+                    text.push_str(clip(&plain, ROW_BYTES - text.len(), &mut clipped));
+                }
+            }
+        }
+        if text.is_empty() && !boundary {
+            if has_tool {
+                latest = false;
+                if user && content.as_array().is_some_and(|parts| parts.len() == 1)
+                    && record["toolUseResult"]["answers"].is_object()
+                {
+                    pending_answer = Some(record);
+                }
+            }
+            continue;
+        }
+        if clipped.is_some() {
+            gap = clipped;
+        }
+        let verified_reply = latest
+            && !user
+            && !boundary
+            && !has_tool
+            && clipped.is_none()
+            && record["message"]["stop_reason"] == "end_turn";
+        let kind = if boundary {
+            Kind::Compaction
+        } else if user {
+            Kind::User
+        } else {
+            Kind::Assistant
+        };
+        let row = HistoryRow {
+            timestamp_ms: journal_time_ms(&record["timestamp"]),
+            id,
+            kind,
+            payload: Value::String(text),
+        };
+        size += serde_json::to_vec(&row).map_or(1024 * 1024 + 1, |v| v.len());
+        if size > 1024 * 1024 || rows.len() >= 500 {
+            gap = Some(Gap::TruncatedBackfill);
+            break;
+        }
+        if verified_reply {
+            final_reply = Some(row.id.clone());
+        }
+        rows.push(row);
+        latest = false;
+    }
+    rows.reverse();
+    photos
+        .items
+        .retain(|image| rows.iter().any(|r| r.id == image.row));
+    Projection {
+        rows,
+        gap,
+        final_reply,
+        images: photos.items,
+    }
+}
+
+fn tool_outcome(record: &Value, part: &Value, part_count: usize) -> (Kind, Value) {
+    if part["is_error"] != true {
+        return (Kind::ToolResult, json!({"status":"Succeeded"}));
+    }
+    // A decision belongs to the record, not to each of its blocks. Never
+    // infer a user's decision from a tool's error message or a policy denial.
+    let decision = &record["permissionDecision"];
+    if part_count == 1
+        && record["toolDenialKind"] == "permission-rule"
+        && decision["decision"] == "reject"
+        && decision["source"] == "user_reject"
+    {
+        let action = if part["content"] == crate::conversation::claude::CANCELLED_REQUEST {
+            "cancel"
+        } else {
+            "deny"
+        };
+        return (Kind::Approval, json!({"decision":action}));
+    }
+    (Kind::ToolResult, json!({"status":"Failed"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn messages(records: Vec<Value>) -> Projection {
+        let mut file = Vec::new();
+        for mut row in records {
+            if row["sessionId"].is_null() {
+                row["sessionId"] = json!("current");
+            }
+            if row["cwd"].is_null() {
+                row["cwd"] = json!("/project");
+            }
+            serde_json::to_writer(&mut file, &row).unwrap();
+            file.push(b'\n');
+        }
+        project_tail(&file, 0, "current", Path::new("/project"))
+    }
+
+    #[test]
+    fn restores_only_a_verified_human_question_reply_in_prompt_order() {
+        let questions = json!([{"header":"预览","question":"顺序？","options":[{"label":"private"}]},
+                               {"question":"内容？","multiSelect":true}]);
+        let ask = json!({"type":"assistant", "uuid":"parent", "message":{"content":[
+            {"type":"tool_use", "id":"call", "name":"AskUserQuestion", "input":{"questions":questions}}
+        ]}});
+        let answer = json!({"type":"user", "parentUuid":"parent", "sourceToolAssistantUUID":"parent",
+            "timestamp":"2026-12-16T07:37:03.208Z", "toolResultScreened":false,
+            "permissionDecision":{"decision":"accept","source":"user_temporary","grantScope":"once"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"call","content":"private"}]},
+            "toolUseResult":{"questions":questions,"answers":{"内容？":"标题, 行号","顺序？":"先预览"}}});
+        let history = messages(vec![ask.clone(), answer.clone()]);
+        assert_eq!(history.rows.len(), 1);
+        assert_eq!(history.rows[0].kind, Kind::User);
+        assert_eq!(history.rows[0].payload, json!({"questionReply":[
+            {"header":"预览","prompt":"顺序？","answer":"先预览"},{"prompt":"内容？","answer":"标题, 行号"}]}));
+        assert_eq!(history.rows[0].timestamp_ms, Some(1797406623208));
+        assert!(history.final_reply.is_none());
+        for (path, value) in [
+            ("/sourceToolAssistantUUID", json!("different")),
+            ("/parentUuid", json!("different")),
+            ("/message/content/0/tool_use_id", json!("different")),
+            ("/toolResultScreened", json!(true)),
+            ("/permissionDecision/source", json!("policy")),
+            ("/toolUseResult/questions/0/question", json!("private")),
+            ("/toolUseResult/answers/内容？", json!("<system-reminder>private</system-reminder>")),
+            ("/toolUseResult/answers/内容？", json!("字".repeat(12000))),
+        ] {
+            let mut invalid = answer.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let rows = messages(vec![ask.clone(), invalid]).rows;
+            assert_eq!(rows[0].kind, Kind::ToolResult, "{path}");
+            assert!(!rows[0].payload.to_string().contains("private"));
+        }
+        let rows = messages(vec![ask, json!({"type":"system"}), answer]).rows;
+        assert_eq!(rows[0].kind, Kind::ToolResult);
+    }
+
+    #[test]
+    fn only_pair_a_skill_with_its_own_hidden_expansion() {
+        let wrapper = "<command-message>petal77</command-message>\n<command-name>/petal77</command-name>\n<command-args>qa_keep_226</command-args>";
+        let meta = json!({"type":"user","isMeta":true,"parentUuid":"call","message":{"content":[
+            {"type":"text","text":"Base directory for this skill: private\n\nhidden instructions"}]}});
+        let view = messages(vec![
+            json!({"type":"user","uuid":"other","message":{"content":wrapper}}),
+            meta.clone(),
+            json!({"type":"user","uuid":"call","message":{"content":wrapper}}),
+            meta,
+        ]);
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].payload, "/petal77 qa_keep_226");
+        let plugin = wrapper.replace("petal77", "bed98:petal77");
+        assert_eq!(skill_command(&plugin, true).as_deref(), Some("/bed98:petal77 qa_keep_226"));
+        assert!(skill_command(&plugin.replace("bed98:", "../bed98:"), true).is_none());
+        let prompt = wrapper.replace("petal77", "mcp__plants__petal77");
+        let view = messages(vec![
+            json!({"type":"user","uuid":"orphan","message":{"content":prompt}}),
+            json!({"type":"user","uuid":"request","message":{"content":prompt}}),
+            json!({"type":"user","isMeta":true,"parentUuid":"request","message":{"content":[
+                {"type":"text","text":"Private prompt content from server"}]}}),
+        ]);
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].payload, "/mcp__plants__petal77 qa_keep_226");
+    }
+
+    #[test]
+    fn claude_resume_omits_commands_internal_blocks_and_compaction_inputs() {
+        let view = messages(vec![
+            json!({"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+            json!({"type":"user","message":{"content":[{"type":"text","text":"<system-reminder>private</system-reminder>问"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}},
+                {"type":"image","source":{"type":"url","url":"private"}}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},
+                {"type":"tool_use","id":"a","name":"Read","input":{"path":"private"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"private"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"答"}],"stop_reason":"end_turn"}}),
+            json!({"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"manual"}}),
+            json!({"type":"user","isCompactSummary":true,"message":{"content":"private"}}),
+            json!({"type":"user","message":{"content":"<command-name>/compact</command-name>private"}}),
+            json!({"type":"user","message":{"content":"<local-command-stdout>private"}}),
+            json!({"type":"api-request-blob","message":{"content":"private"}}),
+        ]);
+        assert_eq!(view.gap, None);
+        assert_eq!(view.rows.len(), 4);
+        assert_eq!(view.rows[0].payload, "问[图片][图片]");
+        assert_eq!(view.images.len(), 1);
+        assert_eq!(view.images[0].offset, "问".len());
+        assert_eq!(view.rows[1].payload["name"], "Read");
+        assert_eq!(view.rows[1].payload["matchedCall"], true);
+        assert_eq!(view.rows[2].payload, "答");
+        assert_eq!(view.rows[3].kind, Kind::Compaction);
+        assert!(
+            !serde_json::to_string(&view.rows)
+                .unwrap()
+                .contains("private")
+        );
+        assert!(view.final_reply.is_none());
+    }
+
+    #[test]
+    fn claude_resume_distinguishes_a_user_decision_from_tool_or_policy_errors() {
+        let call = json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"private","name":"Write","input":{"value":"private"}}
+        ]}});
+        let mut result = json!({
+            "type":"user","toolDenialKind":"permission-rule",
+            "permissionDecision":{"decision":"reject","source":"user_reject"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"private",
+                "is_error":true,"content":"private"}]}
+        });
+        let project = |outcome: &Value| messages(vec![call.clone(), outcome.clone()]).rows.remove(0);
+        let denied = project(&result);
+        assert_eq!(denied.kind, Kind::Approval);
+        assert_eq!(denied.payload, json!({"decision":"deny","name":"Write","matchedCall":true}));
+        result["message"]["content"][0]["content"] = json!("User cancelled the request");
+        assert_eq!(project(&result).payload["decision"], "cancel");
+        result["permissionDecision"]["source"] = json!("policy");
+        assert_eq!(project(&result).payload["status"], "Failed");
+        result["permissionDecision"] = Value::Null;
+        assert_eq!(project(&result).kind, Kind::ToolResult);
+    }
+
+    #[test]
+    fn claude_resume_is_scoped_and_only_copies_a_complete_answer() {
+        let reply = json!({"type":"assistant","message":{"content":"ok","stop_reason":"end_turn"}});
+        let visible = messages(vec![reply.clone()]);
+        assert_eq!(visible.final_reply.as_ref(), Some(&visible.rows[0].id));
+        let view = messages(vec![
+            reply,
+            json!({"type":"user","cwd":"/other","message":{"content":"private"}}),
+            json!({"type":"user","sessionId":"other","message":{"content":"private"}}),
+            json!({"type":"assistant","isSidechain":true,"message":{"content":"private"}}),
+            json!({"type":"assistant","message":{"content":"partial","stop_reason":"max_tokens"}}),
+        ]);
+        assert_eq!(view.rows.len(), 2);
+        assert_eq!(view.gap, Some(Gap::InvalidCursor));
+        assert!(view.final_reply.is_none());
+    }
+}

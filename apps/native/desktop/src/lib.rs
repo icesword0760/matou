@@ -69,3 +69,4 @@ pub mod workspace_board;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows_theme;
 pub mod windows_titlebar;
+mod conversation_materials;

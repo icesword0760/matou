@@ -1,0 +1,70 @@
+v3_checked=1
+rejected: unsafe file
+rejected: replaced matou-native-runtime
+rejected: unsafe file
+rejected: replaced node
+rejected: unsafe file
+rejected: replaced isolated_window
+rejected: unsafe file
+rejected: replaced card_display
+role=runtime mode=check
+role=runtime exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=bridge mode=check
+role=bridge exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=bridge mode=check
+role=bridge exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=bridge mode=check
+role=bridge exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=bridge mode=check
+role=bridge exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=bridge mode=check
+role=bridge exit_code=0 signal=0 timeout=0
+group_reaped=1
+role=display mode=check
+role=display exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=display mode=check
+stage=policy_ok
+role=display exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=display mode=check
+stage=policy_ok
+role=display exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=display mode=check
+stage=policy_ok
+role=display exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=display mode=check
+stage=policy_ok
+role=display exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=display mode=check
+stage=policy_ok
+role=display exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=display mode=check
+stage=policy_ok
+role=display exit_code=1 signal=0 timeout=0
+group_reaped=1
+role=display mode=stall
+stage=policy_ok
+role=display exit_code=NA signal=15 timeout=1
+group_reaped=1
+role=display mode=check
+stage=policy_ok
+stage=snapshot_ok
+stage=menu_open
+stage=cancel_ok
+stage=focus_ok
+stage=headless_ok
+role=display exit_code=0 signal=0 timeout=0
+group_reaped=1
+display_removed=1
+bridge_removed=1
+launcher_exit=0

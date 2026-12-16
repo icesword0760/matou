@@ -252,6 +252,7 @@ impl ConversationView {
         // Manual disclosure preserves the reading position even when the
         // closed list was at the tail. Only a subsequent user scroll follows it.
         self.follow_tail = false;
+        self.anchor_offset = offset.offset_in_item;
         self.scroll_anchor = anchor.or_else(|| self.scroll_anchor.clone());
         self.list.scroll_to(offset);
         cx.notify();
@@ -523,7 +524,7 @@ impl ConversationView {
         items: impl Iterator<Item = (SharedString, T)>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        mut render: impl FnMut(T, ScrollHandle, &mut Window, &mut Context<Self>) -> (Div, bool),
+        mut render: impl FnMut(T, [ScrollHandle; 2], &mut Window, &mut Context<Self>) -> (Div, bool),
     ) -> Div {
         let scroll = &state.scroll;
         let mut details = Vec::new();
@@ -539,7 +540,7 @@ impl ConversationView {
                 let scope = member.scope.clone();
                 let (body, expanded) = render(item, detail_scroll.clone(), window, cx);
                 if expanded {
-                    details.push(detail_scroll);
+                    details.extend(detail_scroll);
                 }
                 div().id(key).track_focus(&scope).flex_none().child(body)
             })
@@ -564,7 +565,7 @@ impl ConversationView {
                     .track_scroll(scroll)
                     .children(members),
             )
-            .child(process_scroll_capture(scroll.clone(), details))
+            .child(nested_scroll_capture(scroll.clone(), details, false))
             .vertical_scrollbar(scroll)
     }
 }
@@ -572,7 +573,7 @@ impl ConversationView {
 struct GroupMember {
     scope: FocusHandle,
     index: Rc<Cell<usize>>,
-    details: ScrollHandle,
+    details: [ScrollHandle; 2],
     _reveal: Subscription,
 }
 
@@ -605,7 +606,7 @@ impl GroupMember {
         Self {
             scope,
             index,
-            details: ScrollHandle::new(),
+            details: [ScrollHandle::new(), ScrollHandle::new()],
             _reveal: reveal,
         }
     }
@@ -628,47 +629,6 @@ fn group_body_height(viewport: Pixels) -> Pixels {
 
 fn group_at_bottom(scroll: &ScrollHandle) -> bool {
     scroll.max_offset().height + scroll.offset().y <= px(0.5)
-}
-
-fn process_scroll_capture(scroll: ScrollHandle, details: Vec<ScrollHandle>) -> impl IntoElement {
-    // GPUI's outer virtual list receives bubbling wheels before its row's
-    // children. Route a movable nested wheel during capture; at either edge
-    // allow the existing list and horizontal-card guard to handle it.
-    canvas(
-        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-        move |_, hitbox, window, _| {
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
-                    return;
-                }
-                let delta = event.delta.pixel_delta(px(20.));
-                if delta.y.is_zero() || delta.x.abs() > delta.y.abs() {
-                    return;
-                }
-                if details
-                    .iter()
-                    .find(|detail| detail.bounds().contains(&event.position))
-                    .is_some_and(|detail| move_nested_scroll(detail, delta.y))
-                    || move_nested_scroll(&scroll, delta.y)
-                {
-                    window.refresh();
-                    cx.stop_propagation();
-                }
-            });
-        },
-    )
-    .absolute()
-    .inset_0()
-}
-
-fn move_nested_scroll(scroll: &ScrollHandle, delta: Pixels) -> bool {
-    let offset = scroll.offset();
-    let next = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
-    if next == offset.y {
-        return false;
-    }
-    scroll.set_offset(point(offset.x, next));
-    true
 }
 
 #[cfg(test)]
@@ -847,6 +807,91 @@ mod tests {
         let head = window.debug_bounds("conversation-process-head-2").unwrap();
         let reply = window.debug_bounds("conversation-assistant-107").unwrap();
         assert_eq!(reply.top() - head.bottom(), px(12.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn member_click_only_toggles_its_detail_and_group_reopening_retains_it() {
+        struct Card(Entity<ConversationView>, Rc<Cell<usize>>);
+
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.1.clone();
+                div().id("card").size_full()
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                    .child(self.0.clone())
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let clicks = Rc::new(Cell::new(0));
+        let host = cx.add_window(|_, cx| {
+            let view = cx.new(|cx| {
+                let mut view = ConversationView::new(resolve_builtin_skin(AppTheme::Light, 0), cx);
+                emit(&mut view, cx, 1, turn());
+                emit(&mut view, cx, 2, tool(2, "查看目录", json!({"path": "项目资料/会议记录/本周"})));
+                emit(&mut view, cx, 3, ConversationEvent::ToolEnded {
+                    tool_id: "2".into(),
+                    status: ToolStatus::Succeeded,
+                    output: Some(json!("找到 3 条记录")),
+                });
+                emit(&mut view, cx, 4, ConversationEvent::ApprovalRequested {
+                    tool_id: None,
+                    request_id: "demo-approval".into(),
+                    tool: "读取会议记录".into(),
+                    input: json!({"路径": "项目资料/会议记录/本周/完整会议记录.md"}),
+                    options: vec![],
+                    supports_updated_input: false,
+                });
+                view
+            });
+            Card(view, clicks.clone())
+        });
+        let mut window = VisualTestContext::from_window(host.into(), &cx);
+        window.simulate_resize(size(px(442.), px(680.)));
+        draw(&mut window);
+        let head = "conversation-process-head-2";
+        // GPUI retains old debug bounds after unmount. Check the live list height
+        // and disclosure state for absence, and the painted sections for presence.
+        let mut state = || host.update(&mut cx, |card, _, cx| {
+            let view = card.0.read(cx);
+            let (group, id) = group(view);
+            let index = view.live_rows.group_positions[&id];
+            let height = view.list.bounds_for_item(index).unwrap().size.height;
+            (group.open, !view.expanded_tools.is_empty(), height)
+        }).unwrap();
+        let closed_height = state().2;
+        let mut click = |selector: &'static str, open: bool, selected: bool| {
+            let bounds = window.debug_bounds(selector).unwrap();
+            let before = clicks.get();
+            window.simulate_click(bounds.center(), Modifiers::none());
+            draw(&mut window);
+            draw(&mut window);
+            let actual = state();
+            eprintln!("click {selector} {bounds:?} parent clicks={} state={actual:?}", clicks.get() - before);
+            assert_eq!((actual.0, actual.1), (open, selected));
+            let member_height = closed_height + px(28.);
+            if open && selected {
+                let card = window.debug_bounds("conversation-tool-detail-card").unwrap();
+                let input = window.debug_bounds("conversation-tool-IN").unwrap();
+                let output = window.debug_bounds("conversation-tool-OUT").unwrap();
+                assert!(card.intersects(&input) && card.intersects(&output));
+                assert!(actual.2 >= member_height + card.size.height);
+            } else {
+                assert_eq!(actual.2, if open { member_height } else { closed_height });
+            }
+            if selector != head {
+                assert_eq!(clicks.get(), before, "member click escaped into the outer card");
+            }
+        };
+        click(head, true, false);
+        click("conversation-tool-summary", true, true);
+        click("conversation-tool-summary", true, false);
+        click("conversation-tool-title", true, true);
+        click(head, false, true);
+        click(head, true, true);
+        click("conversation-tool-arrow", true, false);
+        click(head, false, false);
+        click(head, true, false);
     }
 
     #[::core::prelude::v1::test]
